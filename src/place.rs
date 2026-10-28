@@ -1,0 +1,543 @@
+//! putting cached objects where a project expects them, by reflink, else hardlink, else copy.
+
+mod synced;
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// how a file was placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Method {
+    /// a new file that shares the object's blocks until either one changes.
+    Reflink,
+    /// a second name for the object itself.
+    Hardlink,
+    /// a new file holding its own copy of the object's bytes.
+    Copy,
+}
+
+/// puts objects into one folder tree, and remembers which methods its filesystem refuses.
+pub(crate) struct Placer {
+    root: PathBuf,
+    /// folders under the root already seen to be real folders, not links.
+    folders: HashSet<PathBuf>,
+    synced: Option<&'static str>,
+    can_reflink: bool,
+    can_hardlink: bool,
+    other_volume: bool,
+}
+
+impl Placer {
+    /// prepares placement under `root`, and notes whether `root` sits inside a folder a sync client owns.
+    pub(crate) fn new(root: &Path) -> Placer {
+        let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+        let synced = synced::client(&root, &|name| std::env::var_os(name));
+        Placer::starting_at(root, Method::Reflink, synced)
+    }
+
+    /// a placer that skips the methods above `first`, as if the filesystem had refused them.
+    fn starting_at(root: PathBuf, first: Method, synced: Option<&'static str>) -> Placer {
+        Placer {
+            root,
+            folders: HashSet::new(),
+            synced,
+            can_reflink: first == Method::Reflink,
+            can_hardlink: first != Method::Copy,
+            other_volume: false,
+        }
+    }
+
+    /// the sync client that owns `root`, if any: "onedrive", "dropbox", "icloud drive" or "google drive".
+    pub(crate) fn synced(&self) -> Option<&'static str> {
+        self.synced
+    }
+
+    /// whether links failed because the cache sits on another drive, which a cache on the same
+    /// drive would fix.
+    pub(crate) fn other_volume(&self) -> bool {
+        self.other_volume
+    }
+
+    /// puts `object` at `destination`, which must not exist yet. creates missing parent folders.
+    /// `writable` asks for a writable file, for tools that write into their inputs.
+    pub(crate) fn place(
+        &mut self,
+        object: &Path,
+        destination: &Path,
+        writable: bool,
+    ) -> io::Result<Method> {
+        self.check_folders(destination, true)?;
+        if self.can_reflink {
+            match reflink_copy::reflink(object, destination) {
+                Ok(()) => {
+                    seal(destination, writable)?;
+                    return Ok(Method::Reflink);
+                }
+                Err(error) => self.learn(Method::Reflink, error)?,
+            }
+        }
+        // sync clients break hardlinks or upload every link as a full file.
+        if self.can_hardlink && !writable && self.synced.is_none() {
+            match fs::hard_link(object, destination) {
+                Ok(()) => return Ok(Method::Hardlink),
+                Err(error) => self.learn(Method::Hardlink, error)?,
+            }
+        }
+        copy(object, destination)?;
+        seal(destination, writable)?;
+        Ok(Method::Copy)
+    }
+
+    /// checks every folder between the root and `path`, refusing a link among them, so a link
+    /// inside the data folder can never send a file elsewhere. with `make`, missing folders are
+    /// made one at a time. each folder is checked once.
+    pub(crate) fn check_folders(&mut self, path: &Path, make: bool) -> io::Result<()> {
+        let (_, parent) = self.within(path)?;
+        if self.folders.contains(&parent) {
+            return Ok(());
+        }
+        if make && !self.folders.contains(&self.root) {
+            fs::create_dir_all(&self.root)?;
+            self.folders.insert(self.root.clone());
+        }
+        let mut folder = self.root.clone();
+        for part in parent
+            .strip_prefix(&self.root)
+            .unwrap_or(&parent)
+            .components()
+        {
+            folder.push(part);
+            if !self.folders.contains(&folder) {
+                real_folder(&folder, make)?;
+                self.folders.insert(folder.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// removes a file fetchloom placed. every folder on its way is checked again first, since a
+    /// deletion must not trust a check made before downloads ran. with `prune`, folders it leaves
+    /// empty go too, up to the root.
+    pub(crate) fn remove(&mut self, path: &Path, prune: bool) -> io::Result<()> {
+        let (path, parent) = self.within(path)?;
+        let mut folder = self.root.clone();
+        real_folder(&folder, false)?;
+        for part in parent
+            .strip_prefix(&self.root)
+            .unwrap_or(&parent)
+            .components()
+        {
+            folder.push(part);
+            real_folder(&folder, false)?;
+        }
+        fs::remove_file(&path)?;
+        let mut folder = path.parent();
+        while prune && let Some(current) = folder {
+            if current == self.root || fs::remove_dir(current).is_err() {
+                break;
+            }
+            self.folders.remove(current);
+            folder = current.parent();
+        }
+        Ok(())
+    }
+
+    /// `path` made absolute, and its folder, which must be the root or inside it.
+    fn within(&self, path: &Path) -> io::Result<(PathBuf, PathBuf)> {
+        let path = std::path::absolute(path)?;
+        match path.parent() {
+            Some(parent) if parent.starts_with(&self.root) => {
+                let parent = parent.to_path_buf();
+                Ok((path, parent))
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is outside {}", path.display(), self.root.display()),
+            )),
+        }
+    }
+
+    /// learns from `method` failing with `error`: a method the filesystem refuses is not tried
+    /// again, and an error no other method can avoid, such as an existing destination, is returned.
+    fn learn(&mut self, method: Method, error: io::Error) -> io::Result<()> {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+        if is_refusal(&error) {
+            match method {
+                Method::Reflink => self.can_reflink = false,
+                Method::Hardlink => {
+                    self.can_hardlink = false;
+                    self.other_volume = error.kind() == io::ErrorKind::CrossesDevices;
+                }
+                Method::Copy => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// whether `error` means the filesystem refuses the method that failed for every file, not only
+/// for this one.
+fn is_refusal(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::CrossesDevices
+    ) || error.raw_os_error().is_some_and(is_refusal_code)
+}
+
+/// whether a windows error code says the volume cannot link or clone at all.
+#[cfg(windows)]
+fn is_refusal_code(code: i32) -> bool {
+    const INVALID_FUNCTION: u32 = 1;
+    const NOT_SAME_DEVICE: u32 = 17;
+    const NOT_SUPPORTED: u32 = 50;
+    // reflink-copy reports windows errors as HRESULTs, which keep the code in their low 16 bits.
+    let code = code.cast_unsigned();
+    let code = if code >> 16 == 0x8007 {
+        code & 0xffff
+    } else {
+        code
+    };
+    matches!(code, INVALID_FUNCTION | NOT_SAME_DEVICE | NOT_SUPPORTED)
+}
+
+/// whether a mac error code is `ENOTSUP`, which clonefile answers on a volume that cannot clone
+/// and which std leaves uncategorized.
+#[cfg(target_os = "macos")]
+fn is_refusal_code(code: i32) -> bool {
+    code == 45
+}
+
+/// linux reports every refusal with a code std already calls unsupported or cross-device.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn is_refusal_code(_code: i32) -> bool {
+    false
+}
+
+/// checks that `folder` is a real folder, not a link to one, and makes it when `make` asks and it
+/// is missing.
+fn real_folder(folder: &Path, make: bool) -> io::Result<()> {
+    match fs::symlink_metadata(folder) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} is a link, and fetchloom only places files in real folders",
+                folder.display()
+            ),
+        )),
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            format!("{} is a file where a folder should be", folder.display()),
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound && make => {
+            match fs::create_dir(folder) {
+                // another process made it first
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    real_folder(folder, false)
+                }
+                created => created,
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// copies `object` to `destination`, failing when `destination` exists.
+fn copy(object: &Path, destination: &Path) -> io::Result<()> {
+    // std::fs::copy replaces an existing file, so the name is claimed first by an open that fails
+    // when it exists.
+    File::create_new(destination)?;
+    undo_on_error(fs::copy(object, destination), destination).map(drop)
+}
+
+/// makes a new reflink or copy at `destination` writable or read-only, as asked. a hardlink is
+/// never sealed, because its flag is the object's.
+fn seal(destination: &Path, writable: bool) -> io::Result<()> {
+    undo_on_error(set_writable(destination, writable), destination)
+}
+
+/// makes the file at `path` writable by its owner, or read-only for everyone.
+#[cfg(unix)]
+fn set_writable(path: &Path, writable: bool) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut permissions = fs::metadata(path)?.permissions();
+    let mode = permissions.mode();
+    permissions.set_mode(if writable {
+        mode | 0o200
+    } else {
+        mode & !0o222
+    });
+    fs::set_permissions(path, permissions)
+}
+
+/// makes the file at `path` writable, or read-only.
+#[cfg(not(unix))]
+fn set_writable(path: &Path, writable: bool) -> io::Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_readonly(!writable);
+    fs::set_permissions(path, permissions)
+}
+
+/// removes the file just made at `destination` when a later step failed, so placing it again
+/// starts clean.
+fn undo_on_error<T>(result: io::Result<T>, destination: &Path) -> io::Result<T> {
+    if result.is_err() {
+        let _ = fs::remove_file(destination);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const CONTENTS: &str = "station,temperature\nlerwick,9.1\n";
+
+    /// a temporary folder holding one cached object, read-only like every object in the cache
+    /// unless `read_only` is false.
+    fn cache(read_only: bool) -> (TempDir, PathBuf) {
+        let folder = TempDir::new().unwrap();
+        let object = folder.path().join("object");
+        fs::write(&object, CONTENTS).unwrap();
+        if read_only {
+            let mut permissions = fs::metadata(&object).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&object, permissions).unwrap();
+        }
+        (folder, object)
+    }
+
+    #[test]
+    fn a_hardlink_is_chosen_on_one_volume() {
+        let (folder, object) = cache(true);
+        let destination = folder.path().join("placed.csv");
+        let mut placer = Placer::starting_at(folder.path().to_path_buf(), Method::Hardlink, None);
+
+        let method = placer.place(&object, &destination, false).unwrap();
+
+        assert_eq!(method, Method::Hardlink);
+        assert_eq!(fs::read_to_string(&destination).unwrap(), CONTENTS);
+    }
+
+    #[test]
+    fn starting_below_hardlinks_falls_back_to_a_copy() {
+        let (folder, object) = cache(true);
+        let destination = folder.path().join("placed.csv");
+        let mut placer = Placer::starting_at(folder.path().to_path_buf(), Method::Copy, None);
+
+        let method = placer.place(&object, &destination, false).unwrap();
+
+        assert_eq!(method, Method::Copy);
+        assert_eq!(fs::read_to_string(&destination).unwrap(), CONTENTS);
+    }
+
+    #[test]
+    fn missing_parent_folders_are_created() {
+        let (folder, object) = cache(true);
+        let destination = folder
+            .path()
+            .join("data")
+            .join("weather")
+            .join("placed.csv");
+        let mut placer = Placer::starting_at(folder.path().to_path_buf(), Method::Hardlink, None);
+
+        placer.place(&object, &destination, false).unwrap();
+
+        assert_eq!(fs::read_to_string(&destination).unwrap(), CONTENTS);
+    }
+
+    #[test]
+    fn an_existing_destination_is_an_error_whatever_the_method() {
+        for first in [Method::Reflink, Method::Hardlink, Method::Copy] {
+            let (folder, object) = cache(true);
+            let destination = folder.path().join("placed.csv");
+            fs::write(&destination, "edited by hand").unwrap();
+            let mut placer = Placer::starting_at(folder.path().to_path_buf(), first, None);
+
+            let error = placer.place(&object, &destination, false).unwrap_err();
+
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{first:?}");
+            assert_eq!(
+                fs::read_to_string(&destination).unwrap(),
+                "edited by hand",
+                "{first:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hardlink_keeps_the_objects_read_only_flag() {
+        let (folder, object) = cache(true);
+        let destination = folder.path().join("placed.csv");
+        let mut placer = Placer::starting_at(folder.path().to_path_buf(), Method::Hardlink, None);
+
+        let method = placer.place(&object, &destination, false).unwrap();
+
+        assert_eq!(method, Method::Hardlink);
+        assert!(is_read_only(&destination));
+        assert!(is_read_only(&object));
+    }
+
+    #[test]
+    fn a_copy_is_made_read_only() {
+        let (folder, object) = cache(false);
+        let destination = folder.path().join("placed.csv");
+        let mut placer = Placer::starting_at(folder.path().to_path_buf(), Method::Copy, None);
+
+        placer.place(&object, &destination, false).unwrap();
+
+        assert!(is_read_only(&destination));
+    }
+
+    #[test]
+    fn a_writable_placement_is_a_writable_copy() {
+        let (folder, object) = cache(true);
+        let destination = folder.path().join("placed.csv");
+        let mut placer = Placer::starting_at(folder.path().to_path_buf(), Method::Hardlink, None);
+
+        let method = placer.place(&object, &destination, true).unwrap();
+
+        assert_eq!(method, Method::Copy);
+        assert!(!is_read_only(&destination));
+        assert!(is_read_only(&object));
+    }
+
+    #[test]
+    fn a_synced_folder_gets_a_copy_instead_of_a_hardlink() {
+        let (folder, object) = cache(true);
+        let destination = folder.path().join("placed.csv");
+        let mut placer = Placer::starting_at(
+            folder.path().to_path_buf(),
+            Method::Hardlink,
+            Some("onedrive"),
+        );
+
+        let method = placer.place(&object, &destination, false).unwrap();
+
+        assert_eq!(method, Method::Copy);
+    }
+
+    #[test]
+    fn the_whole_ladder_never_copies_within_one_volume() {
+        let (folder, object) = cache(true);
+        let mut placer = Placer::starting_at(folder.path().to_path_buf(), Method::Reflink, None);
+
+        for name in ["first.csv", "second.csv"] {
+            let destination = folder.path().join(name);
+            let method = placer.place(&object, &destination, false).unwrap();
+            assert_ne!(method, Method::Copy, "{name}");
+            assert_eq!(fs::read_to_string(&destination).unwrap(), CONTENTS);
+        }
+    }
+
+    #[test]
+    fn a_method_the_filesystem_refuses_is_not_tried_again() {
+        let refusals = [
+            io::Error::from(io::ErrorKind::Unsupported),
+            io::Error::from(io::ErrorKind::CrossesDevices),
+            // how NTFS refuses a reflink: "incorrect function", wrapped in an HRESULT.
+            #[cfg(windows)]
+            io::Error::from_raw_os_error(0x8007_0001_u32.cast_signed()),
+            // ENOTSUP, how a mac volume without clones refuses one.
+            #[cfg(target_os = "macos")]
+            io::Error::from_raw_os_error(45),
+        ];
+        for refusal in refusals {
+            let (folder, object) = cache(true);
+            let mut placer =
+                Placer::starting_at(folder.path().to_path_buf(), Method::Hardlink, None);
+            let described = refusal.to_string();
+
+            placer.learn(Method::Hardlink, refusal).unwrap();
+            let method = placer
+                .place(&object, &folder.path().join("placed.csv"), false)
+                .unwrap();
+
+            assert_eq!(method, Method::Copy, "{described}");
+        }
+    }
+
+    #[test]
+    fn too_many_links_falls_back_for_that_file_alone() {
+        let (folder, object) = cache(true);
+        let mut placer = Placer::starting_at(folder.path().to_path_buf(), Method::Hardlink, None);
+
+        placer
+            .learn(Method::Hardlink, io::ErrorKind::TooManyLinks.into())
+            .unwrap();
+        let method = placer
+            .place(&object, &folder.path().join("placed.csv"), false)
+            .unwrap();
+
+        assert_eq!(method, Method::Hardlink);
+    }
+
+    fn is_read_only(path: &Path) -> bool {
+        fs::metadata(path).unwrap().permissions().readonly()
+    }
+
+    #[test]
+    fn a_link_inside_the_root_is_never_followed() {
+        let (folder, object) = cache(true);
+        let root = folder.path().join("data");
+        let outside = folder.path().join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let link = root.join("dataset");
+        if !link_folder(&outside, &link) {
+            return;
+        }
+        let mut placer = Placer::new(&root);
+
+        let error = placer
+            .place(&object, &link.join("placed.csv"), false)
+            .unwrap_err();
+
+        assert!(error.to_string().contains("is a link"), "{error}");
+        assert!(!outside.join("placed.csv").exists());
+        assert!(placer.check_folders(&link.join("old.csv"), false).is_err());
+    }
+
+    /// makes `link` point at the folder `target`: a junction on windows, which needs no admin.
+    fn link_folder(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .is_ok_and(|output| output.status.success());
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link).is_ok();
+        made
+    }
+
+    #[test]
+    fn a_folder_emptied_by_a_removal_is_made_again_for_the_next_file() {
+        let (folder, object) = cache(true);
+        let root = folder.path().join("data");
+        let mut placer = Placer::new(&root);
+        let first = root.join("set").join("inner").join("a.csv");
+        placer.place(&object, &first, false).unwrap();
+
+        placer.remove(&first, true).unwrap();
+        assert!(!root.join("set").exists(), "emptied folders go");
+        assert!(root.exists(), "the root stays");
+        let second = root.join("set").join("b.csv");
+        placer.place(&object, &second, false).unwrap();
+
+        assert_eq!(fs::read_to_string(&second).unwrap(), CONTENTS);
+    }
+}

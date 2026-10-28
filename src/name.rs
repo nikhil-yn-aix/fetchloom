@@ -1,0 +1,362 @@
+//! file and folder names that windows, macos and linux can all store.
+
+use std::path::Path;
+
+use percent_encoding::percent_decode_str;
+use url::Url;
+
+/// the longest name kept, in bytes. most filesystems stop at 255.
+const LONGEST: usize = 200;
+
+/// a name a server or a link suggested, made safe to create anywhere: only its last path part,
+/// with the characters windows refuses replaced and the names windows reserves avoided.
+pub(crate) fn sanitize(raw: &str) -> Option<String> {
+    let last = raw.rsplit(['/', '\\']).next().unwrap_or_default();
+    let replaced: String = last
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    // windows drops trailing dots and spaces, so two different names could become one
+    let trimmed = replaced.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let name = shorten(trimmed);
+    Some(if is_reserved_on_windows(&name) {
+        format!("_{name}")
+    } else {
+        name
+    })
+}
+
+/// the name of the file a URL points at: its last path segment, decoded.
+pub(crate) fn from_url(url: &Url) -> Option<String> {
+    let segment = url.path_segments()?.rfind(|segment| !segment.is_empty())?;
+    sanitize(&percent_decode_str(segment).decode_utf8_lossy())
+}
+
+/// a dataset name made from free text, such as a title or a file name: lowercase letters,
+/// digits, `-` and `_`, at most 40 characters, ending at a word break when one is near.
+pub(crate) fn dataset_name(text: &str) -> Option<String> {
+    let mut name = String::with_capacity(text.len());
+    for c in text.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' {
+            name.push(c);
+        } else if !name.ends_with('-') {
+            name.push('-');
+        }
+    }
+    let mut name = name.trim_matches('-').to_owned();
+    if name.len() > 40 {
+        // names are ascii here, so byte offsets are character offsets
+        let cut = name[..=40].rfind('-').filter(|&at| at >= 20).unwrap_or(40);
+        name.truncate(cut);
+        let kept = name.trim_end_matches('-').len();
+        name.truncate(kept);
+    }
+    (!name.is_empty()).then_some(name)
+}
+
+/// whether `text` is a valid dataset name.
+pub(crate) fn is_dataset_name(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 64
+        && text
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        && !text.starts_with(['-', '_'])
+}
+
+/// the candidate closest to `word`, when it is close enough to be a likely typo.
+pub(crate) fn closest<'a>(
+    word: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let limit = (word.chars().count() / 3).max(1);
+    candidates
+        .into_iter()
+        .map(|candidate| (distance(word, candidate), candidate))
+        .filter(|(distance, _)| *distance <= limit)
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, candidate)| candidate)
+}
+
+/// the number of single-character edits that turn `a` into `b`.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut previous = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let substitute = previous + usize::from(ca != *cb);
+            previous = row[j + 1];
+            row[j + 1] = substitute.min(row[j] + 1).min(previous + 1);
+        }
+    }
+    row[b.len()]
+}
+
+/// the folder `get` makes for a file: its name without the extension, and without a `.tar`
+/// before it, so `iris.csv` gets `iris` and `data.tar.gz` gets `data`.
+pub(crate) fn folder_for(file: &str) -> String {
+    let stem = Path::new(file)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(file);
+    let stem = match stem.len().checked_sub(4) {
+        Some(at) if stem.is_char_boundary(at) && stem[at..].eq_ignore_ascii_case(".tar") => {
+            &stem[..at]
+        }
+        _ => stem,
+    };
+    let stem = stem.trim_start_matches('.');
+    if stem.is_empty() {
+        "download".to_owned()
+    } else {
+        stem.to_owned()
+    }
+}
+
+/// why a path inside a dataset or an archive is refused, if it is: it could reach outside its
+/// folder on some platform, or it holds a control character that terminals would act on. such a
+/// path is refused everywhere, so a `data.lock` works on every machine.
+pub(crate) fn escapes(path: &str) -> Option<&'static str> {
+    if path.is_empty() {
+        return Some("it is empty");
+    }
+    if path.starts_with('/') {
+        return Some("it starts at the root of the disk");
+    }
+    if path.contains('\\') {
+        return Some("it has a \\, which windows reads as a folder separator");
+    }
+    if path.contains(char::is_control) {
+        return Some("it holds a control character");
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Some("it names a windows drive");
+    }
+    for part in path.split('/') {
+        if part.is_empty() {
+            return Some("it has an empty folder name");
+        }
+        if part == "." || part == ".." {
+            return Some("it climbs out of its folder");
+        }
+    }
+    None
+}
+
+/// why this machine's disks cannot store a path, if they cannot. checked before anything is
+/// written, since other platforms may store the same path fine.
+pub(crate) fn unstorable(path: &str) -> Option<String> {
+    for part in path.split('/') {
+        if part.len() > 255 {
+            return Some(format!("\"{}…\" is longer than disks allow", shorten(part)));
+        }
+        if cfg!(windows) {
+            if let Some(c) = part
+                .chars()
+                .find(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+            {
+                return Some(format!(
+                    "\"{part}\" has {c:?}, which windows does not allow in names"
+                ));
+            }
+            if part.ends_with(['.', ' ']) {
+                return Some(format!(
+                    "\"{part}\" ends with a dot or a space, which windows drops"
+                ));
+            }
+            if is_reserved_on_windows(part) {
+                return Some(format!("\"{part}\" is a name windows reserves for devices"));
+            }
+        }
+    }
+    None
+}
+
+fn shorten(name: &str) -> String {
+    if name.len() <= LONGEST {
+        return name.to_owned();
+    }
+    let extension = name
+        .rfind('.')
+        .map(|at| &name[at..])
+        .filter(|extension| extension.len() <= 20)
+        .unwrap_or_default();
+    let mut end = LONGEST - extension.len();
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{extension}", &name[..end])
+}
+
+fn is_reserved_on_windows(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix).is_some_and(|rest| {
+            matches!(
+                rest,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    };
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || numbered("COM")
+        || numbered("LPT")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn named(text: &str) -> Option<String> {
+        from_url(&Url::parse(text).unwrap())
+    }
+
+    #[test]
+    fn urls_are_named_by_their_last_segment() {
+        assert_eq!(
+            named("https://zenodo.org/records/1/files/iris.csv?download=1").as_deref(),
+            Some("iris.csv")
+        );
+        assert_eq!(
+            named("https://example.org/my%20data.csv").as_deref(),
+            Some("my data.csv")
+        );
+        assert_eq!(named("https://example.org/dir/").as_deref(), Some("dir"));
+        assert_eq!(named("https://example.org/"), None);
+    }
+
+    #[test]
+    fn names_from_servers_cannot_escape_or_trip_up_windows() {
+        assert_eq!(sanitize("../../.bashrc").as_deref(), Some(".bashrc"));
+        assert_eq!(
+            sanitize("C:\\Windows\\evil.dll").as_deref(),
+            Some("evil.dll")
+        );
+        assert_eq!(sanitize("a:b*c?.txt").as_deref(), Some("a_b_c_.txt"));
+        assert_eq!(sanitize("notes.txt. . ").as_deref(), Some("notes.txt"));
+        assert_eq!(sanitize("con.csv").as_deref(), Some("_con.csv"));
+        assert_eq!(sanitize("COM1").as_deref(), Some("_COM1"));
+        assert_eq!(sanitize("com0").as_deref(), Some("com0"));
+        assert_eq!(sanitize(".."), None);
+        assert_eq!(sanitize(" "), None);
+    }
+
+    #[test]
+    fn long_names_keep_their_extension() {
+        let long = format!("{}.csv", "é".repeat(150));
+        let short = sanitize(&long).unwrap();
+        assert!(short.len() <= LONGEST);
+        assert_eq!(Path::new(&short).extension(), Some("csv".as_ref()));
+    }
+
+    #[test]
+    fn folders_drop_the_extension() {
+        assert_eq!(folder_for("iris.csv"), "iris");
+        assert_eq!(folder_for("data.tar.gz"), "data");
+        assert_eq!(folder_for("data.TAR.zst"), "data");
+        assert_eq!(folder_for("release-v1.2.zip"), "release-v1.2");
+        assert_eq!(folder_for("README"), "README");
+        assert_eq!(folder_for(".hidden"), "hidden");
+    }
+
+    #[test]
+    fn paths_that_could_escape_are_caught_on_every_platform() {
+        for safe in ["a.csv", "a/b/c.csv", "ünïcode/名前.txt", "con.csv", "ab:c"] {
+            assert_eq!(escapes(safe), None, "{safe}");
+        }
+        // on windows `a:b` is a path on drive A, so it leaves the folder
+        for unsafe_path in [
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../../x",
+            "a//b",
+            "a/./b",
+            "a\\b",
+            "C:x",
+            "c:/x",
+            "a:b",
+            "a\0b",
+            "\u{1b}[2Jcleared.csv",
+            "two\nlines.csv",
+            "a/",
+        ] {
+            assert!(escapes(unsafe_path).is_some(), "{unsafe_path:?}");
+        }
+    }
+
+    #[test]
+    fn storable_depends_on_the_platform() {
+        assert_eq!(unstorable("data/train.csv"), None);
+        assert!(unstorable(&"x".repeat(256)).is_some());
+        assert_eq!(
+            unstorable("2020-01-01T10:00:00.csv").is_some(),
+            cfg!(windows)
+        );
+        assert_eq!(unstorable("data/CON.txt").is_some(), cfg!(windows));
+        assert_eq!(unstorable("notes. ").is_some(), cfg!(windows));
+    }
+    #[test]
+    fn dataset_names_come_from_free_text() {
+        assert_eq!(dataset_name("DatasetIris").as_deref(), Some("datasetiris"));
+        assert_eq!(
+            dataset_name("ImageNet 2012 (val)").as_deref(),
+            Some("imagenet-2012-val")
+        );
+        assert_eq!(
+            dataset_name("snake_case_name").as_deref(),
+            Some("snake_case_name")
+        );
+        assert_eq!(dataset_name("  ---  "), None);
+        assert!(
+            dataset_name(&"long ".repeat(20))
+                .is_some_and(|name| name.len() <= 40 && !name.ends_with('-'))
+        );
+        assert_eq!(
+            dataset_name("Effects of xylooligosaccharide supplementation on methane").as_deref(),
+            Some("effects-of-xylooligosaccharide"),
+            "long names end at a word break"
+        );
+        assert_eq!(
+            dataset_name(&"x".repeat(50)).map(|name| name.len()),
+            Some(40),
+            "one long word is cut where it must be"
+        );
+        assert!(is_dataset_name("eeg-2024_v2"));
+        for bad in ["", "EEG", "a b", "-lead", "x.y"] {
+            assert!(!is_dataset_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn typos_find_their_word() {
+        assert_eq!(
+            closest("selct", ["ref", "select", "exclude"]),
+            Some("select")
+        );
+        assert_eq!(
+            closest("exlcude", ["ref", "select", "exclude"]),
+            Some("exclude")
+        );
+        assert_eq!(closest("banana", ["ref", "select", "exclude"]), None);
+    }
+}
