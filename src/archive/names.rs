@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
-use unicode_normalization::{UnicodeNormalization, is_nfc};
+use icu_normalizer::ComposingNormalizerBorrowed;
 
 use super::{refused, refused_member};
 use crate::error::Error;
@@ -45,12 +45,10 @@ impl Names {
         if path.is_empty() || path == "." {
             return Ok(Named::Folder);
         }
-        let nfc = if is_nfc(path) {
-            path.to_owned()
-        } else {
-            path.nfc().collect()
-        };
-        if nfc.chars().any(char::is_control) {
+        let nfc = ComposingNormalizerBorrowed::new_nfc()
+            .normalize(path)
+            .into_owned();
+        if nfc.chars().any(name::is_control) {
             return Err(refused_member(
                 &raw.escape_debug().to_string(),
                 "it holds a control character, which no list of files can record safely",
@@ -172,6 +170,16 @@ mod tests {
         let err = add_all(&["a\tb.txt"]).unwrap_err();
         assert!(err.contains("a\\tb.txt"), "{err}");
         assert!(add_all(&["a\nb"]).is_err());
+    }
+
+    #[test]
+    fn bidi_controls_are_refused_in_members() {
+        let result = add_all(&["report\u{202e}txt.exe"]);
+        assert!(result.is_err(), "accepted bidi archive member");
+        let error = result.unwrap_err();
+        assert!(error.contains("control character"), "{error}");
+        assert!(error.contains("report\\u{202e}txt.exe"), "{error}");
+        assert!(!error.contains('\u{202e}'), "{error}");
     }
 
     #[test]

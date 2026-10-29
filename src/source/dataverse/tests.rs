@@ -231,15 +231,14 @@ fn live_dataverse() {
     let work = Arc::new(crate::work::Work::default());
     let net = crate::net::Net::new(
         crate::net::Options {
-            offline: false,
+            offline: crate::net::Offline::No,
             jobs: 4,
             credentials: Vec::new(),
         },
         work.clone(),
         Arc::default(),
         Arc::new(|_| {}),
-    )
-    .unwrap();
+    );
     let start = Instant::now();
     let reference = Reference::parse("dataverse:dataverse.harvard.edu/doi:10.7910/DVN/TJCLKP@5.0")
         .unwrap()

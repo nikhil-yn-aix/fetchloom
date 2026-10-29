@@ -44,6 +44,20 @@ impl Drop for Temporary {
 }
 
 impl Cache {
+    /// starts a batch of new objects that [`Batch::flush`] flushes with one call, as git's batch
+    /// mode does: on linux one flush per small file costs far more than writing it. `None` means
+    /// each object must be flushed on its own. the batch holds the cache's filesystem open from
+    /// before its first write, because linux reports a failed write-back only to descriptors
+    /// opened before the failure, and to syncfs only from 5.8.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn batch(&self) -> io::Result<Option<Batch>> {
+        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        if !syncfs_reports_errors(&release) {
+            return Ok(None);
+        }
+        Ok(Some(Batch(File::open(self.root.join("tmp"))?)))
+    }
+
     pub(crate) fn new_object(&self) -> io::Result<NewObject> {
         loop {
             let path = self
@@ -70,6 +84,29 @@ impl Cache {
     }
 }
 
+/// new objects written since the batch began, flushed together.
+#[cfg(target_os = "linux")]
+pub(crate) struct Batch(File);
+
+#[cfg(target_os = "linux")]
+impl Batch {
+    pub(crate) fn flush(self) -> io::Result<()> {
+        rustix::fs::syncfs(&self.0)?;
+        Ok(())
+    }
+}
+
+/// whether a linux kernel of `release`, as `uname -r` gives it, reports write-back errors to
+/// syncfs, which it does from 5.8.
+#[cfg(any(target_os = "linux", test))]
+fn syncfs_reports_errors(release: &str) -> bool {
+    let mut numbers = release.split(['.', '-']).map(str::parse::<u32>);
+    match (numbers.next(), numbers.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= (5, 8),
+        _ => false,
+    }
+}
+
 /// creates a file read-only from the start. the handle that created it may still write, so the
 /// file never needs sealing later.
 fn create_sealed(path: &Path) -> io::Result<File> {
@@ -80,6 +117,9 @@ fn create_sealed(path: &Path) -> io::Result<File> {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_ATTRIBUTE_READONLY: u32 = 1;
         options.attributes(FILE_ATTRIBUTE_READONLY);
+        // nothing else needs it while it is written, and defender scans an unshared new file
+        // about a fifth faster, as bsdtar's files are
+        options.share_mode(0);
     }
     #[cfg(unix)]
     {
@@ -90,15 +130,18 @@ fn create_sealed(path: &Path) -> io::Result<File> {
 }
 
 impl NewObject {
-    /// flushes the bytes to disk, so a power cut cannot leave the object empty, and closes it.
-    pub(crate) fn seal(self) -> io::Result<Sealed> {
+    /// closes the object. with `flush` its bytes reach the disk first, so a power cut cannot
+    /// leave it empty; without, the caller flushes a whole batch at once before publishing any.
+    pub(crate) fn seal(self, flush: bool) -> io::Result<Sealed> {
         let NewObject {
             file,
             temp,
             hasher,
             written,
         } = self;
-        file.sync_all()?;
+        if flush {
+            file.sync_all()?;
+        }
         drop(file);
         let (digest, _) = hasher.finish();
         Ok(Sealed {
@@ -151,8 +194,33 @@ mod tests {
         written.write_all(b"abc").unwrap();
         let mut sealed = cache.new_object().unwrap();
         sealed.write_all(b"def").unwrap();
-        let sealed = sealed.seal().unwrap();
+        let sealed = sealed.seal(true).unwrap();
         drop((written, sealed));
         assert_eq!(fs::read_dir(cache.root().join("tmp")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn only_kernels_that_report_write_back_errors_flush_a_batch_at_once() {
+        assert!(syncfs_reports_errors("6.6.87.2-microsoft-standard-WSL2"));
+        assert!(syncfs_reports_errors("5.8.0"));
+        assert!(syncfs_reports_errors("5.15.0-122-generic"));
+        assert!(!syncfs_reports_errors("5.7.19"));
+        assert!(!syncfs_reports_errors("4.18.0-553.el8_10.x86_64"));
+        assert!(!syncfs_reports_errors("3.10.0-1160.el7.x86_64"));
+        assert!(!syncfs_reports_errors(""));
+        assert!(!syncfs_reports_errors("unknown"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nothing_else_opens_an_object_while_it_is_written() {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let (_dir, cache) = super::super::tests::cache();
+        let object = cache.new_object().unwrap();
+        let opened = File::open(&object.temp.path);
+        assert_eq!(
+            opened.unwrap_err().raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION)
+        );
     }
 }

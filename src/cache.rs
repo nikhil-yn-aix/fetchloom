@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) use changed::Doubt;
 pub(crate) use object::{NewObject, Sealed};
 pub(crate) use partial::{Claim, Partial, PartialWriter};
 pub(crate) use unpacked::{Member, tree_hash};
@@ -142,7 +143,7 @@ impl Cache {
     /// hashes an object again. an object whose bytes changed, such as through a hardlink someone
     /// edited, is removed so the next run downloads it again, and marked as changed so other
     /// projects whose links to it still look as placed put their copies back. says whether it was
-    /// intact.
+    /// intact. a read error leaves the object and its change mark untouched.
     pub(crate) fn verify(&self, digest: &Sha256) -> io::Result<bool> {
         let path = self.object_path(digest);
         match Sha256::of_file(&path) {
@@ -232,7 +233,7 @@ impl Cache {
         written
     }
 
-    /// moves a sealed file into the cache under its hash. the link never replaces an existing
+    /// moves a sealed file into the cache under its hash. the link never replaces an intact
     /// object, so of two processes racing for the same bytes exactly one places them.
     fn link_object(
         &self,
@@ -249,7 +250,7 @@ impl Cache {
             }
             self.checked[first].store(true, Ordering::Relaxed);
         }
-        let new = link_new(&self.volume, source, &path)?;
+        let new = self.link_new(source, &path, &digest, size)?;
         Ok(Stored {
             digest,
             size,
@@ -257,33 +258,83 @@ impl Cache {
             new,
         })
     }
+
+    /// links `source` to `path` unless the object is there already, then removes `source`. says
+    /// whether the link is new. a file at `path` that does not hold these bytes, such as one an
+    /// edit through a writable hardlink changed, is marked as changed and replaced, since keeping
+    /// it would place the edit in every project instead of these bytes. one that cannot be read
+    /// stays: nothing shows it changed.
+    fn link_new(&self, source: &Path, path: &Path, digest: &Sha256, size: u64) -> io::Result<bool> {
+        let volume = &self.volume;
+        let new = match volume.hard_link(source, path) {
+            Ok(()) => true,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
+            // something removed the object's folder since this run checked it
+            Err(err) if err.kind() == io::ErrorKind::NotFound && source.exists() => {
+                if let Some(parent) = path.parent() {
+                    real_folder(parent)?;
+                }
+                return self.link_new(source, path, digest, size);
+            }
+            // a filesystem without hardlinks gets a plain rename, guarded by a check
+            Err(_) if path.exists() => false,
+            Err(_) => match volume.rename(source, path) {
+                Ok(()) => return Ok(true),
+                // another writer published the object since the check, and the rename could not
+                // replace it
+                Err(_) if path.exists() => false,
+                Err(err) => return Err(err),
+            },
+        };
+        if !new {
+            let found = fs::metadata(path);
+            match existing(&found, size, || Sha256::of_file(path), digest) {
+                Existing::Keep => {}
+                Existing::Gone => return self.link_new(source, path, digest, size),
+                Existing::Changed => {
+                    if found.is_ok() {
+                        self.remember_changed(digest);
+                    }
+                    match volume.remove(path) {
+                        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+                        _ => return self.link_new(source, path, digest, size),
+                    }
+                }
+            }
+        }
+        volume.remove(source)?;
+        Ok(new)
+    }
 }
 
-/// links `source` to `path` unless something is there already, then removes `source`. says
-/// whether the link is new.
-fn link_new(volume: &Volume, source: &Path, path: &Path) -> io::Result<bool> {
-    let new = match volume.hard_link(source, path) {
-        Ok(()) => true,
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
-        // something removed the object's folder since this run checked it
-        Err(err) if err.kind() == io::ErrorKind::NotFound && source.exists() => {
-            if let Some(parent) = path.parent() {
-                real_folder(parent)?;
-            }
-            return link_new(volume, source, path);
-        }
-        // a filesystem without hardlinks gets a plain rename, guarded by a check
-        Err(_) if path.exists() => false,
-        Err(_) => match volume.rename(source, path) {
-            Ok(()) => return Ok(true),
-            // another writer published the object since the check, and the rename could not
-            // replace it
-            Err(_) if path.exists() => false,
-            Err(err) => return Err(err),
+/// what is at an object's path when a new copy of its bytes arrives.
+enum Existing {
+    /// these bytes, or a file that cannot be read, which is no proof that it changed
+    Keep,
+    /// something else: other bytes, another size or not a file
+    Changed,
+    /// nothing, since another process took it away
+    Gone,
+}
+
+/// judges what `found` at an object's path holds, hashing it with `hash` only when its size
+/// matches.
+fn existing(
+    found: &io::Result<fs::Metadata>,
+    size: u64,
+    hash: impl FnOnce() -> io::Result<Sha256>,
+    digest: &Sha256,
+) -> Existing {
+    match found {
+        Ok(found) if found.is_file() && found.len() == size => match hash() {
+            Ok(actual) if actual == *digest => Existing::Keep,
+            Ok(_) => Existing::Changed,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Existing::Gone,
+            Err(_) => Existing::Keep,
         },
-    };
-    volume.remove(source)?;
-    Ok(new)
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Existing::Gone,
+        _ => Existing::Changed,
+    }
 }
 
 /// writes `bytes` into the new file at `temporary`, flushes them to disk and moves the file to
@@ -388,7 +439,7 @@ pub(crate) mod tests {
     pub(crate) fn store(cache: &Cache, bytes: &[u8]) -> Stored {
         let mut object = cache.new_object().unwrap();
         object.write_all(bytes).unwrap();
-        object.seal().unwrap().publish(cache).unwrap()
+        object.seal(true).unwrap().publish(cache).unwrap()
     }
 
     #[test]
@@ -481,6 +532,123 @@ pub(crate) mod tests {
             cache.drop_object(&archive.digest).unwrap();
             assert_eq!(cache.find(&archive.digest, None), None);
         }
+    }
+
+    /// writes `bytes` over the object at `path`, as an edit through a hardlink someone made
+    /// writable does.
+    fn rewrite(path: &Path, bytes: &[u8]) {
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "the test damages an object on purpose"
+        )]
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn bytes_stored_again_replace_an_object_whose_size_changed() {
+        for (_dir, cache) in [cache(), fat()] {
+            let first = store(&cache, b"abc");
+            let object = cache.object_path(&first.digest);
+            rewrite(&object, b"abcX");
+            let again = store(&cache, b"abc");
+            assert_eq!(
+                String::from_utf8(fs::read(&object).unwrap()).unwrap(),
+                "abc"
+            );
+            assert!(again.new);
+            assert!(fs::metadata(&object).unwrap().permissions().readonly());
+            assert_eq!(
+                cache.changed().into_keys().collect::<Vec<_>>(),
+                [first.digest],
+                "projects linking to the changed bytes can learn it"
+            );
+        }
+    }
+
+    #[test]
+    fn bytes_stored_again_replace_an_object_whose_bytes_changed_in_place() {
+        for (_dir, cache) in [cache(), fat()] {
+            let first = store(&cache, b"abc");
+            let object = cache.object_path(&first.digest);
+            rewrite(&object, b"abX");
+            let again = store(&cache, b"abc");
+            assert_eq!(
+                String::from_utf8(fs::read(&object).unwrap()).unwrap(),
+                "abc"
+            );
+            assert!(again.new);
+            assert!(fs::metadata(&object).unwrap().permissions().readonly());
+            assert_eq!(
+                cache.changed().into_keys().collect::<Vec<_>>(),
+                [first.digest],
+                "projects linking to the changed bytes can learn it"
+            );
+        }
+    }
+
+    #[test]
+    fn an_object_found_in_place_is_kept_only_while_it_holds_these_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("object");
+        fs::write(&path, b"abc").unwrap();
+        let found = fs::metadata(&path);
+        let digest = crate::digest::sha256(b"abc");
+        let hashed = |result: io::Result<Sha256>| move || result;
+        let failed = |kind: io::ErrorKind| hashed(Err(io::Error::from(kind)));
+        assert!(matches!(
+            existing(&found, 3, hashed(Ok(digest)), &digest),
+            Existing::Keep
+        ));
+        assert!(matches!(
+            existing(
+                &found,
+                3,
+                hashed(Ok(crate::digest::sha256(b"abX"))),
+                &digest
+            ),
+            Existing::Changed
+        ));
+        assert!(matches!(
+            existing(&found, 4, hashed(Ok(digest)), &digest),
+            Existing::Changed
+        ));
+        assert!(
+            matches!(
+                existing(&found, 3, failed(io::ErrorKind::PermissionDenied), &digest),
+                Existing::Keep
+            ),
+            "bytes that cannot be read are no proof of change"
+        );
+        assert!(
+            matches!(
+                existing(&found, 3, failed(io::ErrorKind::NotFound), &digest),
+                Existing::Gone
+            ),
+            "another process took it away while it was hashed"
+        );
+        let missing = fs::metadata(dir.path().join("missing"));
+        assert!(matches!(
+            existing(&missing, 3, hashed(Ok(digest)), &digest),
+            Existing::Gone
+        ));
+    }
+
+    #[test]
+    fn bytes_are_stored_only_once_they_hold_their_name() {
+        let (_dir, cache) = cache();
+        let object = cache.object_path(&store(&cache, b"abc").digest);
+        rewrite(&object, b"abcX");
+        let held = hold(&object);
+        let mut again = cache.new_object().unwrap();
+        again.write_all(b"abc").unwrap();
+        let published = again.seal(true).unwrap().publish(&cache);
+        drop(held);
+        // root on unix removes the changed object anyway
+        let holds = fs::read(&object).unwrap() == b"abc";
+        assert_eq!(published.is_ok(), holds, "{published:?}");
     }
 
     #[test]

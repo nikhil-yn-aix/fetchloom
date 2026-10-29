@@ -151,10 +151,10 @@ impl Net {
         } else {
             None
         };
-        if self.offline {
+        if self.offline.enabled() {
             return known
                 .map(|record| fetched(record, Origin::Cache))
-                .ok_or_else(|| failure::offline(&fetch.url));
+                .ok_or_else(|| failure::offline(&fetch.url, self.offline));
         }
         self.typed
             .check(&fetch.from)
@@ -367,21 +367,26 @@ impl Net {
             }
             return Err(failure::refusal(from, status, &head));
         }
+        let validators = headers::validators(&head);
         let offset = match status {
             StatusCode::NOT_MODIFIED if earlier.is_none() && known.is_some() => {
                 return Ok(Answer::NotModified);
             }
             StatusCode::OK => 0,
+            // a server that ignores If-Range sends the rest of whatever version it holds now
             StatusCode::PARTIAL_CONTENT => match (&earlier, headers::range_start(&head)) {
-                (Some((received, _)), Some(start)) if start == *received => *received,
+                (Some((received, recorded)), Some(start))
+                    if start == *received && !headers::changed(recorded, &validators) =>
+                {
+                    *received
+                }
                 _ => return Ok(Answer::StartOver),
             },
             StatusCode::RANGE_NOT_SATISFIABLE if earlier.is_some() => return Ok(Answer::StartOver),
             status => return Err(failure::refusal(from, status, &head)),
         };
         let total = headers::total_length(&head, status);
-        let name = headers::file_name(&head);
-        let validators = headers::validators(&head);
+        let name = server_name(&head)?;
         let body = Body {
             offset,
             total,
@@ -573,6 +578,25 @@ impl Net {
     }
 }
 
+fn server_name(head: &header::HeaderMap) -> Result<Option<String>, Failure> {
+    let name = headers::file_name(head);
+    if let Some(given) = name.as_deref()
+        && given.contains(crate::name::is_bidi_control)
+    {
+        return Err(Failure::Final(
+            Error::new(
+                Kind::SourceInvalid,
+                format!(
+                    "the server supplied a file name with a bidi control character: \"{}\"",
+                    given.escape_debug()
+                ),
+            )
+            .help("ask the file's publisher to remove the control character from its name"),
+        ));
+    }
+    Ok(name)
+}
+
 /// whether an answer is a page in place of the file: HTML that names no file to save, sent as a
 /// success or as a refusal that asking again would not change.
 fn is_page(status: StatusCode, head: &header::HeaderMap) -> bool {
@@ -585,13 +609,14 @@ fn is_page(status: StatusCode, head: &header::HeaderMap) -> bool {
 
 /// checks a finished download against what was expected of it.
 fn verify(url: &Url, expect: &Expect, stored: &Stored) -> Result<(), Error> {
+    let shown = super::Shown(url);
     if let Some(size) = expect.size
         && size != stored.size
     {
         return Err(Error::new(
             Kind::IntegrityMismatch,
             format!(
-                "{} sent {} for {url}, where {} were expected",
+                "{} sent {} for {shown}, where {} were expected",
                 host(url),
                 units::size(stored.size),
                 units::size(size)
@@ -606,7 +631,7 @@ fn verify(url: &Url, expect: &Expect, stored: &Stored) -> Result<(), Error> {
     {
         return Err(Error::new(
             Kind::IntegrityMismatch,
-            format!("{} sent other bytes than expected for {url}", host(url)),
+            format!("{} sent other bytes than expected for {shown}", host(url)),
         )
         .detail(format!(
             "expected sha256 {}, got {}",
@@ -620,7 +645,7 @@ fn verify(url: &Url, expect: &Expect, stored: &Stored) -> Result<(), Error> {
         return Err(Error::new(
             Kind::IntegrityMismatch,
             format!(
-                "{} sent bytes whose MD5 is not the one it states for {url}",
+                "{} sent bytes whose MD5 is not the one it states for {shown}",
                 host(url)
             ),
         )

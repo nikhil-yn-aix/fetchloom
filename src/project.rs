@@ -215,10 +215,35 @@ impl Project {
     /// the .fetchloom folder, which tells git to ignore it the first time it is made.
     fn inner(&self) -> Result<PathBuf, Error> {
         let folder = self.root.join(FOLDER);
-        if !folder.is_dir() {
-            fs::create_dir_all(&folder).map_err(|err| {
-                Error::io(format_args!("could not create {}", folder.display()), &err)
-            })?;
+        let created = match fs::create_dir(&folder) {
+            Ok(()) => true,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(err) => {
+                return Err(Error::io(
+                    format_args!("could not create {}", folder.display()),
+                    &err,
+                ));
+            }
+        };
+        let found = fs::symlink_metadata(&folder)
+            .map_err(|err| Error::io(format_args!("could not read {}", folder.display()), &err))?
+            .file_type();
+        if found.is_symlink() || !found.is_dir() {
+            let what = if found.is_symlink() {
+                "a link"
+            } else {
+                "a file"
+            };
+            return Err(Error::new(
+                Kind::ProjectInvalid,
+                format!(
+                    "{} is {what}, and fetchloom needs a real folder for project metadata",
+                    folder.display()
+                ),
+            )
+            .help("replace .fetchloom with a real folder before running this command"));
+        }
+        if created {
             write_atomically(&folder.join(".gitignore"), b"*\n").map_err(|err| {
                 Error::io(format_args!("could not write {}", folder.display()), &err)
             })?;
@@ -236,7 +261,9 @@ impl Project {
 
 /// replaces `path` in one step, so a reader sees the old file or the new one, never half.
 fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let folder = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let own = parent.join(FOLDER);
+    let folder = if own.is_dir() { own.as_path() } else { parent };
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let (temporary, file) = loop {
         let temporary = folder.join(format!(".{name}.{:08x}.tmp", fastrand::u32(..)));
@@ -305,6 +332,49 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn metadata_links_cannot_redirect_writes() {
+        let (_dir, project) = project(&[("data.toml", "")]);
+        // FAT32 and exFAT can make neither a hardlink nor a junction.
+        if fs::hard_link(project.manifest_path(), project.root.join("link-probe")).is_err() {
+            return;
+        }
+        let outside = tempfile::tempdir().unwrap();
+        let link = project.own_folder();
+        let output = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(outside.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let held = project.hold();
+        let written = project.write_state(&State::default());
+        assert!(held.is_err(), "linked .fetchloom accepted a project lock");
+        assert!(written.is_err(), "linked .fetchloom accepted project state");
+        for error in [held.err().unwrap(), written.unwrap_err()] {
+            assert_eq!(error.kind, Kind::ProjectInvalid);
+            assert!(
+                error.message.contains(&link.display().to_string()),
+                "{}",
+                error.message
+            );
+            assert!(error.message.contains("link"), "{}", error.message);
+            assert!(error.help.is_some());
+        }
+        assert_eq!(
+            fs::read_dir(outside.path()).unwrap().count(),
+            0,
+            "metadata writes escaped through .fetchloom"
+        );
+    }
+
     #[test]
     fn the_data_folder_is_made_and_never_a_file() {
         let (_dir, project) = project(&[("data.toml", ""), ("blocked", "a file")]);
@@ -331,6 +401,79 @@ mod tests {
             fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
             "target\n/data/\n"
         );
+    }
+
+    #[test]
+    fn interrupted_metadata_writes_leave_no_staging_file_in_the_root() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        const CHILD: &str = "FETCHLOOM_TEST_METADATA_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let project = Project {
+                root: PathBuf::from(root),
+            };
+            project.write("data.lock", &vec![b'x'; 64 << 20]).unwrap();
+            return;
+        }
+        let (_dir, project) = project(&[("data.lock", "old")]);
+        let own = project.inner().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "project::tests::interrupted_metadata_writes_leave_no_staging_file_in_the_root",
+            ])
+            .env(CHILD, &project.root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let staged_in = |folder: &Path| {
+            fs::read_dir(folder).unwrap().flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".data.lock.")
+            })
+        };
+        let started = Instant::now();
+        let staged = loop {
+            if staged_in(&project.root) || staged_in(&own) {
+                break true;
+            }
+            if child.try_wait().unwrap().is_some() || started.elapsed() > Duration::from_secs(30) {
+                break false;
+            }
+            std::thread::yield_now();
+        };
+        let _ = child.kill();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            staged,
+            "the write never started: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !staged_in(&project.root),
+            "an interrupted metadata write left a temporary in the project root"
+        );
+        let contents = fs::read(project.root.join("data.lock")).unwrap();
+        assert!(
+            contents == b"old"
+                || (contents.len() == 64 << 20 && contents.iter().all(|byte| *byte == b'x'))
+        );
+    }
+
+    #[test]
+    fn a_lock_can_be_written_before_the_own_folder_exists() {
+        let (_dir, project) = project(&[]);
+        project.write("data.lock", b"standalone lock").unwrap();
+        assert_eq!(
+            fs::read(project.root.join("data.lock")).unwrap(),
+            b"standalone lock"
+        );
+        assert!(!project.own_folder().exists());
+        assert_eq!(fs::read_dir(&project.root).unwrap().count(), 1);
     }
 
     #[cfg(windows)]

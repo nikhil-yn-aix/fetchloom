@@ -445,11 +445,11 @@ mod tests {
     fn live_iris_resolves_to_a_version() {
         let work = Arc::new(Work::default());
         let options = Options {
-            offline: false,
+            offline: crate::net::Offline::No,
             jobs: 4,
             credentials: Vec::new(),
         };
-        let net = Net::new(options, work.clone(), Arc::default(), Arc::new(|_| {})).unwrap();
+        let net = Net::new(options, work.clone(), Arc::default(), Arc::new(|_| {}));
         let reference = Reference::parse("kaggle:uciml/iris").unwrap().reference;
         let listing = block_on(reference.resolve(&net)).unwrap();
         let Reference::Kaggle(pinned) = &listing.resolved else {

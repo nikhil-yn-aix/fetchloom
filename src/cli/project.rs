@@ -52,7 +52,7 @@ pub(super) async fn add(context: &Context, args: Add) -> Result<Report, Error> {
     if let Some(asked) = args.name.as_deref() {
         usable(asked, &manifest)?;
     }
-    let net = Arc::new(net(context, &manifest)?);
+    let net = Arc::new(net(context, &manifest));
     if let Reference::Url(url) = &parsed.reference {
         net.typed(url);
     }
@@ -80,7 +80,7 @@ pub(super) async fn add(context: &Context, args: Add) -> Result<Report, Error> {
     engine::filter(&parsed.reference.to_string(), &entry, &listing)?;
     let old = project.lock()?;
     if args.name.is_none()
-        && let Some(name) = present(&manifest, old.as_ref(), &reference, &listing)
+        && let Some(name) = present(&manifest, old.as_ref(), &entry, &listing)
     {
         let work = Loop::new(context, &project, net, cache);
         return again(&work, &manifest, old.as_ref(), &name, &entry, &listing).await;
@@ -123,13 +123,7 @@ pub(super) async fn add(context: &Context, args: Add) -> Result<Report, Error> {
             ),
         );
     }
-    let folder = plan::folder(&new_manifest, &name);
-    context
-        .output
-        .done(&format!("added {name}. its files are in {folder}"));
-    context
-        .output
-        .hint(&format!("scripts can find it with `fetchloom path {name}`"));
+    tell_added(&work, &new_manifest, &name)?;
     Ok(Report {
         project: project.root,
         datasets: vec![name],
@@ -156,18 +150,26 @@ fn restore(project: &Project, before: Option<&str>) {
 fn present(
     manifest: &Manifest,
     old: Option<&Lock>,
-    reference: &str,
+    wanted: &manifest::Entry,
     listing: &Listing,
 ) -> Option<String> {
     let resolved = listing.resolved.to_string();
     manifest
         .datasets
         .iter()
-        .find(|(name, entry)| {
-            entry.reference == reference
+        .filter(|(name, entry)| {
+            entry.reference == wanted.reference
                 || old
                     .and_then(|old| old.get(name))
                     .is_some_and(|locked| locked.resolved == resolved)
+        })
+        .min_by_key(|(_, entry)| {
+            (
+                entry.select != wanted.select
+                    || entry.exclude != wanted.exclude
+                    || entry.extract != wanted.extract,
+                entry.reference != wanted.reference,
+            )
         })
         .map(|(name, _)| name.clone())
 }
@@ -204,16 +206,45 @@ async fn again(
     }
     let (lock_changed, placement) =
         sync_all(work, manifest, old, &Upgrade::Nothing, false, None).await?;
-    work.context.output.done(&format!(
-        "{name} is already in data.toml. its files are in {}",
-        plan::folder(manifest, name)
-    ));
+    let contents = if has_files(work, manifest, name)? {
+        format!("its files are in {}", plan::folder(manifest, name))
+    } else {
+        "its archives contain no regular files".to_owned()
+    };
+    work.context
+        .output
+        .done(&format!("{name} is already in data.toml. {contents}"));
     Ok(Report {
         project: work.project.root.clone(),
         datasets: Vec::new(),
         lock_changed,
         placement: Some(placement),
     })
+}
+
+fn tell_added(work: &Loop<'_>, manifest: &Manifest, name: &str) -> Result<(), Error> {
+    if has_files(work, manifest, name)? {
+        let folder = plan::folder(manifest, name);
+        work.context
+            .output
+            .done(&format!("added {name}. its files are in {folder}"));
+        work.context
+            .output
+            .hint(&format!("scripts can find it with `fetchloom path {name}`"));
+    } else {
+        work.context.output.done(&format!(
+            "added {name}. its archives contain no regular files"
+        ));
+    }
+    Ok(())
+}
+
+fn has_files(work: &Loop<'_>, manifest: &Manifest, name: &str) -> Result<bool, Error> {
+    let lock = work.project.lock()?.unwrap_or_default();
+    Ok(plan::from_cache(manifest, &lock, &work.cache)?
+        .targets
+        .iter()
+        .any(|target| target.dataset == name))
 }
 
 pub(super) async fn remove(context: &Context, args: Remove) -> Result<Report, Error> {
@@ -254,7 +285,7 @@ pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, 
     let work = Loop::new(
         context,
         &project,
-        Arc::new(net(context, &manifest)?),
+        Arc::new(net(context, &manifest)),
         open_cache()?,
     );
     let (lock_changed, placement) = sync_all(
@@ -314,7 +345,7 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
     let work = Loop::new(
         context,
         &project,
-        Arc::new(net(context, &manifest)?),
+        Arc::new(net(context, &manifest)),
         open_cache()?,
     );
     let empty = Lock::default();
@@ -394,7 +425,7 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<PathBuf,
             let work = Loop::new(
                 context,
                 &project,
-                Arc::new(net(context, &manifest)?),
+                Arc::new(net(context, &manifest)),
                 open_cache()?,
             );
             sync_all(
@@ -408,13 +439,22 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<PathBuf,
             .await?;
         }
     }
+    let lock = project.lock()?.unwrap_or_default();
+    let targets = plan::from_cache(&manifest, &lock, &open_cache()?)?.targets;
+    if !targets.iter().any(|target| target.dataset == name) {
+        return Err(Error::new(
+            Kind::Usage,
+            format!("{name} has no regular files after extraction"),
+        )
+        .help(format!(
+            "set extract = false on {name} in data.toml, then run `fetchloom sync` to keep the packed archive"
+        )));
+    }
     let folder = plan::folder(&manifest, name);
     let relative = match file.filter(|file| !file.is_empty()) {
         None => folder,
         Some(file) => {
-            let lock = project.lock()?.unwrap_or_default();
             let wanted = format!("{folder}/{file}");
-            let targets = plan::from_cache(&manifest, &lock, &open_cache()?)?.targets;
             if !targets.iter().any(|target| {
                 target.path == wanted || target.path.starts_with(&format!("{wanted}/"))
             }) {
@@ -479,7 +519,8 @@ fn ready(project: &Project, manifest: &Manifest, name: &str) -> Result<bool, Err
     }
     let survey = Survey::read(project, &manifest.data_dir);
     let cache = open_cache()?;
-    let elsewhere = survey.edited_elsewhere(&cache);
+    // a file a mark puts in doubt waits for a sync, which hashes it once and records it
+    let doubted = survey.doubted(&cache);
     let planned = plan::from_cache(manifest, &lock, &cache)?;
     if planned.unknown.iter().any(|(dataset, _)| *dataset == name) {
         return Ok(false);
@@ -489,7 +530,7 @@ fn ready(project: &Project, manifest: &Manifest, name: &str) -> Result<bool, Err
         .iter()
         .filter(|target| target.dataset == name)
         .all(|target| {
-            !elsewhere.contains(&target.path)
+            !doubted.contains(&target.path)
                 && survey.state.files.get(&target.path).is_some_and(|placed| {
                     placed.sha256 == target.sha256
                         && survey.disk.get(&target.path) == Some(&placed.look)
@@ -509,7 +550,7 @@ async fn sync_all(
     given: Option<(String, Listing)>,
 ) -> Result<(bool, Placement), Error> {
     let mut survey = Survey::read(work.project, &manifest.data_dir);
-    survey.look_again(&work.project.root, &work.cache, force);
+    survey.look_again(&work.project.root, &work.cache, force)?;
     disk::audit(work.project, &survey, &work.cache)?;
     let empty = Lock::default();
     let lock = work
@@ -713,13 +754,13 @@ fn units_datasets(count: usize) -> String {
 }
 
 /// the network, trusting every host data.toml names, since a person wrote them.
-fn net(context: &Context, manifest: &Manifest) -> Result<Net, Error> {
-    let net = context.net()?;
+fn net(context: &Context, manifest: &Manifest) -> Net {
+    let net = context.net();
     net.trust(manifest.datasets.values().filter_map(|entry| {
         Reference::parse(&entry.reference)
             .ok()?
             .reference
             .written_host()
     }));
-    Ok(net)
+    net
 }

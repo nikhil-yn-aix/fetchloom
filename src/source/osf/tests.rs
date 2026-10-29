@@ -199,15 +199,14 @@ fn live_osf() {
     let work = Arc::new(crate::work::Work::default());
     let net = crate::net::Net::new(
         crate::net::Options {
-            offline: false,
+            offline: crate::net::Offline::No,
             jobs: 4,
             credentials: Vec::new(),
         },
         work.clone(),
         Arc::default(),
         Arc::new(|_| {}),
-    )
-    .unwrap();
+    );
     let start = Instant::now();
     let reference = Reference::parse("osf:ezcuj").unwrap().reference;
     let listing = block_on(reference.resolve(&net)).unwrap();

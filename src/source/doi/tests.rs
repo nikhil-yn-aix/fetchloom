@@ -209,15 +209,14 @@ fn live_doi() {
     let work = Arc::new(crate::work::Work::default());
     let net = crate::net::Net::new(
         crate::net::Options {
-            offline: false,
+            offline: crate::net::Offline::No,
             jobs: 4,
             credentials: Vec::new(),
         },
         work.clone(),
         Arc::default(),
         Arc::new(|_| {}),
-    )
-    .unwrap();
+    );
     for (doi, target, requests) in [
         (DOI, "zenodo:3608990", 2),
         ("10.6084/m9.figshare.34744689.v1", "figshare:34744689@1", 2),
