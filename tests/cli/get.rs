@@ -1,12 +1,12 @@
 //! `fetchloom get`: one link into one folder, through the cache.
 
 use std::fs;
-use std::process::{Output, Stdio};
-use std::time::Duration;
+use std::process::{Child, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::support::{Part, Result, Sandbox, Server, file, reply, text};
+use crate::support::{Part, Result, Sandbox, Server, file, link_folder, reply, text};
 
 const IRIS: &[u8] =
     b"sepal_length,sepal_width,petal_length,petal_width,species\n5.1,3.5,1.4,0.2,setosa\n";
@@ -26,7 +26,10 @@ fn a_link_lands_in_a_folder_named_after_its_file() -> Result {
     let folder = sandbox.work().join("iris");
     assert_eq!(text(&output.stdout)?, format!("{}\n", folder.display()));
     assert_eq!(fs::read(folder.join("iris.csv"))?, IRIS);
-    sandbox.filters().bind(|| insta::assert_snapshot!(stderr));
+    let name = sandbox.placed_story("a_link_lands_in_a_folder_named_after_its_file")?;
+    sandbox
+        .filters()
+        .bind(|| insta::assert_snapshot!(name, stderr));
     Ok(())
 }
 
@@ -46,18 +49,26 @@ fn json_describes_the_run_and_nothing_else() -> Result {
     // what differs between machines is checked here, so the snapshot holds what never does
     let folder = std::mem::replace(&mut document["result"]["folder"], "[folder]".into());
     assert_eq!(folder, sandbox.work().join("iris").display().to_string());
+    // the best the sandbox's drive makes: a reflink, a hardlink, or else a copy
+    let links = sandbox.links()?;
+    let (expected, counter) = if links.reflink {
+        ("reflink", "reflinks")
+    } else if links.hardlink {
+        ("hardlink", "hardlinks")
+    } else {
+        ("copy", "copies")
+    };
     let method = std::mem::replace(
         &mut document["result"]["files"][0]["method"],
-        "[link]".into(),
+        "[method]".into(),
     );
-    assert!(method == "reflink" || method == "hardlink", "{method}");
+    assert_eq!(method, expected);
     let work = &mut document["work"];
-    let links = work["reflinks"].as_u64().unwrap_or_default()
-        + work["hardlinks"].as_u64().unwrap_or_default();
-    assert_eq!(links, 1);
-    for key in ["reflinks", "hardlinks", "elapsed_ms"] {
+    for key in ["reflinks", "hardlinks", "copies"] {
+        assert_eq!(work[key], u64::from(key == counter), "{key}");
         work[key] = "[varies]".into();
     }
+    work["elapsed_ms"] = "[varies]".into();
     let pretty = serde_json::to_string_pretty(&document)?;
     sandbox.filters().bind(|| insta::assert_snapshot!(pretty));
     Ok(())
@@ -131,6 +142,70 @@ fn a_dropped_connection_resumes_where_it_stopped() -> Result {
 }
 
 #[test]
+fn a_killed_download_continues_with_a_range_from_its_last_second() -> Result {
+    let body: Vec<u8> = (0..1_048_576u32).flat_map(u32::to_le_bytes).collect();
+    let sandbox = Sandbox::new()?;
+    // the first answer trickles at 640 KiB a second, so the kill lands inside the body
+    let server = Server::slow_file("/big.bin", body.clone())?;
+    let mut child = sandbox
+        .command(&["--json", "get", &server.url])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let on_disk = part_reaches(&sandbox, 1024 * 1024, &mut child)?;
+    child.kill()?;
+    child.wait()?;
+    assert!(
+        on_disk >= 1024 * 1024,
+        "the first run ended before the kill"
+    );
+
+    let output = sandbox.run(&["--json", "get", &server.url])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+    let work = &json(&output)?["work"];
+    assert_eq!(work["resumes"], 1, "{work}");
+    let continued = body.len() as u64 - work["bytes_down"].as_u64().unwrap_or_default();
+    assert!(
+        continued > 0 && on_disk.saturating_sub(continued) <= 2 * 640 * 1024,
+        "{on_disk} bytes were on disk and the download continued from {continued}"
+    );
+    let asked = &server.requests()[1];
+    assert!(
+        asked.contains(&format!("range: bytes={continued}-")),
+        "{asked}"
+    );
+    assert!(asked.contains("if-range: \"v1\""), "{asked}");
+    assert_eq!(fs::read(sandbox.work().join("big").join("big.bin"))?, body);
+    Ok(())
+}
+
+/// waits until an unfinished download in the cache holds `size` bytes, or the run ends, and says
+/// how many it holds.
+fn part_reaches(sandbox: &Sandbox, size: u64, run: &mut Child) -> Result<u64> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut on_disk = 0;
+    while on_disk < size && run.try_wait()?.is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        // the size a folder listing shows lags behind a file another process still writes on
+        // windows, so each file is asked directly
+        on_disk = fs::read_dir(sandbox.cache().join("partial"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "part")
+            })
+            .filter_map(|path| fs::metadata(path).ok())
+            .map(|metadata| metadata.len())
+            .max()
+            .unwrap_or_default();
+    }
+    Ok(on_disk)
+}
+
+#[test]
 fn a_busy_server_is_tried_again() -> Result {
     let sandbox = Sandbox::new()?;
     let busy = reply(
@@ -142,7 +217,10 @@ fn a_busy_server_is_tried_again() -> Result {
     let output = sandbox.run(&["get", &server.url])?;
     let stderr = text(&output.stderr)?;
     assert_eq!(output.status.code(), Some(0), "{stderr}");
-    sandbox.filters().bind(|| insta::assert_snapshot!(stderr));
+    let name = sandbox.placed_story("a_busy_server_is_tried_again")?;
+    sandbox
+        .filters()
+        .bind(|| insta::assert_snapshot!(name, stderr));
     Ok(())
 }
 
@@ -237,7 +315,10 @@ fn a_changed_file_replaces_the_copy_fetched_before() -> Result {
         fs::read(sandbox.work().join("iris").join("iris.csv"))?,
         newer
     );
-    sandbox.filters().bind(|| insta::assert_snapshot!(stderr));
+    let name = sandbox.placed_story("a_changed_file_replaces_the_copy_fetched_before")?;
+    sandbox
+        .filters()
+        .bind(|| insta::assert_snapshot!(name, stderr));
     Ok(())
 }
 
@@ -296,7 +377,7 @@ fn the_server_can_name_the_file() -> Result {
 }
 
 #[test]
-fn a_synced_folder_gets_a_copy_and_says_why() -> Result {
+fn a_synced_folder_gets_a_reflink_or_a_copy() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
     let output = sandbox
@@ -305,7 +386,16 @@ fn a_synced_folder_gets_a_copy_and_says_why() -> Result {
         .output()?;
     let stderr = text(&output.stderr)?;
     assert_eq!(output.status.code(), Some(0), "{stderr}");
-    sandbox.filters().bind(|| insta::assert_snapshot!(stderr));
+    // sync clients keep a reflink like any file of its own but break a hardlink, so a filesystem
+    // without reflinks gets a copy, and the copy is explained
+    let name = if sandbox.links()?.reflink {
+        "a_synced_folder_gets_a_reflink"
+    } else {
+        "a_synced_folder_gets_a_copy_and_says_why"
+    };
+    sandbox
+        .filters()
+        .bind(|| insta::assert_snapshot!(name, stderr));
     Ok(())
 }
 
@@ -347,5 +437,42 @@ fn two_runs_of_one_link_download_it_once() -> Result {
         fs::read(sandbox.work().join("second").join("iris.csv"))?,
         IRIS
     );
+    Ok(())
+}
+
+#[test]
+fn a_large_unknown_size_needs_approval_before_reading_the_body() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(
+        "/large.bin",
+        vec![reply("200 OK", &[("Content-Length", "1073741825")], b"")],
+    )?;
+    let output = sandbox.run(&["--json", "get", &server.url])?;
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr)?);
+    let document = json(&output)?;
+    assert_eq!(document["errors"][0]["kind"], "unconfirmed");
+    assert_eq!(document["work"]["bytes_down"], 0);
+    assert_eq!(document["work"]["objects_written"], 0);
+    assert!(!sandbox.work().join("large").exists());
+    Ok(())
+}
+
+/// the folder you name for `get` may be a link to a folder elsewhere, as when a drive is mounted
+/// into a home folder.
+#[test]
+fn a_folder_named_through_a_link_gets_the_files_and_their_updates() -> Result {
+    let sandbox = Sandbox::new()?;
+    let newer = b"sepal_length,species\n5.1,setosa\n";
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(newer, "\"v2\"")])?;
+    let real = sandbox.folder("real")?;
+    if !link_folder(&real, &sandbox.work().join("linked")) {
+        return Ok(());
+    }
+    for (bytes, run) in [(IRIS, "first"), (newer, "second")] {
+        let output = sandbox.run(&["get", &server.url, "-o", "linked"])?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(0), "{run} run: {stderr}");
+        assert_eq!(fs::read(real.join("iris.csv"))?, bytes, "{run} run");
+    }
     Ok(())
 }

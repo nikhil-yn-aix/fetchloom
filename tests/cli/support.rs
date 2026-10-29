@@ -4,41 +4,112 @@
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// a working folder, a cache and a home of its own, so no test sees another's state or the
 /// machine's.
 pub(crate) struct Sandbox {
-    root: tempfile::TempDir,
+    /// the folder as fetchloom sees it. unix resolves links in a working folder, as getcwd does,
+    /// so a macos temporary folder under `/var` shows as `/private/var`.
+    root: PathBuf,
+    /// removes the folder when the sandbox goes.
+    _folder: tempfile::TempDir,
+}
+
+/// which links the sandbox's filesystem makes, so a test expects what fetchloom can do here
+/// rather than what one filesystem does.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Links {
+    pub(crate) reflink: bool,
+    pub(crate) hardlink: bool,
 }
 
 impl Sandbox {
     pub(crate) fn new() -> Result<Sandbox> {
-        let root = tempfile::tempdir()?;
-        for folder in ["work", "home"] {
-            std::fs::create_dir(root.path().join(folder))?;
+        let folder = tempfile::tempdir()?;
+        let root = if cfg!(unix) {
+            std::fs::canonicalize(folder.path())?
+        } else {
+            folder.path().to_path_buf()
+        };
+        for name in ["work", "home"] {
+            std::fs::create_dir(root.join(name))?;
         }
-        Ok(Sandbox { root })
+        Ok(Sandbox {
+            root,
+            _folder: folder,
+        })
     }
 
     pub(crate) fn work(&self) -> PathBuf {
-        self.root.path().join("work")
+        self.root.join("work")
     }
 
     pub(crate) fn cache(&self) -> PathBuf {
-        self.root.path().join("cache")
+        self.root.join("cache")
     }
 
     /// another folder in the sandbox, such as a second clone of a project.
     pub(crate) fn folder(&self, name: &str) -> Result<PathBuf> {
-        let path = self.root.path().join(name);
+        let path = self.root.join(name);
         std::fs::create_dir_all(&path)?;
         Ok(path)
+    }
+
+    /// tries each link fetchloom places with, between two files in the sandbox.
+    pub(crate) fn links(&self) -> Result<Links> {
+        let probe = self.folder(".links")?;
+        let original = probe.join("original");
+        std::fs::write(&original, b"links")?;
+        let links = Links {
+            reflink: reflink_copy::reflink(&original, probe.join("reflink")).is_ok(),
+            hardlink: std::fs::hard_link(&original, probe.join("hardlink")).is_ok(),
+        };
+        std::fs::remove_dir_all(&probe)?;
+        Ok(links)
+    }
+
+    /// `name` for a snapshot that says how files were placed, or its variant for a drive that
+    /// makes neither link, where every file is copied.
+    pub(crate) fn placed_story(&self, name: &str) -> Result<String> {
+        let links = self.links()?;
+        Ok(if links.reflink || links.hardlink {
+            name.to_owned()
+        } else {
+            format!("{name}_on_a_drive_without_links")
+        })
+    }
+
+    /// waits until a file written in the sandbox now carries a later time than `time`. a
+    /// filesystem stamps times in steps, two seconds on FAT32, so a file written right after
+    /// another can carry the same time.
+    pub(crate) fn wait_for_a_later_time(&self, time: SystemTime) -> Result {
+        let probe = self.root.join(".clock");
+        let started = Instant::now();
+        // the probe is written over in place with bytes. exFAT need only stamp a write that
+        // changes a file's bytes or length, and on windows a file made again under a name just
+        // deleted gets the old file's creation time back.
+        let passed = loop {
+            std::fs::write(&probe, b"tick")?;
+            if std::fs::metadata(&probe)?.modified()? > time {
+                break true;
+            }
+            if started.elapsed() > Duration::from_secs(10) {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        std::fs::remove_file(&probe)?;
+        if passed {
+            Ok(())
+        } else {
+            Err("the filesystem's clock never passed the time".into())
+        }
     }
 
     /// the command, run in `folder` instead of the work folder.
@@ -49,8 +120,15 @@ impl Sandbox {
     }
 
     pub(crate) fn command(&self, args: &[&str]) -> Command {
-        let home = self.root.path().join("home");
+        let home = self.root.join("home");
         let mut command = Command::new(env!("CARGO_BIN_EXE_fetchloom"));
+        // nothing from the machine running the tests may reach fetchloom: its own settings,
+        // proxies, colors, synced folders or any source's credentials
+        for (name, _) in std::env::vars_os() {
+            if leaks(&name.to_string_lossy()) {
+                command.env_remove(name);
+            }
+        }
         command
             .args(args)
             .current_dir(self.work())
@@ -60,25 +138,6 @@ impl Sandbox {
             .env("USERPROFILE", &home)
             .env("APPDATA", &home)
             .env("LOCALAPPDATA", &home);
-        let leaks = [
-            "NO_COLOR",
-            "CLICOLOR_FORCE",
-            "FETCHLOOM_OFFLINE",
-            "FETCHLOOM_LOG",
-            "FETCHLOOM_TRACE",
-            "OneDrive",
-            "OneDriveCommercial",
-            "OneDriveConsumer",
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-        ];
-        for name in leaks {
-            command.env_remove(name);
-        }
         command
     }
 
@@ -92,10 +151,7 @@ impl Sandbox {
     /// matches the other platforms.
     pub(crate) fn filters(&self) -> insta::Settings {
         let mut settings = insta::Settings::clone_current();
-        settings.add_filter(
-            &literal(&self.root.path().display().to_string()),
-            "[sandbox]",
-        );
+        settings.add_filter(&literal(&self.root.display().to_string()), "[sandbox]");
         settings.add_filter(r"\\", "/");
         settings.add_filter(r"127\.0\.0\.1:\d+", "127.0.0.1:[port]");
         settings.add_filter(r" · \d+(\.\d)? [KMGT]?i?B/s", "");
@@ -106,6 +162,55 @@ impl Sandbox {
 
 pub(crate) fn text(bytes: &[u8]) -> Result<String> {
     Ok(String::from_utf8(bytes.to_vec())?)
+}
+
+/// deletes the file at `path` as a person can: where the filesystem refuses to remove a read-only
+/// file, as FAT32 and exFAT do on windows, the flag is cleared first. elsewhere the flag is left
+/// alone, since a placed hardlink shares it with the cached object.
+pub(crate) fn delete(path: &Path) -> Result {
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            let mut permissions = std::fs::metadata(path)?.permissions();
+            #[expect(
+                clippy::permissions_set_readonly_false,
+                reason = "the file is deleted next"
+            )]
+            permissions.set_readonly(false);
+            std::fs::set_permissions(path, permissions)?;
+            Ok(std::fs::remove_file(path)?)
+        }
+        removed => Ok(removed?),
+    }
+}
+
+/// makes `link` name the folder `target` the way a user can without admin: a junction on
+/// windows, a symlink elsewhere. says whether the filesystem allowed it.
+pub(crate) fn link_folder(target: &Path, link: &Path) -> bool {
+    #[cfg(windows)]
+    let made = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .is_ok_and(|output| output.status.success());
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, link).is_ok();
+    made
+}
+
+/// whether a variable of the machine running the tests could change what fetchloom does.
+fn leaks(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name.starts_with("FETCHLOOM_")
+        || name.starts_with("ONEDRIVE")
+        || name.starts_with("KAGGLE_")
+        || name.starts_with("HF_")
+        || name.ends_with("_PROXY")
+        || name.ends_with("_TOKEN")
+        || matches!(
+            name.as_str(),
+            "NO_COLOR" | "CLICOLOR_FORCE" | "XDG_CACHE_HOME" | "XDG_CONFIG_HOME"
+        )
 }
 
 /// a regex that matches `text` exactly.
@@ -163,12 +268,125 @@ impl Server {
         Ok(Server { url, requests })
     }
 
+    /// serves `body` with a strong `ETag`: slowly on the first connection, then at full speed and
+    /// from the asked range on the second.
+    pub(crate) fn slow_file(path: &str, body: Vec<u8>) -> Result<Server> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}{path}", listener.local_addr()?);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            for slow in [true, false] {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let asked = read_head(&mut stream).to_ascii_lowercase();
+                let start = asked.lines().find_map(|line| {
+                    let start = line.strip_prefix("range: bytes=")?.strip_suffix('-')?;
+                    start.parse::<usize>().ok()
+                });
+                if let Ok(mut seen) = seen.lock() {
+                    seen.push(asked);
+                }
+                let rest = &body[start.unwrap_or_default()..];
+                let length = rest.len().to_string();
+                let mut headers = vec![("Content-Length", length.as_str()), ("ETag", "\"v1\"")];
+                let range =
+                    start.map(|start| format!("bytes {start}-{}/{}", body.len() - 1, body.len()));
+                let status = match &range {
+                    Some(range) => {
+                        headers.push(("Content-Range", range));
+                        "206 Partial Content"
+                    }
+                    None => "200 OK",
+                };
+                let _ = stream.write_all(&head(status, &headers));
+                for chunk in rest.chunks(64 * 1024) {
+                    if stream.write_all(chunk).is_err() {
+                        break;
+                    }
+                    if slow {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        });
+        Ok(Server { url, requests })
+    }
+
     /// the head of every request so far, lowercased.
     pub(crate) fn requests(&self) -> Vec<String> {
         self.requests
             .lock()
             .map(|requests| requests.clone())
             .unwrap_or_default()
+    }
+}
+
+/// a forward proxy on this machine. it tunnels `CONNECT` and passes a request in absolute form on
+/// to its server, and keeps the first line of each request, lowercased.
+pub(crate) struct Proxy {
+    pub(crate) url: String,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl Proxy {
+    pub(crate) fn start() -> Result<Proxy> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let seen = seen.clone();
+                std::thread::spawn(move || relay(client, &seen));
+            }
+        });
+        Ok(Proxy { url, asked })
+    }
+
+    /// the first line of every request so far.
+    pub(crate) fn asked(&self) -> Vec<String> {
+        self.asked
+            .lock()
+            .map(|asked| asked.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// passes one client's request on, then copies bytes both ways until a side hangs up.
+fn relay(mut client: TcpStream, seen: &Mutex<Vec<String>>) {
+    let head = read_head(&mut client);
+    let line = head.lines().next().unwrap_or_default().to_owned();
+    if let Ok(mut seen) = seen.lock() {
+        seen.push(line.to_ascii_lowercase());
+    }
+    let mut words = line.split(' ');
+    let (method, target) = (
+        words.next().unwrap_or_default(),
+        words.next().unwrap_or_default(),
+    );
+    let (authority, forwarded) = if method == "CONNECT" {
+        (target.to_owned(), None)
+    } else {
+        let rest = target.strip_prefix("http://").unwrap_or(target);
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        (
+            authority.to_owned(),
+            Some(head.replacen(target, &format!("/{path}"), 1)),
+        )
+    };
+    let Ok(mut server) = TcpStream::connect(&authority) else {
+        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+        return;
+    };
+    let _ = match forwarded {
+        Some(head) => server.write_all(head.as_bytes()),
+        None => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n"),
+    };
+    if let (Ok(mut from_client), Ok(mut to_server)) = (client.try_clone(), server.try_clone()) {
+        std::thread::spawn(move || std::io::copy(&mut from_client, &mut to_server));
+        let _ = std::io::copy(&mut server, &mut client);
     }
 }
 
@@ -187,14 +405,19 @@ fn read_head(stream: &mut TcpStream) -> String {
 /// a response: a status line, headers, then exactly `body`, even when it falls short of the
 /// length the headers promise.
 pub(crate) fn reply(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<Part> {
+    let mut bytes = head(status, headers);
+    bytes.extend_from_slice(body);
+    vec![Part::Bytes(bytes)]
+}
+
+/// a status line and headers, ready for a body.
+fn head(status: &str, headers: &[(&str, &str)]) -> Vec<u8> {
     let mut head = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
     for (name, value) in headers {
         let _ = write!(head, "{name}: {value}\r\n");
     }
     head.push_str("\r\n");
-    let mut bytes = head.into_bytes();
-    bytes.extend_from_slice(body);
-    vec![Part::Bytes(bytes)]
+    head.into_bytes()
 }
 
 /// a whole file with a strong `ETag`.

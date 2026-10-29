@@ -65,6 +65,7 @@ pub(crate) fn plan<'a>(
     lock: &'a Lock,
     members: &dyn Fn(&LockedFile) -> Option<Vec<Member>>,
 ) -> Result<Plan<'a>, Error> {
+    let span = tracing::debug_span!("plan", files = tracing::field::Empty).entered();
     let mut plan = Plan::default();
     let mut folders = Vec::new();
     for dataset in &lock.datasets {
@@ -84,6 +85,7 @@ pub(crate) fn plan<'a>(
     }
     overlapping(&folders)?;
     check(&plan.targets, Patterns::InDataToml)?;
+    span.record("files", plan.targets.len());
     Ok(plan)
 }
 
@@ -187,7 +189,7 @@ fn common_top(members: &[Member]) -> Option<&str> {
 
 /// how a case-insensitive disk sees a name.
 fn key(path: &str) -> String {
-    path.to_lowercase()
+    name::fold(path)
 }
 
 fn overlapping(folders: &[(String, &str)]) -> Result<(), Error> {
@@ -472,6 +474,14 @@ mod tests {
         assert!(
             targets(&one, &lock(&[("a", &["Readme.md", "README.md"])])).is_err(),
             "case-insensitive disks see one file"
+        );
+        assert!(
+            targets(&one, &lock(&[("a", &["\u{3c2}.txt", "\u{3c3}.txt"])])).is_err(),
+            "windows upcases both sigmas to one letter"
+        );
+        assert!(
+            targets(&one, &lock(&[("a", &["caf\u{e9}.csv", "cafe\u{301}.csv"])])).is_err(),
+            "macos sees one name in both unicode forms"
         );
         assert!(
             targets(&one, &lock(&[("a", &["x", "x/y"])])).is_err(),

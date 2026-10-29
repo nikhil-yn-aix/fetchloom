@@ -12,7 +12,7 @@ use url::Url;
 
 use super::failure::{self, Failure, Retry};
 use super::headers::{self, if_range};
-use super::{CONNECT, IDLE, Net, RESPONSE, host};
+use super::{IDLE, Net, host};
 use crate::cache::{Cache, Claim, Partial, PartialWriter, Stored, UrlRecord, Validators};
 use crate::digest::{Md5, Sha256};
 use crate::error::{Error, Kind};
@@ -27,8 +27,12 @@ const DIVERSIONS: u32 = 3;
 const LARGEST_PAGE: usize = 4 * 1024 * 1024;
 
 /// turns a page a server sent instead of the file, such as a confirmation form, into the URL that
-/// serves the file, or into an error saying why there is none, such as a download quota.
-pub(crate) type Divert = fn(&Url, &str) -> Result<Url, Error>;
+/// serves the file, or into an error saying why there is none, such as a download quota. it reads
+/// the page with the URL the page came from, after redirects, and its status.
+pub(crate) type Divert = fn(&Url, u16, &str) -> Result<Url, Error>;
+
+/// whether a forbidden XML answer names an expired source-issued download link.
+pub(crate) type Expired = fn(&str) -> bool;
 
 /// what a download must turn out to be, when something already says so.
 #[derive(Clone, Copy, Debug, Default)]
@@ -45,6 +49,7 @@ pub(crate) struct Fetch {
     /// where to ask first, when that differs from `url`.
     pub(crate) from: Url,
     pub(crate) divert: Option<Divert>,
+    pub(crate) expired: Option<Expired>,
     pub(crate) expect: Expect,
     /// ask the server whether the file changed since the last download, instead of trusting the
     /// cache. for links fetched outside a project, where nothing pins the bytes.
@@ -60,6 +65,7 @@ impl Fetch {
             from: url.clone(),
             url,
             divert: None,
+            expired: None,
             expect: Expect::default(),
             revalidate: false,
             unpack: false,
@@ -75,7 +81,6 @@ pub(crate) enum Event {
     Started {
         total: Option<u64>,
         resumed: u64,
-        name: Option<String>,
     },
     Bytes(u64),
 }
@@ -111,7 +116,8 @@ enum Answer {
         name: Option<String>,
         resumed: bool,
     },
-    /// the server will not continue the earlier download, so it starts over from the first byte.
+    /// the earlier download cannot be continued, by the server or from the bytes kept, so it
+    /// starts over from the first byte.
     StartOver,
     /// the server sent a page, and the page says where the file is.
     Divert(Url),
@@ -216,9 +222,7 @@ impl Net {
                     Err(err) => return Err(err),
                 },
                 Ok(Answer::StartOver) => {
-                    tracing::debug!(
-                        "the server will not continue the earlier download, starting over"
-                    );
+                    tracing::debug!("the earlier download cannot be continued, starting over");
                     partial.discard();
                 }
                 Ok(Answer::Divert(next)) => {
@@ -321,32 +325,48 @@ impl Net {
         let earlier = partial
             .resumable()
             .filter(|(_, validators)| pinned || if_range(validators).is_some());
-        let mut request = self.request(from);
-        if let Some((received, validators)) = &earlier {
-            request = request.header(header::RANGE, format!("bytes={received}-"));
-            if let Some(check) = if_range(validators) {
-                request = request.header(header::IF_RANGE, check);
+        let conditions = |mut request: reqwest::RequestBuilder| {
+            if let Some((received, validators)) = &earlier {
+                request = request.header(header::RANGE, format!("bytes={received}-"));
+                if let Some(check) = if_range(validators) {
+                    request = request.header(header::IF_RANGE, check);
+                }
+            } else if let Some(known) = known {
+                if let Some(etag) = &known.etag {
+                    request = request.header(header::IF_NONE_MATCH, etag);
+                }
+                if let Some(date) = &known.last_modified {
+                    request = request.header(header::IF_MODIFIED_SINCE, date);
+                }
             }
-        } else if let Some(known) = known {
-            if let Some(etag) = &known.etag {
-                request = request.header(header::IF_NONE_MATCH, etag);
-            }
-            if let Some(date) = &known.last_modified {
-                request = request.header(header::IF_MODIFIED_SINCE, date);
-            }
-        }
-        Work::add(&self.work.requests, 1);
-        let response = tokio::select! {
-            sent = tokio::time::timeout(CONNECT + RESPONSE, request.send()) => match sent {
-                Err(_) => return Err(failure::transient(format!("{} did not answer within {} s", host(from), (CONNECT + RESPONSE).as_secs()))),
-                Ok(Err(err)) => return Err(failure::classify(from, &err)),
-                Ok(Ok(response)) => response,
-            },
-            () = self.stop.asked() => return Err(Failure::Final(failure::interrupted(from))),
+            request
         };
+        Work::add(&self.work.requests, 1);
+        let response = self.send(from, conditions).await?;
         let status = response.status();
-        tracing::debug!(url = %from, status = status.as_u16(), from_byte = earlier.as_ref().map(|(received, _)| *received), "response");
+        tracing::debug!(url = %super::Shown(from), status = status.as_u16(), from_byte = earlier.as_ref().map(|(received, _)| *received), "response");
         let head = response.headers().clone();
+        if let Some(divert) = fetch.divert
+            && is_page(status, &head)
+        {
+            let url = response.url().clone();
+            let page = self.page(from, response).await?;
+            return divert(&url, status.as_u16(), &page)
+                .map(Answer::Divert)
+                .map_err(Failure::Final);
+        }
+        if let Some(expired) = fetch.expired
+            && status == StatusCode::FORBIDDEN
+            && headers::is_xml(&head)
+        {
+            if self.expired_link(from, response, expired).await? {
+                return Err(failure::transient(format!(
+                    "{} supplied an expired download link",
+                    host(from)
+                )));
+            }
+            return Err(failure::refusal(from, status, &head));
+        }
         let offset = match status {
             StatusCode::NOT_MODIFIED if earlier.is_none() && known.is_some() => {
                 return Ok(Answer::NotModified);
@@ -359,25 +379,8 @@ impl Net {
             StatusCode::RANGE_NOT_SATISFIABLE if earlier.is_some() => return Ok(Answer::StartOver),
             status => return Err(failure::refusal(from, status, &head)),
         };
-        if let Some(divert) = fetch.divert
-            && headers::is_html(&head)
-        {
-            let page = self.page(from, response).await?;
-            return divert(from, &page)
-                .map(Answer::Divert)
-                .map_err(Failure::Final);
-        }
         let total = headers::total_length(&head, status);
         let name = headers::file_name(&head);
-        on(Event::Started {
-            total,
-            resumed: offset,
-            name: name.clone(),
-        })
-        .map_err(Failure::Final)?;
-        if offset > 0 {
-            Work::add(&self.work.resumes, 1);
-        }
         let validators = headers::validators(&head);
         let body = Body {
             offset,
@@ -385,7 +388,18 @@ impl Net {
             validators: validators.clone(),
             md5: fetch.expect.md5.is_some(),
         };
-        let writer = self.stream(from, partial, response, body, on).await?;
+        let Some(writer) = open(partial, body).await? else {
+            return Ok(Answer::StartOver);
+        };
+        on(Event::Started {
+            total,
+            resumed: offset,
+        })
+        .map_err(Failure::Final)?;
+        if offset > 0 {
+            Work::add(&self.work.resumes, 1);
+        }
+        let writer = self.stream(from, writer, response, total, on).await?;
         let stored = tokio::task::spawn_blocking(move || writer.finish())
             .await
             .map_err(|err| Failure::Final(local(&io::Error::other(err))))?
@@ -402,21 +416,13 @@ impl Net {
     async fn stream(
         &self,
         url: &Url,
-        partial: &Partial,
+        mut writer: PartialWriter,
         mut response: reqwest::Response,
-        body: Body,
+        total: Option<u64>,
         on: Listener<'_>,
     ) -> Result<PartialWriter, Failure> {
-        let Body {
-            offset,
-            total,
-            validators,
-            md5,
-        } = body;
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<Bytes>(16);
-        let partial = partial.clone();
         let writing = tokio::task::spawn_blocking(move || -> io::Result<PartialWriter> {
-            let mut writer = partial.writer(offset, total, validators, md5)?;
             while let Some(chunk) = receiver.blocking_recv() {
                 writer.write_all(&chunk)?;
             }
@@ -473,6 +479,26 @@ impl Net {
             )));
         }
         Ok(writer)
+    }
+
+    async fn expired_link(
+        &self,
+        url: &Url,
+        response: reqwest::Response,
+        expired: Expired,
+    ) -> Result<bool, Failure> {
+        let page = tokio::select! {
+            page = self.page(url, response) => page,
+            () = self.stop.asked() => return Err(Failure::Final(failure::interrupted(url))),
+        };
+        match page {
+            Ok(text) => Ok(expired(&text)),
+            Err(Failure::Final(error)) if error.kind == Kind::Interrupted => {
+                Err(Failure::Final(error))
+            }
+            // without a readable expiry message, the original 403 remains an access refusal.
+            Err(_) => Ok(false),
+        }
     }
 
     /// reads a page a server sent instead of the file.
@@ -547,6 +573,16 @@ impl Net {
     }
 }
 
+/// whether an answer is a page in place of the file: HTML that names no file to save, sent as a
+/// success or as a refusal that asking again would not change.
+fn is_page(status: StatusCode, head: &header::HeaderMap) -> bool {
+    let settled = status == StatusCode::OK
+        || (status.is_client_error()
+            && !failure::is_transient(status)
+            && status != StatusCode::RANGE_NOT_SATISFIABLE);
+    settled && headers::is_html(head) && headers::file_name(head).is_none()
+}
+
 /// checks a finished download against what was expected of it.
 fn verify(url: &Url, expect: &Expect, stored: &Stored) -> Result<(), Error> {
     if let Some(size) = expect.size
@@ -563,19 +599,8 @@ fn verify(url: &Url, expect: &Expect, stored: &Stored) -> Result<(), Error> {
         )
         .detail(format!("expected {size} bytes, got {}", stored.size)));
     }
-    if let (Some(stated), Some(got)) = (expect.md5, stored.md5)
-        && stated != got
-    {
-        return Err(Error::new(
-            Kind::IntegrityMismatch,
-            format!(
-                "{} sent bytes whose MD5 is not the one it states for {url}",
-                host(url)
-            ),
-        )
-        .detail(format!("stated md5 {stated}, got {got}"))
-        .help("try again later. if it keeps happening, the copy on the server may be damaged"));
-    }
+    // a pinned SHA-256 decides first: bytes it rejects changed upstream, which the caller knows
+    // how to fix, while an MD5 alone that disagrees means the source contradicts itself
     if let Some(expected) = expect.sha256
         && expected != stored.digest
     {
@@ -588,6 +613,19 @@ fn verify(url: &Url, expect: &Expect, stored: &Stored) -> Result<(), Error> {
             expected.short(),
             stored.digest.short()
         )));
+    }
+    if let (Some(stated), Some(got)) = (expect.md5, stored.md5)
+        && stated != got
+    {
+        return Err(Error::new(
+            Kind::IntegrityMismatch,
+            format!(
+                "{} sent bytes whose MD5 is not the one it states for {url}",
+                host(url)
+            ),
+        )
+        .detail(format!("stated md5 {stated}, got {got}"))
+        .help("try again later. if it keeps happening, the copy on the server may be damaged"));
     }
     Ok(())
 }
@@ -615,10 +653,32 @@ fn fetched(record: UrlRecord, origin: Origin) -> Fetched {
 }
 
 fn local(err: &io::Error) -> Error {
-    Error::new(
-        Kind::LocalIo,
-        format!("could not write to the cache: {err}"),
-    )
+    Error::io("could not write to the cache", err)
+}
+
+/// opens the writing end of a download on a blocking thread, since continuing one hashes the
+/// bytes kept so far again. none when those bytes are not the ones recorded, so the download
+/// starts over.
+async fn open(partial: &Partial, body: Body) -> Result<Option<PartialWriter>, Failure> {
+    let Body {
+        offset,
+        total,
+        validators,
+        md5,
+    } = body;
+    let partial = partial.clone();
+    let opened =
+        tokio::task::spawn_blocking(move || partial.writer(offset, total, validators, md5))
+            .await
+            .map_err(|err| Failure::Final(local(&io::Error::other(err))))?;
+    match opened {
+        Ok(writer) => Ok(Some(writer)),
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            tracing::debug!(%err, "the earlier download cannot be continued");
+            Ok(None)
+        }
+        Err(err) => Err(Failure::Final(local(&err))),
+    }
 }
 
 /// tells a person who stopped, or whose network failed, that the bytes so far are not lost.
@@ -634,3 +694,6 @@ fn progress_kept(error: Error, partial: &Partial) -> Error {
         None => error,
     }
 }
+
+#[cfg(test)]
+mod tests;

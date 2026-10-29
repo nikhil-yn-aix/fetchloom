@@ -26,7 +26,6 @@ fn lists_original_bytes_and_nested_paths_in_one_request() {
         "dataverse:dataverse.harvard.edu/doi:10.7910/DVN/TJCLKP@5.0"
     );
     assert_eq!(listing.title.as_deref(), Some("Open Source at Harvard"));
-    assert_eq!(listing.version.as_deref(), Some("5.0"));
     assert_eq!(listing.license.as_deref(), Some("CC0-1.0"));
     assert_eq!(listing.doi.as_deref(), Some("10.7910/DVN/TJCLKP"));
     assert_eq!(
@@ -258,4 +257,28 @@ fn live_dataverse() {
         "dataverse:dataverse.harvard.edu/doi:10.7910/DVN/TJCLKP@5.0"
     );
     assert_eq!(work.counts().requests, 1);
+}
+
+#[test]
+fn a_dataset_without_file_metadata_is_not_empty() {
+    let body = changed(|value| {
+        value["data"]["latestVersion"]
+            .as_object_mut()
+            .unwrap()
+            .remove("files");
+    });
+    let recorded = Recorded::default().on(DATASET, 200, body);
+    let error = block_on(Dataset::parse(ID).unwrap().resolve(&recorded)).unwrap_err();
+    assert_eq!(error.kind, Kind::SourceInvalid);
+}
+
+#[test]
+fn access_errors_do_not_suggest_unscoped_credentials() {
+    for status in [401, 403] {
+        let recorded =
+            Recorded::default().on(DATASET, status, fixture_bytes("dataverse/refused.json"));
+        let error = block_on(Dataset::parse(ID).unwrap().resolve(&recorded)).unwrap_err();
+        assert_eq!(error.kind, Kind::AuthRequired);
+        assert!(error.help.unwrap().contains("public copy"));
+    }
 }

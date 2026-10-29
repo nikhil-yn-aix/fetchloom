@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 use super::failure::{self, Failure, Retry};
-use super::{CONNECT, IDLE, Net, RESPONSE, host};
+use super::{IDLE, Net, host};
 use crate::error::{Error, Kind};
 use crate::work::Work;
 
@@ -28,17 +28,12 @@ pub(crate) struct Response {
     pub(crate) status: u16,
     /// where the answer came from, after redirects.
     pub(crate) url: Url,
-    pub(crate) content_type: Option<String>,
     /// the `rel="next"` target of a `Link` header, for listings sent in pages.
     pub(crate) next: Option<Url>,
     pub(crate) body: Vec<u8>,
 }
 
 impl Response {
-    pub(crate) fn is_success(&self) -> bool {
-        (200..300).contains(&self.status)
-    }
-
     pub(crate) fn json<T: DeserializeOwned>(&self) -> Result<T, Error> {
         serde_json::from_slice(&self.body).map_err(|err| {
             Error::new(Kind::SourceInvalid, format!("{} sent an answer fetchloom could not read: {err}", host(&self.url)))
@@ -82,20 +77,16 @@ impl Api for Net {
 impl Net {
     async fn answer(&self, url: &Url) -> Result<Response, Failure> {
         Work::add(&self.work.requests, 1);
-        let request = self.request(url).header(
-            header::ACCEPT,
-            "application/json, text/html;q=0.9, */*;q=0.8",
-        );
-        let mut response = tokio::select! {
-            sent = tokio::time::timeout(CONNECT + RESPONSE, request.send()) => match sent {
-                Err(_) => return Err(failure::transient(format!("{} did not answer within {} s", host(url), (CONNECT + RESPONSE).as_secs()))),
-                Ok(Err(err)) => return Err(failure::classify(url, &err)),
-                Ok(Ok(response)) => response,
-            },
-            () = self.stop.asked() => return Err(Failure::Final(failure::interrupted(url))),
-        };
+        let mut response = self
+            .send(url, |request| {
+                request.header(
+                    header::ACCEPT,
+                    "application/json, text/html;q=0.9, */*;q=0.8",
+                )
+            })
+            .await?;
         let status = response.status();
-        tracing::debug!(%url, status = status.as_u16(), "answer");
+        tracing::debug!(url = %super::Shown(url), status = status.as_u16(), "answer");
         if failure::is_transient(status) {
             return Err(failure::refusal(url, status, response.headers()));
         }
@@ -106,7 +97,6 @@ impl Net {
                 .and_then(|value: &header::HeaderValue| value.to_str().ok())
                 .map(str::to_owned)
         };
-        let content_type = text(header::CONTENT_TYPE);
         let next = text(header::LINK)
             .and_then(|value| next_link(&value))
             .and_then(|link| response.url().join(&link).ok());
@@ -150,7 +140,6 @@ impl Net {
         Ok(Response {
             status: status.as_u16(),
             url: final_url,
-            content_type,
             next,
             body: body.to_vec(),
         })

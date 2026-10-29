@@ -1,6 +1,8 @@
 //! a dataset on its way into data.lock: resolved and filtered, with every hash no source states
 //! filled in from earlier locks or from the bytes themselves.
 
+use std::collections::HashSet;
+
 use super::super::fetch::Job;
 use crate::archive::{self, Packed};
 use crate::cache::Cache;
@@ -9,6 +11,7 @@ use crate::error::{Error, Kind};
 use crate::glob::Glob;
 use crate::name;
 use crate::net::{Expect, Fetch, Fetched};
+use crate::plan::Patterns;
 use crate::project::lock::{self, Locked, LockedFile};
 use crate::project::manifest::Entry;
 use crate::source::{self, Listing, Remote};
@@ -72,10 +75,21 @@ impl Draft {
                     Some(file) if remote.named_by_server => file.path.clone(),
                     _ => remote.path.clone(),
                 };
-                // the same bytes unpack to the same files, while the dataset still unpacks
+                // the same bytes unpack to the same files, while the dataset still unpacks and
+                // the name says archive. an upgrade pins what this machine's unpacking recorded
+                // for them instead, so a tree another version of fetchloom pinned can be
+                // replaced without downloading again
+                let unpacks = entry.extract && archive::by_name(&path) == Some(Packed::Archive);
                 let unpacks_to = earlier
-                    .filter(|file| entry.extract && known == Some((file.sha256, file.size)))
-                    .and_then(|file| file.unpacks_to);
+                    .filter(|file| unpacks && known == Some((file.sha256, file.size)))
+                    .and_then(|file| {
+                        let recorded = if upgrading {
+                            cache.unpacked_tree(&file.sha256)
+                        } else {
+                            None
+                        };
+                        recorded.or(file.unpacks_to)
+                    });
                 DraftFile {
                     remote,
                     path,
@@ -126,19 +140,18 @@ impl Draft {
                 }
                 Some(_) => continue,
             };
-            let (from, divert) = source::fetch_plan(&remote.url);
+
             let fetch = Fetch {
-                url: remote.url.clone(),
-                from,
-                divert,
                 expect,
                 revalidate: learn && remote.sha256.is_none() && remote.md5.is_none(),
                 unpack: self.unpacks(file),
+                ..source::fetch_plan(&remote.url)
             };
             let job = Job {
                 fetch,
                 label: format!("{}/{}", self.name, file.path),
                 dataset: Some(self.name.clone()),
+                again: None,
             };
             jobs.push((learn.then_some(index), job));
         }
@@ -255,6 +268,9 @@ fn carried<'a>(locked: &'a Locked, remote: &Remote) -> Option<&'a LockedFile> {
             && (remote.named_by_server || file.path == remote.path)
             && remote.size.is_none_or(|size| size == file.size)
             && remote.sha256.is_none_or(|sha256| sha256 == file.sha256)
+            && remote
+                .md5
+                .is_none_or(|md5| file.md5.is_none_or(|was| was == md5))
     })
 }
 
@@ -262,35 +278,133 @@ fn carried<'a>(locked: &'a Locked, remote: &Remote) -> Option<&'a LockedFile> {
 /// mistake worth stopping for, with real paths to compare against.
 pub(super) fn filter(name: &str, entry: &Entry, listing: &Listing) -> Result<Vec<Remote>, Error> {
     for glob in &entry.select {
-        if !listing.files.iter().any(|file| glob.matches(&file.path)) {
+        if !listing.paths().any(|path| glob.matches(path)) {
             return Err(unmatched(name, entry, glob, listing));
         }
+    }
+    let selected = |path: &str| {
+        (entry.select.is_empty() || entry.select.iter().any(|glob| glob.matches(path)))
+            && !entry.exclude.iter().any(|glob| glob.matches(path))
+    };
+    let unavailable: Vec<_> = listing
+        .unavailable
+        .iter()
+        .filter(|item| selected(&item.path))
+        .collect();
+    if !unavailable.is_empty() {
+        let has_files = listing.files.iter().any(|file| selected(&file.path));
+        return Err(unavailable_selection(name, &unavailable, has_files));
     }
     let kept: Vec<Remote> = listing
         .files
         .iter()
-        .filter(|file| {
-            entry.select.is_empty() || entry.select.iter().any(|glob| glob.matches(&file.path))
-        })
-        .filter(|file| !entry.exclude.iter().any(|glob| glob.matches(&file.path)))
+        .filter(|file| selected(&file.path))
         .cloned()
         .collect();
     if kept.is_empty() {
         let mut error = Error::new(
-            Kind::ProjectInvalid,
+            kind(entry),
             format!("select and exclude leave no file of {name}"),
         );
         if let Some(line) = entry.lines.get("exclude") {
             error = error.detail(line.clone());
         }
-        return Err(error.help("loosen the patterns in data.toml"));
+        return Err(error.help(match written(entry) {
+            Patterns::InDataToml => "loosen the patterns in data.toml",
+            Patterns::OnCommandLine => "loosen the patterns given to --select and --exclude",
+        }));
     }
     Ok(kept)
 }
 
+fn unavailable_selection(
+    name: &str,
+    entries: &[&crate::source::Unavailable],
+    has_files: bool,
+) -> Error {
+    let mut error = Error::new(
+        Kind::SourceInvalid,
+        format!(
+            "{name} has {} that fetchloom cannot download",
+            units::count(entries.len() as u64, "selected entry", "selected entries")
+        ),
+    );
+    for entry in entries {
+        error = error.detail(entry.path.clone());
+    }
+    let mut reasons = HashSet::new();
+    for entry in entries {
+        if reasons.insert(entry.reason.as_str()) {
+            error = error.detail(entry.reason.clone());
+        }
+    }
+    let flags = if entries.len() <= 5 {
+        entries
+            .iter()
+            .map(|entry| exclusion_flag(&entry.path))
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        "an --exclude for each entry above".to_owned()
+    };
+    let purpose = if has_files {
+        "to fetch the other files"
+    } else {
+        "to leave the selected entries out"
+    };
+    let copy = if entries.len() == 1 {
+        "it as a file"
+    } else {
+        "them as files"
+    };
+    error.help(format!(
+        "add {flags} {purpose}, or ask the owner to add {copy} such as pdf or csv"
+    ))
+}
+
+fn exclusion_flag(path: &str) -> String {
+    let mut pattern = String::new();
+    for character in path.chars() {
+        match character {
+            '[' => pattern.push_str("[[]"),
+            '*' => pattern.push_str("[*]"),
+            '?' => pattern.push_str("[?]"),
+            other => pattern.push(other),
+        }
+    }
+    let quoted = if pattern.contains(['\'', '"', '$', '\u{60}']) {
+        if cfg!(windows) {
+            format!("'{}'", pattern.replace('\'', "''"))
+        } else {
+            format!("'{}'", pattern.replace('\'', "'\"'\"'"))
+        }
+    } else {
+        format!("\"{pattern}\"")
+    };
+    format!("--exclude {quoted}")
+}
+
+/// where an entry's patterns were written. `add` and `get` clear the lines of an entry they make
+/// from the command line, since no line of data.toml is to blame for it.
+fn written(entry: &Entry) -> Patterns {
+    if entry.lines.is_empty() {
+        Patterns::OnCommandLine
+    } else {
+        Patterns::InDataToml
+    }
+}
+
+/// a pattern that keeps no file is a mistake on the command line, or in data.toml.
+fn kind(entry: &Entry) -> Kind {
+    match written(entry) {
+        Patterns::OnCommandLine => Kind::Usage,
+        Patterns::InDataToml => Kind::ProjectInvalid,
+    }
+}
+
 fn unmatched(name: &str, entry: &Entry, glob: &Glob, listing: &Listing) -> Error {
     let mut error = Error::new(
-        Kind::ProjectInvalid,
+        kind(entry),
         format!(
             "the pattern \"{}\" matched no file in {name}",
             glob.as_str()
@@ -302,18 +416,23 @@ fn unmatched(name: &str, entry: &Entry, glob: &Glob, listing: &Listing) -> Error
     let deeper = Glob::new(&format!("**/{}", glob.as_str()))
         .ok()
         .filter(|deeper| {
-            glob.is_top_level_only() && listing.files.iter().any(|file| deeper.matches(&file.path))
+            glob.is_top_level_only() && listing.paths().any(|path| deeper.matches(path))
         });
     let example = match &deeper {
-        Some(deeper) => listing.files.iter().find(|file| deeper.matches(&file.path)),
-        None => listing.files.first(),
+        Some(deeper) => listing.paths().find(|path| deeper.matches(path)),
+        None => listing.paths().next(),
     };
     if let Some(example) = example {
-        let considered = units::count(listing.files.len() as u64, "file was", "files were");
-        error = error.detail(format!(
-            "{considered} considered, for example {}",
-            example.path
-        ));
+        let considered = if listing.unavailable.is_empty() {
+            units::count(listing.files.len() as u64, "file was", "files were")
+        } else {
+            units::count(
+                (listing.files.len() + listing.unavailable.len()) as u64,
+                "entry was",
+                "entries were",
+            )
+        };
+        error = error.detail(format!("{considered} considered, for example {example}"));
     }
     match deeper {
         Some(deeper) => error.help(format!(
@@ -323,3 +442,224 @@ fn unmatched(name: &str, entry: &Entry, glob: &Glob, listing: &Listing) -> Error
         None => error.help("compare the pattern with the paths above"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use url::Url;
+
+    use super::*;
+    use crate::cache::Member;
+    use crate::cache::tests::store;
+    use crate::digest;
+    use crate::project::manifest::Manifest;
+    use crate::source::Reference;
+
+    #[test]
+    fn an_upgrade_takes_the_tree_this_machine_unpacked() {
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache::open(folder.path().join("cache")).unwrap();
+        let archive = store(&cache, b"the zip");
+        let inside = store(&cache, b"a,b\n");
+        let members = [Member {
+            path: "a.csv".to_owned(),
+            size: inside.size,
+            sha256: inside.digest,
+        }];
+        let recorded = cache.record_unpacked(&archive.digest, &members).unwrap();
+        let stale = digest::sha256(b"a tree another version of fetchloom made");
+        let url = Url::parse("https://example.org/set.zip").unwrap();
+        let manifest =
+            Manifest::parse("[datasets.set]\nref = \"https://example.org/set.zip\"\n").unwrap();
+        let listing = || Listing {
+            unavailable: Vec::new(),
+            resolved: Reference::Url(url.clone()),
+            title: None,
+            license: None,
+            doi: None,
+            files: vec![Remote {
+                path: "set.zip".to_owned(),
+                size: Some(archive.size),
+                sha256: Some(archive.digest),
+                md5: None,
+                url: url.clone(),
+                named_by_server: false,
+            }],
+        };
+        let locked = Locked {
+            name: "set".to_owned(),
+            reference: url.to_string(),
+            spec: String::new(),
+            resolved: url.to_string(),
+            title: None,
+            license: None,
+            doi: None,
+            timestamp: String::new(),
+            files: vec![LockedFile {
+                path: "set.zip".to_owned(),
+                size: archive.size,
+                sha256: archive.digest,
+                md5: None,
+                url: url.to_string(),
+                unpacks_to: Some(stale),
+            }],
+        };
+        let entry = &manifest.datasets["set"];
+        let kept = Draft::new("set", entry, listing(), Some(&locked), false, &cache).unwrap();
+        assert_eq!(
+            kept.files[0].unpacks_to,
+            Some(stale),
+            "a relock keeps the pin"
+        );
+        let upgraded = Draft::new("set", entry, listing(), Some(&locked), true, &cache).unwrap();
+        assert_eq!(
+            upgraded.files[0].unpacks_to,
+            Some(recorded),
+            "an upgrade pins what this fetchloom unpacks"
+        );
+    }
+
+    #[test]
+    fn a_file_whose_name_is_no_archive_never_unpacks() {
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache::open(folder.path().join("cache")).unwrap();
+        // the same bytes as a zip that was unpacked under another name
+        let bytes = store(&cache, b"zip bytes inside an npz");
+        let tree = cache.record_unpacked(&bytes.digest, &[]).unwrap();
+        let url = Url::parse("https://example.org/weights.npz").unwrap();
+        let manifest =
+            Manifest::parse("[datasets.w]\nref = \"https://example.org/weights.npz\"\n").unwrap();
+        let listing = || Listing {
+            unavailable: Vec::new(),
+            resolved: Reference::Url(url.clone()),
+            title: None,
+            license: None,
+            doi: None,
+            files: vec![Remote {
+                path: "weights.npz".to_owned(),
+                size: Some(bytes.size),
+                sha256: Some(bytes.digest),
+                md5: None,
+                url: url.clone(),
+                named_by_server: false,
+            }],
+        };
+        let locked = |unpacks_to| Locked {
+            name: "w".to_owned(),
+            reference: url.to_string(),
+            spec: String::new(),
+            resolved: url.to_string(),
+            title: None,
+            license: None,
+            doi: None,
+            timestamp: String::new(),
+            files: vec![LockedFile {
+                path: "weights.npz".to_owned(),
+                size: bytes.size,
+                sha256: bytes.digest,
+                md5: None,
+                url: url.to_string(),
+                unpacks_to,
+            }],
+        };
+        let entry = &manifest.datasets["w"];
+        for (upgrading, before) in [(true, None), (false, Some(tree)), (true, Some(tree))] {
+            let draft = Draft::new(
+                "w",
+                entry,
+                listing(),
+                Some(&locked(before)),
+                upgrading,
+                &cache,
+            )
+            .unwrap();
+            assert_eq!(draft.files[0].unpacks_to, None, "{upgrading} {before:?}");
+        }
+    }
+
+    #[test]
+    fn a_pin_is_not_carried_once_the_source_states_another_md5() {
+        let url = Url::parse("https://example.org/data.csv").unwrap();
+        let file = |md5: &str| LockedFile {
+            path: "data.csv".to_owned(),
+            size: 4,
+            sha256: digest::sha256(b"a,b\n"),
+            md5: crate::digest::Md5::from_hex(md5),
+            url: url.to_string(),
+            unpacks_to: None,
+        };
+        let locked = Locked {
+            name: "d".to_owned(),
+            reference: url.to_string(),
+            spec: String::new(),
+            resolved: url.to_string(),
+            title: None,
+            license: None,
+            doi: None,
+            timestamp: String::new(),
+            files: vec![file("900150983cd24fb0d6963f7d28e17f72")],
+        };
+        let remote = |md5: &str| Remote {
+            path: "data.csv".to_owned(),
+            size: Some(4),
+            sha256: None,
+            md5: crate::digest::Md5::from_hex(md5),
+            url: url.clone(),
+            named_by_server: false,
+        };
+        assert!(carried(&locked, &remote("900150983cd24fb0d6963f7d28e17f72")).is_some());
+        assert!(
+            carried(&locked, &remote("e80b5017098950fc58aad83c8c14978e")).is_none(),
+            "the bytes changed under the same link"
+        );
+    }
+
+    #[test]
+    fn an_unknown_drive_size_is_pinned_from_downloaded_bytes() {
+        use crate::source::recorded::{Recorded, block_on};
+
+        let url =
+            "https://drive.google.com/embeddedfolderview?id=1-Z2wzjaaqqB1lBiPXNGfgkICA2Pc9q_U";
+        let recorded = Recorded::default().fixture(url, "drive/folder-deep-1-1.html");
+        let reference = Reference::parse("drive:folders/1-Z2wzjaaqqB1lBiPXNGfgkICA2Pc9q_U")
+            .unwrap()
+            .reference;
+        let listing = block_on(reference.resolve(&recorded)).unwrap();
+        assert_eq!(listing.files[0].size, None);
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache::open(folder.path().join("cache")).unwrap();
+        let manifest = Manifest::parse(
+            "[datasets.sample]\nref = \"drive:folders/1-Z2wzjaaqqB1lBiPXNGfgkICA2Pc9q_U\"\n",
+        )
+        .unwrap();
+        let mut draft = Draft::new(
+            "sample",
+            &manifest.datasets["sample"],
+            listing,
+            None,
+            false,
+            &cache,
+        )
+        .unwrap();
+        let jobs = draft.jobs(&cache);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].1.fetch.expect.size, None);
+        let stored = store(&cache, b"data");
+        draft.learn(
+            0,
+            &Fetched {
+                digest: stored.digest,
+                size: stored.size,
+                name: Some("other.txt".to_owned()),
+                origin: crate::net::Origin::Network,
+            },
+        );
+        let locked = draft.finish("2026-10-29T00:00:00Z");
+        assert_eq!(locked.files.len(), 1);
+        assert_eq!(locked.files[0].path, "file.txt");
+        assert_eq!(locked.files[0].size, 4);
+        assert_eq!(locked.files[0].sha256, stored.digest);
+    }
+}
+
+#[cfg(test)]
+mod drive_docs_tests;

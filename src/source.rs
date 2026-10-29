@@ -24,7 +24,7 @@ use url::Url;
 use crate::digest::{Md5, Sha256};
 use crate::error::{Error, Kind};
 use crate::name;
-use crate::net::{self, Api, Credential, Divert, Response};
+use crate::net::{self, Api, Credential, Fetch, Response};
 
 /// the most files one dataset may list, so `data.lock` stays small and memory stays bounded.
 pub(crate) const MOST_FILES: usize = 100_000;
@@ -57,13 +57,30 @@ pub(crate) struct Parsed {
 /// what a source says a dataset holds, at one exact version.
 #[derive(Clone, Debug)]
 pub(crate) struct Listing {
-    /// the exact version, as a reference that keeps naming these same files.
+    /// the reference to resolve again, pinned to a version when the source provides one.
     pub(crate) resolved: Reference,
     pub(crate) title: Option<String>,
-    pub(crate) version: Option<String>,
     pub(crate) license: Option<String>,
     pub(crate) doi: Option<String>,
     pub(crate) files: Vec<Remote>,
+    pub(crate) unavailable: Vec<Unavailable>,
+}
+
+impl Listing {
+    /// the paths select and exclude can match, including entries without downloadable bytes.
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &str> {
+        self.files
+            .iter()
+            .map(|file| file.path.as_str())
+            .chain(self.unavailable.iter().map(|entry| entry.path.as_str()))
+    }
+}
+
+/// a listed entry that cannot be fetched, retained so selection can explicitly leave it out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Unavailable {
+    pub(crate) path: String,
+    pub(crate) reason: String,
 }
 
 /// one file a source lists.
@@ -74,8 +91,8 @@ pub(crate) struct Remote {
     pub(crate) size: Option<u64>,
     pub(crate) sha256: Option<Sha256>,
     pub(crate) md5: Option<Md5>,
-    /// a URL that keeps serving these bytes. `data.lock` records it, so it never carries a token
-    /// or a signature.
+    /// the link project commands write to data.lock. redirects and source credentials are not
+    /// part of that record.
     pub(crate) url: Url,
     /// the path is only a guess from the link, and the name the server sends replaces it.
     pub(crate) named_by_server: bool,
@@ -122,10 +139,35 @@ impl Reference {
         }
     }
 
+    /// the reference as messages and logs show it, a secret in a link masked.
+    pub(crate) fn shown(&self) -> String {
+        match self {
+            Reference::Url(url) => crate::net::Shown(url).to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    /// refuses a link that carries a value granting access, such as a token or the signature of
+    /// a presigned storage link: data.toml and data.lock would keep it, git would share it, and a
+    /// signature stops working within days anyway.
+    pub(crate) fn check_shareable(&self) -> Result<(), Error> {
+        let Reference::Url(url) = self else {
+            return Ok(());
+        };
+        match crate::net::secret(url) {
+            None => Ok(()),
+            Some(key) => Err(Error::new(
+                Kind::ReferenceInvalid,
+                format!("this link carries {key}, a secret that data.toml and data.lock would keep and share"),
+            )
+            .help("use a link that works without it, or download the file once with `fetchloom get`")),
+        }
+    }
+
     /// asks the source what the dataset holds: at the exact version this reference names, or at
     /// the newest one when it names none.
     pub(crate) async fn resolve(&self, api: &impl Api) -> Result<Listing, Error> {
-        let span = tracing::debug_span!("resolve", reference = %self);
+        let span = tracing::debug_span!("resolve", reference = %self.shown());
         let listing = async {
             match self {
                 Reference::Doi(doi) => {
@@ -178,9 +220,17 @@ impl fmt::Display for Reference {
     }
 }
 
-/// where to ask for a file's bytes, and how to read a page a host sends in their place.
-pub(crate) fn fetch_plan(url: &Url) -> (Url, Option<Divert>) {
-    drive::fetch_plan(url).unwrap_or_else(|| (url.clone(), None))
+/// a download request with the source's response handling.
+pub(crate) fn fetch_plan(url: &Url) -> Fetch {
+    let (from, divert) = drive::fetch_plan(url)
+        .or_else(|| dropbox::fetch_plan(url))
+        .unwrap_or_else(|| (url.clone(), None));
+    Fetch {
+        from,
+        divert,
+        expired: osf::expiry_check(url),
+        ..Fetch::new(url.clone())
+    }
 }
 
 /// every credential found where its source keeps it.
@@ -285,20 +335,12 @@ fn known_host(url: &Url) -> Option<&'static str> {
     })
 }
 
-/// the error for a source whose listing is not built yet.
-fn not_yet(source: &str) -> Error {
-    Error::new(
-        Kind::ReferenceInvalid,
-        format!("fetchloom cannot list {source} datasets yet"),
-    )
-}
-
 /// a plain link: one file, named by its last path segment until the server names it.
 fn single(url: &Url) -> Listing {
     Listing {
+        unavailable: Vec::new(),
         resolved: Reference::Url(url.clone()),
         title: None,
-        version: None,
         license: None,
         doi: None,
         files: vec![Remote {
@@ -315,25 +357,25 @@ fn single(url: &Url) -> Listing {
 /// a listing is hostile input: every path must stay inside the dataset, and no path may appear
 /// twice.
 fn check(reference: &Reference, listing: Listing) -> Result<Listing, Error> {
-    if listing.files.len() > MOST_FILES {
-        return Err(Error::new(Kind::SourceInvalid, format!("{reference} lists {} files, more than the {MOST_FILES} fetchloom handles in one dataset", listing.files.len()))
-            .help("add select patterns to data.toml to keep the files you need"));
+    let count = listing.files.len() + listing.unavailable.len();
+    if count > MOST_FILES {
+        return Err(Error::new(Kind::SourceInvalid, format!("{reference} lists {count} entries, more than the {MOST_FILES} fetchloom handles in one dataset"))
+            .help("ask the dataset's authors to pack its files into archives, or fetch the files you need by their own links"));
     }
-    let mut seen = HashSet::with_capacity(listing.files.len());
-    for file in &listing.files {
-        if let Some(reason) = name::escapes(&file.path) {
+    let mut seen = HashSet::with_capacity(count);
+    for path in listing.paths() {
+        if let Some(reason) = name::escapes(path) {
             return Err(Error::new(
                 Kind::SourceInvalid,
                 format!(
-                    "{reference} lists a file at \"{}\", which fetchloom refuses because {reason}",
-                    file.path
+                    "{reference} lists a file at \"{path}\", which fetchloom refuses because {reason}"
                 ),
             ));
         }
-        if !seen.insert(file.path.as_str()) {
+        if !seen.insert(path) {
             return Err(Error::new(
                 Kind::SourceInvalid,
-                format!("{reference} lists \"{}\" twice", file.path),
+                format!("{reference} lists \"{path}\" twice"),
             ));
         }
     }
@@ -487,6 +529,7 @@ mod tests {
     fn listings_cannot_escape_their_folder_or_repeat_a_path() {
         let url = Url::parse("https://example.org/x").unwrap();
         let listing = |paths: &[&str]| Listing {
+            unavailable: Vec::new(),
             files: paths
                 .iter()
                 .map(|path| Remote {
