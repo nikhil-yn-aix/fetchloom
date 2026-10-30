@@ -165,7 +165,6 @@ paths in this record retain their archive folders; placement may strip a shared 
 | platform | default root |
 |---|---|
 | linux | `$XDG_CACHE_HOME/fetchloom`, else `$HOME/.cache/fetchloom` |
-| macos | `$HOME/Library/Caches/fetchloom` |
 | windows | `%LOCALAPPDATA%\fetchloom` |
 
 nonempty `FETCHLOOM_CACHE` overrides the root and may be relative to the working directory after `-C`.
@@ -173,7 +172,6 @@ nonempty `FETCHLOOM_CACHE` overrides the root and may be relative to the working
 ```text
 <cache>/
   CACHEDIR.TAG
-  layout
   objects/<first 2 sha256 digits>/<remaining 62 digits>
   partial/<sha256 of URL>.part
   partial/<sha256 of URL>.json
@@ -183,12 +181,16 @@ nonempty `FETCHLOOM_CACHE` overrides the root and may be relative to the working
   unpacked/<archive sha256>
   projects/<sha256 of project root>.json
   changed/<object sha256>
+  tmp/<random>.stage/lock
+  tmp/<random>.stage/<random>.new
   tmp/
 ```
 
-`layout` is created with `1\n`. an existing value is not validated or migrated. `CACHEDIR.TAG` starts with `Signature: 8a477f597d28d172789f06886806bc55` to let backup tools skip the cache.
+`CACHEDIR.TAG` starts with `Signature: 8a477f597d28d172789f06886806bc55` to let backup tools skip the cache. existing `layout` files are left untouched. opening, verifying and collecting the cache ignore unknown top-level files.
 
-objects hold read-only payloads. `tmp/` holds new archive members, atomic record writes, private downloads when file locking is unavailable, and the empty files that test whether the volume can hardlink. these records are local cache indexes, not files to commit.
+objects hold read-only payloads. each archive stages its read-only `.new` members in a unique `.stage` folder under `tmp/`. its writer holds the empty `lock` file open with an exclusive OS lock through publication and cleanup. the next unpack or gc removes a staging folder as soon as it can take that lock. where locking fails, `unlocked` replaces `lock`, and cleanup waits until the folder and every file are older than 24 hours. the writer locks `lock.new` before renaming it to `lock`, so a folder without `lock` is still being set up and also waits for the age rule. random names use 16 hexadecimal digits. older loose `.new` files still use the age rule.
+
+`tmp/` also holds atomic record writes, private downloads when file locking is unavailable, and the empty files that test whether the volume can hardlink. these records are local cache indexes, not files to commit.
 
 ### URL and partial records
 
@@ -203,7 +205,7 @@ objects hold read-only payloads. `tmp/` holds new archive members, atomic record
 | `validators.etag` | `ETag` string, or null |
 | `validators.last_modified` | `Last-Modified` string, or null |
 
-partial JSON records have `url`, `received`, `sha256`, `length` and the same `validators` object. `received` is the checkpoint byte count; `sha256` hashes that prefix; `length` is the total file size stated by the response, or null. progress is saved about once a second while writing. resumption truncates bytes past the checkpoint and rehashes the prefix.
+partial JSON records have `url`, `received`, `sha256`, `length` and the same `validators` object. `received` is the checkpoint byte count; `sha256` hashes that prefix; `length` is the total file size stated by the response, or null. a split download adds `ranges`, the pieces finished past the prefix, each with `start`, `end` and the `sha256` of its bytes; the field is absent when there are none. progress is saved about once a second while writing. resumption rehashes the prefix, keeps the ranges whose bytes still hash to their record when the download may split again, and truncates or overwrites the rest.
 
 the `.lock` file coordinates writers; its contents are unused. gc removes an abandoned download's `.part` and `.json` but keeps its `.lock`, since a run waiting for that download may already have it open. without OS file locks, downloads use unique names under `tmp/` and cannot resume across runs.
 
@@ -212,23 +214,37 @@ the `.lock` file coordinates writers; its contents are unused. gc removes an aba
 - an MD5 mapping is `<sha256> <size>\n`, with a literal space and LF. it records a previously checked MD5, including when its object is no longer cached.
 - an unpack record uses the tree encoding above. its hash is checked against `data.lock` when one is supplied, and a sync writes only a tree that matches the lock's `unpacks_to`; a cache hit for the whole archive also requires every member object.
 - a project registration is JSON with one field, `root`, the project path. its filename hashes the path's OS-encoded bytes. registrations are written after successful project sync, including sync through `add` or `path`. `get` and standalone `lock` do not register.
-- a change mark is an empty file named by an object's SHA-256. it is written when fetchloom finds that object's bytes changed: in a project sync's hardlink audit, in the hash a marked or writable object gets before it is placed, in an archive that unpacked to another tree than data.lock pins, in `cache verify`, or when a new copy of an object meets an old one of another size. its modification time records when. gc removes the marks of objects no registered project needs. [placement](architecture.md#placing-files) explains what other projects do with a mark.
+- a change mark is an empty file named by an object's SHA-256. it is written when fetchloom finds that object's bytes changed: in a project sync's hardlink audit, in the hash a marked or writable object gets before it is placed, in an archive that unpacked to another tree than data.lock pins, in `cache verify`, or when a new copy of an object meets an old one of another size. its modification time records when. gc removes a mark only after its object is gone and no registered project needs it. [placement](architecture.md#placing-files) explains what other projects do with a mark.
 
 archive bytes may be deleted after successful unpacking when no registered project or current lock needs them packed. deletion failures or unreadable project locks leave them cached. members remain ordinary objects. [cache commands](cli.md#cache) explain retention and gc.
 
 ## the .fetchloom folder
 
-`.fetchloom` must be a real directory. a symlink or junction is refused before fetchloom writes its lock, state or ignore file.
+`.fetchloom` must be a real directory. a symlink or junction is refused before fetchloom writes its lock, owner, state or ignore file.
 
 | path | contents |
 |---|---|
 | `.fetchloom/.gitignore` | `*` and LF, written when the folder is created |
 | `.fetchloom/lock` | OS project lock; file contents are unused |
+| `.fetchloom/owner` | JSON identifying the modifying command, shared by windows and WSL |
 | `.fetchloom/state` | compact JSON describing tracked placements |
 | `.fetchloom/.<name>.<8 hex digits>.tmp` | metadata being written; a hard kill can leave this file behind |
 | `.fetchloom/.fetchloom-<16 hex digits>.probe` | an empty hidden file, there only while a removal tests whether the volume can hardlink |
 
 inside a git repository, `add` adds `/<data_dir>/` to the project's `.gitignore` if absent. `.fetchloom/` ignores itself separately.
+
+owner fields:
+
+| field | value |
+|---|---|
+| `os` | operating system name, such as `windows` or `linux` for WSL |
+| `pid` | process id on that operating system |
+| `started` | UTC time when the command claimed the project, in `YYYY-MM-DDTHH:MM:SSZ` form |
+| `command` | subcommand name, without arguments or credentials |
+
+fetchloom takes the OS lock, then reserves `owner` with an exclusive file creation. the reservation is empty until a complete JSON record replaces it through a temporary file and rename. dropping the command's guard removes `owner` before releasing the OS lock, including when the command returns an error.
+
+an existing owner is stale when its `os` matches this process and this process holds the OS lock, or when the file is empty and its modification time is more than ten seconds old. without a working OS lock, a same-os record is not stale. any other record, including nonempty invalid JSON, makes the command wait. the waiting message identifies the holder when readable and gives the exact `owner` path to delete if that process is gone. a record from another os is never reclaimed by its age or pid. delete it only after that process has ended.
 
 state fields:
 
@@ -243,6 +259,7 @@ state fields:
 | `files[path].look.modified` | modification time in nanoseconds since 1970; zero if unavailable, capped at the largest unsigned 64-bit integer |
 | `files[path].writable` | `true` when the file was placed or adopted writable |
 | `files[path].checked` | start of the scan used to place, adopt or vouch for the file, in nanoseconds since 1970; marks written during that run still put the file in doubt |
+| `synced` | absent until a `sync` records it. `manifest` and `lock` hold the SHA-256 of `data.toml` and `data.lock` as that sync left them, in hex, and `complete` is `true` when every file they ask for ended up in place; [the project loop](architecture.md#the-project-loop) uses it to skip planning |
 
 there is no inode or file-id field. missing, unreadable, malformed or unsupported-version state counts as empty. matching existing files can then be adopted into state and later removed as managed files. metadata comparisons do not prove content integrity.
 
@@ -257,6 +274,9 @@ there is no config file. [CLI options](cli.md#options) set per-run behavior.
 | `FETCHLOOM_CACHE` | nonempty cache root override |
 | `FETCHLOOM_OFFLINE` | exactly `1` enables offline mode; `--offline` also enables it. offline recovery hints name the flag, variable or both, whichever enabled it |
 | `FETCHLOOM_JOBS` | integer from 1 to 256; unset or empty means 8; surrounding whitespace is accepted |
+| `FETCHLOOM_RATE` | positive bytes per second, optionally with an uppercase binary suffix `K`, `M`, `G` or `T`; for example `500K` or `2.5M`; unset or empty means no cap |
+| `FETCHLOOM_THREADS` | integer from 1 to 256; unset or empty keeps the default worker counts; surrounding whitespace is accepted |
+| `FETCHLOOM_SPLIT` | exactly `1` lets files of at least 64 MiB split across streams; otherwise every file comes over one stream |
 | `FETCHLOOM_LOG` | tracing target filter, such as `fetchloom=debug`; overrides the `-vv` default filter |
 | `FETCHLOOM_TRACE` | nonempty path for a chrome trace; relative to the starting directory, before `-C` |
 | `NO_COLOR` | nonempty value disables automatic color |
@@ -268,9 +288,11 @@ there is no config file. [CLI options](cli.md#options) set per-run behavior.
 
 explicit `--color always` or `--color never` overrides color variables, not interactivity. in automatic mode the color order is `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR=0`, `TERM=dumb`, `CI`, then whether stderr is a terminal.
 
-an invalid jobs value fails a named command even when it does not download. welcome, bare-project status, help and version bypass that check. an invalid log filter falls back to `-vv`'s default, if requested. explicit logging can write stderr in quiet or JSON mode and disables progress bars.
+rate values accept surrounding whitespace and a decimal fraction with digits on both sides of the point. suffixes multiply by powers of 1024; fractions round down to whole bytes per second. the resulting rate must be from 1 to 18,446,744,073,709,551,615. signs, exponent notation, lowercase suffixes and suffixes such as `MB` are refused.
 
-synced-folder detection reads `OneDrive`, `OneDriveConsumer`, `OneDriveCommercial`, dropbox's `info.json` under `APPDATA`, `LOCALAPPDATA` or the home folder, and known icloud and macos `CloudStorage` locations. system proxy settings and proxy environment variables are read by the HTTP stack.
+invalid jobs and rate values fail a named command with kind `usage` and exit 2, even when it does not download. welcome, bare-project status, help and version bypass those checks. the thread setting is also checked for welcome and bare-project status, since the latter may hash files; help and version bypass it. an invalid thread value also fails with kind `usage` and exit 2. an invalid log filter falls back to `-vv`'s default, if requested. explicit logging can write stderr in quiet or JSON mode and disables progress bars.
+
+synced-folder detection reads `OneDrive`, `OneDriveConsumer`, `OneDriveCommercial`, dropbox's `info.json` under `APPDATA`, `LOCALAPPDATA` or the home folder, and the icloud drive folder on windows. system proxy settings and proxy environment variables are read by the HTTP stack.
 
 credentials are read from where each source already keeps them: `HF_TOKEN` or `~/.cache/huggingface/token`, `KAGGLE_API_TOKEN` or `~/.kaggle/access_token`, else `KAGGLE_USERNAME` and `KAGGLE_KEY` or `kaggle.json` in `KAGGLE_CONFIG_DIR` or `~/.kaggle`, `ZENODO_TOKEN`, `FIGSHARE_TOKEN`, `OSF_TOKEN`. a token never appears in `data.toml`, `data.lock`, logs or `--json` output.
 
@@ -278,7 +300,7 @@ credentials are read from where each source already keeps them: `HF_TOKEN` or `~
 
 ## the JSON document
 
-`--json` prints one document on stdout, including usage errors, welcome and version. `--help` still prints text. explicit debug logging may also write stderr. JSON mode never prompts; use `--yes` when approval is needed.
+`--json` prints one document on stdout, including usage errors, welcome and version. `--help` and `fetchloom help` still print text; an unknown help topic is a usage error with a null command. explicit debug logging may also write stderr. JSON mode never prompts; use `--yes` when approval is needed.
 
 | field | value |
 |---|---|
@@ -308,7 +330,7 @@ bare `fetchloom` inside a project reports command `status`. outside a project, a
 | `status` | `project`: absolute path; eight arrays below |
 | `cache` | `path`: configured cache root; `objects`: count; `bytes`: payload bytes; `needed`: cached payload bytes needed by registered locks; `projects`: root-path array |
 | `cache gc` | `objects`: deleted count; `bytes`: deleted object payload bytes; `leftovers`: deleted partial or temporary file count |
-| `cache verify` | `objects`: examined count; `bytes`: examined payload bytes; `changed`: hash array; `stuck`: hash array; `unreadable`: hash array |
+| `cache verify` | `objects`: examined count; `bytes`: examined payload bytes; `changed`: hash array; `stuck`: hashes whose change marks could not be written; `unreadable`: hash array |
 
 project `datasets` names what was added or removed, or existing datasets whose resolved reference or files changed during `lock`. ordinary `sync` and duplicate `add` return an empty array. `remove` always reports `lock_changed = true`, including when the removed dataset had no lock entry. `lock` has null placement. successful `lock --check` also has empty datasets and `lock_changed = false`.
 

@@ -86,7 +86,7 @@ zip 9.1.3, tar, flate2 with zlib-rs, liblzma, zstd and bzip2 supply readers. fet
 
 ## 21. test behavior without coverage quotas
 
-unit tests, CLI scenarios, snapshots and work counters check observable behavior. no coverage or mutation gate is configured. mutation and fuzz tooling remain work to add, rather than tests already running before releases.
+unit tests, CLI scenarios, snapshots and work counters check observable behavior. no coverage or mutation gate is configured, and mutation tooling remains work to add. five parsers have fuzz targets written as bolero tests inside their modules, so fuzzing needs no public API; `cargo test` runs them briefly, and [engineering](engineering.md#fuzzing) shows how to fuzz one with libfuzzer.
 
 ## 22. assert work counters
 
@@ -94,7 +94,7 @@ CLI tests assert requests, bytes and placements for selected scenarios. these ca
 
 ## 23. keep distribution work explicit
 
-source installation builds both executables with cargo. dist for standalone binaries and maturin for wheels are proposed release tools, not configured pipelines. installers, wheel tests, publishing and attestations remain [release work](plan.md#next).
+release.yml builds both executables with cargo, as a source install does, and maturin's bin bindings wrap the same binaries in wheels, so `pip install` needs no rust toolchain. the installers are two short scripts that check `SHA256SUMS`; dist is not used. PyPI uploads stay manual until trusted publishing is set up. [releases](engineering.md#releases) lists the steps.
 
 ## 24. no telemetry
 

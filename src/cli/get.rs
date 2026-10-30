@@ -4,6 +4,7 @@
 
 mod folder;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -121,6 +122,7 @@ pub(super) async fn run(context: &Context, args: Get) -> Result<Report, Error> {
     unpacking::drop_archives(&cache, &unpacked, None);
     let folder = std::path::absolute(&folder).unwrap_or(folder);
     context.output.answer(&folder.display().to_string());
+    tell_next(context, &args);
     let origins: HashMap<&str, Origin> = locked
         .iter()
         .zip(&fetched)
@@ -203,8 +205,7 @@ fn known(
 }
 
 /// hashes the cached objects in doubt that this run would take for `files`, and those an archive
-/// among them unpacked to, before anything downloads, so one whose bytes changed is removed and
-/// downloads again.
+/// among them unpacked to, before anything downloads, so changed bytes are marked for replacement.
 fn vet(cache: &Cache, files: &[Remote], names: &[String], extract: bool) -> Result<(), Error> {
     let marks = cache.changed();
     for (remote, name) in files.iter().zip(names) {
@@ -289,6 +290,39 @@ fn planned<'a>(cache: &Cache, files: &'a [LockedFile]) -> Result<Plan<'a>, Error
     }
     plan::check(&planned.targets, Patterns::OnCommandLine)?;
     Ok(planned)
+}
+
+/// the step after a download for a person at a terminal: pinning the same link in a project.
+fn tell_next(context: &Context, args: &Get) {
+    if let Some(command) = pin_command(args) {
+        context.output.next(&format!(
+            "to pin this dataset in a project, run `{command}` there"
+        ));
+    }
+}
+
+fn pin_command(args: &Get) -> Option<String> {
+    // add refuses links holding secrets, and no hint may repeat them.
+    let Cow::Borrowed(link) = net::mask_query(args.link.trim()) else {
+        return None;
+    };
+    let mut parts = vec![
+        "fetchloom add".to_owned(),
+        super::shell_word(link).into_owned(),
+    ];
+    for (flag, patterns) in [
+        ("--select", &args.filter.select),
+        ("--exclude", &args.filter.exclude),
+    ] {
+        for pattern in patterns {
+            parts.push(flag.to_owned());
+            parts.push(super::shell_word(pattern).into_owned());
+        }
+    }
+    if args.no_extract {
+        parts.push("--no-extract".to_owned());
+    }
+    Some(parts.join(" "))
 }
 
 /// the files `--select` and `--exclude` keep, or the one file a pasted link names.
@@ -418,3 +452,30 @@ fn tell_fetched(
 
 #[cfg(test)]
 mod drive_docs_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::args::Filter;
+
+    #[test]
+    fn the_pin_hint_keeps_filters_and_extraction_settings() {
+        let mut args = Get {
+            link: "https://example.org/data.zip".to_owned(),
+            output: Some(PathBuf::from("chosen")),
+            filter: Filter {
+                select: vec!["*.zip".to_owned(), "*.csv".to_owned()],
+                exclude: vec!["old/*".to_owned()],
+            },
+            no_extract: true,
+        };
+        assert_eq!(
+            pin_command(&args).as_deref(),
+            Some(
+                "fetchloom add https://example.org/data.zip --select \"*.zip\" --select \"*.csv\" --exclude \"old/*\" --no-extract"
+            )
+        );
+        args.link = "https://example.org/data.zip?token=secret".to_owned();
+        assert_eq!(pin_command(&args), None);
+    }
+}

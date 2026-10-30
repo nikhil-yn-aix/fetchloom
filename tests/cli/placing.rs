@@ -5,21 +5,302 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::support::{Part, Result, Sandbox, Server, delete, file, reply, text};
+use crate::support::{Part, Result, Sandbox, Server, delete, edit, file, reply, text};
 
 const V1: &[u8] = b"sepal_length,species\n5.1,setosa\n";
 const V2: &[u8] = b"sepal_length,species\n9.9,new\n";
 
-/// writes over a placed file as a user would, clearing its read-only flag first.
-fn edit(path: &Path, bytes: &[u8]) -> Result {
-    let mut permissions = fs::metadata(path)?.permissions();
-    #[expect(
-        clippy::permissions_set_readonly_false,
-        reason = "the test edits a placed file as a user would"
-    )]
-    permissions.set_readonly(false);
-    fs::set_permissions(path, permissions)?;
-    fs::write(path, bytes)?;
+fn names_alias(sandbox: &Sandbox, original: &str, other: &str) -> Result<bool> {
+    let probe = sandbox.folder(".names")?;
+    fs::write(probe.join(original), b"names")?;
+    let aliases = probe.join(other).try_exists()?;
+    fs::remove_dir_all(probe)?;
+    Ok(aliases)
+}
+
+fn copy_iris(sandbox: &Sandbox, server: &Server) -> Result {
+    fs::write(
+        sandbox.work().join("data.toml"),
+        format!("[datasets.iris]\nref = \"{}\"\ncopy = true\n", server.url),
+    )?;
+    let output = sandbox.run(&["sync"])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    Ok(())
+}
+
+fn clean_alias(sandbox: &Sandbox, server: &Server) -> Result {
+    let status = sandbox.run(&["status"])?;
+    let stderr = text(&status.stderr)?;
+    assert_eq!(status.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("everything matches data.lock"), "{stderr}");
+    for args in [
+        &["--json", "sync", "--offline"][..],
+        &["--json", "sync", "--offline", "--force"][..],
+    ] {
+        let output = sandbox.run(args)?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+        let document: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        let placement = &document["result"]["placement"];
+        assert_eq!(placement["unchanged"], 1, "{document}");
+        for count in ["placed", "replaced", "removed"] {
+            assert_eq!(placement[count], 0, "{document}");
+        }
+        assert_eq!(placement["kept"], serde_json::json!([]), "{document}");
+    }
+    assert_eq!(server.requests().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn case_alias() -> Result {
+    let sandbox = Sandbox::new()?;
+    if !names_alias(&sandbox, "iris.csv", "Iris.csv")? {
+        return Ok(());
+    }
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    copy_iris(&sandbox, &server)?;
+    let folder = sandbox.work().join("data").join("iris");
+    fs::rename(folder.join("iris.csv"), folder.join("Iris.csv"))?;
+
+    clean_alias(&sandbox, &server)?;
+    assert_eq!(fs::read(folder.join("Iris.csv"))?, V1);
+    let state_path = sandbox.work().join(".fetchloom").join("state");
+    let state: serde_json::Value = serde_json::from_slice(&fs::read(state_path)?)?;
+    assert!(state["files"]["data/iris/iris.csv"].is_object());
+    Ok(())
+}
+
+#[test]
+fn force_alias() -> Result {
+    let sandbox = Sandbox::new()?;
+    if !names_alias(&sandbox, "iris.csv", "Iris.csv")? {
+        return Ok(());
+    }
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    copy_iris(&sandbox, &server)?;
+    let folder = sandbox.work().join("data").join("iris");
+    let renamed = folder.join("Iris.csv");
+    fs::rename(folder.join("iris.csv"), &renamed)?;
+    fs::write(&renamed, V2)?;
+
+    let output = sandbox.run(&["sync", "--offline", "--force"])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    assert_eq!(fs::read(&renamed)?, V1);
+    clean_alias(&sandbox, &server)
+}
+
+#[test]
+fn unicode_alias() -> Result {
+    let sandbox = Sandbox::new()?;
+    let original = "caf\u{e9}.csv";
+    let other = "cafe\u{301}.csv";
+    if !names_alias(&sandbox, original, other)? {
+        return Ok(());
+    }
+    let server = Server::start("/files/caf%C3%A9.csv", vec![file(V1, "\"v1\"")])?;
+    copy_iris(&sandbox, &server)?;
+    let folder = sandbox.work().join("data").join("iris");
+    fs::rename(folder.join(original), folder.join(other))?;
+
+    clean_alias(&sandbox, &server)?;
+    let lock = sandbox.work().join("data.lock");
+    fs::write(&lock, fs::read_to_string(&lock)?.replace(original, other))?;
+    clean_alias(&sandbox, &server)
+}
+
+#[test]
+fn data_dir_alias() -> Result {
+    let sandbox = Sandbox::new()?;
+    if !names_alias(&sandbox, "data", "Data")? {
+        return Ok(());
+    }
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    copy_iris(&sandbox, &server)?;
+    fs::rename(sandbox.work().join("data"), sandbox.work().join("Data"))?;
+    clean_alias(&sandbox, &server)?;
+    let manifest = sandbox.work().join("data.toml");
+    fs::write(
+        &manifest,
+        format!(
+            "[project]\ndata_dir = \"Data\"\n\n{}",
+            fs::read_to_string(&manifest)?
+        ),
+    )?;
+
+    clean_alias(&sandbox, &server)?;
+    let state_path = sandbox.work().join(".fetchloom").join("state");
+    let state: serde_json::Value = serde_json::from_slice(&fs::read(state_path)?)?;
+    assert!(state["files"]["Data/iris/iris.csv"].is_object());
+    assert!(state["files"]["data/iris/iris.csv"].is_null());
+    Ok(())
+}
+
+#[test]
+fn locked_alias() -> Result {
+    let sandbox = Sandbox::new()?;
+    if !names_alias(&sandbox, "iris.csv", "Iris.csv")? {
+        return Ok(());
+    }
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    copy_iris(&sandbox, &server)?;
+    let lock = sandbox.work().join("data.lock");
+    fs::write(
+        &lock,
+        fs::read_to_string(&lock)?.replace("path = \"iris.csv\"", "path = \"Iris.csv\""),
+    )?;
+
+    clean_alias(&sandbox, &server)?;
+    let state_path = sandbox.work().join(".fetchloom").join("state");
+    let state: serde_json::Value = serde_json::from_slice(&fs::read(state_path)?)?;
+    assert!(state["files"]["data/iris/Iris.csv"].is_object());
+    assert!(state["files"]["data/iris/iris.csv"].is_null());
+    Ok(())
+}
+
+#[test]
+fn alias_removal() -> Result {
+    let sandbox = Sandbox::new()?;
+    if !names_alias(&sandbox, "iris.csv", "Iris.csv")? {
+        return Ok(());
+    }
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    copy_iris(&sandbox, &server)?;
+    let folder = sandbox.work().join("data").join("iris");
+    fs::rename(folder.join("iris.csv"), folder.join("Iris.csv"))?;
+    let manifest = sandbox.work().join("data.toml");
+    fs::write(
+        &manifest,
+        format!(
+            "[project]\ndata_dir = \"Data\"\n\n{}",
+            fs::read_to_string(&manifest)?
+        ),
+    )?;
+
+    let output = sandbox.run(&["remove", "iris"])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    assert!(!folder.join("Iris.csv").try_exists()?);
+    assert_eq!(server.requests().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn distinct_names() -> Result {
+    for (original, other, url) in [
+        ("iris.csv", "Iris.csv", "/files/iris.csv"),
+        ("caf\u{e9}.csv", "cafe\u{301}.csv", "/files/caf%C3%A9.csv"),
+    ] {
+        let sandbox = Sandbox::new()?;
+        if names_alias(&sandbox, original, other)? {
+            continue;
+        }
+        let server = Server::start(url, vec![file(V1, "\"v1\"")])?;
+        copy_iris(&sandbox, &server)?;
+        let folder = sandbox.work().join("data").join("iris");
+        fs::rename(folder.join(original), folder.join(other))?;
+
+        let status = sandbox.run(&["--json", "status"])?;
+        assert_eq!(status.status.code(), Some(0), "{}", text(&status.stderr)?);
+        let document: serde_json::Value = serde_json::from_slice(&status.stdout)?;
+        assert_eq!(
+            document["result"]["missing"],
+            serde_json::json!([format!("data/iris/{original}")])
+        );
+        assert_eq!(
+            document["result"]["extra"],
+            serde_json::json!([format!("data/iris/{other}")])
+        );
+        let output = sandbox.run(&["sync", "--offline", "--force"])?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+        assert_eq!(fs::read(folder.join(original))?, V1);
+        assert_eq!(fs::read(folder.join(other))?, V1);
+        let status: serde_json::Value =
+            serde_json::from_slice(&sandbox.run(&["--json", "status"])?.stdout)?;
+        assert_eq!(status["result"]["missing"], serde_json::json!([]));
+        assert_eq!(
+            status["result"]["extra"],
+            serde_json::json!([format!("data/iris/{other}")])
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn distinct_inodes_do_not_alias() -> Result {
+    let sandbox = Sandbox::new()?;
+    if names_alias(&sandbox, "data", "Data")? {
+        return Ok(());
+    }
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    copy_iris(&sandbox, &server)?;
+    let original = sandbox.work().join("data").join("iris").join("iris.csv");
+    let folder = sandbox.work().join("Data").join("iris");
+    fs::create_dir_all(&folder)?;
+    let other = folder.join("iris.csv");
+    let mut edited = V1.to_vec();
+    edited[0] = b'S';
+    fs::write(&other, edited)?;
+    let modified = fs::metadata(&original)?.modified()?;
+    set_time(&other, modified)?;
+    assert_eq!(fs::metadata(&other)?.modified()?, modified);
+    set_time(
+        &sandbox.work().join(".fetchloom").join("state"),
+        modified + Duration::from_secs(10),
+    )?;
+    let manifest = sandbox.work().join("data.toml");
+    fs::write(
+        &manifest,
+        format!(
+            "[project]\ndata_dir = \"Data\"\n\n{}",
+            fs::read_to_string(&manifest)?
+        ),
+    )?;
+
+    let status = sandbox.run(&["--json", "status"])?;
+    assert_eq!(status.status.code(), Some(0), "{}", text(&status.stderr)?);
+    let document: serde_json::Value = serde_json::from_slice(&status.stdout)?;
+    assert_eq!(
+        document["result"]["untracked"],
+        serde_json::json!(["Data/iris/iris.csv"])
+    );
+    assert_eq!(fs::read(original)?, V1);
+    Ok(())
+}
+
+#[test]
+fn ambiguous_aliases() -> Result {
+    let sandbox = Sandbox::new()?;
+    if names_alias(&sandbox, "data", "Data")? || !sandbox.links()?.hardlink {
+        return Ok(());
+    }
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    copy_iris(&sandbox, &server)?;
+    let original = sandbox.work().join("data").join("iris").join("iris.csv");
+    let folder = sandbox.work().join("Data").join("iris");
+    fs::create_dir_all(&folder)?;
+    fs::hard_link(&original, folder.join("iris.csv"))?;
+    fs::write(folder.join("Iris.csv"), V2)?;
+    let manifest = sandbox.work().join("data.toml");
+    fs::write(
+        &manifest,
+        format!(
+            "[project]\ndata_dir = \"Data\"\n\n{}",
+            fs::read_to_string(&manifest)?
+        ),
+    )?;
+
+    let status = sandbox.run(&["--json", "status"])?;
+    assert_eq!(status.status.code(), Some(0), "{}", text(&status.stderr)?);
+    let document: serde_json::Value = serde_json::from_slice(&status.stdout)?;
+    assert_eq!(
+        document["result"]["untracked"],
+        serde_json::json!(["Data/iris/iris.csv"])
+    );
+    assert_eq!(
+        document["result"]["extra"],
+        serde_json::json!(["Data/iris/Iris.csv"])
+    );
     Ok(())
 }
 
@@ -92,7 +373,7 @@ fn an_edit_a_coarse_clock_hides_is_found_by_hashing() -> Result {
 
     let status = text(&sandbox.run(&["status"])?.stderr)?;
     assert!(status.contains("Edited data/iris/iris.csv"), "{status}");
-    let kept = "data/iris/iris.csv was changed by hand, so it stays";
+    let kept = "data/iris/iris.csv has changed, so it stays";
     let path = text(&sandbox.run(&["path", "iris"])?.stderr)?;
     assert!(
         path.contains(kept),
@@ -110,6 +391,39 @@ fn an_edit_a_coarse_clock_hides_is_found_by_hashing() -> Result {
     let links = sandbox.links()?;
     let hardlinked = links.hardlink && !links.reflink;
     assert_eq!(server.requests().len(), if hardlinked { 2 } else { 1 });
+    Ok(())
+}
+
+/// a copy shares nothing with the cache, so no mark recalls an edit hidden by a coarse clock.
+/// a sync that keeps the edit and writes the state must still leave it for --force to undo.
+#[test]
+fn a_kept_edit_a_coarse_clock_hides_still_yields_to_force() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    fs::write(
+        sandbox.work().join("data.toml"),
+        format!("[datasets.iris]\nref = \"{}\"\ncopy = true\n", server.url),
+    )?;
+    let first = sandbox.run(&["sync"])?;
+    assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr)?);
+    let second = same_second(&sandbox.work())?;
+    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
+    let mut edited = V1.to_vec();
+    edited[0] = b'S';
+    edit(&placed, &edited)?;
+    set_time(&placed, second)?;
+
+    let kept = text(&sandbox.run(&["sync"])?.stderr)?;
+    assert!(
+        kept.contains("data/iris/iris.csv has changed, so it stays"),
+        "{kept}"
+    );
+    let status = text(&sandbox.run(&["status"])?.stderr)?;
+    assert!(status.contains("Edited data/iris/iris.csv"), "{status}");
+    let forced = sandbox.run(&["sync", "--force"])?;
+    assert_eq!(forced.status.code(), Some(0), "{}", text(&forced.stderr)?);
+    assert_eq!(fs::read(&placed)?, V1, "the locked bytes are back");
+    assert_eq!(server.requests().len(), 1, "the cache still holds iris");
     Ok(())
 }
 
@@ -167,7 +481,7 @@ fn removing_a_dataset_keeps_an_edit_a_coarse_clock_hides() -> Result {
     let stderr = text(&removed.stderr)?;
     assert_eq!(removed.status.code(), Some(0), "{stderr}");
     assert!(
-        stderr.contains("data/iris/iris.csv is no longer needed, but it was changed by hand"),
+        stderr.contains("data/iris/iris.csv is no longer needed, but it has changed"),
         "{stderr}"
     );
     assert_eq!(fs::read(&placed)?, edited);
@@ -224,11 +538,11 @@ fn files_edited_while_a_download_runs_are_kept() -> Result {
     assert_eq!(fs::read(&outdated)?, b"my notes on iris\n", "{stderr}");
     assert_eq!(fs::read(&unneeded)?, b"my notes on cows\n", "{stderr}");
     assert!(
-        stderr.contains("data/iris/iris.csv was changed by hand, so it stays"),
+        stderr.contains("data/iris/iris.csv has changed, so it stays"),
         "{stderr}"
     );
     assert!(
-        stderr.contains("data/cows/cows.csv is no longer needed, but it was changed by hand"),
+        stderr.contains("data/cows/cows.csv is no longer needed, but it has changed"),
         "{stderr}"
     );
     Ok(())
@@ -261,6 +575,74 @@ fn a_sync_with_nothing_to_do_writes_nothing() -> Result {
     );
     let events = fs::read_to_string(&trace)?;
     assert!(!events.contains("\"name\":\"hash_racy\""), "{events}");
+    assert!(!events.contains("\"name\":\"aliases\""), "{events}");
+    Ok(())
+}
+
+/// after a sync that left every file in place, a sync with data.toml and data.lock unchanged
+/// plans nothing while every file looks as placed. an edit still sends it the long way.
+#[test]
+fn a_settled_project_syncs_without_planning_and_still_finds_edits() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    let added = sandbox.run(&["add", &server.url])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    // the state the first sync writes must be newer than the file, even on a coarse clock
+    let state = sandbox.work().join(".fetchloom").join("state");
+    sandbox.wait_for_a_later_time(fs::metadata(&state)?.modified()?)?;
+    let traces = sandbox.folder("traces")?;
+    let sync = |name: &str| -> Result<(String, String)> {
+        let trace = traces.join(name);
+        let output = sandbox
+            .command(&["sync"])
+            .env("FETCHLOOM_TRACE", &trace)
+            .output()?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        Ok((stderr, fs::read_to_string(trace)?))
+    };
+    let plans = |events: &str| events.contains("\"name\":\"plan\"");
+
+    let (_, first) = sync("first.json")?;
+    assert!(plans(&first), "{first}");
+    let (said, second) = sync("second.json")?;
+    assert!(said.contains("nothing to do"), "{said}");
+    assert!(!plans(&second), "{second}");
+    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
+    edit(&placed, b"sepal_length,species\n5.1,setosa\nedited\n")?;
+    let (said, third) = sync("third.json")?;
+    assert!(
+        said.contains("data/iris/iris.csv has changed, so it stays"),
+        "{said}"
+    );
+    assert!(plans(&third), "{third}");
+    Ok(())
+}
+
+/// a sync that left a file out records data.toml and data.lock as unsettled, so the next one
+/// plans again and still tells about the file, though nothing it recorded changed.
+#[test]
+fn a_sync_that_left_a_file_out_is_never_taken_as_settled() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    let added = sandbox.run(&["add", &server.url])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let clone = sandbox.folder("clone")?;
+    for name in ["data.toml", "data.lock"] {
+        fs::copy(sandbox.work().join(name), clone.join(name))?;
+    }
+    let foreign = clone.join("data").join("iris");
+    fs::create_dir_all(&foreign)?;
+    fs::write(foreign.join("iris.csv"), V2)?;
+    let kept = "data/iris/iris.csv is not recorded by fetchloom and has different contents";
+
+    for _ in 0..2 {
+        let synced = sandbox.command_in(&clone, &["sync"]).output()?;
+        let stderr = text(&synced.stderr)?;
+        assert_eq!(synced.status.code(), Some(0), "{stderr}");
+        assert!(stderr.contains(kept), "{stderr}");
+    }
+    assert_eq!(fs::read(foreign.join("iris.csv"))?, V2);
     Ok(())
 }
 
@@ -473,7 +855,7 @@ fn the_first_sync_after_verify_puts_back_a_link_another_project_edited() -> Resu
         "{stderr}"
     );
     assert!(
-        stderr.contains("data/iris/iris.csv was changed through a link in another project"),
+        stderr.contains("data/iris/iris.csv is a linked file whose contents changed"),
         "{stderr}"
     );
     let edited = fs::read(sandbox.work().join("data").join("iris").join("iris.csv"))?;
@@ -534,7 +916,7 @@ fn a_marked_link_whose_size_and_time_stayed_is_put_back() -> Result {
         "{stderr}"
     );
     assert!(
-        stderr.contains("data/iris/iris.csv was changed through a link in another project"),
+        stderr.contains("data/iris/iris.csv is a linked file whose contents changed"),
         "{stderr}"
     );
     let after = sandbox.command_in(&other, &["status"]).output()?;
@@ -656,7 +1038,7 @@ fn read_only_files_of_a_dataset_that_asks_for_copies_need_a_sync() -> Result {
 }
 
 #[test]
-fn zero_byte_copies_are_reported_as_copies() -> Result {
+fn sync_reports_zero_byte_writable_copies_in_a_synced_folder() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start("/empty.csv", vec![file(b"", "\"empty\"")])?;
     fs::write(
@@ -670,7 +1052,7 @@ fn zero_byte_copies_are_reported_as_copies() -> Result {
     let stderr = text(&output.stderr)?;
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     if sandbox.links()?.reflink {
-        assert!(stderr.contains("linked, no extra disk"), "{stderr}");
+        assert!(stderr.contains("linked from the cache"), "{stderr}");
     } else {
         assert!(stderr.contains("1 file copied, 0 B"), "{stderr}");
         assert!(stderr.contains("1 copy"), "{stderr}");
@@ -724,8 +1106,7 @@ fn iris_object(sandbox: &Sandbox, project: &Path) -> Result<std::path::PathBuf> 
         .join(&digest[2..]))
 }
 
-/// marks `object` as changed, as `cache verify` does when it cannot remove an object whose bytes
-/// changed.
+/// marks `object` as changed, as `cache verify` does before a new copy replaces its bytes.
 fn mark(sandbox: &Sandbox, object: &Path) -> Result {
     let fan = object
         .parent()
@@ -790,7 +1171,7 @@ fn hold(path: &Path) -> Result<Option<Unwritable>> {
     Ok(Some(held))
 }
 
-/// a mark on an object still in the cache, as `cache verify` leaves one it could not remove, whose
+/// a mark on an object still in the cache, as `cache verify` leaves one awaiting repair, whose
 /// bytes changed while its size and time stayed. sync hashes the object before it places anything
 /// from it, so the project sharing the link gets the locked bytes from a new download instead of
 /// the changed object linked again.
@@ -867,12 +1248,15 @@ fn a_copy_is_never_made_from_a_marked_object() -> Result {
     Ok(())
 }
 
-/// a marked object another program holds open cannot be removed. sync stops with an error that
-/// names it, rather than placing its bytes again as if they were the locked ones.
+/// a marked object another program holds open cannot be replaced. sync names the refused object
+/// and leaves its old bytes in place.
 #[test]
-fn a_marked_object_that_cannot_be_removed_stops_sync() -> Result {
+fn a_marked_object_that_cannot_be_replaced_stops_sync() -> Result {
     let sandbox = Sandbox::new()?;
-    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    let server = Server::start(
+        "/files/iris.csv",
+        vec![file(V1, "\"v1\""), file(V1, "\"v1\"")],
+    )?;
     let Some(other) = shared_and_edited(&sandbox, &server)? else {
         return Ok(());
     };

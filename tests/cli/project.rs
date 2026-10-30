@@ -1,18 +1,11 @@
 //! the project loop: add, sync, lock, status, path and remove, against servers on this machine.
 
 use std::fs;
-use std::process::Output;
 
-use serde_json::Value;
-
-use crate::support::{Result, Sandbox, Server, delete, file, reply, text};
+use crate::support::{Result, Sandbox, Server, delete, edit, file, json, reply, text};
 
 const IRIS: &[u8] = b"sepal_length,species\n5.1,setosa\n";
 const PATH: &str = "/files/iris.csv";
-
-fn json(output: &Output) -> Result<Value> {
-    Ok(serde_json::from_slice(&output.stdout)?)
-}
 
 /// a project with iris added from `server`, whose first response serves it.
 fn added(sandbox: &Sandbox, server: &Server) -> Result {
@@ -59,6 +52,47 @@ fn add_pins_downloads_and_places_a_link() -> Result {
     Ok(())
 }
 
+/// after a change, a person at a terminal is told the usual next step. a pipe, `-q` and `--json`
+/// never are, so what scripts read stays the same.
+#[test]
+fn the_next_step_is_told_only_at_a_terminal() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
+    for args in [
+        &["add", server.url.as_str()][..],
+        &["lock"],
+        &["sync"],
+        &["remove", "iris"],
+        &["get", server.url.as_str()],
+    ] {
+        let output = sandbox.run(args)?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+        assert!(!stderr.contains("next:"), "{args:?}: {stderr}");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let sandbox = Sandbox::new()?;
+        let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
+        if let Some(screen) = sandbox.on_a_terminal(&["add", &server.url])? {
+            assert!(
+                screen.contains(
+                    "\n  next: commit data.toml and data.lock; anyone who clones runs `fetchloom sync`\n"
+                ),
+                "{screen}"
+            );
+            for args in [
+                &["-q", "remove", "iris"][..],
+                &["--json", "add", &server.url],
+            ] {
+                let screen = sandbox.on_a_terminal(args)?.unwrap_or_default();
+                assert!(!screen.contains("next:"), "{args:?}: {screen}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn adding_the_same_dataset_again_changes_nothing() -> Result {
     let sandbox = Sandbox::new()?;
@@ -99,7 +133,7 @@ fn a_second_sync_does_nothing_at_all() -> Result {
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(
         text(&output.stderr)?,
-        "✓ everything already matches data.lock. nothing to do\n"
+        "✓ all pinned files are in place. nothing to do\n"
     );
     let quiet = json(&sandbox.run(&["--json", "sync"])?)?;
     assert_eq!(quiet["work"]["requests"], 0);
@@ -165,7 +199,7 @@ fn hand_edits_survive_sync_until_forced() -> Result {
     let kept = sandbox.run(&["sync"])?;
     assert_eq!(kept.status.code(), Some(0));
     assert!(
-        text(&kept.stderr)?.contains("data/iris/iris.csv was changed by hand, so it stays"),
+        text(&kept.stderr)?.contains("data/iris/iris.csv has changed, so it stays"),
         "{}",
         text(&kept.stderr)?
     );
@@ -187,16 +221,9 @@ fn an_edit_to_a_placed_file_never_spreads_to_other_projects() -> Result {
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
     added(&sandbox, &server)?;
     let placed = sandbox.work().join("data").join("iris").join("iris.csv");
-    let mut permissions = fs::metadata(&placed)?.permissions();
-    #[expect(
-        clippy::permissions_set_readonly_false,
-        reason = "the test makes the edit a careless user would"
-    )]
-    permissions.set_readonly(false);
-    fs::set_permissions(&placed, permissions)?;
     let mut edited = IRIS.to_vec();
     edited[0] = b'S';
-    fs::write(&placed, &edited)?;
+    edit(&placed, &edited)?;
     let output = sandbox.run(&["sync", "--force"])?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
     assert_eq!(fs::read(&placed)?, IRIS, "the locked bytes are back");
@@ -424,13 +451,13 @@ fn path_prints_where_a_dataset_or_file_is() -> Result {
     let typo = sandbox.run(&["path", "irs"])?;
     assert_eq!(typo.status.code(), Some(2));
     assert!(
-        text(&typo.stderr)?.contains("did you mean iris?"),
+        text(&typo.stderr)?.contains("did you mean `fetchloom path iris`?"),
         "{}",
         text(&typo.stderr)?
     );
     let swapped = sandbox.run(&["path", "irsi"])?;
     assert!(
-        text(&swapped.stderr)?.contains("did you mean iris?"),
+        text(&swapped.stderr)?.contains("did you mean `fetchloom path iris`?"),
         "{}",
         text(&swapped.stderr)?
     );
@@ -547,7 +574,7 @@ fn fetchloom_alone_in_a_project_sums_up_its_status() -> Result {
     let missing = sandbox.run(&[])?;
     assert_eq!(
         text(&missing.stderr)?,
-        "✓ found 1 difference from data.lock\n  hint: `fetchloom status` lists what differs, and `fetchloom sync` brings it in line\n"
+        "✓ found 1 difference from data.lock\n  hint: `fetchloom status` lists what differs\n"
     );
     let document = json(&sandbox.run(&["--json"])?)?;
     assert_eq!(document["command"], "status");
@@ -583,13 +610,13 @@ fn the_cache_knows_its_projects_and_checks_its_files() -> Result {
     let gc = sandbox.run(&["cache", "gc"])?;
     assert_eq!(
         text(&gc.stderr)?,
-        "✓ nothing to free. every object is needed by a project or newer than a day\n"
+        "✓ no cached data files or download leftovers were removed\n"
     );
     let verify = sandbox.run(&["cache", "verify"])?;
     assert_eq!(verify.status.code(), Some(0));
     assert_eq!(
         text(&verify.stderr)?,
-        "✓ verified 1 object · 32 B. every one is intact\n"
+        "✓ verified 1 file · 32 B. every one is intact\n"
     );
     fs::remove_file(sandbox.work().join("data.toml"))?;
     let forgotten = json(&sandbox.run(&["--json", "cache"])?)?;
@@ -602,28 +629,27 @@ fn the_cache_knows_its_projects_and_checks_its_files() -> Result {
 }
 
 #[test]
-fn a_changed_object_fails_verify_and_leaves_the_cache() -> Result {
+fn a_changed_object_fails_verify_and_waits_for_replacement() -> Result {
     let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
     added(&sandbox, &server)?;
     let objects = sandbox.cache().join("objects");
     let fan = fs::read_dir(&objects)?
         .next()
         .ok_or("no fan-out folder")??;
     let object = fs::read_dir(fan.path())?.next().ok_or("no object")??.path();
-    let mut permissions = fs::metadata(&object)?.permissions();
-    #[expect(
-        clippy::permissions_set_readonly_false,
-        reason = "the test damages an object on purpose"
-    )]
-    permissions.set_readonly(false);
-    fs::set_permissions(&object, permissions)?;
-    fs::write(&object, "damaged on disk")?;
+    edit(&object, b"damaged on disk")?;
     let verify = sandbox.run(&["cache", "verify"])?;
     assert_eq!(verify.status.code(), Some(30));
     let stderr = text(&verify.stderr)?;
-    assert!(stderr.contains("had changed and was removed"), "{stderr}");
-    assert!(!object.exists());
+    assert!(
+        stderr.contains("changed and was marked for replacement"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&object)?, b"damaged on disk");
+    let synced = sandbox.run(&["sync", "--force"])?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    assert_eq!(fs::read(&object)?, IRIS);
     Ok(())
 }
 
@@ -756,5 +782,28 @@ fn duplicate_add_chooses_the_entry_with_matching_settings() -> Result {
     );
     assert_eq!(fs::read(sandbox.work().join("data.lock"))?, locked);
     assert_eq!(server.requests().len(), requests);
+    Ok(())
+}
+
+#[test]
+fn status_and_sync_explain_untracked_conflicts() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    fs::remove_file(sandbox.work().join(".fetchloom").join("state"))?;
+    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
+    delete(&placed)?;
+    fs::write(&placed, b"my work")?;
+    let status = sandbox.run(&["status"])?;
+    let stderr = text(&status.stderr)?;
+    assert!(stderr.contains("fetchloom sync --force"), "{stderr}");
+    let synced = sandbox.run(&["sync"])?;
+    let stderr = text(&synced.stderr)?;
+    assert!(stderr.contains("1 file left unchanged"), "{stderr}");
+    assert!(
+        !stderr.contains("all pinned files are in place"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(placed)?, b"my work");
     Ok(())
 }

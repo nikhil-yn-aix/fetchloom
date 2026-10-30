@@ -3,6 +3,7 @@
 mod changed;
 mod object;
 mod partial;
+mod staging;
 mod unpacked;
 mod upkeep;
 
@@ -21,13 +22,14 @@ use serde::{Deserialize, Serialize};
 pub(crate) use changed::Doubt;
 pub(crate) use object::{NewObject, Sealed};
 pub(crate) use partial::{Claim, Partial, PartialWriter};
+pub(crate) use staging::Staging;
 pub(crate) use unpacked::{Member, tree_hash};
 pub(crate) use upkeep::{Checked, Freed, Needed};
 
 use crate::digest::{self, Md5, Sha256};
+use crate::place::{FolderUse, real_folder};
 use crate::volume::Volume;
 
-const LAYOUT: &str = "1\n";
 const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# a cache made by fetchloom. backup tools can skip this folder.\n";
 const FOLDERS: [&str; 8] = [
     "objects", "partial", "urls", "stated", "unpacked", "projects", "tmp", "changed",
@@ -42,7 +44,6 @@ pub(crate) struct Cache {
     volume: Arc<Volume>,
 }
 
-/// an object as it sits in the cache after a write.
 #[derive(Debug)]
 pub(crate) struct Stored {
     pub(crate) digest: Sha256,
@@ -84,8 +85,6 @@ impl Cache {
         }
         if cfg!(windows) {
             set("LOCALAPPDATA").map(|path| path.join("fetchloom"))
-        } else if cfg!(target_os = "macos") {
-            set("HOME").map(|home| home.join("Library").join("Caches").join("fetchloom"))
         } else {
             set("XDG_CACHE_HOME")
                 .or_else(|| set("HOME").map(|home| home.join(".cache")))
@@ -98,18 +97,16 @@ impl Cache {
         let _span = tracing::debug_span!("open_cache").entered();
         fs::create_dir_all(&root)?;
         for folder in FOLDERS {
-            real_folder(&root.join(folder))?;
+            real_folder(&root.join(folder), FolderUse::Cache)?;
         }
         let cache = Cache {
             volume: Arc::new(Volume::new(root.join("tmp"))),
             root,
             checked: Arc::new(std::array::from_fn(|_| AtomicBool::new(false))),
         };
-        for (name, text) in [("layout", LAYOUT), ("CACHEDIR.TAG", TAG)] {
-            let path = cache.root.join(name);
-            if !path.exists() {
-                cache.write_atomically(&path, text.as_bytes())?;
-            }
+        let tag = cache.root.join("CACHEDIR.TAG");
+        if !tag.exists() {
+            cache.write_atomically(&tag, TAG.as_bytes())?;
         }
         Ok(cache)
     }
@@ -123,12 +120,20 @@ impl Cache {
         self.root.join("objects").join(&hex[..2]).join(&hex[2..])
     }
 
-    /// the object's path, when the cache holds it. a known size must match, which catches a file
-    /// cut short by a crash.
+    /// the object's path, when the cache holds it. a known size must match, and writable or
+    /// marked objects must still hash to their names.
     pub(crate) fn find(&self, digest: &Sha256, size: Option<u64>) -> Option<PathBuf> {
         let path = self.object_path(digest);
         let metadata = fs::metadata(&path).ok()?;
-        (metadata.is_file() && size.is_none_or(|size| metadata.len() == size)).then_some(path)
+        if !metadata.is_file() || size.is_some_and(|size| metadata.len() != size) {
+            return None;
+        }
+        if changed::doubted(&metadata, self.changed_at(digest))
+            && Sha256::of_file(&path).ok()? != *digest
+        {
+            return None;
+        }
+        Some(path)
     }
 
     /// removes an object the cache no longer needs to hold, such as an archive whose files are
@@ -140,29 +145,19 @@ impl Cache {
         }
     }
 
-    /// hashes an object again. an object whose bytes changed, such as through a hardlink someone
-    /// edited, is removed so the next run downloads it again, and marked as changed so other
-    /// projects whose links to it still look as placed put their copies back. says whether it was
-    /// intact. a read error leaves the object and its change mark untouched.
+    /// hashes an object again. changed bytes are marked for replacement and kept until a good
+    /// copy arrives. the mark also tells projects to check their placed hardlinks. a read error
+    /// leaves the object and its change mark untouched.
     pub(crate) fn verify(&self, digest: &Sha256) -> io::Result<bool> {
         let path = self.object_path(digest);
         match Sha256::of_file(&path) {
             Ok(actual) if actual == *digest => Ok(true),
             Ok(_) => {
-                self.remember_changed(digest);
-                self.volume.remove(&path)?;
+                self.mark_changed(digest)?;
                 Ok(false)
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(err) => Err(err),
-        }
-    }
-
-    /// marks an object as changed. without the mark, another project sees the change only where
-    /// its own listing shows it, which on windows it may not.
-    fn remember_changed(&self, digest: &Sha256) {
-        if let Err(err) = self.mark_changed(digest) {
-            tracing::debug!(%err, "could not remember a changed object");
         }
     }
 
@@ -187,9 +182,9 @@ impl Cache {
 
     pub(crate) fn save_stated_md5(&self, md5: &Md5, digest: &Sha256, size: u64) -> io::Result<()> {
         let path = self.stated_path(md5);
-        real_folder(&self.root.join("stated").join("md5"))?;
+        real_folder(&self.root.join("stated").join("md5"), FolderUse::Cache)?;
         if let Some(parent) = path.parent() {
-            real_folder(parent)?;
+            real_folder(parent, FolderUse::Cache)?;
         }
         self.write_atomically(&path, format!("{digest} {size}\n").as_bytes())
     }
@@ -246,7 +241,7 @@ impl Cache {
         let first = usize::from(digest.bytes()[0]);
         if !self.checked[first].load(Ordering::Relaxed) {
             if let Some(folder) = path.parent() {
-                real_folder(folder)?;
+                real_folder(folder, FolderUse::Cache)?;
             }
             self.checked[first].store(true, Ordering::Relaxed);
         }
@@ -272,7 +267,7 @@ impl Cache {
             // something removed the object's folder since this run checked it
             Err(err) if err.kind() == io::ErrorKind::NotFound && source.exists() => {
                 if let Some(parent) = path.parent() {
-                    real_folder(parent)?;
+                    real_folder(parent, FolderUse::Cache)?;
                 }
                 return self.link_new(source, path, digest, size);
             }
@@ -293,11 +288,21 @@ impl Cache {
                 Existing::Gone => return self.link_new(source, path, digest, size),
                 Existing::Changed => {
                     if found.is_ok() {
-                        self.remember_changed(digest);
+                        self.mark_replaced(digest, source)?;
                     }
-                    match volume.remove(path) {
-                        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-                        _ => return self.link_new(source, path, digest, size),
+                    match volume.replace(source, path) {
+                        Ok(()) => return Ok(true),
+                        // another repair may have replaced the read-only destination while ours
+                        // was being opened to clear its flag
+                        Err(_)
+                            if source.exists()
+                                && Sha256::of_file(path).is_ok_and(|actual| actual == *digest) => {}
+                        Err(err) => {
+                            return Err(io::Error::new(
+                                err.kind(),
+                                format!("could not replace {}: {err}", path.display()),
+                            ));
+                        }
                     }
                 }
             }
@@ -345,32 +350,6 @@ fn fill_and_rename(mut file: File, bytes: &[u8], temporary: &Path, path: &Path) 
     drop(file);
     // a rename moves a name: a link at `path` is replaced, never followed
     fs::rename(temporary, path)
-}
-
-/// makes `folder` when it is missing, and checks that it is a real folder rather than a link, so
-/// that nothing the cache writes there can land outside it.
-fn real_folder(folder: &Path) -> io::Result<()> {
-    if let Err(err) = fs::create_dir(folder)
-        && err.kind() != io::ErrorKind::AlreadyExists
-    {
-        return Err(err);
-    }
-    let found = fs::symlink_metadata(folder)?.file_type();
-    if found.is_dir() {
-        return Ok(());
-    }
-    let what = if found.is_symlink() {
-        "a link"
-    } else {
-        "a file"
-    };
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!(
-            "{} is {what}, and the cache keeps only real folders",
-            folder.display()
-        ),
-    ))
 }
 
 #[cfg(test)]
@@ -443,14 +422,57 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_new_cache_marks_itself_for_backup_tools_and_records_its_layout() {
+    fn a_new_cache_marks_itself_for_backup_tools_without_a_layout_marker() {
         let (_dir, cache) = cache();
         let tag = fs::read_to_string(cache.root.join("CACHEDIR.TAG")).unwrap();
         assert!(tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55\n"));
-        assert_eq!(
-            fs::read_to_string(cache.root.join("layout")).unwrap(),
-            "1\n"
-        );
+        assert!(!cache.root.join("layout").exists());
+    }
+
+    #[test]
+    fn old_layout_markers_and_unknown_files_do_not_affect_upkeep() {
+        let (_dir, cache) = cache();
+        for name in ["layout", "unknown"] {
+            fs::write(cache.root.join(name), b"leave this alone").unwrap();
+        }
+        let cache = Cache::open(cache.root.clone()).unwrap();
+        store(&cache, b"abc");
+
+        let checked = cache.verify_all(1, &|_| {});
+        assert_eq!(checked.objects, 1);
+        assert_eq!(checked.bytes, 3);
+        assert_eq!(checked.changed, []);
+        assert_eq!(checked.stuck, []);
+        assert_eq!(checked.unreadable, []);
+        assert_eq!(cache.projects(), Vec::<PathBuf>::new());
+
+        let later = std::time::SystemTime::now() + std::time::Duration::from_hours(48);
+        let freed = cache.sweep(&Needed::default(), later);
+        assert_eq!(freed.objects, 1);
+        assert_eq!(freed.bytes, 3);
+        assert_eq!(freed.leftovers, 0);
+        for name in ["layout", "unknown"] {
+            assert_eq!(
+                fs::read(cache.root.join(name)).unwrap(),
+                b"leave this alone"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_folders_cannot_be_files() {
+        for name in FOLDERS {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(name), b"keep these bytes").unwrap();
+
+            let error = Cache::open(dir.path().to_path_buf()).unwrap_err();
+
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                fs::read(dir.path().join(name)).unwrap(),
+                b"keep these bytes"
+            );
+        }
     }
 
     #[test]
@@ -590,6 +612,72 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_doubted_object_keeps_its_name_until_repaired() {
+        for (_dir, cache) in [cache(), fat()] {
+            let stored = store(&cache, b"good");
+            let object = cache.object_path(&stored.digest);
+            rewrite(&object, b"evil");
+            seal(&object);
+            cache.mark_changed(&stored.digest).unwrap();
+            let other = Cache::open(cache.root().to_path_buf()).unwrap();
+            for run in [&cache, &other] {
+                assert!(
+                    run.trusted(&stored.digest, Some(4), &run.changed())
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(fs::read(&object).unwrap(), b"evil");
+                assert!(run.find(&stored.digest, Some(4)).is_none());
+            }
+            store(&cache, b"good");
+            // the other repair has not published yet, but placement can use the first copy
+            let placed = cache.root().join("placed");
+            fs::copy(&object, &placed).unwrap();
+            assert_eq!(fs::read(&placed).unwrap(), b"good");
+            assert!(!store(&other, b"good").new);
+            assert_eq!(fs::read(&object).unwrap(), b"good");
+        }
+    }
+
+    #[test]
+    fn verification_keeps_a_copy_published_by_another_repair() {
+        for (_dir, cache) in [cache(), fat()] {
+            let stored = store(&cache, b"good");
+            let object = cache.object_path(&stored.digest);
+            rewrite(&object, b"evil");
+            seal(&object);
+            let checked = cache.verify_all(1, &|_| {
+                // verification has read the damaged bytes, then another repair publishes
+                assert!(store(&cache, b"good").new);
+            });
+            assert_eq!(checked.changed, [stored.digest]);
+            assert_eq!(fs::read(&object).unwrap(), b"good");
+            assert!(cache.find(&stored.digest, Some(4)).is_some());
+            assert!(fs::metadata(&object).unwrap().permissions().readonly());
+        }
+    }
+
+    #[test]
+    fn repairing_a_read_only_object_preserves_placed_links() {
+        let (dir, cache) = cache();
+        if !hardlinks(dir.path()) {
+            return;
+        }
+        let stored = store(&cache, b"good");
+        let object = cache.object_path(&stored.digest);
+        let placed = dir.path().join("placed");
+        fs::hard_link(&object, &placed).unwrap();
+        rewrite(&object, b"evil");
+        seal(&object);
+        assert!(store(&cache, b"good").new);
+        assert_eq!(fs::read(&object).unwrap(), b"good");
+        assert_eq!(fs::read(&placed).unwrap(), b"evil");
+        for path in [&object, &placed] {
+            assert!(fs::metadata(path).unwrap().permissions().readonly());
+        }
+    }
+
+    #[test]
     fn an_object_found_in_place_is_kept_only_while_it_holds_these_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("object");
@@ -641,14 +729,16 @@ pub(crate) mod tests {
         let (_dir, cache) = cache();
         let object = cache.object_path(&store(&cache, b"abc").digest);
         rewrite(&object, b"abcX");
+        seal(&object);
         let held = hold(&object);
         let mut again = cache.new_object().unwrap();
         again.write_all(b"abc").unwrap();
         let published = again.seal(true).unwrap().publish(&cache);
         drop(held);
-        // root on unix removes the changed object anyway
+        // root on unix can replace the changed object despite its folder's permissions
         let holds = fs::read(&object).unwrap() == b"abc";
         assert_eq!(published.is_ok(), holds, "{published:?}");
+        assert!(fs::metadata(&object).unwrap().permissions().readonly());
     }
 
     #[test]

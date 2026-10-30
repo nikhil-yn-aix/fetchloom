@@ -8,12 +8,12 @@ use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use super::guard::Guard;
 use super::not_written;
-use crate::cache::{Cache, Member, NewObject, Sealed};
+use crate::cache::{Cache, Member, NewObject, Sealed, Staging};
 use crate::error::{Error, Kind};
 
 /// members up to this size reach a writer as bytes in memory. a larger one is written by the
@@ -23,7 +23,6 @@ const SMALL: usize = 1 << 20;
 /// creating files stops getting faster past a few threads: a 4 core laptop peaked at 4 to 8.
 const MOST_WRITERS: usize = 8;
 
-/// one member on its way into the cache.
 enum Job {
     Bytes(String, Vec<u8>),
     Written(String, Box<NewObject>),
@@ -31,8 +30,10 @@ enum Job {
 
 /// where the reading thread hands each member.
 pub(super) struct Writers<'s> {
-    cache: &'s Cache,
-    jobs: SyncSender<Job>,
+    staging: &'s Arc<Staging>,
+    jobs: Option<SyncSender<Job>>,
+    sealed: &'s Mutex<Vec<(String, Sealed)>>,
+    flush_each: bool,
     failed: &'s AtomicBool,
 }
 
@@ -49,7 +50,7 @@ impl Writers<'_> {
             return Err(stopped());
         }
         let mut spill = Spill {
-            cache: self.cache,
+            staging: self.staging,
             bytes: Vec::new(),
             object: None,
         };
@@ -58,7 +59,12 @@ impl Writers<'_> {
             Some(object) => Job::Written(path, Box::new(object)),
             None => Job::Bytes(path, spill.bytes),
         };
-        self.jobs.send(job).map_err(|_| stopped())
+        if let Some(jobs) = &self.jobs {
+            jobs.send(job).map_err(|_| stopped())
+        } else {
+            locked(self.sealed).push(seal(self.staging, job, self.flush_each)?);
+            Ok(())
+        }
     }
 }
 
@@ -67,11 +73,16 @@ impl Writers<'_> {
 /// sealed is removed and nothing is put in place.
 pub(super) fn store_all(
     cache: &Cache,
+    cap: Option<usize>,
     read: impl FnOnce(&Writers<'_>) -> Result<(), Error>,
 ) -> Result<(Vec<Member>, u64), Error> {
+    let staging = cache
+        .staging()
+        .map_err(|err| Error::io("could not stage the archive's files", &err))?;
     let threads = thread::available_parallelism()
         .map_or(1, NonZeroUsize::get)
         .min(MOST_WRITERS);
+    let threads = cap.map_or(threads, |cap| threads.min(cap));
     #[cfg(target_os = "linux")]
     let batch = cache
         .batch()
@@ -96,7 +107,7 @@ pub(super) fn store_all(
                     if failed.load(Ordering::Relaxed) {
                         continue;
                     }
-                    match seal(cache, job, flush_each) {
+                    match seal(&staging, job, flush_each) {
                         Ok(done) => locked(&sealed).push(done),
                         Err(err) => {
                             failed.store(true, Ordering::Relaxed);
@@ -107,8 +118,10 @@ pub(super) fn store_all(
             });
         }
         let writers = Writers {
-            cache,
-            jobs,
+            staging: &staging,
+            jobs: (threads > 0).then_some(jobs),
+            sealed: &sealed,
+            flush_each,
             failed: &failed,
         };
         read(&writers)
@@ -141,33 +154,38 @@ fn publish_all(
     let members = Mutex::new(Vec::with_capacity(count));
     let new = AtomicU64::new(0);
     let trouble = Mutex::new(None);
-    thread::scope(|scope| {
-        for _ in 0..threads.min(count) {
-            scope.spawn(|| {
-                loop {
-                    let Some((path, sealed)) = locked(&queue).next() else {
-                        return;
-                    };
-                    match sealed.publish(cache) {
-                        Ok(stored) => {
-                            if stored.new {
-                                new.fetch_add(1, Ordering::Relaxed);
-                            }
-                            locked(&members).push(Member {
-                                path,
-                                size: stored.size,
-                                sha256: stored.digest,
-                            });
-                        }
-                        Err(err) => {
-                            locked(&trouble).get_or_insert(not_written(&path, &err));
-                            return;
-                        }
+    let publish = || {
+        loop {
+            let Some((path, sealed)) = locked(&queue).next() else {
+                return;
+            };
+            match sealed.publish(cache) {
+                Ok(stored) => {
+                    if stored.new {
+                        new.fetch_add(1, Ordering::Relaxed);
                     }
+                    locked(&members).push(Member {
+                        path,
+                        size: stored.size,
+                        sha256: stored.digest,
+                    });
                 }
-            });
+                Err(err) => {
+                    locked(&trouble).get_or_insert(not_written(&path, &err));
+                    return;
+                }
+            }
         }
-    });
+    };
+    if threads == 0 {
+        publish();
+    } else {
+        thread::scope(|scope| {
+            for _ in 0..threads.min(count) {
+                scope.spawn(publish);
+            }
+        });
+    }
     match trouble.into_inner().unwrap_or_else(PoisonError::into_inner) {
         Some(err) => Err(err),
         None => Ok((
@@ -177,10 +195,10 @@ fn publish_all(
     }
 }
 
-fn seal(cache: &Cache, job: Job, flush: bool) -> Result<(String, Sealed), Error> {
+fn seal(staging: &Arc<Staging>, job: Job, flush: bool) -> Result<(String, Sealed), Error> {
     let (path, object) = match job {
         Job::Bytes(path, bytes) => {
-            let object = cache.new_object().and_then(|mut object| {
+            let object = staging.new_object().and_then(|mut object| {
                 object.write_all(&bytes)?;
                 Ok(object)
             });
@@ -206,7 +224,7 @@ fn stopped() -> Error {
 
 /// a member's bytes: in memory while small, in a new object once they outgrow that.
 struct Spill<'c> {
-    cache: &'c Cache,
+    staging: &'c Arc<Staging>,
     bytes: Vec<u8>,
     object: Option<NewObject>,
 }
@@ -220,7 +238,7 @@ impl Write for Spill<'_> {
             self.bytes.extend_from_slice(buffer);
             return Ok(buffer.len());
         }
-        let mut object = self.cache.new_object()?;
+        let mut object = self.staging.new_object()?;
         object.write_all(&std::mem::take(&mut self.bytes))?;
         let written = object.write(buffer)?;
         self.object = Some(object);
@@ -234,6 +252,10 @@ impl Write for Spill<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
+
     use super::*;
     use crate::archive::samples::Scratch;
     use crate::archive::{Limits, guard::Meter};
@@ -243,7 +265,7 @@ mod tests {
         let meter = Meter::default();
         let never = |_: u64| false;
         let mut guard = Guard::new(&limits, &never, &meter);
-        store_all(&scratch.cache, |writers| {
+        store_all(&scratch.cache, None, |writers| {
             let mut buffer = vec![0; 64 << 10];
             for (path, bytes) in members {
                 writers.keep(&mut guard, (*path).to_owned(), &mut &bytes[..], &mut buffer)?;
@@ -251,6 +273,141 @@ mod tests {
             Ok(())
         })
         .map(|(members, _)| members)
+    }
+
+    #[test]
+    fn no_writer_threads_still_store_every_member() {
+        let scratch = Scratch::new();
+        let limits = Limits::default();
+        let meter = Meter::default();
+        let never = |_: u64| false;
+        let mut guard = Guard::new(&limits, &never, &meter);
+        let bytes = vec![7; SMALL + 1];
+        let (mut members, written) = store_all(&scratch.cache, Some(0), |writers| {
+            assert!(writers.jobs.is_none());
+            for (name, mut bytes) in [("large", bytes.as_slice()), ("small", b"1,2\n".as_slice())] {
+                writers.keep(&mut guard, name.to_owned(), &mut bytes, &mut [0; 1024])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(written, 2);
+        members.sort_by(|a, b| a.path.cmp(&b.path));
+        scratch.assert_stored(&members[0], &bytes);
+        scratch.assert_stored(&members[1], b"1,2\n");
+    }
+
+    #[test]
+    fn a_failed_inline_read_publishes_nothing() {
+        let scratch = Scratch::new();
+        let limits = Limits::default();
+        let meter = Meter::default();
+        let never = |_: u64| false;
+        let mut guard = Guard::new(&limits, &never, &meter);
+        let error = store_all(&scratch.cache, Some(0), |writers| {
+            writers.keep(
+                &mut guard,
+                "small".to_owned(),
+                &mut &b"1,2\n"[..],
+                &mut [0; 1024],
+            )?;
+            Err(Error::new(Kind::SourceInvalid, "refused at the end"))
+        })
+        .unwrap_err();
+        assert_eq!(error.message, "refused at the end");
+        scratch.assert_empty();
+    }
+
+    fn staged(scratch: &Scratch) -> PathBuf {
+        let folder = scratch
+            .cache
+            .root()
+            .join("tmp")
+            .join("0123456789abcdef.stage");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("lock"), b"").unwrap();
+        let member = folder.join("member.new");
+        fs::write(&member, b"unfinished").unwrap();
+        crate::cache::tests::seal(&member);
+        folder
+    }
+
+    #[test]
+    fn the_next_unpack_removes_abandoned_staging() {
+        let scratch = Scratch::new();
+        let folder = staged(&scratch);
+        stored(&scratch, &[]).unwrap();
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn the_next_unpack_leaves_locked_staging() {
+        let scratch = Scratch::new();
+        let folder = staged(&scratch);
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(folder.join("lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        stored(&scratch, &[]).unwrap();
+        let later = SystemTime::now() + Duration::from_hours(48);
+        scratch.cache.sweep(&crate::cache::Needed::default(), later);
+        assert_eq!(fs::read(folder.join("member.new")).unwrap(), b"unfinished");
+        drop(lock);
+        stored(&scratch, &[]).unwrap();
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn an_unpack_keeps_its_staging_locked_until_cleanup() {
+        let scratch = Scratch::new();
+        let limits = Limits::default();
+        let meter = Meter::default();
+        let never = |_: u64| false;
+        let mut guard = Guard::new(&limits, &never, &meter);
+        let bytes = vec![7; SMALL + 1];
+        let (members, _) = store_all(&scratch.cache, None, |writers| {
+            writers.keep(
+                &mut guard,
+                "large.bin".to_owned(),
+                &mut &bytes[..],
+                &mut [0; 1024],
+            )?;
+            let folder = fs::read_dir(scratch.cache.root().join("tmp"))
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.extension()
+                        .is_some_and(|extension| extension == "stage")
+                })
+                .unwrap();
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(folder.join("lock"))
+                .unwrap();
+            assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+            let later = SystemTime::now() + Duration::from_hours(48);
+            assert_eq!(
+                scratch
+                    .cache
+                    .sweep(&crate::cache::Needed::default(), later)
+                    .leftovers,
+                0
+            );
+            assert!(folder.is_dir());
+            Ok(())
+        })
+        .unwrap();
+        scratch.assert_stored(&members[0], &bytes);
+        assert_eq!(
+            fs::read_dir(scratch.cache.root().join("tmp"))
+                .unwrap()
+                .count(),
+            0
+        );
     }
 
     #[test]
@@ -284,7 +441,7 @@ mod tests {
         let meter = Meter::default();
         let never = |_: u64| false;
         let mut guard = Guard::new(&limits, &never, &meter);
-        let err = store_all(&scratch.cache, |writers| {
+        let err = store_all(&scratch.cache, None, |writers| {
             let mut buffer = vec![0; 1024];
             for index in 0..50 {
                 writers.keep(

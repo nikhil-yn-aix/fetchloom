@@ -14,7 +14,6 @@ use crate::source::{Listing, MOST_FILES, Reference, Remote};
 /// the most files kaggle sends in one page, whatever page size is asked for.
 const PAGE: usize = 200;
 
-/// what the view endpoint says about a dataset.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct View {
@@ -28,7 +27,6 @@ struct View {
     current_version_number: u32,
 }
 
-/// one page of the list endpoint.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Page {
@@ -99,7 +97,10 @@ impl Dataset {
                         self.owner, self.slug
                     ),
                 )
-                .help(format!("its newest version is {newest}")));
+                .help(format!(
+                    "check the versions at {} and update the reference on the command line or in data.toml. the newest version is {newest}",
+                    self.page()
+                )));
             }
             let page: Page = crate::source::json(self, &response)?;
             if !page.error_message.is_empty() {
@@ -109,7 +110,7 @@ impl Dataset {
                 )
                 .detail(format!("kaggle says: {}", page.error_message))
                 .help(format!(
-                    "try again later. if it keeps happening, check the dataset at {}",
+                    "run the same command again later. if it keeps happening, check the dataset at {}",
                     self.page()
                 )));
             }
@@ -204,7 +205,7 @@ impl Dataset {
             Kind::SourceInvalid,
             format!("kaggle sent a listing of {self} that fetchloom cannot use: {reason}"),
         )
-        .help("this usually means the service changed. please report it at https://github.com/nikhil-yn-aix/fetchloom/issues")
+        .help("report this response at https://github.com/nikhil-yn-aix/fetchloom/issues")
     }
 }
 
@@ -385,7 +386,12 @@ mod tests {
         let err = block_on(dataset("uciml/iris@9").resolve(&recorded)).unwrap_err();
         assert_eq!(err.kind, Kind::ReferenceUnresolved);
         assert_eq!(err.message, "kaggle:uciml/iris has no version 9");
-        assert_eq!(err.help.as_deref(), Some("its newest version is 2"));
+        assert_eq!(
+            err.help.as_deref(),
+            Some(
+                "check the versions at https://www.kaggle.com/datasets/uciml/iris and update the reference on the command line or in data.toml. the newest version is 2"
+            )
+        );
     }
 
     #[test]
@@ -448,6 +454,7 @@ mod tests {
             offline: crate::net::Offline::No,
             jobs: 4,
             credentials: Vec::new(),
+            split: true,
         };
         let net = Net::new(options, work.clone(), Arc::default(), Arc::new(|_| {}));
         let reference = Reference::parse("kaggle:uciml/iris").unwrap().reference;

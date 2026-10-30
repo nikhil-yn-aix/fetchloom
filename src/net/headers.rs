@@ -81,6 +81,23 @@ pub(super) fn range_start(headers: &HeaderMap) -> Option<u64> {
     range.split_once('-')?.0.trim().parse().ok()
 }
 
+/// the last byte of a `Content-Range: bytes 100-199/200` answer.
+pub(super) fn range_end(headers: &HeaderMap) -> Option<u64> {
+    let value = headers.get(header::CONTENT_RANGE)?.to_str().ok()?;
+    let (range, _) = value.strip_prefix("bytes ")?.split_once('/')?;
+    range.split_once('-')?.1.trim().parse().ok()
+}
+
+/// whether a server says it answers requests for byte ranges.
+pub(super) fn accepts_ranges(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_RANGES)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|unit| unit.trim().eq_ignore_ascii_case("bytes"))
+}
+
 /// the size of the whole file, from a range answer or from the length of a full one.
 pub(super) fn total_length(headers: &HeaderMap, status: StatusCode) -> Option<u64> {
     if status == StatusCode::PARTIAL_CONTENT {
@@ -220,12 +237,22 @@ mod tests {
     fn ranges_and_lengths() {
         let partial = headers(&[(header::CONTENT_RANGE, "bytes 100-199/200")]);
         assert_eq!(range_start(&partial), Some(100));
+        assert_eq!(range_end(&partial), Some(199));
         assert_eq!(
             total_length(&partial, StatusCode::PARTIAL_CONTENT),
             Some(200)
         );
         let full = headers(&[(header::CONTENT_LENGTH, "4177")]);
         assert_eq!(total_length(&full, StatusCode::OK), Some(4177));
+        assert!(accepts_ranges(&headers(&[(
+            header::ACCEPT_RANGES,
+            "Bytes"
+        )])));
+        assert!(!accepts_ranges(&headers(&[(
+            header::ACCEPT_RANGES,
+            "none"
+        )])));
+        assert!(!accepts_ranges(&full));
     }
 
     #[test]
@@ -258,5 +285,49 @@ mod tests {
             "application/octet-stream"
         )])));
         assert!(!is_html(&headers(&[])));
+    }
+
+    /// any header value: nothing panics, and a file name a response asks for, once made safe, is
+    /// one plain name that every disk can store.
+    #[test]
+    fn fuzz_response_headers() {
+        bolero::check!().for_each(|bytes| {
+            let Ok(value) = header::HeaderValue::from_bytes(bytes) else {
+                return;
+            };
+            let mut map = HeaderMap::new();
+            for name in [
+                header::CONTENT_DISPOSITION,
+                header::CONTENT_TYPE,
+                header::CONTENT_RANGE,
+                header::CONTENT_LENGTH,
+                header::ETAG,
+                header::LAST_MODIFIED,
+            ] {
+                map.insert(name, value.clone());
+            }
+            let _ = (is_xml(&map), is_html(&map), range_start(&map));
+            for status in [StatusCode::OK, StatusCode::PARTIAL_CONTENT] {
+                let _ = total_length(&map, status);
+            }
+            let stated = validators(&map);
+            let _ = if_range(&stated);
+            assert!(!changed(&stated, &stated));
+            let Some(asked) = file_name(&map) else {
+                return;
+            };
+            assert!(!asked.trim().is_empty(), "{asked:?}");
+            let Some(safe) = crate::name::sanitize(&asked) else {
+                return;
+            };
+            assert_eq!(
+                crate::name::escapes(&safe),
+                None,
+                "{asked:?} became {safe:?}"
+            );
+            assert_eq!(crate::name::unstorable(&safe), None, "{asked:?}");
+            assert!(!safe.contains(['/', '\\']), "{safe:?}");
+            assert!(!safe.ends_with(['.', ' ']), "{asked:?} became {safe:?}");
+        });
     }
 }

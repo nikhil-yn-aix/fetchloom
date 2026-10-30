@@ -14,6 +14,7 @@ use crate::error::Error;
 use crate::output::Output;
 use crate::plan;
 use crate::project::{Project, lock};
+use crate::threads::Threads;
 use crate::units;
 
 /// the most paths printed for each kind of difference. `--json` lists them all.
@@ -42,16 +43,17 @@ pub(super) struct Status {
 }
 
 pub(super) fn run(context: &Context) -> Result<Status, Error> {
-    let status = check(&super::project::find()?)?;
+    let status = check(&super::project::find()?, context.threads)?;
     let output = &context.output;
     list(output, &status);
     if sum_up(output, &status) {
         if status.needs_sync() {
             output.hint(
-                "`fetchloom sync` brings the rest in line. edited and extra files stay as they are",
+                "`fetchloom sync` places missing or updated files and reports any conflicts it keeps",
             );
-        } else if !status.edited.is_empty() {
-            output.hint("`fetchloom sync --force` puts the locked files back over edited ones");
+        }
+        if !status.edited.is_empty() || !status.untracked.is_empty() {
+            output.hint("save any changes you need, then use `fetchloom sync --force` to replace edited or conflicting files at paths in data.lock");
         }
     }
     Ok(status)
@@ -59,20 +61,16 @@ pub(super) fn run(context: &Context) -> Result<Status, Error> {
 
 /// `fetchloom` alone inside a project: the line `status` ends with, without its lists.
 pub(super) fn brief(context: &Context, project: &Project) -> Result<Status, Error> {
-    let status = check(project)?;
+    let status = check(project, context.threads)?;
     let output = &context.output;
     if sum_up(output, &status) {
-        output.hint(if status.needs_sync() {
-            "`fetchloom status` lists what differs, and `fetchloom sync` brings it in line"
-        } else {
-            "`fetchloom status` lists what differs"
-        });
+        output.hint("`fetchloom status` lists what differs");
     }
     Ok(status)
 }
 
 /// compares the data folder with data.lock, reading only what the disk says about each file.
-fn check(project: &Project) -> Result<Status, Error> {
+fn check(project: &Project, threads: Threads) -> Result<Status, Error> {
     let (_, manifest) = project.manifest()?;
     let lock = project.lock()?.unwrap_or_default();
     let mut status = Status {
@@ -95,7 +93,8 @@ fn check(project: &Project) -> Result<Status, Error> {
         .map(|(dataset, file)| format!("{}/{}", plan::folder(&manifest, dataset), file.path))
         .collect();
     let targets = planned.targets;
-    let mut survey = Survey::read(project, &manifest.data_dir);
+    let mut survey = Survey::read(project, &manifest.data_dir, threads);
+    survey.retarget(&project.root, &targets);
     survey.check_doubted(&project.root, &cache)?;
     for target in &targets {
         let seen = survey.disk.get(&target.path);
@@ -147,7 +146,6 @@ impl Status {
         ]
     }
 
-    /// whether `sync` would change something.
     fn needs_sync(&self) -> bool {
         !self.unlocked.is_empty()
             || !self.missing.is_empty()
@@ -181,10 +179,7 @@ fn list(output: &Output, status: &Status) {
         );
     }
     for path in status.edited_elsewhere.iter().take(SHOWN) {
-        output.mark(
-            "Edited",
-            &format!("{path} · through a link in another project"),
-        );
+        output.mark("Edited", &format!("{path} · linked file has changed"));
     }
     if status.edited_elsewhere.len() > SHOWN {
         let more = status.edited_elsewhere.len() - SHOWN;

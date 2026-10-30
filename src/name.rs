@@ -1,4 +1,4 @@
-//! file and folder names that windows, macos and linux can all store.
+//! file and folder names that windows and linux can both store.
 
 use std::path::Path;
 
@@ -26,16 +26,18 @@ pub(crate) fn sanitize(raw: &str) -> Option<String> {
             }
         })
         .collect();
-    // windows drops trailing dots and spaces, so two different names could become one
+    // windows drops trailing dots and spaces, so two different names could become one. cutting a
+    // long name can leave new ones at its end, so they go again once it is short
     let trimmed = replaced.trim().trim_end_matches(['.', ' ']);
-    if trimmed.is_empty() {
+    let name = shorten(trimmed);
+    let name = name.trim_end_matches(['.', ' ']);
+    if name.is_empty() {
         return None;
     }
-    let name = shorten(trimmed);
-    Some(if is_reserved_on_windows(&name) {
+    Some(if is_reserved_on_windows(name) {
         format!("_{name}")
     } else {
-        name
+        name.to_owned()
     })
 }
 
@@ -67,7 +69,6 @@ pub(crate) fn dataset_name(text: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// whether `text` is a valid dataset name.
 pub(crate) fn is_dataset_name(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= 64
@@ -254,10 +255,10 @@ pub(crate) fn unstorable(path: &str) -> Option<String> {
     None
 }
 
-/// a path as a case-insensitive disk compares it, so two paths with the same fold are one file
-/// on windows or macos. macos also sees both unicode forms of a name as one, so it is composed
-/// first. the round trip through uppercase matches what ntfs does with letters like the two
-/// greek sigmas, which lowercase alone keeps apart.
+/// a key for portable collision checks and possible filesystem aliases. unicode names are
+/// composed first; the round trip through uppercase joins letters like the two greek sigmas,
+/// which lowercase alone keeps apart. equal keys still need a filesystem check before two
+/// paths can be treated as the same file.
 pub(crate) fn fold(path: &str) -> String {
     if path.is_ascii() {
         return path.to_ascii_lowercase();
@@ -368,6 +369,20 @@ mod tests {
         let short = sanitize(&long).unwrap();
         assert!(short.len() <= LONGEST);
         assert_eq!(Path::new(&short).extension(), Some("csv".as_ref()));
+    }
+
+    #[test]
+    fn a_shortened_name_never_ends_with_a_dot_or_a_space() {
+        for cut in [" ", ".", ". ", " ."] {
+            let long = format!("{}{cut}{}", "a".repeat(LONGEST - cut.len()), "b".repeat(30));
+            let short = sanitize(&long).unwrap();
+            assert!(short.len() <= LONGEST, "{short}");
+            assert!(!short.ends_with(['.', ' ']), "{short:?}");
+        }
+        assert_eq!(
+            sanitize(&format!("{} {}", ".".repeat(199), "b".repeat(30))),
+            None
+        );
     }
 
     #[test]

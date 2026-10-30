@@ -11,16 +11,18 @@ use tracing::Instrument as _;
 
 use super::args::{self, Add, Remove};
 use super::sync::disk::{self, Survey};
-use super::sync::place::{self, Placement};
+use super::sync::place::{self, Placement, Seen};
 use super::sync::{self as engine, Loop, Upgrade};
 use super::{Context, fetch, open_cache};
 use crate::archive::{self, Packed};
+use crate::digest;
 use crate::error::{Error, Kind};
 use crate::name;
 use crate::net::{Expect, Fetch, Net};
 use crate::plan;
 use crate::project::lock::{self, Lock};
 use crate::project::manifest::{self, Manifest};
+use crate::project::state::Synced;
 use crate::project::{Held, Hold, Project};
 use crate::source::{self, Listing, Parsed, Reference};
 
@@ -38,7 +40,7 @@ pub(super) async fn add(context: &Context, args: Add) -> Result<Report, Error> {
     let here =
         std::env::current_dir().map_err(|err| Error::io("cannot read the current folder", &err))?;
     let project = Project::find(&here).unwrap_or(Project { root: here });
-    let _held = hold(context, &project).await?;
+    let _held = hold(context, &project, "add").await?;
     let existed = project.manifest_path().is_file();
     let text = if existed {
         project.manifest()?.0
@@ -110,6 +112,7 @@ pub(super) async fn add(context: &Context, args: Add) -> Result<Report, Error> {
         &Upgrade::Nothing,
         false,
         Some((name.clone(), listing)),
+        None,
     )
     .await;
     let (lock_changed, placement) =
@@ -205,7 +208,7 @@ async fn again(
         )));
     }
     let (lock_changed, placement) =
-        sync_all(work, manifest, old, &Upgrade::Nothing, false, None).await?;
+        sync_all(work, manifest, old, &Upgrade::Nothing, false, None, None).await?;
     let contents = if has_files(work, manifest, name)? {
         format!("its files are in {}", plan::folder(manifest, name))
     } else {
@@ -236,6 +239,9 @@ fn tell_added(work: &Loop<'_>, manifest: &Manifest, name: &str) -> Result<(), Er
             "added {name}. its archives contain no regular files"
         ));
     }
+    work.context
+        .output
+        .next("commit data.toml and data.lock; anyone who clones runs `fetchloom sync`");
     Ok(())
 }
 
@@ -249,16 +255,16 @@ fn has_files(work: &Loop<'_>, manifest: &Manifest, name: &str) -> Result<bool, E
 
 pub(super) async fn remove(context: &Context, args: Remove) -> Result<Report, Error> {
     let project = find()?;
-    let _held = hold(context, &project).await?;
+    let _held = hold(context, &project, "remove").await?;
     let (text, manifest) = project.manifest()?;
-    known(&manifest, &args.name)?;
+    known(&manifest, &args.name, "remove")?;
     let updated = manifest::without_dataset(&text, &args.name)?;
     let new_manifest = Manifest::parse(&updated)?;
     let mut lock = project.lock()?.unwrap_or_default();
     lock.datasets.retain(|dataset| dataset.name != args.name);
     project.write(manifest::FILE, updated.as_bytes())?;
     project.write(lock::FILE, lock.render().as_bytes())?;
-    let survey = Survey::read(&project, &new_manifest.data_dir);
+    let survey = Survey::read(&project, &new_manifest.data_dir, context.threads);
     let placement = place::Placing::new(
         &project,
         &new_manifest,
@@ -269,6 +275,9 @@ pub(super) async fn remove(context: &Context, args: Remove) -> Result<Report, Er
     )?
     .remove_only(&context.output)?;
     context.output.done(&format!("removed {}", args.name));
+    context.output.next(
+        "commit data.toml and data.lock; after pulling, other clones remove unchanged files with `fetchloom sync`",
+    );
     Ok(Report {
         project: project.root,
         datasets: vec![args.name],
@@ -279,9 +288,16 @@ pub(super) async fn remove(context: &Context, args: Remove) -> Result<Report, Er
 
 pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, Error> {
     let project = find()?;
-    let _held = hold(context, &project).await?;
-    let (_, manifest) = project.manifest()?;
-    let old = project.lock()?;
+    let _held = hold(context, &project, "sync").await?;
+    let (text, manifest) = project.manifest()?;
+    let read = project.lock_and_text()?;
+    let seen = Seen {
+        manifest: digest::sha256(text.as_bytes()),
+        lock: read
+            .as_ref()
+            .map(|(_, text)| digest::sha256(text.as_bytes())),
+    };
+    let old = read.map(|(lock, _)| lock);
     let work = Loop::new(
         context,
         &project,
@@ -295,6 +311,7 @@ pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, 
         &Upgrade::Nothing,
         args.force,
         None,
+        Some(&seen),
     )
     .await?;
     if !lock_changed
@@ -303,12 +320,35 @@ pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, 
     {
         context
             .output
-            .done("everything already matches data.lock. nothing to do");
+            .done("all pinned files are in place. nothing to do");
     } else {
         let datasets = units_datasets(manifest.datasets.len());
-        context
-            .output
-            .done(&format!("synced {datasets} into {}", manifest.data_dir));
+        if placement.kept.is_empty() {
+            context
+                .output
+                .done(&format!("synced {datasets} into {}", manifest.data_dir));
+        } else {
+            let kept = crate::units::count(
+                placement.kept.len() as u64,
+                "file left unchanged",
+                "files left unchanged",
+            );
+            context.output.done(&format!(
+                "finished syncing {datasets} into {}. {kept}; see the warnings above",
+                manifest.data_dir
+            ));
+        }
+        if lock_changed {
+            context
+                .output
+                .next("commit data.toml and data.lock, so other clones use these pins");
+        } else if let Some(name) = manifest.datasets.keys().next()
+            && placement.placed + placement.replaced > 0
+        {
+            context.output.next(&format!(
+                "`fetchloom path {name}` tells your scripts where {name} is"
+            ));
+        }
     }
     Ok(Report {
         project: project.root,
@@ -325,7 +365,7 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
     let _held = if args.check {
         None
     } else {
-        Some(hold(context, &project).await?)
+        Some(hold(context, &project, "lock").await?)
     };
     let (_, manifest) = project.manifest()?;
     let old = project.lock()?;
@@ -337,7 +377,7 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
         Some(names) if names.is_empty() => Upgrade::All,
         Some(names) => {
             for name in &names {
-                known(&manifest, name)?;
+                known(&manifest, name, "lock --upgrade")?;
             }
             Upgrade::Only(names.into_iter().collect::<BTreeSet<_>>())
         }
@@ -359,6 +399,10 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
         context
             .output
             .done("data.lock is up to date with data.toml");
+        context.output.next(&format!(
+            "run `fetchloom sync` to update {}/, then commit data.toml and data.lock",
+            manifest.data_dir
+        ));
     } else {
         context
             .output
@@ -414,14 +458,14 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<PathBuf,
         Some((name, file)) => (name, Some(file.trim_matches('/'))),
         None => (args.target.as_str(), None),
     };
-    known(&manifest, name)?;
-    if !ready(&project, &manifest, name)? {
-        let _held = hold(context, &project).await?;
+    known(&manifest, name, "path")?;
+    if !ready(context, &project, &manifest, name)? {
+        let _held = hold(context, &project, "path").await?;
         // many jobs on a cluster may ask at once: the first syncs, and the rest find its work
         // done once they hold the lock, so they answer without syncing in turn
         manifest = project.manifest()?.1;
-        known(&manifest, name)?;
-        if !ready(&project, &manifest, name)? {
+        known(&manifest, name, "path")?;
+        if !ready(context, &project, &manifest, name)? {
             let work = Loop::new(
                 context,
                 &project,
@@ -434,6 +478,7 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<PathBuf,
                 project.lock()?.as_ref(),
                 &Upgrade::Nothing,
                 false,
+                None,
                 None,
             )
             .await?;
@@ -504,7 +549,12 @@ fn not_in(name: &str, file: &str, inside: &[&str]) -> Error {
 
 /// whether a dataset is locked as data.toml asks and every file of it sits unchanged where it
 /// belongs, so `path` can answer without the project lock.
-fn ready(project: &Project, manifest: &Manifest, name: &str) -> Result<bool, Error> {
+fn ready(
+    context: &Context,
+    project: &Project,
+    manifest: &Manifest,
+    name: &str,
+) -> Result<bool, Error> {
     let Some(lock) = project.lock()? else {
         return Ok(false);
     };
@@ -517,7 +567,7 @@ fn ready(project: &Project, manifest: &Manifest, name: &str) -> Result<bool, Err
     if !fresh {
         return Ok(false);
     }
-    let survey = Survey::read(project, &manifest.data_dir);
+    let survey = Survey::read(project, &manifest.data_dir, context.threads);
     let cache = open_cache()?;
     // a file a mark puts in doubt waits for a sync, which hashes it once and records it
     let doubted = survey.doubted(&cache);
@@ -540,7 +590,9 @@ fn ready(project: &Project, manifest: &Manifest, name: &str) -> Result<bool, Err
         }))
 }
 
-/// the lock, the cache and the data folder brought in line, in that order.
+/// the lock, the cache and the data folder brought in line, in that order. given data.toml and
+/// data.lock as `seen` before the run, a data folder still as a complete sync left them needs no
+/// plan, and the state records them as this run leaves them.
 async fn sync_all(
     work: &Loop<'_>,
     manifest: &Manifest,
@@ -548,23 +600,47 @@ async fn sync_all(
     upgrade: &Upgrade,
     force: bool,
     given: Option<(String, Listing)>,
+    seen: Option<&Seen>,
 ) -> Result<(bool, Placement), Error> {
-    let mut survey = Survey::read(work.project, &manifest.data_dir);
+    let mut survey = Survey::read(work.project, &manifest.data_dir, work.context.threads);
     survey.look_again(&work.project.root, &work.cache, force)?;
     disk::audit(work.project, &survey, &work.cache)?;
+    if let Some(seen) = seen
+        && let Some(placement) = place::untouched(work.project, manifest, &survey, seen)?
+    {
+        register(work);
+        return Ok((false, placement));
+    }
     let empty = Lock::default();
     let lock = work
         .relock(manifest, old.unwrap_or(&empty), upgrade, given)
         .instrument(tracing::debug_span!("relock"))
         .await?;
     let changed = work.write_lock(old, &lock)?;
-    let placement = work.place(manifest, &lock, force, survey).await?;
+    let synced = seen.and_then(|seen| {
+        let written = if changed {
+            digest::sha256(lock.render().as_bytes())
+        } else {
+            seen.lock?
+        };
+        Some(Synced {
+            manifest: seen.manifest,
+            lock: written,
+            complete: false,
+        })
+    });
+    let placement = work.place(manifest, &lock, force, survey, synced).await?;
     work.drop_unpacked(&lock);
-    // gc keeps what registered projects need, so a failure here only risks a later download
+    register(work);
+    Ok((changed, placement))
+}
+
+/// registers the project with the cache. gc keeps what registered projects need, so a failure
+/// here only risks a later download.
+fn register(work: &Loop<'_>) {
     if let Err(err) = work.cache.register(&work.project.root) {
         tracing::debug!(%err, "could not register the project with the cache");
     }
-    Ok((changed, placement))
 }
 
 /// the project around the current folder.
@@ -581,10 +657,17 @@ pub(super) fn find() -> Result<Project, Error> {
 }
 
 /// takes the project lock, waiting while another fetchloom changes the project.
-async fn hold(context: &Context, project: &Project) -> Result<Held, Error> {
+async fn hold(context: &Context, project: &Project, command: &str) -> Result<Held, Error> {
     let mut told = false;
+    let mut told_owner = false;
     loop {
-        match project.hold()? {
+        if context.stop.is_asked() {
+            return Err(Error::new(
+                Kind::Interrupted,
+                "stopped while waiting for another fetchloom",
+            ));
+        }
+        match project.hold(command)? {
             Hold::Held(held) => return Ok(held),
             Hold::Busy if !told => {
                 context
@@ -592,7 +675,12 @@ async fn hold(context: &Context, project: &Project) -> Result<Held, Error> {
                     .step("Waiting", "for another fetchloom working in this project");
                 told = true;
             }
-            Hold::Busy => {}
+            Hold::Owner(message) if !told_owner => {
+                context.output.step("Waiting", &message);
+                told = true;
+                told_owner = true;
+            }
+            Hold::Busy | Hold::Owner(_) => {}
         }
         tokio::select! {
             () = tokio::time::sleep(Duration::from_millis(200)) => {}
@@ -601,8 +689,9 @@ async fn hold(context: &Context, project: &Project) -> Result<Held, Error> {
     }
 }
 
-/// refuses a dataset name data.toml does not have, suggesting the closest one.
-fn known(manifest: &Manifest, name: &str) -> Result<(), Error> {
+/// refuses a dataset name data.toml does not have, suggesting the closest one as the `command`
+/// that names it, such as `path` in `fetchloom path iris`.
+fn known(manifest: &Manifest, name: &str, command: &str) -> Result<(), Error> {
     if manifest.datasets.contains_key(name) {
         return Ok(());
     }
@@ -612,18 +701,19 @@ fn known(manifest: &Manifest, name: &str) -> Result<(), Error> {
     );
     Err(
         match name::closest(name, manifest.datasets.keys().map(String::as_str)) {
-            Some(best) => error.help(format!("did you mean {best}?")),
+            Some(best) => error.help(format!("did you mean `fetchloom {command} {best}`?")),
             None if manifest.datasets.is_empty() => {
                 error.help("data.toml has no datasets yet. add one with `fetchloom add <link>`")
             }
             None => error.help(format!(
-                "the datasets are {}",
+                "name one of {}, as in `fetchloom {command} {}`",
                 manifest
                     .datasets
                     .keys()
                     .cloned()
                     .collect::<Vec<_>>()
-                    .join(", ")
+                    .join(", "),
+                manifest.datasets.keys().next().map_or("", String::as_str)
             )),
         },
     )
@@ -695,7 +785,7 @@ fn usable(asked: &str, manifest: &Manifest) -> Result<(), Error> {
             Some(suggested) => error.help(format!(
                 "use lowercase letters, digits, - and _, such as --as {suggested}"
             )),
-            None => error.help("use lowercase letters, digits, - and _"),
+            None => error.help("pass --as a name of lowercase letters, digits, - and _"),
         });
     }
     unused(asked, manifest)
@@ -763,4 +853,94 @@ fn net(context: &Context, manifest: &Manifest) -> Net {
             .written_host()
     }));
     net
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::{Level, Output, Style};
+    use crate::source::recorded::block_on;
+
+    fn waiting_project() -> (tempfile::TempDir, Project, Context) {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project {
+            root: dir.path().to_path_buf(),
+        };
+        std::fs::create_dir(project.own_folder()).unwrap();
+        let os = if cfg!(windows) { "linux" } else { "windows" };
+        let owner = serde_json::json!({
+            "os": os,
+            "pid": 42,
+            "started": "2026-10-30T12:00:00Z",
+            "command": "sync",
+        });
+        std::fs::write(
+            project.own_folder().join("owner"),
+            serde_json::to_vec(&owner).unwrap(),
+        )
+        .unwrap();
+        let style = Style {
+            color: false,
+            unicode: false,
+            interactive: false,
+            watched: false,
+        };
+        let context = Context::new(Output::new(style, Level::Quiet, false, false));
+        (dir, project, context)
+    }
+
+    #[test]
+    fn an_owner_wait_stops_on_ctrl_c() {
+        let (_dir, project, context) = waiting_project();
+        let path = project.own_folder().join("owner");
+        let before = std::fs::read(&path).unwrap();
+        block_on(async {
+            let mut waiting = Box::pin(hold(&context, &project, "remove"));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), &mut waiting)
+                    .await
+                    .is_err()
+            );
+            context.stop.ask();
+            let Err(error) = tokio::time::timeout(Duration::from_secs(2), &mut waiting)
+                .await
+                .unwrap()
+            else {
+                panic!("a stopped wait must not acquire the project")
+            };
+            assert_eq!(error.kind, Kind::Interrupted);
+            assert_eq!(error.message, "stopped while waiting for another fetchloom");
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_file(&path).unwrap();
+        let Err(error) = block_on(hold(&context, &project, "remove")) else {
+            panic!("a pending stop must not claim a free project")
+        };
+        assert_eq!(error.kind, Kind::Interrupted);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_owner_wait_resumes_when_the_record_is_removed() {
+        let (_dir, project, context) = waiting_project();
+        let path = project.own_folder().join("owner");
+        block_on(async {
+            let mut waiting = Box::pin(hold(&context, &project, "remove"));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), &mut waiting)
+                    .await
+                    .is_err()
+            );
+            std::fs::remove_file(&path).unwrap();
+            let held = tokio::time::timeout(Duration::from_secs(2), &mut waiting)
+                .await
+                .unwrap()
+                .unwrap();
+            let owner: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(owner["command"], "remove");
+            drop(held);
+        });
+        assert!(!path.exists());
+    }
 }

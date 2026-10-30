@@ -1,6 +1,6 @@
 //! where every locked file lands in the project, checked for clashes before anything is written.
 //! names are compared the way a case-insensitive disk compares them, so a lock that places
-//! cleanly here places cleanly on windows and macos too.
+//! cleanly here places cleanly on windows too.
 
 use std::collections::{HashMap, HashSet};
 
@@ -278,25 +278,21 @@ fn fix(first: &Target, second: &Target, patterns: Patterns) -> String {
     let unpacked = [first, second]
         .into_iter()
         .find(|target| target.locked.unpacks_to.is_some());
-    match (unpacked, patterns) {
-        (Some(target), Patterns::InDataToml) => format!(
-            "set extract = false on datasets.{} in data.toml to keep its archives packed",
-            target.dataset
-        ),
-        (Some(_), Patterns::OnCommandLine) => {
-            "pass --no-extract to keep archives packed".to_owned()
-        }
-        (None, _) => leave_out("one of them", second, patterns),
-    }
+    leave_out("one of them", unpacked.unwrap_or(second), patterns)
 }
 
 fn leave_out(what: &str, target: &Target, patterns: Patterns) -> String {
-    match patterns {
-        Patterns::InDataToml => format!(
-            "leave {what} out with an exclude pattern in datasets.{}",
+    match (target.locked.unpacks_to.is_some(), patterns) {
+        (true, Patterns::InDataToml) => format!(
+            "set extract = false on datasets.{} in data.toml to keep its archives packed",
             target.dataset
         ),
-        Patterns::OnCommandLine => format!("leave {what} out with --exclude"),
+        (true, Patterns::OnCommandLine) => "pass --no-extract to keep archives packed".to_owned(),
+        (false, Patterns::InDataToml) => format!(
+            "leave {what} out with an exclude pattern in datasets.{} in data.toml",
+            target.dataset
+        ),
+        (false, Patterns::OnCommandLine) => format!("leave {what} out with --exclude"),
     }
 }
 
@@ -476,6 +472,29 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_archive_member_suggests_keeping_the_archive_packed() {
+        let mut locked = lock(&[("a", &["data.zip"])]);
+        locked.datasets[0].files[0].unpacks_to = Some(digest::sha256(b"tree"));
+        let members = vec![member("safe.csv"), member(".git/config")];
+        let mut planned = Plan::default();
+        expand(
+            &mut planned,
+            "a",
+            "",
+            false,
+            &locked.datasets[0].files,
+            &|_| Some(members.clone()),
+        );
+        for (patterns, expected) in [
+            (Patterns::InDataToml, "extract = false"),
+            (Patterns::OnCommandLine, "--no-extract"),
+        ] {
+            let error = check(&planned.targets, patterns).unwrap_err();
+            assert!(error.help.unwrap().contains(expected));
+        }
+    }
+
+    #[test]
     fn metadata_targets_are_refused() {
         for path in [
             ".git/hooks/x",
@@ -535,7 +554,7 @@ mod tests {
         );
         assert!(
             targets(&one, &lock(&[("a", &["caf\u{e9}.csv", "cafe\u{301}.csv"])])).is_err(),
-            "macos sees one name in both unicode forms"
+            "two unicode spellings of one name count as one"
         );
         assert!(
             targets(&one, &lock(&[("a", &["x", "x/y"])])).is_err(),

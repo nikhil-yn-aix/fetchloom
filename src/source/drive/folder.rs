@@ -17,7 +17,6 @@ struct Key {
     resource: Option<String>,
 }
 
-/// one entry of a folder page: its name, and what it links to.
 #[derive(Debug, PartialEq, Eq)]
 struct Entry {
     name: String,
@@ -26,7 +25,6 @@ struct Entry {
     link: Option<(Key, bool)>,
 }
 
-/// a folder page: the folder's name and its entries.
 #[derive(Debug, PartialEq, Eq)]
 struct Page {
     name: String,
@@ -117,7 +115,7 @@ impl Walk {
             }
             if self.files.len() + self.unavailable.len() > MOST_FILES {
                 return Err(Error::new(Kind::SourceInvalid, format!("{} holds more than {MOST_FILES} entries, more than fetchloom handles in one dataset", link(&item.id)))
-                    .help("get the subfolders you need by their own links"));
+                    .help("pass the link of each subfolder you need to `fetchloom add`"));
             }
         }
         Ok(())
@@ -147,7 +145,7 @@ async fn read(item: &Item, api: &impl Api, key: &Key, path: &str) -> Result<Page
             Kind::AuthRequired,
             format!("{what} is not shared with anyone who has the link"),
         )
-        .help("ask its owner to share it with anyone with the link. fetchloom does not sign in to google")),
+        .help("ask its owner to share it with anyone with the link, then run the same command again. fetchloom does not sign in to google")),
         404 | 410 => Err(Error::new(
             Kind::ReferenceUnresolved,
             format!("{what} does not exist"),
@@ -202,10 +200,53 @@ fn unreadable(item: &Item, reason: &str) -> Error {
             link(&item.id)
         ),
     )
-    .help("this usually means the service changed. please report it at https://github.com/nikhil-yn-aix/fetchloom/issues")
+    .help("report this response at https://github.com/nikhil-yn-aix/fetchloom/issues")
 }
 
 /// a folder's link as drive shares it.
 fn link(id: &str) -> String {
     format!("https://drive.google.com/drive/folders/{id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{is_id, page};
+    use super::*;
+
+    /// any page drive could send: nothing panics, undoing references never makes text longer,
+    /// every folder entry links a drive id, and a download page leads on only after a 200, and
+    /// only to an https link.
+    #[test]
+    fn fuzz_drive_pages() {
+        let asked = [
+            "https://drive.usercontent.google.com/download?id=1s52ek_4YTDRt_EOkx1FS53u-vJa0c4nu&export=download&confirm=t",
+            "https://accounts.google.com/v3/signin/identifier?continue=https://drive.usercontent.google.com/download?id%3D15J0eCL77fHbItA249epT3i2iOx4VwJGI",
+        ]
+        .map(|link| Url::parse(link).unwrap());
+        bolero::check!().for_each(|bytes| {
+            let text = String::from_utf8_lossy(bytes);
+            let plain = html::unescape(&text);
+            assert!(plain.len() <= text.len(), "{text:?}");
+            assert!(text.contains('&') || plain == text, "{text:?}");
+            assert!(html::text(&text).len() <= text.len(), "{text:?}");
+            if let Some(inside) = html::between(&text, "<p>", "</p>") {
+                assert!(text.contains(&format!("<p>{inside}</p>")), "{text:?}");
+            }
+            if let Some(page) = parse(&text) {
+                for entry in page.entries {
+                    if let Some((key, _)) = entry.link {
+                        assert!(is_id(&key.id), "{:?}", key.id);
+                    }
+                }
+            }
+            for asked in &asked {
+                for status in [200, 401, 403, 404, 410, 429, 500] {
+                    if let Ok(next) = page::divert(asked, status, &text) {
+                        assert_eq!(status, 200, "{text:?}");
+                        assert_eq!(next.scheme(), "https", "{next}");
+                    }
+                }
+            }
+        });
+    }
 }

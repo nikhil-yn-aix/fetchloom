@@ -67,7 +67,6 @@ pub(super) fn check(folder: &Path, paths: Option<&[String]>) -> Result<(), Error
     .help("choose another folder with -o, or empty this one"))
 }
 
-/// puts every file into the folder, and says how.
 pub(super) fn put_all(
     context: &Context,
     cache: &Cache,
@@ -76,7 +75,7 @@ pub(super) fn put_all(
 ) -> Result<Vec<Outcome>, Error> {
     // an archive that holds nothing still leaves the folder get answers with
     fs::create_dir_all(folder).map_err(|err| local(folder, &err))?;
-    let mut placer = Placer::in_named_folder(folder);
+    let mut placer = Placer::in_named_folder(folder).with_threads(context.threads);
     let mut outcomes = Vec::with_capacity(targets.len());
     for target in targets {
         outcomes.push(put(
@@ -246,7 +245,7 @@ fn placement_summary(files: impl Iterator<Item = (Outcome, u64)>) -> (u64, u64, 
         }
     }
     let how = match (changed - copies, copies) {
-        (_, 0) => "linked, no extra disk".to_owned(),
+        (_, 0) => "linked from the cache".to_owned(),
         (0, _) => format!("copied, {}", units::size(bytes)),
         (_, _) => format!("partly copied, {}", units::size(bytes)),
     };
@@ -295,7 +294,7 @@ mod tests {
                     (Replaced(Method::Reflink), 5),
                 ],
                 (2, 0),
-                "linked, no extra disk",
+                "linked from the cache",
             ),
         ] {
             let (changed, copies, how) = placement_summary(files.iter().copied());

@@ -45,6 +45,7 @@ pub(in crate::cli) async fn unpack_all(
         .map_or(1, NonZero::get)
         .div_ceil(4)
         .min(4);
+    let (at_once, writers) = context.threads.archives(at_once);
     let failed = Arc::new(AtomicBool::new(false));
     let what = match archives.as_slice() {
         [only] => only.label.clone(),
@@ -82,6 +83,7 @@ pub(in crate::cli) async fn unpack_all(
                     unpack.size,
                     unpack.tree.as_ref(),
                     &watch,
+                    writers,
                 );
                 drop(bar);
                 (index, unpack, started.elapsed(), unpacked)
@@ -188,8 +190,8 @@ impl Loop<'_> {
 
     /// unpacks archives the lock pins whose files this machine lacks, downloading those the
     /// cache does not hold, and checks that each unpacks to what the lock says. one that does not
-    /// is hashed first: bytes that changed in the cache are dropped and downloaded again, and only
-    /// an intact archive that unpacks to other files is an error.
+    /// is hashed first: changed bytes stay at their name but no longer count as a cache hit, so
+    /// a download replaces them. only an intact archive that unpacks to other files is an error.
     pub(super) async fn unpack_locked(
         &self,
         lock: &Lock,

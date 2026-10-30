@@ -3,6 +3,7 @@
 mod archives;
 mod basics;
 mod cache;
+mod caps;
 mod concurrent;
 mod get;
 mod hints;
@@ -14,3 +15,4 @@ mod proxy;
 mod recovery;
 mod secrets;
 mod support;
+mod unattended;

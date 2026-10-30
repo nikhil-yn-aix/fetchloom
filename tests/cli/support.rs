@@ -15,7 +15,7 @@ pub(crate) type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Erro
 /// machine's.
 pub(crate) struct Sandbox {
     /// the folder as fetchloom sees it. unix resolves links in a working folder, as getcwd does,
-    /// so a macos temporary folder under `/var` shows as `/private/var`.
+    /// so a temporary folder reached through a link shows by its real path.
     root: PathBuf,
     /// removes the folder when the sandbox goes.
     _folder: tempfile::TempDir,
@@ -145,6 +145,34 @@ impl Sandbox {
         Ok(self.command(args).output()?)
     }
 
+    /// what a person at a terminal sees from the command: stdout and stderr both on a new pseudo
+    /// terminal that `script` opens, read back as text. none when `script` is not installed.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn on_a_terminal(&self, args: &[&str]) -> Result<Option<String>> {
+        let inner = self.command(args);
+        let line: Vec<String> = std::iter::once(inner.get_program())
+            .chain(inner.get_args())
+            .map(|word| format!("'{}'", word.to_string_lossy().replace('\'', r"'\''")))
+            .collect();
+        let mut script = Command::new("script");
+        script
+            .args(["-qec", &line.join(" "), "/dev/null"])
+            .current_dir(self.work());
+        for (name, value) in inner.get_envs() {
+            match value {
+                Some(value) => script.env(name, value),
+                None => script.env_remove(name),
+            };
+        }
+        match script.output() {
+            Ok(output) => Ok(Some(
+                String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+            )),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     /// snapshot settings that hide what changes from run to run: this sandbox's path, ports and
     /// timings. a rate shows only once a download takes a second, which a busy machine or a
     /// retry wait can cause, so rates are dropped whole. backslashes become slashes so windows
@@ -162,6 +190,23 @@ impl Sandbox {
 
 pub(crate) fn text(bytes: &[u8]) -> Result<String> {
     Ok(String::from_utf8(bytes.to_vec())?)
+}
+
+pub(crate) fn json(output: &Output) -> Result<serde_json::Value> {
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+/// writes over a file as a user would, clearing its read-only flag first.
+pub(crate) fn edit(path: &Path, bytes: &[u8]) -> Result {
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "the test edits a read-only file as a user would"
+    )]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(path, permissions)?;
+    std::fs::write(path, bytes)?;
+    Ok(())
 }
 
 /// deletes the file at `path` as a person can: where the filesystem refuses to remove a read-only

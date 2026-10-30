@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::{Cache, Stored};
+use super::{Cache, Staging, Stored};
 use crate::digest::{Hasher, Sha256};
 use crate::volume::Volume;
 
@@ -33,6 +33,8 @@ struct Temporary {
     path: PathBuf,
     volume: Arc<Volume>,
     published: bool,
+    // a member may outlive the caller's staging handle while a writer finishes sealing it
+    _staging: Option<Arc<Staging>>,
 }
 
 impl Drop for Temporary {
@@ -58,12 +60,18 @@ impl Cache {
         Ok(Some(Batch(File::open(self.root.join("tmp"))?)))
     }
 
+    #[cfg(test)]
     pub(crate) fn new_object(&self) -> io::Result<NewObject> {
+        self.new_object_in(&self.root.join("tmp"), None)
+    }
+
+    pub(super) fn new_object_in(
+        &self,
+        folder: &Path,
+        staging: Option<Arc<Staging>>,
+    ) -> io::Result<NewObject> {
         loop {
-            let path = self
-                .root
-                .join("tmp")
-                .join(format!("{:016x}.new", fastrand::u64(..)));
+            let path = folder.join(format!("{:016x}.new", fastrand::u64(..)));
             match create_sealed(&path) {
                 Ok(file) => {
                     return Ok(NewObject {
@@ -72,6 +80,7 @@ impl Cache {
                             path,
                             volume: Arc::clone(&self.volume),
                             published: false,
+                            _staging: staging,
                         },
                         hasher: Hasher::default(),
                         written: 0,
@@ -117,9 +126,6 @@ fn create_sealed(path: &Path) -> io::Result<File> {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_ATTRIBUTE_READONLY: u32 = 1;
         options.attributes(FILE_ATTRIBUTE_READONLY);
-        // nothing else needs it while it is written, and defender scans an unshared new file
-        // about a fifth faster, as bsdtar's files are
-        options.share_mode(0);
     }
     #[cfg(unix)]
     {
@@ -209,18 +215,5 @@ mod tests {
         assert!(!syncfs_reports_errors("3.10.0-1160.el7.x86_64"));
         assert!(!syncfs_reports_errors(""));
         assert!(!syncfs_reports_errors("unknown"));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn nothing_else_opens_an_object_while_it_is_written() {
-        const ERROR_SHARING_VIOLATION: i32 = 32;
-        let (_dir, cache) = super::super::tests::cache();
-        let object = cache.new_object().unwrap();
-        let opened = File::open(&object.temp.path);
-        assert_eq!(
-            opened.unwrap_err().raw_os_error(),
-            Some(ERROR_SHARING_VIOLATION)
-        );
     }
 }

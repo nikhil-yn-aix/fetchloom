@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::threads::Threads;
 use crate::volume::{Volume, crosses_volumes, refuses_links};
 
 /// the most threads that place files or look up objects at once. creating a link or opening a
@@ -39,6 +40,7 @@ pub(crate) enum Method {
 
 /// puts objects into one folder tree, and remembers which methods its filesystem refuses.
 pub(crate) struct Placer {
+    threads: Threads,
     root: PathBuf,
     /// whether the root itself must be a real folder, as a project's data folder must. a folder
     /// someone named for `get` may be a link to one.
@@ -64,7 +66,7 @@ pub(crate) struct Order<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unlinked {
     /// the root sits inside a folder this sync client owns, which breaks links: "onedrive",
-    /// "dropbox", "icloud drive" or "google drive".
+    /// "dropbox" or "icloud drive".
     Synced(&'static str),
     /// hardlinks failed because the cache sits on another drive, which a cache on the same drive
     /// would fix.
@@ -118,6 +120,7 @@ impl Placer {
     fn starting_at(root: PathBuf, first: Method, synced: Option<&'static str>) -> Placer {
         Placer {
             volume: Volume::new(root.clone()),
+            threads: Threads::default(),
             root,
             checks_root: true,
             folders: HashSet::new(),
@@ -126,6 +129,11 @@ impl Placer {
             can_hardlink: AtomicBool::new(first != Method::Copy),
             other_volume: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn with_threads(mut self, threads: Threads) -> Placer {
+        self.threads = threads;
+        self
     }
 
     /// why files were copied rather than linked, as far as the filesystem told.
@@ -175,7 +183,7 @@ impl Placer {
         };
         if let Some((first, rest)) = ready.split_first() {
             results.push(put(first));
-            results.extend(run_all(rest, put));
+            results.extend(run_all(rest, self.threads, put));
         }
         results.sort_unstable_by_key(|(index, _)| *index);
         results.into_iter().map(|(_, result)| result).collect()
@@ -199,7 +207,7 @@ impl Placer {
                 Err(error) => self.learn(Method::Hardlink, error)?,
             }
         }
-        copy(object, destination, writable)?;
+        copy(object, destination, writable, self.threads)?;
         Ok(Method::Copy)
     }
 
@@ -216,7 +224,7 @@ impl Placer {
                 fs::create_dir_all(&self.root)?;
             }
             if self.checks_root {
-                real_folder(&self.root, false)?;
+                real_folder(&self.root, FolderUse::Place { make: false })?;
             }
             self.folders.insert(self.root.clone());
         }
@@ -228,7 +236,7 @@ impl Placer {
         {
             folder.push(part);
             if !self.folders.contains(&folder) {
-                real_folder(&folder, make)?;
+                real_folder(&folder, FolderUse::Place { make })?;
                 self.folders.insert(folder.clone());
             }
         }
@@ -249,7 +257,7 @@ impl Placer {
         let (path, parent) = self.within(path)?;
         let mut folder = self.root.clone();
         if self.checks_root {
-            real_folder(&folder, false)?;
+            real_folder(&folder, FolderUse::Place { make: false })?;
         }
         for part in parent
             .strip_prefix(&self.root)
@@ -257,7 +265,7 @@ impl Placer {
             .components()
         {
             folder.push(part);
-            real_folder(&folder, false)?;
+            real_folder(&folder, FolderUse::Place { make: false })?;
         }
         if placed == Some(Method::Hardlink) {
             self.volume.remove_hardlink(&path)?;
@@ -320,9 +328,13 @@ impl Placer {
 
 /// runs `job` on every item, on a few threads when there are many, and returns the results in
 /// the order of `items`.
-pub(crate) fn run_all<T: Sync, R: Send>(items: &[T], job: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub(crate) fn run_all<T: Sync, R: Send>(
+    items: &[T],
+    cap: Threads,
+    job: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
     let threads = std::thread::available_parallelism().map_or(1, NonZero::get);
-    let threads = threads.min(THREADS).min(items.len() / PER_THREAD);
+    let threads = cap.limit(threads.min(THREADS).min(items.len() / PER_THREAD));
     if threads < 2 {
         return items.iter().map(job).collect();
     }
@@ -374,38 +386,65 @@ fn spread<'o, 'p>(orders: Vec<(usize, &'o Order<'p>)>) -> Vec<(usize, &'o Order<
     ranked.into_iter().map(|(_, item)| item).collect()
 }
 
-/// checks that `folder` is a real folder, not a link to one, and makes it when `make` asks and it
-/// is missing.
-fn real_folder(folder: &Path, make: bool) -> io::Result<()> {
-    match fs::symlink_metadata(folder) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
+/// how a caller creates missing folders and reports invalid ones.
+#[derive(Clone, Copy)]
+pub(crate) enum FolderUse {
+    Cache,
+    Place { make: bool },
+}
+
+/// refuses links and files where a caller needs a real folder.
+pub(crate) fn real_folder(folder: &Path, usage: FolderUse) -> io::Result<()> {
+    let found = match usage {
+        FolderUse::Cache => None,
+        FolderUse::Place { make } => match fs::symlink_metadata(folder) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound && make => None,
+            found => Some(found?),
+        },
+    };
+    let metadata = if let Some(found) = found {
+        found
+    } else {
+        if let Err(err) = fs::create_dir(folder)
+            && err.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(err);
+        }
+        fs::symlink_metadata(folder)?
+    };
+    let is_link = metadata.file_type().is_symlink();
+    if metadata.is_dir() && !is_link {
+        return Ok(());
+    }
+    let (kind, message) = match usage {
+        FolderUse::Cache => {
+            let what = if is_link { "a link" } else { "a file" };
+            (
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is {what}, and the cache keeps only real folders",
+                    folder.display()
+                ),
+            )
+        }
+        FolderUse::Place { .. } if is_link => (
             io::ErrorKind::InvalidInput,
             format!(
                 "{} is a link, and fetchloom only places files in real folders",
                 folder.display()
             ),
-        )),
-        Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(_) => Err(io::Error::new(
+        ),
+        FolderUse::Place { .. } => (
             io::ErrorKind::NotADirectory,
             format!("{} is a file where a folder should be", folder.display()),
-        )),
-        Err(err) if err.kind() == io::ErrorKind::NotFound && make => {
-            match fs::create_dir(folder) {
-                // another process made it first
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    real_folder(folder, false)
-                }
-                created => created,
-            }
-        }
-        Err(err) => Err(err),
-    }
+        ),
+    };
+    Err(io::Error::new(kind, message))
 }
 
 /// copies `object` to `destination`, failing when `destination` exists, and makes the copy
 /// writable or read-only as asked.
-fn copy(object: &Path, destination: &Path, writable: bool) -> io::Result<()> {
+fn copy(object: &Path, destination: &Path, writable: bool, threads: Threads) -> io::Result<()> {
     let destination = std::path::absolute(destination)?;
     let parent = fs::canonicalize(destination.parent().unwrap_or_else(|| Path::new(".")))?;
     let destination = parent.join(destination.file_name().unwrap_or_default());
@@ -423,7 +462,7 @@ fn copy(object: &Path, destination: &Path, writable: bool) -> io::Result<()> {
     let staged_writable = true;
     #[cfg(not(windows))]
     let staged_writable = writable;
-    fill(object, &claimed, staged_writable)?;
+    fill(object, &claimed, staged_writable, threads)?;
     temporary
         .persist_noclobber(&destination)
         .map_err(|error| error.error)?;
@@ -443,8 +482,14 @@ pub(crate) fn is_copy_temporary(name: &str) -> bool {
 
 /// copies the bytes of `object` into `output` and seals it as asked, all through the handle, so
 /// a link swapped in for the name `output` claimed is never written through.
-fn fill(object: &Path, output: &File, writable: bool) -> io::Result<()> {
-    transfer(File::open(object)?, output)?;
+fn fill(object: &Path, mut output: &File, writable: bool, threads: Threads) -> io::Result<()> {
+    let mut input = File::open(object)?;
+    if threads.is_limited() {
+        // a reader per copy would multiply the placement worker cap.
+        io::copy(&mut input, &mut output)?;
+    } else {
+        transfer(input, output)?;
+    }
     set_file_writable(output, writable)
 }
 
@@ -533,7 +578,6 @@ fn seal(destination: &Path, writable: bool) -> io::Result<()> {
     undo_on_error(set_writable(destination, writable), destination)
 }
 
-/// makes the file at `path` writable or read-only, as `writable_as` describes.
 fn set_writable(path: &Path, writable: bool) -> io::Result<()> {
     let permissions = writable_as(fs::metadata(path)?.permissions(), writable);
     fs::set_permissions(path, permissions)
@@ -553,7 +597,6 @@ fn writable_as(mut permissions: Permissions, writable: bool) -> Permissions {
     permissions
 }
 
-/// `permissions` changed to make the file writable, or read-only.
 #[cfg(not(unix))]
 fn writable_as(mut permissions: Permissions, writable: bool) -> Permissions {
     permissions.set_readonly(!writable);
@@ -668,6 +711,37 @@ mod tests {
     }
 
     #[test]
+    fn checking_missing_parents_does_not_create_them() {
+        let folder = TempDir::new().unwrap();
+        let parent = folder.path().join("missing");
+        let mut placer = Placer::starting_at(folder.path().to_path_buf(), Method::Copy, None);
+
+        let error = placer
+            .check_folders(&parent.join("file"), false)
+            .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(!parent.exists());
+    }
+
+    #[test]
+    fn a_file_in_place_of_a_parent_folder_is_rejected() {
+        let folder = TempDir::new().unwrap();
+        let parent = folder.path().join("file");
+        fs::write(&parent, b"keep these bytes").unwrap();
+        for make in [false, true] {
+            let mut placer = Placer::starting_at(folder.path().to_path_buf(), Method::Copy, None);
+
+            let error = placer
+                .check_folders(&parent.join("child"), make)
+                .unwrap_err();
+
+            assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+            assert_eq!(fs::read(&parent).unwrap(), b"keep these bytes");
+        }
+    }
+
+    #[test]
     fn missing_parent_folders_are_created() {
         let (folder, object) = cache(true);
         let destination = folder
@@ -765,7 +839,7 @@ mod tests {
         fs::rename(&destination, folder.path().join("claimed.csv")).unwrap();
         fs::hard_link(&outside, &destination).unwrap();
 
-        fill(&object, &claimed, false).unwrap();
+        fill(&object, &claimed, false, Threads::default()).unwrap();
 
         assert_eq!(fs::read_to_string(&outside).unwrap(), "someone else's file");
         assert!(!is_read_only(&outside));
@@ -790,7 +864,7 @@ mod tests {
             .open(&destination)
             .unwrap();
 
-        let result = fill(&object, &output, true);
+        let result = fill(&object, &output, true, Threads::default());
 
         assert!(
             result.is_ok(),
@@ -798,7 +872,10 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&destination).unwrap(), CONTENTS);
         assert!(!is_read_only(&destination));
-        let readonly = undo_on_error(fill(&object, &output, false), &destination);
+        let readonly = undo_on_error(
+            fill(&object, &output, false, Threads::default()),
+            &destination,
+        );
         assert!(
             readonly.is_err(),
             "a real permission change must still fail"
@@ -825,13 +902,13 @@ mod tests {
         fs::remove_file(&probe).unwrap();
         let destination = destination_folder.path().join("placed.csv");
 
-        copy(&object, &destination, true).unwrap();
+        copy(&object, &destination, true, Threads::default()).unwrap();
 
         assert_eq!(fs::read_to_string(&destination).unwrap(), CONTENTS);
         assert!(!is_read_only(&destination));
         assert!(is_read_only(&object));
         let readonly = destination_folder.path().join("readonly.csv");
-        assert!(copy(&object, &readonly, false).is_err());
+        assert!(copy(&object, &readonly, false, Threads::default()).is_err());
         assert!(!readonly.exists());
     }
 
@@ -843,7 +920,13 @@ mod tests {
         const CHILD: &str = "FETCHLOOM_TEST_COPY_CHILD";
         if let Some(root) = std::env::var_os(CHILD) {
             let root = PathBuf::from(root);
-            copy(&root.join("object"), &root.join("placed.bin"), false).unwrap();
+            copy(
+                &root.join("object"),
+                &root.join("placed.bin"),
+                false,
+                Threads::default(),
+            )
+            .unwrap();
             return;
         }
         let folder = TempDir::new().unwrap();
@@ -905,7 +988,7 @@ mod tests {
         fs::create_dir_all(&parent).unwrap();
         let destination = parent.join("placed.csv");
 
-        copy(&object, &destination, false).unwrap();
+        copy(&object, &destination, false, Threads::default()).unwrap();
 
         assert_eq!(fs::read_to_string(&destination).unwrap(), CONTENTS);
         assert!(is_read_only(&destination));
@@ -918,7 +1001,7 @@ mod tests {
         let missing = folder.path().join("missing");
         let destination = folder.path().join("placed.csv");
 
-        assert!(copy(&missing, &destination, false).is_err());
+        assert!(copy(&missing, &destination, false, Threads::default()).is_err());
 
         assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
     }
@@ -933,7 +1016,7 @@ mod tests {
         fs::write(&object, &bytes).unwrap();
         let destination = folder.path().join("placed.bin");
 
-        copy(&object, &destination, false).unwrap();
+        copy(&object, &destination, false, Threads::default()).unwrap();
 
         assert_eq!(fs::read(&destination).unwrap(), bytes);
         assert!(is_read_only(&destination));
@@ -982,9 +1065,6 @@ mod tests {
             // how NTFS refuses a reflink: "incorrect function", wrapped in an HRESULT.
             #[cfg(windows)]
             io::Error::from_raw_os_error(0x8007_0001_u32.cast_signed()),
-            // ENOTSUP, how a mac volume without clones refuses one.
-            #[cfg(target_os = "macos")]
-            io::Error::from_raw_os_error(45),
         ];
         for refusal in refusals {
             let (folder, object) = cache(true);
@@ -1091,7 +1171,7 @@ mod tests {
         assert_eq!(placer.unlinked(), Some(Unlinked::NoLinks));
     }
 
-    /// whether the filesystem holding `folder` makes hardlinks, as NTFS, ext4 and APFS do and FAT
+    /// whether the filesystem holding `folder` makes hardlinks, as NTFS and ext4 do and FAT
     /// and exFAT do not.
     pub(super) fn makes_hardlinks(folder: &Path) -> bool {
         let original = folder.join("probe");
@@ -1182,12 +1262,47 @@ mod tests {
     #[test]
     fn work_spread_over_threads_comes_back_in_order() {
         let items: Vec<u64> = (0..1000).collect();
-        let doubled = run_all(&items, |item| item * 2);
+        let doubled = run_all(&items, Threads::default(), |item| item * 2);
         assert_eq!(
             doubled,
             items.iter().map(|item| item * 2).collect::<Vec<_>>()
         );
-        assert_eq!(run_all(&Vec::<u64>::new(), |item| *item), Vec::<u64>::new());
+        assert_eq!(
+            run_all(&Vec::<u64>::new(), Threads::default(), |item| *item),
+            Vec::<u64>::new()
+        );
+    }
+
+    #[test]
+    fn one_worker_runs_local_jobs_on_the_calling_thread() {
+        let threads = Threads::read(&|_| Some("1".into())).unwrap();
+        let calling = std::thread::current().id();
+        let items: Vec<u64> = (0..1000).collect();
+        let doubled = run_all(&items, threads, |item| {
+            assert_eq!(std::thread::current().id(), calling);
+            item * 2
+        });
+        assert_eq!(
+            doubled,
+            items.iter().map(|item| item * 2).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_capped_large_copy_keeps_every_byte() {
+        let folder = TempDir::new().unwrap();
+        let object = folder.path().join("object");
+        let destination = folder.path().join("placed.bin");
+        let bytes = vec![0x5a; 3 * 1024 * 1024];
+        fs::write(&object, &bytes).unwrap();
+        let threads = Threads::read(&|_| Some("1".into())).unwrap();
+        let mut placer = Placer::starting_at(folder.path().to_path_buf(), Method::Copy, None)
+            .with_threads(threads);
+        assert_eq!(
+            placer.place(&object, &destination, true).unwrap(),
+            Method::Copy
+        );
+        assert_eq!(fs::read(destination).unwrap(), bytes);
     }
 
     fn is_read_only(path: &Path) -> bool {

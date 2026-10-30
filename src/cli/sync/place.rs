@@ -23,10 +23,9 @@ use crate::plan::{self, Target};
 use crate::project::Project;
 use crate::project::lock::{Lock, LockedFile};
 use crate::project::manifest::Manifest;
-use crate::project::state::{Look, Placed};
+use crate::project::state::{Look, Placed, Synced};
 use crate::work::Work;
 
-/// what placing did.
 #[derive(Debug, Default, Serialize)]
 pub(crate) struct Placement {
     pub(crate) placed: u64,
@@ -89,10 +88,11 @@ impl<'a> Placing<'a> {
         lock: &'a Lock,
         cache: &Cache,
         force: bool,
-        survey: Survey,
+        mut survey: Survey,
     ) -> Result<Placing<'a>, Error> {
         let plan = plan::from_cache(manifest, lock, cache)?;
         let data_dir = project.data_dir(manifest)?;
+        survey.retarget(&project.root, &plan.targets);
         let _span = tracing::debug_span!("decide").entered();
         let actions = plan
             .targets
@@ -125,8 +125,8 @@ impl<'a> Placing<'a> {
 
     /// the locked files whose bytes placing needs and the cache lacks, each once, with the
     /// dataset each belongs to. an archive is listed when a file it unpacks to is missing. an
-    /// object a mark puts in doubt is hashed first, and one whose bytes changed is removed, so it
-    /// is listed too; one that cannot be removed is an error.
+    /// object a mark puts in doubt is hashed first, and changed bytes are listed for replacement.
+    /// a failed read, seal or change mark stops the run.
     pub(crate) fn missing(&self, cache: &Cache) -> Result<Vec<(String, &'a LockedFile)>, Error> {
         let needed: Vec<&Target> = self
             .targets
@@ -143,7 +143,7 @@ impl<'a> Placing<'a> {
             .collect();
         let _span = tracing::debug_span!("find_objects", objects = objects.len()).entered();
         let marks = cache.changed();
-        let found = place::run_all(&objects, |(digest, size)| {
+        let found = place::run_all(&objects, self.survey.threads, |(digest, size)| {
             cache.trusted(digest, Some(*size), &marks)
         });
         let mut present = HashSet::new();
@@ -161,12 +161,14 @@ impl<'a> Placing<'a> {
             .collect())
     }
 
-    /// removes what no dataset needs, places what is missing or outdated, and records it.
+    /// removes what no dataset needs, places what is missing or outdated, and records it, with
+    /// `synced` marked complete when every file the lock asks for ended up in place.
     pub(crate) fn apply(
         self,
         output: &Output,
         work: &Work,
         cache: &Cache,
+        synced: Option<Synced>,
     ) -> Result<Placement, Error> {
         let _span = tracing::debug_span!("place").entered();
         let Placing {
@@ -180,7 +182,7 @@ impl<'a> Placing<'a> {
         } = self;
         let mut placement = Placement::default();
         let wanted: HashSet<&str> = targets.iter().map(|target| target.path.as_str()).collect();
-        let mut placer = Placer::new(&data_dir, &project.own_folder());
+        let mut placer = Placer::new(&data_dir, &project.own_folder()).with_threads(survey.threads);
         // removing first means a file that moved never collides with its own old copy
         let removed = remove_unwanted(
             project,
@@ -199,11 +201,16 @@ impl<'a> Placing<'a> {
             actions,
             &mut placement,
         )?;
+        survey.smudge_edited();
         let needs_writing = survey.needs_writing;
         let checked = survey.started;
         let state = &mut survey.state;
         let (tallies, failure) = put_all(project, &mut placer, cache, &todo, state, checked, work);
-        if removed || adopted || needs_writing || !tallies.is_empty() {
+        let complete = failure.is_none() && placement.kept.is_empty() && unknown.is_empty();
+        let synced = synced.map(|synced| Synced { complete, ..synced });
+        let resynced = state.synced != synced;
+        state.synced = synced;
+        if removed || adopted || needs_writing || resynced || !tallies.is_empty() {
             project.write_state(state)?;
         }
         if let Some(error) = failure {
@@ -227,7 +234,7 @@ impl<'a> Placing<'a> {
         } = self;
         let mut placement = Placement::default();
         let wanted: HashSet<&str> = targets.iter().map(|target| target.path.as_str()).collect();
-        let mut placer = Placer::new(&data_dir, &project.own_folder());
+        let mut placer = Placer::new(&data_dir, &project.own_folder()).with_threads(survey.threads);
         let removed = remove_unwanted(
             project,
             &mut placer,
@@ -236,12 +243,56 @@ impl<'a> Placing<'a> {
             &unknown,
             &mut placement,
         )?;
-        if removed || survey.needs_writing {
+        survey.smudge_edited();
+        let forgot = survey.state.synced.take().is_some();
+        if removed || forgot || survey.needs_writing {
             project.write_state(&survey.state)?;
         }
         tell(output, manifest, &placer, &BTreeMap::new(), &placement);
         Ok(placement)
     }
+}
+
+/// data.toml and data.lock as a sync read them before it began.
+pub(crate) struct Seen {
+    pub(crate) manifest: Sha256,
+    /// none when the project had no data.lock yet.
+    pub(crate) lock: Option<Sha256>,
+}
+
+/// what a sync with nothing to do placed, found without reading what archives unpack to or
+/// planning: data.toml and data.lock are byte for byte as a sync that left every file they ask
+/// for in place left them, so the state records exactly those files, and each one still looks as
+/// recorded. anything else, or any doubt the survey raised, takes the long way.
+pub(crate) fn untouched(
+    project: &Project,
+    manifest: &Manifest,
+    survey: &Survey,
+    seen: &Seen,
+) -> Result<Option<Placement>, Error> {
+    let _span = tracing::debug_span!("untouched").entered();
+    let state = &survey.state;
+    let settled = state.synced.is_some_and(|synced| {
+        synced.complete && synced.manifest == seen.manifest && Some(synced.lock) == seen.lock
+    });
+    if !settled
+        || survey.needs_writing
+        || !survey.edited.is_empty()
+        || !survey.elsewhere.is_empty()
+        || !survey.vouched.is_empty()
+        || state
+            .files
+            .iter()
+            .any(|(path, placed)| survey.disk.get(path) != Some(&placed.look))
+    {
+        return Ok(None);
+    }
+    // placing refuses a data folder that became a link, and so does this
+    project.data_dir(manifest)?;
+    Ok(Some(Placement {
+        unchanged: state.files.len() as u64,
+        ..Placement::default()
+    }))
 }
 
 /// carries out every decision short of placing files: counts what stays, records files found to
@@ -412,7 +463,7 @@ fn remove_unwanted(
         match survey.disk.get(&path) {
             None => {}
             Some(look) if *look == before.look && !survey.edited.contains(&path) => {
-                let file = project.root.join(&path);
+                let file = project.root.join(survey.listed.get(&path).unwrap_or(&path));
                 match now(&file) {
                     Some(current) if current == *look => {
                         placer
@@ -473,7 +524,6 @@ pub(crate) fn holds_target(target: &Target, look: &Look, path: &Path) -> bool {
     look.size == target.size && Sha256::of_file(path).is_ok_and(|digest| digest == target.sha256)
 }
 
-/// whether the file at `path` may be written to now.
 pub(crate) fn now_writable(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.permissions().readonly())
 }
@@ -482,13 +532,12 @@ pub(super) fn local(path: &Path, err: &std::io::Error) -> Error {
     Error::io(format_args!("could not place {}", path.display()), err)
 }
 
-/// what stops a run at an object that could not be checked or sealed, or whose changed bytes
-/// could not be removed.
+/// what stops a run at an object that could not be checked, sealed or marked for repair.
 pub(crate) fn doubtful(doubt: &Doubt) -> Error {
     let object = doubt.object.display();
     if doubt.changed {
         Error::io(
-            format_args!("could not remove {object}, a cached file whose bytes changed"),
+            format_args!("could not mark {object}, a cached file whose bytes changed"),
             &doubt.error,
         )
     } else {
@@ -561,7 +610,7 @@ mod tests {
         }
         project.write_state(&state).unwrap();
         let before = nanos(SystemTime::now());
-        let survey = Survey::read(&project, "data");
+        let survey = Survey::read(&project, "data", crate::threads::Threads::default());
         let surveyed = nanos(SystemTime::now());
         let started = survey.started;
         assert!((before..=surveyed).contains(&started));
@@ -591,12 +640,15 @@ mod tests {
                 color: false,
                 unicode: false,
                 interactive: false,
+                watched: false,
             },
             Level::Quiet,
             false,
             false,
         );
-        placing.apply(&output, &Work::default(), &cache).unwrap();
+        placing
+            .apply(&output, &Work::default(), &cache, None)
+            .unwrap();
         let (recorded, _) = project.state();
         for name in names {
             let checked = recorded.files[&format!("data/weather/{name}.csv")].checked;

@@ -4,17 +4,18 @@ mod args;
 mod cache;
 mod fetch;
 mod get;
+mod help;
 mod logs;
 mod project;
 mod status;
 mod sync;
 mod usage;
 
+use std::borrow::Cow;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use clap::Parser;
 use serde::Serialize;
 
 use crate::cache::Cache;
@@ -23,6 +24,7 @@ use crate::net::{self, Net, Notice};
 use crate::output::{Level, Output, Style};
 use crate::source;
 use crate::stop::Stop;
+use crate::threads::Threads;
 use crate::units;
 use crate::work::Work;
 
@@ -39,6 +41,11 @@ struct Context {
     offline: net::Offline,
     yes: bool,
     jobs: usize,
+    rate: Option<Arc<net::Rate>>,
+    threads: Threads,
+    /// whether a large download may be split across streams, which `FETCHLOOM_SPLIT=1` asks
+    /// for.
+    split: bool,
     work: Arc<Work>,
     stop: Arc<Stop>,
 }
@@ -51,6 +58,9 @@ impl Context {
             offline: net::Offline::No,
             yes: false,
             jobs: JOBS,
+            rate: None,
+            threads: Threads::default(),
+            split: false,
             work: Arc::default(),
             stop: Arc::default(),
         }
@@ -68,14 +78,51 @@ impl Context {
                     net::ATTEMPTS
                 ));
             }
+            Notice::Waiting {
+                host,
+                quota,
+                window,
+                wait,
+            } => output.step("Waiting", &rate_wait(&host, quota, window, wait)),
         });
         let options = net::Options {
             offline: self.offline,
             jobs: self.jobs,
             credentials: source::credentials(&|name| std::env::var_os(name)),
+            split: self.split,
         };
-        Net::new(options, self.work.clone(), self.stop.clone(), notify)
+        Net::new(options, self.work.clone(), self.stop.clone(), notify).with_rate(self.rate.clone())
     }
+}
+
+/// why requests wait for a host: `20 s for zenodo.org, whose limit of 133 requests is used up`.
+fn rate_wait(host: &str, quota: Option<u64>, window: Option<Duration>, wait: Duration) -> String {
+    let wait = units::seconds(Duration::from_secs(
+        wait.as_secs() + u64::from(wait.subsec_nanos() > 0),
+    ));
+    let Some(quota) = quota else {
+        return format!("{wait} for {host}, which asked for a pause");
+    };
+    let every = window.map_or_else(String::new, |window| {
+        let seconds = window.as_secs();
+        match seconds {
+            60 => " every minute".to_owned(),
+            3600 => " every hour".to_owned(),
+            86_400 => " every day".to_owned(),
+            _ if seconds % 60 == 0 => format!(" every {} minutes", seconds / 60),
+            _ => format!(" every {seconds} s"),
+        }
+    });
+    format!(
+        "{wait} for {host}, whose limit of {}{every} is used up",
+        units::count(quota, "request", "requests")
+    )
+}
+
+/// whether large downloads may split: only when `FETCHLOOM_SPLIT=1` asks, since they lost on lan
+/// and home in the lab while they won on far.
+fn splits(value: Option<std::ffi::OsString>) -> bool {
+    value.is_some_and(|value| value == "1")
 }
 
 /// `FETCHLOOM_JOBS`, or the default.
@@ -95,7 +142,9 @@ fn jobs(var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Result<usize, Error
                     value.display()
                 ),
             )
-            .help(format!("unset it to use the default of {JOBS}"))
+            .help(format!(
+                "unset FETCHLOOM_JOBS to use the default of {JOBS}, or set it to a number from 1 to 256"
+            ))
         })
 }
 
@@ -134,12 +183,12 @@ fn unusable(folder: &std::path::Path, err: &std::io::Error) -> Error {
             path.display()
         ),
     )
-    .help("move the project to a folder with a shorter path")
+    .help("move the project to a folder with a shorter path, then run the same command there")
 }
 
 pub(crate) fn run() -> ExitCode {
     let started = Instant::now();
-    let args = match args::Args::try_parse() {
+    let args = match args::read() {
         Ok(args) => args,
         Err(err) => return usage::answer(&err, started),
     };
@@ -154,12 +203,16 @@ pub(crate) fn run() -> ExitCode {
         var("FETCHLOOM_OFFLINE").is_some_and(|value| value == "1"),
     );
     context.yes = global.yes;
+    context.split = splits(var("FETCHLOOM_SPLIT"));
     if args.version {
         return about(
             &context,
             &format!("fetchloom {}", env!("CARGO_PKG_VERSION")),
             started,
         );
+    }
+    if let Some(args::Command::Help(asked)) = &args.command {
+        return help::show(&context, &asked.topic, started);
     }
     let name = args.command.as_ref().map(args::Command::name);
     let _command = tracing::debug_span!("command", name).entered();
@@ -168,6 +221,10 @@ pub(crate) fn run() -> ExitCode {
     {
         return finish::<()>(&context, name, Err(unusable(folder, &err)), started);
     }
+    match Threads::read(&var) {
+        Ok(threads) => context.threads = threads,
+        Err(error) => return finish::<()>(&context, name, Err(error), started),
+    }
     let Some(command) = args.command else {
         return alone(&context, started);
     };
@@ -175,10 +232,13 @@ pub(crate) fn run() -> ExitCode {
         Ok(jobs) => context.jobs = jobs,
         Err(error) => return finish::<()>(&context, name, Err(error), started),
     }
+    match net::Rate::read(&var) {
+        Ok(rate) => context.rate = rate,
+        Err(error) => return finish::<()>(&context, name, Err(error), started),
+    }
     dispatch(&context, command, started)
 }
 
-/// runs a command and turns how it ended into an exit code.
 fn dispatch(context: &Context, command: args::Command, started: Instant) -> ExitCode {
     let name = Some(command.name());
     match command {
@@ -226,6 +286,7 @@ fn dispatch(context: &Context, command: args::Command, started: Instant) -> Exit
             let outcome = block_on(context, get::run(context, args));
             finish(context, name, outcome, started)
         }
+        args::Command::Help(asked) => help::show(context, &asked.topic, started),
     }
 }
 
@@ -253,7 +314,7 @@ fn alone(context: &Context, started: Instant) -> ExitCode {
         }
         Err(_) => about(
             context,
-            &format!("fetchloom {}\n\n{WELCOME}", env!("CARGO_PKG_VERSION")),
+            &format!("fetchloom {}\n\n{}", env!("CARGO_PKG_VERSION"), args::INTRO),
             started,
         ),
     }
@@ -272,7 +333,7 @@ fn ask(output: &Output, yes: bool, what: &str, size: &str) -> Result<(), Error> 
     if yes {
         return Ok(());
     }
-    match output.confirm(&format!("download {what} ({size})?")) {
+    match output.confirm(&format!("download {what} ({size})?"))? {
         Some(true) => Ok(()),
         Some(false) => Err(Error::new(
             Kind::Unconfirmed,
@@ -280,9 +341,11 @@ fn ask(output: &Output, yes: bool, what: &str, size: &str) -> Result<(), Error> 
         )),
         None => Err(Error::new(
             Kind::Unconfirmed,
-            format!("downloading {what} needs {size}, and there is no terminal to ask first"),
+            format!(
+                "downloading {what} needs {size}, and fetchloom cannot ask for confirmation here"
+            ),
         )
-        .help("add --yes to download anyway")),
+        .help("add --yes to approve this download")),
     }
 }
 
@@ -293,7 +356,7 @@ fn block_on<T>(
 ) -> Result<T, Error> {
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
+        .worker_threads(context.threads.limit(workers))
         .enable_all()
         .build()
         .map_err(|err| Error::io("could not start", &err))?;
@@ -319,6 +382,10 @@ fn finish<T: Serialize>(
 ) -> ExitCode {
     let elapsed = started.elapsed();
     let counts = context.work.counts();
+    let outcome = outcome.map_err(|error| match command_line(std::env::args_os().skip(1)) {
+        Some(line) => error.naming(&line),
+        None => error,
+    });
     context
         .output
         .document(command, outcome.as_ref(), counts, elapsed);
@@ -332,20 +399,6 @@ fn finish<T: Serialize>(
     }
 }
 
-/// what `fetchloom` alone prints outside a project, below the version. it ends with a command to
-/// copy.
-const WELCOME: &str = "  fetchloom add <link>    add a dataset, pin it and download it into data/
-  fetchloom sync          make data/ match data.lock on this machine
-  fetchloom status        see what changed
-  fetchloom path <name>   print where a dataset is, for scripts
-  fetchloom get <link>    fetch something once, without a project
-
-<link> can be a DOI, a zenodo, figshare, dataverse, osf, hugging face or kaggle id, or any link you would paste in a browser.
-
-get a first dataset into this folder:
-
-  fetchloom add zenodo:3608990";
-
 /// how much of the story `-q` and `-v` ask for.
 fn level(quiet: bool, verbose: u8) -> Level {
     match (quiet, verbose) {
@@ -353,5 +406,102 @@ fn level(quiet: bool, verbose: u8) -> Level {
         (false, 0) => Level::Normal,
         (false, 1) => Level::Verbose,
         (false, _) => Level::Debug,
+    }
+}
+
+/// quotes a word so suggested commands preserve spaces, patterns and shell metacharacters.
+fn shell_word(word: &str) -> Cow<'_, str> {
+    if !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:@%+=,~".contains(c))
+    {
+        Cow::Borrowed(word)
+    } else if word.contains(['\'', '"', '$', '\u{60}', '\\']) {
+        let quoted = if cfg!(windows) {
+            word.replace('\'', "''")
+        } else {
+            word.replace('\'', "'\"'\"'")
+        };
+        Cow::Owned(format!("'{quoted}'"))
+    } else {
+        Cow::Owned(format!("\"{word}\""))
+    }
+}
+
+/// the command line as typed, ready to copy, for help that says to run it again. none when an
+/// argument holds a secret no message may repeat, such as a token in a link, or is not unicode.
+fn command_line(args: impl Iterator<Item = std::ffi::OsString>) -> Option<String> {
+    let mut line = String::from("fetchloom");
+    for arg in args {
+        let arg = arg.into_string().ok()?;
+        let login = url::Url::parse(&arg)
+            .is_ok_and(|url| !url.username().is_empty() || url.password().is_some());
+        if login || matches!(net::mask_query(&arg), Cow::Owned(_)) {
+            return None;
+        }
+        line.push(' ');
+        line.push_str(&shell_word(&arg));
+    }
+    Some(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_command_line_is_named_as_typed_unless_it_holds_a_secret() {
+        let line = |args: &[&str]| command_line(args.iter().map(std::ffi::OsString::from));
+        assert_eq!(
+            line(&["add", "zenodo:3608990", "--select", "*.csv"]).as_deref(),
+            Some("fetchloom add zenodo:3608990 --select \"*.csv\"")
+        );
+        assert_eq!(
+            line(&["-C", "my project", "sync"]).as_deref(),
+            Some("fetchloom -C \"my project\" sync")
+        );
+        assert_eq!(line(&["get", "https://example.org/a.csv?token=abc"]), None);
+        assert_eq!(
+            line(&["get", "https://user:secret@example.org/a.csv"]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_word_a_shell_would_split_or_expand_is_quoted() {
+        assert_eq!(shell_word("zenodo:3608990"), "zenodo:3608990");
+        assert_eq!(
+            shell_word("https://example.org/a.csv?download=1&v=2"),
+            "\"https://example.org/a.csv?download=1&v=2\""
+        );
+        assert_eq!(shell_word("*.csv"), "\"*.csv\"");
+        assert_eq!(shell_word("my data"), "\"my data\"");
+    }
+
+    #[test]
+    fn suggested_commands_keep_shell_metacharacters_literal() {
+        assert_eq!(shell_word("$notes"), "'$notes'");
+        assert_eq!(shell_word("a\"b"), "'a\"b'");
+        assert_eq!(shell_word(r"data\notes"), r"'data\notes'");
+        assert_eq!(
+            shell_word("a'b"),
+            if cfg!(windows) {
+                "'a''b'"
+            } else {
+                "'a'\"'\"'b'"
+            }
+        );
+    }
+
+    #[test]
+    fn downloads_split_only_when_asked() {
+        assert!(
+            !splits(None),
+            "split downloads lost in the lab on lan and home"
+        );
+        assert!(splits(Some("1".into())));
+        assert!(!splits(Some("0".into())));
+        assert!(!splits(Some(String::new().into())));
     }
 }
