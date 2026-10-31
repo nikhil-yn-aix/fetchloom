@@ -1,3 +1,4 @@
+import tempfile
 import os
 import unittest
 
@@ -7,7 +8,7 @@ class LiveTests(unittest.TestCase):
         from pathlib import Path
         import shutil
         import live
-        root = Path("/srv/fl-bench/unit-live-files")
+        root = Path(tempfile.mkdtemp(prefix="fl-bench-")) / "unit-live-files"
         (root / "generated").mkdir(parents=True)
         try:
             (root / "value").write_bytes(b"abc")
@@ -41,9 +42,10 @@ class NativeIntegrityTests(unittest.TestCase):
         try:
             for name in ("home", "cache", "scratch"):
                 (work / name).mkdir()
-            env = tools.Tool("/home/fl/bin/fetchloom").env(work)
+            binary = os.environ.get("FL_BENCH_FETCHLOOM", "/home/fl/bin/fetchloom")
+            env = tools.Tool(binary).env(work)
             env["KAGGLEHUB_CACHE"] = str(work / "cache" / "kaggle")
-            result = run.measure(live.command(dataset["tool"], dataset, work, Path("/home/fl/bin/fetchloom")),
+            result = run.measure(live.command(dataset["tool"], dataset, work, Path(binary)),
                                  work, env, work / "log", 120)
             self.assertFalse(result["timeout"])
             self.assertEqual(result["exit_code"], 1)
