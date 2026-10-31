@@ -38,7 +38,7 @@ pub(crate) struct Output {
     warnings: Mutex<Vec<String>>,
 }
 
-/// the document `--json` prints, described in docs/formats.md.
+/// the document `--json` prints, described in docs/user/reference/json-output.md.
 #[derive(Serialize)]
 struct Document<'a, T> {
     schema: u32,
@@ -169,6 +169,14 @@ impl Output {
     pub(crate) fn answer(&self, text: &str) {
         if !self.json {
             let _ = writeln!(std::io::stdout().lock(), "{text}");
+        }
+    }
+
+    /// an answer the story already showed, printed only when a script reads stdout or `-q`
+    /// hid the story.
+    pub(crate) fn answer_untold(&self, text: &str) {
+        if !self.shows_next() {
+            self.answer(text);
         }
     }
 
