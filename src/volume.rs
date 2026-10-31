@@ -43,8 +43,16 @@ impl Volume {
     /// may require clearing the old file's read-only flag; restoring it through the same handle
     /// also restores any placed hardlinks, without changing the new file at the name.
     pub(crate) fn replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+        // FAT and exFAT on windows answer a rename over a read-only file with "already exists"
         let refused = match self.rename(from, to) {
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => err,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists
+                ) =>
+            {
+                err
+            }
             renamed => return renamed,
         };
         let file = open_attributes(to)?;
@@ -54,6 +62,17 @@ impl Volume {
             return Err(refused);
         }
         file.set_permissions(writable(before.clone()))?;
+        if self.can_hardlink() == Some(false) {
+            // FAT and exFAT: an open handle blocks renaming over the old file, and some refuse to
+            // rename over a file at all. the old file has no other name, so it may go first
+            drop(file);
+            if self.rename(from, to).is_ok() {
+                return Ok(());
+            }
+            (self.remove_file)(to)?;
+            return self.rename(from, to);
+        }
+        // a hardlink placed in a project may still name the old file, so it gets its flag back
         let renamed = self.rename(from, to);
         let restored = file.set_permissions(before);
         renamed.and(restored)
