@@ -127,6 +127,9 @@ pub(crate) enum Event {
         total: Option<u64>,
         resumed: u64,
     },
+    WebPage {
+        name: Option<String>,
+    },
     Bytes(u64),
 }
 
@@ -214,7 +217,12 @@ impl Net {
         if self.offline.enabled() {
             return known
                 .map(|record| fetched(record, Origin::Cache))
-                .ok_or_else(|| failure::offline(&fetch.url, self.offline));
+                .ok_or_else(|| {
+                    // a link fetched before has a record, so its bytes are the ones missing
+                    let pinned = fetch.expect.sha256.is_some()
+                        || cache.url_record(fetch.url.as_str()).is_some();
+                    failure::offline(&fetch.url, self.offline, pinned)
+                });
         }
         self.typed
             .check(&fetch.from)
@@ -400,7 +408,7 @@ impl Net {
             status => return Err(failure::refusal(from, status, &head)),
         };
         let total = headers::total_length(&head, status);
-        let name = server_name(&head)?;
+        let name = describe_response(&response, &fetch.url, on)?;
         let proven = pinned || if_range(&validators).is_some();
         let splits = *split && self.may_split(total, status, &head, proven);
         let body = Body {
@@ -726,8 +734,21 @@ impl Net {
     }
 }
 
-fn server_name(head: &header::HeaderMap) -> Result<Option<String>, Failure> {
-    let name = headers::file_name(head);
+fn describe_response(
+    response: &reqwest::Response,
+    url: &Url,
+    on: Listener<'_>,
+) -> Result<Option<String>, Failure> {
+    let name = headers::file_name(response.headers()).or_else(|| {
+        let path = crate::name::from_url(url).unwrap_or_default();
+        if std::path::Path::new(&path).extension().is_some() {
+            return None;
+        }
+        response
+            .extensions()
+            .get::<super::RedirectName>()
+            .map(|name| name.0.clone())
+    });
     if let Some(given) = name.as_deref()
         && given.contains(crate::name::is_bidi_control)
     {
@@ -741,6 +762,9 @@ fn server_name(head: &header::HeaderMap) -> Result<Option<String>, Failure> {
             )
             .help("ask the file's publisher to remove the control character from its name"),
         ));
+    }
+    if headers::is_html(response.headers()) {
+        on(Event::WebPage { name: name.clone() }).map_err(Failure::Final)?;
     }
     Ok(name)
 }

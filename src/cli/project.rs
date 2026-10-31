@@ -35,7 +35,7 @@ pub(super) struct Report {
     placement: Option<Placement>,
 }
 
-pub(super) async fn add(context: &Context, args: Add) -> Result<Report, Error> {
+pub(super) async fn add(context: &Context, mut args: Add) -> Result<Report, Error> {
     let here =
         std::env::current_dir().map_err(|err| Error::io("cannot read the current folder", &err))?;
     let project = Project::find(&here).unwrap_or(Project { root: here });
@@ -47,13 +47,17 @@ pub(super) async fn add(context: &Context, args: Add) -> Result<Report, Error> {
         String::new()
     };
     let manifest = Manifest::parse(&text)?;
+    let net = Arc::new(net(context, &manifest));
+    if crate::source::search::is_search(&args.link) {
+        args.link = super::search::pick(context, net.as_ref(), &args.link, "add").await?;
+    }
     let parsed = Reference::parse(&args.link)?;
+    engine::tell_raw(&context.output, &args.link, &parsed.reference);
     parsed.reference.check_shareable()?;
     // no answer from the source changes whether the name --as gives is usable
     if let Some(asked) = args.name.as_deref() {
         usable(asked, &manifest)?;
     }
-    let net = Arc::new(net(context, &manifest));
     if let Reference::Url(url) = &parsed.reference {
         net.typed(url);
     }
@@ -79,7 +83,7 @@ pub(super) async fn add(context: &Context, args: Add) -> Result<Report, Error> {
     let mut entry = alone.datasets["new"].clone();
     entry.lines.clear();
     engine::filter(&parsed.reference.to_string(), &entry, &listing)?;
-    let old = project.lock()?;
+    let (old, lock_text) = project.lock_and_text()?.unzip();
     if args.name.is_none()
         && let Some(name) = present(&manifest, old.as_ref(), &entry, &listing)
     {
@@ -114,8 +118,9 @@ pub(super) async fn add(context: &Context, args: Add) -> Result<Report, Error> {
         None,
     )
     .await;
-    let (lock_changed, placement) = synced
-        .map_err(|error| restore(&project, existed.then_some(text.as_str()), &name, error))?;
+    let before = (existed.then_some(text.as_str()), lock_text.as_deref());
+    let (lock_changed, placement) =
+        synced.map_err(|error| restore(&project, before, &name, error))?;
     if project.ignore_in_git(&new_manifest.data_dir)? {
         context.output.step(
             "Ignored",
@@ -134,29 +139,44 @@ pub(super) async fn add(context: &Context, args: Add) -> Result<Report, Error> {
     })
 }
 
-/// puts data.toml back as it was before `add`, or removes it when `add` created it, so a dataset
-/// that could not be fetched never stays behind.
-fn restore(project: &Project, before: Option<&str>, name: &str, mut failure: Error) -> Error {
-    let restored = match before {
-        Some(text) => project.write(manifest::FILE, text.as_bytes()),
-        None => std::fs::remove_file(project.manifest_path())
-            .map_err(|err| Error::io("could not remove data.toml", &err)),
-    };
-    if let Err(err) = restored {
-        failure = failure.detail(format!("could not restore data.toml: {err}"));
-        if let Some(help) = err.help {
-            failure = failure.detail(help);
-        }
-        failure = match before {
-            Some(text) => failure
-                .detail("restore data.toml from this backup text (decode it as a JSON string):")
-                .detail(serde_json::Value::String(text.to_owned()).to_string()),
-            None => failure.detail(format!(
-                "remove the {name} dataset entry from data.toml, or remove data.toml if it holds nothing else"
-            )),
+/// restores both project files after a failed add, including their original absence.
+fn restore(
+    project: &Project,
+    (manifest, lock): (Option<&str>, Option<&str>),
+    name: &str,
+    mut failure: Error,
+) -> Error {
+    let mut complete = true;
+    for (file, before) in [(manifest::FILE, manifest), (lock::FILE, lock)] {
+        let restored = match before {
+            Some(text) => project.write(file, text.as_bytes()),
+            None => match std::fs::remove_file(project.root.join(file)) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(Error::io(format!("could not remove {file}"), &err)),
+            },
         };
+        if let Err(err) = restored {
+            complete = false;
+            failure = failure.detail(format!("could not restore {file}: {err}"));
+            if let Some(help) = err.help {
+                failure = failure.detail(help);
+            }
+            failure = match before {
+                Some(text) => failure
+                    .detail(format!("restore {file} from this backup text (decode it as a JSON string):"))
+                    .detail(serde_json::Value::String(text.to_owned()).to_string()),
+                None => failure.detail(format!(
+                    "remove the {name} dataset entry from {file}, or remove {file} if it holds nothing else"
+                )),
+            };
+        }
     }
-    failure
+    failure.detail(if complete {
+        "restored data.toml and data.lock to their state before add"
+    } else {
+        "could not finish rolling back data.toml and data.lock; follow the recovery steps above"
+    })
 }
 
 /// the dataset in data.toml that already pins what was just resolved, under any spelling of its
@@ -298,6 +318,15 @@ pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, 
     let project = find()?;
     let _held = hold(context, &project, "sync").await?;
     let (text, manifest) = project.manifest()?;
+    if args.locked {
+        let Some(lock) = project.lock()? else {
+            return Err(Error::new(Kind::Outdated, "there is no data.lock yet")
+                .help("run `fetchloom lock` and commit data.lock, or sync without --locked"));
+        };
+        check(&project, &manifest, Some(&lock)).map_err(|error| {
+            error.help("run `fetchloom lock` and commit data.lock, or sync without --locked")
+        })?;
+    }
     let read = project.lock_and_text()?;
     let seen = Seen {
         manifest: digest::sha256(text.as_bytes()),
@@ -881,12 +910,10 @@ fn unused(name: &str, manifest: &Manifest) -> Result<(), Error> {
     Ok(())
 }
 /// how data.toml records a reference: the canonical id where a source has one, and the link as
-/// pasted for drive, dropbox and plain links, which people recognize by their link.
+/// pasted for drive and dropbox, and the raw endpoint for plain file links.
 fn stored_reference(typed: &str, parsed: &Parsed) -> String {
     match parsed.reference {
-        Reference::Url(_) | Reference::Drive(_) | Reference::Dropbox(_)
-            if typed.contains("://") =>
-        {
+        Reference::Drive(_) | Reference::Dropbox(_) if typed.contains("://") => {
             typed.trim().to_owned()
         }
         _ => parsed.reference.to_string(),
@@ -907,6 +934,16 @@ fn net(context: &Context, manifest: &Manifest) -> Net {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn raw_references_are_written_instead_of_repository_pages() {
+        let typed = "https://github.com/org/repo/blob/main/iris.csv";
+        let parsed = crate::source::Reference::parse(typed).unwrap();
+        assert_eq!(
+            super::stored_reference(typed, &parsed),
+            "https://raw.githubusercontent.com/org/repo/main/iris.csv"
+        );
+    }
+
     use super::*;
     use crate::output::{Level, Output, Style};
     use crate::source::recorded::block_on;
