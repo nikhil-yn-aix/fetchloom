@@ -70,6 +70,16 @@ impl Kind {
     }
 }
 
+/// one failed download, kept whole for scripts when the human summary is shortened.
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct FileFailure {
+    pub(crate) file: String,
+    pub(crate) kind: &'static str,
+    pub(crate) message: String,
+    pub(crate) details: Vec<String>,
+    pub(crate) help: Option<String>,
+}
+
 /// a failure: what happened in one sentence, supporting lines, and what to do next.
 #[derive(Clone, Debug)]
 pub(crate) struct Error {
@@ -77,6 +87,9 @@ pub(crate) struct Error {
     pub(crate) message: String,
     pub(crate) details: Vec<String>,
     pub(crate) help: Option<String>,
+    /// a command's partial result, kept beside the error. boxed, since most errors carry none
+    pub(crate) result: Option<Box<serde_json::Value>>,
+    pub(crate) failures: Vec<FileFailure>,
 }
 
 impl Error {
@@ -85,6 +98,8 @@ impl Error {
             kind,
             message: message.into(),
             details: Vec::new(),
+            result: None,
+            failures: Vec::new(),
             help: (kind == Kind::NetworkStatus).then(|| {
                 "check the link in a browser, then run the same command again, or ask its owner for a direct download link"
                     .to_owned()
@@ -100,6 +115,11 @@ impl Error {
             Some(help) => error.help(help),
             None => error,
         }
+    }
+
+    pub(crate) fn with_result(mut self, result: serde_json::Value) -> Error {
+        self.result = Some(Box::new(result));
+        self
     }
 
     pub(crate) fn detail(mut self, line: impl Into<String>) -> Error {

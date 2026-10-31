@@ -81,11 +81,14 @@ fn a_dataset_that_is_one_zip_lands_unpacked_and_leaves_the_cache() -> Result {
     ok(&again)?;
     assert_eq!(
         text(&again.stderr)?,
-        "✓ all pinned files are in place. nothing to do\n"
+        "         Ok all pinned files are in place, nothing to do\n"
     );
     assert_eq!(server.requests().len(), 1);
     let status = sandbox.run(&["status"])?;
-    assert_eq!(text(&status.stderr)?, "✓ everything matches data.lock\n");
+    assert_eq!(
+        text(&status.stderr)?,
+        "         Ok everything matches data.lock\n"
+    );
     Ok(())
 }
 
@@ -379,7 +382,7 @@ fn add_of_an_empty_archive_does_not_offer_a_path() -> Result {
     ok(&output)?;
     let stderr = text(&output.stderr)?;
     assert!(
-        stderr.contains("added empty. its archives contain no regular files"),
+        stderr.contains("Added empty, its archives contain no regular files"),
         "{stderr}"
     );
     assert!(!stderr.contains("fetchloom path"), "{stderr}");
@@ -388,7 +391,7 @@ fn add_of_an_empty_archive_does_not_offer_a_path() -> Result {
     ok(&again)?;
     let stderr = text(&again.stderr)?;
     assert!(
-        stderr.contains("empty is already in data.toml. its archives contain no regular files"),
+        stderr.contains("empty is already in data.toml, its archives contain no regular files"),
         "{stderr}"
     );
     assert!(!stderr.contains("its files are in"), "{stderr}");
@@ -493,5 +496,35 @@ fn a_cached_archive_whose_bytes_changed_is_fetched_again() -> Result {
         lock.contains(&format!("unpacks_to = \"sha256:{V7_TREE}\"")),
         "{lock}"
     );
+    Ok(())
+}
+
+#[test]
+fn path_checks_known_archive_members_before_syncing() -> Result {
+    let sandbox = Sandbox::new()?;
+    let zip = fixture("python.zip")?;
+    let server = Server::start(PATH, vec![file(&zip, "\"z1\""), file(&zip, "\"z1\"")])?;
+    ok(&sandbox.run(&["add", &server.url])?)?;
+    for known in [true, false] {
+        let clone = sandbox.folder(if known {
+            "known-clone"
+        } else {
+            "unknown-clone"
+        })?;
+        for name in ["data.toml", "data.lock"] {
+            fs::copy(sandbox.work().join(name), clone.join(name))?;
+        }
+        let mut command = sandbox.command_in(&clone, &["--json", "path", "dataset/no.csv"]);
+        if !known {
+            command.env("FETCHLOOM_CACHE", sandbox.folder("cold-cache")?);
+        }
+        let output = command.output()?;
+        assert_eq!(output.status.code(), Some(2), "{}", text(&output.stdout)?);
+        assert_eq!(clone.join("data").exists(), !known);
+        if !known {
+            holds_the_archive(&clone.join("data").join("dataset"))?;
+        }
+    }
+    assert_eq!(server.requests().len(), 2);
     Ok(())
 }

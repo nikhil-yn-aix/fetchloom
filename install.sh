@@ -1,5 +1,5 @@
 #!/bin/sh
-# installs fetchloom and fl from a github release into ~/.local/bin, and adds that folder to
+# installs fetchloom from a github release into ~/.local/bin, and adds that folder to
 # PATH in your shell profiles when PATH lacks it.
 #
 #   curl -LsSf https://github.com/nikhil-yn-aix/fetchloom/releases/latest/download/install.sh | sh
@@ -11,7 +11,6 @@
 set -eu
 
 repository=https://github.com/nikhil-yn-aix/fetchloom
-target=x86_64-unknown-linux-musl
 bin_dir=$HOME/.local/bin
 
 fail() {
@@ -44,10 +43,14 @@ else
     fail "installing fetchloom needs sha256sum or shasum to check the download"
 fi
 
-case "$(uname -s)/$(uname -m)" in
-    Linux/x86_64 | Linux/amd64) ;;
-    *) fail "there is no fetchloom build for $(uname -s) on $(uname -m). build it from source: $repository#install" ;;
+system=$(uname -s)
+machine=$(uname -m)
+case "$system/$machine" in
+    Linux/x86_64 | Linux/amd64) arch=x86_64 ;;
+    Linux/aarch64 | Linux/arm64) arch=aarch64 ;;
+    *) fail "there is no fetchloom build for $system on $machine. supported linux machines: x86_64, amd64, aarch64, arm64. build it from source: $repository#install" ;;
 esac
+target=$arch-unknown-linux-musl
 
 version=${1:-${FETCHLOOM_VERSION:-}}
 version=${version#v}
@@ -98,14 +101,14 @@ fi
 
 tar -xzf "$work/$asset" -C "$work"
 folder=$work/${asset%.tar.gz}
-for name in fetchloom fl; do
+for name in fetchloom; do
     [ -f "$folder/$name" ] || fail "$asset holds no $name. nothing was installed"
 done
-for name in fetchloom fl; do
+for name in fetchloom; do
     mv -f "$folder/$name" "$bin_dir/$name"
 done
 installed=$("$bin_dir/fetchloom" --version)
-echo "installed $installed and fl in $bin_dir"
+echo "installed $installed in $bin_dir"
 
 case ":$PATH:" in
     *":$bin_dir:"* | *":$bin_dir/:"*)

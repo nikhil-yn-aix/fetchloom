@@ -104,7 +104,7 @@ fn adding_the_same_dataset_again_changes_nothing() -> Result {
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert_eq!(
         stderr,
-        "✓ iris is already in data.toml. its files are in data/iris\n"
+        "         Ok iris is already in data.toml, its files are in data/iris\n"
     );
     assert_eq!(fs::read(sandbox.work().join("data.toml"))?, before);
     assert_eq!(server.requests().len(), 1, "nothing is downloaded twice");
@@ -133,7 +133,7 @@ fn a_second_sync_does_nothing_at_all() -> Result {
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(
         text(&output.stderr)?,
-        "✓ all pinned files are in place. nothing to do\n"
+        "         Ok all pinned files are in place, nothing to do\n"
     );
     let quiet = json(&sandbox.run(&["--json", "sync"])?)?;
     assert_eq!(quiet["work"]["requests"], 0);
@@ -400,7 +400,7 @@ fn upgrading_to_the_same_data_leaves_the_lock_alone() -> Result {
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert_eq!(
         stderr,
-        "✓ data.lock was already up to date. nothing to do\n"
+        "         Ok data.lock is already up to date, nothing to do\n"
     );
     assert_eq!(
         fs::read_to_string(&path)?,
@@ -549,7 +549,7 @@ fn status_lists_what_differs() -> Result {
     let folder = sandbox.work().join("data").join("iris");
     assert_eq!(
         text(&sandbox.run(&["status"])?.stderr)?,
-        "✓ everything matches data.lock\n"
+        "         Ok everything matches data.lock\n"
     );
     delete(&folder.join("iris.csv"))?;
     fs::write(folder.join("notes.txt"), "mine")?;
@@ -569,12 +569,15 @@ fn fetchloom_alone_in_a_project_sums_up_its_status() -> Result {
     let calm = sandbox.command_in(&inner, &[]).output()?;
     assert_eq!(calm.status.code(), Some(0));
     assert!(calm.stdout.is_empty(), "{}", text(&calm.stdout)?);
-    assert_eq!(text(&calm.stderr)?, "✓ everything matches data.lock\n");
+    assert_eq!(
+        text(&calm.stderr)?,
+        "         Ok everything matches data.lock\n"
+    );
     delete(&inner.join("iris.csv"))?;
     let missing = sandbox.run(&[])?;
     assert_eq!(
         text(&missing.stderr)?,
-        "✓ found 1 difference from data.lock\n  hint: `fetchloom status` lists what differs\n"
+        "      Found 1 difference from data.lock\n  hint: `fetchloom status` lists what differs\n"
     );
     let document = json(&sandbox.run(&["--json"])?)?;
     assert_eq!(document["command"], "status");
@@ -610,13 +613,13 @@ fn the_cache_knows_its_projects_and_checks_its_files() -> Result {
     let gc = sandbox.run(&["cache", "gc"])?;
     assert_eq!(
         text(&gc.stderr)?,
-        "✓ no cached data files or download leftovers were removed\n"
+        "         Ok no cached data files or download leftovers were removed\n"
     );
     let verify = sandbox.run(&["cache", "verify"])?;
     assert_eq!(verify.status.code(), Some(0));
     assert_eq!(
         text(&verify.stderr)?,
-        "✓ verified 1 file · 32 B. every one is intact\n"
+        "   Verified 1 file · 32 B, every one is intact\n"
     );
     fs::remove_file(sandbox.work().join("data.toml"))?;
     let forgotten = json(&sandbox.run(&["--json", "cache"])?)?;
@@ -781,7 +784,7 @@ fn duplicate_add_chooses_the_entry_with_matching_settings() -> Result {
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert_eq!(
         stderr,
-        "✓ z-packed is already in data.toml. its files are in data/z-packed\n"
+        "         Ok z-packed is already in data.toml, its files are in data/z-packed\n"
     );
     assert_eq!(
         fs::read_to_string(sandbox.work().join("data.toml"))?,
@@ -812,5 +815,172 @@ fn status_and_sync_explain_untracked_conflicts() -> Result {
         "{stderr}"
     );
     assert_eq!(fs::read(placed)?, b"my work");
+    Ok(())
+}
+
+#[test]
+fn failed_add_reports_manifest_rollback_and_recovery() -> Result {
+    for before in [None, Some("# keep this comment\n[datasets]\n")] {
+        for machine in [false, true] {
+            let sandbox = Sandbox::new()?;
+            let manifest = sandbox.work().join("data.toml");
+            if let Some(before) = before {
+                fs::write(&manifest, before)?;
+            }
+            let blocked = manifest.clone();
+            let mut response = vec![crate::support::Part::Action(Box::new(move || {
+                fs::remove_file(&blocked).unwrap();
+                fs::create_dir(&blocked).unwrap();
+            }))];
+            response.extend(reply("403 Forbidden", &[], b"denied"));
+            let server = Server::start(PATH, vec![response])?;
+            let mut args = vec!["add", server.url.as_str(), "--as", "iris"];
+            if machine {
+                args.push("--json");
+            }
+            let output = sandbox.run(&args)?;
+            assert!(!output.status.success());
+            let details = if machine {
+                let document = json(&output)?;
+                document["errors"][0]["details"]
+                    .as_array()
+                    .ok_or("missing error details")?
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                text(&output.stderr)?
+            };
+            assert!(details.contains("could not restore data.toml"), "{details}");
+            if let Some(before) = before {
+                assert!(
+                    details.contains("restore data.toml from this backup text"),
+                    "{details}"
+                );
+                assert!(
+                    details.contains(&serde_json::to_string(before)?),
+                    "{details}"
+                );
+            } else {
+                assert!(
+                    details.contains("remove the iris dataset entry"),
+                    "{details}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn remove_checks_cache_and_plan_before_changing_metadata() -> Result {
+    for blocked_cache in [true, false] {
+        let sandbox = Sandbox::new()?;
+        let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+        added(&sandbox, &server)?;
+        let manifest = sandbox.work().join("data.toml");
+        let lock = sandbox.work().join("data.lock");
+        let blocker = sandbox.work().join("blocked");
+        fs::write(&blocker, b"not a directory")?;
+        if !blocked_cache {
+            let text = fs::read_to_string(&manifest)?;
+            fs::write(
+                &manifest,
+                format!("[project]\ndata_dir = \"blocked\"\n\n{text}"),
+            )?;
+        }
+        let before = (fs::read(&manifest)?, fs::read(&lock)?);
+        let mut command = sandbox.command(&["--json", "remove", "iris"]);
+        if blocked_cache {
+            command.env("FETCHLOOM_CACHE", &blocker);
+        }
+        let output = command.output()?;
+        assert_eq!(output.status.code(), Some(50), "{}", text(&output.stdout)?);
+        assert_eq!(fs::read(&manifest)?, before.0);
+        assert_eq!(fs::read(&lock)?, before.1);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn remove_explains_how_to_finish_after_placement_fails() -> Result {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let path = sandbox.work().join("data").join("iris").join("iris.csv");
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .open(&path)?;
+    let output = sandbox.run(&["--json", "remove", "iris"])?;
+    assert_eq!(output.status.code(), Some(50));
+    let error = json(&output)?;
+    let details = error["errors"][0]["details"].to_string();
+    assert!(details.contains("fetchloom sync"), "{details}");
+    assert!(details.contains("finishes the removal"), "{details}");
+    assert!(!fs::read_to_string(sandbox.work().join("data.toml"))?.contains("datasets.iris"));
+    drop(held);
+    let synced = sandbox.run(&["sync"])?;
+    assert!(synced.status.success(), "{}", text(&synced.stderr)?);
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[test]
+fn status_reports_datasets_removed_from_the_manifest() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let clone = clone(&sandbox, "removed")?;
+    fs::write(clone.join("data.toml"), "[datasets]\n")?;
+    let before = fs::read(clone.join("data.lock"))?;
+    let output = sandbox.command_in(&clone, &["status"]).output()?;
+    assert!(output.status.success());
+    let stderr = text(&output.stderr)?;
+    assert!(stderr.contains("Removed"), "{stderr}");
+    assert!(stderr.contains("iris from data.toml"), "{stderr}");
+    assert!(stderr.contains("fetchloom sync"), "{stderr}");
+    assert!(!stderr.contains("everything matches"), "{stderr}");
+    let output = sandbox.command_in(&clone, &["--json", "status"]).output()?;
+    let report = json(&output)?;
+    assert_eq!(report["result"]["removed"], serde_json::json!(["iris"]));
+    assert_eq!(report["result"]["unlocked"], serde_json::json!([]));
+    assert_eq!(report["work"]["requests"], 0);
+    let brief = sandbox.command_in(&clone, &[]).output()?;
+    assert!(!text(&brief.stderr)?.contains("everything matches"));
+    assert_eq!(fs::read(clone.join("data.lock"))?, before);
+    Ok(())
+}
+
+#[test]
+fn path_rejects_an_impossible_locked_member_before_syncing() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    for cold in [false, true] {
+        let clone = clone(&sandbox, if cold { "cold-clone" } else { "warm-clone" })?;
+        let mut command =
+            sandbox.command_in(&clone, &["--json", "--offline", "path", "iris/no.csv"]);
+        if cold {
+            command.env("FETCHLOOM_CACHE", sandbox.folder("cold-cache")?);
+        }
+        let output = command.output()?;
+        assert_eq!(output.status.code(), Some(2), "{}", text(&output.stdout)?);
+        let report = json(&output)?;
+        assert_eq!(report["errors"][0]["kind"], "usage");
+        assert_eq!(report["work"]["requests"], 0);
+        assert!(
+            !clone.join("data").exists(),
+            "an impossible member must not place data"
+        );
+        assert!(
+            !clone.join(".fetchloom").exists(),
+            "an impossible member must not sync"
+        );
+    }
     Ok(())
 }

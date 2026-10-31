@@ -26,9 +26,9 @@ quote patterns so your shell passes them unchanged. they match source paths befo
 
 adding an existing reference with the same filters and extraction setting syncs it without another entry. different settings fail unless you supply an unused `--as` name. to change an existing entry, edit `data.toml`.
 
-`remove <name>` removes one dataset from the manifest and lock, then deletes its unchanged managed files. it downloads nothing. edited files stay with a warning; unrelated extra files stay too. an existing file adopted because it matched the lock counts as managed.
+`remove <name>` opens the cache and plans removal before changing the manifest or lock, then removes the dataset and deletes its unchanged managed files. if deleting files fails after metadata is written, fix the reported error and run `fetchloom sync` to finish removal. it downloads nothing. edited files stay with a warning; unrelated extra files stay too. an existing file adopted because it matched the lock counts as managed.
 
-if a new addition fails to sync, `add` attempts to restore the previous manifest. it does not roll back every cache, lock or placement change.
+if a new addition fails to sync, `add` attempts to restore the previous manifest. if restoration also fails, error details include a backup as a JSON string to decode into `data.toml`, or tell you which dataset entry to remove. it does not roll back every cache, lock or placement change.
 
 ### sync
 
@@ -40,7 +40,7 @@ fetchloom sync --force
 
 `sync` places the files pinned in `data.lock`. if the manifest changed or has no lock yet, it updates the lock first. unchanged entries keep their pins. it reuses local files and cached bytes, downloading what is missing when online.
 
-files are read-only by default. placement tries a reflink, then a hardlink, then a copy, depending on the filesystem. recognized synced folders skip hardlinks. for writable inputs, set `copy = true` on the dataset in `data.toml`, then sync. this uses a writable reflink or copy, never a hardlink. [placement](architecture.md#placing-files) explains sharing and cache trust.
+files are read-only by default. placement tries a reflink, then a hardlink, then a copy, depending on the filesystem. recognized synced folders skip hardlinks. for writable inputs, set `copy = true` on the dataset in `data.toml`, then sync. this uses a writable reflink or copy, never a hardlink. [placement](dev/architecture.md#place) explains sharing and cache trust.
 
 `--force` can replace edited or untracked files at locked paths. save anything you need first. it does not delete unrelated extras or edited files no longer needed. without it, sync keeps conflicts and reports them. see [status and hand edits](#status-and-hand-edits).
 
@@ -75,13 +75,13 @@ if `iris.csv` is missing and `notes.txt` is an extra file, stderr shows:
 ```text
     Missing data/iris/iris.csv
       Extra data/iris/notes.txt
-✓ found 2 differences from data.lock
+      Found 2 differences from data.lock
   hint: `fetchloom sync` places missing or updated files and reports any conflicts it keeps
 ```
 
-`status` downloads nothing and changes no project files. it compares saved sizes and modification times, hashing files when those records need checking. it reports changed manifest entries, missing, edited, untracked, outdated and extra paths, changed shared hardlinks, and archives not yet unpacked here. it is not a full integrity check. [status fields](formats.md#command-results) define the categories and [state records](formats.md#the-fetchloom-folder) explain the checks.
+`status` downloads nothing and changes no project files. it compares saved sizes and modification times, hashing files when those records need checking. it reports changed or removed manifest entries, missing, edited, untracked, outdated and extra paths, changed shared hardlinks, and archives not yet unpacked here. it is not a full integrity check. [status fields](formats.md#command-results) define the categories and [state records](formats.md#the-fetchloom-folder) explain the checks.
 
-human output shows at most 20 paths per file category. unlocked datasets and not-unpacked archives are not truncated. `--json` includes every difference.
+human output shows at most 20 paths per file category. unlocked or removed datasets and not-unpacked archives are not truncated. `--json` includes every difference.
 
 `status` finding differences and `sync` keeping conflicts still exit 0. scripts must inspect status arrays or `result.placement.kept`. sync restores hardlinks found changed through another project, reports a warning and lists them in `result.placement.restored`.
 
@@ -98,7 +98,7 @@ fetchloom path iris/iris.csv
 
 if the requested dataset is not ready, `path` syncs the whole project first. a ready dataset needs no project lock. it returns a location, not proof of intact bytes: sync may have kept an edited file there.
 
-an unknown name or path exits 2 with a usage error. a dataset whose archives contain no regular files also exits 2; set `extract = false` in its manifest entry and sync to keep the packed archive.
+an unknown name or path exits 2 with a usage error. when the current lock or cached archive tree rules out a member, `path` rejects it before syncing; an unknown archive tree still requires a sync. a dataset whose archives contain no regular files also exits 2; set `extract = false` in its manifest entry and sync to keep the packed archive.
 
 ## get without a project
 
@@ -138,7 +138,7 @@ paths below are relative to the dataset or `get` folder:
 
 a sole archive loses one shared top folder. beside other selected files, a shared top folder or lone top-level file keeps its name; otherwise members go under the archive's stem. the archive's parent path is retained. colliding destinations fail.
 
-an archive with no regular files creates no dataset folder in a project; `get` still creates an empty output folder. members enter the cache before placement. packed bytes can then be removed unless a registered project needs them packed. [archive limits](architecture.md#archives) and [tree hashes](formats.md#the-tree-hash) cover validation.
+an archive with no regular files creates no dataset folder in a project; `get` still creates an empty output folder. members enter the cache before placement. packed bytes can then be removed unless a registered project needs them packed. [archive limits](dev/architecture.md#archive) and [tree hashes](formats.md#the-tree-hash) cover validation.
 
 ## offline, recovery and approval
 
@@ -155,18 +155,18 @@ successful downloads stay cached when another file fails. retries can reuse save
 
 approval is required above 1 GiB, not at exactly 1 GiB:
 
-- `get` checks the total known selected size, including cache hits.
+- `get` checks known bytes that still need downloading. cached checksummed files and unpacked archives do not count. offline runs never ask for download approval.
 - project downloads check known bytes still missing from the cache.
 - when the source gives no size, a server's length is checked against the remaining download. without either size, the question comes after a file passes 1 GiB. unknown sizes are checked per file, with at most one such question per batch.
 
 `--yes` or `-y` approves. questions default to no and need interactive stdin and stderr. pipes, CI and JSON mode cannot answer. for a 2 GiB file, stderr can report:
 
 ```text
-✗ downloading huge.bin needs 2.0 GiB, and fetchloom cannot ask for confirmation here
+error: downloading huge.bin needs 2.0 GiB, and fetchloom cannot ask for confirmation here
   help: add --yes to approve this download
 ```
 
-at a download question, ctrl-c stops with exit 130. during other asynchronous work, the first ctrl-c requests a stop while preserving resumable bytes; a second exits immediately with code 130.
+at a download question, ctrl-c stops with exit 130. during other work, including status and cache commands, the first ctrl-c requests a stop and exits 130 while preserving resumable bytes. cache scans check for cancellation between entries and verification checks between hash reads. a second ctrl-c exits immediately with code 130.
 
 ## cache
 
@@ -178,11 +178,13 @@ fetchloom cache verify
 
 `cache` prints its root on stdout and reports sizes and registered projects on stderr. byte totals cover cached payloads, excluding indexes and partial downloads. [cache locations](formats.md#the-cache) gives the defaults; `FETCHLOOM_CACHE` overrides them.
 
-`cache gc` keeps files needed by registered project locks, including unpacked members. unneeded objects and unpack records become eligible after 24 hours by modification time, not last use. it also cleans abandoned partial and temporary files. a successful project sync registers the project; `get` and standalone `lock` do not.
+`cache gc` keeps files needed by registered project locks, including unpacked members. unneeded objects and unpack records become eligible after 24 hours by modification time, not last use. it also cleans abandoned partial and temporary files. a successful project sync registers the project; `get` and standalone `lock` do not. if registration fails, sync still succeeds but warns that gc may not keep the project's files. check the cache folder's permissions and run the command again. the warning also appears in JSON `warnings`.
 
-a missing manifest removes a project's registration. an unreadable lock stops inspection or gc. removing a cached object leaves placed files intact, so bytes removed from the cache are not necessarily disk space freed.
+a missing manifest removes a project's registration. an unreadable registration, manifest or lock stops inspection or gc with an error naming its path. inaccessible paths do not count as missing. removing a cached object leaves placed files intact, so bytes removed from the cache are not necessarily disk space freed.
 
-`cache verify` rehashes cached objects. changed bytes are marked for replacement on a later download and cause exit 30. if no bytes changed but some objects could not be read, it exits 50. unreadable objects stay unmarked in the cache with warnings. close programs using them or check permissions, then verify again. failures to write change marks are also reported.
+`cache gc` warns about paths it could not remove and exits 50 (`local.io`), even if it removed other files. JSON keeps the successful counts and the failed paths in `result.not_removed`, alongside the error. close programs using those paths or check permissions, then run gc again.
+
+`cache verify` rehashes cached objects. changed bytes are marked for replacement on a later download and cause exit 30. if no bytes changed but some objects, metadata or directories could not be read, it exits 50. unreadable objects stay unmarked in the cache with warnings. close programs using them or check permissions, then verify again. failures to write change marks are also reported. JSON retains counts, changed hashes and unreadable paths in `result` alongside the error and failing exit code.
 
 verification does not check independent copies in `data/`. after repairing cache damage, sync each project that needs those files.
 
@@ -209,7 +211,7 @@ fetchloom help add
 fetchloom help cache gc
 ```
 
-`help concepts` explains the manifest, lock, cache and sync. `help <command>` matches `<command> --help`. help stays text with `--json`. `fl` runs the same program; powershell's `fl` means `Format-List`, so use `fetchloom` there.
+`help concepts` explains the manifest, lock, cache and sync. `help <command>` matches `<command> --help`. help stays text with `--json`. for a shorter name, add a shell alias, such as `alias flm=fetchloom` in bash or `Set-Alias flm fetchloom` in your powershell profile.
 
 ## environment variables
 
@@ -231,11 +233,15 @@ rate suffixes `K`, `M`, `G` and `T` use powers of 1024. `2.5M` allows 2,621,440 
 
 stdout carries paths from `get`, `path` and `cache`, plus version, welcome, help or JSON. stderr carries progress, warnings, summaries and errors. a ready `path` prints no closing summary; successful `lock --check` is silent unless verbose or JSON output was requested.
 
-interactive runs show spinners or download bars. without bars, long batches report progress after two seconds, then at ten-second intervals from the start. quiet and JSON modes suppress progress. explicit debug logging can still write stderr and disables bars.
+interactive stderr shows a verb, filename and bar while downloading or unpacking. colored bars use `━` for both portions, with the remaining portion dimmed; uncolored bars use `#` and `-`. counters show bytes, rate and estimated time left once the rate settles. narrow terminals drop counters, the bar and then the verb before shortening the filename in the middle. waits show their elapsed time without a spinner.
+
+non-terminal stderr has no bars. long batches report progress after two seconds, then at ten-second intervals from the start. quiet and JSON modes suppress progress. explicit debug logging can still write stderr and disables bars.
 
 when stdout and stderr are terminals, successful changes may end with a `next:` suggestion. `-q`, `--json` and redirected stdout omit it. plain URLs have no resolved-metadata line. other sources show available metadata; a license containing `-NC` or `-ND`, ignoring case, gets a warning.
 
-color is automatic on suitable terminals. `NO_COLOR` disables automatic color even if `CLICOLOR_FORCE` is set. explicit `--color always` or `--color never` wins over color variables, including for help. symbols and words identify success, warnings and errors without relying on color.
+steps and closing lines share an 11-column, right-aligned bold verb. completed work is green, ongoing work cyan, attention yellow and failures red. details after `·` are dimmed. errors start with bold red `error:`, followed by indented dim details and bold cyan `help:` when a fix is available. `warning:` is bold yellow; hints are dim with backticked commands in bold cyan. welcome and help use bold headings and cyan commands. there are no status symbols.
+
+color is automatic on suitable terminals. `NO_COLOR` disables automatic color even if `CLICOLOR_FORCE` is set. pipes and files receive no ANSI color codes unless `--color always` forces them. `--color never` disables color; both explicit choices override color variables, including for welcome and help. stdout and stderr are checked separately. verbs and labels retain their meaning without color.
 
 with no reference:
 
@@ -246,7 +252,7 @@ fetchloom get
 stderr:
 
 ```text
-✗ <link> is missing
+error: <link> is missing
   usage: fetchloom get [options] <link>
   help: `fetchloom get --help` says what it takes
 ```
@@ -254,7 +260,7 @@ stderr:
 if a locked 32-byte file is replaced upstream by a 15-byte file, sync reports on stderr:
 
 ```text
-✗ iris/iris.csv is not the file that was locked
+error: iris/iris.csv is not the file that was locked
   expected 32 bytes, got 15
   help: if the new version is intended, run `fetchloom lock --upgrade iris`
 ```

@@ -11,10 +11,12 @@ use tokio::task::JoinSet;
 
 pub(super) use self::again::Again;
 use super::Context;
+use crate::archive::{self, Packed};
 use crate::cache::Cache;
-use crate::error::{Error, Kind};
-use crate::net::{Event, Fetch, Fetched, Net};
+use crate::error::{Error, FileFailure, Kind};
+use crate::net::{Event, Expect, Fetch, Fetched, Net};
 use crate::output::{Bar, Output, Ticker};
+use crate::source::{self, Remote};
 use crate::units;
 
 /// a file to download, the name the person watching knows it by, and the dataset it belongs to
@@ -25,6 +27,26 @@ pub(super) struct Job {
     pub(super) dataset: Option<String>,
     /// where to ask again when the file is pinned and its recorded link is dead.
     pub(super) again: Option<Again>,
+}
+
+/// builds a listed download, revalidating unpinned links on later runs. cached members can stand
+/// for an archive when `name` identifies one and extraction is enabled.
+pub(super) fn listed_job(remote: &Remote, name: &str, extract: bool) -> Job {
+    Job {
+        fetch: Fetch {
+            expect: Expect {
+                sha256: remote.sha256,
+                md5: remote.md5,
+                size: remote.size,
+            },
+            revalidate: remote.sha256.is_none() && remote.md5.is_none(),
+            unpack: extract && archive::by_name(name) == Some(Packed::Archive),
+            ..source::fetch_plan(&remote.url)
+        },
+        label: remote.path.clone(),
+        dataset: None,
+        again: None,
+    }
 }
 
 /// how all the downloads of one call go together: a bar for them all on a terminal when there
@@ -39,7 +61,9 @@ impl Overall {
         let count = jobs.len();
         let sizes = || jobs.iter().map(|job| job.fetch.expect.size);
         let bar = (count > 1).then(|| {
-            let bar = context.output.bar(format!("downloading {count} files"));
+            let bar = context
+                .output
+                .bar("Downloading", units::count(count as u64, "file", "files"));
             bar.start(sizes().sum(), 0);
             bar
         });
@@ -103,7 +127,7 @@ impl<'a> Watch<'a> {
     /// the download's bar, made when it is first needed.
     fn bar(&self) -> &Bar {
         self.bar
-            .get_or_init(|| self.output.bar(self.job.label.clone()))
+            .get_or_init(|| self.output.bar("Downloading", self.job.label.clone()))
     }
 
     fn approve(&self, size: &str) -> Result<(), Error> {
@@ -130,7 +154,10 @@ impl<'a> Watch<'a> {
         let bar = self.bar();
         match *event {
             Event::Waiting => {
-                bar.message(format!("waiting for another fetchloom to download {label}"));
+                bar.message(
+                    "Waiting",
+                    format!("{label} · another fetchloom is downloading it"),
+                );
             }
             Event::Started { total, resumed, .. } => {
                 let left = total.map_or(0, |total| total.saturating_sub(resumed));
@@ -146,6 +173,7 @@ impl<'a> Watch<'a> {
                     self.unbounded.store(total.is_none(), Ordering::Relaxed);
                     self.received.store(resumed, Ordering::Relaxed);
                 }
+                bar.message("Downloading", label.clone());
                 bar.start(total, resumed);
                 self.overall.advance(resumed);
             }
@@ -224,7 +252,7 @@ pub(super) async fn all(
                 results[index] = Some(fetched);
                 done += 1;
                 if let Some(bar) = &overall.bar {
-                    bar.message(format!("downloaded {done} of {count} files"));
+                    bar.message("Downloading", format!("{done} of {count} files"));
                 }
             }
             Ok((index, Err(err))) if on_its_own(&err) => failed.push((index, err)),
@@ -266,10 +294,23 @@ fn on_its_own(error: &Error) -> bool {
 /// one error for the files that failed on their own: the failure itself when it is the only
 /// one, else a line naming each file and what happened to it, in the jobs' order.
 fn together(labels: &[String], mut failed: Vec<(usize, Error)>) -> Option<Error> {
-    if failed.len() <= 1 {
-        return failed.pop().map(|(_, error)| error);
-    }
     failed.sort_by_key(|(index, _)| *index);
+    let failures = failed
+        .iter()
+        .map(|(index, error)| FileFailure {
+            file: labels.get(*index).cloned().unwrap_or_default(),
+            kind: error.kind.name(),
+            message: error.message.clone(),
+            details: error.details.clone(),
+            help: error.help.clone(),
+        })
+        .collect();
+    if failed.len() <= 1 {
+        return failed.pop().map(|(_, mut error)| {
+            error.failures = failures;
+            error
+        });
+    }
     let (_, first) = failed.first()?;
     let shared_help = failed
         .iter()
@@ -280,6 +321,7 @@ fn together(labels: &[String], mut failed: Vec<(usize, Error)>) -> Option<Error>
         first.kind,
         format!("{} files could not be downloaded", failed.len()),
     );
+    error.failures = failures;
     for (index, failure) in failed.iter().take(NAMED) {
         let label = labels.get(*index).map_or("", String::as_str);
         error = error.detail(if failure.message.starts_with(label) {
