@@ -10,20 +10,20 @@ placement protects existing files while turning locked data and cached archive t
 
 | file | what it holds | types and functions |
 |---|---|---|
-| [plan.rs](../../../src/plan.rs) | destination expansion and collision checks | `Plan`, `Target`, `Patterns`, `from_cache`, `expand`, `unpacked_paths`, `check` |
-| [cli/sync/place.rs](../../../src/cli/sync/place.rs) | action selection, adoption and state changes | `Placing`, `Action`, `Reason`, `decide`, `settle`, `remove_unwanted`, `adoption` |
-| [cli/sync/place/put.rs](../../../src/cli/sync/place/put.rs) | batched placement and per-file observations | `Tally`, `put_all` |
-| [cli/sync/place/tell.rs](../../../src/cli/sync/place/tell.rs) | placement summaries | `tell` |
-| [place.rs](../../../src/place.rs) | filesystem operations and copy durability | `Placer`, `Method`, `Order`, `Unlinked`, `place_all`, `batches_copies`, `flush_copies`, `run_all` |
-| [place/synced.rs](../../../src/place/synced.rs) | cloud-sync folder detection | `client` |
-| [cli/get/folder.rs](../../../src/cli/get/folder.rs) | one-off destination policy | `Outcome`, `check`, `put_all` |
-| [volume.rs](../../../src/volume.rs) | hardlink capability and read-only removal | `Volume`, `replace`, `remove`, `remove_hardlink` |
+| [plan.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/plan.rs) | destination expansion and collision checks | `Plan`, `Target`, `Patterns`, `from_cache`, `expand`, `unpacked_paths`, `check` |
+| [cli/sync/place.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/sync/place.rs) | action selection, adoption and state changes | `Placing`, `Action`, `Reason`, `decide`, `settle`, `remove_unwanted`, `adoption` |
+| [cli/sync/place/put.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/sync/place/put.rs) | batched placement and per-file observations | `Tally`, `put_all` |
+| [cli/sync/place/tell.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/sync/place/tell.rs) | placement summaries | `tell` |
+| [place.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/place.rs) | filesystem operations and copy durability | `Placer`, `Method`, `Order`, `Unlinked`, `place_all`, `batches_copies`, `flush_copies`, `run_all` |
+| [place/synced.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/place/synced.rs) | cloud-sync folder detection | `client` |
+| [cli/get/folder.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/get/folder.rs) | one-off destination policy | `Outcome`, `check`, `put_all` |
+| [volume.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/volume.rs) | hardlink capability and read-only removal | `Volume`, `replace`, `remove`, `remove_hardlink` |
 
 ## how it works
 
 ### expand destinations first
 
-`Plan` combines manifest folders, locked files and cached member trees. it is an in-memory destination plan, not a serialized dry-run action list. unknown archive trees are returned separately so sync can unpack them before deciding destinations.
+`Plan` combines manifest folders, locked files and cached member trees. it is an in-memory destination plan; `Placing::preview` turns the actions decided from it into the lists `--dry-run` prints. unknown archive trees are returned separately so sync can unpack them before deciding destinations.
 
 a dataset consisting of one archive can drop a common top-level member folder. an archive beside other files expands beneath its own location. the resulting targets reject overlapping dataset folders, file/folder clashes and folded-name collisions.
 
@@ -61,7 +61,7 @@ unwanted tracked files are removed only if unchanged. an edited unwanted file le
 
 ### choose a filesystem method
 
-new placements try reflink, hardlink, then copy. a reflink shares disk blocks until either file is written; a hardlink is another name for the same file. writable placement skips hardlinks. default placements are read-only; synced folders detected as onedrive, dropbox or icloud also skip hardlinks but may use reflinks.
+new placements try reflink, hardlink, then copy. a reflink shares disk blocks until either file is written; a hardlink is another name for the same file. writable placement skips hardlinks. default placements are read-only; synced folders detected as onedrive, dropbox or icloud also skip hardlinks but may use reflinks. on macos a reflink is an apfs clone made with `clonefile`; hfs+ and other disks without clones fall back to hardlinks or copies.
 
 `Placer` remembers refused methods. the first file runs alone to learn capabilities; later work spreads across folders on bounded worker groups. `place_all` rebuilds `Order` paths per file instead of retaining full paths for the entire batch. results retain only the metadata selected by the caller, normally `Look`.
 
@@ -71,13 +71,15 @@ copy input opens through `read_unfollowed`. data is written to a hidden file who
 
 sync calls `Placer::flush_copies` after placement and before `Project::write_state`, even when some placements failed. a flush failure stops the state write: state must not vouch for copied payloads that have not reached disk.
 
-on linux 5.8 and later, `batches_copies` opens the destination root before the first copy so one `syncfs` flushes the filesystem and reports write-back failures. copies then skip their own flush. when batching is unavailable, including other platforms, each copy calls `sync_all` before publication. this ordering is explicit at the sync call site; callers using `Placer` directly must account for its batch flush.
+on linux 5.8 and later, `batches_copies` opens the destination root before the first copy so one `syncfs` flushes the filesystem and reports write-back failures. copies then skip their own flush. when batching is unavailable, including other platforms, each copy calls `sync_all` before publication. on macos, rust's `sync_all` asks the drive itself to flush with `F_FULLFSYNC`, not only the operating system. this ordering is explicit at the sync call site; callers using `Placer` directly must account for its batch flush.
 
 ### changed hardlinks and aliases
 
-a hardlink edit can damage the cached object. the survey audits changed links and writes cache marks; other projects hash affected links even when directory metadata still looks unchanged. windows directory listings can retain stale size and time after an edit through another name. `sync --force` reads each hardlink through its own name. linux commonly shows the edit through every name. `Reason::Shared` preserves a visibly changed hardlink because the survey cannot identify which project edited it; force is needed to restore it. an unchanged listing with a later change mark can instead establish an `elsewhere` repair after hashing.
+a hardlink edit can damage the cached object. the survey audits changed links and writes cache marks; other projects hash affected links even when directory metadata still looks unchanged. windows directory listings can retain stale size and time after an edit through another name. `sync --force` reads each hardlink through its own name. linux commonly shows the edit through every name. `Reason::Shared` preserves a visibly changed hardlink because the survey cannot identify which project edited it; force is needed to restore it. an unchanged listing with a later change mark can instead establish an `elsewhere` repair after hashing. hfs+ cuts times to the second and fat to two, so a mark counts as later when it is within two seconds of the time the project last knew the link intact. a racy link that hashing found edited is not an unchanged listing: it stays with the `Shared` warning even under a later mark, since neither says which project made the edit.
 
 when a recorded spelling is absent, scans consider exactly one folded alias and verify the recorded path resolves to the same plain file. unix also compares device and inode. ambiguous aliases and distinct case-sensitive files remain separate. retargeting carries edits and hardlink doubts to the wanted spelling.
+
+apfs and hfs+ see `café` written with one character and with an `e` and a combining accent as one name. apfs lists a name in the composition that made it, while hfs+ lists every name decomposed, so a file the lock names composed can be listed decomposed. retargeting carries such a listed file to the wanted spelling even without a placement record, when the two spellings differ only in composition and resolve to the same file, so status never reports it both missing and extra. a name differing in case is joined only through a record. `get` compares the names in its output folder composed on macos for the same reason. see `same_composed` and `as_disk_sees` in [name.rs](../../../src/name.rs).
 
 ## invariants and traps
 
@@ -92,9 +94,9 @@ when a recorded spelling is absent, scans consider exactly one folded alias and 
 
 | files | cargo filter |
 |---|---|
-| [plan.rs](../../../src/plan.rs), [place/tests.rs](../../../src/place/tests.rs), [volume.rs](../../../src/volume.rs) | `cargo test --locked --lib plan::`; `cargo test --locked --lib place::`; `cargo test --locked --lib volume::` |
-| [sync/place.rs](../../../src/cli/sync/place.rs), [put.rs](../../../src/cli/sync/place/put.rs) | `cargo test --locked --lib cli::sync::place::` |
-| [placing.rs](../../../tests/cli/placing.rs), [recovery.rs](../../../tests/cli/recovery.rs), [moved.rs](../../../tests/cli/moved.rs) | `cargo test --locked --test cli placing::`; `cargo test --locked --test cli recovery::`; `cargo test --locked --test cli moved::` |
+| [plan.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/plan.rs), [place/tests.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/place/tests.rs), [volume.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/volume.rs) | `cargo test --locked --lib plan::`; `cargo test --locked --lib place::`; `cargo test --locked --lib volume::` |
+| [sync/place.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/sync/place.rs), [put.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/sync/place/put.rs) | `cargo test --locked --lib cli::sync::place::` |
+| [placing.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/placing.rs), [recovery.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/recovery.rs), [moved.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/moved.rs) | `cargo test --locked --test cli placing::`; `cargo test --locked --test cli recovery::`; `cargo test --locked --test cli moved::` |
 
 ## related
 

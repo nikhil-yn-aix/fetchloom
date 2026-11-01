@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) use changed::Doubt;
+pub(crate) use changed::{Doubt, may_follow};
 #[cfg(target_os = "linux")]
 pub(crate) use object::syncfs_reports_errors;
 pub(crate) use object::{NewObject, Sealed};
@@ -30,7 +30,7 @@ pub(crate) use unpacked::{Member, tree_hash};
 pub(crate) use upkeep::{Checked, Freed, GRACE, Needed};
 
 use crate::digest::{self, Md5, Sha256};
-use crate::place::{FolderUse, real_folder};
+use crate::place::{FolderUse, found_folder, real_folder};
 use crate::volume::{Volume, is_plain};
 
 const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# a cache made by fetchloom. backup tools can skip this folder.\n";
@@ -90,6 +90,9 @@ impl Cache {
         }
         if cfg!(windows) {
             set("LOCALAPPDATA").map(|path| path.join("fetchloom"))
+        } else if cfg!(target_os = "macos") {
+            // where macos keeps caches, which time machine skips
+            set("HOME").map(|home| home.join("Library").join("Caches").join("fetchloom"))
         } else {
             set("XDG_CACHE_HOME")
                 .or_else(|| set("HOME").map(|home| home.join(".cache")))
@@ -115,6 +118,49 @@ impl Cache {
             cache.write_atomically(&tag, TAG.as_bytes())?;
         }
         Ok(cache)
+    }
+
+    /// the cache at `root` as it is, with nothing created, for a dry run that only reads it. a
+    /// cache or cache folder that does not exist yet holds nothing, and what [`Cache::open`]
+    /// refuses is refused here too.
+    pub(crate) fn unopened(root: PathBuf) -> io::Result<Cache> {
+        match fs::metadata(&root) {
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!("{} is a file where the cache should be", root.display()),
+                ));
+            }
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+        for folder in FOLDERS {
+            let path = root.join(folder);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => found_folder(&path, &metadata, FolderUse::Cache)?,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(Cache {
+            volume: Arc::new(Volume::new(root.join("tmp"))),
+            root,
+            checked: Arc::new(std::array::from_fn(|_| AtomicBool::new(false))),
+            pending: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    /// this cache, with every removal recorded instead of made, so gc can say what it would free.
+    pub(crate) fn pretending(&self) -> Cache {
+        Cache {
+            volume: Arc::new(Volume::pretend(self.root.join("tmp"))),
+            ..self.clone()
+        }
+    }
+
+    /// what a [`Cache::pretending`] cache would have removed, in order.
+    pub(crate) fn pretended(&self) -> Vec<PathBuf> {
+        self.volume.pretended()
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -841,5 +887,23 @@ pub(crate) mod tests {
         assert_eq!(Cache::locate(&var), Some(PathBuf::from("/x/cache")));
         let none = |_: &str| None;
         assert_eq!(Cache::locate(&none), None);
+        let home = |name: &str| {
+            [
+                ("HOME", "/home/ada"),
+                ("XDG_CACHE_HOME", "/xdg"),
+                ("LOCALAPPDATA", "/local"),
+            ]
+            .into_iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| OsString::from(value))
+        };
+        let expected = if cfg!(windows) {
+            Path::new("/local").join("fetchloom")
+        } else if cfg!(target_os = "macos") {
+            Path::new("/home/ada/Library/Caches/fetchloom").to_path_buf()
+        } else {
+            Path::new("/xdg/fetchloom").to_path_buf()
+        };
+        assert_eq!(Cache::locate(&home), Some(expected));
     }
 }

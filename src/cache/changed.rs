@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::{Cache, hash_object};
 use crate::digest::Sha256;
-use crate::place::{FolderUse, real_folder};
+use crate::place::{FolderUse, found_folder, real_folder};
 use crate::volume::is_plain;
 
 /// an object in doubt that could not be hashed, sealed or marked for repair.
@@ -141,12 +141,15 @@ impl Cache {
             let Some(digest) = Sha256::from_hex(&entry.file_name().to_string_lossy()) else {
                 continue;
             };
+            let object = self.object_path(&digest);
+            // a pretend sweep keeps the objects it would remove, so their marks go as well
+            let gone = self.volume.pretends_removed(&object)
+                || object.try_exists().is_ok_and(|exists| !exists);
             if !needed.contains(&digest)
-                && self
-                    .object_path(&digest)
-                    .try_exists()
-                    .is_ok_and(|exists| !exists)
-                && real_folder(&folder, FolderUse::Cache).is_ok()
+                && gone
+                && fs::symlink_metadata(&folder).is_ok_and(|metadata| {
+                    found_folder(&folder, &metadata, FolderUse::Cache).is_ok()
+                })
             {
                 super::upkeep::removed(
                     &entry.path(),
@@ -176,6 +179,13 @@ pub(super) fn doubted(metadata: &fs::Metadata, marked: Option<u64>) -> bool {
         || marked.is_some_and(|marked| {
             marked.saturating_add(COARSE) >= metadata.modified().map_or(0, nanos)
         })
+}
+
+/// whether a mark dated `marked` may have been written after `known`, a time read from the disk
+/// or the system clock. hfs+ cuts a file's time down to the second and fat to two, so a mark
+/// written just after `known` can carry an earlier time.
+pub(crate) fn may_follow(marked: u64, known: u64) -> bool {
+    marked.saturating_add(COARSE) > known
 }
 
 /// the step of the coarsest clock a cache may sit on: FAT and exFAT round a file's time up to

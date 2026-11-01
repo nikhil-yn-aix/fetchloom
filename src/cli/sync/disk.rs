@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use super::place::local;
-use crate::cache::Cache;
+use crate::cache::{self, Cache};
 use crate::digest::Sha256;
 use crate::error::Error;
 use crate::name;
@@ -111,9 +111,16 @@ impl Survey {
     }
 
     /// carries a placed record to a wanted alias before decisions or removals can treat the
-    /// two spellings as separate files. edits and doubts still belong to that same file.
+    /// two spellings as separate files. edits and doubts still belong to that same file. a file
+    /// nothing recorded is carried only when its listed name differs in unicode composition
+    /// alone, as hfs+ lists every name decomposed, so it is the target's own file and never
+    /// both missing and extra.
     pub(crate) fn retarget(&mut self, root: &Path, targets: &[Target]) {
-        if self.state.files.is_empty() {
+        // an alias of another composition needs a name beyond ascii on one side
+        if self.state.files.is_empty()
+            && self.disk.keys().all(|path| path.is_ascii())
+            && targets.iter().all(|target| target.path.is_ascii())
+        {
             return;
         }
         let missing: Vec<&String> = targets
@@ -125,23 +132,26 @@ impl Survey {
             if self.state.files.contains_key(path) {
                 continue;
             }
-            let Some(record) = self.state.files.get(&previous).cloned() else {
+            let record = self.state.files.get(&previous).cloned();
+            if record.is_none() && !name::same_composed(path, &previous) {
                 continue;
-            };
+            }
             let Some(look) = self.disk.remove(&previous) else {
                 continue;
             };
             self.disk.insert(path.clone(), look);
-            self.state.files.remove(&previous);
-            self.state.files.insert(path.clone(), record);
-            for paths in [&mut self.edited, &mut self.elsewhere, &mut self.vouched] {
-                if paths.remove(&previous) {
-                    paths.insert(path.clone());
+            if let Some(record) = record {
+                self.state.files.remove(&previous);
+                self.state.files.insert(path.clone(), record);
+                for paths in [&mut self.edited, &mut self.elsewhere, &mut self.vouched] {
+                    if paths.remove(&previous) {
+                        paths.insert(path.clone());
+                    }
                 }
+                self.needs_writing = true;
             }
             let listed = self.listed.remove(&previous).unwrap_or(previous);
             self.listed.insert(path.clone(), listed);
-            self.needs_writing = true;
         }
     }
 
@@ -160,7 +170,8 @@ impl Survey {
     /// knew them to hold their bytes, while their listing still shows them as placed. on windows a
     /// folder's listing keeps the old size and time of a hardlink changed through another name, so
     /// the mark is the only sign of an edit made through another project. the link may also name
-    /// an older copy of the object than the one that changed, so only hashing settles it.
+    /// an older copy of the object than the one that changed, so only hashing settles it. a mark
+    /// within a coarse clock's step of that time is in doubt too, as its time may be cut down.
     pub(crate) fn doubted(&self, cache: &Cache) -> Vec<String> {
         let changed = cache.changed();
         if changed.is_empty() {
@@ -171,9 +182,9 @@ impl Survey {
             .iter()
             .filter(|(path, placed)| {
                 placed.method == Method::Hardlink
-                    && changed
-                        .get(&placed.sha256)
-                        .is_some_and(|found| *found > placed.look.modified.max(placed.checked))
+                    && changed.get(&placed.sha256).is_some_and(|found| {
+                        cache::may_follow(*found, placed.look.modified.max(placed.checked))
+                    })
                     && self.disk.get(*path) == Some(&placed.look)
                     && !self.edited.contains(*path)
             })
@@ -252,7 +263,7 @@ fn aliases<'a>(
     disk: &HashMap<String, Look>,
     missing: &[&'a String],
 ) -> Vec<(&'a String, String)> {
-    if missing.is_empty() {
+    if missing.is_empty() || disk.is_empty() {
         return Vec::new();
     }
     let _span = tracing::debug_span!("aliases", files = missing.len()).entered();
@@ -388,6 +399,10 @@ mod tests {
         for name in [composed, decomposed] {
             fs::create_dir_all(root.join("data").join(name)).unwrap();
             fs::write(root.join("data").join(name).join("a.txt"), name).unwrap();
+        }
+        // apfs and hfs+ see both spellings as one name, which leaves one folder
+        if fs::read_dir(root.join("data")).unwrap().count() < 2 {
+            return;
         }
         let mut listings = Listings::new();
         for name in [composed, decomposed] {
@@ -549,7 +564,43 @@ mod tests {
         assert_eq!(survey.elsewhere.len(), 0);
     }
 
-    #[cfg(windows)]
+    #[test]
+    fn a_mark_whose_time_a_coarse_clock_cut_down_still_doubts_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project {
+            root: dir.path().to_path_buf(),
+        };
+        fs::create_dir(project.root.join("data")).unwrap();
+        fs::write(project.root.join("data/file"), b"bytes").unwrap();
+        let cache = Cache::open(project.root.join("cache")).unwrap();
+        let mut survey = Survey::read(&project, "data", Threads::default());
+        let mut placed = record(&project.root, "data/file", b"bytes", Method::Hardlink);
+        placed.look.modified = 0;
+        placed.checked = 1_700_000_000_500_000_000;
+        survey.disk.insert("data/file".to_owned(), placed.look);
+        cache.mark_changed(&placed.sha256).unwrap();
+        let mark = project
+            .root
+            .join("cache")
+            .join("changed")
+            .join(placed.sha256.hex());
+        survey.state.files.insert("data/file".to_owned(), placed);
+        for (seconds, doubted) in [(1_700_000_000, true), (1_699_999_997, false)] {
+            fs::File::options()
+                .write(true)
+                .open(&mark)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+                .unwrap();
+            assert_eq!(
+                survey.doubted(&cache).len(),
+                usize::from(doubted),
+                "{seconds}"
+            );
+        }
+    }
+
+    // runs where the disk ignores case, as windows and macos disks do by default
     #[test]
     fn alias_retargeting_carries_edits_and_the_original_listed_spelling() {
         use crate::project::lock::LockedFile;
@@ -604,6 +655,72 @@ mod tests {
             assert_eq!(paths, &HashSet::from(["data/A.txt".to_owned()]));
         }
         assert!(survey.needs_writing);
+    }
+
+    fn target<'a>(locked: &'a crate::project::lock::LockedFile, path: &str) -> Target<'a> {
+        Target {
+            dataset: "set".to_owned(),
+            path: path.to_owned(),
+            sha256: locked.sha256,
+            size: locked.size,
+            copy: false,
+            locked,
+        }
+    }
+
+    fn locked(path: &str, bytes: &[u8]) -> crate::project::lock::LockedFile {
+        crate::project::lock::LockedFile {
+            path: path.to_owned(),
+            size: bytes.len() as u64,
+            sha256: crate::digest::sha256(bytes),
+            md5: None,
+            url: "https://example.org/a".to_owned(),
+            unpacks_to: None,
+        }
+    }
+
+    // runs where the disk sees composed and decomposed unicode as one name, as macos disks do
+    #[test]
+    fn a_name_listed_in_another_composition_is_the_targets_own_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project {
+            root: dir.path().to_path_buf(),
+        };
+        fs::create_dir(project.root.join("data")).unwrap();
+        fs::write(project.root.join("data/cafe\u{301}.txt"), b"a").unwrap();
+        if !project.root.join("data/caf\u{e9}.txt").is_file() {
+            return;
+        }
+        let mut survey = Survey::read(&project, "data", Threads::default());
+        let listed = survey.disk.keys().next().unwrap().clone();
+        let locked = locked("caf\u{e9}.txt", b"a");
+        survey.retarget(&project.root, &[target(&locked, "data/caf\u{e9}.txt")]);
+        assert_eq!(
+            survey.disk.keys().collect::<Vec<_>>(),
+            ["data/caf\u{e9}.txt"]
+        );
+        assert_eq!(survey.listed["data/caf\u{e9}.txt"], listed);
+        assert!(survey.state.files.is_empty());
+        assert!(!survey.needs_writing);
+    }
+
+    // runs where the disk ignores case, as windows and macos disks do by default
+    #[test]
+    fn a_name_listed_in_another_case_stays_apart_until_a_record_joins_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project {
+            root: dir.path().to_path_buf(),
+        };
+        fs::create_dir(project.root.join("data")).unwrap();
+        fs::write(project.root.join("data/A.txt"), b"a").unwrap();
+        if !project.root.join("data/a.txt").is_file() {
+            return;
+        }
+        let mut survey = Survey::read(&project, "data", Threads::default());
+        let locked = locked("a.txt", b"a");
+        survey.retarget(&project.root, &[target(&locked, "data/a.txt")]);
+        assert_eq!(survey.disk.keys().collect::<Vec<_>>(), ["data/A.txt"]);
+        assert!(survey.listed.is_empty());
     }
 
     #[cfg(unix)]

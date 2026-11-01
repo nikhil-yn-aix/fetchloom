@@ -3,6 +3,7 @@
 mod args;
 mod auth;
 mod cache;
+mod completions;
 mod fetch;
 mod get;
 mod help;
@@ -166,16 +167,33 @@ fn jobs(var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Result<usize, Error
 
 /// the cache this machine uses, created on first use.
 fn open_cache() -> Result<Cache, Error> {
-    let root = Cache::locate(&|name| std::env::var_os(name)).ok_or_else(|| {
-        Error::new(Kind::LocalIo, "could not find a folder for the cache")
-            .help("set FETCHLOOM_CACHE to a folder fetchloom may use")
-    })?;
+    let root = cache_root()?;
     Cache::open(root.clone()).map_err(|err| {
         Error::io(
             format_args!("could not open the cache at {}", root.display()),
             &err,
         )
         .or_help("set FETCHLOOM_CACHE to a folder fetchloom may write to")
+    })
+}
+
+/// the cache this machine uses, for a dry run: read as it is, with no folder or file created, so
+/// a missing cache or cache folder stands for an empty one.
+fn peek_cache() -> Result<Cache, Error> {
+    let root = cache_root()?;
+    Cache::unopened(root.clone()).map_err(|err| {
+        Error::io(
+            format_args!("could not open the cache at {}", root.display()),
+            &err,
+        )
+        .or_help("set FETCHLOOM_CACHE to a folder fetchloom may write to")
+    })
+}
+
+fn cache_root() -> Result<std::path::PathBuf, Error> {
+    Cache::locate(&|name| std::env::var_os(name)).ok_or_else(|| {
+        Error::new(Kind::LocalIo, "could not find a folder for the cache")
+            .help("set FETCHLOOM_CACHE to a folder fetchloom may use")
     })
 }
 
@@ -249,6 +267,11 @@ pub(crate) fn run() -> ExitCode {
     }
     if let Some(args::Command::Help(asked)) = &args.command {
         return help::show(&context, &asked.topic, started);
+    }
+    // a shell profile loads the script on every start, so no setting fetchloom reads for its
+    // work may stop it
+    if let Some(args::Command::Completions(asked)) = &args.command {
+        return completions::print(&context, asked.shell, started);
     }
     let name = args.command.as_ref().map(args::Command::name);
     let _command = tracing::debug_span!("command", name).entered();
@@ -345,7 +368,7 @@ fn dispatch(context: &Arc<Context>, command: args::Command, started: Instant) ->
         args::Command::Cache(args::Cache {
             action: Some(args::CacheAction::Gc(gc)),
         }) => {
-            let outcome = cache::gc(context, gc.now);
+            let outcome = cache::gc(context, gc.now, gc.dry.dry_run);
             finish(context, name, outcome, started)
         }
         args::Command::Cache(args::Cache {
@@ -366,6 +389,7 @@ fn dispatch(context: &Arc<Context>, command: args::Command, started: Instant) ->
             let outcome = block_on(context, auth::run(context, args));
             finish(context, name, outcome, started)
         }
+        args::Command::Completions(asked) => completions::print(context, asked.shell, started),
         args::Command::Help(asked) => help::show(context, &asked.topic, started),
     }
 }
