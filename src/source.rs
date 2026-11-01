@@ -1,6 +1,7 @@
 //! sources: where datasets live, how a person names one, and how each lists its files. a source
 //! never downloads file bodies. it says what to download and how to check it.
 
+mod bucket;
 mod dataverse;
 mod doi;
 mod drive;
@@ -44,8 +45,10 @@ pub(crate) enum Reference {
     Osf(osf::Node),
     HuggingFace(hf::Repo),
     Kaggle(kaggle::Dataset),
+    KaggleCompetition(kaggle::Competition),
     Drive(drive::Item),
     Dropbox(dropbox::Link),
+    Bucket(bucket::Prefix),
 }
 
 /// a reference, and the one file inside it when a pasted link pointed at a single file.
@@ -124,8 +127,16 @@ impl Reference {
             "dataverse" => whole(Reference::Dataverse(dataverse::Dataset::parse(rest)?)),
             "osf" => whole(Reference::Osf(osf::Node::parse(rest)?)),
             "hf" => whole(Reference::HuggingFace(hf::Repo::parse(rest)?)),
-            "kaggle" => whole(Reference::Kaggle(kaggle::Dataset::parse(rest)?)),
+            "kaggle" => whole(kaggle::parse(rest)?),
             "drive" => whole(Reference::Drive(drive::Item::parse(rest)?)),
+            "s3" => whole(Reference::Bucket(bucket::Prefix::parse(
+                bucket::Store::S3,
+                rest,
+            )?)),
+            "gs" => whole(Reference::Bucket(bucket::Prefix::parse(
+                bucket::Store::Gcs,
+                rest,
+            )?)),
             _ => Err(unknown(text)),
         }
     }
@@ -210,8 +221,10 @@ impl Reference {
             Reference::Osf(node) => node.resolve(api).await,
             Reference::HuggingFace(repo) => repo.resolve(api).await,
             Reference::Kaggle(dataset) => dataset.resolve(api).await,
+            Reference::KaggleCompetition(competition) => competition.resolve(api).await,
             Reference::Drive(item) => item.resolve(api).await,
             Reference::Dropbox(link) => Ok(link.listing()),
+            Reference::Bucket(prefix) => prefix.resolve(api).await,
         }
     }
 }
@@ -227,8 +240,10 @@ impl fmt::Display for Reference {
             Reference::Osf(node) => write!(f, "{node}"),
             Reference::HuggingFace(repo) => write!(f, "{repo}"),
             Reference::Kaggle(dataset) => write!(f, "{dataset}"),
+            Reference::KaggleCompetition(competition) => write!(f, "{competition}"),
             Reference::Drive(item) => write!(f, "{item}"),
             Reference::Dropbox(link) => write!(f, "{link}"),
+            Reference::Bucket(prefix) => write!(f, "{prefix}"),
         }
     }
 }
@@ -246,15 +261,47 @@ pub(crate) fn fetch_plan(url: &Url) -> Fetch {
     }
 }
 
-/// every credential found where its source keeps it.
-pub(crate) fn credentials(var: Var<'_>) -> Vec<Credential> {
-    let mut found = Vec::new();
-    found.extend(zenodo::credentials(var));
-    found.extend(figshare::credentials(var));
-    found.extend(osf::credentials(var));
-    found.extend(hf::credentials(var));
-    found.extend(kaggle::credentials(var));
-    found
+/// whether the source behind `url` may send the file wrapped in a zip of its own, `train.csv` as
+/// `train.csv.zip`, as kaggle does with large competition files. such a file unpacks once its
+/// bytes show the wrapper, and its listed size is no expectation for them.
+pub(crate) fn may_wrap(url: &Url) -> bool {
+    kaggle::may_wrap(url)
+}
+
+impl Remote {
+    /// the size the downloaded bytes must have: the listed size, unless the source may send the
+    /// file wrapped in a zip.
+    pub(crate) fn expected_size(&self) -> Option<u64> {
+        self.size.filter(|_| !may_wrap(&self.url))
+    }
+}
+
+/// kaggle's key, as an api token or a legacy key, found where the kaggle tools keep it.
+pub(crate) fn kaggle_credentials(var: Var<'_>) -> Vec<Credential> {
+    kaggle::credentials(var)
+}
+
+/// standard base64 with padding, which basic authentication sends.
+pub(crate) fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let [a, b, c] = [0, 1, 2].map(|at| chunk.get(at).copied().unwrap_or(0));
+        let sextets = [
+            a >> 2,
+            ((a & 0b11) << 4) | (b >> 4),
+            ((b & 0b1111) << 2) | (c >> 6),
+            c & 0b11_1111,
+        ];
+        for (at, sextet) in sextets.into_iter().enumerate() {
+            text.push(if at <= chunk.len() {
+                char::from(ALPHABET[usize::from(sextet)])
+            } else {
+                '='
+            });
+        }
+    }
+    text
 }
 
 pub(crate) fn home(var: Var<'_>) -> Option<PathBuf> {
@@ -284,7 +331,7 @@ fn link(text: &str) -> Result<Parsed, Error> {
             Kind::ReferenceInvalid,
             "this link carries a user name or password, which would end up in files and logs",
         )
-        .help("remove the user name and password from the link. for a private dataset, set its source's token, such as HF_TOKEN"));
+        .help("remove the user name and password from the link. for a private dataset, sign in with `fetchloom auth login`"));
     }
     if url.host_str().is_none_or(str::is_empty) {
         return Err(Error::new(
@@ -310,16 +357,13 @@ fn link(text: &str) -> Result<Parsed, Error> {
         .or_else(|| {
             hf::Repo::from_link(&url).map(|(repo, file)| (Reference::HuggingFace(repo), file))
         })
-        .or_else(|| {
-            kaggle::Dataset::from_link(&url)
-                .map(|(dataset, file)| (Reference::Kaggle(dataset), file))
-        })
+        .or_else(|| kaggle::from_link(&url))
         .or_else(|| drive::Item::from_link(&url).map(|item| (Reference::Drive(item), None)))
-        .or_else(|| dropbox::Link::from_link(&url).map(|link| (Reference::Dropbox(link), None)));
+        .or_else(|| dropbox::Link::from_link(&url).map(|link| (Reference::Dropbox(link), None)))
+        .or_else(|| {
+            bucket::Prefix::from_link(&url).map(|prefix| (Reference::Bucket(prefix), None))
+        });
     let Some((reference, file)) = routed else {
-        if let Some(competition) = kaggle::competition_link(&url) {
-            return Err(competition);
-        }
         if let Some(source) = known_host(&url) {
             return Err(Error::new(
                 Kind::ReferenceInvalid,
@@ -448,25 +492,27 @@ pub(crate) fn json<T: serde::de::DeserializeOwned>(
         200..=299 => response.json(),
         404 | 410 => Err(Error::new(Kind::ReferenceUnresolved, format!("{reference} does not exist, or is not public"))
             .help("check the id in a browser, then fix it on the command line or as ref in data.toml. a dataset that was removed cannot be fetched")),
-        401 | 403 => Err(Error::new(Kind::AuthRequired, format!("{} refused access to {reference}", net::host(&response.url)))
-            .help(format!("if the dataset is private or restricted, {}, then run the same command again", token_for(net::host(&response.url))))),
+        401 | 403 => Err(refused(net::host(&response.url), &reference)),
         status => Err(Error::new(Kind::NetworkStatus, format!("{} answered {status} for {reference}", net::host(&response.url)))),
     }
 }
 
-/// how to give a token to the source at `host`, in the variable fetchloom reads for it.
-fn token_for(host: &str) -> &'static str {
-    let host = host.trim_start_matches("www.").trim_start_matches("api.");
-    match host {
-        "zenodo.org" => "set ZENODO_TOKEN",
-        "figshare.com" => "set FIGSHARE_TOKEN",
-        "osf.io" => "set OSF_TOKEN",
-        "huggingface.co" | "hf.co" => "set HF_TOKEN",
-        "kaggle.com" => "set KAGGLE_API_TOKEN",
-        _ => "set its source's token, such as HF_TOKEN or ZENODO_TOKEN",
+/// a refusal from the source at `host`, naming the account that could lift it.
+pub(crate) fn refused(host: &str, reference: &str) -> Error {
+    let error = Error::new(
+        Kind::AuthRequired,
+        format!("{host} refused access to {reference}"),
+    );
+    match crate::auth::Account::from_host(host) {
+        Some(account) => error
+            .help(format!(
+                "if the dataset is private or restricted, sign in with `{}`, then run the same command again",
+                account.command()
+            ))
+            .needs(account, None),
+        None => error.help("if the dataset is private or restricted, ask its owner for a public link"),
     }
 }
-
 fn unknown(text: &str) -> Error {
     let text = net::mask_query(text);
     Error::new(Kind::ReferenceInvalid, format!("fetchloom cannot read \"{text}\" as a dataset"))
@@ -488,13 +534,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_refusal_names_the_token_its_source_reads() {
-        assert_eq!(token_for("zenodo.org"), "set ZENODO_TOKEN");
-        assert_eq!(token_for("api.figshare.com"), "set FIGSHARE_TOKEN");
-        assert_eq!(token_for("api.osf.io"), "set OSF_TOKEN");
-        assert_eq!(token_for("huggingface.co"), "set HF_TOKEN");
-        assert_eq!(token_for("www.kaggle.com"), "set KAGGLE_API_TOKEN");
-        assert!(token_for("example.org").contains("such as HF_TOKEN"));
+    fn a_refusal_names_the_account_that_lifts_it() {
+        use crate::auth::Account;
+        for (host, account, command) in [
+            ("zenodo.org", Account::Zenodo, "fetchloom auth login zenodo"),
+            (
+                "api.figshare.com",
+                Account::Figshare,
+                "fetchloom auth login figshare",
+            ),
+            ("api.osf.io", Account::Osf, "fetchloom auth login osf"),
+            (
+                "huggingface.co",
+                Account::HuggingFace,
+                "fetchloom auth login hf",
+            ),
+            (
+                "www.kaggle.com",
+                Account::Kaggle,
+                "fetchloom auth login kaggle",
+            ),
+        ] {
+            let error = refused(host, "x");
+            assert_eq!(error.need.map(|need| need.account), Some(account), "{host}");
+            assert!(error.help.unwrap_or_default().contains(command), "{host}");
+        }
+        let unknown = refused("example.org", "x");
+        assert!(unknown.need.is_none());
+        assert!(unknown.help.unwrap_or_default().contains("public link"));
     }
 
     fn parse(text: &str) -> Parsed {
@@ -583,6 +650,11 @@ mod tests {
             (
                 "https://www.kaggle.com/datasets/uciml/iris/versions/2",
                 "kaggle:uciml/iris@2",
+            ),
+            ("kaggle:competitions/titanic", "kaggle:competitions/titanic"),
+            (
+                "https://www.kaggle.com/c/titanic/data",
+                "kaggle:competitions/titanic",
             ),
             (
                 "https://drive.google.com/file/d/1AbCdEfGhIjK/view?usp=sharing",
@@ -701,6 +773,7 @@ mod tests {
                 status,
                 url: url.clone(),
                 next: None,
+                region: None,
                 body: b"not json".to_vec(),
             };
             let error = json::<serde_json::Value>(&reference, &response).unwrap_err();

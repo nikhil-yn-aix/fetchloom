@@ -7,7 +7,10 @@ description = "put the exact data a project needs onto any machine with one comm
 license = "Apache-2.0"
 repository = "https://github.com/nikhil-yn-aix/fetchloom"
 authors = ["Nikhil Y N", "KairosLab India Private Limited"]
-publish = false
+readme = "README.md"
+keywords = ["dataset", "research", "reproducibility", "download", "lockfile"]
+categories = ["command-line-utilities", "science"]
+include = ["/src/**/*.rs", "/Cargo.toml", "/Cargo.lock", "/LICENSE", "/NOTICE", "/README.md"]
 default-run = "fetchloom"
 
 [[bin]]
@@ -30,11 +33,12 @@ httpdate = "1.0"
 hyper-util = { version = "0.1.21", default-features = false, features = ["client-proxy", "client-proxy-system"] }
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 indicatif = "0.18"
+keyring = "4.2"
 liblzma = { version = "0.4.9", default-features = false }
 md-5 = "0.11"
 percent-encoding = "2.3"
 reflink-copy = { version = "0.1", default-features = false }
-reqwest = { version = "0.13.5", default-features = false, features = ["http2", "rustls-no-provider", "system-proxy"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["cookies", "http2", "rustls-no-provider", "system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # std keeps windows file ids unstable, and the crate forbids unsafe code, so this tells a placed
 # hardlink from a copy
@@ -60,6 +64,10 @@ zstd = { version = "0.14", default-features = false }
 rustix = { version = "1.1", features = ["fs", "process"] }
 
 # std keeps a windows file's link count unstable, and same-file already depends on this crate
+# musl's own allocator is slow under many threads; the static linux builds use mimalloc, as uv and ruff do
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false }
+
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1"
 
@@ -68,6 +76,10 @@ winapi-util = "0.1"
 # targets under cargo bolero
 bolero = "0.13"
 insta = { version = "1.49", features = ["filters"] }
+
+# the md-5 package's library is named md5, which cargo machete does not match to the package
+[package.metadata.cargo-machete]
+ignored = ["md-5"]
 
 [lints.rust]
 missing_docs = "warn"

@@ -13,6 +13,7 @@ pub(super) use self::again::Again;
 use super::Context;
 use crate::archive::{self, Packed};
 use crate::cache::Cache;
+use crate::digest::Sha256;
 use crate::error::{Error, FileFailure, Kind};
 use crate::net::{Event, Expect, Fetch, Fetched, Net};
 use crate::output::{Bar, Output, Ticker};
@@ -37,7 +38,7 @@ pub(super) fn listed_job(remote: &Remote, name: &str, extract: bool) -> Job {
             expect: Expect {
                 sha256: remote.sha256,
                 md5: remote.md5,
-                size: remote.size,
+                size: remote.expected_size(),
             },
             revalidate: remote.sha256.is_none() && remote.md5.is_none(),
             unpack: extract && archive::by_name(name) == Some(Packed::Archive),
@@ -47,6 +48,16 @@ pub(super) fn listed_job(remote: &Remote, name: &str, extract: bool) -> Job {
         dataset: None,
         again: None,
     }
+}
+
+/// the path a listed file takes once its bytes are known: `path` with `.zip` added when its
+/// source sent it as a zip of that one file, so it unpacks as any archive does and data.lock
+/// names what its bytes are, else `path` as it is.
+pub(super) fn wrapped(cache: &Cache, remote: &Remote, path: String, bytes: &Sha256) -> String {
+    let wraps = source::may_wrap(&remote.url)
+        && archive::by_name(&path).is_none()
+        && archive::wraps(cache, bytes, &path);
+    if wraps { format!("{path}.zip") } else { path }
 }
 
 /// how all the downloads of one call go together: a bar for them all on a terminal when there
@@ -216,33 +227,67 @@ pub(super) async fn all(
     cache: &Cache,
     jobs: Vec<Job>,
 ) -> Result<Vec<Fetched>, Error> {
+    let labels: Vec<String> = jobs.iter().map(|job| job.label.clone()).collect();
     // without a batch each download flushes on its own, which is only slower
     let batched = cache.defer_downloads().unwrap_or(false);
-    let fetched = each(context, net, cache, jobs).await;
-    let published = if batched {
+    let results = each(context, net, cache, jobs, false).await;
+    let published = publish(cache, batched);
+    let mut fetched = Vec::with_capacity(labels.len());
+    let mut failed = Vec::new();
+    for (index, result) in results?.into_iter().enumerate() {
+        match result {
+            Ok(found) => fetched.push(found),
+            Err(error) => failed.push((index, error)),
+        }
+    }
+    if let Some(error) = together(&labels, failed) {
+        return Err(error);
+    }
+    published?;
+    Ok(fetched)
+}
+
+/// downloads every job as [`all`] does, but a file that fails keeps its failure to itself while
+/// the others go on, as several unrelated links need. only an interruption, or a failure of the
+/// run itself, stops them all.
+pub(super) async fn apart(
+    context: &Context,
+    net: &Arc<Net>,
+    cache: &Cache,
+    jobs: Vec<Job>,
+) -> Result<Vec<Result<Fetched, Error>>, Error> {
+    let batched = cache.defer_downloads().unwrap_or(false);
+    let results = each(context, net, cache, jobs, true).await;
+    let published = publish(cache, batched);
+    let results = results?;
+    published?;
+    Ok(results)
+}
+
+fn publish(cache: &Cache, batched: bool) -> Result<(), Error> {
+    if batched {
         cache
             .publish_downloads()
             .map_err(|err| Error::io("could not put finished downloads into the cache", &err))
     } else {
         Ok(())
-    };
-    let fetched = fetched?;
-    published?;
-    Ok(fetched)
+    }
 }
 
+/// what each job fetched, or why it failed on its own, in the jobs' order. `apart` keeps every
+/// failure but an interruption with its job.
 async fn each(
     context: &Context,
     net: &Arc<Net>,
     cache: &Cache,
     jobs: Vec<Job>,
-) -> Result<Vec<Fetched>, Error> {
+    apart: bool,
+) -> Result<Vec<Result<Fetched, Error>>, Error> {
     let count = jobs.len();
     let alone = count == 1;
     let overall = Arc::new(Overall::new(context, &jobs));
-    let labels: Vec<String> = jobs.iter().map(|job| job.label.clone()).collect();
-    let mut results: Vec<Option<Fetched>> = std::iter::repeat_with(|| None).take(count).collect();
-    let mut failed = Vec::new();
+    let mut results: Vec<Option<Result<Fetched, Error>>> =
+        std::iter::repeat_with(|| None).take(count).collect();
     let mut tasks = JoinSet::new();
     let mut queue = jobs.into_iter().enumerate();
     // more tasks than download slots keep every slot busy, and few enough keep memory flat
@@ -294,13 +339,17 @@ async fn each(
         };
         match joined {
             Ok((index, Ok(fetched))) => {
-                results[index] = Some(fetched);
+                results[index] = Some(Ok(fetched));
                 done += 1;
                 if let Some(bar) = &overall.bar {
                     bar.message("Downloading", format!("{done} of {count} files"));
                 }
             }
-            Ok((index, Err(err))) if on_its_own(&err) => failed.push((index, err)),
+            Ok((index, Err(err)))
+                if on_its_own(&err) || (apart && err.kind != Kind::Interrupted) =>
+            {
+                results[index] = Some(Err(err));
+            }
             Ok((_, Err(err))) => {
                 tasks.abort_all();
                 return Err(err);
@@ -314,14 +363,11 @@ async fn each(
             }
         }
     }
-    if let Some(error) = together(&labels, failed) {
-        return Err(error);
-    }
     Ok(results.into_iter().flatten().collect())
 }
 
 /// how many failed files one error names. the rest are counted.
-const NAMED: usize = 10;
+pub(super) const NAMED: usize = 10;
 
 /// whether a failure concerns its own file only, so the other downloads go on and every such
 /// file is named at the end. a failure of the network, the disk or the person stops them all.
@@ -338,7 +384,7 @@ fn on_its_own(error: &Error) -> bool {
 
 /// one error for the files that failed on their own: the failure itself when it is the only
 /// one, else a line naming each file and what happened to it, in the jobs' order.
-fn together(labels: &[String], mut failed: Vec<(usize, Error)>) -> Option<Error> {
+pub(super) fn together(labels: &[String], mut failed: Vec<(usize, Error)>) -> Option<Error> {
     failed.sort_by_key(|(index, _)| *index);
     let failures = failed
         .iter()
@@ -429,6 +475,7 @@ mod tests {
             unicode: true,
             interactive: false,
             watched: false,
+            links: false,
         };
         let output = Output::new(style, Level::Quiet, false, false);
         let job = Job {
@@ -491,6 +538,7 @@ mod tests {
                 unicode: false,
                 interactive: false,
                 watched: false,
+                links: false,
             },
             Level::Quiet,
             false,
@@ -536,6 +584,7 @@ mod tests {
                 unicode: false,
                 interactive: false,
                 watched: false,
+                links: false,
             },
             Level::Quiet,
             false,

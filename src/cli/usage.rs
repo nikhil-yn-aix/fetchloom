@@ -63,6 +63,15 @@ fn named_command(read: &ArgMatches) -> Option<String> {
     }
     (!names.is_empty()).then(|| names.join(" "))
 }
+/// `verify` for `cache verify`: the full command when `command` only exists one level down.
+fn nested(command: &str) -> Option<String> {
+    args::Args::command().get_subcommands().find_map(|parent| {
+        parent
+            .find_subcommand(command)
+            .map(|_| format!("{} {command}", parent.get_name()))
+    })
+}
+
 fn describe(err: &clap::Error, parent: Option<&str>) -> Error {
     let named = |context| match err.get(context) {
         Some(ContextValue::String(value)) => Some(value.clone()),
@@ -105,17 +114,14 @@ fn describe(err: &clap::Error, parent: Option<&str>) -> Error {
         .then(|| named(ContextKind::InvalidArg).and_then(|arg| misplaced_option(&arg)))
         .flatten();
     // `fetchloom add fashion mnist` meant one search, not a link and a stray word
-    let quoted = (err.kind() == ErrorKind::UnknownArgument
-        && matches!(parent, Some("add" | "get")))
-    .then(|| named(ContextKind::InvalidArg))
-    .flatten()
-    .filter(|arg| !arg.starts_with('-'))
-    .map(|_| {
-        let command = parent.unwrap_or("add");
-        format!(
-            "to search for several words, quote them, as in `fetchloom {command} \"fashion mnist\"`"
-        )
-    });
+    let quoted = (err.kind() == ErrorKind::UnknownArgument && parent == Some("add"))
+        .then(|| named(ContextKind::InvalidArg))
+        .flatten()
+        .filter(|arg| !arg.starts_with('-'))
+        .map(|_| {
+            "to search for several words, quote them, as in `fetchloom add \"fashion mnist\"`"
+                .to_owned()
+        });
     let help = if let Some(placement) = placement.or(quoted) {
         placement
     } else if let Some(command) = named(ContextKind::SuggestedSubcommand) {
@@ -123,6 +129,12 @@ fn describe(err: &clap::Error, parent: Option<&str>) -> Error {
             Some(parent) => format!("did you mean `fetchloom {parent} {command}`?"),
             None => format!("did you mean `fetchloom {command}`?"),
         }
+    } else if let Some(nested) = (err.kind() == ErrorKind::InvalidSubcommand && parent.is_none())
+        .then(|| named(ContextKind::InvalidSubcommand))
+        .flatten()
+        .and_then(|command| nested(&command))
+    {
+        format!("did you mean `fetchloom {nested}`?")
     } else if let Some(arg) = named(ContextKind::SuggestedArg) {
         format!("did you mean `{arg}`?")
     } else if let Some(ContextValue::Strings(values)) = err.get(ContextKind::ValidValue) {
@@ -242,7 +254,7 @@ mod tests {
                 "unexpected argument \"iris\"",
             ),
             (
-                &["fetchloom", "get", "https://example.org/file.csv", "iris"],
+                &["fetchloom", "add", "https://example.org/file.csv", "iris"],
                 "unexpected argument \"iris\"",
             ),
             (

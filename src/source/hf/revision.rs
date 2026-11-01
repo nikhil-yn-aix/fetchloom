@@ -42,7 +42,7 @@ impl Repo {
             if err.kind == Kind::AuthRequired {
                 // the hub answers 401 alike for a private repository and for one that does not exist
                 err.help(format!(
-                    "check the name at {}. a private repository needs HF_TOKEN set to a token that can read it",
+                    "check the name at {}. a private repository needs an account that can read it: sign in with `fetchloom auth login hf`",
                     self.page()
                 ))
             } else {
@@ -86,9 +86,10 @@ impl Repo {
                     format!("{self} requires permission to download its files"),
                 )
                 .help(format!(
-                    "request access and accept the terms at {} while signed in, then set HF_TOKEN to a token from https://huggingface.co/settings/tokens",
+                    "request access and accept the terms at {} while signed in, then sign in here with `fetchloom auth login hf`",
                     self.page()
-                ));
+                ))
+                .needs(crate::auth::Account::HuggingFace, Some(self.page()));
                 Err(match response.json::<Refusal>() {
                     Ok(refusal) => error.detail(format!("huggingface.co says: {}", refusal.error)),
                     Err(_) => error,

@@ -23,24 +23,27 @@ command handlers provide facts and completion verbs; `Output` owns formatting, p
 
 ### lines and bars
 
-the palette gives each color one meaning:
+each color has one meaning, named by a `Tone` in [style.rs](../../../src/output/style.rs):
 
-| meaning | rendering |
-|---|---|
-| finished work | green |
-| work in progress and anything the user types | cyan |
-| attention or a difference | yellow |
-| failure | red |
-| subject | bold |
-| supporting facts | dim |
+| tone | meaning | default |
+|---|---|---|
+| `done` | finished work | green |
+| `work` | work in progress and its bars | cyan |
+| `warn` | attention or a difference | yellow |
+| `fail` | failure | red |
+| `accent` | anything the user types, and choice numbers | cyan |
 
-step and completion verbs are bold and right-aligned in 11 columns without status glyphs. the subject before ` · ` is bold and its following facts are dim; a single-word subject is also bold. completed verbs include `Added`, `Fetched`, `Synced` and `Ok`. numbered search choices use cyan.
+subjects are bold and supporting facts are dim. `FETCHLOOM_COLORS` replaces any tone's color for the run. it is read once, when `Output` starts; an entry it cannot read keeps the default and becomes one warning. color code asks for a tone through `toned`, `tinted` or `accent`, never a fixed color.
+
+the welcome outside a project prints the wordmark in the accent when stdout is a terminal wider than 98 columns.
+
+step and completion verbs are bold and right-aligned in 11 columns without status glyphs. the subject before ` · ` is bold and its following facts are dim; a single-word subject is also bold. completed verbs include `Added`, `Fetched`, `Synced` and `Ok`. numbered search choices use the accent.
 
 errors use bold red `error:`, indented dim details and optional bold cyan `help:`; warnings use bold yellow `warning:`. hints are dim, with backticked commands in bold cyan. backticks remain when color is off. welcome and help headings are bold, with commands and options cyan.
 
 interactive progress shows filename, bytes, rate and estimated time left once the rate settles. narrow terminals drop counters, the bar and then the verb before shortening the filename in the middle. colored bars use `━` with a dim remainder; uncolored terminal bars use `#` and `-`. waits show elapsed time without a spinner. `MultiProgress` coordinates lines, bars and prompts so they do not overwrite each other.
 
-non-terminal stderr has no bars. long batches report progress after two seconds, then at ten-second intervals from the start. a watched successful command can give a `next:` suggestion; quiet, JSON and redirected stdout omit it.
+non-terminal stderr has no bars, and lists such as search rows stay on stdout. a command run below its project's folder prints a dim `using the project in ...` line for a person at a terminal. long batches report progress after two seconds, then at ten-second intervals from the start. a watched successful command can give a `next:` suggestion; quiet, JSON and redirected stdout omit it.
 
 ### terminal capabilities
 
