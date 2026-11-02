@@ -50,6 +50,7 @@ on disk: nothing. it reads data.toml, data.lock and data/";
 
     pub(super) const LIST: &str = "examples:
   fetchloom list
+  fetchloom list iris
   fetchloom list --json
 
 on disk: nothing. it reads data.toml and data.lock";
@@ -94,6 +95,7 @@ on disk: writes one output folder for each link through the cache. does not crea
     pub(super) const SEARCH: &str = "examples:
   fetchloom search iris
   fetchloom search fashion mnist
+  fetchloom search iris --source kaggle,zenodo --limit 5
   fetchloom search iris --json
 
 on disk: nothing. prints canonical references without downloading a dataset";
@@ -147,7 +149,7 @@ pub(crate) const INTRO: &str =
   the cache, the pantry: shared by projects using it
   sync, restocking: fill data/ from the receipt
 
-try it with zenodo:3608990, a 4 KB iris.csv:
+try it with zenodo:3608990, a 4.1 KiB iris.csv:
 
   fetchloom add zenodo:3608990   put iris.csv in data/iris and pin it
   fetchloom sync                 restock data/ in a project you cloned
@@ -216,7 +218,31 @@ fn json_help(command: &clap::Command, line: &[std::ffi::OsString]) -> Option<Vec
     }
     let mut topic = Vec::new();
     let mut current = command;
-    for word in words.iter().filter(|word| !word.starts_with('-')) {
+    // the value of an option such as -C or --color is no command name
+    let takes_value = |owner: &clap::Command, word: &str| {
+        owner.get_arguments().any(|arg| {
+            arg.get_action().takes_values()
+                && (word
+                    .strip_prefix("--")
+                    .is_some_and(|long| arg.get_long() == Some(long))
+                    || (word.len() == 2
+                        && word
+                            .strip_prefix('-')
+                            .and_then(|short| short.chars().next())
+                            == arg.get_short()
+                        && arg.get_short().is_some()))
+        })
+    };
+    let mut value_next = false;
+    for word in &words {
+        if std::mem::take(&mut value_next) {
+            continue;
+        }
+        if word.starts_with('-') {
+            value_next =
+                !word.contains('=') && (takes_value(command, word) || takes_value(current, word));
+            continue;
+        }
         match current.find_subcommand(word) {
             Some(sub) if sub.get_name() != "help" => {
                 topic.push(sub.get_name().to_owned());
@@ -307,7 +333,7 @@ pub(crate) enum Command {
     Add(Add),
 
     /// remove a dataset and the unchanged files fetchloom placed for it
-    #[command(override_usage = "fetchloom remove [options] <name>", help_template = TEMPLATE, after_help = examples::REMOVE)]
+    #[command(override_usage = "fetchloom remove [options] <name>", help_template = TEMPLATE, mut_arg("dry_run", |arg| arg.help(LOCAL_DRY_RUN)), after_help = examples::REMOVE)]
     Remove(Remove),
 
     /// place the files pinned in data.lock on this machine
@@ -323,8 +349,8 @@ pub(crate) enum Command {
     Status,
 
     /// list the project's datasets: where each comes from, its size and its folder
-    #[command(override_usage = "fetchloom list [options]", help_template = TEMPLATE, after_help = examples::LIST)]
-    List,
+    #[command(override_usage = "fetchloom list [options] [name]", help_template = TEMPLATE, after_help = examples::LIST)]
+    List(List),
 
     /// print where a dataset or a file in it is, syncing first if needed
     #[command(override_usage = "fetchloom path [options] <name>[/file]", help_template = TEMPLATE, after_help = examples::PATH)]
@@ -363,7 +389,7 @@ impl Command {
             Command::Sync(_) => "sync",
             Command::Lock(_) => "lock",
             Command::Status => "status",
-            Command::List => "list",
+            Command::List(_) => "list",
             Command::Path(_) => "path",
             Command::Cache(Cache { action: None }) => "cache",
             Command::Cache(Cache {
@@ -399,7 +425,7 @@ pub(crate) struct Cache {
 #[derive(Clone, Debug, Subcommand)]
 pub(crate) enum CacheAction {
     /// free what no project needs once it is a day old, or at once with --now
-    #[command(override_usage = "fetchloom cache gc [options]", help_template = TEMPLATE, after_help = examples::GC)]
+    #[command(override_usage = "fetchloom cache gc [options]", help_template = TEMPLATE, mut_arg("dry_run", |arg| arg.help(LOCAL_DRY_RUN)), after_help = examples::GC)]
     Gc(Gc),
 
     /// check cached files and mark changed files for replacement
@@ -476,6 +502,19 @@ pub(crate) struct Search {
     /// dataset names or keywords, with or without quotes
     #[arg(value_name = "words", required = true, num_args = 1.., help_heading = "arguments")]
     pub(crate) words: Vec<String>,
+
+    /// ask only this catalog: hf, kaggle or zenodo. repeat it or use commas for more
+    #[arg(
+        long,
+        value_name = "source",
+        value_delimiter = ',',
+        help_heading = "options"
+    )]
+    pub(crate) source: Vec<crate::source::search::Catalog>,
+
+    /// keep up to this many matches from each catalog, 1 to 20
+    #[arg(long, value_name = "n", default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=20), help_heading = "options")]
+    pub(crate) limit: u8,
 }
 
 /// which files of a dataset to keep, for `add` and `get`.
@@ -489,6 +528,9 @@ pub(crate) struct Filter {
     #[arg(long, value_name = "glob", help_heading = "options")]
     pub(crate) exclude: Vec<String>,
 }
+
+/// `--dry-run` help for commands that never ask a source anything.
+const LOCAL_DRY_RUN: &str = "show what would change on disk without changing it";
 
 /// `--dry-run`, for the commands that change files.
 #[derive(Clone, Copy, Debug, clap::Args)]
@@ -557,6 +599,14 @@ pub(crate) struct Lock {
     /// change nothing, and fail when data.lock is out of date, for CI
     #[arg(long, conflicts_with = "upgrade", help_heading = "options")]
     pub(crate) check: bool,
+}
+
+/// list the project's datasets, or the files of one
+#[derive(Clone, Debug, clap::Args)]
+pub(crate) struct List {
+    /// a dataset's name, to list its locked files
+    #[arg(value_name = "name", help_heading = "arguments")]
+    pub(crate) name: Option<String>,
 }
 
 /// print where a dataset or a file in it is
@@ -697,9 +747,15 @@ mod tests {
     fn every_help() -> Vec<(String, String)> {
         let root = Args::command();
         let mut names: Vec<Vec<String>> = Vec::new();
-        for command in root.get_subcommands() {
+        for command in root
+            .get_subcommands()
+            .filter(|command| !command.is_hide_set())
+        {
             names.push(vec![command.get_name().to_owned()]);
-            for inner in command.get_subcommands() {
+            for inner in command
+                .get_subcommands()
+                .filter(|inner| !inner.is_hide_set())
+            {
                 names.push(vec![
                     command.get_name().to_owned(),
                     inner.get_name().to_owned(),
@@ -742,8 +798,8 @@ mod tests {
                     example.starts_with(&format!("  fetchloom {name}")),
                     "{name}: {example}"
                 );
-                // a redirect or a pipe belongs to the shell, not to fetchloom
-                let command = example.split(['>', '|']).next().unwrap_or(example);
+                // a redirect, a pipe or a comment belongs to the shell, not to fetchloom
+                let command = example.split(['>', '|', '#']).next().unwrap_or(example);
                 let words = words(command);
                 if let Err(err) = Args::try_parse_from(&words) {
                     panic!("{name}: `{example}` does not parse: {err}");

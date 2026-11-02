@@ -72,13 +72,19 @@ fn nested(command: &str) -> Option<String> {
     })
 }
 
-fn describe(err: &clap::Error, parent: Option<&str>) -> Error {
-    let named = |context| match err.get(context) {
+/// the first value clap recorded for `kind`, if any.
+fn context_value(err: &clap::Error, kind: ContextKind) -> Option<String> {
+    match err.get(kind) {
         Some(ContextValue::String(value)) => Some(value.clone()),
         Some(ContextValue::Strings(values)) => values.first().cloned(),
         _ => None,
-    };
-    let message = match (
+    }
+}
+
+/// the error line, in fetchloom's words where clap's are stiff.
+fn message(err: &clap::Error) -> String {
+    let named = |kind| context_value(err, kind);
+    match (
         err.kind(),
         named(ContextKind::InvalidSubcommand),
         named(ContextKind::InvalidArg),
@@ -90,8 +96,25 @@ fn describe(err: &clap::Error, parent: Option<&str>) -> Error {
             format!("unexpected argument \"{arg}\"")
         }
         (ErrorKind::MissingRequiredArgument, _, Some(arg)) => format!("{arg} is missing"),
+        (ErrorKind::InvalidValue, _, Some(arg)) => match named(ContextKind::InvalidValue) {
+            Some(value) if !value.is_empty() => format!("{} cannot be \"{value}\"", bare(&arg)),
+            _ => format!("{} needs a value", bare(&arg)),
+        },
+        (ErrorKind::ArgumentConflict, _, Some(arg)) => match named(ContextKind::PriorArg) {
+            Some(prior) => format!(
+                "{} and {} cannot be used together",
+                bare(&arg),
+                bare(&prior)
+            ),
+            None => first_line(err),
+        },
         _ => first_line(err),
-    };
+    }
+}
+
+fn describe(err: &clap::Error, parent: Option<&str>) -> Error {
+    let named = |kind| context_value(err, kind);
+    let message = message(err);
     // a missing or wrong value is easiest to fix next to the usage line
     let usage = match err.get(ContextKind::Usage) {
         Some(ContextValue::StyledStr(text))
@@ -144,8 +167,15 @@ fn describe(err: &clap::Error, parent: Option<&str>) -> Error {
         format!("did you mean `fetchloom {nested}`?")
     } else if let Some(arg) = named(ContextKind::SuggestedArg) {
         format!("did you mean `{arg}`?")
-    } else if let Some(ContextValue::Strings(values)) = err.get(ContextKind::ValidValue) {
-        format!("use one of: {}", values.join(", "))
+    } else if let Some(ContextValue::Strings(values)) = err
+        .get(ContextKind::ValidValue)
+        .filter(|values| !matches!(values, ContextValue::Strings(values) if values.is_empty()))
+    {
+        match values.split_last() {
+            Some((last, [])) => format!("use {last}"),
+            Some((last, rest)) => format!("use one of {} or {last}", rest.join(", ")),
+            None => String::new(),
+        }
     } else if let Some(usage) = &usage {
         let command: Vec<&str> = usage
             .split_whitespace()
@@ -163,6 +193,11 @@ fn describe(err: &clap::Error, parent: Option<&str>) -> Error {
         None => error,
     }
     .help(help)
+}
+
+/// an argument as a person types it: `--as <name>` is `--as`, and `--verbose...` is `--verbose`.
+fn bare(arg: &str) -> &str {
+    arg.split(' ').next().unwrap_or(arg).trim_end_matches("...")
 }
 
 fn misplaced_option(argument: &str, parent: Option<&str>) -> Option<String> {

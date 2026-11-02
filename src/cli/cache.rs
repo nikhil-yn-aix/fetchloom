@@ -48,10 +48,10 @@ pub(super) fn info(context: &Context) -> Result<Info, Error> {
     output.step(
         "Cache",
         &format!(
-            "{} · {} in {}",
+            "{} · {} · {}",
             cache.root().display(),
-            units::size(bytes),
-            units::count(objects.len() as u64, "file", "files")
+            units::count(objects.len() as u64, "file", "files"),
+            units::size(bytes)
         ),
     );
     for project in &projects {
@@ -140,8 +140,8 @@ pub(super) fn gc(context: &Context, now: bool, dry_run: bool) -> Result<Collecte
             "Removed",
             &format!(
                 "{} · {} from the cache",
-                units::size(freed.bytes),
-                units::count(freed.objects, "file", "files")
+                units::count(freed.objects, "file", "files"),
+                units::size(freed.bytes)
             ),
         );
     }
@@ -207,21 +207,24 @@ fn tell_dry_gc(context: &Context, freed: Freed, remove: Vec<PathBuf>) -> Collect
             "Would free",
             &format!(
                 "{} · {} from the cache",
-                units::size(freed.bytes),
-                units::count(freed.objects, "file", "files")
+                units::count(freed.objects, "file", "files"),
+                units::size(freed.bytes)
             ),
         );
     }
     if freed.leftovers > 0 {
         output.step(
-            "Would remove",
+            "Would drop",
             &units::count(freed.leftovers, "leftover item", "leftover items"),
         );
     }
     for path in &remove {
         output.detail(&path.display().to_string());
     }
-    let nothing = match (freed.objects == 0 && freed.leftovers == 0, freed.kept_objects > 0) {
+    let nothing = match (
+        freed.objects == 0 && freed.leftovers == 0,
+        freed.kept_objects > 0,
+    ) {
         (false, _) => None,
         (true, false) => Some("nothing to free"),
         (true, true) => Some("nothing to free yet"),
@@ -287,6 +290,10 @@ fn report_checked(context: &Context, cache: &Cache, checked: &Checked) -> Result
         ));
     }
     if checked.changed.is_empty() {
+        if checked.unreadable.is_empty() && checked.objects == 0 {
+            output.done("Ok", "the cache has no data files");
+            return Ok(());
+        }
         if checked.unreadable.is_empty() {
             output.done("Verified", &format!("{what}, every one is intact"));
             return Ok(());
