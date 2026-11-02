@@ -32,11 +32,19 @@ fn an_automatic_name_that_is_taken_gets_a_number() -> Result {
     let output = sandbox.run(&["add", &server.url])?;
     let stderr = text(&output.stderr)?;
     assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let warning = "iris was taken, so this one is iris-2; choose a name with --as <name>";
+    assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
     assert!(
         fs::read_to_string(sandbox.work().join("data.toml"))?.contains("[datasets.iris-2]"),
         "{stderr}"
     );
     assert!(sandbox.work().join("data/iris-2/iris.csv").is_file());
+    let third = Server::start(PATH, vec![file(IRIS, "\"v2\""), file(IRIS, "\"v2\"")])?;
+    let document = json(&sandbox.run(&["add", &third.url, "--dry-run", "--json"])?)?;
+    assert_eq!(
+        document["warnings"],
+        serde_json::json!(["iris was taken, so this one is iris-3; choose a name with --as <name>"])
+    );
     Ok(())
 }
 
@@ -285,7 +293,7 @@ fn an_edit_through_a_shared_link_says_every_project_sees_it() -> Result {
         assert_eq!(reason, "shared");
         let story = text(&sandbox.run(&["sync"])?.stderr)?;
         assert!(
-            story.contains("if the change is not yours, `fetchloom sync --force` restores it"),
+            story.contains("it stays; `fetchloom sync --force` puts the original back"),
             "{story}"
         );
     } else {
@@ -718,7 +726,7 @@ fn the_cache_knows_its_projects_and_checks_its_files() -> Result {
     let gc = sandbox.run(&["cache", "gc"])?;
     assert_eq!(
         text(&gc.stderr)?,
-        "         Ok no cached data files or download leftovers were removed\n"
+        "         Ok nothing to free\n"
     );
     let verify = sandbox.run(&["cache", "verify"])?;
     assert_eq!(verify.status.code(), Some(0));
@@ -736,7 +744,7 @@ fn the_cache_knows_its_projects_and_checks_its_files() -> Result {
     let young = sandbox.run(&["cache", "gc"])?;
     assert_eq!(
         text(&young.stderr)?,
-        "       Kept 32 B in 1 file no project needs, gc frees it once it is a day old, or now with --now\n"
+        "         Ok nothing to free yet\n  hint: 32 B no project needs is kept for a day in case you want it back; `fetchloom cache gc --now` frees it now\n"
     );
     let document = json(&sandbox.run(&["--json", "cache", "gc"])?)?;
     assert_eq!(document["result"]["kept_objects"], 1);

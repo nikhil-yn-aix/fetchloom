@@ -13,10 +13,10 @@ const TEMPLATE: &str = "{about}\n\nusage: {usage}\n\n{all-args}{after-help}";
 /// disk.
 mod examples {
     pub(super) const ADD: &str = "examples:
-  fetchloom add iris
-  fetchloom add zenodo:3608990
+  fetchloom add https://zenodo.org/records/3608990
   fetchloom add doi:10.5281/zenodo.3608990 --as flowers
   fetchloom add zenodo:3608990 --select \"*.csv\" --dry-run
+  fetchloom add iris    # at a terminal, pick one from a list
 
 on disk: writes data.toml, data.lock and data/<name>, and adds data/ to a git project's .gitignore. --dry-run writes nothing";
 
@@ -64,6 +64,7 @@ on disk: nothing when the dataset is ready. otherwise it syncs first, as `fetchl
     pub(super) const CACHE: &str = "examples:
   fetchloom cache
   fetchloom cache gc
+  fetchloom cache gc --now
   fetchloom cache verify
 
 on disk: `cache` reports usage. `cache gc` deletes unused cached files; `cache verify` marks changed files for replacement. neither changes data/";
@@ -188,8 +189,43 @@ pub(crate) struct Args {
 
 pub(super) fn read() -> Result<Args, clap::Error> {
     let mut command = command();
-    let mut matches = command.try_get_matches_from_mut(std::env::args_os())?;
+    let mut line: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(topic) = json_help(&command, &line) {
+        line = std::iter::once("fetchloom".into())
+            .chain(std::iter::once("help".into()))
+            .chain(topic.into_iter().map(Into::into))
+            .chain(std::iter::once("--json".into()))
+            .collect();
+    }
+    let mut matches = command.try_get_matches_from_mut(line)?;
     Args::from_arg_matches_mut(&mut matches).map_err(|error| error.format(&mut command))
+}
+
+/// `--help` beside `--json` asks for the help document, which stdout promises under `--json`.
+/// returns the command it asks about, as `help` takes it.
+fn json_help(command: &clap::Command, line: &[std::ffi::OsString]) -> Option<Vec<String>> {
+    let words: Vec<&str> = line
+        .iter()
+        .skip(1)
+        .map_while(|word| word.to_str())
+        .take_while(|word| *word != "--")
+        .collect();
+    let has = |flags: &[&str]| words.iter().any(|word| flags.contains(word));
+    if !has(&["--json"]) || !has(&["--help", "-h"]) {
+        return None;
+    }
+    let mut topic = Vec::new();
+    let mut current = command;
+    for word in words.iter().filter(|word| !word.starts_with('-')) {
+        match current.find_subcommand(word) {
+            Some(sub) if sub.get_name() != "help" => {
+                topic.push(sub.get_name().to_owned());
+                current = sub;
+            }
+            _ => break,
+        }
+    }
+    Some(topic)
 }
 
 pub(super) fn command() -> clap::Command {
@@ -294,7 +330,7 @@ pub(crate) enum Command {
     #[command(override_usage = "fetchloom path [options] <name>[/file]", help_template = TEMPLATE, after_help = examples::PATH)]
     Path(Path),
 
-    /// show the cache, free what no project needs, or check every file in it
+    /// show the cache, free what no project needs, or verify every file in it
     #[command(override_usage = "fetchloom cache [options] [command]", help_template = TEMPLATE, subcommand_help_heading = "commands", subcommand_value_name = "command", after_help = examples::CACHE)]
     Cache(Cache),
 
@@ -338,7 +374,9 @@ impl Command {
             }) => "cache verify",
             Command::Get(_) => "get",
             Command::Search(_) => "search",
-            Command::Auth(Auth { action: None }) => "auth",
+            Command::Auth(Auth {
+                action: None | Some(AuthAction::Status),
+            }) => "auth",
             Command::Auth(Auth {
                 action: Some(AuthAction::Login(_)),
             }) => "auth login",
@@ -351,7 +389,7 @@ impl Command {
     }
 }
 
-/// show the cache, free what no project needs, or check every file in it
+/// show the cache, free what no project needs, or verify every file in it
 #[derive(Clone, Debug, clap::Args)]
 pub(crate) struct Cache {
     #[command(subcommand)]
@@ -360,12 +398,12 @@ pub(crate) struct Cache {
 
 #[derive(Clone, Debug, Subcommand)]
 pub(crate) enum CacheAction {
-    /// free what no project needs, once it is a day old
+    /// free what no project needs once it is a day old, or at once with --now
     #[command(override_usage = "fetchloom cache gc [options]", help_template = TEMPLATE, after_help = examples::GC)]
     Gc(Gc),
 
     /// check cached files and mark changed files for replacement
-    #[command(override_usage = "fetchloom cache verify [options]", help_template = TEMPLATE, after_help = examples::VERIFY)]
+    #[command(alias = "check", override_usage = "fetchloom cache verify [options]", help_template = TEMPLATE, after_help = examples::VERIFY)]
     Verify,
 }
 
@@ -397,6 +435,10 @@ pub(crate) enum AuthAction {
     /// remove a key fetchloom or the source's tools saved
     #[command(override_usage = "fetchloom auth logout [options] <account>", help_template = TEMPLATE, after_help = examples::LOGOUT)]
     Logout(Logout),
+
+    /// list each account, as plain `fetchloom auth` does
+    #[command(hide = true, override_usage = "fetchloom auth [options]", help_template = TEMPLATE)]
+    Status,
 }
 
 /// options of `auth login`.
