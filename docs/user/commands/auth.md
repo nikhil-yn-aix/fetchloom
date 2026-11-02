@@ -22,7 +22,7 @@ fetchloom auth logout [options] <account>
 
 ## signing in
 
-`fetchloom auth login hf` shows the page where you make a key, as a link you can click in most terminals, and what to pick there. paste the key; it stays hidden until you press enter, then only its ends and length show so you can tell it arrived. fetchloom asks the source whose key it is, then asks before saving it:
+`fetchloom auth login hf` shows the page where you make a key, as a link you can click in most terminals, and what to pick there. paste the key; it stays hidden until you press enter, then only its first and last four characters and its length show so you can tell it arrived, or only stars for a key under 24 characters. fetchloom asks the source whose key it is, then asks before saving it:
 
 ```text
     Sign in hugging face
@@ -70,7 +70,18 @@ a gated hugging face dataset, a restricted zenodo record or a kaggle competition
 
 ## status
 
-`fetchloom auth` lists each account, whether a key was found, where it came from and, online, who the source says it belongs to. `fetchloom auth status` does the same. a key the source refuses is marked with the command to sign in again. `--offline` skips asking the sources. the key itself is never printed, in any output.
+```sh
+fetchloom auth
+```
+
+`fetchloom auth status` does the same. it lists each account with a key, where the key came from and, online, who the source says it belongs to. accounts without a key share one line:
+
+```text
+  Signed in hugging face as ada · /home/ada/.cache/huggingface/token
+ Signed out kaggle, zenodo, figshare, osf, dataverse at dataverse.harvard.edu, nasa earthdata, physionet
+```
+
+a key the source refuses is marked `Refused` with the command to sign in again. `--offline` skips asking the sources. the key itself is never printed, in any output.
 
 ## signing out
 
