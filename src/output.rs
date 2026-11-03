@@ -38,6 +38,8 @@ pub(crate) struct Output {
     json: bool,
     bars: Option<MultiProgress>,
     warnings: Mutex<Vec<String>>,
+    /// off with `FETCHLOOM_NO_HINTS=1`, for people who know the next step already.
+    hints: bool,
 }
 
 /// the document `--json` prints, described in docs/user/reference/json-output.md.
@@ -94,7 +96,11 @@ fn fix(help: &str) -> Option<&str> {
             .trim_end_matches([' ', ':', ','])
             .to_ascii_lowercase();
         let example = NOT_A_FIX.iter().any(|marker| lead.ends_with(marker));
-        if !example && part.starts_with("fetchloom ") && !part.contains(['<', '>']) {
+        if !example
+            && part.starts_with("fetchloom ")
+            && !part.contains(['<', '>'])
+            && crate::cli::runs(part)
+        {
             return Some(part);
         }
         before.push_str(part);
@@ -123,6 +129,7 @@ impl Output {
             json,
             bars,
             warnings: Mutex::new(Vec::new()),
+            hints: true,
         };
         if !unread.is_empty() {
             output.warn(&format!(
@@ -173,7 +180,8 @@ impl Output {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(text.to_owned());
-        if self.tells(Level::Normal) {
+        // a warning is about the data, as a kept edit is, so -q keeps it as it keeps errors
+        if self.tells(Level::Quiet) {
             let yellow = toned(self.style.color, Tone::Warn);
             self.line(&format!(
                 "{yellow}warning:{yellow:#} {}",
@@ -189,8 +197,13 @@ impl Output {
         }
     }
 
+    pub(crate) fn without_hints(mut self, off: bool) -> Self {
+        self.hints = !off;
+        self
+    }
+
     pub(crate) fn hint(&self, text: &str) {
-        if self.tells(Level::Normal) {
+        if self.hints && self.tells(Level::Normal) {
             self.line(&hint_line(text, self.style.color));
         }
     }
@@ -209,6 +222,11 @@ impl Output {
     /// whether [`Output::next`] prints: only to a person at a terminal, never with `-q` or
     /// `--json`, or when stdout goes to a pipe or a file.
     fn shows_next(&self) -> bool {
+        self.hints && self.for_person()
+    }
+
+    /// whether a person reads both streams at a terminal, with the story on.
+    fn for_person(&self) -> bool {
         self.style.watched && self.tells(Level::Normal)
     }
 
@@ -218,7 +236,7 @@ impl Output {
     }
 
     /// the width of the terminal a person watches the story on, or none for a pipe or a file.
-    fn width(&self) -> Option<usize> {
+    pub(crate) fn width(&self) -> Option<usize> {
         self.style
             .interactive
             .then(|| usize::from(console::Term::stderr().size().1))
@@ -231,8 +249,8 @@ impl Output {
             .then(|| usize::from(console::Term::stdout().size().1))
     }
 
-    /// one numbered choice: what to type, padded to `pad`, then its title and dim facts. on a
-    /// narrow terminal the facts, then the title, give way, and what to type never does.
+    /// one numbered choice: what to type, padded to `pad`, then its title and dim facts, both
+    /// already padded into columns. what is cut on a narrow terminal is the end, never what to type.
     pub(crate) fn candidate(
         &self,
         number: usize,
@@ -260,33 +278,31 @@ impl Output {
         };
         if head_width <= width {
             let room = width - head_width;
-            let mut rest = String::new();
-            if !title.is_empty() {
-                let _ = write!(rest, "  {title}");
-            }
-            if !facts.is_empty() {
-                let gap = if title.is_empty() { "  " } else { " \u{b7} " };
-                let _ = write!(rest, "{gap}{facts}");
-            }
-            if rest.chars().count() > room {
+            let named = if title.is_empty() {
+                String::new()
+            } else {
+                format!("  {title}")
+            };
+            let told = if facts.is_empty() {
+                String::new()
+            } else {
+                format!("  {facts}")
+            };
+            let mut rest = format!("{named}{told}");
+            if console::measure_text_width(&rest) > room {
                 rest = console::truncate_str(&rest, room, self.style.more()).into_owned();
             }
             if rest.trim().chars().count() > 3 {
-                let split = if title.is_empty() {
-                    0
+                let split = if rest.starts_with(&named) {
+                    named.len()
                 } else {
-                    rest.find(" \u{b7} ").unwrap_or(rest.len())
+                    rest.len()
                 };
                 let (named, told) = rest.split_at(split);
                 let _ = write!(line, "{named}{dim}{told}{dim:#}");
             }
         }
         self.line(line.trim_end());
-    }
-
-    /// whether `--json` asked for one document on stdout instead of text.
-    pub(crate) fn is_json(&self) -> bool {
-        self.json
     }
 
     /// the answer on stdout, such as a path a script will read.
@@ -304,7 +320,7 @@ impl Output {
     /// a dim remark for a person at a terminal, never for a script, such as which project a
     /// command found above the current folder.
     pub(crate) fn aside(&self, text: &str) {
-        if self.shows_next() {
+        if self.for_person() {
             let dim = paint(self.style.color, Paint::new().dimmed());
             self.line(&format!("  {dim}{}{dim:#}", plain(text)));
         }
@@ -313,7 +329,7 @@ impl Output {
     /// an answer the story already showed, printed only when a script reads stdout or `-q`
     /// hid the story.
     pub(crate) fn answer_untold(&self, text: &str) {
-        if !self.shows_next() {
+        if !self.for_person() {
             self.answer(text);
         }
     }
@@ -491,11 +507,12 @@ impl Output {
         &self,
         question: &str,
         options: &[String],
+        footer: &str,
     ) -> Result<Option<usize>, Error> {
-        if self.json || !self.style.interactive || !std::io::stdin().is_terminal() {
+        if !self.can_ask() {
             return Ok(None);
         }
-        let ask = || picker::choose(question, options, self.style);
+        let ask = || picker::choose(question, options, footer, self.style);
         match &self.bars {
             Some(bars) => bars.suspend(ask),
             None => ask(),
@@ -603,10 +620,62 @@ pub(super) fn shown(text: &str, unicode: bool) -> Cow<'_, str> {
 }
 
 pub(crate) fn help(text: &str, choice: ColorChoice) {
-    let shown = help_text(text.trim_end_matches('\n'), Style::stdout_color(choice));
+    let width = if std::io::stdout().is_terminal() {
+        console::Term::stdout()
+            .size_checked()
+            .map_or(80, |(_, columns)| usize::from(columns))
+    } else {
+        80
+    };
+    let wrapped = wrap_help(text.trim_end_matches('\n'), width.clamp(40, 100));
+    let shown = help_text(&wrapped, Style::stdout_color(choice));
     let _ = writeln!(std::io::stdout().lock(), "{shown}");
 }
 
+/// help as wide as `width`: a row of a table wraps under its own description column, prose
+/// wraps flush, and the command lines under `examples:` never wrap, so each can be copied whole.
+pub(crate) fn wrap_help(text: &str, width: usize) -> String {
+    let mut out = Vec::new();
+    let mut examples = false;
+    for line in text.split('\n') {
+        if !line.starts_with(' ') {
+            examples = line == "examples:";
+        }
+        if line.chars().count() <= width || (examples && line.starts_with("  ")) {
+            out.push(line.to_owned());
+            continue;
+        }
+        // a row: the description starts after the last run of two or more spaces in its first
+        // part, as in `  -o, --output <dir>       put the download in <dir>`
+        // byte offsets for slicing, character counts for columns, since a name may not be ascii
+        let indent = line.len() - line.trim_start().len();
+        let split = line[indent..]
+            .find("  ")
+            .map(|gap| {
+                let after = &line[indent + gap..];
+                indent + gap + (after.len() - after.trim_start().len())
+            })
+            .filter(|split| line[..*split].chars().count() < width / 2)
+            .unwrap_or(indent);
+        let (head, body) = line.split_at(split);
+        let column = head.chars().count();
+        let mut current = head.to_owned();
+        let fresh = column;
+        for word in body.split(' ').filter(|word| !word.is_empty()) {
+            let room = current.chars().count() + 1 + word.chars().count();
+            if current.chars().count() > fresh && room > width {
+                out.push(current);
+                current = " ".repeat(column);
+            }
+            if current.chars().count() > fresh {
+                current.push(' ');
+            }
+            current.push_str(word);
+        }
+        out.push(current);
+    }
+    out.join("\n")
+}
 /// the name drawn large, 98 columns wide, for the welcome on a wide terminal.
 const WORDMARK: &str = r"
  ________ _______  _________  ________  ___  ___  ___       ________  ________  _____ ______
@@ -891,6 +960,38 @@ mod tests {
     use super::{Level, Output, Style, accented, masked, plain, subject};
 
     #[test]
+    fn help_wraps_rows_under_their_column_and_keeps_examples_whole() {
+        let text = "options:\n  -o, --output <dir>  put the download in <dir> instead of a new folder named after it\n\nexamples:\n  fetchloom completions bash > ~/.local/share/bash-completion/completions/fetchloom";
+        let wrapped = super::wrap_help(text, 60);
+        assert_eq!(
+            wrapped,
+            "options:\n  -o, --output <dir>  put the download in <dir> instead of a\n                      new folder named after it\n\nexamples:\n  fetchloom completions bash > ~/.local/share/bash-completion/completions/fetchloom"
+        );
+        // prose wraps flush, one-letter words keep their spaces, and nothing is lost
+        let prose = "a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d e f g h";
+        let wrapped = super::wrap_help(prose, 20);
+        assert!(
+            wrapped.lines().all(|line| line.chars().count() <= 20),
+            "{wrapped}"
+        );
+        assert_eq!(
+            wrapped.split_whitespace().collect::<Vec<_>>().join(" "),
+            prose
+        );
+        // a name that is not ascii still lines its description up by characters
+        let row = "  --données  une description assez longue pour passer à la ligne suivante";
+        let wrapped = super::wrap_help(row, 40);
+        let column = wrapped.lines().next().unwrap().find("une").unwrap();
+        let first = &wrapped.lines().next().unwrap()[..column];
+        assert!(
+            wrapped.lines().skip(1).all(|line| {
+                line.chars().take_while(|c| *c == ' ').count() == first.chars().count()
+            }),
+            "{wrapped}"
+        );
+    }
+
+    #[test]
     fn a_pasted_secret_shows_only_its_ends_and_length() {
         assert_eq!(
             masked("KGAT_0123456789abcdef0123456789abcd"),
@@ -956,6 +1057,13 @@ mod tests {
             None
         );
         assert_eq!(super::fix("did you mean `fetchloom remove iris`?"), None);
+        // a command named without what it needs is no fix a script could run
+        assert_eq!(
+            super::fix(
+                "ask its owner for a public link to pass to `fetchloom add` or `fetchloom get`"
+            ),
+            None
+        );
         assert_eq!(
             super::fix(
                 "in your own terminal, run `fetchloom auth login hf`. a script can pipe the key in, as in `fetchloom auth login hf --with-token`"
@@ -1152,17 +1260,22 @@ mod tests {
 
     #[test]
     fn the_next_step_is_only_for_a_person_at_a_terminal() {
-        let shows = |watched, level, json| {
-            let style = Style {
-                color: false,
-                unicode: true,
-                interactive: false,
-                watched,
-                links: false,
-            };
-            Output::new(style, level, json, false).shows_next()
+        let style = |watched| Style {
+            color: false,
+            unicode: true,
+            interactive: false,
+            watched,
+            links: false,
         };
+        let shows =
+            |watched, level, json| Output::new(style(watched), level, json, false).shows_next();
         assert!(shows(true, Level::Normal, false));
+        assert!(
+            !Output::new(style(true), Level::Normal, false, false)
+                .without_hints(true)
+                .shows_next(),
+            "FETCHLOOM_NO_HINTS=1"
+        );
         assert!(shows(true, Level::Verbose, false));
         assert!(!shows(true, Level::Quiet, false), "-q");
         assert!(!shows(true, Level::Normal, true), "--json");

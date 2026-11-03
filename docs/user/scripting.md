@@ -58,8 +58,8 @@ kept conflicts do not include unrelated extras. run `fetchloom --json status` an
 ## adding and fetching
 
 ```sh
-fetchloom --json add zenodo:3608990
-fetchloom --json get zenodo:3608990 -o flowers
+fetchloom --json add https://huggingface.co/datasets/scikit-learn/iris
+fetchloom --json get https://zenodo.org/records/3608990 -o flowers
 ```
 
 `add` returns `result.project` and added names in `result.datasets`. repeating an identical addition can return an empty name array because the entry already exists.
@@ -73,7 +73,7 @@ fetchloom --json get zenodo:3608990 -o flowers
 ## finding paths
 
 ```sh
-fetchloom --json path iris/iris.csv
+fetchloom --json path iris/Iris.csv
 fetchloom -q path iris
 ```
 
@@ -131,7 +131,7 @@ on python 3.9 or later:
 import fetchloom
 
 project = fetchloom.sync(project=".", yes=True, strict=True)
-iris = fetchloom.path("iris/iris.csv", project=".", offline=True)
+iris = fetchloom.path("iris/Iris.csv", project=".", offline=True)
 ```
 
 | function | return |

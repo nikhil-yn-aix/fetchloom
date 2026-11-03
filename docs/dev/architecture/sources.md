@@ -38,7 +38,7 @@ DOIs ask the JSON handle API at `doi.org` for their registered URL. that URL's h
 
 ### catalog search
 
-`is_search` recognizes alphanumeric input without a colon, excluding bare DOIs. `search` uses `tokio::join!` for hugging face, kaggle and zenodo, takes up to three matches each and interleaves their rank order: hugging face, kaggle, zenodo, then the next result from each. hugging face is requested with `sort=downloads` and descending direction, zenodo with `sort=mostviewed`, and kaggle with its default catalog ordering. fetchloom preserves each catalog's order; it computes no global score. `Candidate` carries a canonical reference and optional catalog facts. one failing catalog contributes a warning; all failing returns the first error. CLI selection is separate from source resolution.
+`is_search` recognizes alphanumeric input without a colon, excluding bare DOIs. `search` uses `tokio::join!` for hugging face, kaggle and zenodo, asks the `--source` catalogs, or all three, for up to `--limit` matches each, three by default, and interleaves their rank order: hugging face, kaggle, zenodo, then the next result from each. exact title or last-id matches then move to the front, keeping that order. hugging face is requested with `sort=downloads` and descending direction, zenodo with `sort=mostviewed`, and kaggle with its default catalog ordering. it computes no global score. `Candidate` carries a canonical reference and optional catalog facts. one failing catalog contributes a warning; all failing returns the first error. CLI selection is separate from source resolution.
 
 ### keep listing and transfer separate
 
@@ -50,11 +50,11 @@ listings accept at most 100,000 files per dataset before selection; OSF's walk a
 
 ### public buckets
 
-`bucket::Prefix` holds a store, a bucket and a key prefix. `s3://` and `gs://` references parse directly; `Prefix::from_link` takes only HTTPS links without a query whose path ends in `/` or names the bucket alone, so a single object link stays `Reference::Url`.
+`bucket::Prefix` holds a store, a bucket and a key prefix. `s3://` and `gs://` references parse directly; `Prefix::from_link` takes only HTTP and HTTPS links without a query whose path ends in `/` or names the bucket alone, so a single object link stays `Reference::Url`.
 
 S3 listing uses ListObjectsV2 with `encoding-type=url`, so keys with control characters survive the XML. a dotted bucket name goes path-style on `s3.amazonaws.com`, since the wildcard certificate does not cover it. a 301 or 400 that names a region, through `Response.region` (the `x-amz-bucket-region` header) or the error body, moves the listing to that regional endpoint once. [bucket/xml.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/source/bucket/xml.rs) reads elements, text, the five named entities and character references; it refuses document types and CDATA, so nothing can expand, and stops at 32 levels of nesting. cloud storage uses the JSON API with `fields` trimmed to name, size, `md5Hash` and generation, and pins each object URL to its generation.
 
-no credential is read for either store and none is attached to these hosts; `no_credential_is_kept_for_a_storage_host` checks `source::credentials`. an S3 ETag becomes an MD5 only without a `-`. in debug builds, `FETCHLOOM_TEST_BUCKETS` sends every request for an `amazonaws.com` or `storage.googleapis.com` host, listings and object bytes alike, to `/<host><path>` on a local server, which [CLI bucket tests](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/buckets.rs) serve with `Routes`.
+no credential is read for either store and none is attached to these hosts; `no_credential_is_kept_for_a_storage_host` checks `auth::credentials`. an S3 ETag becomes an MD5 only without a `-`. in debug builds, `FETCHLOOM_TEST_BUCKETS` sends every request for an `amazonaws.com` or `storage.googleapis.com` host, listings and object bytes alike, to `/<host><path>` on a local server, which [CLI bucket tests](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/buckets.rs) serve with `Routes`.
 
 ### add an adapter
 

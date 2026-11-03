@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use clap::error::ErrorKind;
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 use crate::digest::Sha256;
@@ -13,10 +14,10 @@ const TEMPLATE: &str = "{about}\n\nusage: {usage}\n\n{all-args}{after-help}";
 /// disk.
 mod examples {
     pub(super) const ADD: &str = "examples:
-  fetchloom add https://zenodo.org/records/3608990
-  fetchloom add doi:10.5281/zenodo.3608990 --as flowers
-  fetchloom add zenodo:3608990 --select \"*.csv\" --dry-run
   fetchloom add iris    # at a terminal, pick one from a list
+  fetchloom add https://huggingface.co/datasets/scikit-learn/iris
+  fetchloom add https://zenodo.org/records/3608990 --as flowers
+  fetchloom add hf:datasets/scikit-learn/iris --select \"*.csv\" --dry-run
 
 on disk: writes data.toml, data.lock and data/<name>, and adds data/ to a git project's .gitignore. --dry-run writes nothing";
 
@@ -57,7 +58,7 @@ on disk: nothing. it reads data.toml and data.lock";
 
     pub(super) const PATH: &str = "examples:
   fetchloom path iris
-  fetchloom path iris/iris.csv
+  fetchloom path iris/Iris.csv
   fetchloom path iris -q
 
 on disk: nothing when the dataset is ready. otherwise it syncs first, as `fetchloom sync` does";
@@ -86,7 +87,7 @@ on disk: marks changed cached files for replacement on the next download. data/ 
 
     pub(super) const GET: &str = "examples:
   fetchloom get iris
-  fetchloom get zenodo:3608990 -o flowers
+  fetchloom get https://huggingface.co/datasets/scikit-learn/iris -o iris
   fetchloom get zenodo:3608990 figshare:34744689@1 -o downloads
   fetchloom get -i links.txt
 
@@ -125,6 +126,7 @@ on disk: removes the saved key. asks first when other tools read it too";
 
     pub(super) const HELP: &str = "examples:
   fetchloom help concepts
+  fetchloom help exit-codes
   fetchloom help add
   fetchloom help cache gc
 
@@ -149,12 +151,12 @@ pub(crate) const INTRO: &str =
   the cache, the pantry: shared by projects using it
   sync, restocking: fill data/ from the receipt
 
-try it with zenodo:3608990, a 4.1 KiB iris.csv:
+  fetchloom add iris    pick an iris dataset, put it in data/ and pin it
+  fetchloom get iris    just download it, without a project
+  fetchloom sync        fill data/ in a project you cloned
 
-  fetchloom add zenodo:3608990   put iris.csv in data/iris and pin it
-  fetchloom sync                 restock data/ in a project you cloned
-  fetchloom get zenodo:3608990   fetch it once, without a project
-  fetchloom search iris          find datasets by name
+a name searches hugging face, kaggle and zenodo. a link works as well:
+  fetchloom add https://huggingface.co/datasets/scikit-learn/iris
 
 learn more with `fetchloom help concepts` and `fetchloom <command> --help`";
 
@@ -199,21 +201,56 @@ pub(super) fn read() -> Result<Args, clap::Error> {
             .chain(std::iter::once("--json".into()))
             .collect();
     }
-    let mut matches = command.try_get_matches_from_mut(line)?;
+    let mut matches = match command.try_get_matches_from_mut(line.clone()) {
+        Ok(matches) => matches,
+        // a mistake elsewhere on a line that asks for help still gets the help it asked for
+        Err(error)
+            if !matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) =>
+        {
+            let Some(topic) = help_topic(&command, &line) else {
+                return Err(error);
+            };
+            let asked = std::iter::once("fetchloom".to_owned())
+                .chain(topic)
+                .chain(std::iter::once("--help".to_owned()));
+            return Err(match command.try_get_matches_from_mut(asked) {
+                Err(help) if help.kind() == ErrorKind::DisplayHelp => help,
+                _ => error,
+            });
+        }
+        Err(error) => return Err(error),
+    };
     Args::from_arg_matches_mut(&mut matches).map_err(|error| error.format(&mut command))
 }
 
 /// `--help` beside `--json` asks for the help document, which stdout promises under `--json`.
 /// returns the command it asks about, as `help` takes it.
 fn json_help(command: &clap::Command, line: &[std::ffi::OsString]) -> Option<Vec<String>> {
+    let json = line
+        .iter()
+        .skip(1)
+        .map_while(|word| word.to_str())
+        .take_while(|word| *word != "--")
+        .any(|word| word == "--json");
+    if !json {
+        return None;
+    }
+    help_topic(command, line)
+}
+
+/// the command a line asking for `-h` or `--help` is about, as `help` takes it, or nothing when
+/// it asks for no help.
+fn help_topic(command: &clap::Command, line: &[std::ffi::OsString]) -> Option<Vec<String>> {
     let words: Vec<&str> = line
         .iter()
         .skip(1)
         .map_while(|word| word.to_str())
         .take_while(|word| *word != "--")
         .collect();
-    let has = |flags: &[&str]| words.iter().any(|word| flags.contains(word));
-    if !has(&["--json"]) || !has(&["--help", "-h"]) {
+    if !words.iter().any(|word| matches!(*word, "--help" | "-h")) {
         return None;
     }
     let mut topic = Vec::new();
@@ -255,11 +292,66 @@ fn json_help(command: &clap::Command, line: &[std::ffi::OsString]) -> Option<Vec
 }
 
 pub(super) fn command() -> clap::Command {
-    Args::command().color(if Style::stdout_color(color()) {
-        clap::ColorChoice::Always
-    } else {
-        clap::ColorChoice::Never
-    })
+    // help is wrapped as it is printed, which keeps command lines in the examples whole
+    linked(Args::command())
+        .term_width(0)
+        .color(if Style::stdout_color(color()) {
+            clap::ColorChoice::Always
+        } else {
+            clap::ColorChoice::Never
+        })
+}
+
+const SITE: &str = "https://nikhil-yn-aix.github.io/fetchloom";
+
+/// every command's help ends with its page on the docs site, and the top one with where to
+/// report a bug.
+fn linked(root: clap::Command) -> clap::Command {
+    let page = |name: &str| match name {
+        "help" => format!("{SITE}/user/commands/README.html"),
+        "cache gc" => format!("{SITE}/user/commands/cache.html#gc"),
+        "cache verify" => format!("{SITE}/user/commands/cache.html#verify"),
+        "auth login" | "auth logout" => format!("{SITE}/user/commands/auth.html"),
+        _ => format!("{SITE}/user/commands/{name}.html"),
+    };
+    let append = |command: clap::Command, line: String| {
+        let before = command
+            .get_after_help()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let text = if before.is_empty() {
+            line
+        } else {
+            format!("{before}\n\n{line}")
+        };
+        command.after_help(text)
+    };
+    let names: Vec<(String, Vec<String>)> = root
+        .get_subcommands()
+        .filter(|command| !command.is_hide_set())
+        .map(|command| {
+            let inner = command
+                .get_subcommands()
+                .filter(|inner| !inner.is_hide_set())
+                .map(|inner| inner.get_name().to_owned())
+                .collect();
+            (command.get_name().to_owned(), inner)
+        })
+        .collect();
+    let mut root = append(
+        root,
+        format!("docs: {SITE}\nreport a bug: https://github.com/nikhil-yn-aix/fetchloom/issues"),
+    );
+    for (name, inner) in names {
+        root = root.mut_subcommand(&name, |mut command| {
+            for sub in &inner {
+                let docs = format!("docs: {}", page(&format!("{name} {sub}")));
+                command = command.mut_subcommand(sub, |sub| append(sub, docs));
+            }
+            append(command, format!("docs: {}", page(&name)))
+        });
+    }
+    root
 }
 
 /// help can arrive before clap parses --color, including flags after --help.
@@ -286,7 +378,7 @@ pub(super) fn color() -> ColorChoice {
     reason = "each flag is a yes or no on the command line"
 )]
 pub(crate) struct Global {
-    /// print only the answer and errors
+    /// print only the answer, warnings and errors
     #[arg(
         short,
         long,
@@ -312,8 +404,8 @@ pub(crate) struct Global {
     #[arg(short, long, global = true, help_heading = "options")]
     pub(crate) yes: bool,
 
-    /// when to use color
-    #[arg(long, value_enum, value_name = "when", default_value_t = ColorChoice::Auto, global = true, help_heading = "options")]
+    /// when to use color: auto, the default, always or never
+    #[arg(long, value_enum, value_name = "when", default_value_t = ColorChoice::Auto, hide_default_value = true, hide_possible_values = true, global = true, help_heading = "options")]
     pub(crate) color: ColorChoice,
 
     /// run as if fetchloom started in <dir>
@@ -340,7 +432,7 @@ pub(crate) enum Command {
     #[command(override_usage = "fetchloom sync [options]", help_template = TEMPLATE, after_help = examples::SYNC)]
     Sync(Sync),
 
-    /// update data.lock from data.toml without placing files in the data folder
+    /// update data.lock from data.toml without placing any files
     #[command(override_usage = "fetchloom lock [options]", help_template = TEMPLATE, after_help = examples::LOCK)]
     Lock(Lock),
 
@@ -348,7 +440,7 @@ pub(crate) enum Command {
     #[command(override_usage = "fetchloom status [options]", help_template = TEMPLATE, after_help = examples::STATUS)]
     Status,
 
-    /// list the project's datasets: where each comes from, its size and its folder
+    /// list the project's datasets: source, size and folder
     #[command(override_usage = "fetchloom list [options] [name]", help_template = TEMPLATE, after_help = examples::LIST)]
     List(List),
 
@@ -356,7 +448,7 @@ pub(crate) enum Command {
     #[command(override_usage = "fetchloom path [options] <name>[/file]", help_template = TEMPLATE, after_help = examples::PATH)]
     Path(Path),
 
-    /// show the cache, free what no project needs, or verify every file in it
+    /// show the cache, free what no project needs, or verify it
     #[command(override_usage = "fetchloom cache [options] [command]", help_template = TEMPLATE, subcommand_help_heading = "commands", subcommand_value_name = "command", after_help = examples::CACHE)]
     Cache(Cache),
 
@@ -371,7 +463,7 @@ pub(crate) enum Command {
     /// sign in to sources for private and gated data
     #[command(override_usage = "fetchloom auth [options] [command]", help_template = TEMPLATE, subcommand_help_heading = "commands", subcommand_value_name = "command", after_help = examples::AUTH)]
     Auth(Auth),
-    /// print a script that lets a shell complete fetchloom's commands and options
+    /// print a script that completes fetchloom's commands in a shell
     #[command(override_usage = "fetchloom completions [options] <shell>", help_template = TEMPLATE, after_help = examples::COMPLETIONS)]
     Completions(Completions),
 
@@ -415,7 +507,7 @@ impl Command {
     }
 }
 
-/// show the cache, free what no project needs, or verify every file in it
+/// show the cache, free what no project needs, or verify it
 #[derive(Clone, Debug, clap::Args)]
 pub(crate) struct Cache {
     #[command(subcommand)]
@@ -667,7 +759,7 @@ pub(crate) struct Completions {
 /// explain the ideas behind fetchloom, or one command
 #[derive(Clone, Debug, clap::Args)]
 pub(crate) struct Help {
-    /// concepts, or a command such as add or cache gc
+    /// concepts, environment, exit-codes, or a command such as add or cache gc
     #[arg(value_name = "topic", help_heading = "arguments")]
     pub(crate) topic: Vec<String>,
 }
@@ -716,10 +808,11 @@ mod tests {
         assert!(verify.1.contains("mark changed files for replacement"));
         assert!(!verify.1.contains("deletes cached files"));
         let cache = help.iter().find(|(name, _)| name == "cache").unwrap();
+        // help wraps to the terminal's width, so a phrase may cross a line
+        let flat = cache.1.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            cache
-                .1
-                .contains("`cache verify` marks changed files for replacement")
+            flat.contains("`cache verify` marks changed files for replacement"),
+            "{flat}"
         );
     }
 

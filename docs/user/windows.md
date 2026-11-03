@@ -45,7 +45,7 @@ warning: iris is inside onedrive, which breaks links, so the file was copied. a 
 
 use a project folder outside synced storage if you want fetchloom to try hardlinks. a copied file still has the same pinned bytes. [placement](concepts.md#placement) explains the order and writable-copy setting.
 
-do not make a managed hardlink writable to edit it. set `copy = true` on the dataset and sync. windows may not expose another project's hardlink edit until that project syncs, cache verification runs, or `sync --force` reads each hardlink by name.
+do not make a managed hardlink writable to edit it. set `copy = true` on the dataset and sync. an edit made through another project's hardlink shows at once: `status` and `sync` open each hardlinked file to read it as it is, since a windows folder listing can keep the old size and time.
 
 ## red text in windows powershell
 
@@ -53,7 +53,7 @@ fetchloom writes its progress and results to stderr. windows powershell 5.1 show
 
 ## paths and open files
 
-use `/` inside `data.toml` paths and `fetchloom path iris/iris.csv` on windows too. returned absolute paths use the platform's filesystem representation.
+use `/` inside `data.toml` paths and `fetchloom path iris/Iris.csv` on windows too. returned absolute paths use the platform's filesystem representation.
 
 fetchloom uses the windows long-path form for project metadata renames. a working directory can still be too long for `-C`; that error reports the path length and suggests moving the project to a shorter path before rerunning. other programs opening your data may still impose their own path limits. keep the project root and cache path short when working with deeply nested datasets. a short `path` in the manifest can shorten the dataset folder too.
 

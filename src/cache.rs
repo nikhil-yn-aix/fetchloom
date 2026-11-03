@@ -24,7 +24,7 @@ pub(crate) use changed::{Doubt, may_follow};
 #[cfg(target_os = "linux")]
 pub(crate) use object::syncfs_reports_errors;
 pub(crate) use object::{NewObject, Sealed};
-pub(crate) use partial::{Claim, Partial, PartialWriter, read_unfollowed};
+pub(crate) use partial::{Claim, Partial, PartialWriter, open_unfollowed, read_unfollowed};
 pub(crate) use staging::Staging;
 pub(crate) use unpacked::{Member, tree_hash};
 pub(crate) use upkeep::{Checked, Freed, GRACE, Needed};
@@ -94,15 +94,32 @@ impl Cache {
             // where macos keeps caches, which time machine skips
             set("HOME").map(|home| home.join("Library").join("Caches").join("fetchloom"))
         } else {
+            // the XDG spec has a relative value ignored, which would put a cache in every folder
             set("XDG_CACHE_HOME")
+                .filter(|path| path.is_absolute())
                 .or_else(|| set("HOME").map(|home| home.join(".cache")))
                 .map(|path| path.join("fetchloom"))
         }
     }
 
-    /// opens the cache at `root`, creating its folders the first time.
+    /// opens the cache at `root`, creating its folders the first time. a cache fetchloom makes
+    /// itself is readable by this user only on unix, since gated and private datasets land in it;
+    /// a folder that already exists, such as a team's shared cache, keeps its permissions.
     pub(crate) fn open(root: PathBuf) -> io::Result<Cache> {
         let _span = tracing::debug_span!("open_cache").entered();
+        #[cfg(unix)]
+        if !root.exists() {
+            use std::os::unix::fs::DirBuilderExt;
+            if let Some(parent) = root.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            // only the cache's own folder: parents, as a team's shared folder, keep the umask
+            match fs::DirBuilder::new().mode(0o700).create(&root) {
+                Err(err) if err.kind() != io::ErrorKind::AlreadyExists => return Err(err),
+                _ => {}
+            }
+        }
+        #[cfg(not(unix))]
         fs::create_dir_all(&root)?;
         for folder in FOLDERS {
             real_folder(&root.join(folder), FolderUse::Cache)?;
@@ -497,21 +514,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_new_cache_marks_itself_for_backup_tools_without_a_layout_marker() {
+    fn a_new_cache_marks_itself_for_backup_tools() {
         let (_dir, cache) = cache();
         let tag = fs::read_to_string(cache.root.join("CACHEDIR.TAG")).unwrap();
         assert!(tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55\n"));
-        assert!(!cache.root.join("layout").exists());
     }
 
     #[test]
-    fn old_layout_markers_and_unknown_files_do_not_affect_upkeep() {
+    fn unknown_files_in_the_cache_do_not_affect_upkeep() {
         let (_dir, cache) = cache();
-        for name in ["layout", "unknown"] {
+        for name in ["notes.txt", "unknown"] {
             fs::write(cache.root.join(name), b"leave this alone").unwrap();
         }
         let cache = Cache::open(cache.root.clone()).unwrap();
         store(&cache, b"abc");
+        // finder leaves .DS_Store in any folder a person opens, objects/ too
+        fs::write(cache.root.join("objects/.DS_Store"), b"finder").unwrap();
 
         let checked = cache.verify_all(1, &|_| {});
         assert_eq!(checked.objects, 1);
@@ -526,7 +544,7 @@ pub(crate) mod tests {
         assert_eq!(freed.objects, 1);
         assert_eq!(freed.bytes, 3);
         assert_eq!(freed.leftovers, 0);
-        for name in ["layout", "unknown"] {
+        for name in ["notes.txt", "unknown"] {
             assert_eq!(
                 fs::read(cache.root.join(name)).unwrap(),
                 b"leave this alone"
@@ -905,5 +923,30 @@ pub(crate) mod tests {
             Path::new("/xdg/fetchloom").to_path_buf()
         };
         assert_eq!(Cache::locate(&home), Some(expected));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_relative_xdg_cache_home_is_ignored() {
+        let var = |name: &str| match name {
+            "HOME" => Some(OsString::from("/home/ada")),
+            "XDG_CACHE_HOME" => Some(OsString::from("relative/cache")),
+            _ => None,
+        };
+        assert_eq!(
+            Cache::locate(&var),
+            Some(Path::new("/home/ada/.cache/fetchloom").to_path_buf())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_cache_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("made").join("cache");
+        Cache::open(root.clone()).unwrap();
+        let mode = fs::metadata(&root).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 }

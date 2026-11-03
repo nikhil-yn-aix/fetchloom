@@ -23,8 +23,8 @@ pub(crate) const GRACE: Duration = Duration::from_hours(24);
 pub(crate) struct Object {
     pub(crate) digest: Sha256,
     pub(crate) size: u64,
-    path: PathBuf,
-    modified: SystemTime,
+    pub(crate) path: PathBuf,
+    pub(crate) modified: SystemTime,
 }
 
 #[derive(Default)]
@@ -108,8 +108,28 @@ impl Cache {
         Ok(roots)
     }
 
+    /// removes `path`, refusing when a folder between it and the cache root was swapped for a
+    /// link or a file since the cache opened, so a sweep never deletes outside the cache.
+    pub(super) fn remove_inside(&self, path: &Path) -> io::Result<()> {
+        self.check_inside(path)?;
+        self.volume.remove(path)
+    }
+
+    /// refuses `path` when a folder between it and the cache root is not a real folder.
+    pub(super) fn check_inside(&self, path: &Path) -> io::Result<()> {
+        let mut folder = path.parent();
+        while let Some(current) =
+            folder.filter(|folder| *folder != self.root && folder.starts_with(&self.root))
+        {
+            let metadata = fs::symlink_metadata(current)?;
+            crate::place::found_folder(current, &metadata, crate::place::FolderUse::Cache)?;
+            folder = current.parent();
+        }
+        Ok(())
+    }
+
     pub(crate) fn forget(&self, root: &Path) {
-        let _ = self.volume.remove(&self.registration(root));
+        let _ = self.remove_inside(&self.registration(root));
     }
 
     /// checks an archive member without letting a large writable object delay cancellation.
@@ -121,10 +141,10 @@ impl Cache {
     ) -> Result<bool, Error> {
         stop.check()?;
         let path = self.object_path(digest);
-        let Ok(metadata) = fs::metadata(&path) else {
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
             return Ok(false);
         };
-        if !metadata.is_file() || metadata.len() != size {
+        if !crate::volume::is_plain(&metadata) || metadata.len() != size {
             return Ok(false);
         }
         let intact = !super::changed::doubted(&metadata, self.changed_at(digest))
@@ -139,6 +159,11 @@ impl Cache {
         for fan in scan_entries(&folder, &mut scan.unreadable, stop)? {
             stop.check()?;
             let prefix = fan.file_name().to_string_lossy().into_owned();
+            // a file the system leaves behind, such as finder's .DS_Store, is no fan folder. a
+            // fan's own name that is not a folder is damage, and is reported as unreadable
+            if prefix.len() != 2 || !prefix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                continue;
+            }
             for entry in scan_entries(&fan.path(), &mut scan.unreadable, stop)? {
                 stop.check()?;
                 let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
@@ -201,7 +226,7 @@ impl Cache {
                 freed.kept_bytes += object.size;
             } else if removed(
                 &object.path,
-                self.volume.remove(&object.path),
+                self.remove_inside(&object.path),
                 &mut freed.not_removed,
             ) {
                 freed.objects += 1;
@@ -218,13 +243,14 @@ impl Cache {
                 .and_then(|metadata| metadata.modified())
                 .is_ok_and(unused);
             if !needed.unpacked.contains(&archive) && stale {
-                removed(&path, self.volume.remove(&path), &mut freed.not_removed);
+                removed(&path, self.remove_inside(&path), &mut freed.not_removed);
             }
         }
         self.sweep_partials(&old, stop, &mut freed)?;
         freed.leftovers += self.sweep_staging(now, stop, &mut freed.not_removed);
         stop.check()?;
         self.forget_changed_reporting(&needed.objects, stop, &mut freed.not_removed)?;
+        self.forget_url_records(stop, &mut freed.not_removed)?;
         for entry in scan_entries(&self.root.join("tmp"), &mut freed.not_removed, stop)? {
             stop.check()?;
             let stale = entry
@@ -233,7 +259,7 @@ impl Cache {
             if stale
                 && removed(
                     &entry.path(),
-                    self.volume.remove(&entry.path()),
+                    self.remove_inside(&entry.path()),
                     &mut freed.not_removed,
                 )
             {
@@ -244,6 +270,32 @@ impl Cache {
         freed.not_removed.sort();
         freed.not_removed.dedup();
         Ok(freed)
+    }
+
+    /// drops what the cache remembers about a link whose bytes it no longer holds, which would
+    /// only grow: the next download of that link writes a new record. an archive's own bytes go
+    /// once it is unpacked, and while its unpack record stays, the link's record still serves it.
+    fn forget_url_records(&self, stop: &Stop, not_removed: &mut Vec<PathBuf>) -> Result<(), Error> {
+        for entry in scan_entries(&self.root.join("urls"), not_removed, stop)? {
+            stop.check()?;
+            let path = entry.path();
+            let Some(record) = fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<super::UrlRecord>(&bytes).ok())
+            else {
+                continue;
+            };
+            // a pretend sweep keeps what it would remove, so their records go as well
+            let missing = |path: &Path| {
+                self.volume.pretends_removed(path) || path.try_exists().is_ok_and(|exists| !exists)
+            };
+            if missing(&self.object_path(&record.sha256))
+                && missing(&self.unpacked_path(&record.sha256))
+            {
+                removed(&path, self.remove_inside(&path), not_removed);
+            }
+        }
+        Ok(())
     }
 
     /// keeps empty lock files because a waiting download may have opened one already.
@@ -278,7 +330,7 @@ impl Cache {
                 stop.check()?;
                 if removed(
                     &leftover,
-                    self.volume.remove(&leftover),
+                    self.remove_inside(&leftover),
                     &mut freed.not_removed,
                 ) {
                     freed.leftovers += 1;
@@ -289,13 +341,25 @@ impl Cache {
     }
 
     /// hashes every object on the requested threads, stopping between reads when asked.
+    #[cfg(test)]
     pub(crate) fn verify_with_stop(
         &self,
         threads: usize,
         progress: &(dyn Fn(u64) + Sync),
         stop: &Stop,
     ) -> Result<Checked, Error> {
-        let scan = self.scan_objects(stop)?;
+        self.verify_scanned(self.scan_objects(stop)?, threads, progress, stop)
+    }
+
+    /// hashes every object `scan` found, so a caller that sized a progress bar from the scan
+    /// does not walk the cache twice.
+    pub(crate) fn verify_scanned(
+        &self,
+        scan: Scan,
+        threads: usize,
+        progress: &(dyn Fn(u64) + Sync),
+        stop: &Stop,
+    ) -> Result<Checked, Error> {
         let objects = scan.objects;
         let next = AtomicUsize::new(0);
         let checked = Mutex::new(Checked {
@@ -404,7 +468,7 @@ fn unreadable(path: &Path, error: &io::Error) -> Error {
 }
 
 fn hash(path: &Path, stop: &Stop) -> io::Result<Sha256> {
-    let mut file = fs::File::open(path)?;
+    let mut file = super::read_unfollowed(path)?;
     let mut hasher = digest::Hasher::default();
     let mut buffer = vec![0; 1024 * 1024];
     loop {
@@ -730,6 +794,67 @@ mod tests {
         };
         cache.sweep(&keep, SystemTime::now() + GRACE + Duration::from_secs(60));
         assert_eq!(cache.unpacked_archives(), [used]);
+    }
+
+    #[test]
+    fn a_sweep_forgets_links_whose_bytes_are_gone() {
+        let (_dir, cache) = cache();
+        let held = store(&cache, b"held");
+        let record = |url: &str, sha256| super::super::UrlRecord {
+            url: url.to_owned(),
+            sha256,
+            size: 4,
+            name: None,
+            validators: super::super::Validators::default(),
+        };
+        cache
+            .save_url_record(&record("https://example.org/held", held.digest))
+            .unwrap();
+        cache
+            .save_url_record(&record("https://example.org/gone", digest::sha256(b"gone")))
+            .unwrap();
+        let keep = Needed {
+            objects: HashSet::from([held.digest]),
+            ..Needed::default()
+        };
+        cache.sweep(&keep, SystemTime::now());
+        assert!(cache.url_record("https://example.org/held").is_some());
+        assert!(cache.url_record("https://example.org/gone").is_none());
+    }
+
+    #[test]
+    fn a_sweep_keeps_the_link_of_an_archive_whose_files_are_unpacked() {
+        let (_dir, cache) = cache();
+        let member = store(&cache, b"member");
+        let archive = digest::sha256(b"archive dropped after unpacking");
+        cache
+            .record_unpacked(
+                &archive,
+                &[super::super::Member {
+                    path: "a.csv".to_owned(),
+                    sha256: member.digest,
+                    size: member.size,
+                }],
+            )
+            .unwrap();
+        cache
+            .save_url_record(&super::super::UrlRecord {
+                url: "https://example.org/data.zip".to_owned(),
+                sha256: archive,
+                size: 99,
+                name: None,
+                validators: super::super::Validators::default(),
+            })
+            .unwrap();
+        let keep = Needed {
+            objects: HashSet::from([member.digest]),
+            unpacked: HashSet::from([archive]),
+        };
+        cache.sweep(&keep, SystemTime::now() + GRACE + Duration::from_secs(60));
+        assert!(
+            cache.url_record("https://example.org/data.zip").is_some(),
+            "the link's record serves its unpacked files"
+        );
     }
 
     #[test]

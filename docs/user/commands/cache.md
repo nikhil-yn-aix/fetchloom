@@ -28,7 +28,7 @@ byte totals exclude indexes and partial downloads. [cache folder](../reference/c
 
 1. read registered project locks to find needed objects and unpacked members.
 2. remove unneeded objects and unpack records once they are at least 24 hours old by modification time, not last use; `--now` removes this grace period.
-3. clean abandoned partial and temporary files, then report deleted counts and bytes.
+3. clean abandoned partial and temporary files, and forget links whose bytes are gone, then report deleted counts and bytes.
 4. report unneeded objects kept because they are less than a day old.
 
 ```sh
@@ -53,6 +53,16 @@ removing a cache object leaves placed files intact. removed bytes are not necess
 
 gc warns about paths it could not remove or inspect for cleanup. JSON retains successful counts and failed paths in `result.not_removed`, alongside the error. close programs holding those paths or fix permissions, then retry. already absent paths do not count as failed removals.
 
+### reminder
+
+fetchloom deletes nothing from the cache on its own, apart from a packed archive no project needs once its files are unpacked. freeing bytes is `cache gc`'s, which you run on purpose. so the cache cannot grow unnoticed, after an `add`, `sync`, `remove` or `get` at a terminal, at most once a week, fetchloom checks what no project needs and, when files gc would free total 1 GiB or more, says so once:
+
+```text
+  hint: the cache holds 3.2 GiB no project needs; `fetchloom cache gc` frees it
+```
+
+scripts, CI and coding agents never see it, since it only runs when a person can read it. the first run only starts the weekly clock.
+
 ### dry run
 
 ```sh
@@ -66,7 +76,7 @@ fetchloom cache gc --now --dry-run
          Ok dry run, nothing was changed
 ```
 
-`-v` names each path gc would delete, including the registrations of projects whose `data.toml` is gone. a path it cannot read is named in a warning and does not fail the dry run. JSON adds `dry_run` and `changes` to the usual result, as [JSON output](../reference/json-output.md#dry-runs) describes.
+`-v` names each path gc would delete, including the registrations of projects whose `data.toml` is gone. a path it cannot remove is named in a warning and does not fail the dry run; an object folder or project registration it cannot read stops it, as it stops gc. JSON adds `dry_run` and `changes` to the usual result, as [JSON output](../reference/json-output.md#dry-runs) describes.
 
 ## verify
 

@@ -132,6 +132,14 @@ struct Wanted {
 }
 
 pub(super) async fn run(context: &Context, args: Get) -> Result<Report, Error> {
+    // `-` reads a list for -i, but a download is a folder of files, never one stream
+    if args.output.as_deref() == Some(std::path::Path::new("-")) {
+        return Err(Error::new(
+            Kind::Usage,
+            "get writes into a folder, so -o cannot be - for stdout",
+        )
+        .help("give -o a folder name, then read the files there; `fetchloom get` prints the folder's path"));
+    }
     let links = links(&args)?;
     if args.sha256.is_some() && links.len() != 1 {
         return Err(Error::new(
@@ -1056,6 +1064,15 @@ mod drive_docs_tests;
 mod tests {
     use super::*;
     use crate::cli::args::Filter;
+
+    #[test]
+    fn a_link_is_shown_without_its_login_or_secret_query() {
+        assert_eq!(
+            shown(" https://ada:pw@example.org/a.csv?token=t&v=1 "),
+            "https://***@example.org/a.csv?token=***&v=1"
+        );
+        assert_eq!(shown("zenodo:1"), "zenodo:1");
+    }
 
     fn approval_context() -> Context {
         Context::new(crate::output::Output::new(

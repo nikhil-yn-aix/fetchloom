@@ -74,6 +74,13 @@ impl Bar {
             bar.inc(bytes);
         }
     }
+
+    /// what the bar fills to, as a size learned during the downloads changes it.
+    pub(crate) fn length(&self, total: u64) {
+        if let Some(bar) = &self.drawn {
+            bar.set_length(total);
+        }
+    }
 }
 
 impl Drop for Bar {

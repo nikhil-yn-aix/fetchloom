@@ -256,6 +256,11 @@ impl Account {
             ),
             Account::Kaggle => {
                 let (host, value) = crate::source::kaggle_pasted(token)?;
+                // a legacy key goes with its username, as downloads send it
+                let value = found
+                    .login
+                    .as_deref()
+                    .map_or(value, |login| basic(login, token));
                 (host.to_owned(), "authorization", value, false)
             }
             Account::Zenodo => (
@@ -375,29 +380,7 @@ impl Account {
                         .map(|home| home.join(".huggingface").join("token"))
                         .and_then(file)
                 }),
-            Account::Kaggle => set("KAGGLE_API_TOKEN")
-                .or_else(|| {
-                    let folder = kaggle_folder(var)?;
-                    file(folder.join("access_token"))
-                        .or_else(|| file(folder.join("access_token.txt")))
-                })
-                .or_else(|| {
-                    let key = set("KAGGLE_KEY")?;
-                    Some(Found {
-                        login: set("KAGGLE_USERNAME").map(|found| found.secret),
-                        ..key
-                    })
-                })
-                .or_else(|| {
-                    let path = kaggle_folder(var)?.join("kaggle.json");
-                    let json: serde_json::Value =
-                        serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
-                    Some(Found {
-                        origin: Origin::File(path),
-                        secret: text(&json["key"])?,
-                        login: text(&json["username"]),
-                    })
-                }),
+            Account::Kaggle => crate::source::kaggle_key(var),
             Account::Zenodo => set("ZENODO_TOKEN").or_else(|| stored(&self.id())),
             Account::Figshare => set("FIGSHARE_TOKEN").or_else(|| stored(&self.id())),
             Account::Osf => set("OSF_TOKEN").or_else(|| stored(&self.id())),
@@ -430,13 +413,15 @@ impl Account {
     pub(crate) fn home(&self, var: Var<'_>, secret: &str) -> Home {
         match self {
             Account::HuggingFace => hf_file(var).map_or(Home::Store, Home::File),
-            Account::Kaggle => match kaggle_folder(var) {
-                Some(folder) if secret.trim_start().starts_with('{') => {
-                    Home::File(folder.join("kaggle.json"))
-                }
-                Some(folder) => Home::File(folder.join("access_token")),
-                None => Home::Store,
-            },
+            // the kaggle CLI reads kaggle.json from KAGGLE_CONFIG_DIR, but kagglesdk reads
+            // access_token only from ~/.kaggle
+            Account::Kaggle if secret.trim_start().starts_with('{') => {
+                crate::source::kaggle_folder(var)
+                    .map_or(Home::Store, |folder| Home::File(folder.join("kaggle.json")))
+            }
+            Account::Kaggle => crate::source::home(var).map_or(Home::Store, |home| {
+                Home::File(home.join(".kaggle").join("access_token"))
+            }),
             Account::Login(_) => netrc::path(var).map_or(Home::Store, Home::Netrc),
             _ => Home::Store,
         }
@@ -463,15 +448,20 @@ pub(crate) fn credentials(var: Var<'_>) -> Vec<Credential> {
         Account::Osf,
     ];
     accounts.extend(dataverses(var).into_iter().map(Account::Dataverse));
-    accounts.extend(
-        netrc::read(var)
-            .into_iter()
-            .map(|entry| Account::Login(entry.host)),
-    );
     let mut found: Vec<Credential> = accounts
         .iter()
         .filter_map(|account| account.credential(&account.find(var)?))
         .collect();
+    // the file is read once here, rather than again for each login it holds
+    let path = netrc::path(var);
+    found.extend(netrc::read(var).into_iter().filter_map(|entry| {
+        let account = Account::Login(entry.host);
+        account.credential(&Found {
+            origin: Origin::File(path.clone()?),
+            secret: entry.password,
+            login: Some(entry.login),
+        })
+    }));
     found.extend(crate::source::kaggle_credentials(var));
     found
 }
@@ -532,14 +522,6 @@ pub(crate) fn hf_file(var: Var<'_>) -> Option<PathBuf> {
             crate::source::home(var)
                 .map(|home| home.join(".cache").join("huggingface").join("token"))
         })
-}
-
-/// where the kaggle tools keep their files: `KAGGLE_CONFIG_DIR`, else `~/.kaggle`.
-pub(crate) fn kaggle_folder(var: Var<'_>) -> Option<PathBuf> {
-    var("KAGGLE_CONFIG_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| crate::source::home(var).map(|home| home.join(".kaggle")))
 }
 
 fn clean_host(host: &str) -> String {

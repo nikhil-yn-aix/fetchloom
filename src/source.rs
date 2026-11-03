@@ -163,8 +163,10 @@ impl Reference {
     /// a presigned storage link: data.toml and data.lock would keep it, git would share it, and a
     /// signature stops working within days anyway.
     pub(crate) fn check_shareable(&self) -> Result<(), Error> {
-        let Reference::Url(url) = self else {
-            return Ok(());
+        let url = match self {
+            Reference::Url(url) => url,
+            Reference::Dropbox(link) => link.url(),
+            _ => return Ok(()),
         };
         match crate::net::secret(url) {
             None => Ok(()),
@@ -286,6 +288,16 @@ pub(crate) fn kaggle_credentials(var: Var<'_>) -> Vec<Credential> {
     kaggle::credentials(var)
 }
 
+/// the kaggle key downloads send, and where it was found.
+pub(crate) fn kaggle_key(var: Var<'_>) -> Option<crate::auth::Found> {
+    kaggle::locate(var)
+}
+
+/// where the kaggle CLI keeps `kaggle.json`.
+pub(crate) fn kaggle_folder(var: Var<'_>) -> Option<PathBuf> {
+    kaggle::config_folder(var)
+}
+
 /// the `authorization` value for a kaggle key a person pasted, and the host it goes to.
 pub(crate) fn kaggle_pasted(secret: &str) -> Option<(&'static str, String)> {
     kaggle::pasted(secret)
@@ -382,7 +394,7 @@ fn link(text: &str) -> Result<Parsed, Error> {
                     net::Shown(&url)
                 ),
             )
-            .help("paste the link of the dataset's own page, or its id, as in `fetchloom add zenodo:3608990`"));
+            .help("paste the link of the dataset's own page, as in `fetchloom add https://zenodo.org/records/3608990`, or a name to search for"));
         }
         return Ok(Parsed {
             reference: Reference::Url(raw_link(&url).unwrap_or(url)),
@@ -435,6 +447,7 @@ fn known_host(url: &Url) -> Option<&'static str> {
         "kaggle.com" | "www.kaggle.com" => "kaggle",
         "drive.google.com" | "docs.google.com" => "google drive",
         "dropbox.com" | "www.dropbox.com" => "dropbox",
+        "doi.org" | "www.doi.org" | "dx.doi.org" => "doi",
         _ => return None,
     })
 }
@@ -526,7 +539,7 @@ pub(crate) fn refused(host: &str, reference: &str) -> Error {
 fn unknown(text: &str) -> Error {
     let text = net::mask_query(text);
     Error::new(Kind::ReferenceInvalid, format!("fetchloom cannot read \"{text}\" as a dataset"))
-        .help("use a link, a DOI, or an id such as hf:datasets/org/name or kaggle:owner/name, as in `fetchloom add zenodo:3608990`")
+        .help("use a name to search for, the link of the dataset's page, a DOI, or an id such as kaggle:uciml/iris, as in `fetchloom add https://huggingface.co/datasets/scikit-learn/iris`")
 }
 
 /// the error for a malformed id after a known prefix, such as `zenodo:abc`.
@@ -709,6 +722,14 @@ mod tests {
             hf.file.as_deref(),
             Some("plain_text/train-00000-of-00001.parquet")
         );
+        let raw = parse("https://huggingface.co/datasets/org/name/raw/main/data.csv");
+        assert_eq!(raw.reference.to_string(), "hf:datasets/org/name@main");
+        assert_eq!(raw.file.as_deref(), Some("data.csv"));
+        let model = parse("https://huggingface.co/gpt2/raw/main/config.json");
+        assert_eq!(model.reference.to_string(), "hf:models/gpt2@main");
+        assert_eq!(model.file.as_deref(), Some("config.json"));
+        let history = parse("https://huggingface.co/gpt2/commits/main");
+        assert_eq!(history.reference.to_string(), "hf:models/gpt2");
     }
 
     #[test]

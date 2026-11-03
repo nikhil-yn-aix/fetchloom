@@ -9,32 +9,105 @@ use crate::error::{Error, Kind};
 pub(super) fn choose(
     question: &str,
     options: &[String],
+    footer: &str,
     style: Style,
 ) -> Result<Option<usize>, Error> {
     if options.is_empty() {
         return Err(cancelled());
     }
     let terminal = Term::stderr();
+    let escapes = escapes();
+    let _ = terminal.hide_cursor();
     let mut cursor = 0;
-    draw(&terminal, question, options, cursor, style);
+    let mut shown = 0;
+    let draw = |cursor: usize, shown: &mut usize| {
+        let width = usize::from(terminal.size().1);
+        let lines = frame(question, options, footer, cursor, style, width);
+        show(&terminal, &lines, shown, width, escapes);
+    };
+    draw(cursor, &mut shown);
     let answer = loop {
         let previous = cursor;
         match selection_key(terminal.read_key_raw(), &mut cursor, options.len()) {
             Ok(None) => {
                 if previous != cursor {
-                    clear(&terminal, options.len() + 1);
-                    draw(&terminal, question, options, cursor, style);
+                    draw(cursor, &mut shown);
                 }
             }
             answer => break answer,
         }
     };
-    clear(&terminal, options.len() + 1);
+    wipe(&terminal, shown, escapes);
+    let _ = terminal.show_cursor();
     answer
 }
 
-fn draw(terminal: &Term, question: &str, options: &[String], cursor: usize, style: Style) {
-    let width = usize::from(terminal.size().1);
+/// whether stderr reads cursor escape codes. a windows console reads them only once asked to;
+/// when that fails, console's own cursor calls still work.
+fn escapes() -> bool {
+    #[cfg(windows)]
+    {
+        anstyle_query::windows::enable_ansi_colors() == Some(true)
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// draws `lines` over the `shown` rows drawn before, in one write: clearing and drawing in
+/// separate writes is what makes a picker flicker.
+fn show(terminal: &Term, lines: &[String], shown: &mut usize, width: usize, escapes: bool) {
+    if escapes {
+        let mut text = String::new();
+        for line in lines {
+            text.push_str(line);
+            text.push('\n');
+        }
+        let _ = terminal.write_str(&(back(*shown) + &text));
+        let _ = terminal.flush();
+    } else {
+        wipe(terminal, *shown, false);
+        for line in lines {
+            let _ = terminal.write_line(line);
+        }
+    }
+    *shown = lines.iter().map(|line| rows(line, width)).sum();
+}
+
+/// moves up to the first of `shown` rows and clears from there to the end of the screen.
+fn wipe(terminal: &Term, shown: usize, escapes: bool) {
+    if escapes {
+        let _ = terminal.write_str(&back(shown));
+        let _ = terminal.flush();
+    } else {
+        let _ = terminal.clear_last_lines(shown);
+    }
+}
+
+fn back(shown: usize) -> String {
+    if shown == 0 {
+        String::new()
+    } else {
+        format!("\x1b[{shown}A\r\x1b[0J")
+    }
+}
+
+/// the screen rows a line takes, since a line wider than the terminal wraps.
+fn rows(line: &str, width: usize) -> usize {
+    console::measure_text_width(line)
+        .div_ceil(width.max(1))
+        .max(1)
+}
+/// the picker's lines: the question with its keys, a row for each option, then the footer.
+fn frame(
+    question: &str,
+    options: &[String],
+    footer: &str,
+    cursor: usize,
+    style: Style,
+    width: usize,
+) -> Vec<String> {
     let bold = paint(style.color, Paint::new().bold());
     let dim = paint(style.color, Paint::new().dimmed());
     let question = plain(question);
@@ -58,17 +131,26 @@ fn draw(terminal: &Term, question: &str, options: &[String], cursor: usize, styl
         .find(|legend| legend.chars().count() <= room)
         .copied()
         .unwrap_or("");
-    let _ = terminal.write_line(&format!("  {bold}{question}{bold:#}  {dim}{keys}{dim:#}"));
+    let mut lines = vec![format!("  {bold}{question}{bold:#}  {dim}{keys}{dim:#}")];
+    // what follows the widest reference, so a row with a blank title keeps its columns
+    let column = options
+        .iter()
+        .map(|option| reference(option).chars().count() + 2)
+        .max()
+        .unwrap_or_default();
     for (index, option) in options.iter().enumerate() {
-        let _ = terminal.write_line(&row(option, index, cursor, style, width));
+        lines.push(row(option, index, cursor, style, width, column));
     }
+    if !footer.is_empty() {
+        let more = if style.unicode { "\u{2026}" } else { "..." };
+        let footer = console::truncate_str(footer, width.saturating_sub(5), more);
+        lines.push(format!("    {dim}{}{dim:#}", plain(&footer)));
+    }
+    lines
 }
 
-fn clear(terminal: &Term, lines: usize) {
-    for _ in 0..lines {
-        let _ = terminal.move_cursor_up(1);
-        let _ = terminal.clear_line();
-    }
+fn reference(option: &str) -> &str {
+    option.split(' ').next().unwrap_or_default()
 }
 
 fn selection_key(
@@ -101,14 +183,24 @@ fn cancelled() -> Error {
         .help("run it again with one of the references above, or with a link or an id")
 }
 
-/// one option: the reference, then its title and facts, dim unless the cursor is on it. the
-/// reference is never cut; the rest gives way on a narrow terminal.
-fn row(option: &str, index: usize, cursor: usize, style: Style, width: usize) -> String {
+/// one option: the reference, then from `column` on its title and facts, dim unless the cursor
+/// is on it. the reference is never cut; the rest gives way on a narrow terminal.
+fn row(
+    option: &str,
+    index: usize,
+    cursor: usize,
+    style: Style,
+    width: usize,
+    column: usize,
+) -> String {
     let text = plain(option);
-    let (reference, rest) = text.split_once("  ").unwrap_or((&text, ""));
-    let rest = rest.trim_start();
+    let reference = reference(&text);
+    let rest: String = text
+        .chars()
+        .skip(column.max(reference.chars().count()))
+        .collect();
+    let rest = rest.trim_end();
     // the padding that lines the titles up, kept apart from the bold reference
-    let column = text.chars().count() - rest.chars().count();
     let pad = " ".repeat(column.saturating_sub(reference.chars().count() + 2));
     let room = width.saturating_sub(column + 7);
     let more = if style.unicode { "\u{2026}" } else { "..." };
@@ -217,15 +309,46 @@ mod tests {
     }
 
     #[test]
+    fn a_line_wider_than_the_terminal_counts_every_row_it_wraps_onto() {
+        assert_eq!(rows("", 80), 1);
+        assert_eq!(rows(&"x".repeat(80), 80), 1);
+        assert_eq!(rows(&"x".repeat(81), 80), 2);
+        assert_eq!(rows("\x1b[1mbold\x1b[0m", 4), 1);
+        assert_eq!(rows("abc", 0), 3);
+        assert_eq!(back(0), "");
+        assert_eq!(back(3), "\x1b[3A\r\x1b[0J");
+    }
+
+    #[test]
+    fn a_frame_is_the_question_then_one_line_per_option_then_the_footer() {
+        let options = ["a   one".to_owned(), "bb  two".to_owned()];
+        let lines = frame("which?", &options, "more: x", 1, style(false, false), 80);
+        assert_eq!(
+            lines,
+            [
+                "  which?  up/down move, 1-9 or enter choose, q cancel",
+                "    1 a   one",
+                "  > 2 bb  two",
+                "    more: x",
+            ]
+        );
+        assert_eq!(
+            frame("which?", &options, "", 0, style(false, false), 80).len(),
+            3
+        );
+        assert!(lines.iter().all(|line| !line.contains('\n')));
+    }
+
+    #[test]
     fn rows_highlight_the_cursor_and_escape_untrusted_titles() {
-        let selected = row("iris", 0, 0, style(false, false), 80);
+        let selected = row("iris", 0, 0, style(false, false), 80, 6);
         assert_eq!(selected, "  > 1 iris");
-        assert_eq!(row("other", 1, 0, style(false, true), 80), "    2 other");
-        let colored = row("iris", 0, 0, style(true, true), 80);
+        assert_eq!(row("other", 1, 0, style(false, true), 80, 7), "    2 other");
+        let colored = row("iris", 0, 0, style(true, true), 80, 6);
         assert!(colored.contains('\u{203a}'));
         assert!(colored.contains("\x1b["));
         assert!(colored.contains("iris"));
-        let unsafe_text = row("iris\x1b[2J\nnext", 0, 0, style(false, false), 80);
+        let unsafe_text = row("iris\x1b[2J\nnext", 0, 0, style(false, false), 80, 6);
         assert!(!unsafe_text.contains(char::is_control));
         assert!(unsafe_text.contains("\\u{1b}"));
         let narrow = row(
@@ -234,6 +357,7 @@ mod tests {
             0,
             style(false, false),
             30,
+            10,
         );
         assert!(console::measure_text_width(&narrow) <= 30, "{narrow}");
         assert!(narrow.contains("zenodo:1"), "the reference is never cut");
@@ -243,11 +367,34 @@ mod tests {
             0,
             style(false, false),
             30,
+            39,
         );
         assert!(
             tight.contains("kaggle:owner/a-very-long-dataset-name"),
             "{tight}"
         );
+    }
+
+    #[test]
+    fn a_blank_title_keeps_the_facts_in_their_column() {
+        let titled = row(
+            "zenodo:1   Iris  3.6 KiB",
+            0,
+            1,
+            style(false, false),
+            80,
+            11,
+        );
+        let blank = row(
+            "zenodo:22        5.0 KiB",
+            1,
+            0,
+            style(false, false),
+            80,
+            11,
+        );
+        assert_eq!(titled, "    1 zenodo:1   Iris  3.6 KiB");
+        assert_eq!(blank, "    2 zenodo:22        5.0 KiB");
     }
 
     #[test]
@@ -263,7 +410,9 @@ mod tests {
                 false,
             );
             assert_eq!(
-                output.choose("which one?", &["iris".to_owned()]).unwrap(),
+                output
+                    .choose("which one?", &["iris".to_owned()], "")
+                    .unwrap(),
                 None
             );
         }

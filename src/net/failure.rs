@@ -172,6 +172,17 @@ pub(super) fn refusal(url: &Url, status: StatusCode, headers: &HeaderMap) -> Fai
     Failure::Final(error)
 }
 
+/// the certificate error inside `error`, however many `io::Error`s wrap it. a direct connection
+/// gets two, from tokio-rustls and hyper-rustls, and std's `source()` steps over both.
+fn untrusted<'e>(mut error: &'e (dyn std::error::Error + 'static)) -> Option<&'e rustls::Error> {
+    loop {
+        if let Some(tls) = error.downcast_ref::<rustls::Error>() {
+            return matches!(tls, rustls::Error::InvalidCertificate(_)).then_some(tls);
+        }
+        error = error.downcast_ref::<std::io::Error>()?.get_ref()?;
+    }
+}
+
 /// a request that failed before any answer came, sorted into what to retry and what not to.
 pub(super) fn classify(url: &Url, err: &reqwest::Error, mode: Offline) -> Failure {
     let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(err);
@@ -189,6 +200,17 @@ pub(super) fn classify(url: &Url, err: &reqwest::Error, mode: Offline) -> Failur
                     format!("could not find {}: {unknown}", Shown(url)),
                 )
                 .help("check the link for a typo, and that this machine is online"),
+            );
+        }
+        // a certificate the system does not trust fails the same way on every try. matched by
+        // type: the text of the outer error holds the link, which may well say "certificate"
+        if let Some(tls) = untrusted(current) {
+            return Failure::Final(
+                Error::new(
+                    Kind::NetworkUnreachable,
+                    format!("{} sent a certificate this machine does not trust: {tls}", host(url)),
+                )
+                .help("check the link and this machine's clock. behind a company proxy that inspects https, its certificate belongs in the system's certificate store"),
             );
         }
         cause = current.source();
@@ -253,14 +275,48 @@ pub(super) fn interrupted(url: &Url) -> Error {
 }
 
 fn gave_up(url: &Url, reason: &str, has_copy: bool) -> Error {
-    let error = Error::new(
-        Kind::NetworkUnreachable,
-        format!("gave up on {} after {ATTEMPTS} tries: {reason}", host(url)),
-    );
-    if has_copy {
-        error.help("check the connection, or add --offline to use the copy downloaded earlier")
+    let message = format!("gave up on {} after {ATTEMPTS} tries: {reason}", host(url));
+    let later = if has_copy {
+        "run the same command again later, or add --offline to use the copy downloaded earlier"
     } else {
-        error.help("check the connection and run the same command again")
+        "run the same command again later"
+    };
+    // the last answer says whose side the trouble is on
+    let status = reason
+        .rsplit_once("answered ")
+        .and_then(|(_, code)| code.parse::<u16>().ok());
+    match status {
+        Some(429) => {
+            return Error::new(Kind::NetworkRateLimited, message)
+                .help(format!("{} is limiting requests; {later}", host(url)));
+        }
+        Some(500..=599) => {
+            return Error::new(Kind::NetworkStatus, message)
+                .help(format!("{} is having trouble; {later}", host(url)));
+        }
+        _ => {}
+    }
+    let proxy = [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ]
+    .into_iter()
+    .find(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    let error = Error::new(Kind::NetworkUnreachable, message);
+    let check = match proxy {
+        Some(name) => format!("check the connection and the proxy {name} names"),
+        None => "check the connection".to_owned(),
+    };
+    if has_copy {
+        error.help(format!(
+            "{check}, or add --offline to use the copy downloaded earlier"
+        ))
+    } else {
+        error.help(format!("{check} and run the same command again"))
     }
 }
 
@@ -301,22 +357,6 @@ pub(super) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn backoff_honors_the_server_and_refuses_long_waits() {
-        for attempt in 1..=6 {
-            let wait = backoff(attempt, None).unwrap();
-            assert!(wait <= LONGEST_WAIT);
-        }
-        assert_eq!(
-            backoff(1, Some(Duration::from_secs(5))).unwrap(),
-            Duration::from_secs(5)
-        );
-        assert_eq!(
-            backoff(1, Some(Duration::from_secs(600))),
-            Err(Duration::from_secs(600))
-        );
-    }
 
     #[test]
     fn a_permanent_http_status_says_what_to_do_without_retrying() {
@@ -460,6 +500,11 @@ mod tests {
                 Err(Duration::from_millis(60_001))
             );
         }
+        // a server's shorter wait is kept as it asked
+        assert_eq!(
+            backoff(1, Some(Duration::from_secs(5))),
+            Ok(Duration::from_secs(5))
+        );
     }
 
     #[test]
@@ -472,6 +517,42 @@ mod tests {
             assert!(error.message.contains("connection broke"));
             assert_eq!(error.help.unwrap().contains("--offline"), has_copy);
         }
+    }
+
+    #[test]
+    fn a_certificate_error_is_found_however_deep_io_errors_wrap_it() {
+        use std::io;
+        let tls = || rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
+        // the shape of a direct https connection: tokio-rustls, then hyper-rustls
+        let direct = io::Error::other(io::Error::new(io::ErrorKind::InvalidData, tls()));
+        assert!(super::untrusted(&direct).is_some());
+        let proxied = io::Error::new(io::ErrorKind::InvalidData, tls());
+        assert!(super::untrusted(&proxied).is_some());
+        let other = io::Error::other(io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::DecryptError,
+        ));
+        assert!(
+            super::untrusted(&other).is_none(),
+            "only certificates count"
+        );
+        let reset = io::Error::new(io::ErrorKind::ConnectionReset, "reset by peer");
+        assert!(super::untrusted(&reset).is_none());
+    }
+
+    #[test]
+    fn running_out_of_tries_says_whose_side_the_trouble_is_on() {
+        let url = Url::parse("https://example.org/list").unwrap();
+        let limited = gave_up(&url, "example.org answered 429", false);
+        assert_eq!(limited.kind, Kind::NetworkRateLimited);
+        assert!(limited.help.unwrap().contains("limiting requests"));
+        let down = gave_up(&url, "example.org answered 503", true);
+        assert_eq!(down.kind, Kind::NetworkStatus);
+        let help = down.help.unwrap();
+        assert!(
+            help.contains("having trouble") && help.contains("--offline"),
+            "{help}"
+        );
     }
 
     #[test]

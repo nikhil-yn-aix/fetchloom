@@ -304,7 +304,6 @@ fn ambiguous_aliases() -> Result {
     Ok(())
 }
 
-/// waits until `server` has seen `count` requests.
 /// sets when `path` was last written, leaving its read-only flag as it was.
 fn set_time(path: &Path, time: SystemTime) -> Result {
     let before = fs::metadata(path)?.permissions();
@@ -707,9 +706,7 @@ fn shared_and_edited(sandbox: &Sandbox, server: &Server) -> Result<Option<std::p
     let modified =
         fs::metadata(sandbox.work().join("data").join("iris").join("iris.csv"))?.modified()?;
     if modified.duration_since(UNIX_EPOCH)?.subsec_nanos() == 0 {
-        while SystemTime::now() < modified + Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        sandbox.wait_for_a_later_time(modified)?;
         for project in [sandbox.work(), other.clone()] {
             let state = project.join(".fetchloom").join("state");
             fs::write(&state, fs::read(&state)?)?;
@@ -752,6 +749,29 @@ fn link_iris(sandbox: &Sandbox, project: &Path) -> Result {
     record["look"] = serde_json::json!({"size": metadata.len(), "modified": modified});
     record["writable"] = serde_json::json!(false);
     fs::write(state_path, serde_json::to_vec(&state)?)?;
+    Ok(())
+}
+
+/// an edit through one project's hardlink shows in the other project's status, though on
+/// windows the other folder's listing still holds the old size and time.
+#[test]
+fn an_edit_through_one_link_shows_in_the_other_projects_status() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(
+        "/files/iris.csv",
+        vec![file(V1, "\"v1\""), file(V1, "\"v1\"")],
+    )?;
+    let Some(other) = shared_and_edited(&sandbox, &server)? else {
+        return Ok(());
+    };
+    let status = sandbox.command_in(&other, &["--json", "status"]).output()?;
+    let document: serde_json::Value = serde_json::from_slice(&status.stdout)?;
+    assert!(
+        document["result"]
+            .to_string()
+            .contains("data/iris/iris.csv"),
+        "{document}"
+    );
     Ok(())
 }
 
@@ -837,11 +857,11 @@ fn status_shows_a_link_another_project_edited_once_the_cache_knows() -> Result {
 }
 
 /// on windows a folder's listing keeps the old size and time of a hardlink edited through another
-/// name, so nothing in the other project's folder shows the edit. once the cache has found the
-/// object changed, that project's next sync puts its copy back without --force.
+/// name, so fetchloom opens each hardlink to see it as it is. the other project then finds the
+/// edit at once, as on linux, and keeps it as an edit that `--force` puts back.
 #[cfg(windows)]
 #[test]
-fn the_first_sync_after_verify_puts_back_a_link_another_project_edited() -> Result {
+fn another_projects_edit_through_a_link_is_seen_at_once_on_windows() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(
         "/files/iris.csv",
@@ -850,24 +870,18 @@ fn the_first_sync_after_verify_puts_back_a_link_another_project_edited() -> Resu
     let Some(other) = shared_and_edited(&sandbox, &server)? else {
         return Ok(());
     };
-    let verified = sandbox.run(&["cache", "verify"])?;
-    assert_eq!(
-        verified.status.code(),
-        Some(30),
-        "{}",
-        text(&verified.stderr)?
-    );
     let synced = sandbox.command_in(&other, &["sync"]).output()?;
     let stderr = text(&synced.stderr)?;
     assert_eq!(synced.status.code(), Some(0), "{stderr}");
-    assert_eq!(
-        fs::read(other.join("data").join("iris").join("iris.csv"))?,
-        V1,
+    assert!(
+        stderr.contains("data/iris/iris.csv was edited, and the file is shared"),
         "{stderr}"
     );
-    assert!(
-        stderr.contains("data/iris/iris.csv is a linked file whose contents changed"),
-        "{stderr}"
+    let forced = sandbox.command_in(&other, &["sync", "--force"]).output()?;
+    assert_eq!(forced.status.code(), Some(0), "{}", text(&forced.stderr)?);
+    assert_eq!(
+        fs::read(other.join("data").join("iris").join("iris.csv"))?,
+        V1
     );
     let edited = fs::read(sandbox.work().join("data").join("iris").join("iris.csv"))?;
     assert_eq!(edited[0], b'S', "the project that made the edit keeps it");
@@ -1118,7 +1132,8 @@ fn sync_reports_zero_byte_writable_copies_in_a_synced_folder() -> Result {
     } else {
         assert!(stderr.contains("1 file copied, 0 B"), "{stderr}");
         assert!(stderr.contains("1 copy"), "{stderr}");
-        assert!(stderr.contains("data is inside onedrive"), "{stderr}");
+        // copy = true asks for copies, so the sync client is not what made them
+        assert!(!stderr.contains("data is inside onedrive"), "{stderr}");
     }
     assert_eq!(
         fs::metadata(sandbox.work().join("data/empty/empty.csv"))?.len(),

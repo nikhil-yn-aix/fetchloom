@@ -29,7 +29,9 @@ pub(super) struct Info {
 
 pub(super) fn info(context: &Context) -> Result<Info, Error> {
     let cache = open_cache()?;
-    let (needed, projects) = needed_with_stop(&cache, None, &context.stop)?;
+    let Found {
+        needed, projects, ..
+    } = needed_with(&cache, None, &context.stop, false)?;
     let scan = cache.scan_objects(&context.stop)?;
     if let Some(path) = scan.unreadable.first() {
         return Err(
@@ -110,7 +112,9 @@ pub(super) fn gc(context: &Context, now: bool, dry_run: bool) -> Result<Collecte
     } else {
         open_cache()?
     };
-    let (needed, projects) = needed_with_stop(&cache, None, &context.stop)?;
+    let Found {
+        needed, projects, ..
+    } = needed_with(&cache, None, &context.stop, true)?;
     let grace = if now {
         std::time::Duration::ZERO
     } else {
@@ -122,7 +126,7 @@ pub(super) fn gc(context: &Context, now: bool, dry_run: bool) -> Result<Collecte
     }
     let output = &context.output;
     for path in &freed.not_removed {
-        output.warn(&format!("could not remove {}; close programs using it or check its permissions, then run the command again", path.display()));
+        output.warn(&format!("could not read or remove {}; close programs using it or check its permissions, then run the command again", path.display()));
     }
     let kept = kept(&freed);
     if freed.objects == 0 && freed.leftovers == 0 && freed.not_removed.is_empty() {
@@ -158,7 +162,7 @@ pub(super) fn gc(context: &Context, now: bool, dry_run: bool) -> Result<Collecte
                 format!("cannot format the cache result: {err}"),
             )
         })?;
-        return Err(Error::new(Kind::LocalIo, format!("{} could not be removed from the cache", units::count(freed.not_removed.len() as u64, "item", "items")))
+        return Err(Error::new(Kind::LocalIo, format!("{} in the cache could not be read or removed", units::count(freed.not_removed.len() as u64, "item", "items")))
             .help("close programs using these paths or check their permissions, then run the command again")
             .with_result(result));
     }
@@ -242,12 +246,8 @@ fn tell_dry_gc(context: &Context, freed: Freed, remove: Vec<PathBuf>) -> Collect
 
 pub(super) fn verify(context: &Context) -> Result<Checked, Error> {
     let cache = open_cache()?;
-    let total: u64 = cache
-        .scan_objects(&context.stop)?
-        .objects
-        .iter()
-        .map(|object| object.size)
-        .sum();
+    let scan = cache.scan_objects(&context.stop)?;
+    let total: u64 = scan.objects.iter().map(|object| object.size).sum();
     let what = "cached data files";
     let bar = context.output.bar("Checking", what.to_owned());
     bar.start(Some(total), 0);
@@ -255,7 +255,8 @@ pub(super) fn verify(context: &Context) -> Result<Checked, Error> {
         .output
         .ticker("Checking", what.to_owned(), [Some(total)]);
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    let checked = cache.verify_with_stop(
+    let checked = cache.verify_scanned(
+        scan,
         context.threads.limit(threads),
         &|bytes| {
             bar.advance(bytes);
@@ -347,23 +348,107 @@ fn report_checked(context: &Context, cache: &Cache, checked: &Checked) -> Result
     )))
 }
 
-/// every object a registered project's data.lock, or `current`, needs, following each archive to
-/// the files it unpacked to, and the projects still on disk. a project whose data.toml is gone is
-/// forgotten. unreadable registrations, manifests and locks stop gc rather than lose protection.
-pub(super) fn needed(
-    cache: &Cache,
-    current: Option<&Lock>,
-) -> Result<(Needed, Vec<PathBuf>), Error> {
-    needed_with_stop(cache, current, &Stop::default())
+/// how often the cache may remind a person of what it holds that no project needs, and how much
+/// that has to be before it does.
+const REMIND_EVERY: std::time::Duration = std::time::Duration::from_hours(24 * 7);
+const REMIND_FROM: u64 = 1 << 30;
+
+/// after a command that changed what projects need, at most once a week and only for a person at
+/// a terminal: one hint when the cache holds a GiB or more no project needs. it deletes nothing;
+/// freeing bytes stays `cache gc`'s, which a person runs on purpose. its errors are its own.
+pub(super) fn remind(context: &Context) {
+    if !context.output.can_ask() {
+        return;
+    }
+    let Some(root) = Cache::locate(&|name| std::env::var_os(name)) else {
+        return;
+    };
+    if !root.join("objects").is_dir() {
+        return;
+    }
+    let marker = root.join("reminded");
+    let now = SystemTime::now();
+    let Ok(last) = fs::metadata(&marker).and_then(|metadata| metadata.modified()) else {
+        // the first run starts the clock rather than reading the cache right away
+        let _ = stamp(&marker, now);
+        return;
+    };
+    // a marker dated in the future, after a clock was wrong, counts as long ago
+    let due = now
+        .duration_since(last)
+        .ok()
+        .is_none_or(|age| age >= REMIND_EVERY);
+    if !due || stamp(&marker, now).is_err() {
+        return;
+    }
+    let Ok(cache) = open_cache() else { return };
+    // gc would forget a project out of reach, so the number would mislead
+    let Ok(Some(needed)) = needed_by_all(&cache, None, &context.stop) else {
+        return;
+    };
+    let Ok(scan) = cache.scan_objects(&context.stop) else {
+        return;
+    };
+    // only what gc would free and what frees disk space: past its day, and not also a file a
+    // folder made by `get` still links to
+    let freeable: u64 = scan
+        .objects
+        .iter()
+        .filter(|object| {
+            !needed.objects.contains(&object.digest)
+                && now
+                    .duration_since(object.modified)
+                    .is_ok_and(|age| age >= crate::cache::GRACE)
+                && !crate::place::has_other_names(&object.path)
+        })
+        .map(|object| object.size)
+        .sum();
+    if freeable >= REMIND_FROM {
+        context.output.hint(&format!(
+            "the cache holds {} no project needs; `fetchloom cache gc` frees it",
+            units::size(freeable)
+        ));
+    }
 }
 
-fn needed_with_stop(
+/// sets `marker`'s time to `now`. writing an empty file again leaves its time alone on windows,
+/// and the marker is opened without following a link someone planted in its place.
+fn stamp(marker: &std::path::Path, now: SystemTime) -> io::Result<()> {
+    crate::cache::open_unfollowed(marker, true)?.set_modified(now)
+}
+/// as [`needed_with`], or none when a registered project is out of reach, as on a drive not
+/// plugged in: its lock cannot be read, so nothing it may need can be told apart. only
+/// `cache gc`, run on purpose, forgets such a project.
+pub(super) fn needed_by_all(
     cache: &Cache,
     current: Option<&Lock>,
     stop: &Stop,
-) -> Result<(Needed, Vec<PathBuf>), Error> {
+) -> Result<Option<Needed>, Error> {
+    let found = needed_with(cache, current, stop, false)?;
+    Ok(found.complete.then_some(found.needed))
+}
+
+/// what [`needed_with`] found. `complete` is false when a registered project's data.toml was
+/// missing, so what that project needs is not in `needed`.
+struct Found {
+    needed: Needed,
+    projects: Vec<PathBuf>,
+    complete: bool,
+}
+
+/// every object a registered project's data.lock, or `current`, needs, following each archive to
+/// the files it unpacked to, and the projects still on disk. unreadable registrations, manifests
+/// and locks stop gc rather than lose protection. with `forget`, a project whose data.toml is
+/// gone is forgotten; otherwise it stays registered, as when its drive is only unplugged.
+fn needed_with(
+    cache: &Cache,
+    current: Option<&Lock>,
+    stop: &Stop,
+    forget: bool,
+) -> Result<Found, Error> {
     let mut needed = Needed::default();
     let mut projects = Vec::new();
+    let mut complete = true;
     for root in cache.registered_projects(stop)? {
         stop.check()?;
         let project = Project { root };
@@ -371,7 +456,11 @@ fn needed_with_stop(
         match fs::read(&manifest) {
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                cache.forget(&project.root);
+                if forget {
+                    cache.forget(&project.root);
+                } else {
+                    complete = false;
+                }
                 continue;
             }
             Err(err) => {
@@ -406,7 +495,11 @@ fn needed_with_stop(
     if let Some(lock) = current {
         add_with_stop(&mut needed, cache, lock, stop)?;
     }
-    Ok((needed, projects))
+    Ok(Found {
+        needed,
+        projects,
+        complete,
+    })
 }
 
 /// adds what one lock needs. an archive needs the files it unpacked to, and its own bytes too

@@ -114,9 +114,11 @@ fn parts(url: &Url) -> Option<Vec<&str>> {
     )
 }
 
-/// an owner or a dataset name: letters, digits, `-`, `_` and `.`.
+/// an owner or a dataset name: letters, digits, `-`, `_` and `.`, but not only dots, which would
+/// move the api link to another endpoint.
 fn is_part(text: &str) -> bool {
     !text.is_empty()
+        && !text.chars().all(|c| c == '.')
         && text
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -143,6 +145,14 @@ pub(super) fn credentials(var: Var<'_>) -> Vec<Credential> {
         })
         .into_iter()
         .collect()
+}
+
+pub(super) fn config_folder(var: Var<'_>) -> Option<std::path::PathBuf> {
+    token::config_folder(var)
+}
+
+pub(super) fn locate(var: Var<'_>) -> Option<crate::auth::Found> {
+    token::locate(var)
 }
 
 pub(super) fn pasted(secret: &str) -> Option<(&'static str, String)> {
@@ -234,6 +244,9 @@ mod tests {
             "kaggle:competitions/",
             "kaggle:competitions/..",
             "kaggle:competitions/titanic/data",
+            "kaggle:../iris",
+            "kaggle:uciml/..",
+            "kaggle:./.",
         ] {
             let err = Reference::parse(bad).unwrap_err();
             assert_eq!(err.kind, Kind::ReferenceInvalid, "{bad}");

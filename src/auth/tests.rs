@@ -143,15 +143,31 @@ fn signing_in_saves_where_the_sources_own_tools_read() {
         Account::Kaggle.home(&var, "KGAT_x"),
         Home::File(root.join(".kaggle/access_token"))
     );
+    // the kaggle CLI's own folder: on linux without ~/.kaggle, the one in XDG_CONFIG_HOME
+    let legacy = if cfg!(target_os = "linux") {
+        root.join(".config/kaggle/kaggle.json")
+    } else {
+        root.join(".kaggle/kaggle.json")
+    };
     assert_eq!(
         Account::Kaggle.home(&var, "{\"username\":\"a\",\"key\":\"b\"}"),
-        Home::File(root.join(".kaggle/kaggle.json"))
+        Home::File(legacy)
     );
     assert_eq!(
         Account::Login("physionet.org".into()).home(&var, "pw"),
         Home::Netrc(root.join(".netrc"))
     );
     assert_eq!(Account::Zenodo.home(&var, "z"), Home::Store);
+    // the kaggle CLI reads kaggle.json from KAGGLE_CONFIG_DIR, kagglesdk the token from ~/.kaggle
+    let var = machine(root, &[("KAGGLE_CONFIG_DIR", "/elsewhere/kaggle")]);
+    assert_eq!(
+        Account::Kaggle.home(&var, "KGAT_x"),
+        Home::File(root.join(".kaggle/access_token"))
+    );
+    assert_eq!(
+        Account::Kaggle.home(&var, "{\"username\":\"a\",\"key\":\"b\"}"),
+        Home::File(PathBuf::from("/elsewhere/kaggle/kaggle.json"))
+    );
     let var = machine(root, &[("HF_HOME", "/elsewhere/hf")]);
     assert_eq!(
         Account::HuggingFace.home(&var, "hf_x"),
@@ -195,6 +211,78 @@ fn kaggle_keys_are_found_in_the_kaggle_tools_order() {
     );
     let var = machine(root, &[("KAGGLE_API_TOKEN", "KGAT_env")]);
     assert_eq!(Account::Kaggle.find(&var).unwrap().secret, "KGAT_env");
+    let named = root.join("secrets/kaggle");
+    write(&named, "KGAT_named\n");
+    let named = named.to_str().unwrap();
+    let pairs = [("KAGGLE_API_TOKEN", named)];
+    let var = machine(root, &pairs);
+    assert_eq!(
+        Account::Kaggle.find(&var).unwrap().secret,
+        "KGAT_named",
+        "a variable naming a file is read as downloads read it"
+    );
+}
+
+#[test]
+fn auth_checks_a_kaggle_key_with_the_header_downloads_send() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    write(
+        &root.join(".kaggle/kaggle.json"),
+        r#"{"username":"ada","key":"legacy"}"#,
+    );
+    let checked = |pairs: &[(&str, &str)]| {
+        let var = machine(root, pairs);
+        let account = Account::Kaggle;
+        let checked = account
+            .find(&var)
+            .and_then(|found| account.credential(&found))
+            .map(|credential| credential.value);
+        let sent = crate::source::kaggle_credentials(&var)
+            .into_iter()
+            .next()
+            .map(|credential| credential.value);
+        assert_eq!(checked, sent, "{pairs:?}");
+        checked
+    };
+    assert_eq!(checked(&[]), Some(basic("ada", "legacy")));
+    // one field from the environment, the other from kaggle.json, as the kaggle CLI merges them
+    assert_eq!(
+        checked(&[("KAGGLE_KEY", "override")]),
+        Some(basic("ada", "override"))
+    );
+    assert_eq!(
+        checked(&[("KAGGLE_USERNAME", "grace")]),
+        Some(basic("grace", "legacy"))
+    );
+    let empty = root.join("empty-token");
+    write(&empty, "  \n");
+    write(&root.join(".kaggle/access_token"), "KGAT_home");
+    // a variable naming an empty file leaves only the legacy key, never the home token
+    assert_eq!(
+        checked(&[("KAGGLE_API_TOKEN", empty.to_str().unwrap())]),
+        Some(basic("ada", "legacy"))
+    );
+    let nowhere = tempfile::tempdir().unwrap();
+    let var = machine(nowhere.path(), &[("KAGGLE_KEY", "alone")]);
+    assert!(
+        Account::Kaggle.find(&var).is_none(),
+        "a key needs its username"
+    );
+    assert!(crate::source::kaggle_credentials(&var).is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn auth_finds_kaggle_json_in_xdg_config_as_downloads_do() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    write(
+        &root.join(".config/kaggle/kaggle.json"),
+        r#"{"username":"ada","key":"legacy"}"#,
+    );
+    let found = Account::Kaggle.find(&machine(root, &[])).unwrap();
+    assert_eq!(found.secret, "legacy");
 }
 
 #[test]

@@ -133,6 +133,21 @@ fn add_pins_downloads_and_places_a_link() -> Result {
     Ok(())
 }
 
+#[test]
+fn no_hints_keeps_the_story_and_drops_the_hints() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let output = sandbox
+        .command(&["add", &server.url])
+        .env("FETCHLOOM_NO_HINTS", "1")
+        .output()?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("Added iris"), "{stderr}");
+    assert!(!stderr.contains("hint:"), "{stderr}");
+    Ok(())
+}
+
 /// after a change, a person at a terminal is told the usual next step. a pipe, `-q` and `--json`
 /// never are, so what scripts read stays the same.
 #[test]
@@ -661,6 +676,25 @@ fn inside_git_the_data_folder_is_ignored_once() -> Result {
 }
 
 #[test]
+fn adding_again_after_git_init_ignores_the_data_folder() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
+    assert!(sandbox.run(&["add", &server.url])?.status.success());
+    assert!(!sandbox.work().join(".gitignore").exists());
+    fs::create_dir(sandbox.work().join(".git"))?;
+    let output = sandbox.run(&["add", &server.url])?;
+    let stderr = text(&output.stderr)?;
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("Ignored data/ in .gitignore"), "{stderr}");
+    assert!(stderr.contains("iris is already in data.toml"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(sandbox.work().join(".gitignore"))?,
+        "/data/\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_pattern_that_matches_nothing_explains_why_and_changes_nothing() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
@@ -732,6 +766,19 @@ fn project_commands_outside_a_project_say_how_to_start_one() -> Result {
     Ok(())
 }
 
+#[test]
+fn a_script_never_gets_the_cache_reminder_and_nothing_is_freed() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let removed = sandbox.run(&["remove", "iris"])?;
+    assert_eq!(removed.status.code(), Some(0), "{}", text(&removed.stderr)?);
+    // the reminder only runs for a person at a terminal, and it never deletes
+    assert!(!sandbox.cache().join("reminded").exists());
+    let info = json(&sandbox.run(&["--json", "cache"])?)?;
+    assert_eq!(info["result"]["objects"], 1);
+    Ok(())
+}
 #[test]
 fn the_cache_knows_its_projects_and_checks_its_files() -> Result {
     let sandbox = Sandbox::new()?;
