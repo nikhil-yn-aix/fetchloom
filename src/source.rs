@@ -107,6 +107,19 @@ impl Reference {
     /// pasted from a browser.
     pub(crate) fn parse(text: &str) -> Result<Parsed, Error> {
         let text = text.trim();
+        // a link parser drops tabs and line breaks, so what is written and what is fetched could
+        // differ, and data.lock's record of the entry could match another one
+        if text.contains(char::is_control) {
+            let text = net::mask_query(text);
+            return Err(Error::new(
+                Kind::ReferenceInvalid,
+                format!(
+                    "\"{}\" holds a line break or another control character",
+                    text.escape_debug()
+                ),
+            )
+            .help("write the reference on one line, without tabs"));
+        }
         let whole = |reference| {
             Ok(Parsed {
                 reference,
@@ -730,6 +743,12 @@ mod tests {
         assert_eq!(model.file.as_deref(), Some("config.json"));
         let history = parse("https://huggingface.co/gpt2/commits/main");
         assert_eq!(history.reference.to_string(), "hf:models/gpt2");
+        // a repo may be named like a page
+        let named = parse("https://huggingface.co/datasets/acme/tree");
+        assert_eq!(named.reference.to_string(), "hf:datasets/acme/tree");
+        let inside = parse("https://huggingface.co/datasets/acme/tree/blob/main/file.csv");
+        assert_eq!(inside.reference.to_string(), "hf:datasets/acme/tree@main");
+        assert_eq!(inside.file.as_deref(), Some("file.csv"));
     }
 
     #[test]
