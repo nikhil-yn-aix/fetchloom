@@ -6,6 +6,7 @@ import os
 import re
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import time
 import urllib.request
@@ -26,6 +27,48 @@ PROFILES = {
     "far": (150, 1, 50, 4 * 1024 * 1024, 50),
     "poor": (300, 3, 10, 1024 * 1024, 20),
 }
+PREPARE_TIMEOUT = 1200
+
+
+def end_group(pgid, grace=0):
+    """wait up to grace seconds for a process group to empty, then kill what is left."""
+    deadline = time.monotonic() + grace
+    killed = None
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return
+        now = time.monotonic()
+        if killed is None and now >= deadline:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                return
+            killed = now
+        # killed orphans are reaped by init; a process stuck in the kernel is left after a while
+        if killed is not None and now - killed > 5:
+            return
+        time.sleep(0.02)
+
+
+def run_group(argv, input=None, timeout=None, **kwargs):
+    """subprocess.run with check, in a private process group that a timeout kills whole."""
+    if input is not None:
+        kwargs["stdin"] = subprocess.PIPE
+    with subprocess.Popen([str(x) for x in argv], start_new_session=True, **kwargs) as process:
+        try:
+            process.communicate(input, timeout=timeout)
+        except BaseException:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            end_group(process.pid)
+            raise
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, process.args)
 
 
 def call(argv, **kwargs):
@@ -71,9 +114,14 @@ def profile(name):
     if not (ROOT / "owned.json").exists():
         raise RuntimeError("run lab.py setup before changing a profile")
     client, server = shaping(name)
-    call(["tc", "qdisc", "replace", "dev", CLIENT, "root", *client])
-    call(["ip", "netns", "exec", NS, "tc", "qdisc", "replace", "dev", SERVER,
-          "root", *server])
+    # replacing a netem qdisc keeps any field the new one leaves out, so a rate cap would outlive
+    # a profile without one; each profile starts from no shaping instead
+    for prefix, dev, spec in (([], CLIENT, client), (["ip", "netns", "exec", NS], SERVER, server)):
+        subprocess.run([*prefix, "tc", "qdisc", "del", "dev", dev, "root"], stderr=subprocess.DEVNULL)
+        call([*prefix, "tc", "qdisc", "add", "dev", dev, "root", *spec])
+        shown = subprocess.check_output([*prefix, "tc", "qdisc", "show", "dev", dev, "root"], text=True)
+        if ("rate" in shown.split()) != ("rate" in spec):
+            raise RuntimeError(f"{dev} did not take the {name} profile: {shown.strip()}")
 
 
 def drop_caches(files):
@@ -141,6 +189,9 @@ http {{
         ssl_certificate {cert}/server.crt;
         ssl_certificate_key {cert}/server.key;
         root {ROOT}/www;
+        # curl -z sends its own file's time, which is when it downloaded the file; the default
+        # exact match would answer that with the whole body again
+        if_modified_since before;
     }}
 }}
 '''

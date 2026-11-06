@@ -74,7 +74,7 @@ MONO = "'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
 STORIES = {"s1": "{files} of {size}, downloaded and checked",
            "s2": "{files} of {size} each, downloaded and checked",
            "s3": "{files} of {size} each, downloaded and checked",
-           "s4": "a {size} zip, downloaded, checked and unpacked",
+           "s4": "a zip of {files} of {size} each, downloaded, checked and unpacked",
            "s5": "{files} already in the cache, placed into a new project",
            "s6": "{files} already in place, each tool confirms nothing changed",
            "s7": "a {size} download stopped at 10 s, then run again to finish"}
@@ -196,7 +196,7 @@ def render(results, repo):
         raise ValueError("no runs.jsonl found")
     all_rows = [json.loads(line) for path in paths for line in path.read_text().splitlines() if line.strip()]
     rows = [row for row in all_rows if not row.get("warmup") and row.get("kind") in ("lab", "live")]
-    metas = [json.loads(path.read_text()) for path in sorted(results.rglob("meta.json"))]
+    metas = sorted((json.loads(path.read_text()) for path in results.rglob("meta.json")), key=lambda meta: meta.get("date", ""))
     conditions = {}
     for row in rows:
         if row.get("kind") != "lab":
@@ -207,24 +207,38 @@ def render(results, repo):
             raise ValueError(f"mixed benchmark conditions for {key}; render campaigns separately")
         conditions[key] = condition
     campaigns = [meta for meta in metas if meta.get("kind") == "lab"]
-    measured = [fs for meta in campaigns for fs in meta.get("filesystems") or {}]
-    if len(campaigns) > 1 and (any(not meta.get("filesystems") for meta in campaigns)
+    # a campaign may be measured in chunks, as long as no case is measured twice
+    measured = [(case["filesystem"], case["profile"], case["id"]) for meta in campaigns for case in meta.get("cases") or []]
+    if len(campaigns) > 1 and (any(not meta.get("cases") for meta in campaigns)
                                or len(measured) != len(set(measured))
                                or len({meta.get("quick") for meta in campaigns}) > 1):
-        raise ValueError("lab campaigns overlap on a filesystem or mix smoke and full runs; render them separately")
+        raise ValueError("lab campaigns measure a case twice or mix smoke and full runs; render them separately")
     charts = repo / "docs" / "assets" / "bench"
     charts.mkdir(parents=True, exist_ok=True)
+    # every card here is generated, so a card the new results do not produce, such as a hero
+    # without a verdict, must not survive from an earlier render
+    for old in charts.glob("*.svg"):
+        old.unlink()
     lines = ["# benchmark results\n", "measurements from the recorded commands and checked outputs.\n", "## conditions\n"]
     if any(meta.get("quick") for meta in metas):
         lines.append("these are smoke-test sizes and rounds, not full benchmark results.\n")
+    shared = None
     for meta in metas:
         machine = meta.get("machine", {})
-        lines += [f"- recorded: `{meta.get('date', 'unknown')}`",
-                  f"- CPU: {machine.get('cpu', 'unknown')}; cores: {machine.get('cores', 'unknown')}; memory: {machine.get('memory', 'unknown')}",
-                  f"- kernel: `{meta.get('kernel', 'unknown')}`; seed: `{meta.get('seed', 'unknown')}`",
-                  f"- fetchloom: `{meta.get('tool_versions', {}).get('fetchloom', 'unknown')}`; repository: `{meta.get('repo_head', 'unknown')}`",
-                  f"- filesystems: `{json.dumps(meta.get('filesystems', {}), sort_keys=True)}`",
-                  "- versions: " + "; ".join(f"{name} `{version}`" for name, version in meta.get("tool_versions", {}).items()), ""]
+        setting = [f"- CPU: {machine.get('cpu', 'unknown')}; cores: {machine.get('cores', 'unknown')}; memory: {machine.get('memory', 'unknown')}",
+                   f"- kernel: `{meta.get('kernel', 'unknown')}`; seed: `{meta.get('seed', 'unknown')}`",
+                   f"- fetchloom: `{meta.get('tool_versions', {}).get('fetchloom', 'unknown')}`; repository: `{meta.get('repo_head', 'unknown')}`",
+                   "- versions: " + "; ".join(f"{name} `{version}`" for name, version in meta.get("tool_versions", {}).items())]
+        cases = ", ".join(sorted({f"{case['filesystem']}/{case['profile']}/{case['id']}" for case in meta.get("cases") or []}))
+        recorded = f"- recorded `{meta.get('date', 'unknown')}`" + (f": {cases}" if cases else f": {meta.get('kind', 'unknown')} run")
+        if meta.get("filesystems"):
+            recorded += f" on `{json.dumps(meta['filesystems'], sort_keys=True)}`"
+        # chunks of one campaign share a machine and versions, which are shown once
+        if setting == shared:
+            lines.insert(len(lines) - 1, recorded)
+            continue
+        shared = setting
+        lines += setting + [recorded, ""]
     networks = next((meta["network_profiles"] for meta in metas if meta.get("network_profiles")), {})
     if networks:
         lines += ["| profile | round-trip delay | loss per direction | server egress |", "|---|---:|---:|---:|"]
@@ -261,7 +275,7 @@ def render(results, repo):
             for tool, entry in summaries.items():
                 value = entry["download_ratio"]
                 lines.append(f"| {tool} | {value:.3f}x |" if value is not None else f"| {tool} | n/a |")
-            lines.append("\nwall time is the second attempt. bytes cover both attempts; interruption is at 10 s, with a 5 s kill grace period.\n")
+            lines.append("\nwall time is the second attempt. CPU adds both attempts, peak memory is the larger of the two and bytes cover both; interruption is at 10 s, with a 5 s kill grace period.\n")
         for dark in (False, True):
             chart(charts / f"{name}{'-dark' if dark else ''}.svg", title, subtitle, summaries, dark)
             if profile == "lan" and verdict(summaries):

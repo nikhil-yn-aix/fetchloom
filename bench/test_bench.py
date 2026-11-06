@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 
@@ -32,6 +33,40 @@ class FixtureTests(unittest.TestCase):
 
 
 class MeasurementTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("FL_BENCH_LAB_CHECKS") == "1", "needs a set-up lab")
+    def test_a_profile_without_a_rate_drops_the_last_cap(self):
+        import subprocess
+        def server_shaping():
+            return subprocess.check_output(["ip", "netns", "exec", lab.NS, "tc", "qdisc", "show", "dev",
+                                            lab.SERVER, "root"], text=True).split()
+        for name in ("poor", "lan", "home", "far", "lan"):
+            lab.profile(name)
+            rate = lab.PROFILES[name][2]
+            shown = server_shaping()
+            self.assertEqual("rate" in shown, bool(rate), (name, shown))
+            if rate:
+                self.assertIn(f"{rate}Mbit", shown, (name, shown))
+
+    @unittest.skipUnless(os.environ.get("FL_BENCH_LAB_CHECKS") == "1", "needs a set-up lab")
+    def test_server_answers_a_later_if_modified_since_with_not_modified(self):
+        # curl -z sends the local file's time, which is when it was downloaded, not the server's time
+        from email.utils import formatdate
+        import time
+        import urllib.error
+        import urllib.request
+        path = lab.ROOT / "www" / "if-modified-since"
+        path.write_text("fl-bench\n")
+        try:
+            os.utime(path, (time.time() - 3600, time.time() - 3600))
+            request = urllib.request.Request("https://lab.flb/if-modified-since",
+                                             headers={"If-Modified-Since": formatdate(time.time() - 60, usegmt=True)})
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                opener.open(request, timeout=5).close()
+            self.assertEqual(caught.exception.code, 304)
+        finally:
+            path.unlink()
+
     def test_environment_inherits_no_keys_or_settings(self):
         from unittest import mock
         inherited = dict(PATH="/usr/bin", LANG="C.UTF-8", HF_TOKEN="hf_x", HUGGING_FACE_HUB_TOKEN="hf_y",
@@ -89,6 +124,27 @@ class MeasurementTests(unittest.TestCase):
         finally:
             shutil.rmtree(root)
 
+    def test_peak_memory_excludes_the_harness(self):
+        import run
+        from pathlib import Path
+        import shutil
+        root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
+        ballast = bytearray(os.urandom(200 * 1024 * 1024))
+        try:
+            small = run.measure(["/bin/true"], root, os.environ, root / "log", 5)
+            self.assertLess(small["maxrss_bytes"], 32 * 1024 * 1024)
+            large = run.measure(["python3", "-c", "b = bytearray(100 * 1024 * 1024); b[::4096] = b'x' * len(b[::4096])"],
+                                root, os.environ, root / "log", 30)
+            self.assertGreater(large["maxrss_bytes"], 100 * 1024 * 1024)
+            self.assertLess(large["maxrss_bytes"], 160 * 1024 * 1024)
+            self.assertEqual(run.measure(["bash", "-c", "kill -INT $$"], root, os.environ, root / "log", 5)["exit_code"], -2)
+            self.assertEqual(run.measure(["bash", "-c", "exit 3"], root, os.environ, root / "log", 5)["exit_code"], 3)
+            self.assertEqual(run.measure(["no-such-benchmark-tool"], root, os.environ, root / "log", 5)["exit_code"], 127)
+            self.assertEqual(sorted(path.name for path in root.iterdir()), ["log"])
+        finally:
+            del ballast
+            shutil.rmtree(root)
+
     def test_timeout_escalates_for_a_group_ignoring_interrupts(self):
         import os
         from pathlib import Path
@@ -100,9 +156,88 @@ class MeasurementTests(unittest.TestCase):
                                  os.environ, root / "log", .25)
             self.assertTrue(result["timeout"])
             self.assertEqual(result["exit_code"], -9)
+            self.assertIsNotNone(result["maxrss_bytes"])
             self.assertGreaterEqual(result["wall_seconds"], 5)
         finally:
             shutil.rmtree(root)
+
+    def test_preparation_timeout_kills_the_whole_group(self):
+        import subprocess
+        from pathlib import Path
+        from unittest import mock
+        import shutil
+        import tools
+        root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
+        child = root / "child"
+        try:
+            class Slow(tools.Tool):
+                def command(self, scenario, workdir):
+                    return tools.script(workdir / "command.sh", [tools.shell(["bash", "-c", 'echo $$ > "$0"; exec sleep 60', child])])
+            with mock.patch.object(lab, "PREPARE_TIMEOUT", 1):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    Slow("fetchloom").untimed({}, root)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(child.read_text()), 0)
+        finally:
+            shutil.rmtree(root)
+
+    def test_preparation_passes_input_and_reports_failure(self):
+        import subprocess
+        from pathlib import Path
+        import shutil
+        root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
+        try:
+            with (root / "out").open("w") as out:
+                lab.run_group(["cat"], input="batch\n", text=True, stdout=out)
+            self.assertEqual((root / "out").read_text(), "batch\n")
+            with self.assertRaises(subprocess.CalledProcessError):
+                lab.run_group(["false"])
+        finally:
+            shutil.rmtree(root)
+
+    def test_datalad_clones_outside_the_clock_except_for_a_second_project(self):
+        from pathlib import Path
+        from unittest import mock
+        import shutil
+        import tools
+        root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
+        try:
+            tool = tools.Datalad("fetchloom")
+            work = root / "work"
+            prepared = root / "prepared" / "datalad"
+            calls = []
+            def record(argv, **_):
+                calls.append([str(x) for x in argv])
+            with mock.patch.object(tools.lab, "run_group", record):
+                tool.prepare(dict(id="s1", prepared=str(root / "prepared")), work)
+                self.assertEqual(calls, [["datalad", "clone", str(prepared), str(work / "project")]])
+                self.assertNotIn("datalad clone", tools.shell(tool.command(dict(id="s1"), work)) + (work / "command.sh").read_text())
+                tools.reset(work)
+                calls.clear()
+                tool.prepare(dict(id="s5", prepared=str(root / "prepared")), work)
+                self.assertEqual(calls[0], ["datalad", "clone", str(prepared), str(work / "project")])
+                self.assertNotIn("datalad clone", (work / "command.sh").read_text())
+                tool.command(dict(id="s5"), work)
+                self.assertIn(tools.shell(["datalad", "clone", work / "first-project", work / "project"]),
+                              (work / "command.sh").read_text())
+        finally:
+            shutil.rmtree(root)
+
+    def test_each_case_draws_its_own_reproducible_orders(self):
+        import run
+        tools = ["a", "b", "c", "d", "e", "f", "g"]
+        def orders(fs, profile, scenario):
+            rng = run.case_rng(1729, fs, dict(profile=profile, id=scenario))
+            drawn = []
+            for _ in range(6):
+                order = list(tools)
+                rng.shuffle(order)
+                drawn.append(order)
+            return drawn
+        self.assertEqual(orders("ext4", "lan", "s1"), orders("ext4", "lan", "s1"))
+        self.assertNotEqual(orders("ext4", "lan", "s1"), orders("ext4", "lan", "s3"))
+        self.assertNotEqual(orders("ext4", "lan", "s1"), orders("ext4", "home", "s1"))
+
     def test_access_counts_request_bytes_and_file_only_bytes(self):
         import run
         result = run.parse_access([

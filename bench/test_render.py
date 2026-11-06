@@ -20,6 +20,54 @@ class RenderTests(unittest.TestCase):
         mixed = render.summarize([{"status": "failed", "timeout": True}, {"status": "failed"}])
         self.assertEqual((render.no_bar(mixed), render.failures(mixed)), ("failed", "2/2"))
 
+    def test_archive_story_names_its_members(self):
+        import render
+        self.assertEqual(render.story("s4", 10000, 4096),
+                         "a zip of 10,000 files of 4 KiB each, downloaded, checked and unpacked")
+
+    def test_resume_note_covers_cpu_and_memory_of_both_attempts(self):
+        import json
+        from pathlib import Path
+        import shutil
+        import render
+        root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
+        (root / "report" / "docs" / "dev" / "performance").mkdir(parents=True)
+        try:
+            record = dict(kind="lab", scenario="s7", profile="home", filesystem="ext4", tool="fetchloom",
+                          quick=True, count=1, file_size=4, status="passed", wall_seconds=1,
+                          download_ratio=1.0)
+            (root / "runs.jsonl").write_text(json.dumps(record))
+            render.render(root, root / "report")
+            page = (root / "report" / "docs" / "dev" / "performance" / "benchmarks.md").read_text()
+            self.assertIn("wall time is the second attempt. CPU adds both attempts, peak memory is the larger "
+                          "of the two and bytes cover both", page)
+        finally:
+            shutil.rmtree(root)
+
+    def test_rerender_drops_a_hero_card_without_a_verdict(self):
+        import json
+        from pathlib import Path
+        import shutil
+        import render
+        root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
+        (root / "report" / "docs" / "dev" / "performance").mkdir(parents=True)
+        charts = root / "report" / "docs" / "assets" / "bench"
+        try:
+            record = dict(kind="lab", scenario="s1", profile="lan", filesystem="ext4", tool="fetchloom",
+                          quick=True, count=1, file_size=4, status="passed", wall_seconds=1)
+            rival = dict(record, tool="curl", wall_seconds=2)
+            (root / "runs.jsonl").write_text(json.dumps(record) + "\n" + json.dumps(rival))
+            render.render(root, root / "report")
+            self.assertTrue((charts / "hero-s1-ext4.svg").exists())
+            self.assertTrue((charts / "hero-s1-ext4-dark.svg").exists())
+            failed = dict(record, status="failed")
+            (root / "runs.jsonl").write_text(json.dumps(failed) + "\n" + json.dumps(rival))
+            render.render(root, root / "report")
+            self.assertTrue((charts / "s1-lan-ext4.svg").exists())
+            self.assertEqual(sorted(path.name for path in charts.glob("hero-*")), [])
+        finally:
+            shutil.rmtree(root)
+
     def test_renderer_rejects_mixed_smoke_and_full_conditions(self):
         import json
         from pathlib import Path
@@ -38,7 +86,7 @@ class RenderTests(unittest.TestCase):
         finally:
             shutil.rmtree(root)
 
-    def test_renderer_joins_campaigns_on_separate_filesystems_only(self):
+    def test_renderer_joins_campaigns_that_measure_different_cases(self):
         import json
         from pathlib import Path
         import shutil
@@ -46,16 +94,23 @@ class RenderTests(unittest.TestCase):
         root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
         (root / "report" / "docs" / "dev" / "performance").mkdir(parents=True)
         try:
-            for fs in ("ext4", "xfs"):
-                (root / fs).mkdir()
-                record = dict(kind="lab", scenario="s1", profile="lan", filesystem=fs, tool="fetchloom",
+            for chunk, (fs, profile) in {"one": ("ext4", "lan"), "two": ("ext4", "home"), "three": ("xfs", "lan")}.items():
+                (root / chunk).mkdir()
+                record = dict(kind="lab", scenario="s1", profile=profile, filesystem=fs, tool="fetchloom",
                               quick=False, count=1, file_size=4, status="passed", wall_seconds=1)
-                (root / fs / "runs.jsonl").write_text(json.dumps(record))
-                (root / fs / "meta.json").write_text(json.dumps(dict(kind="lab", quick=False, filesystems={fs: fs})))
+                (root / chunk / "runs.jsonl").write_text(json.dumps(record))
+                case = dict(filesystem=fs, profile=profile, id="s1")
+                (root / chunk / "meta.json").write_text(json.dumps(dict(kind="lab", quick=False, cases=[case])))
             render.render(root, root / "report")
-            self.assertTrue((root / "report" / "docs" / "assets" / "bench" / "s1-lan-xfs.svg").exists())
-            (root / "xfs" / "meta.json").write_text(json.dumps(dict(kind="lab", quick=False, filesystems={"ext4": "ext4"})))
-            with self.assertRaisesRegex(ValueError, "overlap"):
+            for name in ("s1-lan-ext4", "s1-home-ext4", "s1-lan-xfs"):
+                self.assertTrue((root / "report" / "docs" / "assets" / "bench" / f"{name}.svg").exists())
+            page = (root / "report" / "docs" / "dev" / "performance" / "benchmarks.md").read_text()
+            self.assertEqual(page.count("- CPU:"), 1)
+            self.assertEqual(page.count("- recorded"), 3)
+            self.assertIn("xfs/lan/s1", page)
+            twice = dict(kind="lab", quick=False, cases=[dict(filesystem="ext4", profile="lan", id="s1")])
+            (root / "two" / "meta.json").write_text(json.dumps(twice))
+            with self.assertRaisesRegex(ValueError, "twice"):
                 render.render(root, root / "report")
         finally:
             shutil.rmtree(root)
