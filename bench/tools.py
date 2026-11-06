@@ -48,7 +48,9 @@ class Tool:
         env = lab.environment()
         env.update(HOME=str(workdir / "home"), TMPDIR=str(workdir / "scratch"), XDG_CACHE_HOME=str(workdir / "cache"),
                    FETCHLOOM_CACHE=str(workdir / "cache" / "fetchloom"),
-                   POOCH_CACHE=str(workdir / "cache" / "pooch"))
+                   POOCH_CACHE=str(workdir / "cache" / "pooch"),
+                   # dvc keeps its index under /var/tmp otherwise, outside the measured disk
+                   DVC_SITE_CACHE_DIR=str(workdir / "cache" / "dvc-site"))
         return env
 
     def prepare(self, scenario, workdir):
@@ -219,15 +221,16 @@ class Datalad(Tool):
                           timeout=lab.PREPARE_TIMEOUT)
 
     def second_project(self, scenario, workdir):
+        # a second project is a clone of the first, made before the clock starts as DVC's copy is
         (workdir / "project").rename(workdir / "first-project")
-        (workdir / "project").mkdir()
+        with (workdir / "prepare.log").open("a") as log:
+            lab.run_group(["datalad", "clone", workdir / "first-project", workdir / "project"],
+                          cwd=workdir, env=self.env(workdir), stdout=log, stderr=subprocess.STDOUT,
+                          timeout=lab.PREPARE_TIMEOUT)
 
     def command(self, scenario, workdir):
-        lines = []
-        if scenario["id"] == "s5":
-            lines.append(shell(["datalad", "clone", workdir / "first-project", workdir / "project"]))
-        lines += [shell(["cd", workdir / "project"]),
-                  "git config annex.security.allowed-ip-addresses 10.77.0.2", "datalad get -J 4 data"]
+        lines = [shell(["cd", workdir / "project"]),
+                 "git config annex.security.allowed-ip-addresses 10.77.0.2", "datalad get -J 4 data"]
         return script(workdir / "command.sh", lines)
 
 

@@ -552,3 +552,234 @@ fn an_interrupted_pipelined_download_resumes_with_the_right_digest() {
     assert_eq!(net.work.counts().resumes, 1);
     assert_eq!(asked.lock().unwrap().len(), 2);
 }
+
+/// a whole answer carrying `body` as it is.
+fn reply_bytes(body: &[u8]) -> Vec<u8> {
+    let mut answer = format!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    answer.extend_from_slice(body);
+    answer
+}
+
+fn md5(bytes: &[u8]) -> Md5 {
+    let mut hasher = crate::digest::Hasher::with_md5();
+    hasher.update(bytes);
+    hasher.finish().1.unwrap()
+}
+
+/// a lock may pair a SHA-256 with the MD5 of other bytes. its download checks only the SHA-256,
+/// so that MD5 must not come to stand for these bytes when a source states it for another file.
+#[test]
+fn an_md5_the_download_never_computed_stands_for_nothing() {
+    // both downloads ask the same link, so only the check on what the first computed keeps its
+    // stated MD5 from standing for the bytes it really served
+    let (url, asked) = serve(vec![
+        reply("200 OK", &[], "aaaa"),
+        reply("200 OK", &[], "bbbb"),
+    ]);
+    let link = url.join("a").unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let cache = Cache::open(folder.path().join("cache")).unwrap();
+    let mut pin = Fetch::new(link.clone());
+    pin.expect = Expect {
+        sha256: Some(crate::digest::sha256(b"aaaa")),
+        md5: Some(md5(b"bbbb")),
+        size: Some(4),
+    };
+    block_on(net(&url).download(&pin, &cache, &|_| Ok(()))).unwrap();
+    let mut list = Fetch::new(link);
+    list.expect = Expect {
+        md5: Some(md5(b"bbbb")),
+        size: Some(4),
+        ..Expect::default()
+    };
+    let fetched = block_on(net(&url).download(&list, &cache, &|_| Ok(()))).unwrap();
+    assert_eq!(fetched.digest, crate::digest::sha256(b"bbbb"));
+    assert_eq!(
+        asked.lock().unwrap().len(),
+        2,
+        "the listed file was asked for"
+    );
+}
+
+/// two blocks of other bytes with one MD5, the collision Xiaoyun Wang and Hongbo Yu published.
+const COLLIDING: [&str; 2] = [
+    "d131dd02c5e6eec4693d9a0698aff95c2fcab58712467eab4004583eb8fb7f8955ad340609f4b30283e488832571415a085125e8f7cdc99fd91dbdf280373c5bd8823e3156348f5bae6dacd436c919c6dd53e2b487da03fd02396306d248cda0e99f33420f577ee8ce54b67080a80d1ec69821bcb6a8839396f9652b6ff72a70",
+    "d131dd02c5e6eec4693d9a0698aff95c2fcab50712467eab4004583eb8fb7f8955ad340609f4b30283e4888325f1415a085125e8f7cdc99fd91dbd7280373c5bd8823e3156348f5bae6dacd436c919c6dd53e23487da03fd02396306d248cda0e99f33420f577ee8ce54b67080280d1ec69821bcb6a8839396f965ab6ff72a70",
+];
+
+#[test]
+fn an_md5_checked_for_one_link_proves_nothing_for_another() {
+    let [first, second] = COLLIDING.map(|hex| {
+        (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+            .collect::<Vec<u8>>()
+    });
+    assert_ne!(first, second);
+    assert_eq!(md5(&first), md5(&second));
+    let (one, _) = serve(vec![reply_bytes(&first)]);
+    let (other, asked) = serve(vec![reply_bytes(&second)]);
+    let folder = tempfile::tempdir().unwrap();
+    let cache = Cache::open(folder.path().join("cache")).unwrap();
+    let fetch = |url: &Url, bytes: &[u8]| {
+        let mut fetch = Fetch::new(url.join("file").unwrap());
+        fetch.expect.md5 = Some(md5(bytes));
+        fetch.expect.size = Some(bytes.len() as u64);
+        fetch
+    };
+    for (url, bytes) in [(&one, &first), (&other, &second)] {
+        let fetched = block_on(net(url).download(&fetch(url, bytes), &cache, &|_| Ok(()))).unwrap();
+        assert_eq!(fetched.digest, crate::digest::sha256(bytes));
+    }
+    assert_eq!(
+        asked.lock().unwrap().len(),
+        1,
+        "the other link sent its bytes"
+    );
+    let again = block_on(net(&one).download(&fetch(&one, &first), &cache, &|_| Ok(()))).unwrap();
+    assert_eq!(
+        again.origin,
+        Origin::Cache,
+        "the same link needs no download"
+    );
+    assert_eq!(again.digest, crate::digest::sha256(&first));
+}
+
+/// takes one answer for `url` into the cache, without trying again, and says why it failed. it
+/// runs on worker threads, as fetchloom does, so timers fire while a listener holds one thread.
+fn attempt_once(net: &Net, cache: &Cache, url: &Url, on: Listener<'_>) -> Result<(), String> {
+    let Claim::Owned(partial) = cache.claim(url.as_str()).unwrap() else {
+        panic!("nothing else holds the download");
+    };
+    let mut split = false;
+    let fetch = Fetch::new(url.clone());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    match runtime.block_on(net.attempt(url, &fetch, &partial, None, on, &mut split)) {
+        Ok(Answer::Stored { .. }) => Ok(()),
+        Ok(_) => Err("no file in the answer".to_owned()),
+        Err(Failure::Transient { reason, .. } | Failure::Limited { reason }) => Err(reason),
+        Err(Failure::Final(error)) => Err(error.message),
+    }
+}
+
+/// a stream held back by `FETCHLOOM_RATE` waits on this machine, not on the server. each small
+/// answer after the cap's burst waits longer than the idle deadline before its end is read.
+#[test]
+fn waiting_for_the_rate_cap_is_no_network_silence() {
+    let burst = vec![b'x'; 1024 * 1024];
+    let mut answers = vec![reply_bytes(&burst)];
+    answers.extend(std::iter::repeat_n(reply_bytes(&[b'y'; 2048]), 10));
+    let (url, _) = serve(answers);
+    let folder = tempfile::tempdir().unwrap();
+    let cache = Cache::open(folder.path().join("cache")).unwrap();
+    let rate = crate::net::Rate::read(&|_| Some("8K".into())).unwrap();
+    let mut net = net(&url).with_rate(rate);
+    net.idle = std::time::Duration::from_millis(100);
+    for index in 0..11 {
+        let url = url.join(&format!("f{index}")).unwrap();
+        assert_eq!(
+            attempt_once(&net, &cache, &url, &|_| Ok(())),
+            Ok(()),
+            "{index}"
+        );
+    }
+}
+
+/// a question to the person running fetchloom holds the stream until it is answered, longer than
+/// the idle deadline. the rest of the body comes just after the answer, so only a deadline that
+/// restarts after the question finds it in time.
+#[test]
+fn waiting_for_an_answer_is_no_network_silence() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    std::thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_nodelay(true);
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                head.push(byte[0]);
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\nda");
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            let _ = stream.write_all(b"ta");
+        }
+    });
+    let folder = tempfile::tempdir().unwrap();
+    let cache = Cache::open(folder.path().join("cache")).unwrap();
+    let mut net = net(&url);
+    net.idle = std::time::Duration::from_millis(400);
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let asking = |event: Event| {
+        if matches!(event, Event::Bytes(_))
+            && first.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+        }
+        Ok(())
+    };
+    for index in 0..3 {
+        first.store(true, std::sync::atomic::Ordering::Relaxed);
+        let url = url.join(&format!("f{index}")).unwrap();
+        assert_eq!(attempt_once(&net, &cache, &url, &asking), Ok(()), "{index}");
+    }
+}
+
+/// a pinned size bounds what a download takes, so a far larger answer never needs approval.
+#[test]
+fn an_answer_stating_another_length_than_the_pin_is_refused_unread() {
+    let body = "x".repeat(256 * 1024);
+    let (url, asked) = serve(vec![reply("200 OK", &[], &body)]);
+    let folder = tempfile::tempdir().unwrap();
+    let cache = Cache::open(folder.path().join("cache")).unwrap();
+    let mut fetch = Fetch::new(url.clone());
+    fetch.expect = Expect {
+        sha256: Some(crate::digest::sha256(b"data")),
+        size: Some(4),
+        ..Expect::default()
+    };
+    let net = net(&url);
+    let error = block_on(net.download(&fetch, &cache, &|_| Ok(()))).unwrap_err();
+    assert_eq!(error.kind, Kind::IntegrityMismatch);
+    assert_eq!(error.details, ["expected 4 bytes, got 262144"]);
+    assert_eq!(net.work.counts().bytes_down, 0);
+    assert_eq!(asked.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_body_of_unstated_length_stops_past_the_pinned_size() {
+    let chunk = format!("1000\r\n{}\r\n", "x".repeat(4096));
+    let chunks: String = std::iter::repeat_n(chunk, 64).collect();
+    let answer = format!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n{chunks}0\r\n\r\n"
+    );
+    let (url, _) = serve(vec![answer.into_bytes()]);
+    let folder = tempfile::tempdir().unwrap();
+    let cache = Cache::open(folder.path().join("cache")).unwrap();
+    let mut fetch = Fetch::new(url.clone());
+    fetch.expect = Expect {
+        sha256: Some(crate::digest::sha256(b"data")),
+        size: Some(4),
+        ..Expect::default()
+    };
+    let net = net(&url);
+    let error = block_on(net.download(&fetch, &cache, &|_| Ok(()))).unwrap_err();
+    assert_eq!(error.kind, Kind::IntegrityMismatch);
+    assert!(
+        net.work.counts().bytes_down < 64 * 4096,
+        "read {} bytes",
+        net.work.counts().bytes_down
+    );
+}

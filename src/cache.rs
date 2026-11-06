@@ -241,16 +241,22 @@ impl Cache {
         self.write_hint(&self.url_record_path(&record.url), &text)
     }
 
-    /// the object holding the bytes a source stated this MD5 for, when an earlier download
-    /// checked it.
-    pub(crate) fn stated_md5(&self, md5: &Md5) -> Option<(Sha256, u64)> {
-        let text = fs::read_to_string(self.stated_path(md5)).ok()?;
+    /// the object holding the bytes `url` served when an earlier download hashed them to this
+    /// MD5. another link stating the same MD5 may serve other bytes, since MD5 collides.
+    pub(crate) fn stated_md5(&self, md5: &Md5, url: &str) -> Option<(Sha256, u64)> {
+        let text = fs::read_to_string(self.stated_path(md5, url)).ok()?;
         let (digest, size) = text.trim().split_once(' ')?;
         Some((Sha256::from_hex(digest)?, size.parse().ok()?))
     }
 
-    pub(crate) fn save_stated_md5(&self, md5: &Md5, digest: &Sha256, size: u64) -> io::Result<()> {
-        let path = self.stated_path(md5);
+    pub(crate) fn save_stated_md5(
+        &self,
+        md5: &Md5,
+        url: &str,
+        digest: &Sha256,
+        size: u64,
+    ) -> io::Result<()> {
+        let path = self.stated_path(md5, url);
         real_folder(&self.root.join("stated").join("md5"), FolderUse::Cache)?;
         if let Some(parent) = path.parent() {
             real_folder(parent, FolderUse::Cache)?;
@@ -264,13 +270,14 @@ impl Cache {
             .join(format!("{}.json", digest::sha256(url.as_bytes()).hex()))
     }
 
-    fn stated_path(&self, md5: &Md5) -> PathBuf {
+    fn stated_path(&self, md5: &Md5, url: &str) -> PathBuf {
         let hex = md5.hex();
+        let link = digest::sha256(url.as_bytes());
         self.root
             .join("stated")
             .join("md5")
             .join(&hex[..2])
-            .join(&hex[2..])
+            .join(format!("{}-{link}", &hex[2..]))
     }
 
     /// replaces `path` in one step, so a reader sees the old file or the new one, never half of one.
@@ -367,11 +374,23 @@ impl Cache {
                 Existing::Keep => {}
                 Existing::Gone => return self.link_new(source, path, digest, size),
                 Existing::Changed => {
+                    // the mark doubts the object until the swap succeeds, so a failed repair never
+                    // makes the changed bytes look like the replacement
                     if found.is_ok() {
-                        self.mark_replaced(digest, source)?;
+                        self.mark_changed(digest)?;
                     }
+                    let written = fs::metadata(source).and_then(|metadata| metadata.modified());
                     match volume.replace(source, path) {
-                        Ok(()) => return Ok(true),
+                        Ok(()) => {
+                            // without the replacement's time the object stays in doubt and is
+                            // hashed when found, which costs time but trusts nothing changed
+                            if found.is_ok()
+                                && let Ok(written) = written
+                            {
+                                let _ = self.mark_replaced(digest, written);
+                            }
+                            return Ok(true);
+                        }
                         // another repair may have replaced the read-only destination while ours
                         // was being opened to clear its flag
                         Err(_)
@@ -715,7 +734,7 @@ pub(crate) mod tests {
             let other = Cache::open(cache.root().to_path_buf()).unwrap();
             for run in [&cache, &other] {
                 assert!(
-                    run.trusted(&stored.digest, Some(4), &run.changed())
+                    run.trusted(&stored.digest, Some(4), &run.doubts())
                         .unwrap()
                         .is_none()
                 );
@@ -758,7 +777,8 @@ pub(crate) mod tests {
                         .new
                 );
                 assert_eq!(fs::read(&object).unwrap(), b"good");
-                let marked = UNIX_EPOCH + Duration::from_nanos(cache.changed()[&stored.digest]);
+                let marked =
+                    UNIX_EPOCH + Duration::from_nanos(cache.changed_at(&stored.digest).unwrap());
                 assert!(marked < fs::metadata(&object).unwrap().modified().unwrap());
                 marked
             };
@@ -766,6 +786,44 @@ pub(crate) mod tests {
             let first = repair(UNIX_EPOCH + Duration::from_secs(1_700_000_000));
             let second = repair(UNIX_EPOCH + Duration::from_secs(1_700_000_010));
             assert!(second > first, "another corruption needs a fresh mark");
+        }
+    }
+
+    /// a project that last checked its hardlink just before the corruption was found must still
+    /// learn of it after a repair, while the repaired object itself stays out of doubt.
+    #[test]
+    fn a_repair_still_tells_projects_checked_before_it() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        for (dir, cache) in [cache(), fat()] {
+            let stored = store(&cache, b"good");
+            let object = cache.object_path(&stored.digest);
+            let checked = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let checked = u64::try_from(checked).unwrap();
+            rewrite(&object, b"evil");
+            seal(&object);
+            let source = dir.path().join("repair");
+            fs::write(&source, b"good").unwrap();
+            seal(&source);
+            assert!(
+                cache
+                    .link_object(&source, stored.digest, 4, None)
+                    .unwrap()
+                    .new
+            );
+            let found = cache.changed()[&stored.digest];
+            assert!(
+                may_follow(found, checked),
+                "the mark must date from the repair, not before it"
+            );
+            let metadata = fs::metadata(&object).unwrap();
+            assert!(!changed::doubted(
+                &metadata,
+                cache.changed_at(&stored.digest)
+            ));
         }
     }
 
@@ -872,6 +930,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_failed_repair_leaves_the_changed_object_in_doubt() {
+        let (_dir, cache) = cache();
+        let digest = store(&cache, b"good").digest;
+        let object = cache.object_path(&digest);
+        rewrite(&object, b"evil");
+        seal(&object);
+        assert!(!cache.verify(&digest).unwrap());
+        let held = hold(&object);
+        let mut again = cache.new_object().unwrap();
+        again.write_all(b"good").unwrap();
+        let published = again.seal(true).unwrap().publish(&cache);
+        drop(held);
+        // root on unix can replace the changed object despite its folder's permissions
+        if fs::read(&object).unwrap() == b"good" {
+            return;
+        }
+        assert!(published.is_err());
+        assert_eq!(cache.find(&digest, Some(4)), None);
+        assert!(matches!(
+            cache.trusted(&digest, Some(4), &cache.doubts()),
+            Ok(None)
+        ));
+    }
+
+    #[test]
     fn url_records_round_trip() {
         let (_dir, cache) = cache();
         let record = UrlRecord {
@@ -890,13 +973,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_stated_md5_finds_its_object() {
+    fn a_stated_md5_finds_its_object_for_its_link_alone() {
         let (_dir, cache) = cache();
         let stored = store(&cache, b"abc");
         let md5 = Md5::from_hex("900150983cd24fb0d6963f7d28e17f72").unwrap();
-        assert_eq!(cache.stated_md5(&md5), None);
-        cache.save_stated_md5(&md5, &stored.digest, 3).unwrap();
-        assert_eq!(cache.stated_md5(&md5), Some((stored.digest, 3)));
+        let url = "https://example.org/abc";
+        assert_eq!(cache.stated_md5(&md5, url), None);
+        cache.save_stated_md5(&md5, url, &stored.digest, 3).unwrap();
+        assert_eq!(cache.stated_md5(&md5, url), Some((stored.digest, 3)));
+        assert_eq!(cache.stated_md5(&md5, "https://example.org/other"), None);
     }
 
     #[test]

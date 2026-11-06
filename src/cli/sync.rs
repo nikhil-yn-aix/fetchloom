@@ -248,7 +248,7 @@ impl<'a> Loop<'a> {
         jobs.retain(|job| seen.insert(job.label.clone()));
         let mut seen = BTreeSet::new();
         unpack.retain(|label| seen.insert(label.clone()));
-        jobs.retain(|job| !in_cache(&self.cache, &job.fetch.expect));
+        jobs.retain(|job| !in_cache(&self.cache, &job.fetch));
         self.refuse_offline(&jobs)?;
         let mut preview = placing.preview();
         preview.changes.download = jobs
@@ -353,9 +353,9 @@ impl<'a> Loop<'a> {
         self.refuse_offline(&jobs)?;
         let size: u64 = jobs
             .iter()
-            .filter(|job| !in_cache(&self.cache, &job.fetch.expect))
+            .filter(|job| !in_cache(&self.cache, &job.fetch))
             .filter_map(|job| job.fetch.expect.size)
-            .sum();
+            .fold(0, u64::saturating_add);
         super::confirm(
             &self.context.output,
             self.context.yes,
@@ -392,16 +392,16 @@ impl<'a> Loop<'a> {
         }
         let missing: Vec<&str> = jobs
             .iter()
-            .filter(|job| !in_cache(&self.cache, &job.fetch.expect))
+            .filter(|job| !in_cache(&self.cache, &job.fetch))
             .map(|job| job.label.as_str())
             .collect();
         if missing.is_empty() {
             return Ok(());
         }
         // a new link has no fingerprint yet, so the cache cannot be asked for it
-        let unknown = jobs.iter().any(|job| {
-            job.fetch.expect.sha256.is_none() && !in_cache(&self.cache, &job.fetch.expect)
-        });
+        let unknown = jobs
+            .iter()
+            .any(|job| job.fetch.expect.sha256.is_none() && !in_cache(&self.cache, &job.fetch));
         if unknown {
             let mut error = Error::new(
                 Kind::OfflineMissing,
@@ -546,7 +546,7 @@ fn job(lock: &Lock, dataset: &str, file: &LockedFile) -> Result<Job, Error> {
         // `fetchloom lock` keeps a dataset whose entry did not change, link and all
         .help(format!("restore data.lock from git, or run `fetchloom lock --upgrade {dataset}`, which resolves it again and may pin newer data"))
     })?;
-    let pinned = lock.datasets.iter().find(|locked| locked.name == dataset);
+    let pinned = lock.get(dataset);
 
     Ok(Job {
         fetch: Fetch {
@@ -569,12 +569,18 @@ fn job(lock: &Lock, dataset: &str, file: &LockedFile) -> Result<Job, Error> {
     })
 }
 
-fn in_cache(cache: &Cache, expect: &Expect) -> bool {
+fn in_cache(cache: &Cache, fetch: &Fetch) -> bool {
+    let expect = &fetch.expect;
     match (expect.sha256, expect.md5) {
         (Some(digest), _) => cache.find(&digest, expect.size).is_some(),
-        (None, Some(md5)) => cache
-            .stated_md5(&md5)
-            .is_some_and(|(digest, size)| cache.find(&digest, Some(size)).is_some()),
+        (None, Some(md5)) => {
+            cache
+                .stated_md5(&md5, fetch.url.as_str())
+                .is_some_and(|(digest, size)| {
+                    expect.size.is_none_or(|expected| expected == size)
+                        && cache.find(&digest, Some(size)).is_some()
+                })
+        }
         (None, None) => false,
     }
 }
@@ -638,7 +644,10 @@ pub(super) fn tell_resolved(output: &Output, listing: &Listing) {
             .map(|title| output.clip(title, TITLE)),
     );
     facts.push(units::count(listing.files.len() as u64, "file", "files"));
-    let size: Option<u64> = listing.files.iter().map(|file| file.size).sum();
+    let size = listing
+        .files
+        .iter()
+        .try_fold(0, |total: u64, file| Some(total.saturating_add(file.size?)));
     facts.extend(
         size.filter(|_| listing.unavailable.is_empty())
             .map(units::size),
@@ -817,30 +826,55 @@ mod tests {
         let cache = Cache::open(dir.path().join("cache")).unwrap();
         let stored = store(&cache, b"data");
         let md5 = Md5::from_hex("8d777f385d3dfec8815d20f7496026dc").unwrap();
-        assert!(!in_cache(&cache, &Expect::default()));
+        let url = Url::parse("https://example.org/data.csv").unwrap();
+        let fetch = |expect| Fetch {
+            expect,
+            ..Fetch::new(url.clone())
+        };
+        assert!(!in_cache(&cache, &fetch(Expect::default())));
         let sha = Expect {
             sha256: Some(stored.digest),
             size: Some(4),
             ..Expect::default()
         };
-        assert!(in_cache(&cache, &sha));
+        assert!(in_cache(&cache, &fetch(sha)));
         assert!(!in_cache(
             &cache,
-            &Expect {
+            &fetch(Expect {
                 size: Some(5),
                 ..sha
-            }
+            })
         ));
-        let md5_only = Expect {
+        let md5_only = fetch(Expect {
             md5: Some(md5),
             ..Expect::default()
-        };
+        });
         assert!(!in_cache(&cache, &md5_only));
-        cache.save_stated_md5(&md5, &stored.digest, 4).unwrap();
+        cache
+            .save_stated_md5(&md5, url.as_str(), &stored.digest, 4)
+            .unwrap();
         assert!(in_cache(&cache, &md5_only));
+        assert!(
+            !in_cache(
+                &cache,
+                &fetch(Expect {
+                    size: Some(1 << 30),
+                    ..md5_only.expect
+                })
+            ),
+            "a hint for other bytes than the listed size is not those bytes"
+        );
+        let elsewhere = Fetch {
+            expect: md5_only.expect,
+            ..Fetch::new(Url::parse("https://example.org/other.csv").unwrap())
+        };
+        assert!(
+            !in_cache(&cache, &elsewhere),
+            "another link may serve other bytes"
+        );
         cache.drop_object(&stored.digest).unwrap();
         assert!(!in_cache(&cache, &md5_only));
-        assert!(!in_cache(&cache, &sha));
+        assert!(!in_cache(&cache, &fetch(sha)));
     }
 
     #[test]

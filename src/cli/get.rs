@@ -788,7 +788,10 @@ fn approve(context: &Context, cache: &Cache, jobs: &[Job]) -> Result<(), Error> 
         .iter()
         .filter(|job| job.fetch.cached(cache).is_none())
         .collect();
-    let size: u64 = missing.iter().filter_map(|job| job.fetch.expect.size).sum();
+    let size = missing
+        .iter()
+        .filter_map(|job| job.fetch.expect.size)
+        .fold(0, u64::saturating_add);
     super::confirm(
         &context.output,
         context.yes,
@@ -848,7 +851,10 @@ fn known(
     if let Some(digest) = remote.sha256 {
         return Some((digest, remote.size));
     }
-    if let Some((digest, size)) = remote.md5.and_then(|md5| cache.stated_md5(&md5)) {
+    if let Some((digest, size)) = remote
+        .md5
+        .and_then(|md5| cache.stated_md5(&md5, remote.url.as_str()))
+    {
         return Some((digest, Some(size)));
     }
     record.map(|record| (record.sha256, Some(record.size)))
@@ -857,7 +863,7 @@ fn known(
 /// hashes the cached objects in doubt that this run would take for `files`, and those an archive
 /// among them unpacked to, before anything downloads, so changed bytes are marked for replacement.
 fn vet(cache: &Cache, files: &[Remote], names: &[String], extract: bool) -> Result<(), Error> {
-    let marks = cache.changed();
+    let marks = cache.doubts();
     for (remote, name) in files.iter().zip(names) {
         let record = cache.url_record(remote.url.as_str());
         let Some((digest, size)) = known(cache, remote, record.as_ref()) else {
