@@ -32,6 +32,7 @@ fetchloom puts the exact files a project needs into `data/`, pinned by SHA-256 i
 - plain words given to `add` or `get` are a search. without a terminal fetchloom does not guess: it exits 10 with `reference.ambiguous` and lists `result.candidates`. pick one and run again with its `reference`.
 - a download over 1 GiB stops with exit 1 and `unconfirmed`. ask the user before adding `--yes`; it approves the size, never a choice of dataset.
 - never put a token in data.toml, code or a command you show. fetchloom reads keys the source's own tools saved; if none exists, ask the user to run `fetchloom auth login <source>` in their terminal.
+- `get` checks every target in an output folder before removing earlier versions; a later conflict leaves earlier files in place.
 - `sync` keeps files a person edited and says so. `sync --force` replaces them; use it only with the user's agreement.
 - to show the user what `add`, `remove`, `sync` or `cache gc` would change before it does, add `--dry-run`. it writes nothing and downloads no dataset files, though checking a kaggle competition's rules reads its smallest file, 4 MiB at most, and keeps none of it; `result.changes` lists the paths.
 
@@ -48,7 +49,7 @@ fetchloom puts the exact files a project needs into `data/`, pinned by SHA-256 i
 | 30 | `integrity.mismatch` | from `add`, `sync` or `get`: the source changed its bytes; tell the user, do not force. from `cache verify`: a file in the cache was edited, often through a project's `data/`; `fetchloom sync --force` puts the pinned bytes back, so ask the user first |
 | 40 | `auth.required` | ask the user to sign in in their own terminal with the command in `help`, or to accept terms at the page in `help` |
 | 50 | `local.*`, `project.invalid` | a local I/O or resource failure, file conflict, or broken data.toml; report the cause |
-| 130 | `interrupted` | the run was stopped; run it again |
+| 130 | `interrupted` | the run was stopped; completed placements stay, unfinished copies are discarded; run it again |
 
 `cache gc` failures retain successful counts and `result.not_removed`; `cache verify` uses `result.unreadable`. these entries contain `path`, `kind`, `os_code` and `message`. use the original cause before suggesting permission changes. unreadable cache change marks stop sync and get: repair storage or access, verify and retry; never delete the marks to bypass the refusal.
 

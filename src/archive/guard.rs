@@ -17,11 +17,20 @@ const RATIO_FLOOR: u64 = 4 << 20;
 #[derive(Default)]
 pub(super) struct Meter {
     compressed: Cell<u64>,
+    ceiling: Cell<Option<u64>>,
 }
 
 impl Meter {
+    /// seeks may reread compressed bytes, but cannot make the physical archive larger.
+    pub(super) fn cap_at(&self, bytes: u64) {
+        self.ceiling.set(Some(bytes));
+        self.compressed.set(self.compressed.get().min(bytes));
+    }
+
     pub(super) fn count(&self, read: usize) {
-        self.compressed.set(self.compressed.get() + read as u64);
+        let total = self.compressed.get().saturating_add(read as u64);
+        self.compressed
+            .set(total.min(self.ceiling.get().unwrap_or(u64::MAX)));
     }
 }
 
@@ -62,7 +71,11 @@ impl<'a> Guard<'a> {
     pub(super) fn entry(&mut self) -> Result<(), Error> {
         self.check_stopped()?;
         self.entries += 1;
-        if self.entries > self.limits.members {
+        self.check_entries(self.entries)
+    }
+
+    pub(super) fn check_entries(&self, entries: u64) -> Result<(), Error> {
+        if entries > self.limits.members {
             return Err(refused(format!(
                 "the archive holds more than {}, the most fetchloom unpacks from one archive",
                 units::count(self.limits.members, "entry", "entries")
@@ -159,6 +172,73 @@ mod tests {
         let mut buffer = [0; 1024];
         guard.copy("x", &mut &bytes[..], &mut out, &mut buffer)?;
         Ok(out)
+    }
+
+    #[test]
+    fn the_byte_limit_allows_the_exact_total_across_members() {
+        let limits = Limits {
+            bytes: 10,
+            ..Limits::default()
+        };
+        guarded(limits, |guard, _| {
+            assert_eq!(copy(guard, b"123456").unwrap(), b"123456");
+            assert_eq!(copy(guard, b"7890").unwrap(), b"7890");
+            assert_eq!(copy(guard, b"x").unwrap_err().kind, Kind::SourceInvalid);
+        });
+    }
+
+    #[test]
+    fn the_ratio_limit_allows_the_exact_ratio_then_refuses_more() {
+        let limits = Limits {
+            ratio: 2,
+            ..Limits::default()
+        };
+        guarded(limits, |guard, meter| {
+            meter.count(2 << 20);
+            let bytes = vec![0; 4 << 20];
+            assert_eq!(copy(guard, &bytes).unwrap(), bytes);
+            assert_eq!(copy(guard, b"x").unwrap_err().kind, Kind::SourceInvalid);
+        });
+    }
+
+    #[test]
+    fn an_interrupted_member_read_resumes_without_losing_bytes() {
+        struct Interrupted {
+            inner: io::Cursor<&'static [u8]>,
+            interrupted: bool,
+        }
+        impl Read for Interrupted {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if self.inner.position() == 2 && !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.inner.read(buffer)
+            }
+        }
+        guarded(Limits::default(), |guard, meter| {
+            meter.count(4);
+            let mut reader = Interrupted {
+                inner: io::Cursor::new(b"good"),
+                interrupted: false,
+            };
+            let mut bytes = Vec::new();
+            guard
+                .copy("x", &mut reader, &mut bytes, &mut [0; 2])
+                .unwrap();
+            assert!(reader.interrupted);
+            assert_eq!(bytes, b"good");
+        });
+    }
+
+    #[test]
+    fn a_seekable_meter_never_exceeds_its_file() {
+        let meter = Meter::default();
+        meter.count(5);
+        meter.cap_at(3);
+        assert_eq!(meter.compressed.get(), 3);
+        meter.count(usize::MAX);
+        assert_eq!(meter.compressed.get(), 3);
     }
 
     #[test]

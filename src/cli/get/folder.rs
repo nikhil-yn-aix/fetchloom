@@ -11,6 +11,7 @@ use crate::digest::Sha256;
 use crate::error::{Error, Kind};
 use crate::place::{Method, Order, Placer, Unlinked};
 use crate::plan::Target;
+use crate::project::state::Look;
 use crate::units;
 use crate::work::Work;
 
@@ -86,22 +87,49 @@ pub(super) fn put_all(
     cache: &Cache,
     folder: &Path,
     targets: &[Target],
+    named: bool,
 ) -> Result<Vec<Outcome>, Error> {
-    // an archive that holds nothing still leaves the folder get answers with
-    fs::create_dir_all(folder).map_err(|err| local(folder, &err))?;
-    let mut placer = Placer::in_named_folder(folder)
-        .with_experiments(cache.experiments().clone())
-        .with_threads(context.threads);
+    context.stop.check()?;
+    let mut placer = if named {
+        Placer::in_named_folder(folder)
+    } else {
+        Placer::new(folder)
+    }
+    .with_experiments(cache.experiments().clone())
+    .with_threads(context.threads)
+    .with_stop(std::sync::Arc::clone(&context.stop));
+    // an empty archive still leaves the output folder, bound before later path changes.
+    placer
+        .check_folders(&folder.join(".fetchloom-root"), true)
+        .map_err(|error| local(folder, &error))?;
     let mut outcomes = Vec::with_capacity(targets.len());
     let mut orders = Vec::new();
     for (index, target) in targets.iter().enumerate() {
+        context.stop.check()?;
         let destination = folder.join(&target.path);
-        match clear(cache, &mut placer, target, &destination)? {
-            Cleared::AlreadyThere => outcomes.push(Outcome::AlreadyThere),
-            Cleared::Free { object, replaced } => {
+        match inspect(cache, &mut placer, target, &destination)? {
+            Checked::AlreadyThere => outcomes.push(Outcome::AlreadyThere),
+            Checked::Place { object, before } => {
                 // told once placed below
                 outcomes.push(Outcome::AlreadyThere);
-                orders.push((index, object, destination, replaced));
+                orders.push((index, object, destination, before));
+            }
+        }
+    }
+    for (_, _, destination, before) in &orders {
+        context.stop.check()?;
+        if let Some(before) = before {
+            match fs::symlink_metadata(destination) {
+                Ok(metadata)
+                    if crate::volume::is_plain(&metadata) && Look::of(&metadata) == *before =>
+                {
+                    placer
+                        .remove(destination, false, None)
+                        .map_err(|error| local(destination, &error))?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(local(destination, &error)),
+                Ok(_) => return Err(occupied(destination)),
             }
         }
     }
@@ -115,19 +143,30 @@ pub(super) fn put_all(
         },
         |_| (),
     );
-    for ((index, _, destination, replaced), result) in orders.iter().zip(results) {
-        let (method, ()) = result.map_err(|err| local(destination, &err))?;
+    let mut failure = None;
+    for ((index, _, destination, before), result) in orders.iter().zip(results) {
+        let (method, ()) = match result {
+            Ok(done) => done,
+            Err(err) => {
+                failure.get_or_insert_with(|| local(destination, &err));
+                continue;
+            }
+        };
         let counter = match method {
             Method::Reflink => &context.work.reflinks,
             Method::Hardlink => &context.work.hardlinks,
             Method::Copy => &context.work.copies,
         };
         Work::add(counter, 1);
-        outcomes[*index] = if *replaced {
+        outcomes[*index] = if before.is_some() {
             Outcome::Replaced(method)
         } else {
             Outcome::Placed(method)
         };
+    }
+    context.stop.check()?;
+    if let Some(error) = failure {
+        return Err(error);
     }
     placer
         .flush_copies()
@@ -136,46 +175,43 @@ pub(super) fn put_all(
     Ok(outcomes)
 }
 
-/// whether a target's place is free for it, once what holds it is gone.
-enum Cleared {
+/// a read-only decision made before any destination is removed.
+enum Checked {
     AlreadyThere,
-    /// free for `object`, the cached bytes, after removing an earlier version when `replaced`.
-    Free {
+    Place {
         object: PathBuf,
-        replaced: bool,
+        before: Option<Look>,
     },
 }
 
-/// keeps a file that already holds the target's bytes, and removes an earlier version the cache
-/// still holds, so the target can be placed.
-fn clear(
+fn inspect(
     cache: &Cache,
     placer: &mut Placer,
     target: &Target,
     destination: &Path,
-) -> Result<Cleared, Error> {
-    let object = cache.find(&target.sha256, Some(target.size));
-    let mut replaced = false;
-    if fs::symlink_metadata(destination).is_ok() {
-        if holds(destination, object.as_deref(), target)? {
-            return Ok(Cleared::AlreadyThere);
-        }
-        if !replaceable(destination, cache)? {
-            return Err(Error::new(
-                Kind::LocalNotEmpty,
-                format!(
-                    "{} already exists with other contents",
-                    destination.display()
-                ),
-            )
-            .help("move it away to fetch this file, or choose another folder with -o"));
-        }
-        // get keeps no record of how it placed a file, so only the volume says how to remove it
-        placer
-            .remove(destination, false, None)
-            .map_err(|err| local(destination, &err))?;
-        replaced = true;
+) -> Result<Checked, Error> {
+    if let Err(error) = placer.check_folders(destination, false)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        return Err(local(destination, &error));
     }
+    let object = cache.find(&target.sha256, Some(target.size));
+    let before = match fs::symlink_metadata(destination) {
+        Ok(metadata) => {
+            if !crate::volume::is_plain(&metadata) {
+                return Err(occupied(destination));
+            }
+            if holds(destination, object.as_deref(), target)? {
+                return Ok(Checked::AlreadyThere);
+            }
+            if !replaceable(destination, cache)? {
+                return Err(occupied(destination));
+            }
+            Some(Look::of(&metadata))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(local(destination, &error)),
+    };
     let object = object.ok_or_else(|| {
         Error::new(
             Kind::LocalIo,
@@ -183,7 +219,18 @@ fn clear(
         )
         .help("run the same command again to download it")
     })?;
-    Ok(Cleared::Free { object, replaced })
+    Ok(Checked::Place { object, before })
+}
+
+fn occupied(destination: &Path) -> Error {
+    Error::new(
+        Kind::LocalNotEmpty,
+        format!(
+            "{} already exists with other contents",
+            destination.display()
+        ),
+    )
+    .help("move it away to fetch this file, or choose another folder with -o")
 }
 
 /// whether the file at `path` already holds the target's bytes. a hardlink is the cached
@@ -412,7 +459,7 @@ mod tests {
         };
         let context = Context::new(Output::new(style, Level::Quiet, false, false));
 
-        let outcomes = put_all(&context, &cache, &folder, &targets).unwrap();
+        let outcomes = put_all(&context, &cache, &folder, &targets, true).unwrap();
 
         assert!(matches!(
             outcomes.as_slice(),
@@ -437,6 +484,58 @@ mod tests {
     }
 
     #[test]
+    fn preflight_preserves_old_files_when_a_later_object_is_missing() {
+        use crate::cache::tests::store;
+        use crate::output::{Level, Output, Style};
+        use crate::project::lock::LockedFile;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("cache")).unwrap();
+        store(&cache, b"old");
+        let first = store(&cache, b"new");
+        let folder = dir.path().join("got");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("a"), b"old").unwrap();
+        let locked: Vec<_> = [("a", first.digest), ("b", crate::digest::sha256(b"lost"))]
+            .into_iter()
+            .map(|(path, sha256)| LockedFile {
+                path: path.into(),
+                sha256,
+                size: if path == "a" { 3 } else { 4 },
+                md5: None,
+                url: format!("https://example.org/{path}"),
+                unpacks_to: None,
+            })
+            .collect();
+        let targets: Vec<_> = locked
+            .iter()
+            .map(|file| Target {
+                dataset: "got",
+                path: file.path.clone(),
+                sha256: file.sha256,
+                size: file.size,
+                copy: false,
+                locked: file,
+            })
+            .collect();
+        let context = Context::new(Output::new(
+            Style {
+                color: false,
+                unicode: false,
+                interactive: false,
+                watched: false,
+                links: false,
+            },
+            Level::Quiet,
+            false,
+            false,
+        ));
+        let result = put_all(&context, &cache, &folder, &targets, true);
+        assert!(matches!(result, Err(error) if error.kind == Kind::LocalIo));
+        assert_eq!(fs::read(folder.join("a")).unwrap(), b"old");
+        assert!(!folder.join("b").exists());
+    }
+
+    #[test]
     fn a_write_the_disk_refuses_says_what_to_do() {
         let full = local(
             Path::new("iris/iris.csv"),
@@ -446,5 +545,97 @@ mod tests {
             full.help.as_deref(),
             Some("free some space on that disk, then run the command again")
         );
+    }
+
+    #[test]
+    fn a_stop_asked_before_placement_places_no_files() {
+        use crate::cache::tests::store;
+        use crate::output::{Level, Output, Style};
+        use crate::project::lock::LockedFile;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("cache")).unwrap();
+        let stored = store(&cache, b"pinned");
+        let locked = LockedFile {
+            path: "file".to_owned(),
+            size: 6,
+            sha256: stored.digest,
+            md5: None,
+            url: "https://example.org/file".to_owned(),
+            unpacks_to: None,
+        };
+        let targets: Vec<_> = (0..512)
+            .map(|index| Target {
+                dataset: "set",
+                path: format!("{index}.csv"),
+                sha256: stored.digest,
+                size: 6,
+                copy: false,
+                locked: &locked,
+            })
+            .collect();
+        let context = Context::new(Output::new(
+            Style {
+                color: false,
+                unicode: false,
+                interactive: false,
+                watched: false,
+                links: false,
+            },
+            Level::Quiet,
+            false,
+            false,
+        ));
+        context.stop.ask();
+        let result = put_all(&context, &cache, &dir.path().join("got"), &targets, true);
+        let counts = context.work.counts();
+        assert_eq!(counts.hardlinks + counts.reflinks + counts.copies, 0);
+        assert!(matches!(result, Err(error) if error.kind == Kind::Interrupted));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn generated_roots_cannot_follow_a_link_at_placement_time() {
+        use crate::output::{Level, Output, Style};
+        use crate::project::lock::LockedFile;
+        for named in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Cache::open(dir.path().join("cache")).unwrap();
+            let stored = crate::cache::tests::store(&cache, b"pinned");
+            let outside = dir.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            let folder = dir.path().join("result");
+            std::os::unix::fs::symlink(&outside, &folder).unwrap();
+            let locked = LockedFile {
+                path: "file".into(),
+                size: stored.size,
+                sha256: stored.digest,
+                md5: None,
+                url: "https://example.org/file".into(),
+                unpacks_to: None,
+            };
+            let targets = [Target {
+                dataset: "set",
+                path: "file".into(),
+                size: stored.size,
+                sha256: stored.digest,
+                copy: false,
+                locked: &locked,
+            }];
+            let context = Context::new(Output::new(
+                Style {
+                    color: false,
+                    unicode: false,
+                    interactive: false,
+                    watched: false,
+                    links: false,
+                },
+                Level::Quiet,
+                false,
+                false,
+            ));
+            let result = put_all(&context, &cache, &folder, &targets, named);
+            assert_eq!(result.is_ok(), named);
+            assert_eq!(outside.join("file").exists(), named);
+        }
     }
 }

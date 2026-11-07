@@ -25,7 +25,7 @@ archive readers own format decoding; a shared guard owns name, entry and expansi
 
 `by_name` selects zip and tar names, including supported compressed tar endings. `.npz` and `.xlsx` stay whole even though they are zip containers. `detect` then inspects bytes; a misleading extension cannot force a decoder. `7z` and `rar` are recognized as unsupported and left packed.
 
-zip checks its central directory before reading members. tar reads sequentially, including gzip, xz, zstd and bzip2 decoding. both pass names and member bodies through the same guard.
+zip first bounds central-directory entry counts, raw path lengths and 256 MiB of directory/ZIP64 metadata work before the decoder collects entries. a separate footer scan reads at most 65,558 bytes. wrapper probes use the same preflight with a one-entry ceiling. zip then checks decoded names and entry kinds before reading members. tar reads sequentially, including gzip, xz, zstd and bzip2 decoding. both pass names and member bodies through the same guard.
 
 ### validate before publication
 
@@ -41,6 +41,8 @@ flowchart LR
     flush --> publish["publish objects and record tree"]
 ```
 
+the off-by-default `FETCHLOOM_EXP_ARCH_STAGE_SHARDS` experiment spreads staging files over that many subfolders, capped at 256. the staging lock still covers the whole archive. cleanup recognizes sharded staging even when a later run disables the switch, and lockless age checks include the files inside shards.
+
 members up to 1 MiB travel to writers in memory; larger ones spill to disk while the reader streams them. each archive uses up to eight writer threads, no more than the logical CPU count. queues are bounded; the retained member tree still grows with file count.
 
 on linux 5.8 and later, `Cache::batch` can flush the cache filesystem once with `syncfs` before any member publishes. on macos each member gets a plain `fsync` as it is sealed, which hands its bytes to the drive, and the batch then issues one `F_FULLFSYNC`, which empties the drive's cache for all of them, instead of a full flush per member. a drive that refuses `F_FULLFSYNC` keeps the per-member `fsync`. windows flushes each member. a thread cap shares the budget between archive readers and writers; a reader with no writer budget stores and publishes its own members.
@@ -51,7 +53,7 @@ on linux 5.8 and later, `Cache::batch` can flush the cache filesystem once with 
 |---|---|
 | 1,000,000 entries | files and folders exposed by the decoder |
 | 1 TiB unpacked | actual member bytes across one archive |
-| 200:1 expansion | output, plus tar data read only to be skipped (folder contents, pax global headers, padding), against compressed bytes read, after 4 MiB |
+| 200:1 expansion | output, plus tar data read only to be skipped (folder contents, pax global headers, padding), against compressed bytes read, after 4 MiB; zip rereads cannot raise the denominator past the physical archive size |
 | 16 MiB tar metadata per member | headers, long names and pax records outside the member body |
 | 256 MiB xz decoder memory | what an xz header asks for, checked before decoding |
 | 128 MiB zstd window | what a zstd frame header asks for; frames past it, as `zstd --long=28` and above write them, are still detected as archives and refused |
@@ -66,17 +68,17 @@ native filesystem errors while reading cached archives remain `local.io`, with t
 
 ### tree identity and recovery
 
-members are sorted by path and hashed as a tree of names, sizes and digests. `data.lock` pins the tree hash while the cache stores the full member list. `unpack_cached` records a tree only when it matches the expected tree or no tree was pinned yet.
+members are sorted by path and hashed as a tree of names, sizes and digests. get carries the checked members into placement planning: a reused archive record is read and parsed once in that phase, and newly decoded members need no record reread. the record hash and members come from the same bytes. sync reuses its validated plan through placement. `data.lock` pins the tree hash while the cache stores the full member list. `unpack_cached` records a tree only when it matches the expected tree or no tree was pinned yet.
 
-when a locked tree differs, the sync layer first checks whether the packed object itself was damaged. damaged bytes are marked and fetched again. an intact archive that produces another tree fails rather than silently changing the pin. packed objects can be dropped only when current and registered locks no longer require them.
+when a locked tree differs, or decoding fails with an archive error, the sync layer checks whether the packed object itself was damaged. damaged bytes are marked and fetched again. an intact archive that produces another tree fails rather than silently changing the pin. an intact damaged archive keeps its original source error; repair is attempted only when the cached bytes changed. packed objects can be dropped only when current and registered locks no longer require them. successful syncs also consider archives whose cached member records were reused from an earlier failed operation.
 
 ## invariants and traps
 
 - no member publishes until every entry and limit check passes. publication IO failure can still leave already published complete members for reuse or gc.
 - a refused archive may leave its downloaded packed object in the cache.
-- staging cleanup must respect held locks. age alone cannot identify a live writer when locking works.
+- staging cleanup must respect held locks. age alone cannot identify a live writer when locking works. staging folders, lock-file changes, member creation and cleanup use the placement parent resolver under the cache root. a link swapped in for a staging parent cannot redirect those mutations. publication rechecks the member parent before delegating to the cache's object policy; that path-based cache policy remains a separate concurrency boundary. dry-run sweeps still record proposed removals without deleting files.
 - decoder opens still use archive paths after cache lookup. do not extend the cache's no-follow hashing guarantee into a claim of protection against all concurrent path swaps.
-- member-byte limits count actual output, not sizes declared by an untrusted header.
+- member-byte limits count actual output, not sizes declared by an untrusted header. exact byte and ratio ceilings are accepted; the next byte is refused. an interrupted member read is retried without counting or losing bytes, and every decoder counts compressed input through the guard's own meter.
 
 ## tests
 

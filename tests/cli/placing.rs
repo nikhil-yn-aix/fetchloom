@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::support::{Part, Result, Sandbox, Server, delete, edit, file, reply, text, wait_until};
+use crate::support::{Part, Result, Sandbox, Server, delete, edit, file, reply, text};
 
 const V1: &[u8] = b"sepal_length,species\n5.1,setosa\n";
 const V2: &[u8] = b"sepal_length,species\n9.9,new\n";
@@ -493,6 +493,10 @@ fn files_edited_while_a_download_runs_are_kept() -> Result {
         b"",
     );
     let (release, held) = std::sync::mpsc::channel();
+    let (requested, arrived) = std::sync::mpsc::channel();
+    slow.push(Part::Action(Box::new(move || {
+        let _ = requested.send(());
+    })));
     slow.push(Part::Wait(held));
     slow.push(Part::Bytes(V2.to_vec()));
     let iris = Server::start(
@@ -521,7 +525,7 @@ fn files_edited_while_a_download_runs_are_kept() -> Result {
         .env("FETCHLOOM_CACHE", sandbox.folder("empty-cache")?)
         .stderr(Stdio::piped())
         .spawn()?;
-    wait_until("the download request", || Ok(iris.requests().len() >= 3))?;
+    arrived.recv()?;
     let outdated = sandbox.work().join("data").join("iris").join("iris.csv");
     let unneeded = sandbox.work().join("data").join("cows").join("cows.csv");
     edit(&outdated, b"my notes on iris\n")?;
@@ -1577,5 +1581,33 @@ fn a_new_project_reseals_an_object_made_writable_through_a_link() -> Result {
             .readonly()
     );
     assert_eq!(server.requests().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_later_get_conflict_preserves_earlier_files() -> Result {
+    use std::io::Write as _;
+    let sandbox = Sandbox::new()?;
+    let original = Server::start("/a.csv", vec![crate::support::file(b"old-a", "\"old\"")])?;
+    let fetched = sandbox.run(&["get", &original.url, "-o", "out"])?;
+    assert!(fetched.status.success(), "{}", text(&fetched.stderr)?);
+    fs::write(sandbox.work().join("out/b.csv"), b"foreign")?;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, bytes) in [("a.csv", b"new-a"), ("b.csv", b"new-b")] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())?;
+        zip.write_all(bytes)?;
+    }
+    let bytes = zip.finish()?.into_inner();
+    let archive = Server::start("/files.zip", vec![crate::support::file(&bytes, "\"new\"")])?;
+    let output = sandbox.run(&["get", &archive.url, "-o", "out", "--json"])?;
+    assert_eq!(output.status.code(), Some(50), "{}", text(&output.stderr)?);
+    let document = crate::support::json(&output)?;
+    assert_eq!(document["errors"][0]["kind"], "local.not_empty");
+    assert_eq!(fs::read(sandbox.work().join("out/b.csv"))?, b"foreign");
+    assert_eq!(
+        fs::read(sandbox.work().join("out/a.csv")).ok().as_deref(),
+        Some(b"old-a".as_slice()),
+        "{document}"
+    );
     Ok(())
 }

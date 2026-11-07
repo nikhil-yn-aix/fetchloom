@@ -24,7 +24,7 @@ fn cache(read_only: bool) -> (TempDir, PathBuf) {
 fn experiments_default_to_empty_in_placer_constructors() {
     let folder = TempDir::new().unwrap();
     for placer in [
-        Placer::new(folder.path(), folder.path()),
+        Placer::new(folder.path()),
         Placer::in_named_folder(folder.path()),
         Placer::starting_at(folder.path().to_path_buf(), Method::Copy, None),
     ] {
@@ -35,8 +35,8 @@ fn experiments_default_to_empty_in_placer_constructors() {
 #[test]
 fn experiments_round_trip_through_a_placer() {
     let folder = TempDir::new().unwrap();
-    let placer = Placer::new(folder.path(), folder.path())
-        .with_experiments(Experiments::default().with("DEMO", " 7 "));
+    let placer =
+        Placer::new(folder.path()).with_experiments(Experiments::default().with("DEMO", " 7 "));
     assert!(placer.experiments().on("DEMO"));
     assert_eq!(placer.experiments().number("DEMO"), Some(7));
 }
@@ -244,7 +244,15 @@ fn a_copy_goes_only_into_the_file_that_claimed_the_name() {
     fs::rename(&destination, folder.path().join("claimed.csv")).unwrap();
     fs::hard_link(&outside, &destination).unwrap();
 
-    fill(&object, &claimed, false, Threads::default()).unwrap();
+    fill(
+        &object,
+        &claimed,
+        false,
+        Threads::default(),
+        &Stop::default(),
+        false,
+    )
+    .unwrap();
 
     assert_eq!(fs::read_to_string(&outside).unwrap(), "someone else's file");
     assert!(!is_read_only(&outside));
@@ -269,7 +277,14 @@ fn a_writable_copy_needs_no_permission_change() {
         .open(&destination)
         .unwrap();
 
-    let result = fill(&object, &output, true, Threads::default());
+    let result = fill(
+        &object,
+        &output,
+        true,
+        Threads::default(),
+        &Stop::default(),
+        false,
+    );
 
     assert!(
         result.is_ok(),
@@ -278,7 +293,14 @@ fn a_writable_copy_needs_no_permission_change() {
     assert_eq!(fs::read_to_string(&destination).unwrap(), CONTENTS);
     assert!(!is_read_only(&destination));
     let readonly = undo_on_error(
-        fill(&object, &output, false, Threads::default()),
+        fill(
+            &object,
+            &output,
+            false,
+            Threads::default(),
+            &Stop::default(),
+            false,
+        ),
         &destination,
     );
     assert!(
@@ -307,80 +329,84 @@ fn a_writable_copy_works_where_the_mount_refuses_chmod() {
     fs::remove_file(&probe).unwrap();
     let destination = destination_folder.path().join("placed.csv");
 
-    copy(&object, &destination, true, Threads::default(), true).unwrap();
+    copy(
+        &object,
+        &destination,
+        true,
+        Threads::default(),
+        true,
+        &Stop::default(),
+    )
+    .unwrap();
 
     assert_eq!(fs::read_to_string(&destination).unwrap(), CONTENTS);
     assert!(!is_read_only(&destination));
     assert!(is_read_only(&object));
     let readonly = destination_folder.path().join("readonly.csv");
-    assert!(copy(&object, &readonly, false, Threads::default(), true).is_err());
+    assert!(
+        copy(
+            &object,
+            &readonly,
+            false,
+            Threads::default(),
+            true,
+            &Stop::default()
+        )
+        .is_err()
+    );
     assert!(!readonly.exists());
 }
 
 #[test]
 fn an_interrupted_copy_never_leaves_partial_bytes_at_its_name() {
+    use std::io::BufRead as _;
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
 
     const CHILD: &str = "FETCHLOOM_TEST_COPY_CHILD";
+    const READY: &str = "fetchloom-copy-staged";
     if let Some(root) = std::env::var_os(CHILD) {
-        let root = PathBuf::from(root);
-        copy(
-            &root.join("object"),
-            &root.join("placed.bin"),
-            false,
-            Threads::default(),
-            true,
-        )
-        .unwrap();
+        let destination = PathBuf::from(root).join("placed.bin");
+        let location = Arc::new(Location::standalone(&destination).unwrap());
+        let (_staged, mut file) = location.create(0o600, false).unwrap();
+        file.write_all(b"partial bytes").unwrap();
+        println!("{READY}");
+        std::io::stdout().flush().unwrap();
+        let _ = std::io::stdin().read(&mut [0]);
         return;
     }
     let folder = TempDir::new().unwrap();
-    let object = folder.path().join("object");
     let destination = folder.path().join("placed.bin");
-    fs::write(&object, vec![0x5a; 64 << 20]).unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "place::tests::an_interrupted_copy_never_leaves_partial_bytes_at_its_name",
+            "--nocapture",
         ])
         .env(CHILD, folder.path())
-        .stdout(Stdio::null())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let started = Instant::now();
-    let started_copy = loop {
-        if fs::read_dir(folder.path())
-            .unwrap()
-            .flatten()
-            .any(|entry| entry.path() != object)
-        {
-            break true;
-        }
-        if child.try_wait().unwrap().is_some() || started.elapsed() > Duration::from_secs(30) {
-            break false;
-        }
-        std::thread::yield_now();
-    };
+    let output = child.stdout.take().unwrap();
+    let staged = std::io::BufReader::new(output)
+        .lines()
+        .any(|line| line.is_ok_and(|line| line.contains(READY)));
     let _ = child.kill();
     let output = child.wait_with_output().unwrap();
     assert!(
-        started_copy,
-        "the copy never started: {}",
+        staged,
+        "the child did not stage a copy: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    if destination.exists() {
-        assert_eq!(
-            fs::metadata(&destination).unwrap().len(),
-            64 << 20,
-            "a killed copy left partial bytes at the destination"
-        );
-        assert_eq!(
-            crate::digest::Sha256::of_file(&destination).unwrap(),
-            crate::digest::Sha256::of_file(&object).unwrap()
-        );
-    }
+    assert!(!destination.exists());
+    let hidden: Vec<_> = fs::read_dir(folder.path())
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(hidden.len(), 1);
+    assert!(is_copy_temporary(&hidden[0].file_name().to_string_lossy()));
+    assert_eq!(fs::read(hidden[0].path()).unwrap(), b"partial bytes");
 }
 
 #[cfg(windows)]
@@ -394,7 +420,15 @@ fn a_copy_can_be_published_beyond_the_windows_path_limit() {
     fs::create_dir_all(&parent).unwrap();
     let destination = parent.join("placed.csv");
 
-    copy(&object, &destination, false, Threads::default(), true).unwrap();
+    copy(
+        &object,
+        &destination,
+        false,
+        Threads::default(),
+        true,
+        &Stop::default(),
+    )
+    .unwrap();
 
     assert_eq!(fs::read_to_string(&destination).unwrap(), CONTENTS);
     assert!(is_read_only(&destination));
@@ -414,7 +448,15 @@ fn a_copy_never_reads_an_object_swapped_for_a_symlink() {
 
     for threads in [Threads::default(), capped] {
         for writable in [false, true] {
-            let error = copy(&object, &destination, writable, threads, true).unwrap_err();
+            let error = copy(
+                &object,
+                &destination,
+                writable,
+                threads,
+                true,
+                &Stop::default(),
+            )
+            .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
             assert!(error.to_string().contains(&object.display().to_string()));
             assert!(!destination.exists());
@@ -454,7 +496,17 @@ fn a_failed_copy_leaves_no_staging_file() {
     let missing = folder.path().join("missing");
     let destination = folder.path().join("placed.csv");
 
-    assert!(copy(&missing, &destination, false, Threads::default(), true).is_err());
+    assert!(
+        copy(
+            &missing,
+            &destination,
+            false,
+            Threads::default(),
+            true,
+            &Stop::default()
+        )
+        .is_err()
+    );
 
     assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
 }
@@ -469,7 +521,15 @@ fn a_file_of_many_blocks_is_copied_byte_for_byte() {
     fs::write(&object, &bytes).unwrap();
     let destination = folder.path().join("placed.bin");
 
-    copy(&object, &destination, false, Threads::default(), true).unwrap();
+    copy(
+        &object,
+        &destination,
+        false,
+        Threads::default(),
+        true,
+        &Stop::default(),
+    )
+    .unwrap();
 
     assert_eq!(fs::read(&destination).unwrap(), bytes);
     assert!(is_read_only(&destination));
@@ -509,8 +569,8 @@ fn a_clone_is_made_under_a_hidden_name_and_named_only_once_complete() {
     let mut named_while_filled = None;
 
     let published = publish_new(
-        &destination,
-        |temporary| File::create_new(temporary),
+        &Arc::new(Location::standalone(&destination).unwrap()),
+        0o666,
         |mut file| {
             named_while_filled = Some(fs::symlink_metadata(&destination).is_ok());
             file.write_all(CONTENTS.as_bytes())
@@ -518,7 +578,7 @@ fn a_clone_is_made_under_a_hidden_name_and_named_only_once_complete() {
     )
     .unwrap();
 
-    drop(published);
+    assert_eq!(published.len(), CONTENTS.len() as u64);
     assert_eq!(
         named_while_filled,
         Some(false),
@@ -534,8 +594,8 @@ fn a_clone_never_replaces_a_file_that_took_its_name() {
     let destination = folder.path().join("placed.csv");
 
     let error = publish_new(
-        &destination,
-        |temporary| File::create_new(temporary),
+        &Arc::new(Location::standalone(&destination).unwrap()),
+        0o666,
         |_| fs::write(&destination, "edited by hand"),
     )
     .unwrap_err();
@@ -572,7 +632,14 @@ fn staged_copies(folder: &Path, object: &Path) -> (Vec<PathBuf>, Vec<(usize, Sta
         .iter()
         .enumerate()
         .map(|(index, destination)| {
-            let (staged, _) = stage_copy(object, destination, true, Threads::default()).unwrap();
+            let (staged, _) = stage_copy(
+                object,
+                destination,
+                true,
+                Threads::default(),
+                &Stop::default(),
+            )
+            .unwrap();
             (index, staged)
         })
         .collect();
@@ -593,6 +660,8 @@ fn batched_copies_are_named_only_after_the_flush() {
         },
         Threads::default(),
         &|metadata: &Metadata| metadata.len(),
+        &Stop::default(),
+        None,
     );
 
     assert_eq!(
@@ -619,6 +688,8 @@ fn a_failed_flush_names_no_batched_copy() {
         || Err(io::Error::other("write-back failed")),
         Threads::default(),
         &|_: &Metadata| (),
+        &Stop::default(),
+        None,
     );
 
     assert_eq!(results.len(), 3);
@@ -663,7 +734,7 @@ fn a_method_the_filesystem_refuses_is_not_tried_again() {
         let (folder, object) = cache(true);
         let mut placer = Placer::starting_at(folder.path().to_path_buf(), Method::Hardlink, None);
         // a volume whose own probe agrees that it links nothing
-        placer.volume = Volume::refusing(folder.path().to_path_buf(), false);
+        placer.links = OnceLock::from(false);
         let described = refusal.to_string();
 
         placer.learn(Method::Hardlink, refusal).unwrap();
@@ -725,7 +796,7 @@ fn a_drive_that_refuses_every_link_is_told_from_a_cache_elsewhere() {
     let linking = placer(None);
     assert_eq!(linking.unlinked(), None);
     let mut no_links = placer(None);
-    no_links.volume = Volume::refusing(folder.path().to_path_buf(), false);
+    no_links.links = OnceLock::from(false);
     no_links.learn(Method::Reflink, refused()).unwrap();
     no_links.learn(Method::Hardlink, refused()).unwrap();
     assert_eq!(no_links.unlinked(), Some(Unlinked::NoLinks));
@@ -750,7 +821,7 @@ fn a_drive_that_refuses_every_link_is_told_from_a_cache_elsewhere() {
 fn a_cache_elsewhere_is_not_blamed_for_a_drive_that_links_nothing() {
     let folder = TempDir::new().unwrap();
     let mut placer = Placer::starting_at(folder.path().to_path_buf(), Method::Reflink, None);
-    placer.volume = Volume::refusing(folder.path().to_path_buf(), false);
+    placer.links = OnceLock::from(false);
 
     placer
         .learn(Method::Reflink, io::ErrorKind::CrossesDevices.into())
@@ -950,7 +1021,7 @@ fn a_link_at_the_root_is_never_followed() {
     if !link_folder(&outside, &root) {
         return;
     }
-    let mut placer = Placer::new(&root, folder.path());
+    let mut placer = Placer::new(&root);
 
     let error = placer
         .place(&object, &root.join("placed.csv"), false)
@@ -971,7 +1042,7 @@ fn a_link_inside_the_root_is_never_followed() {
     if !link_folder(&outside, &link) {
         return;
     }
-    let mut placer = Placer::new(&root, folder.path());
+    let mut placer = Placer::new(&root);
 
     let error = placer
         .place(&object, &link.join("placed.csv"), false)
@@ -1000,7 +1071,7 @@ pub(super) fn link_folder(target: &Path, link: &Path) -> bool {
 fn a_folder_emptied_by_a_removal_is_made_again_for_the_next_file() {
     let (folder, object) = cache(true);
     let root = folder.path().join("data");
-    let mut placer = Placer::new(&root, folder.path());
+    let mut placer = Placer::new(&root);
     let first = root.join("set").join("inner").join("a.csv");
     let method = placer.place(&object, &first, false).unwrap();
 
@@ -1015,6 +1086,7 @@ fn a_folder_emptied_by_a_removal_is_made_again_for_the_next_file() {
 
 /// a placer that copies into `root` as if `root` sat on FAT32 or exFAT, with `scratch` as
 /// fetchloom's own folder there.
+#[cfg(windows)]
 fn on_fat(root: &Path, scratch: &Path) -> Placer {
     let mut placer = Placer::starting_at(root.to_path_buf(), Method::Copy, None);
     placer.volume = Volume::refusing(scratch.to_path_buf(), false);
@@ -1022,6 +1094,7 @@ fn on_fat(root: &Path, scratch: &Path) -> Placer {
 }
 
 #[test]
+#[cfg(windows)]
 fn a_placed_read_only_file_is_removed_on_fat() {
     for recorded in [Some(Method::Copy), Some(Method::Reflink), None] {
         let (folder, object) = cache(true);
@@ -1045,6 +1118,7 @@ fn a_placed_read_only_file_is_removed_on_fat() {
 }
 
 #[test]
+#[cfg(windows)]
 fn a_removal_on_fat_leaves_nothing_else_in_a_named_folder() {
     let (folder, object) = cache(true);
     let root = folder.path().join("fetched");
@@ -1065,6 +1139,7 @@ fn a_removal_on_fat_leaves_nothing_else_in_a_named_folder() {
 }
 
 #[test]
+#[cfg(windows)]
 fn a_recorded_hardlink_keeps_its_flag_even_on_fat() {
     let (folder, object) = cache(true);
     let root = folder.path().join("data");
@@ -1096,4 +1171,419 @@ fn refused_placement_workers_keep_borrowed_and_owned_results() {
         value * 2
     });
     assert_eq!(owned, expected);
+}
+
+#[test]
+fn a_stop_after_the_first_placement_starts_no_later_file() {
+    let (folder, object) = cache(true);
+    let root = folder.path().join("data");
+    let stop = Arc::new(Stop::default());
+    let mut placer =
+        Placer::starting_at(root.clone(), Method::Hardlink, None).with_stop(Arc::clone(&stop));
+    let seen = AtomicUsize::new(0);
+    let results = placer.place_all(
+        512,
+        |index| Order {
+            object: object.clone(),
+            destination: root.join(format!("{index}.csv")),
+            writable: false,
+        },
+        |_| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            stop.ask();
+        },
+    );
+    assert_eq!(seen.load(Ordering::Relaxed), 1);
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+}
+
+#[test]
+fn a_copy_checks_for_a_stop_between_blocks() {
+    struct Input<'a> {
+        left: usize,
+        stop: &'a Stop,
+    }
+    impl Read for Input<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            let count = bytes.len().min(self.left);
+            bytes[..count].fill(42);
+            self.left -= count;
+            self.stop.ask();
+            Ok(count)
+        }
+    }
+    let stop = Stop::default();
+    let mut input = Input {
+        left: 3 * BLOCK,
+        stop: &stop,
+    };
+    let error = copy_stoppable(&mut input, io::sink(), &stop).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert!(input.left >= 2 * BLOCK);
+}
+
+#[test]
+fn a_stopped_copy_batch_publishes_nothing_and_drops_staging() {
+    let (folder, object) = cache(true);
+    let (destinations, staged) = staged_copies(folder.path(), &object);
+    let stop = Stop::default();
+    stop.ask();
+    let results = publish_flushed(
+        staged,
+        || panic!("a cancelled batch needs no flush"),
+        Threads::default(),
+        &|_: &Metadata| (),
+        &stop,
+        None,
+    );
+    assert!(results.iter().all(|(_, result)| result.is_err()));
+    assert!(destinations.iter().all(|path| !path.exists()));
+    assert_eq!(placed_names(folder.path()), Vec::<String>::new());
+}
+
+#[test]
+fn a_stop_during_copy_publication_keeps_only_completed_files() {
+    let (folder, object) = cache(true);
+    let (destinations, staged) = staged_copies(folder.path(), &object);
+    let stop = Stop::default();
+    let results = publish_flushed(
+        staged,
+        || Ok(()),
+        Threads::default(),
+        &|_: &Metadata| stop.ask(),
+        &stop,
+        None,
+    );
+    assert_eq!(
+        results.iter().filter(|(_, result)| result.is_ok()).count(),
+        1
+    );
+    assert_eq!(destinations.iter().filter(|path| path.exists()).count(), 1);
+    assert_eq!(placed_names(folder.path()), ["0.csv"]);
+}
+
+#[test]
+fn a_parent_component_cannot_escape_the_placement_root() {
+    let (folder, object) = cache(true);
+    let root = folder.path().join("data");
+    let mut placer = Placer::new(&root);
+    let escaped = root.join("../escaped.csv");
+    let result = placer.place(&object, &escaped, false);
+    assert!(result.is_err());
+    assert!(!folder.path().join("escaped.csv").exists());
+}
+
+#[cfg(unix)]
+fn swapped_parent(first: Method) {
+    for value in ["0", "1"] {
+        let (folder, object) = cache(true);
+        let root = folder.path().join("data");
+        let parent = root.join("set");
+        let outside = folder.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let destination = parent.join("file.csv");
+        let mut placer = Placer::starting_at(root.clone(), first, None)
+            .with_experiments(Experiments::default().with("PLACE_PARENT_FD", value));
+        placer.check_folders(&destination, true).unwrap();
+        fs::rename(&parent, root.join("saved")).unwrap();
+        std::os::unix::fs::symlink(&outside, &parent).unwrap();
+        let _ = placer.place(&object, &destination, false);
+        assert!(
+            !outside.join("file.csv").exists(),
+            "{first:?} followed a swapped parent"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_swapped_parent_cannot_redirect_a_reflink() {
+    swapped_parent(Method::Reflink);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_swapped_parent_cannot_redirect_a_hardlink() {
+    swapped_parent(Method::Hardlink);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_swapped_parent_cannot_redirect_a_copy() {
+    swapped_parent(Method::Copy);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_swapped_parent_cannot_redirect_removal() {
+    let (folder, object) = cache(true);
+    let root = folder.path().join("data");
+    let destination = root.join("set/file.csv");
+    let outside = folder.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("file.csv"), b"keep outside").unwrap();
+    let mut placer = Placer::new(&root);
+    let method = placer.place(&object, &destination, false).unwrap();
+    fs::rename(root.join("set"), root.join("saved")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("set")).unwrap();
+    assert!(placer.remove(&destination, true, Some(method)).is_err());
+    assert_eq!(fs::read(outside.join("file.csv")).unwrap(), b"keep outside");
+}
+
+#[cfg(windows)]
+fn undo_on_error<T>(result: io::Result<T>, destination: &Path) -> io::Result<T> {
+    if result.is_err() {
+        let _ = fs::remove_file(destination);
+    }
+    result
+}
+
+#[test]
+fn folder_thread_experiment_keeps_results_and_probes_only_when_enabled() {
+    for value in ["0", "1"] {
+        let (folder, object) = cache(true);
+        let root = folder.path().join("data");
+        let mut placer = Placer::starting_at(root.clone(), Method::Copy, None)
+            .with_experiments(Experiments::default().with("PLACE_DIR_THREADS", value));
+        for batch in 0..2 {
+            let results = placer.place_all(
+                256,
+                |index| Order {
+                    object: object.clone(),
+                    destination: root.join(format!("{}/{batch}-{index}", index % 3)),
+                    writable: true,
+                },
+                Metadata::len,
+            );
+            assert_eq!(results.len(), 256);
+            for (index, result) in results.into_iter().enumerate() {
+                assert_eq!(result.unwrap(), (Method::Copy, CONTENTS.len() as u64));
+                assert_eq!(
+                    fs::read_to_string(root.join(format!("{}/{batch}-{index}", index % 3)))
+                        .unwrap(),
+                    CONTENTS
+                );
+            }
+        }
+        assert_eq!(placer.serial.get().is_some(), value == "1");
+    }
+}
+
+#[test]
+fn owned_partitions_do_not_retain_old_tail_capacity() {
+    let count = 8192;
+    let runs = owned_runs((0..count).collect(), 8);
+    let capacities: Vec<usize> = runs.iter().map(Vec::capacity).collect();
+    let held: usize = capacities.iter().sum();
+    assert!(
+        held <= count * 2,
+        "{held} slots for {count} values: {capacities:?}"
+    );
+    assert_eq!(
+        runs.into_iter().flatten().collect::<Vec<_>>(),
+        (0..count).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn small_copy_experiment_preserves_bytes_and_isolation() {
+    for value in ["0", "4096"] {
+        let (folder, object) = cache(true);
+        let root = folder.path().join("data");
+        let exp = Experiments::default().with("PLACE_SMALL_COPY_BYTES", value);
+        let mut placer =
+            Placer::starting_at(root.clone(), Method::Reflink, None).with_experiments(exp);
+        placer.cloned.store(true, Ordering::Relaxed);
+        let results = placer.place_all(
+            2,
+            |index| Order {
+                object: object.clone(),
+                destination: root.join(format!("{index}.csv")),
+                writable: false,
+            },
+            Metadata::len,
+        );
+        for result in results {
+            let (method, length) = result.unwrap();
+            assert_eq!(length, CONTENTS.len() as u64);
+            if value != "0" && cfg!(target_os = "linux") {
+                assert_eq!(method, Method::Copy);
+            }
+        }
+        for name in ["0.csv", "1.csv"] {
+            assert_eq!(fs::read_to_string(root.join(name)).unwrap(), CONTENTS);
+            assert!(is_read_only(&root.join(name)));
+        }
+        if value != "0" && cfg!(target_os = "linux") {
+            let destination = root.join("0.csv");
+            let file = File::open(&destination).unwrap();
+            file.set_permissions(writable_as(file.metadata().unwrap().permissions(), true))
+                .unwrap();
+            fs::write(&destination, b"edited").unwrap();
+            assert_eq!(fs::read_to_string(&object).unwrap(), CONTENTS);
+            assert_eq!(fs::read_to_string(root.join("1.csv")).unwrap(), CONTENTS);
+            assert!(is_read_only(&object));
+        }
+        assert_eq!(placed_names(&root), ["0.csv", "1.csv"]);
+    }
+}
+
+#[test]
+fn small_copy_experiment_waits_for_a_successful_clone() {
+    let (folder, object) = cache(true);
+    let root = folder.path().join("data");
+    let mut baseline = Placer::starting_at(root.clone(), Method::Reflink, None);
+    let expected = baseline
+        .place(&object, &root.join("baseline"), false)
+        .unwrap();
+    let mut placer = Placer::starting_at(root.clone(), Method::Reflink, None)
+        .with_experiments(Experiments::default().with("PLACE_SMALL_COPY_BYTES", "4096"));
+    let method = placer
+        .place(&object, &root.join("candidate"), false)
+        .unwrap();
+    assert_eq!(method, expected);
+}
+
+#[test]
+fn a_buffered_copy_retries_interrupted_reads() {
+    struct Input {
+        interrupted: bool,
+        bytes: io::Cursor<&'static [u8]>,
+    }
+    impl Read for Input {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.bytes.read(buffer)
+        }
+    }
+    let input = Input {
+        interrupted: false,
+        bytes: io::Cursor::new(b"complete"),
+    };
+    let mut output = Vec::new();
+    copy_buffered(input, &mut output, &Stop::default()).unwrap();
+    assert_eq!(output, b"complete");
+}
+
+#[test]
+fn parent_handle_experiment_preserves_placement_and_removal() {
+    for value in ["0", "1"] {
+        let (folder, object) = cache(true);
+        let root = folder.path().join("data");
+        let mut placer = Placer::new(&root)
+            .with_experiments(Experiments::default().with("PLACE_PARENT_FD", value));
+        for name in ["set/a", "set/b"] {
+            let path = root.join(name);
+            let method = placer.place(&object, &path, false).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), CONTENTS);
+            placer.remove(&path, false, Some(method)).unwrap();
+            assert!(!path.exists());
+        }
+        #[cfg(unix)]
+        assert_eq!(placer.parents.cached() != 0, value == "1");
+    }
+}
+
+#[test]
+fn a_chosen_root_may_contain_parent_components() {
+    let (folder, object) = cache(true);
+    fs::create_dir(folder.path().join("working")).unwrap();
+    let root = folder.path().join("working/../got");
+    let mut placer = Placer::in_named_folder(&root);
+    placer.place(&object, &root.join("file"), false).unwrap();
+    assert_eq!(
+        fs::read_to_string(folder.path().join("got/file")).unwrap(),
+        CONTENTS
+    );
+    assert!(
+        placer
+            .place(&object, &root.join("../escaped"), false)
+            .is_err()
+    );
+    assert!(!folder.path().join("escaped").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_copy_batches_finish_flushing_before_they_return() {
+    for value in ["0", "1"] {
+        let (folder, object) = cache(true);
+        let root = folder.path().join("data");
+        let mut placer = Placer::starting_at(root.clone(), Method::Copy, None)
+            .with_experiments(Experiments::default().with("PLACE_MAC_BATCH", value));
+        assert_eq!(placer.batches_copies(), value == "1");
+        let results = placer.place_all(
+            3,
+            |index| Order {
+                object: object.clone(),
+                destination: root.join(format!("{index}")),
+                writable: false,
+            },
+            Metadata::len,
+        );
+        assert!(
+            results
+                .into_iter()
+                .all(|result| result.unwrap() == (Method::Copy, CONTENTS.len() as u64))
+        );
+        assert!(placer.copy_flush.lock().unwrap().is_none());
+        assert_eq!(placed_names(&root), ["0", "1", "2"]);
+    }
+}
+
+#[test]
+fn pipelined_copy_keeps_all_bytes_when_its_reader_is_refused() {
+    let bytes: Vec<_> = (0..3 * BLOCK + 17)
+        .map(|index| u8::try_from(index % 251).unwrap())
+        .collect();
+    for refuse in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        let source = folder.path().join("source");
+        let destination = folder.path().join("copy");
+        fs::write(&source, &bytes).unwrap();
+        let input = File::open(source).unwrap();
+        let output = File::create_new(&destination).unwrap();
+        let _refusing = refuse.then(|| crate::threads::refuse_after(0));
+        overlapped(input, &output, &Stop::default()).unwrap();
+        drop(output);
+        assert_eq!(fs::read(destination).unwrap(), bytes);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn readonly_windows_placement_tries_hardlinks_before_clones() {
+    let (folder, object) = cache(true);
+    if !makes_hardlinks(folder.path()) {
+        return;
+    }
+    let root = folder.path().join("data");
+    let mut placer = Placer::new(&root);
+    assert_eq!(
+        placer.place(&object, &root.join("file"), false).unwrap(),
+        Method::Hardlink
+    );
+    assert!(is_read_only(&root.join("file")));
+}
+
+#[test]
+fn aliases_above_the_selected_root_keep_their_filesystem_meaning() {
+    let (folder, object) = cache(true);
+    let real = folder.path().join("real");
+    let alias = folder.path().join("alias");
+    fs::create_dir(&real).unwrap();
+    if !link_folder(&real, &alias) {
+        return;
+    }
+    let root = alias.join("data");
+    let mut placer = Placer::new(&root);
+    placer.place(&object, &root.join("file"), false).unwrap();
+    assert_eq!(
+        fs::read_to_string(real.join("data/file")).unwrap(),
+        CONTENTS
+    );
 }

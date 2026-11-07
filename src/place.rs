@@ -1,22 +1,32 @@
 //! putting cached objects where a project expects them, by reflink, else hardlink, else copy.
 
+#[cfg(unix)]
+mod parents;
+#[cfg(windows)]
+#[path = "place/parents_windows.rs"]
+mod parents;
+mod schedule;
 mod synced;
+
+use parents::{Location, Parents, Staged};
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, Metadata, Permissions};
-use std::io;
-#[cfg(not(target_os = "linux"))]
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
 use crate::cache::read_unfollowed;
 use crate::exp::Experiments;
+use crate::stop::Stop;
 use crate::threads::Threads;
-use crate::volume::{Volume, crosses_volumes, is_plain, refuses_links};
+#[cfg(windows)]
+use crate::volume::Volume;
+use crate::volume::{crosses_volumes, is_plain, refuses_links};
 
 /// the most threads that place files or look up objects at once. creating a link or opening a
 /// file waits on the disk and, on windows, on the antivirus scanner, so a few threads hide each
@@ -44,6 +54,7 @@ pub(crate) enum Method {
 pub(crate) struct Placer {
     exp: Experiments,
     threads: Threads,
+    stop: Arc<Stop>,
     root: PathBuf,
     /// whether the root itself must be a real folder, as a project's data folder must. a folder
     /// someone named for `get` may be a link to one.
@@ -52,10 +63,18 @@ pub(crate) struct Placer {
     folders: HashSet<PathBuf>,
     synced: Option<&'static str>,
     can_reflink: AtomicBool,
+    cloned: AtomicBool,
+    small_copies: Option<u64>,
     can_hardlink: AtomicBool,
     other_volume: AtomicBool,
     /// the volume under the root, which may refuse to remove a read-only file.
+    #[cfg(windows)]
     volume: Volume,
+    parents: Parents,
+    links: OnceLock<bool>,
+    serial: OnceLock<bool>,
+    #[cfg(test)]
+    observed: Option<Box<Observation>>,
     /// on linux 5.8 and later, the root's filesystem, opened before the first copy so one syncfs
     /// flushes every copy and reports a write-back that failed since. a flush per copy cost 33
     /// times the placing of 10,000 small copies.
@@ -63,7 +82,12 @@ pub(crate) struct Placer {
     batch: std::sync::OnceLock<Option<File>>,
     #[cfg(target_os = "linux")]
     unflushed: AtomicBool,
+    #[cfg(target_os = "macos")]
+    copy_flush: std::sync::Mutex<Option<File>>,
 }
+
+#[cfg(test)]
+type Observation = dyn Fn(&Metadata) + Send + Sync;
 
 /// one file to place: the object, where it goes, and whether it must be a writable copy.
 pub(crate) struct Order {
@@ -121,19 +145,14 @@ impl Unlinked {
 
 impl Placer {
     /// prepares placement under `root`, which must be a real folder, and notes whether `root`
-    /// sits inside a folder a sync client owns. `scratch` is a folder of fetchloom's own on the
-    /// same volume, such as the project's `.fetchloom`, where a removal may test whether the
-    /// volume can hardlink.
-    pub(crate) fn new(root: &Path, scratch: &Path) -> Placer {
+    /// sits inside a folder a sync client owns. capability probes use the opened root too.
+    pub(crate) fn new(root: &Path) -> Placer {
         let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
         let synced = synced::client(&root, &|name| std::env::var_os(name));
         if let Some(client) = synced {
             tracing::debug!(root = %root.display(), client, "inside a synced folder, so no hardlinks");
         }
-        Placer {
-            volume: Volume::new(scratch.to_path_buf()),
-            ..Placer::starting_at(root, Method::Reflink, synced)
-        }
+        Placer::starting_at(root, Method::Reflink, synced)
     }
 
     /// prepares placement under a folder someone named, which may be a link to a folder. the
@@ -142,41 +161,52 @@ impl Placer {
     pub(crate) fn in_named_folder(root: &Path) -> Placer {
         Placer {
             checks_root: false,
-            ..Placer::new(root, root)
+            ..Placer::new(root)
         }
     }
 
     /// a placer that skips the methods above `first`, as if the filesystem had refused them.
     fn starting_at(root: PathBuf, first: Method, synced: Option<&'static str>) -> Placer {
         Placer {
+            #[cfg(windows)]
             volume: Volume::new(root.clone()),
+            parents: Parents::default(),
+            links: OnceLock::new(),
+            serial: OnceLock::new(),
+            #[cfg(test)]
+            observed: None,
             threads: Threads::default(),
             exp: Experiments::default(),
+            stop: Arc::default(),
             root,
             checks_root: true,
             folders: HashSet::new(),
             synced,
             can_reflink: AtomicBool::new(first == Method::Reflink),
+            cloned: AtomicBool::new(false),
+            small_copies: None,
             can_hardlink: AtomicBool::new(first != Method::Copy),
             other_volume: AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             batch: std::sync::OnceLock::new(),
             #[cfg(target_os = "linux")]
             unflushed: AtomicBool::new(false),
+            #[cfg(target_os = "macos")]
+            copy_flush: std::sync::Mutex::new(None),
         }
     }
 
     /// uses the cache's experiment settings for this placement.
     pub(crate) fn with_experiments(mut self, exp: Experiments) -> Placer {
         self.exp = exp;
+        self.small_copies = self
+            .experiments()
+            .number("PLACE_SMALL_COPY_BYTES")
+            .filter(|&bytes| cfg!(target_os = "linux") && bytes > 0);
         self
     }
 
     /// the experiment settings supplied for this placement.
-    #[allow(
-        dead_code,
-        reason = "placement switch consumers arrive during the a/b period"
-    )]
     pub(crate) fn experiments(&self) -> &Experiments {
         &self.exp
     }
@@ -184,6 +214,24 @@ impl Placer {
     pub(crate) fn with_threads(mut self, threads: Threads) -> Placer {
         self.threads = threads;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observing(
+        mut self,
+        observed: impl Fn(&Metadata) + Send + Sync + 'static,
+    ) -> Self {
+        self.observed = Some(Box::new(observed));
+        self
+    }
+
+    pub(crate) fn with_stop(mut self, stop: Arc<Stop>) -> Placer {
+        self.stop = stop;
+        self
+    }
+
+    pub(crate) fn stop(&self) -> &Stop {
+        &self.stop
     }
 
     /// why files were copied rather than linked, as far as the filesystem told.
@@ -209,8 +257,8 @@ impl Placer {
     ) -> io::Result<Method> {
         self.check_folders(destination, true)?;
         match self.put(object, destination, writable, false)? {
-            Put::Placed(method, ()) => Ok(method),
-            Put::Waiting(staged) => staged.publish().map(|()| Method::Copy),
+            Put::Placed(method, _) => Ok(method),
+            Put::Waiting(staged) => staged.publish().map(|_| Method::Copy),
         }
     }
 
@@ -226,10 +274,23 @@ impl Placer {
         seen: impl Fn(&Metadata) -> T + Sync,
     ) -> Vec<io::Result<(Method, T)>> {
         let mut results = Vec::with_capacity(count);
+        let mut folders = self
+            .experiments()
+            .on("PLACE_DIR_THREADS")
+            .then(|| schedule::Folders::new(count));
         let ready = spread((0..count).filter_map(|index| {
+            if let Err(err) = check_stop(&self.stop) {
+                results.push((index, Err(err)));
+                return None;
+            }
             let order = order(index);
             match self.check_folders(&order.destination, true) {
-                Ok(()) => Some((index, order)),
+                Ok(()) => {
+                    if let Some(folders) = &mut folders {
+                        folders.record(index, &order.destination);
+                    }
+                    Some((index, order))
+                }
                 Err(err) => {
                     results.push((index, Err(err)));
                     None
@@ -237,19 +298,34 @@ impl Placer {
             }
         }));
         let this = &*self;
+        let observe = |metadata: &Metadata| {
+            #[cfg(test)]
+            if let Some(observed) = &this.observed {
+                observed(metadata);
+            }
+            seen(metadata)
+        };
+        let grouped = folders.map(|folders| {
+            let serial = !ready.is_empty()
+                && *this.serial.get_or_init(|| {
+                    this.location(&this.root.join(".filesystem"), false, true)
+                        .is_ok_and(|location| location.serializes())
+                });
+            folders.finish(serial)
+        });
+        let threads = grouped
+            .as_ref()
+            .map_or(this.threads, |work| work.threads(this.threads));
         let batch = this.batches_copies();
         // keeping a whole Metadata for each of 100,000 files cost tens of megabytes
         let put = |index: &usize| {
+            let _permit = grouped.as_ref().and_then(|work| work.enter(*index));
             let order = order(*index);
             let placed = this
                 .put(&order.object, &order.destination, order.writable, batch)
-                .and_then(|put| {
-                    Ok(match put {
-                        Put::Placed(method, ()) => {
-                            Put::Placed(method, seen(&fs::symlink_metadata(&order.destination)?))
-                        }
-                        Put::Waiting(staged) => Put::Waiting(staged),
-                    })
+                .map(|put| match put {
+                    Put::Placed(method, metadata) => Put::Placed(method, observe(&metadata)),
+                    Put::Waiting(staged) => Put::Waiting(staged),
                 });
             (*index, placed)
         };
@@ -264,7 +340,7 @@ impl Placer {
                 );
             }
             done.push(placed);
-            done.extend(run_all(rest, self.threads, put));
+            done.extend(run_all(rest, threads, put));
         }
         let mut waiting = Vec::new();
         for (index, placed) in done {
@@ -277,8 +353,10 @@ impl Placer {
         results.extend(publish_flushed(
             waiting,
             || this.flush_copies(),
-            this.threads,
-            &seen,
+            threads,
+            &observe,
+            &this.stop,
+            grouped.as_ref(),
         ));
         results.sort_unstable_by_key(|(index, _)| *index);
         results.into_iter().map(|(_, result)| result).collect()
@@ -292,32 +370,90 @@ impl Placer {
         destination: &Path,
         writable: bool,
         batch: bool,
-    ) -> io::Result<Put<()>> {
-        if self.can_reflink.load(Ordering::Relaxed) {
+    ) -> io::Result<Put<Metadata>> {
+        check_stop(&self.stop)?;
+        let location = Arc::new(self.location(destination, false, true)?);
+        let early_hardlink = cfg!(windows)
+            && !writable
+            && self.synced.is_none()
+            && self.can_hardlink.load(Ordering::Relaxed);
+        if early_hardlink {
             check_object(object)?;
-            match reflink(object, destination, writable) {
-                Ok(sealed) => {
-                    sealed?;
-                    return Ok(Put::Placed(Method::Reflink, ()));
-                }
-                Err(error) => self.learn(Method::Reflink, error)?,
-            }
-        }
-        // sync clients break hardlinks or upload every link as a full file.
-        if self.can_hardlink.load(Ordering::Relaxed) && !writable && self.synced.is_none() {
-            check_object(object)?;
-            match fs::hard_link(object, destination) {
-                Ok(()) => return Ok(Put::Placed(Method::Hardlink, ())),
+            match location.hard_link(object) {
+                Ok(metadata) => return Ok(Put::Placed(Method::Hardlink, metadata)),
                 Err(error) => self.learn(Method::Hardlink, error)?,
             }
         }
+        let mut buffered = false;
+        if self.can_reflink.load(Ordering::Relaxed) {
+            let metadata = check_object(object)?;
+            buffered = self.cloned.load(Ordering::Relaxed)
+                && self
+                    .small_copies
+                    .is_some_and(|limit| metadata.len() <= limit);
+            if !buffered {
+                match reflink(object, &location, writable) {
+                    Ok(sealed) => {
+                        let metadata = sealed?;
+                        self.cloned.store(true, Ordering::Relaxed);
+                        return Ok(Put::Placed(Method::Reflink, metadata));
+                    }
+                    Err(error) => self.learn(Method::Reflink, error)?,
+                }
+            }
+        }
+        // sync clients break hardlinks or upload every link as a full file.
+        if !early_hardlink
+            && !buffered
+            && self.can_hardlink.load(Ordering::Relaxed)
+            && !writable
+            && self.synced.is_none()
+        {
+            check_object(object)?;
+            match location.hard_link(object) {
+                Ok(metadata) => return Ok(Put::Placed(Method::Hardlink, metadata)),
+                Err(error) => self.learn(Method::Hardlink, error)?,
+            }
+        }
+        // a nested mount is not covered by the root filesystem's batch flush.
         let flush = !self.batches_copies();
-        let put = if batch {
-            let (staged, _) = stage_copy(object, destination, writable, self.threads)?;
+        #[cfg(unix)]
+        let flush = flush || location.other_device();
+        #[cfg(target_os = "macos")]
+        let flush = flush || !batch;
+        let put = if batch && !flush {
+            let (staged, file) = stage_copy_at(
+                object,
+                &location,
+                writable,
+                self.threads,
+                &self.stop,
+                buffered,
+            )?;
+            #[cfg(target_os = "macos")]
+            {
+                rustix::fs::fsync(&file)?;
+                let mut first = self
+                    .copy_flush
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if first.is_none() {
+                    *first = Some(file.try_clone()?);
+                }
+            }
+            drop(file);
             Put::Waiting(staged)
         } else {
-            copy(object, destination, writable, self.threads, flush)?;
-            Put::Placed(Method::Copy, ())
+            let metadata = copy_at(
+                object,
+                &location,
+                writable,
+                self.threads,
+                flush,
+                &self.stop,
+                buffered,
+            )?;
+            Put::Placed(Method::Copy, metadata)
         };
         #[cfg(target_os = "linux")]
         if !flush {
@@ -333,14 +469,26 @@ impl Placer {
             .get_or_init(|| {
                 let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
                 crate::cache::syncfs_reports_errors(&release)
-                    .then(|| File::open(&self.root).ok())
+                    .then(|| {
+                        self.location(&self.root.join(".batch"), false, true)
+                            .and_then(|location| location.flush_handle())
+                            .ok()
+                    })
                     .flatten()
             })
             .is_some()
     }
 
-    #[cfg(not(target_os = "linux"))]
-    #[expect(clippy::unused_self, reason = "only linux batches copies")]
+    #[cfg(target_os = "macos")]
+    fn batches_copies(&self) -> bool {
+        self.experiments().on("PLACE_MAC_BATCH")
+    }
+
+    #[cfg(windows)]
+    #[expect(
+        clippy::unused_self,
+        reason = "windows flushes each file before naming it"
+    )]
     fn batches_copies(&self) -> bool {
         false
     }
@@ -358,11 +506,27 @@ impl Placer {
         Ok(())
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    pub(crate) fn flush_copies(&self) -> io::Result<()> {
+        let first = self
+            .copy_flush
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(first) = first {
+            match rustix::fs::fcntl_fullfsync(&first) {
+                Err(rustix::io::Errno::NOTSUP | rustix::io::Errno::INVAL) => {}
+                result => result?,
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
     #[expect(
         clippy::unused_self,
         clippy::unnecessary_wraps,
-        reason = "other systems flush each copy as it is made"
+        reason = "windows flushes each copy as it is made"
     )]
     pub(crate) fn flush_copies(&self) -> io::Result<()> {
         Ok(())
@@ -372,30 +536,16 @@ impl Placer {
     /// inside the data folder can never send a file elsewhere. with `make`, missing folders are
     /// made one at a time. each folder is checked once.
     pub(crate) fn check_folders(&mut self, path: &Path, make: bool) -> io::Result<()> {
+        check_stop(&self.stop)?;
         let (_, parent) = self.within(path)?;
-        if self.folders.contains(&parent) {
-            return Ok(());
-        }
-        if !self.folders.contains(&self.root) {
-            if make {
-                fs::create_dir_all(&self.root)?;
+        if !self.folders.contains(&parent) {
+            if let Err(error) = self.location(path, make, true) {
+                if let Ok(metadata) = fs::symlink_metadata(&parent) {
+                    found_folder(&parent, &metadata, FolderUse::Place { make: false })?;
+                }
+                return Err(error);
             }
-            if self.checks_root {
-                real_folder(&self.root, FolderUse::Place { make: false })?;
-            }
-            self.folders.insert(self.root.clone());
-        }
-        let mut folder = self.root.clone();
-        for part in parent
-            .strip_prefix(&self.root)
-            .unwrap_or(&parent)
-            .components()
-        {
-            folder.push(part);
-            if !self.folders.contains(&folder) {
-                real_folder(&folder, FolderUse::Place { make })?;
-                self.folders.insert(folder.clone());
-            }
+            self.folders.insert(parent);
         }
         Ok(())
     }
@@ -411,33 +561,107 @@ impl Placer {
         prune: bool,
         placed: Option<Method>,
     ) -> io::Result<()> {
+        check_stop(&self.stop)?;
         let (path, parent) = self.within(path)?;
-        let mut folder = self.root.clone();
-        if self.checks_root {
-            real_folder(&folder, FolderUse::Place { make: false })?;
-        }
-        for part in parent
-            .strip_prefix(&self.root)
-            .unwrap_or(&parent)
-            .components()
+        let location = self.location(&path, false, false)?;
+        #[cfg(unix)]
         {
-            folder.push(part);
-            real_folder(&folder, FolderUse::Place { make: false })?;
+            let _ = placed;
+            location.remove_file()?;
         }
+        #[cfg(windows)]
+        self.volume.set_scratch(location.root_path());
+        #[cfg(windows)]
         if placed == Some(Method::Hardlink) {
-            self.volume.remove_hardlink(&path)?;
+            self.volume.remove_hardlink(location.path())?;
         } else {
-            self.volume.remove(&path)?;
+            self.volume.remove(location.path())?;
         }
-        let mut folder = path.parent();
+        drop(location);
+        let mut folder = Some(parent.as_path());
         while prune && let Some(current) = folder {
-            if current == self.root || fs::remove_dir(current).is_err() {
+            if current == self.root {
+                break;
+            }
+            check_stop(&self.stop)?;
+            let removed = self
+                .location(current, false, false)
+                .and_then(|location| location.remove_dir());
+            if removed.is_err() {
                 break;
             }
             self.folders.remove(current);
+            #[cfg(unix)]
+            if let Ok(relative) = current.strip_prefix(&self.root) {
+                self.parents.forget(relative);
+            }
             folder = current.parent();
         }
         Ok(())
+    }
+
+    /// checks a parent without caching the result or creating anything.
+    pub(crate) fn check_parent(&self, path: &Path) -> io::Result<()> {
+        self.location(path, false, false).map(drop)
+    }
+
+    /// creates one new folder below the pinned root; existing names are refused.
+    pub(crate) fn create_folder(&self, path: &Path) -> io::Result<()> {
+        check_stop(&self.stop)?;
+        self.location(path, false, false)?.create_folder()
+    }
+
+    /// creates a new file through its parent, with a writable handle even when its mode is read-only.
+    pub(crate) fn create_file(&self, path: &Path, readonly: bool) -> io::Result<File> {
+        check_stop(&self.stop)?;
+        self.location(path, false, false)?.create_file(readonly)
+    }
+
+    /// renames between two checked parents below the pinned root.
+    pub(crate) fn rename_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+        check_stop(&self.stop)?;
+        self.location(from, false, false)?
+            .rename_to(&self.location(to, false, false)?)
+    }
+
+    /// deletes a temporary file through its parent; it is not a recorded placement.
+    pub(crate) fn delete_file(&self, path: &Path) -> io::Result<()> {
+        check_stop(&self.stop)?;
+        let location = self.location(path, false, false)?;
+        #[cfg(unix)]
+        {
+            location.remove_file()
+        }
+        #[cfg(windows)]
+        {
+            Volume::new(location.root_path().to_path_buf()).remove(location.path())
+        }
+    }
+
+    /// removes an empty folder without following a replacement link.
+    pub(crate) fn delete_folder(&self, path: &Path) -> io::Result<()> {
+        check_stop(&self.stop)?;
+        self.location(path, false, false)?.remove_dir()
+    }
+
+    fn location(&self, destination: &Path, make: bool, reuse: bool) -> io::Result<Location> {
+        let (destination, _) = self.within(destination)?;
+        self.parents.locate(
+            &self.root,
+            &destination,
+            self.checks_root,
+            make,
+            reuse && cfg!(unix) && self.experiments().on("PLACE_PARENT_FD"),
+        )
+    }
+
+    fn can_hardlink(&self) -> Option<bool> {
+        if let Some(links) = self.links.get() {
+            return Some(*links);
+        }
+        let location = self.location(&self.root.join(".probe"), false, true).ok()?;
+        let links = location.can_hardlink()?;
+        Some(*self.links.get_or_init(|| links))
     }
 
     /// `path` made absolute, and its folder, which must be the root or inside it.
@@ -445,6 +669,16 @@ impl Placer {
         let path = std::path::absolute(path)?;
         match path.parent() {
             Some(parent) if parent.starts_with(&self.root) => {
+                if path.strip_prefix(&self.root).is_ok_and(|relative| {
+                    relative
+                        .components()
+                        .any(|part| matches!(part, std::path::Component::ParentDir))
+                }) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "a placement path cannot contain .. below its root",
+                    ));
+                }
                 let parent = parent.to_path_buf();
                 Ok((path, parent))
             }
@@ -463,7 +697,7 @@ impl Placer {
         if error.kind() == io::ErrorKind::AlreadyExists {
             return Err(error);
         }
-        let links_nothing = || self.volume.can_hardlink() == Some(false);
+        let links_nothing = || self.can_hardlink() == Some(false);
         tracing::debug!(?method, %error, "placing failed, trying the next method");
         match method {
             Method::Reflink if refuses_links(&error) || crosses_volumes(&error) => {
@@ -544,22 +778,12 @@ fn workers(items: usize, cap: Threads) -> usize {
 
 /// runs `job` on every item as [`run_all`] does, for jobs that take their item. each thread
 /// takes a run of neighbouring items.
-fn run_owned<T: Send, R: Send>(
-    mut items: Vec<T>,
-    cap: Threads,
-    job: impl Fn(T) -> R + Sync,
-) -> Vec<R> {
+fn run_owned<T: Send, R: Send>(items: Vec<T>, cap: Threads, job: impl Fn(T) -> R + Sync) -> Vec<R> {
     let threads = workers(items.len(), cap);
     if threads < 2 {
         return items.into_iter().map(job).collect();
     }
-    let size = items.len().div_ceil(threads);
-    let mut runs = Vec::with_capacity(threads);
-    while items.len() > size {
-        let rest = items.split_off(size);
-        runs.push(std::mem::replace(&mut items, rest));
-    }
-    runs.push(items);
+    let runs = owned_runs(items, threads);
     let job = &job;
     std::thread::scope(|scope| {
         let workers: Vec<_> = runs
@@ -578,6 +802,15 @@ fn run_owned<T: Send, R: Send>(
             .flat_map(crate::threads::Scoped::join)
             .collect()
     })
+}
+
+fn owned_runs<T>(items: Vec<T>, threads: usize) -> Vec<Vec<T>> {
+    let size = items.len().div_ceil(threads);
+    let mut items = items.into_iter();
+    std::iter::from_fn(|| {
+        (!items.as_slice().is_empty()).then(|| items.by_ref().take(size).collect())
+    })
+    .collect()
 }
 
 /// the orders reordered so that neighbours go to different folders. links made into one folder
@@ -664,9 +897,10 @@ pub(crate) fn found_folder(
     Err(io::Error::new(kind, message))
 }
 
-fn check_object(object: &Path) -> io::Result<()> {
-    if is_plain(&fs::symlink_metadata(object)?) {
-        return Ok(());
+fn check_object(object: &Path) -> io::Result<Metadata> {
+    let metadata = fs::symlink_metadata(object)?;
+    if is_plain(&metadata) {
+        return Ok(metadata);
     }
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -679,93 +913,94 @@ fn check_object(object: &Path) -> io::Result<()> {
 
 /// copies `object` to `destination`, failing when `destination` exists, and makes the copy
 /// writable or read-only as asked.
+fn copy_at(
+    object: &Path,
+    location: &Arc<Location>,
+    writable: bool,
+    threads: Threads,
+    flush: bool,
+    stop: &Stop,
+    buffered: bool,
+) -> io::Result<Metadata> {
+    let (staged, file) = stage_copy_at(object, location, writable, threads, stop, buffered)?;
+    if flush {
+        file.sync_all()?;
+    }
+    check_stop(stop)?;
+    staged.publish()?;
+    #[cfg(windows)]
+    {
+        if let Err(error) = set_file_writable(&file, writable) {
+            let _ = fs::remove_file(location.path());
+            return Err(error);
+        }
+    }
+    file.metadata()
+}
+
+fn stage_copy_at(
+    object: &Path,
+    location: &Arc<Location>,
+    writable: bool,
+    threads: Threads,
+    stop: &Stop,
+    buffered: bool,
+) -> io::Result<(Staged, File)> {
+    check_stop(stop)?;
+    let (staged, file) = location.create(0o666, false)?;
+    // publishing clears windows attributes, so seal through the claimed handle afterward.
+    fill(
+        object,
+        &file,
+        cfg!(windows) || writable,
+        threads,
+        stop,
+        buffered,
+    )?;
+    Ok((staged, file))
+}
+
+#[cfg(test)]
 fn copy(
     object: &Path,
     destination: &Path,
     writable: bool,
     threads: Threads,
     flush: bool,
+    stop: &Stop,
 ) -> io::Result<()> {
-    let (staged, file) = stage_copy(object, destination, writable, threads)?;
-    if flush {
-        file.sync_all()?;
-    }
-    staged.publish()?;
-    #[cfg(windows)]
-    undo_on_error(set_file_writable(&file, writable), destination)?;
-    Ok(())
+    let location = Arc::new(Location::standalone(destination)?);
+    copy_at(object, &location, writable, threads, flush, stop, false).map(drop)
 }
 
-/// copies `object` into a new hidden file beside `destination`, to be published once complete.
+#[cfg(test)]
 fn stage_copy(
     object: &Path,
     destination: &Path,
     writable: bool,
     threads: Threads,
+    stop: &Stop,
 ) -> io::Result<(Staged, File)> {
-    let (staged, file) = Staged::claim(destination, crate::volume::create_hidden)?;
-    // publishing clears windows attributes, so seal through the claimed handle afterward.
-    fill(object, &file, cfg!(windows) || writable, threads)?;
-    Ok((staged, file))
+    stage_copy_at(
+        object,
+        &Arc::new(Location::standalone(destination)?),
+        writable,
+        threads,
+        stop,
+        false,
+    )
 }
 
-/// a new file under a hidden name in its destination's folder, which takes the destination's
-/// name only once complete, so an interrupted placement never leaves part of a file where the
-/// project expects one. a hidden file an interrupted process leaves is swept by the next sync.
-struct Staged {
-    temporary: tempfile::TempPath,
-    destination: PathBuf,
-}
-
-impl Staged {
-    /// makes a file with `create` under a fresh hidden name beside `destination`. `create` must
-    /// fail with `AlreadyExists` when the name is taken, and remove what it made when it fails.
-    fn claim(
-        destination: &Path,
-        create: impl Fn(&Path) -> io::Result<File>,
-    ) -> io::Result<(Staged, File)> {
-        let destination = std::path::absolute(destination)?;
-        let parent = fs::canonicalize(destination.parent().unwrap_or_else(|| Path::new(".")))?;
-        let destination = parent.join(destination.file_name().unwrap_or_default());
-        loop {
-            let temporary = parent.join(format!(".fetchloom-{:016x}.copy", fastrand::u64(..)));
-            match create(&temporary) {
-                Ok(file) => {
-                    let temporary = tempfile::TempPath::try_from_path(temporary)?;
-                    return Ok((
-                        Staged {
-                            temporary,
-                            destination,
-                        },
-                        file,
-                    ));
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(err),
-            }
-        }
-    }
-
-    /// gives the file its destination's name, failing when that name exists.
-    fn publish(self) -> io::Result<()> {
-        self.temporary
-            .persist_noclobber(&self.destination)
-            .map_err(|error| error.error)
-    }
-}
-
-/// makes a file with `create` under a hidden name beside `destination`, fills it with `write`,
-/// and only then gives it the destination's name, failing when that name exists.
-#[cfg(any(target_os = "linux", windows, test))]
+/// creates and fills a hidden file through its parent handle before giving it a final name.
+#[cfg(any(target_os = "linux", test))]
 fn publish_new(
-    destination: &Path,
-    create: impl Fn(&Path) -> io::Result<File>,
+    location: &Arc<Location>,
+    mode: u32,
     write: impl FnOnce(&File) -> io::Result<()>,
-) -> io::Result<File> {
-    let (staged, file) = Staged::claim(destination, create)?;
+) -> io::Result<Metadata> {
+    let (staged, file) = location.create(mode, true)?;
     write(&file)?;
-    staged.publish()?;
-    Ok(file)
+    staged.publish()
 }
 
 /// names the copies `waiting` holds once `flush` has put their bytes on disk, so no name ever
@@ -776,11 +1011,13 @@ fn publish_flushed<T: Send>(
     flush: impl FnOnce() -> io::Result<()>,
     threads: Threads,
     seen: &(impl Fn(&Metadata) -> T + Sync),
+    stop: &Stop,
+    grouped: Option<&schedule::Work>,
 ) -> Vec<(usize, io::Result<(Method, T)>)> {
     if waiting.is_empty() {
         return Vec::new();
     }
-    if let Err(err) = flush() {
+    if let Err(err) = check_stop(stop).and_then(|()| flush()) {
         return waiting
             .into_iter()
             .map(|(index, _)| {
@@ -790,10 +1027,10 @@ fn publish_flushed<T: Send>(
             .collect();
     }
     let publish = &|(index, staged): (usize, Staged)| {
-        let destination = staged.destination.clone();
-        let named = staged
-            .publish()
-            .and_then(|()| Ok((Method::Copy, seen(&fs::symlink_metadata(&destination)?))));
+        let _permit = grouped.and_then(|work| work.enter(index));
+        let named = check_stop(stop)
+            .and_then(|()| staged.publish())
+            .map(|metadata| (Method::Copy, seen(&metadata)));
         (index, named)
     };
     let mut waiting = waiting.into_iter();
@@ -807,69 +1044,40 @@ fn publish_flushed<T: Send>(
 /// the clone is made under a hidden name with its final mode and named only once complete, as a
 /// copy is, since an interrupted clone would leave an empty file where the project expects one.
 #[cfg(target_os = "linux")]
-fn reflink(object: &Path, destination: &Path, writable: bool) -> io::Result<io::Result<()>> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
+fn reflink(
+    object: &Path,
+    location: &Arc<Location>,
+    writable: bool,
+) -> io::Result<io::Result<Metadata>> {
+    use std::os::unix::fs::PermissionsExt;
     let source = read_unfollowed(object)?;
     let mode = writable_as(source.metadata()?.permissions(), writable).mode() & 0o7777;
-    let create = |temporary: &Path| {
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(temporary)
-    };
-    let cloned = publish_new(destination, create, |file| {
-        // the umask may have cleared bits of the mode asked for
+    let metadata = publish_new(location, mode, |file| {
         if file.metadata()?.permissions().mode() & 0o7777 != mode {
             file.set_permissions(Permissions::from_mode(mode))?;
         }
         rustix::fs::ioctl_ficlone(file, &source).map_err(io::Error::from)
     })?;
-    Ok(undo_on_error(
-        set_file_writable(&cloned, writable),
-        destination,
-    ))
+    Ok(Ok(metadata))
 }
 
-/// clones `object` to `destination` on a volume that clones, as refs does, failing when
-/// `destination` exists. the outer result says whether the clone was made, the inner whether it
-/// was then made writable or read-only as asked. the clone is made under a hidden name and named
-/// only once complete, as a copy is, since an interrupted clone would leave a file of zeros where
-/// the project expects one.
+#[cfg(target_os = "macos")]
+fn reflink(
+    object: &Path,
+    location: &Arc<Location>,
+    writable: bool,
+) -> io::Result<io::Result<Metadata>> {
+    let source = read_unfollowed(object)?;
+    location.clone_file(&source, writable).map(Ok)
+}
+
 #[cfg(windows)]
-fn reflink(object: &Path, destination: &Path, writable: bool) -> io::Result<io::Result<()>> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_READ_ATTRIBUTES: u32 = 0x80;
-    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-
-    // reflink-copy clones only into a file it creates itself
-    let create = |temporary: &Path| {
-        reflink_copy::reflink(object, temporary)?;
-        fs::OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(temporary)
-            .inspect_err(|_| {
-                let _ = fs::remove_file(temporary);
-            })
-    };
-    let cloned = publish_new(destination, create, |_| Ok(()))?;
-    // publishing clears windows attributes, so seal through the handle afterward
-    Ok(undo_on_error(
-        set_file_writable(&cloned, writable),
-        destination,
-    ))
-}
-
-/// clones `object` to `destination`, failing when `destination` exists. the outer result says
-/// whether the clone was made, the inner whether it was then made writable or read-only as asked.
-/// macos makes an apfs clone in one call, which never leaves a partial file.
-#[cfg(not(any(target_os = "linux", windows)))]
-fn reflink(object: &Path, destination: &Path, writable: bool) -> io::Result<io::Result<()>> {
-    reflink_copy::reflink(object, destination)?;
-    Ok(seal(destination, writable))
+fn reflink(
+    object: &Path,
+    location: &Arc<Location>,
+    writable: bool,
+) -> io::Result<io::Result<Metadata>> {
+    location.clone_file(object, writable).map(Ok)
 }
 
 /// whether a file has the reserved name of a copy or clone placement left unfinished.
@@ -883,14 +1091,24 @@ pub(crate) fn is_copy_temporary(name: &str) -> bool {
 
 /// copies the bytes of `object` into `output` and seals it as asked, all through the handle, so
 /// a link swapped in for the name `output` claimed is never written through.
-fn fill(object: &Path, mut output: &File, writable: bool, threads: Threads) -> io::Result<()> {
+fn fill(
+    object: &Path,
+    mut output: &File,
+    writable: bool,
+    threads: Threads,
+    stop: &Stop,
+    buffered: bool,
+) -> io::Result<()> {
     let mut input = read_unfollowed(object)?;
-    if threads.is_limited() {
+    if buffered {
+        copy_buffered(&mut input, &mut output, stop)?;
+    } else if threads.is_limited() {
         // a reader per copy would multiply the placement worker cap.
-        io::copy(&mut input, &mut output)?;
+        copy_stoppable(&mut input, &mut output, stop)?;
     } else {
-        transfer(input, output)?;
+        transfer(input, output, stop)?;
     }
+    check_stop(stop)?;
     set_file_writable(output, writable)
 }
 
@@ -906,58 +1124,111 @@ fn set_file_writable(output: &File, writable: bool) -> io::Result<()> {
 /// linux copies from file to file inside the kernel, with `copy_file_range`, which a network
 /// filesystem can even run on the server.
 #[cfg(target_os = "linux")]
-fn transfer(mut input: File, mut output: &File) -> io::Result<()> {
-    io::copy(&mut input, &mut output).map(drop)
+fn transfer(input: File, output: &File, stop: &Stop) -> io::Result<()> {
+    copy_stoppable(input, output, stop)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn transfer(mut input: File, mut output: &File) -> io::Result<()> {
+fn transfer(mut input: File, mut output: &File, stop: &Stop) -> io::Result<()> {
+    check_stop(stop)?;
     match usize::try_from(input.metadata()?.len()) {
         Ok(size) if size <= BLOCK => {
             let mut bytes = Vec::with_capacity(size);
-            input.read_to_end(&mut bytes)?;
-            output.write_all(&bytes)
+            Read::by_ref(&mut input)
+                .take(BLOCK as u64)
+                .read_to_end(&mut bytes)?;
+            output.write_all(&bytes)?;
+            if bytes.len() == BLOCK {
+                copy_stoppable(input, output, stop)
+            } else {
+                Ok(())
+            }
         }
-        _ => overlapped(input, output),
+        _ => overlapped(input, output, stop),
     }
 }
 
-/// how much a large copy reads at a time.
-#[cfg(not(target_os = "linux"))]
+/// bounds each `io::copy` operation so a stop is checked between blocks.
 const BLOCK: usize = 1 << 20;
+
+fn check_stop(stop: &Stop) -> io::Result<()> {
+    if stop.is_asked() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "stopped at your request",
+        ));
+    }
+    Ok(())
+}
+
+fn copy_buffered(mut input: impl Read, mut output: impl Write, stop: &Stop) -> io::Result<()> {
+    // copy_file_range may clone again on xfs; this experiment needs independent writes.
+    let mut bytes = [0; 8 * 1024];
+    loop {
+        check_stop(stop)?;
+        let count = match input.read(&mut bytes) {
+            Ok(0) => return Ok(()),
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        output.write_all(&bytes[..count])?;
+    }
+}
+
+fn copy_stoppable(mut input: impl Read, mut output: impl Write, stop: &Stop) -> io::Result<()> {
+    loop {
+        check_stop(stop)?;
+        if io::copy(&mut input.by_ref().take(BLOCK as u64), &mut output)? == 0 {
+            return Ok(());
+        }
+    }
+}
 
 /// copies `input` into `output` a block at a time, reading the next block on another thread
 /// while this one writes the last. with the disk never waiting on the other side, a copy keeps
 /// pace with the operating system's own: 1 GiB took 0.62 s against 0.99 s one block at a time
 /// on an nvme laptop.
-#[cfg(not(target_os = "linux"))]
-fn overlapped(mut input: File, mut output: &File) -> io::Result<()> {
+#[cfg(any(not(target_os = "linux"), test))]
+fn overlapped(mut input: File, mut output: &File, stop: &Stop) -> io::Result<()> {
     let (full, filled) = std::sync::mpsc::sync_channel::<io::Result<Vec<u8>>>(2);
     let (empty, spare) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
     for _ in 0..3 {
         let _ = empty.send(vec![0; BLOCK]);
     }
+    let caller = std::thread::current().id();
     std::thread::scope(move |scope| {
-        scope.spawn(move || {
+        let worker = crate::threads::scoped(scope, move || {
+            // a refused reader runs at join, when there is no concurrent queue consumer.
+            if std::thread::current().id() == caller {
+                return copy_stoppable(&mut input, output, stop);
+            }
             while let Ok(mut block) = spare.recv() {
                 block.resize(BLOCK, 0);
-                let read = input.read(&mut block);
+                let read = check_stop(stop).and_then(|()| input.read(&mut block));
                 let sent = match read {
-                    Ok(0) => return,
+                    Ok(0) => return Ok(()),
                     Ok(read) => {
                         block.truncate(read);
                         full.send(Ok(block))
                     }
-                    Err(err) => full.send(Err(err)),
+                    Err(error) => full.send(Err(error)),
                 };
                 if sent.is_err() {
-                    return;
+                    return Ok(());
                 }
             }
+            Ok(())
         });
+        if !worker.is_threaded() {
+            drop(filled);
+            drop(empty);
+            return worker.join();
+        }
         let mut written = Ok(());
         while let Ok(block) = filled.recv() {
             written = block.and_then(|block| {
+                check_stop(stop)?;
                 output.write_all(&block)?;
                 let _ = empty.send(block);
                 Ok(())
@@ -966,24 +1237,10 @@ fn overlapped(mut input: File, mut output: &File) -> io::Result<()> {
                 break;
             }
         }
-        // the reader stops once nobody takes its blocks, so the scope never waits on it
         drop(filled);
         drop(empty);
-        written
+        written.and(worker.join())
     })
-}
-
-/// makes a new reflink at `destination` writable or read-only, as asked. a hardlink is never
-/// sealed, because its flag is the object's.
-#[cfg(not(any(target_os = "linux", windows)))]
-fn seal(destination: &Path, writable: bool) -> io::Result<()> {
-    undo_on_error(set_writable(destination, writable), destination)
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-fn set_writable(path: &Path, writable: bool) -> io::Result<()> {
-    let permissions = writable_as(fs::metadata(path)?.permissions(), writable);
-    fs::set_permissions(path, permissions)
 }
 
 /// `permissions` changed to let the file's owner write it, or no one.
@@ -1004,15 +1261,6 @@ fn writable_as(mut permissions: Permissions, writable: bool) -> Permissions {
 fn writable_as(mut permissions: Permissions, writable: bool) -> Permissions {
     permissions.set_readonly(!writable);
     permissions
-}
-
-/// removes the file just made at `destination` when a later step failed, so placing it again
-/// starts clean.
-fn undo_on_error<T>(result: io::Result<T>, destination: &Path) -> io::Result<T> {
-    if result.is_err() {
-        let _ = fs::remove_file(destination);
-    }
-    result
 }
 
 #[cfg(test)]
