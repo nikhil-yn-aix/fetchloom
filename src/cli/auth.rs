@@ -61,9 +61,21 @@ async fn status(context: &Arc<Context>) -> Result<Report, Error> {
     let output = &context.output;
     let mut accounts = Vec::new();
     let mut missing = Vec::new();
+    if let Some(path) = auth::netrc::path(&auth::env).filter(|path| auth::netrc::too_open(path)) {
+        output.warn(&format!(
+            "other users of this machine can open {}, which holds logins; limit it to yourself with `chmod 600 {}`",
+            path.display(),
+            path.display()
+        ));
+    }
     for account in auth::listed(&auth::env) {
         let found = account.find(&auth::env);
         let (user, valid) = match &found {
+            // asking with a key that is never sent would only say the source refused it
+            Some(found) if !account.sendable(found) => {
+                warn_unsendable(output, &account, found);
+                (None, None)
+            }
             Some(found) if !context.offline.enabled() => check(context, &account, found).await,
             _ => (None, None),
         };
@@ -306,6 +318,13 @@ async fn check(
         return (None, None);
     };
     let net = context.net_with(vec![credential]);
+    // a dataverse host came from the person, through --host or their own earlier sign-in, so it
+    // may be on a private network, as `add` allows
+    if let Account::Dataverse(_) = account
+        && let Some(host) = check.url.host_str()
+    {
+        net.trust([host.to_owned()]);
+    }
     match net.get(&check.url).await {
         Ok(response) if (200..300).contains(&response.status) => {
             let user = response
@@ -536,7 +555,11 @@ fn sign_out(context: &Context, logout: &Logout) -> Result<Report, Error> {
 pub(super) async fn offer(context: &Arc<Context>, need: &Need) -> Result<bool, Error> {
     let output = &context.output;
     let account = &need.account;
-    let has_key = account.find(&auth::env).is_some();
+    let found = account.find(&auth::env);
+    if let Some(found) = found.as_ref().filter(|found| !account.sendable(found)) {
+        warn_unsendable(output, account, found);
+    }
+    let has_key = found.is_some();
     if let Some(terms) = need.terms.as_ref().filter(|_| has_key) {
         output.say(&format!("{:>11} {}", "Access", title(account)));
         output.say(&format!(
@@ -572,6 +595,19 @@ pub(super) async fn offer(context: &Arc<Context>, need: &Need) -> Result<bool, E
     Ok(true)
 }
 
+/// says a key was found but no request can carry it, naming where it is but never the key.
+fn warn_unsendable(output: &crate::output::Output, account: &Account, found: &Found) {
+    let fix = match &found.origin {
+        Origin::Variable(name) => format!("set {name} to the key alone"),
+        _ => format!("sign in again with `{}`", account.command()),
+    };
+    output.warn(&format!(
+        "the {} key in {} is never sent, since it holds a character no request header can carry, such as a line break; {fix}",
+        title(account),
+        found.origin,
+    ));
+}
+
 fn title(account: &Account) -> String {
     match account {
         Account::HuggingFace => "hugging face".to_owned(),
@@ -595,5 +631,55 @@ fn variable(account: &Account) -> &'static str {
         Account::HuggingFace => "HF_TOKEN",
         Account::Kaggle => "KAGGLE_API_TOKEN",
         Account::Login(_) => "NETRC",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::output::{Level, Output, Style};
+    use crate::source::recorded::block_on;
+
+    fn context() -> Arc<Context> {
+        let style = Style {
+            color: false,
+            unicode: false,
+            interactive: false,
+            watched: false,
+            links: false,
+        };
+        Arc::new(Context::new(Output::new(style, Level::Quiet, false, false)))
+    }
+
+    /// a dataverse host a person typed may be on a private network, as `add` allows, so its key
+    /// is checked there instead of the check being skipped.
+    #[test]
+    fn a_dataverse_key_is_checked_on_the_private_host_the_person_typed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let context = context();
+        let stop = context.stop.clone();
+        let (reached, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if listener.accept().is_ok() {
+                // the server speaks no TLS, so the retries its failed handshake starts can stop
+                stop.ask();
+                let _ = reached.send(());
+            }
+        });
+        let account = Account::parse("dataverse", Some(&format!("127.0.0.1:{port}"))).unwrap();
+        let found = Found {
+            origin: Origin::Keyring,
+            secret: "key".to_owned(),
+            login: None,
+        };
+        assert_eq!(block_on(check(&context, &account, &found)), (None, None));
+        assert!(
+            heard.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the key was never checked on the host the person typed"
+        );
     }
 }

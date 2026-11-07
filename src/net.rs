@@ -36,10 +36,14 @@ const IDLE: Duration = Duration::from_secs(30);
 const REDIRECTS: usize = 10;
 /// requests running at once to one host, so no server sees fetchloom as a flood.
 const PER_HOST: usize = 4;
+/// whether the logs already said a key cannot be sent, which they say once a run.
+static UNSENDABLE_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// a token from where its source keeps it, sent only to its own host and only over https.
+/// a token from where its source keeps it, sent only to its own host and port and only over
+/// https.
 #[derive(Clone)]
 pub(crate) struct Credential {
+    /// the host, with `:port` when the key belongs to another port than 443.
     pub(crate) host: String,
     pub(crate) header: &'static str,
     pub(crate) value: String,
@@ -139,7 +143,7 @@ pub(crate) struct Net {
     wire: OnceLock<Result<Wire, Error>>,
     offline: Offline,
     typed: address::Typed,
-    credentials: Vec<(String, HeaderName, HeaderValue, bool)>,
+    credentials: Vec<Key>,
     jobs: Arc<Semaphore>,
     hosts: Mutex<HashMap<String, Arc<Semaphore>>>,
     paces: pace::Paces,
@@ -151,6 +155,30 @@ pub(crate) struct Net {
     notify: Notify,
 }
 
+/// a credential as requests carry it: to one host and port.
+struct Key {
+    host: String,
+    port: u16,
+    name: HeaderName,
+    value: HeaderValue,
+    every_hop: bool,
+}
+
+/// the host and port a credential's host names: lowercase, with port 443 unless it names
+/// another. none when it is no plain host.
+fn key_origin(host: &str) -> Option<(String, u16)> {
+    let url = Url::parse(&format!("https://{host}/")).ok()?;
+    let plain = url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none();
+    if !plain {
+        return None;
+    }
+    Some((url.host_str()?.to_owned(), url.port_or_known_default()?))
+}
+
 /// the HTTP clients and the proxies their requests go through.
 struct Wire {
     client: reqwest::Client,
@@ -158,6 +186,8 @@ struct Wire {
     /// its own instead of sharing one with every other request to the host. made when first
     /// needed.
     apart: OnceLock<Result<reqwest::Client, Error>>,
+    /// the cookies both clients send, so a sign-in cookie reaches the added streams too.
+    cookies: Arc<reqwest::cookie::Jar>,
     typed: address::Typed,
     offline: bool,
     proxies: address::Proxies,
@@ -174,9 +204,11 @@ impl Wire {
     fn new(typed: &address::Typed, offline: bool) -> Result<Wire, Error> {
         // the process may already have a provider, which is fine
         let _ = rustls::crypto::ring::default_provider().install_default();
+        let cookies = Arc::new(reqwest::cookie::Jar::default());
         Ok(Wire {
-            client: Wire::client(typed, offline, false)?,
+            client: Wire::client(typed, offline, &cookies, false)?,
             apart: OnceLock::new(),
+            cookies,
             typed: typed.clone(),
             offline,
             proxies: address::Proxies::from_system(),
@@ -186,6 +218,7 @@ impl Wire {
     fn client(
         typed: &address::Typed,
         offline: bool,
+        cookies: &Arc<reqwest::cookie::Jar>,
         apart: bool,
     ) -> Result<reqwest::Client, Error> {
         let builder = reqwest::Client::builder()
@@ -196,7 +229,7 @@ impl Wire {
             .redirect(reqwest::redirect::Policy::none())
             // earthdata's archives sign a person in through a redirect to urs.earthdata.nasa.gov,
             // which hands back a cookie the archive then asks for. cookies live for this run only
-            .cookie_store(true);
+            .cookie_provider(cookies.clone());
         let builder = if apart { builder.http1_only() } else { builder };
         builder.build().map_err(|err| {
             Error::new(
@@ -211,7 +244,7 @@ impl Wire {
             Lane::Shared => Ok(&self.client),
             Lane::Apart => self
                 .apart
-                .get_or_init(|| Wire::client(&self.typed, self.offline, true))
+                .get_or_init(|| Wire::client(&self.typed, self.offline, &self.cookies, true))
                 .as_ref()
                 .map_err(Clone::clone),
         }
@@ -220,19 +253,36 @@ impl Wire {
 
 impl Net {
     pub(crate) fn new(options: Options, work: Arc<Work>, stop: Arc<Stop>, notify: Notify) -> Net {
-        // one value per header and host: the first, so a key just signed in with wins over an
-        // older one for the same host
+        // one value per header, host and port: the first, so a key just signed in with wins over
+        // an older one for the same host
         let mut seen = std::collections::HashSet::new();
         let credentials = options
             .credentials
             .into_iter()
             .filter_map(|credential| {
+                let (host, port) = key_origin(&credential.host)?;
                 let name = HeaderName::from_static(credential.header);
-                let mut value = HeaderValue::from_str(&credential.value).ok()?;
+                let Ok(mut value) = HeaderValue::from_str(&credential.value) else {
+                    // the host and header only; the value is the secret
+                    if !UNSENDABLE_TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        tracing::warn!(
+                            host,
+                            header = credential.header,
+                            "a key was found but cannot be sent, since no header holds its value"
+                        );
+                    }
+                    return None;
+                };
                 value.set_sensitive(true);
-                Some((credential.host, name, value, credential.every_hop))
+                Some(Key {
+                    host,
+                    port,
+                    name,
+                    value,
+                    every_hop: credential.every_hop,
+                })
             })
-            .filter(|(host, name, ..)| seen.insert((host.to_ascii_lowercase(), name.clone())))
+            .filter(|key| seen.insert((key.host.clone(), key.port, key.name.clone())))
             .collect();
         Net {
             wire: OnceLock::new(),
@@ -285,7 +335,7 @@ impl Net {
     pub(crate) fn credential_hosts(&self) -> Vec<&str> {
         self.credentials
             .iter()
-            .map(|(host, ..)| host.as_str())
+            .map(|key| key.host.as_str())
             .collect()
     }
 
@@ -377,7 +427,8 @@ impl Net {
     }
 
     /// a GET with the user agent and, when `credentials` allows, the credential for this exact
-    /// host.
+    /// host and port, over https only. a key for port 443 never goes to another port of its
+    /// host, as curl's CVE-2022-27776 let one.
     fn request(
         &self,
         client: &reqwest::Client,
@@ -385,13 +436,18 @@ impl Net {
         credentials: bool,
     ) -> reqwest::RequestBuilder {
         let mut request = client.get(url.clone());
-        let secure = url.scheme() == "https" && url.port_or_known_default() == Some(443);
-        if secure && let Some(host) = url.host_str() {
-            for (owner, name, value, every_hop) in &self.credentials {
-                if (credentials || *every_hop) && host.eq_ignore_ascii_case(owner) {
+        if url.scheme() == "https"
+            && let Some(host) = url.host_str()
+        {
+            let port = url.port_or_known_default();
+            for key in &self.credentials {
+                if (credentials || key.every_hop)
+                    && port == Some(key.port)
+                    && host.eq_ignore_ascii_case(&key.host)
+                {
                     // the header name only; the value is the secret
-                    tracing::debug!(host, header = %name, "sending a stored credential");
-                    request = request.header(name.clone(), value.clone());
+                    tracing::debug!(host, header = %key.name, "sending a stored credential");
+                    request = request.header(key.name.clone(), key.value.clone());
                 }
             }
         }
@@ -532,5 +588,47 @@ mod tests {
             .iter()
             .collect();
         assert_eq!(sent, ["new"]);
+    }
+
+    /// a sign-in cookie, as earthdata hands out, reaches the added streams of a split download
+    /// too.
+    #[test]
+    fn both_clients_keep_cookies_in_one_jar() {
+        use crate::source::recorded::block_on;
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let serving = std::thread::spawn(move || {
+            let mut heads = Vec::new();
+            for cookie in ["Set-Cookie: session=abc; Path=/\r\n", ""] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0; 1];
+                while !head.ends_with(b"\r\n\r\n")
+                    && stream.read(&mut byte).is_ok_and(|read| read == 1)
+                {
+                    head.push(byte[0]);
+                }
+                heads.push(String::from_utf8_lossy(&head).to_ascii_lowercase());
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\n{cookie}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+            heads
+        });
+        let options = Options {
+            offline: Offline::No,
+            jobs: 1,
+            credentials: Vec::new(),
+            split: Splitting::WhenSlow,
+        };
+        let net = Net::new(options, Arc::default(), Arc::default(), Arc::new(|_| {}));
+        net.typed(&url);
+        assert!(block_on(net.send(&url, |request| request)).is_ok());
+        assert!(block_on(net.send_apart(&url, |request| request)).is_ok());
+        let heads = serving.join().unwrap();
+        assert!(heads[1].contains("cookie: session=abc"), "{}", heads[1]);
     }
 }

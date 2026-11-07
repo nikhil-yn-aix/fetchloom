@@ -58,6 +58,13 @@ impl Expect {
     pub(crate) fn proves(&self) -> bool {
         self.sha256.is_some() || self.md5.is_some()
     }
+
+    /// whether the hashes alone decide whether the bytes are the file: a pinned SHA-256, or a
+    /// stated MD5 with the size. no answer's validator then matters, since the check at the end
+    /// catches bytes from another version.
+    pub(crate) fn pins(&self) -> bool {
+        self.sha256.is_some() || (self.md5.is_some() && self.size.is_some())
+    }
 }
 
 pub(crate) struct Fetch {
@@ -232,6 +239,32 @@ impl Batch {
     }
 }
 
+/// how far into the file the bytes a download holds reach, so a try that got further than any
+/// before earns the tries back, while one that only fetches the same bytes again does not.
+#[derive(Default)]
+struct Reach {
+    held: AtomicU64,
+    furthest: AtomicU64,
+}
+
+impl Reach {
+    fn hear(&self, event: &Event) {
+        match event {
+            Event::Started { resumed, .. } => self.held.store(*resumed, Ordering::Relaxed),
+            Event::Bytes(bytes) => {
+                self.held.fetch_add(*bytes, Ordering::Relaxed);
+            }
+            Event::Waiting | Event::WebPage { .. } => {}
+        }
+    }
+
+    /// whether the last try reached further than any before.
+    fn further(&self) -> bool {
+        let held = self.held.load(Ordering::Relaxed);
+        self.furthest.fetch_max(held, Ordering::Relaxed) < held
+    }
+}
+
 impl Net {
     /// puts the file into the cache, downloading only what the cache does not already hold.
     /// `on` sees every event and may stop the download by returning an error.
@@ -304,11 +337,26 @@ impl Net {
         // answers did not match
         let mut split = true;
         let mut retry = Retry::new(self, &fetch.url);
+        let reach = Reach::default();
+        let watched = |event: Event| {
+            reach.hear(&event);
+            on(event)
+        };
         loop {
-            match self
-                .attempt(&from, fetch, partial, validators.as_ref(), on, &mut split)
-                .await
-            {
+            let answer = self
+                .attempt(
+                    &from,
+                    fetch,
+                    partial,
+                    validators.as_ref(),
+                    &watched,
+                    &mut split,
+                )
+                .await;
+            if reach.further() {
+                retry.progressed();
+            }
+            match answer {
                 Ok(Answer::NotModified) => {
                     return known
                         .map(|record| fetched(record, Origin::NotModified))
@@ -525,6 +573,7 @@ impl Net {
             from,
             key: &fetch.from,
             validators: &validators,
+            pinned: fetch.expect.pins(),
             total,
             on,
             slow,

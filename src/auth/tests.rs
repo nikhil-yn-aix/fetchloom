@@ -63,6 +63,29 @@ fn the_hugging_face_token_is_found_where_its_tools_look() {
         found(&[("HF_TOKEN_PATH", named), ("HF_TOKEN", "hf_env")]).as_deref(),
         Some("hf_env")
     );
+    // huggingface_hub still reads the older variable, after HF_TOKEN and before any file
+    assert_eq!(
+        found(&[
+            ("HF_TOKEN_PATH", named),
+            ("HUGGING_FACE_HUB_TOKEN", "hf_old")
+        ])
+        .as_deref(),
+        Some("hf_old")
+    );
+    assert_eq!(
+        found(&[("HUGGING_FACE_HUB_TOKEN", "hf_old"), ("HF_TOKEN", "hf_env")]).as_deref(),
+        Some("hf_env")
+    );
+    // as there, a blank HF_TOKEN still hides the older variable
+    assert_eq!(
+        found(&[("HF_TOKEN", " "), ("HUGGING_FACE_HUB_TOKEN", "hf_old")]).as_deref(),
+        Some("hf_cache")
+    );
+    let var = machine(root, &[("HUGGING_FACE_HUB_TOKEN", "hf_old")]);
+    assert_eq!(
+        Account::HuggingFace.find(&var).map(|found| found.origin),
+        Some(Origin::Variable("HUGGING_FACE_HUB_TOKEN"))
+    );
 }
 
 #[test]
@@ -129,6 +152,78 @@ fn a_dataverse_token_goes_only_to_the_installation_it_names() {
             .find(&var)
             .map(|f| f.secret),
         None
+    );
+}
+
+#[test]
+fn a_dataverse_host_keeps_its_port_and_nothing_else() {
+    let parse = |host: &str| Account::parse("dataverse", Some(host));
+    for (typed, account) in [
+        ("dv.lab:8443", "dv.lab:8443"),
+        ("https://DV.lab:8443/", "dv.lab:8443"),
+        ("dv.lab:443", "dv.lab"),
+        ("https://dv.lab", "dv.lab"),
+        ("[::1]:8443", "[::1]:8443"),
+    ] {
+        assert_eq!(
+            parse(typed).unwrap(),
+            Account::Dataverse(account.to_owned()),
+            "{typed}"
+        );
+    }
+    for typed in [
+        "user:pw@dv.lab",
+        "https://user@dv.lab/",
+        "dv.lab/path",
+        "dv.lab?x=1",
+        "dv.lab#top",
+        "dv.lab:port",
+        "",
+    ] {
+        let error = parse(typed).unwrap_err();
+        assert_eq!(error.kind, Kind::Usage, "{typed}");
+        assert!(!error.message.contains("pw"), "{}", error.message);
+    }
+    let account = parse("dv.lab:8443").unwrap();
+    let found = Found {
+        origin: Origin::Keyring,
+        secret: "k".to_owned(),
+        login: None,
+    };
+    assert_eq!(account.credential(&found).unwrap().host, "dv.lab:8443");
+    assert_eq!(
+        account.check().unwrap().url.as_str(),
+        "https://dv.lab:8443/api/users/:me"
+    );
+    assert_eq!(
+        account.command(),
+        "fetchloom auth login dataverse --host dv.lab:8443"
+    );
+}
+
+#[test]
+fn a_dataverse_url_with_a_port_names_that_installation() {
+    let home = tempfile::tempdir().unwrap();
+    let var = machine(
+        home.path(),
+        &[
+            ("DATAVERSE_URL", "https://dv.lab:8443/"),
+            ("DATAVERSE_API_TOKEN", "dv"),
+        ],
+    );
+    assert_eq!(dataverses(&var), ["dv.lab:8443"]);
+    let account = Account::Dataverse("dv.lab:8443".into());
+    assert_eq!(account.find(&var).map(|f| f.secret).as_deref(), Some("dv"));
+    assert_eq!(
+        Account::Dataverse("dv.lab".into())
+            .find(&var)
+            .map(|f| f.secret),
+        None
+    );
+    assert!(
+        credentials(&var)
+            .iter()
+            .any(|c| c.host == "dv.lab:8443" && c.header == "x-dataverse-key")
     );
 }
 
@@ -334,4 +429,46 @@ fn names_people_type_find_their_account() {
         Account::Login("urs.earthdata.nasa.gov".into()).command(),
         "fetchloom auth login earthdata"
     );
+}
+
+/// a key with a line break inside cannot go in a header, so it is never sent, and `auth` says
+/// so instead of the request going out without it in silence.
+#[test]
+fn a_key_a_header_cannot_carry_is_not_sendable() {
+    let home = tempfile::tempdir().unwrap();
+    let var = machine(home.path(), &[("HF_TOKEN", "hf_one\nhf_two")]);
+    let found = Account::HuggingFace.find(&var).unwrap();
+    assert!(!Account::HuggingFace.sendable(&found));
+    let var = machine(home.path(), &[("HF_TOKEN", "hf_one")]);
+    let found = Account::HuggingFace.find(&var).unwrap();
+    assert!(Account::HuggingFace.sendable(&found));
+    let login = Found {
+        origin: Origin::Keyring,
+        secret: "pw".to_owned(),
+        login: Some("ada\r\nx-other: 1".to_owned()),
+    };
+    // a login travels as base64, which any header carries
+    assert!(Account::Login("data.example.edu".into()).sendable(&login));
+}
+
+#[test]
+fn a_netrc_others_can_open_is_told_apart() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join(".netrc");
+    assert!(!netrc::too_open(&path), "a missing file is no risk");
+    netrc::save(&path, "a.example", "ada", "pw").unwrap();
+    assert!(!netrc::too_open(&path), "saved for its owner only");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(netrc::too_open(&path));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o620)).unwrap();
+        assert!(
+            netrc::too_open(&path),
+            "python's netrc refuses any access but the owner's"
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!netrc::too_open(&path));
+    }
 }

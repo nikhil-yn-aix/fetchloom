@@ -252,6 +252,44 @@ fn a_refusal_page_reaches_the_divert_with_its_status() {
     assert_eq!(err.message, "/file 403 over quota");
 }
 
+/// a server nobody typed cannot send a download on to a cloud's metadata service, which oracle
+/// keeps at 192.0.0.192, or to a private address wrapped in IPv6.
+#[test]
+fn a_redirect_to_a_metadata_address_is_refused() {
+    for target in [
+        "http://192.0.0.192/opc/v2/instance/",
+        "http://[::169.254.169.254]/latest/",
+        "http://[2002:a9fe:a9fe::1]/latest/",
+    ] {
+        let (url, _) = serve(vec![reply("302 Found", &[("Location", target)], "")]);
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache::open(folder.path().join("cache")).unwrap();
+        let net = net(&url);
+        let fetch = Fetch::new(url.join("file").unwrap());
+        let result = block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                net.download(&fetch, &cache, &|_| Ok(())),
+            )
+            .await
+        });
+        let Ok(Err(error)) = result else {
+            panic!("the redirect to {target} was followed");
+        };
+        assert_eq!(
+            error.kind,
+            Kind::NetworkRefused,
+            "{target}: {}",
+            error.message
+        );
+        assert!(
+            error.message.contains("private address"),
+            "{}",
+            error.message
+        );
+    }
+}
+
 #[test]
 fn an_html_file_the_server_names_is_the_file() {
     let (url, _) = serve(vec![reply(
@@ -299,6 +337,43 @@ fn a_resume_answered_from_another_version_starts_over() {
         let stored = fs::read(cache.object_path(&fetched.digest)).unwrap();
         assert_eq!(String::from_utf8(stored).unwrap(), "BBBBBBBB", "{}", old.0);
     }
+}
+
+/// a link that breaks again and again still finishes a file while every try moves it on, as a
+/// long download over a connection that drops every few minutes does.
+#[test]
+fn tries_that_move_the_file_on_earn_the_tries_back() {
+    let body = "abcdefg";
+    let total = body.len();
+    // every answer brings one byte and breaks, more times than a request has tries
+    let mut responses = vec![
+        format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {total}\r\nETag: \"v1\"\r\n\r\na"
+        )
+        .into_bytes(),
+    ];
+    for at in 1..total {
+        responses.push(
+            format!(
+                "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Length: {}\r\n\
+                 Content-Range: bytes {at}-{}/{total}\r\nETag: \"v1\"\r\n\r\n{}",
+                total - at,
+                total - 1,
+                &body[at..=at]
+            )
+            .into_bytes(),
+        );
+    }
+    assert!(responses.len() > crate::net::ATTEMPTS as usize);
+    let (url, asked) = serve(responses);
+    let folder = tempfile::tempdir().unwrap();
+    let cache = Cache::open(folder.path().join("cache")).unwrap();
+    let net = net(&url);
+    let fetched = block_on(net.download(&Fetch::new(url.clone()), &cache, &|_| Ok(()))).unwrap();
+    let stored = fs::read(cache.object_path(&fetched.digest)).unwrap();
+    assert_eq!(stored, body.as_bytes());
+    assert_eq!(asked.lock().unwrap().len(), total);
+    assert_eq!(net.work.counts().retries, total as u64 - 1);
 }
 
 /// zenodo serves files with neither an `ETag` nor a `Last-Modified`, but states each file's MD5,

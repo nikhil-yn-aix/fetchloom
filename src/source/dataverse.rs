@@ -120,9 +120,12 @@ impl Dataset {
         }
     }
 
-    /// the account a key for this install is saved under.
+    /// the account a key for this install is saved under: its host, with its port when that is
+    /// not 443, as the key only goes there.
     pub(super) fn account(&self) -> crate::auth::Account {
-        crate::auth::Account::Dataverse(self.host_name().to_ascii_lowercase())
+        let host = crate::auth::dataverse_host(&self.host)
+            .unwrap_or_else(|| self.host_name().to_ascii_lowercase());
+        crate::auth::Account::Dataverse(host)
     }
 
     /// asks the install's native API for the dataset's files.
@@ -132,7 +135,7 @@ impl Dataset {
         }
         let response = api.get(&self.url()?).await?;
         let answer: version::Answer = self.answer(&response)?;
-        answer.listing(self)
+        answer.listing(self, &super::env)
     }
 
     fn answer<T: serde::de::DeserializeOwned>(&self, response: &Response) -> Result<T, Error> {
@@ -148,6 +151,9 @@ impl Dataset {
         })
     }
 
+    /// `/api/datasets/:persistentId/versions/<version>`. without a version it names the newest
+    /// published one, since the dataset alone answers with the newest version the key may see,
+    /// a draft for its curators.
     fn url(&self) -> Result<Url, Error> {
         let Item::Dataset(pid) = &self.item else {
             return Err(self.invalid("a file has no dataset listing URL"));
@@ -157,12 +163,11 @@ impl Dataset {
             self.host
         ))
         .map_err(|_| self.invalid("the dataset URL is invalid"))?;
-        if let Some(version) = &self.version {
-            url.path_segments_mut()
-                .map_err(|()| self.invalid("the dataset URL has no path"))?
-                .pop_if_empty()
-                .extend(["versions", version]);
-        }
+        let version = self.version.as_deref().unwrap_or(":latest-published");
+        url.path_segments_mut()
+            .map_err(|()| self.invalid("the dataset URL has no path"))?
+            .pop_if_empty()
+            .extend(["versions", version]);
         url.query_pairs_mut().append_pair("persistentId", pid);
         Ok(url)
     }
