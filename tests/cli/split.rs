@@ -155,3 +155,70 @@ fn saved_ranges(sandbox: &Sandbox) -> bool {
                 })
         })
 }
+
+#[test]
+fn a_date_that_does_not_distinguish_versions_is_not_resumed() -> Result {
+    check_a_replacement_is_whole(
+        "Date: Wed, 21 Oct 2015 07:28:00 GMT\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n"
+            .to_owned(),
+    )
+}
+
+#[test]
+fn malformed_tags_cannot_splice_versions() -> Result {
+    for tag in ["", "v1", "w/\"v1\"", "\"v1\", \"v2\"", "\"unfinished"] {
+        check_a_replacement_is_whole(format!("ETag: {tag}\r\n"))?;
+    }
+    Ok(())
+}
+
+fn check_a_replacement_is_whole(validators: String) -> Result {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/payload.bin", listener.local_addr()?);
+    let serving = std::thread::spawn(move || -> std::io::Result<Vec<String>> {
+        let mut asked = Vec::new();
+        for attempt in 0..2 {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+            let mut head = Vec::new();
+            let mut byte = [0; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte)? == 1 {
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            let (status, range, length, body) = if attempt == 0 {
+                ("200 OK", "", 8, "aaaa")
+            } else if head.contains("range:") {
+                (
+                    "206 Partial Content",
+                    "Content-Range: bytes 4-7/8\r\n",
+                    4,
+                    "BBBB",
+                )
+            } else {
+                ("200 OK", "", 8, "BBBBBBBB")
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {length}\r\n{range}{validators}\r\n{body}"
+            );
+            asked.push(head);
+            stream.write_all(response.as_bytes())?;
+        }
+        Ok(asked)
+    });
+    let sandbox = Sandbox::new()?;
+    let output = sandbox.run(&["--json", "get", &url, "--no-extract", "-o", "out"])?;
+    let asked = serving.join().unwrap()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    assert_eq!(
+        fs::read(sandbox.work().join("out/payload.bin"))?,
+        b"BBBBBBBB"
+    );
+    assert!(!asked[1].contains("range:"), "{}", asked[1]);
+    assert_eq!(json(&output)?["work"]["resumes"], 0);
+    Ok(())
+}

@@ -142,6 +142,8 @@ impl Sandbox {
             .current_dir(self.work())
             .env("FETCHLOOM_CACHE", self.cache())
             .env("CLICOLOR", "0")
+            .env("LC_ALL", "C.UTF-8")
+            .env("TERM", "xterm")
             .env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("APPDATA", &home)
@@ -174,7 +176,18 @@ impl Sandbox {
                 None => script.env_remove(name),
             };
         }
+        script
+            .env("SHELL", "/bin/sh")
+            .env_remove("ENV")
+            .env_remove("BASH_ENV");
         match script.output() {
+            Ok(output) if !output.status.success() => Err(format!(
+                "terminal command exited with {}: {}{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            )
+            .into()),
             Ok(output) => Ok(Some(
                 String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
             )),
@@ -874,5 +887,44 @@ fn dropping_a_server_interrupts_an_unreleased_response() -> Result {
     dropping.join().map_err(|_| "server shutdown panicked")?;
     client.set_read_timeout(Some(Duration::from_secs(1)))?;
     assert_eq!(client.read(&mut [0])?, 0);
+    Ok(())
+}
+
+#[test]
+fn commands_define_their_output_environment() -> Result {
+    let sandbox = Sandbox::new()?;
+    let command = sandbox.command(&["--version"]);
+    for (name, value) in [("LC_ALL", "C.UTF-8"), ("TERM", "xterm"), ("CLICOLOR", "0")] {
+        let actual = command
+            .get_envs()
+            .find(|(key, _)| *key == name)
+            .and_then(|(_, value)| value);
+        assert_eq!(actual, Some(std::ffi::OsStr::new(value)), "{name}");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn terminal_commands_report_failures() -> Result {
+    let sandbox = Sandbox::new()?;
+    match sandbox.on_a_terminal(&["--not-a-fetchloom-option"]) {
+        Ok(None) | Err(_) => Ok(()),
+        Ok(Some(screen)) => {
+            Err(format!("a failed terminal command returned success: {screen}").into())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn terminal_commands_use_a_known_shell() -> Result {
+    let sandbox = Sandbox::new()?;
+    if let Some(screen) = sandbox.on_a_terminal(&["--version"])? {
+        assert_eq!(
+            screen.trim(),
+            concat!("fetchloom ", env!("CARGO_PKG_VERSION"))
+        );
+    }
     Ok(())
 }
