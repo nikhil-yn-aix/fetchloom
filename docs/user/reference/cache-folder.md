@@ -21,6 +21,7 @@ nonempty `FETCHLOOM_CACHE` overrides the root and may be relative to the working
 ```text
 <cache>/
   CACHEDIR.TAG
+  gc.lock
   reminded
   objects/<first 2 sha256 digits>/<remaining 62 digits>
   partial/<sha256 of URL>.part
@@ -36,7 +37,7 @@ nonempty `FETCHLOOM_CACHE` overrides the root and may be relative to the working
   tmp/
 ```
 
-`CACHEDIR.TAG` starts with `Signature: 8a477f597d28d172789f06886806bc55` to let backup tools skip the cache. `reminded` is empty; its modification time is when fetchloom last [checked for bytes no project needs](../commands/cache.md#reminder). opening, verifying and collecting the cache ignore unknown top-level files.
+`CACHEDIR.TAG` starts with `Signature: 8a477f597d28d172789f06886806bc55` to let backup tools skip the cache. `gc.lock` is empty; commands that use the cache hold it with a shared OS lock and `cache gc` holds it alone, so gc waits for them ([runs that use the cache](../commands/cache.md#runs-that-use-the-cache)). `reminded` is empty; its modification time is when fetchloom last [checked for bytes no project needs](../commands/cache.md#reminder). opening, verifying and collecting the cache ignore unknown top-level files.
 
 objects hold read-only payloads. each archive stages its read-only `.new` members in a unique `.stage` folder under `tmp/`. its writer holds the empty `lock` file open with an exclusive OS lock through publication and cleanup.
 
@@ -67,7 +68,7 @@ a split download adds `ranges`, the pieces finished past the prefix, each with `
 
 progress is saved about once a second while writing. resumption rehashes the prefix, keeps the ranges whose bytes still hash to their record when the download may split again, and truncates or overwrites the rest.
 
-the `.lock` file coordinates writers; its contents are unused. gc removes an abandoned download's `.part` and `.json` but keeps its `.lock`, since a run waiting for that download may already have it open. without OS file locks, downloads use unique names under `tmp/` and cannot resume across runs.
+the `.lock` file coordinates writers; its contents are unused. gc removes an abandoned download's `.part` and `.json`, and the `.lock` of any download nobody holds, finished or abandoned, without counting it among the freed leftovers. a run that opened a `.lock` just before gc removed it notices, once it holds the lock, that the name now points elsewhere or nowhere, and opens the name again, so two runs never own one download. without OS file locks, downloads use unique names under `tmp/` and cannot resume across runs.
 
 ## other indexes
 

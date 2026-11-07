@@ -85,18 +85,26 @@ pub(super) async fn add(context: &Context, mut args: Add) -> Result<Report, Erro
     };
     let mut addition = resolve_add(context, &net, &args, &parsed).await?;
     let (old, lock_text) = project.lock_and_text()?.unzip();
+    let lock_seen = lock_text
+        .as_deref()
+        .map(|text| digest::sha256(text.as_bytes()));
     if args.name.is_none()
         && let Some(name) = present(manifest, old.as_ref(), &addition.entry, &addition.listing)
     {
         let work = Loop::new(context, project, net, cache);
+        let seen = Seen {
+            manifest: digest::sha256(adding.text.as_deref().unwrap_or_default().as_bytes()),
+            lock: lock_seen,
+        };
         return again(
             &work,
             manifest,
-            old.as_ref(),
+            old,
             &name,
             &addition.entry,
             &addition.listing,
             dry_run,
+            &seen,
         )
         .await;
     }
@@ -121,15 +129,21 @@ pub(super) async fn add(context: &Context, mut args: Add) -> Result<Report, Erro
     let (updated, new_manifest) = added(text, &name, &args, &addition)?;
     let work = Loop::new(context, project, net, cache).telling(&name);
     if dry_run {
-        return preview_add(&work, &new_manifest, old.as_ref(), name, addition.listing).await;
+        return preview_add(&work, &new_manifest, old, name, addition.listing).await;
     }
     project.write(manifest::FILE, updated.as_bytes())?;
     let before = (adding.text.as_deref(), lock_text.as_deref());
+    // data.toml as just written and data.lock as read, for the state to record as synced
+    let seen = Seen {
+        manifest: digest::sha256(updated.as_bytes()),
+        lock: lock_seen,
+    };
     let (lock_changed, placement) = sync_add(
         &work,
         &new_manifest,
-        old.as_ref(),
+        old,
         before,
+        &seen,
         &name,
         addition.listing,
     )
@@ -246,7 +260,7 @@ fn added(
 async fn preview_add(
     work: &Loop<'_>,
     manifest: &Manifest,
-    old: Option<&Lock>,
+    old: Option<Lock>,
     name: String,
     listing: Listing,
 ) -> Result<Report, Error> {
@@ -273,8 +287,9 @@ async fn preview_add(
 async fn sync_add(
     work: &Loop<'_>,
     manifest: &Manifest,
-    old: Option<&Lock>,
+    old: Option<Lock>,
     before: (Option<&str>, Option<&str>),
+    seen: &Seen,
     name: &str,
     listing: Listing,
 ) -> Result<(bool, Placement), Error> {
@@ -285,7 +300,7 @@ async fn sync_add(
         &Upgrade::Nothing,
         false,
         Some((name.to_owned(), listing)),
-        None,
+        Read::Planned(seen),
     )
     .await
     .map_err(|error| restore(work.project, before, name, error))
@@ -392,15 +407,21 @@ fn present(
 }
 
 /// `add` of a dataset data.toml already has. with the same settings nothing changes, so running
-/// the same `add` twice is safe; other settings need a choice only the person can make.
+/// the same `add` twice is safe; other settings need a choice only the person can make. `seen`
+/// holds data.toml and data.lock as read.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the add it continues has resolved each of them already"
+)]
 async fn again(
     work: &Loop<'_>,
     manifest: &Manifest,
-    old: Option<&Lock>,
+    old: Option<Lock>,
     name: &str,
     entry: &manifest::Entry,
     listing: &Listing,
     dry_run: bool,
+    seen: &Seen,
 ) -> Result<Report, Error> {
     let existing = &manifest.datasets[name];
     let differs = if existing.select != entry.select || existing.exclude != entry.exclude {
@@ -436,8 +457,16 @@ async fn again(
             preview,
         ));
     }
-    let (lock_changed, placement) =
-        sync_all(work, manifest, old, &Upgrade::Nothing, false, None, None).await?;
+    let (lock_changed, placement) = sync_all(
+        work,
+        manifest,
+        old,
+        &Upgrade::Nothing,
+        false,
+        None,
+        Read::Planned(seen),
+    )
+    .await?;
     // a project that became a git repository after its first add gets its ignore rule now
     ignore_data(work, manifest)?;
     let contents = if has_files(work, manifest, name)? {
@@ -574,11 +603,11 @@ pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, 
     let (lock_changed, placement) = sync_all(
         &work,
         &manifest,
-        old.as_ref(),
+        old,
         &Upgrade::Nothing,
         args.force,
         None,
-        Some(&seen),
+        Read::Settled(&seen),
     )
     .await?;
     if !lock_changed
@@ -646,7 +675,7 @@ async fn preview_sync(
         peek_cache()?,
     );
     let (lock_changed, preview) =
-        preview_all(&work, manifest, old.as_ref(), force, None, Some(seen)).await?;
+        preview_all(&work, manifest, old, force, None, Some(seen)).await?;
     let nothing = !lock_changed && preview.changes_nothing();
     dry_run_done(
         &context.output,
@@ -690,13 +719,10 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
         Arc::new(net(context, &manifest)),
         open_cache()?,
     );
-    let empty = Lock::default();
-    let lock = work
-        .relock(&manifest, old.as_ref().unwrap_or(&empty), &upgrade, None)
-        .await?;
-    let changed = work.write_lock(old.as_ref(), &lock)?;
+    let (lock, before) = work.relock(&manifest, old, &upgrade, None).await?;
+    let changed = work.write_lock(&before, &lock)?.is_some();
     work.drop_unpacked(&lock);
-    let moved = engine::tell_upgrades(&context.output, old.as_ref().unwrap_or(&empty), &lock);
+    let moved = engine::tell_upgrades(&context.output, &before, &lock);
     if changed {
         context.output.done("Locked", "data.toml into data.lock");
         context.output.next(&format!(
@@ -765,7 +791,8 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<PathBuf,
         let _held = hold(context, &project, "path").await?;
         // many jobs on a cluster may ask at once: the first syncs, and the rest find its work
         // done once they hold the lock, so they answer without syncing in turn
-        manifest = project.manifest()?.1;
+        let (text, reread) = project.manifest()?;
+        manifest = reread;
         known(&manifest, name, "path")?;
         check_member(&project, &manifest, name, file)?;
         if !ready(context, &project, &manifest, name)? {
@@ -775,14 +802,21 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<PathBuf,
                 Arc::new(net(context, &manifest)),
                 open_cache()?,
             );
+            let read = project.lock_and_text()?;
+            let seen = Seen {
+                manifest: digest::sha256(text.as_bytes()),
+                lock: read
+                    .as_ref()
+                    .map(|(_, text)| digest::sha256(text.as_bytes())),
+            };
             sync_all(
                 &work,
                 &manifest,
-                project.lock()?.as_ref(),
+                read.map(|(lock, _)| lock),
                 &Upgrade::Nothing,
                 false,
                 None,
-                None,
+                Read::Planned(&seen),
             )
             .await?;
         }
@@ -941,44 +975,58 @@ fn ready(
         }))
 }
 
-/// the lock, the cache and the data folder brought in line, in that order. given data.toml and
-/// data.lock as `seen` before the run, a data folder still as a complete sync left them needs no
-/// plan, and the state records them as this run leaves them.
+/// data.toml and data.lock as a run read them, which the state records as the run leaves them.
+#[derive(Clone, Copy)]
+enum Read<'a> {
+    /// a data folder still as a complete sync left them needs no plan, as `sync` finds.
+    Settled(&'a Seen),
+    /// the run plans even so, as `add` and `path` must, since they answer from what planning
+    /// learns, such as what an archive holds.
+    Planned(&'a Seen),
+}
+
+/// the lock, the cache and the data folder brought in line, in that order, and the state left
+/// recording data.toml and data.lock as `read` and as this run leaves them.
 async fn sync_all(
     work: &Loop<'_>,
     manifest: &Manifest,
-    old: Option<&Lock>,
+    old: Option<Lock>,
     upgrade: &Upgrade,
     force: bool,
     given: Option<(String, Listing)>,
-    seen: Option<&Seen>,
+    read: Read<'_>,
 ) -> Result<(bool, Placement), Error> {
     let mut survey = Survey::read(work.project, &manifest.data_dir, work.context.threads);
     survey.check_doubted(&work.project.root, &work.cache)?;
     disk::audit(work.project, &survey, &work.cache)?;
-    if let Some(seen) = seen
-        && let Some(placement) = place::untouched(work.project, manifest, &survey, seen, true)?
-    {
-        register(work);
-        return Ok((false, placement));
-    }
-    let empty = Lock::default();
-    let lock = work
-        .relock(manifest, old.unwrap_or(&empty), upgrade, given)
+    let seen = match read {
+        Read::Settled(seen) => {
+            if let Some(placement) = place::untouched(work.project, manifest, &survey, seen, true)?
+            {
+                register(work);
+                return Ok((false, placement));
+            }
+            seen
+        }
+        Read::Planned(seen) => seen,
+    };
+    let (lock, before) = work
+        .relock(manifest, old, upgrade, given)
         .instrument(tracing::debug_span!("relock"))
         .await?;
-    let changed = work.write_lock(old, &lock)?;
-    let synced = seen.and_then(|seen| {
-        let written = if changed {
-            digest::sha256(lock.render().as_bytes())
-        } else {
-            seen.lock?
-        };
-        Some(Synced {
-            manifest: seen.manifest,
-            lock: written,
-            complete: false,
-        })
+    // a lock whose files cannot all land is refused before it is written, so data.lock never
+    // pins what no sync can place. archives not unpacked here yet are checked once they are
+    plan::from_cache(manifest, &lock, &work.cache)?;
+    let written = work.write_lock(&before, &lock)?;
+    let changed = written.is_some();
+    let written = match &written {
+        Some(text) => Some(digest::sha256(text.as_bytes())),
+        None => seen.lock,
+    };
+    let synced = written.map(|lock| Synced {
+        manifest: seen.manifest,
+        lock,
+        complete: false,
     });
     let placement = work.place(manifest, &lock, force, survey, synced).await?;
     work.drop_unpacked(&lock);
@@ -994,7 +1042,7 @@ async fn sync_all(
 async fn preview_all(
     work: &Loop<'_>,
     manifest: &Manifest,
-    old: Option<&Lock>,
+    old: Option<Lock>,
     force: bool,
     given: Option<(String, Listing)>,
     seen: Option<&Seen>,
@@ -1012,14 +1060,13 @@ async fn preview_all(
             },
         ));
     }
-    let empty = Lock::default();
-    let (lock, jobs) = work
-        .relock_dry(manifest, old.unwrap_or(&empty), &Upgrade::Nothing, given)
+    let (lock, before, jobs) = work
+        .relock_dry(manifest, old, &Upgrade::Nothing, given)
         .await?;
-    let changed = old != Some(&lock);
+    let changed = !before.holds(&lock);
     let output = &work.context.output;
     if changed {
-        engine::tell_lock(output, old, &lock, ("Would lock", "Would drop"), None);
+        engine::tell_lock(output, &before, &lock, ("Would lock", "Would drop"), None);
     }
     let preview = work.preview(manifest, &lock, force, survey, jobs)?;
     for download in &preview.changes.download {
@@ -1390,5 +1437,185 @@ mod tests {
             drop(held);
         });
         assert!(!path.exists());
+    }
+
+    fn offline_context() -> Context {
+        let style = Style {
+            color: false,
+            unicode: false,
+            interactive: false,
+            watched: false,
+            links: false,
+        };
+        let mut context = Context::new(Output::new(style, Level::Quiet, false, false));
+        context.offline = crate::net::Offline::Flag;
+        context
+    }
+
+    /// a file a source states the hash of, so pinning it needs no download.
+    fn stated(path: &str, url: &str, bytes: &[u8]) -> crate::source::Remote {
+        crate::source::Remote {
+            path: path.to_owned(),
+            size: Some(bytes.len() as u64),
+            sha256: Some(digest::sha256(bytes)),
+            md5: None,
+            url: url::Url::parse(url).unwrap(),
+            named_by_server: false,
+        }
+    }
+
+    fn listed(url: &str, files: Vec<crate::source::Remote>) -> Listing {
+        Listing {
+            resolved: Reference::Url(url::Url::parse(url).unwrap()),
+            title: None,
+            license: None,
+            doi: None,
+            files,
+            unavailable: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn pinned(name: &str, spec: String, files: Vec<lock::LockedFile>) -> lock::Locked {
+        lock::Locked {
+            name: name.to_owned(),
+            reference: format!("https://example.org/{name}"),
+            spec,
+            resolved: format!("https://example.org/{name}"),
+            title: None,
+            license: None,
+            doi: None,
+            timestamp: "2026-01-01T00:00:00Z".to_owned(),
+            files,
+        }
+    }
+
+    /// data.toml and data.lock as a test pretends to have read them.
+    fn unread() -> Seen {
+        Seen {
+            manifest: digest::sha256(b"data.toml"),
+            lock: None,
+        }
+    }
+
+    fn pinned_file(path: &str, url: &str, bytes: &[u8]) -> lock::LockedFile {
+        lock::LockedFile {
+            path: path.to_owned(),
+            size: bytes.len() as u64,
+            sha256: digest::sha256(bytes),
+            md5: None,
+            url: url.to_owned(),
+            unpacks_to: None,
+        }
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_placed_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project {
+            root: dir.path().to_path_buf(),
+        };
+        let context = offline_context();
+        let cache = crate::cache::Cache::open(dir.path().join("cache")).unwrap();
+        let manifest = Manifest::parse(
+            "[datasets.a]\nref = \"https://example.org/a\"\npath = \"shared\"\n\n[datasets.b]\nref = \"https://example.org/b\"\npath = \"shared/inner\"\n",
+        )
+        .unwrap();
+        let a = pinned(
+            "a",
+            lock::spec(&manifest.datasets["a"]),
+            vec![pinned_file("a", "https://example.org/a", b"a")],
+        );
+        let old = Lock { datasets: vec![a] };
+        std::fs::write(project.root.join(lock::FILE), old.render()).unwrap();
+        let work = Loop::new(&context, &project, Arc::new(context.net()), cache);
+        let given = (
+            "b".to_owned(),
+            listed(
+                "https://example.org/b",
+                vec![stated("b", "https://example.org/b", b"b")],
+            ),
+        );
+
+        let error = block_on(sync_all(
+            &work,
+            &manifest,
+            Some(old.clone()),
+            &Upgrade::Nothing,
+            false,
+            Some(given),
+            Read::Planned(&unread()),
+        ))
+        .unwrap_err();
+
+        assert!(error.message.contains("would share files"), "{error:?}");
+        assert_eq!(
+            std::fs::read_to_string(project.root.join(lock::FILE)).unwrap(),
+            old.render(),
+            "data.lock changed though nothing could be placed"
+        );
+    }
+
+    /// kaggle may send a competition file as a zip of itself, which data.lock then pins as
+    /// `<name>.zip`. a listing that also holds a real `<name>.zip` must not pin both on one path,
+    /// or no later run could read data.lock.
+    #[test]
+    fn two_files_on_one_path_are_refused_before_data_lock_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project {
+            root: dir.path().to_path_buf(),
+        };
+        let context = offline_context();
+        let cache = crate::cache::Cache::open(dir.path().join("cache")).unwrap();
+        let manifest = Manifest::parse(
+            "[datasets.comp]\nref = \"https://example.org/comp\"\nextract = false\n",
+        )
+        .unwrap();
+        let download = "https://api.kaggle.com/v1/competitions/data/download/titanic";
+        let wrapped = format!("{download}/train.csv");
+        let zipped = format!("{download}/train.csv.zip");
+        let old = Lock {
+            datasets: vec![pinned(
+                "comp",
+                "sha256:an older entry".to_owned(),
+                vec![pinned_file("train.csv.zip", &wrapped, b"wrapped")],
+            )],
+        };
+        std::fs::write(project.root.join(lock::FILE), old.render()).unwrap();
+        let work = Loop::new(&context, &project, Arc::new(context.net()), cache);
+        let mut unstated = stated("train.csv", &wrapped, b"wrapped");
+        unstated.sha256 = None;
+        let given = (
+            "comp".to_owned(),
+            listed(
+                "https://example.org/comp",
+                vec![unstated, stated("train.csv.zip", &zipped, b"a real zip")],
+            ),
+        );
+
+        let error = block_on(sync_all(
+            &work,
+            &manifest,
+            Some(old.clone()),
+            &Upgrade::Nothing,
+            false,
+            Some(given),
+            Read::Planned(&unread()),
+        ))
+        .unwrap_err();
+
+        assert_eq!(error.kind, Kind::ProjectInvalid);
+        assert!(
+            error.message.contains("comp")
+                && error.message.contains("train.csv.zip")
+                && error.message.contains("pinned"),
+            "{error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.root.join(lock::FILE)).unwrap(),
+            old.render(),
+            "data.lock lists a path twice"
+        );
+        assert!(Lock::parse(&old.render()).is_ok());
     }
 }

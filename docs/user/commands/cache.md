@@ -28,7 +28,7 @@ byte totals exclude indexes and partial downloads. [cache folder](../reference/c
 
 1. read registered project locks to find needed objects and unpacked members.
 2. remove unneeded objects and unpack records once they are at least 24 hours old by modification time, not last use; `--now` removes this grace period.
-3. clean abandoned partial and temporary files, and forget links whose bytes are gone, then report deleted counts and bytes.
+3. clean abandoned partial and temporary files and the lock files of downloads nobody holds, and forget links whose bytes are gone, then report deleted counts and bytes.
 4. report unneeded objects kept because they are less than a day old.
 
 ```sh
@@ -53,6 +53,10 @@ removing a cache object leaves placed files intact. removed bytes are not necess
 
 gc warns about paths it could not remove or inspect for cleanup. JSON retains successful counts and failed paths in `result.not_removed`, alongside the error. close programs holding those paths or fix permissions, then retry. already absent paths do not count as failed removals.
 
+### runs that use the cache
+
+every command that opens the cache to work with it, such as `add`, `sync`, `get`, `cache` and `cache verify`, holds the empty `gc.lock` file in the cache folder with a shared OS lock while it works, and `cache gc` takes that lock alone, as cargo and uv lock their caches. so gc never removes an object that a running command has found and is about to place. while another command uses the cache, gc prints `Waiting for other fetchloom runs to finish with the cache` and starts once they have; a command started during gc waits for it in the same way. ctrl-c stops either wait. dry runs, `cache gc --dry-run` among them, take no lock and never wait, so what a gc dry run lists can differ from what a gc run later frees. a filesystem without file locks leaves the cache unlocked.
+
 ### reminder
 
 fetchloom deletes nothing from the cache on its own, apart from a packed archive no project needs once its files are unpacked. freeing bytes is `cache gc`'s, which you run on purpose. so the cache cannot grow unnoticed, after an `add`, `sync`, `remove` or `get` at a terminal, at most once a week, fetchloom checks what no project needs and, when files gc would free total 1 GiB or more, says so once:
@@ -61,7 +65,7 @@ fetchloom deletes nothing from the cache on its own, apart from a packed archive
   hint: the cache holds 3.2 GiB no project needs; `fetchloom cache gc` frees it
 ```
 
-scripts, CI and coding agents never see it, since it only runs when a person can read it. the first run only starts the weekly clock.
+scripts, CI and coding agents never see it, since it only runs when a person can read it. with `-q` or `FETCHLOOM_NO_HINTS=1`, which hide hints, it does not read the cache at all. the first run only starts the weekly clock.
 
 ### dry run
 

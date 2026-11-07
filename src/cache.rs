@@ -2,6 +2,7 @@
 
 mod changed;
 mod deferred;
+mod held;
 mod object;
 mod partial;
 mod staging;
@@ -15,12 +16,13 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
 pub(crate) use changed::{Doubt, may_follow};
+pub(crate) use held::Access;
 #[cfg(target_os = "linux")]
 pub(crate) use object::syncfs_reports_errors;
 pub(crate) use object::{NewObject, Sealed};
@@ -45,8 +47,10 @@ pub(crate) struct Cache {
     /// real folders.
     checked: Arc<[AtomicBool; 256]>,
     volume: Arc<Volume>,
-    /// downloads waiting for one flush of the whole batch, shared by every clone.
-    pending: Arc<Mutex<Option<deferred::Pending>>>,
+    /// downloads waiting for a flush that covers them, shared by every clone.
+    deferred: Arc<deferred::Deferred>,
+    /// the cache-wide lock this run holds, let go when the last clone is dropped.
+    held: Option<Arc<File>>,
 }
 
 #[derive(Debug)]
@@ -128,7 +132,8 @@ impl Cache {
             volume: Arc::new(Volume::new(root.join("tmp"))),
             root,
             checked: Arc::new(std::array::from_fn(|_| AtomicBool::new(false))),
-            pending: Arc::new(Mutex::new(None)),
+            deferred: Arc::default(),
+            held: None,
         };
         let tag = cache.root.join("CACHEDIR.TAG");
         if !tag.exists() {
@@ -163,7 +168,8 @@ impl Cache {
             volume: Arc::new(Volume::new(root.join("tmp"))),
             root,
             checked: Arc::new(std::array::from_fn(|_| AtomicBool::new(false))),
-            pending: Arc::new(Mutex::new(None)),
+            deferred: Arc::default(),
+            held: None,
         })
     }
 
@@ -670,7 +676,7 @@ pub(crate) mod tests {
 
     /// writes `bytes` over the object at `path`, as an edit through a hardlink someone made
     /// writable does.
-    fn rewrite(path: &Path, bytes: &[u8]) {
+    pub(super) fn rewrite(path: &Path, bytes: &[u8]) {
         let mut permissions = fs::metadata(path).unwrap().permissions();
         #[expect(
             clippy::permissions_set_readonly_false,

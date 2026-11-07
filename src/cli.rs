@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::cache::Cache;
+use crate::cache::{Access, Cache};
 use crate::error::{Error, Kind};
 use crate::net::{self, Net, Notice};
 use crate::output::{Level, Output, Style};
@@ -56,6 +56,8 @@ struct Context {
     needed: std::sync::Mutex<Option<crate::auth::Need>>,
     /// a key signed in with during this command but not saved, which the run again still uses.
     unsaved: std::sync::Mutex<Vec<net::Credential>>,
+    /// whether this run has already warned about keys it cannot use safely or at all.
+    cautioned: std::sync::atomic::AtomicBool,
 }
 
 impl Context {
@@ -73,6 +75,7 @@ impl Context {
             stop: Arc::default(),
             needed: std::sync::Mutex::default(),
             unsaved: std::sync::Mutex::default(),
+            cautioned: std::sync::atomic::AtomicBool::default(),
         }
     }
 
@@ -85,7 +88,36 @@ impl Context {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         credentials.extend(crate::auth::credentials(&crate::auth::env));
+        self.caution(&credentials);
         self.net_with(credentials)
+    }
+
+    /// warns once per run about a `.netrc` other users can open and about keys no request header
+    /// can carry, so a command that quietly signs in without them says why.
+    fn caution(&self, credentials: &[net::Credential]) {
+        if self
+            .cautioned
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        if let Some(path) = crate::auth::netrc::path(&crate::auth::env)
+            .filter(|path| crate::auth::netrc::too_open(path))
+        {
+            self.output.warn(&format!(
+                "other users of this machine can open {}, which holds logins; limit it to yourself with `chmod 600 {}`",
+                path.display(),
+                path.display()
+            ));
+        }
+        for credential in credentials {
+            if reqwest::header::HeaderValue::from_str(&credential.value).is_err() {
+                self.output.warn(&format!(
+                    "a key for {} is never sent, since it holds a character no request header can carry, such as a line break; `fetchloom auth` shows where it is kept",
+                    credential.host
+                ));
+            }
+        }
     }
 
     /// the network with only `credentials`, as checking one key needs.
@@ -174,8 +206,53 @@ fn jobs(var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Result<usize, Error
         })
 }
 
-/// the cache this machine uses, created on first use.
+/// the cache this machine uses, created on first use and held shared until the last clone is
+/// dropped, so `cache gc` waits for this run.
 fn open_cache() -> Result<Cache, Error> {
+    let unset = Stop::default();
+    let (output, stop) = match WAITS.get() {
+        Some((output, stop)) => (Some(output.as_ref()), stop.as_ref()),
+        None => (None, &unset),
+    };
+    hold_cache(open_unheld()?, Access::Shared, stop, &|| {
+        if let Some(output) = output {
+            output.step(
+                "Waiting",
+                "for `fetchloom cache gc` to finish with the cache",
+            );
+        }
+    })
+}
+
+/// what a run that waits for the cache tells and listens to: the command's output and stop
+/// signal, once they exist. `open_cache` is called where neither is at hand.
+static WAITS: std::sync::OnceLock<(Arc<Output>, Arc<Stop>)> = std::sync::OnceLock::new();
+
+/// holds `cache` for `access`, calling `waiting` once if another run makes this one wait.
+fn hold_cache(
+    cache: Cache,
+    access: Access,
+    stop: &Stop,
+    waiting: &dyn Fn(),
+) -> Result<Cache, Error> {
+    let root = cache.root().to_path_buf();
+    cache.hold(access, stop, waiting).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            return Error::new(
+                Kind::Interrupted,
+                "stopped while waiting for another fetchloom",
+            );
+        }
+        Error::io(
+            format_args!("could not lock the cache at {}", root.display()),
+            &err,
+        )
+        .or_help("set FETCHLOOM_CACHE to a folder fetchloom may write to")
+    })
+}
+
+/// the cache this machine uses, created on first use, without the cache-wide lock.
+fn open_unheld() -> Result<Cache, Error> {
     let root = cache_root()?;
     if root.exists() && !root.is_dir() {
         return Err(Error::new(
@@ -325,12 +402,13 @@ pub(crate) fn run() -> ExitCode {
 
 fn execute(context: Context, command: Option<args::Command>, started: Instant) -> ExitCode {
     let name = command.as_ref().map(args::Command::name);
+    let context = Arc::new(context);
     let runtime = match command_runtime(&context) {
         Ok(runtime) => runtime,
         Err(error) => return finish::<()>(&context, name, Err(error), started),
     };
     let entered = runtime.enter();
-    let context = Arc::new(context);
+    let _ = WAITS.set((Arc::clone(&context.output), Arc::clone(&context.stop)));
     let mut outcome = match command.clone() {
         Some(command) => dispatch(&context, command, started),
         None => alone(&context, started),
@@ -509,7 +587,7 @@ fn ask(output: &Output, yes: bool, what: &str, size: &str) -> Result<(), Error> 
 }
 
 /// installs interruption handling before either synchronous or asynchronous work starts.
-fn command_runtime(context: &Context) -> Result<tokio::runtime::Runtime, Error> {
+fn command_runtime(context: &Arc<Context>) -> Result<tokio::runtime::Runtime, Error> {
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(context.threads.limit(workers))
@@ -526,20 +604,42 @@ fn command_runtime(context: &Context) -> Result<tokio::runtime::Runtime, Error> 
             })
         }))
         .map_err(|err| Error::io("could not listen for ctrl-c", &err))?;
-    let stop = context.stop.clone();
     if already_stopped {
-        stop.ask();
+        context.stop.ask();
     }
-    runtime.spawn(async move {
-        if already_stopped || signal.await.is_ok() {
-            stop.ask();
-            // a second ctrl-c means now
-            if tokio::signal::ctrl_c().await.is_ok() {
-                std::process::exit(130);
-            }
-        }
-    });
+    let stopping = Arc::clone(context);
+    let quitting = Arc::clone(context);
+    runtime.spawn(interrupts(
+        signal,
+        already_stopped,
+        tokio::signal::ctrl_c(),
+        move || {
+            stopping.stop.ask();
+            stopping.output.stopping();
+        },
+        move || {
+            quitting.output.abandon();
+            std::process::exit(130);
+        },
+    ));
     Ok(runtime)
+}
+
+/// what ctrl-c does: at the first press, or at once when one came `already`, `stopping` asks the
+/// work to wind down; at the `next`, `quitting` ends the run now.
+async fn interrupts(
+    first: impl Future<Output = std::io::Result<()>>,
+    already: bool,
+    next: impl Future<Output = std::io::Result<()>>,
+    stopping: impl FnOnce(),
+    quitting: impl FnOnce(),
+) {
+    if already || first.await.is_ok() {
+        stopping();
+        if next.await.is_ok() {
+            quitting();
+        }
+    }
 }
 
 fn block_on<T>(
@@ -688,6 +788,78 @@ fn command_line(args: impl Iterator<Item = std::ffi::OsString>) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_no_header_can_carry_is_told_once_per_run() {
+        let context = Context::new(Output::new(
+            crate::output::Style {
+                color: false,
+                unicode: false,
+                interactive: false,
+                watched: false,
+                links: false,
+            },
+            Level::Quiet,
+            true,
+            false,
+        ));
+        context.unsaved.lock().unwrap().push(net::Credential {
+            host: "lab.example.org".to_owned(),
+            header: "authorization",
+            value: "Bearer abc\ndef".to_owned(),
+            every_hop: false,
+        });
+        let _ = context.net();
+        let _ = context.net();
+        let told = context.output.told();
+        let about = told
+            .iter()
+            .filter(|text| text.contains("a key for lab.example.org is never sent"))
+            .count();
+        assert_eq!(about, 1, "{told:?}");
+        assert!(!told.iter().any(|text| text.contains("abc")), "{told:?}");
+    }
+
+    #[test]
+    fn the_first_ctrl_c_stops_the_work_and_the_second_quits() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let wait = Duration::from_millis(20);
+        let told = std::sync::Mutex::new(Vec::new());
+        let tell = |what: &'static str| told.lock().unwrap().push(what);
+        runtime.block_on(async {
+            let (first, pressed_first) = tokio::sync::oneshot::channel::<()>();
+            let (next, pressed_next) = tokio::sync::oneshot::channel::<()>();
+            let listening = interrupts(
+                async { pressed_first.await.map_err(std::io::Error::other) },
+                false,
+                async { pressed_next.await.map_err(std::io::Error::other) },
+                || tell("stopping"),
+                || tell("quitting"),
+            );
+            tokio::pin!(listening);
+            assert!(tokio::time::timeout(wait, &mut listening).await.is_err());
+            assert!(told.lock().unwrap().is_empty());
+            first.send(()).unwrap();
+            assert!(tokio::time::timeout(wait, &mut listening).await.is_err());
+            assert_eq!(*told.lock().unwrap(), ["stopping"]);
+            next.send(()).unwrap();
+            listening.await;
+        });
+        assert_eq!(*told.lock().unwrap(), ["stopping", "quitting"]);
+
+        told.lock().unwrap().clear();
+        runtime.block_on(interrupts(
+            std::future::pending(),
+            true,
+            async { Ok(()) },
+            || tell("stopping"),
+            || tell("quitting"),
+        ));
+        assert_eq!(*told.lock().unwrap(), ["stopping", "quitting"]);
+    }
 
     #[test]
     fn a_key_kept_out_of_files_still_serves_the_command() {
