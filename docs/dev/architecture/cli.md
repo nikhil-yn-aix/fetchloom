@@ -32,6 +32,8 @@ command handlers order effects across modules. `Context` reads settings once and
 
 network clients are created only where commands need them. `Net` delays TLS roots and proxy setup until the first request. version and help paths avoid that work.
 
+help routing reads short-option bundles from clap metadata. `-qh` still requests help, and attached or following values of `-C` do not become command names. help and JSON flags are found before `--`, including after malformed arguments.
+
 ### command boundaries
 
 | command path | ordering that matters |
@@ -42,12 +44,14 @@ network clients are created only where commands need them. `Net` delays TLS root
 | `lock` | resolve changed entries and learn pins; already pinned files need not fill the cache |
 | `lock --check` | compare specs without network access or mutation locking |
 | `path` | answer directly when the dataset is ready; otherwise hold, reread and sync before answering |
-| `get` | share download, archive and placement machinery without writing project metadata |
+| `get` | share download, archive and placement machinery without writing project metadata; a lone link prechecks its known folder, while batches check final names and collision suffixes after downloading |
 | `status` | inspect local state without taking the mutation lock |
-| `list` | read manifest and lock without scanning placements or taking the mutation lock |
+| `list` | read manifest and lock on a cancellable blocking task, without scanning placements or taking the mutation lock |
 | `search` | query public catalogs concurrently; return canonical references without downloading datasets |
 
 `add` keeps its mutation lock in `AddProject` through discovery, validation, resolution, manifest writing, sync and rendering. `discover_add`, `validate_add`, `resolve_add`, `sync_add` and `render_add` name those phases; the manifest write sits inline in `add` between resolution and sync, and `--dry-run` stops there in `preview_add` instead. `sync_add` invokes `restore` on a sync failure; rendering errors do not roll back an already completed sync.
+
+`get -i` reads its input on a blocking task while the command awaits either the result or cancellation. shutdown does not wait for an interrupted input reader whose producer keeps the pipe open.
 
 plain-word `add` and `get` call `search::pick` before source resolution. an interactive choice returns a canonical reference; without one, the error carries candidate details and a JSON partial result. [catalog search](../../user/commands/search.md) owns user-facing selection rules.
 

@@ -9,15 +9,15 @@ fetchloom is uv for research data on windows, linux and macos, on x86_64 and arm
 - [getting started](docs/user/getting-started.md): install from source until the first release, first project, restoring and undoing it
 - [concepts](docs/user/concepts.md): manifest, lock, cache, placement, archives and offline preparation
 - [commands](docs/user/commands/README.md): command table, global options and terminal output
-- [add](docs/user/commands/add.md): add and pin a dataset
-- [sync](docs/user/commands/sync.md): restore pins while preserving local edits
+- [add](docs/user/commands/add.md): add and pin datasets, matching current references; recovery copies stay out of logs
+- [sync](docs/user/commands/sync.md): restore pins, preserve local edits and preview required repairs
 - [lock](docs/user/commands/lock.md): check or upgrade pins without placement
-- [list](docs/user/commands/list.md): dataset references, locked sizes and folders, or one dataset's files
+- [list](docs/user/commands/list.md): dataset references, locked sizes and folders, or one dataset's files; ctrl-c stops reading
 - [search](docs/user/commands/search.md): concurrent public catalog search and explicit selection
 - [status](docs/user/commands/status.md): local differences and success-with-differences behavior
 - [path](docs/user/commands/path.md): absolute paths and implicit sync
 - [remove](docs/user/commands/remove.md): remove entries and unchanged managed files
-- [get](docs/user/commands/get.md): one-off downloads and existing-folder rules
+- [get](docs/user/commands/get.md): one-off downloads, repeatable real batch folders, cancellable link lists and explicit output-folder link rules
 - [cache](docs/user/commands/cache.md): inspection, exclusively locked garbage collection and verification; filesystem failures retain their causes
 - [auth](docs/user/commands/auth.md): signing in once, with keys shared with each source's own tools
 - [completions](docs/user/commands/completions.md): shell completion scripts for bash, zsh, fish, powershell and elvish
@@ -28,7 +28,7 @@ fetchloom is uv for research data on windows, linux and macos, on x86_64 and arm
 - [public cloud buckets](docs/user/sources/buckets.md): anonymous `s3://` and `gs://` prefixes, listing, pins and the public-only rule
 - [data.toml](docs/user/reference/data-toml.md): manifest keys, path rules, secret-URL rejection and credential-safe diagnostic citations
 - [data.lock](docs/user/reference/data-lock.md): lock fields, source records and hash encodings
-- [JSON output](docs/user/reference/json-output.md): schema, command results, partial cache failures and work counters
+- [JSON output](docs/user/reference/json-output.md): schema, command results, serialization and stdout failures, partial cache failures and work counters
 - [exit codes](docs/user/reference/exit-codes.md): stable error kinds and recovery decisions
 - [environment](docs/user/reference/environment.md): runtime settings, credentials and color behavior
 - [cache folder](docs/user/reference/cache-folder.md): shared cache layout, durable records, URL fingerprints and unreadable change-mark errors

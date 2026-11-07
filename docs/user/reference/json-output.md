@@ -8,7 +8,9 @@ fetchloom --json --yes sync
 fetchloom --json status
 ```
 
-`--json` prints one document on stdout, including usage errors, welcome, version and help: `fetchloom help --json` describes every command, and `<command> --help --json` only that one, in the `help` result below. a text topic, such as `help exit-codes --json`, returns `result.topic` and `result.text`. without `--json`, help is text. an unknown help topic is a usage error with a null command, its topic shown with link secrets masked. explicit debug logging may also write stderr. JSON mode never prompts; use `--yes` when approval is needed.
+`--json` prints one document on stdout, including usage errors, welcome, version and help: `fetchloom help --json` describes every command, and `<command> --help --json` only that one, in the `help` result below. a text topic, such as `help exit-codes --json`, returns `result.topic` and `result.text`. without `--json`, help is text. help flags and `--json` before `--` are recognized even beside a non-UTF-8 argument. short help flags may be bundled, as in `-qh`; values of `-C` are not command names. an unknown help topic is a usage error with a null command, its topic shown with link secrets masked. explicit debug logging may also write stderr. JSON mode never prompts; use `--yes` when approval is needed.
+
+a result is encoded before any document bytes are printed. a result that JSON cannot represent, such as a path containing non-UTF-8 bytes, returns a complete `local.io` error document and exit 50. command effects are not rolled back when reporting fails. stdout write failures also fail a successful command with exit 50 and may print their explanation on stderr when stdout is unusable. a reader that closes its pipe early is still treated as successful.
 
 | field | value |
 |---|---|
@@ -22,7 +24,7 @@ fetchloom --json status
 | `errors[].message` | summary string |
 | `errors[].details` | array of supporting strings |
 | `errors[].help` | string or null |
-| `errors[].fix` | the first runnable `fetchloom` command that `help` names, without placeholders, or null. an agent or script can run it as the next step. an example (`as in`), a guess (`did you mean`) or a command meant for a person's own terminal is never a fix, so those leave it null |
+| `errors[].fix` | the first runnable `fetchloom` command that `help` names, without placeholders, or null. an agent or script can run it as the next step. an example (`as in`), a guess (`did you mean`), a command meant for a person's own terminal, or one that first needs a broken file deleted is never a fix, so those leave it null |
 | `errors[].failures` | present for file download failures and for `get` runs of several links: every failed file or link, in job or command line order, with `file`, `kind`, `message`, `details` and `help` |
 | `work` | counters below, present on success and failure |
 

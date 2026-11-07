@@ -287,3 +287,133 @@ fn normalized_account_typos_never_echo_link_secrets() -> Result {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn errors_messages_json_help_survives_non_unicode_arguments() -> Result {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt as _;
+    let sandbox = Sandbox::new()?;
+    for before in [&["--help"][..], &["get"], &["get", "--help"]] {
+        let output = sandbox
+            .command(before)
+            .arg(OsString::from_vec(vec![0xff]))
+            .args(["--help", "--json"])
+            .output()?;
+        assert!(output.status.success(), "{}", text(&output.stderr)?);
+        let document = crate::support::json(&output)?;
+        assert_eq!(document["schema"], 1);
+        assert_eq!(document["command"], "help");
+    }
+    let after_separator = sandbox.run(&["--help", "--", "--json"])?;
+    assert!(after_separator.status.success());
+    assert!(serde_json::from_slice::<serde_json::Value>(&after_separator.stdout).is_err());
+    Ok(())
+}
+
+#[test]
+fn errors_messages_a_broken_lock_has_no_unusable_fix() -> Result {
+    let sandbox = Sandbox::new()?;
+    fs::write(sandbox.work().join("data.toml"), "[datasets]\n")?;
+    fs::write(sandbox.work().join("data.lock"), "version = [\n")?;
+    let output = sandbox.run(&["--json", "sync"])?;
+    assert_eq!(output.status.code(), Some(50));
+    let document = crate::support::json(&output)?;
+    let fix = &document["errors"][0]["fix"];
+    if let Some(command) = fix.as_str() {
+        assert_eq!(command, "fetchloom lock");
+        let repeated = sandbox.run(&["--json", "lock"])?;
+        assert!(
+            fix.is_null(),
+            "fix {fix} repeated exit {:?}: {}",
+            repeated.status.code(),
+            text(&repeated.stdout)?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn errors_messages_flag_help_uses_the_same_palette() -> Result {
+    let sandbox = Sandbox::new()?;
+    let flag = sandbox
+        .command(&["--color", "always", "get", "--help"])
+        .env("FETCHLOOM_COLORS", "accent=magenta")
+        .output()?;
+    let named = sandbox
+        .command(&["--color", "always", "help", "get"])
+        .env("FETCHLOOM_COLORS", "accent=magenta")
+        .output()?;
+    assert!(text(&named.stdout)?.contains("\u{1b}[35m"));
+    assert!(
+        text(&flag.stdout)?.contains("\u{1b}[35m"),
+        "flag help used no magenta"
+    );
+    assert!(!text(&flag.stdout)?.contains("\u{1b}[36m"));
+    assert_eq!(flag.stdout, named.stdout);
+    Ok(())
+}
+
+#[test]
+fn errors_messages_flag_help_warns_about_invalid_palette_entries() -> Result {
+    let sandbox = Sandbox::new()?;
+    let flag = sandbox
+        .command(&["--color", "always", "get", "--help"])
+        .env("FETCHLOOM_COLORS", "accent=magenta:done=teal")
+        .output()?;
+    let named = sandbox
+        .command(&["--color", "always", "help", "get"])
+        .env("FETCHLOOM_COLORS", "accent=magenta:done=teal")
+        .output()?;
+    assert!(text(&named.stderr)?.contains("FETCHLOOM_COLORS"));
+    assert_eq!(flag.stderr, named.stderr, "the flag-help warning was lost");
+    Ok(())
+}
+
+#[test]
+fn errors_messages_bundled_help_uses_json_and_the_right_command() -> Result {
+    let sandbox = Sandbox::new()?;
+    for (args, expected) in [
+        (&["--json", "-qh"][..], None),
+        (&["get", "--json", "-qh"][..], Some("get")),
+        (
+            &["-qC", "cache", "get", "--help", "--json"][..],
+            Some("get"),
+        ),
+        (&["-qCcache", "get", "--help", "--json"][..], Some("get")),
+    ] {
+        let output = sandbox.run(args)?;
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            text(&output.stderr)?
+        );
+        let document = crate::support::json(&output)?;
+        assert_eq!(document["command"], "help");
+        if let Some(expected) = expected {
+            let commands = document["result"]["commands"]
+                .as_array()
+                .ok_or("missing help commands")?;
+            assert_eq!(commands.len(), 1, "{args:?}: {document}");
+            assert_eq!(commands[0]["name"], expected, "{args:?}: {document}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn errors_messages_help_skips_bundled_directory_values() -> Result {
+    let sandbox = Sandbox::new()?;
+    for args in [
+        &["-qC", "cache", "get", "--help", "--json"][..],
+        &["-qCcache", "get", "--help", "--json"][..],
+    ] {
+        let output = sandbox.run(args)?;
+        let document = crate::support::json(&output)?;
+        let commands = document["result"]["commands"]
+            .as_array()
+            .ok_or("missing help commands")?;
+        assert_eq!(commands[0]["name"], "get", "{args:?}: {document}");
+    }
+    Ok(())
+}
