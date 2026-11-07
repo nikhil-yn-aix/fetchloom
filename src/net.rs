@@ -11,6 +11,7 @@ mod rate;
 mod shown;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -37,6 +38,7 @@ const IDLE: Duration = Duration::from_secs(30);
 const REDIRECTS: usize = 10;
 /// requests running at once to one host, so no server sees fetchloom as a flood.
 const PER_HOST: usize = 4;
+const LINK_STREAMS: usize = 8;
 /// whether the logs already said a key cannot be sent, which they say once a run.
 static UNSENDABLE_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -140,6 +142,15 @@ pub(crate) struct Split {
     pub(crate) slow: u64,
 }
 
+impl Split {
+    #[expect(clippy::cast_precision_loss, reason = "a rate is an estimate")]
+    fn hand_over(self, rate: f64, remaining: u64) -> bool {
+        rate < self.slow as f64 && remaining >= 2 * self.piece
+    }
+}
+
+type Permits = (OwnedSemaphorePermit, OwnedSemaphorePermit);
+
 pub(crate) struct Net {
     /// made on the first request, so a run that never goes online loads no TLS roots and reads no
     /// proxy settings.
@@ -198,7 +209,7 @@ struct Wire {
 }
 
 /// which client sends a request.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lane {
     Shared,
     Apart,
@@ -345,10 +356,6 @@ impl Net {
     }
 
     /// the experiment settings supplied for this run.
-    #[allow(
-        dead_code,
-        reason = "network switch consumers arrive during the a/b period"
-    )]
     pub(crate) fn exp(&self) -> &Experiments {
         &self.exp
     }
@@ -368,6 +375,34 @@ impl Net {
         shape: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, Failure> {
         self.send_on(Lane::Shared, url, shape).await
+    }
+
+    fn link_ranges(&self) -> bool {
+        self.exp().on("NET_SPLIT_LINK_RATE")
+            && self.split.when != Splitting::Never
+            && self.rate.is_none()
+    }
+
+    fn eager_split(&self, validators: &crate::cache::Validators) -> bool {
+        self.link_ranges() && headers::if_range(validators).is_some()
+    }
+
+    fn body_lane(&self) -> Lane {
+        if self.exp().on("NET_BODY_CONNECTIONS") {
+            Lane::Apart
+        } else {
+            Lane::Shared
+        }
+    }
+
+    async fn send_body(
+        &self,
+        url: &Url,
+        shape: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, Failure> {
+        let response = self.send_on(self.body_lane(), url, shape).await?;
+        tracing::debug!(host = host(url), version = ?response.version(), "file response transport");
+        Ok(response)
     }
 
     /// [`Net::send`] on a connection of the request's own, for the added streams of a split
@@ -496,10 +531,7 @@ impl Net {
     }
 
     /// waits for a free slot for this host, then for one overall.
-    async fn permit(
-        &self,
-        url: &Url,
-    ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), Error> {
+    async fn permit(&self, url: &Url) -> Result<Permits, Error> {
         let per_host = self.slots(url);
         let closed = |_| Error::new(Kind::Interrupted, "stopped");
         let wait = async {
@@ -513,9 +545,27 @@ impl Net {
         }
     }
 
+    async fn keep_permit(&self, url: &Url, permits: &mut Option<Permits>) -> Result<(), Error> {
+        if permits.is_none() {
+            *permits = Some(self.permit(url).await?);
+        }
+        Ok(())
+    }
+
+    async fn after_body<T>(
+        &self,
+        permits: &mut Option<Permits>,
+        finish: impl Future<Output = T>,
+    ) -> T {
+        if self.exp().on("CACHE_RELEASE_PERMITS") {
+            drop(permits.take());
+        }
+        finish.await
+    }
+
     /// a slot for this host and one overall, when both are free and nothing waits for them, so
     /// an added stream never holds up another file.
-    fn try_permit(&self, url: &Url) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+    fn try_permit(&self, url: &Url) -> Option<Permits> {
         let host = self.slots(url).try_acquire_owned().ok()?;
         let all = self.jobs.clone().try_acquire_owned().ok()?;
         Some((host, all))
@@ -525,7 +575,14 @@ impl Net {
         let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
         hosts
             .entry(host(url).to_ascii_lowercase())
-            .or_insert_with(|| Arc::new(Semaphore::new(PER_HOST)))
+            .or_insert_with(|| {
+                let cap = if self.link_ranges() {
+                    LINK_STREAMS
+                } else {
+                    PER_HOST
+                };
+                Arc::new(Semaphore::new(cap))
+            })
             .clone()
     }
 }
@@ -647,5 +704,81 @@ mod tests {
         assert!(block_on(net.send_apart(&url, |request| request)).is_ok());
         let heads = serving.join().unwrap();
         assert!(heads[1].contains("cookie: session=abc"), "{}", heads[1]);
+    }
+
+    #[test]
+    fn body_connection_settings_keep_the_default_and_bound_each_host() {
+        for (setting, cap, lane) in [
+            (None, 4, Lane::Shared),
+            (Some("0"), 4, Lane::Shared),
+            (Some(""), 4, Lane::Shared),
+            (Some("1"), 4, Lane::Apart),
+        ] {
+            let exp = setting.map_or_else(Experiments::default, |value| {
+                Experiments::default().with("NET_BODY_CONNECTIONS", value)
+            });
+            let net = Net::new(
+                Options {
+                    exp,
+                    offline: Offline::No,
+                    jobs: 8,
+                    credentials: Vec::new(),
+                    split: Splitting::Never,
+                },
+                Arc::default(),
+                Arc::default(),
+                Arc::new(|_| {}),
+            );
+            assert_eq!(net.body_lane(), lane, "{setting:?}");
+            let url = Url::parse("https://example.org/one").unwrap();
+            assert_eq!(net.slots(&url).available_permits(), cap);
+            let held: Vec<_> = std::iter::from_fn(|| net.try_permit(&url)).collect();
+            assert_eq!(held.len(), cap.min(8), "{setting:?}");
+            let other = Url::parse("https://EXAMPLE.org:8443/two").unwrap();
+            assert!(net.try_permit(&other).is_none());
+            assert!(net.wire.get().is_none());
+        }
+    }
+    #[test]
+    fn finished_bodies_release_slots_before_the_publication_future_runs() {
+        use crate::source::recorded::block_on;
+
+        for enabled in [false, true] {
+            let exp = if enabled {
+                Experiments::default().with("CACHE_RELEASE_PERMITS", "1")
+            } else {
+                Experiments::default()
+            };
+            let net = Net::new(
+                Options {
+                    exp,
+                    offline: Offline::No,
+                    jobs: 2,
+                    credentials: Vec::new(),
+                    split: Splitting::Never,
+                },
+                Arc::default(),
+                Arc::default(),
+                Arc::new(|_| {}),
+            );
+            let url = Url::parse("https://example.org/file").unwrap();
+            block_on(async {
+                let mut permits = Some(net.permit(&url).await.unwrap());
+                assert_eq!(net.jobs.available_permits(), 1);
+                assert_eq!(net.slots(&url).available_permits(), 3);
+                let value = net
+                    .after_body(&mut permits, async {
+                        assert_eq!(net.jobs.available_permits(), if enabled { 2 } else { 1 });
+                        assert_eq!(
+                            net.slots(&url).available_permits(),
+                            if enabled { 4 } else { 3 }
+                        );
+                        "published"
+                    })
+                    .await;
+                assert_eq!(value, "published");
+                assert_eq!(permits.is_none(), enabled);
+            });
+        }
     }
 }

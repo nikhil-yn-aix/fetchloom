@@ -86,7 +86,11 @@ unpinned `get` revalidates URL records with conditional requests. project pins c
 
 408, 425, 429, 500, 502, 503 and 504 are retryable, as are transient connection and timeout failures. a host name that DNS says does not exist fails at once with `network.unreachable`: the resolver in [address.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/net/address.rs) tells that answer apart from a temporary lookup failure, which is still retried. redirects and range restarts do not consume the transient-attempt budget. exhausted retries report `network.rate_limited` after a 429, `network.status` after a 5xx and `network.unreachable` otherwise; excessive requested waits report `network.rate_limited` while retries remain.
 
-`Rate` is one shared token bucket across clients, metadata, retries and streams. `Paces` reserves host quota and keeps the lowest remaining count heard within a window. waits remain cancellable.
+when a split download remains incomplete, a terminal stream failure keeps priority over transient stream failures in either arrival order. interruption still takes priority.
+
+`Rate` is one shared token bucket across clients, metadata, retries and streams. `Paces` reserves host quota and keeps the lowest remaining count heard within a window. a response that omits a known policy still spends one of its remembered requests. waits remain cancellable.
+
+metadata pagination reads every `Link` header field. angle-bracketed targets and quoted parameters keep their commas and semicolons; the first `rel` parameter may name several relations. links with an `anchor` are skipped because their context is not the requested page.
 
 ### trust boundaries
 
@@ -94,7 +98,18 @@ plain URLs a person writes, and manifest URL or dataverse hosts, can name privat
 
 redirects are checked hop by hop. credentials attach only to their configured host and port over HTTPS: port 443 unless the credential names another, as a key saved for a dataverse installation on another port does, or a `.netrc` machine written with a port. a key for port 443 never reaches another port of its host, nor the other way round, which is curl's CVE-2022-27776. a source key never returns after a redirect leaves the original origin; a `.netrc` login answers its own host on any hop, as curl does, for earthdata's sign-in round trip. the osf key is the other exception: `Account::credentials` adds it for `osf.io` and `files.osf.io` on every hop, since osf download links redirect between the two. offline mode stops both requests and DNS lookup. OSF retries a forbidden XML storage answer only when it explicitly identifies an expired `X-Amz` request.
 
-shown URLs mask userinfo and recognized credential fields in both queries and fragments. project references reject those query or fragment fields before writing data.toml or data.lock; one-off `get` can use them with masked output.
+shown URLs and account arguments share `mask_query`: it masks userinfo and recognized credential fields in both queries and fragments, including URL control-character normalization and wholly percent-encoded pasted URLs. text without credentials is unchanged. project references reject those query or fragment fields before writing data.toml or data.lock; one-off `get` can use them with masked output.
+
+## network experiments
+
+experiment settings come from the run's `Experiments` value and are off by default.
+
+| switch | behavior |
+|---|---|
+| `FETCHLOOM_EXP_NET_INTERLEAVE_HOSTS=1` | the bounded download queue takes one job from each initial hostname in turn, retaining order within a host and returning results in input order. a grouped slow host cannot fill the waiting task queue before another host is admitted. off keeps input order. |
+| `FETCHLOOM_EXP_CACHE_RELEASE_PERMITS=1` | after all response streams and the writer queue join, release the download slots before final hashing, sealing and durable publication. the partial claim stays held. a checksum restart reacquires slots before sending again; off holds slots through publication as before. |
+| `FETCHLOOM_EXP_NET_SPLIT_LINK_RATE=1` | an eligible uncapped body with a strong range validator starts four ranges immediately. after all start, 250 ms aggregate-rate windows add streams only while each addition improves throughput by 15%, capped at eight. an empty rate window waits for progress instead of adding requests. this raises the initial-host request cap to eight, still bounded by jobs. the first error, including 429, stops the other streams and retries as one stream with its original retry delay. missing validators, small bodies, explicit split disable and rate caps retain the ordinary policy. |
+| `FETCHLOOM_EXP_NET_BODY_CONNECTIONS=1` | file bodies use the pooled HTTP/1.1 client, so concurrent bodies have separate TCP connections. metadata retains protocol negotiation and HTTP/2 multiplexing. the four-request host cap, overall job cap, cookies, redirect checks, credential scope, retries and byte-rate cap are unchanged. |
 
 ## invariants and traps
 
@@ -102,9 +117,11 @@ shown URLs mask userinfo and recognized credential fields in both queries and fr
 - hold the partial claim until the writer and hash worker stop using its file.
 - range support without version proof is insufficient for joining bytes.
 - masking is explicit. URL and partial records store only URL fingerprints. cache bodies and other metadata are not sanitized output.
-- a shared writable cache trusts its writers; address checks do not isolate cache users.
+- a shared writable cache trusts its writers; address checks do not isolate cache users. address tests cover radix, percent-encoded and Unicode-dot IPv4 hosts, compressed and embedded IPv6 hosts, scoped-literal refusal, and DNS failure categories.
 
 ## tests
+
+idle and byte-rate tests use fixed virtual-clock steps and in-memory response chunks. they assert pending or complete operations and exact bytes, not elapsed wall time. real HTTP tests separately cover transport, redirects and range validation.
 
 | files | cargo filter |
 |---|---|

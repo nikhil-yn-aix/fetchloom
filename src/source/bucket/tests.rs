@@ -517,7 +517,7 @@ fn nonempty_folder_objects_are_not_ignored_by_s3() {
         assert_eq!(error.kind, Kind::SourceInvalid);
         assert!(error.message.contains("nonempty object"));
         assert!(error.message.contains(key));
-        assert_eq!(recorded.asked(), [url.clone()]);
+        assert_eq!(recorded.asked(), [url.as_str()]);
     }
 }
 
@@ -536,7 +536,7 @@ fn nonempty_folder_objects_are_not_ignored_by_gcs() {
         assert_eq!(error.kind, Kind::SourceInvalid);
         assert!(error.message.contains("nonempty object"));
         assert!(error.message.contains(key));
-        assert_eq!(recorded.asked(), [url.clone()]);
+        assert_eq!(recorded.asked(), [url.as_str()]);
     }
 }
 
@@ -677,7 +677,25 @@ fn missing_gcs_generations_are_refused() {
         assert_eq!(error.kind, Kind::SourceInvalid);
         assert!(error.message.contains("generation"));
         assert!(error.message.contains("d/keep.csv"));
-        assert_eq!(recorded.asked(), [url.clone()]);
+        assert_eq!(recorded.asked(), [url.as_str()]);
+    }
+}
+
+#[test]
+fn generation_errors_escape_unvalidated_object_names() {
+    let url = STATES
+        .replace("cloud-samples-data", "bucket")
+        .replace("bigquery%2Fus-states%2F", "d%2F");
+    for control in ['\n', '\u{202e}', '\u{1b}'] {
+        let name = format!("d/bad{control}.csv");
+        for generation in [None, Some(""), Some("not-a-number")] {
+            let body = serde_json::json!({"items": [{"name": name, "size": "1", "generation": generation}]});
+            let recorded = Recorded::default().on(&url, 200, body.to_string());
+            let error = resolve("gs://bucket/d/", &recorded).unwrap_err();
+            assert_eq!(error.kind, Kind::SourceInvalid);
+            assert!(!error.message.contains(control), "{:?}", error.message);
+            assert!(error.message.contains(&name.escape_debug().to_string()));
+        }
     }
 }
 

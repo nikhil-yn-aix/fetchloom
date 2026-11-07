@@ -178,8 +178,13 @@ enum Answer {
     Divert(Url),
 }
 
-/// where a response body starts in the file, how long the whole file is, and how the server
-/// identified it.
+/// splitting and request ownership across this file's retries.
+struct Transfer {
+    split: bool,
+    permits: Option<super::Permits>,
+}
+
+/// where a response starts, its total size and the server's version proof.
 struct Body {
     offset: u64,
     total: Option<u64>,
@@ -187,6 +192,18 @@ struct Body {
     md5: bool,
     /// keep the ranges an earlier split download finished past `offset`.
     keep: bool,
+}
+
+trait Chunks: Send {
+    fn chunk(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<Option<Bytes>, reqwest::Error>> + Send;
+}
+
+impl Chunks for reqwest::Response {
+    async fn chunk(&mut self) -> Result<Option<Bytes>, reqwest::Error> {
+        self.chunk().await
+    }
 }
 
 /// how one stream of an answer ended.
@@ -316,7 +333,6 @@ impl Net {
                 return Ok(fetched(record, Origin::Cache));
             }
         }
-        let _permits = self.permit(&fetch.from).await?;
         self.transfer(fetch, cache, &partial, known, on).await
     }
 
@@ -335,7 +351,10 @@ impl Net {
         let mut restarted = false;
         // a file stops being split once a server answered a range badly, or bytes from several
         // answers did not match
-        let mut split = true;
+        let mut state = Transfer {
+            split: true,
+            permits: Some(self.permit(&fetch.from).await?),
+        };
         let mut retry = Retry::new(self, &fetch.url);
         let reach = Reach::default();
         let watched = |event: Event| {
@@ -343,6 +362,7 @@ impl Net {
             on(event)
         };
         loop {
+            self.keep_permit(&fetch.from, &mut state.permits).await?;
             let answer = self
                 .attempt(
                     &from,
@@ -350,7 +370,7 @@ impl Net {
                     partial,
                     validators.as_ref(),
                     &watched,
-                    &mut split,
+                    &mut state,
                 )
                 .await;
             if reach.further() {
@@ -383,7 +403,7 @@ impl Net {
                     Err(err) if resumed && !restarted => {
                         tracing::debug!(%err, "a download in pieces did not match, starting over");
                         restarted = true;
-                        split = false;
+                        state.split = false;
                         partial.discard();
                     }
                     Err(err) => return Err(err),
@@ -487,14 +507,14 @@ impl Net {
         partial: &Partial,
         known: Option<&Validators>,
         on: Listener<'_>,
-        split: &mut bool,
+        state: &mut Transfer,
     ) -> Result<Answer, Failure> {
-        let pinned = fetch.expect.proves();
         let earlier = partial
             .resumable()
-            .filter(|(_, validators)| pinned || if_range(validators).is_some());
+            .filter(|(_, validators)| fetch.expect.proves() || if_range(validators).is_some());
         Work::add(&self.work.requests, 1);
-        let response = self.send(from, conditions(earlier.as_ref(), known)).await?;
+        let shape = conditions(earlier.as_ref(), known);
+        let response = self.send_body(from, shape).await?;
         let status = response.status();
         tracing::debug!(url = %super::Shown(from), status = status.as_u16(), from_byte = earlier.as_ref().map(|(received, _)| *received), "response");
         let head = response.headers().clone();
@@ -513,8 +533,8 @@ impl Net {
         let total = headers::total_length(&head, status);
         let name = describe_response(&response, &fetch.url, on)?;
         refuse_other_length(fetch, total)?;
-        let proven = pinned || if_range(&validators).is_some();
-        let splits = *split && self.may_split(total, status, &head, proven);
+        let proven = fetch.expect.proves() || if_range(&validators).is_some();
+        let splits = state.split && self.may_split(total, status, &head, proven);
         tracing::debug!(
             splits,
             total,
@@ -542,7 +562,8 @@ impl Net {
             Work::add(&self.work.resumes, 1);
         }
         // ranges kept past the prefix leave gaps that only the split path fills
-        let at_once = self.split.when == Splitting::Always || kept > 0;
+        let at_once =
+            self.split.when == Splitting::Always || kept > 0 || self.eager_split(&validators);
         let watch = total.filter(|_| splits);
         // a stream held back by FETCHLOOM_RATE looks slow, and more streams share the same cap
         let monitor = watch.filter(|_| self.rate.is_none());
@@ -555,7 +576,7 @@ impl Net {
             {
                 Run::Whole(writer) => {
                     return Ok(Answer::Stored {
-                        stored: finish(writer).await?,
+                        stored: self.after_body(&mut state.permits, finish(writer)).await?,
                         validators,
                         name,
                         resumed: offset + kept > 0,
@@ -578,12 +599,12 @@ impl Net {
             on,
             slow,
         };
-        let (writer, pieced) = match self.split(job, writer, response, split).await? {
+        let (writer, pieced) = match self.split(job, writer, response, &mut state.split).await? {
             split::Streamed::Whole { writer, pieced } => (*writer, pieced),
             split::Streamed::StartOver => return Ok(Answer::StartOver),
         };
         Ok(Answer::Stored {
-            stored: finish(writer).await?,
+            stored: self.after_body(&mut state.permits, finish(writer)).await?,
             validators,
             name,
             resumed: offset + kept > 0 || pieced,
@@ -702,7 +723,7 @@ impl Net {
     async fn read_stream(
         &self,
         url: &Url,
-        response: &mut reqwest::Response,
+        response: &mut impl Chunks,
         sender: &tokio::sync::mpsc::Sender<Vec<Bytes>>,
         reached: u64,
         on: Listener<'_>,
@@ -724,7 +745,7 @@ impl Net {
     async fn read_batches(
         &self,
         url: &Url,
-        response: &mut reqwest::Response,
+        response: &mut impl Chunks,
         sender: &tokio::sync::mpsc::Sender<Vec<Bytes>>,
         batch: &mut Batch,
         mut reached: u64,
@@ -761,11 +782,8 @@ impl Net {
                     let seconds = now.duration_since(since).as_secs_f64().max(f64::EPSILON);
                     #[expect(clippy::cast_precision_loss, reason = "a rate needs no exact count")]
                     let rate = moved as f64 / seconds;
-                    #[expect(clippy::cast_precision_loss, reason = "a rate needs no exact count")]
-                    let slow = rate < self.split.slow as f64;
                     if let Some(total) = watch
-                        && slow
-                        && total.saturating_sub(reached) >= 2 * self.split.piece
+                        && self.split.hand_over(rate, total.saturating_sub(reached))
                     {
                         break Ok(Some((total, rate)));
                     }

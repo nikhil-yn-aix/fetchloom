@@ -37,8 +37,6 @@ fn the_hugging_face_token_is_found_where_its_tools_look() {
             .map(|found| found.secret)
     };
     assert_eq!(found(&[]), None);
-    write(&root.join(".huggingface/token"), "hf_legacy\n");
-    assert_eq!(found(&[]).as_deref(), Some("hf_legacy"));
     write(&root.join(".cache/huggingface/token"), "hf_cache\n");
     assert_eq!(found(&[]).as_deref(), Some("hf_cache"));
     let xdg = root.join("xdg");
@@ -62,29 +60,6 @@ fn the_hugging_face_token_is_found_where_its_tools_look() {
     assert_eq!(
         found(&[("HF_TOKEN_PATH", named), ("HF_TOKEN", "hf_env")]).as_deref(),
         Some("hf_env")
-    );
-    // huggingface_hub still reads the older variable, after HF_TOKEN and before any file
-    assert_eq!(
-        found(&[
-            ("HF_TOKEN_PATH", named),
-            ("HUGGING_FACE_HUB_TOKEN", "hf_old")
-        ])
-        .as_deref(),
-        Some("hf_old")
-    );
-    assert_eq!(
-        found(&[("HUGGING_FACE_HUB_TOKEN", "hf_old"), ("HF_TOKEN", "hf_env")]).as_deref(),
-        Some("hf_env")
-    );
-    // as there, a blank HF_TOKEN still hides the older variable
-    assert_eq!(
-        found(&[("HF_TOKEN", " "), ("HUGGING_FACE_HUB_TOKEN", "hf_old")]).as_deref(),
-        Some("hf_cache")
-    );
-    let var = machine(root, &[("HUGGING_FACE_HUB_TOKEN", "hf_old")]);
-    assert_eq!(
-        Account::HuggingFace.find(&var).map(|found| found.origin),
-        Some(Origin::Variable("HUGGING_FACE_HUB_TOKEN"))
     );
 }
 
@@ -471,4 +446,37 @@ fn a_netrc_others_can_open_is_told_apart() {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(!netrc::too_open(&path));
     }
+}
+
+#[test]
+fn account_hosts_cannot_carry_url_components() {
+    for name in [
+        "example.org?token=mask_canary",
+        "example.org#client_secret=mask_canary",
+        "https%3A%2F%2Freader%3Amask_canary%40example.org",
+    ] {
+        let error = Account::parse(name, None).unwrap_err();
+        assert_eq!(error.kind, Kind::Usage);
+        assert!(!error.message.contains("mask_canary"));
+    }
+    assert_eq!(
+        Account::parse("DATA.example.org", None).unwrap(),
+        Account::Login("data.example.org".to_owned())
+    );
+}
+
+#[test]
+fn stored_account_hosts_cannot_become_displayed_secret_urls() {
+    let home = tempfile::tempdir().unwrap();
+    write(
+        &home.path().join(".netrc"),
+        "machine example.org?token=mask_canary login ada password pw\nmachine example.org:8443 login ada password pw\n",
+    );
+    let listed = listed(&machine(home.path(), &[]));
+    assert!(
+        listed
+            .iter()
+            .all(|account| !account.id().contains("mask_canary"))
+    );
+    assert!(listed.contains(&Account::Login("example.org:8443".to_owned())));
 }

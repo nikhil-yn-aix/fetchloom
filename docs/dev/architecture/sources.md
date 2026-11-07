@@ -30,7 +30,7 @@ adapters own source-specific identifiers, versions, listing pages and access err
 
 ### parse before resolving
 
-`Reference::parse` recognizes identifiers and known pasted-link shapes. dataverse link parsing returns explicit errors for invalid version queries, so routing cannot discard the version or fall back to downloading the page. figshare distinguishes a modern article type segment from legacy title/id links, then reads the id and version by position rather than guessing from their values. `Parsed.file` keeps an individual file selection embedded in a link. an unrecognized page on a known source host fails instead of being mistaken for a plain downloadable file. figshare uses the same institutional-host classification for article parsing and page refusal; its API and download endpoints remain plain URLs.
+`Reference::parse` recognizes identifiers and known pasted-link shapes. dataverse link parsing returns explicit errors for invalid version queries, so routing cannot discard the version or fall back to downloading the page. figshare distinguishes type/title/id links from the title/id links still supplied by figshare, then reads the id and version by position rather than guessing from their values. `Parsed.file` keeps an individual file selection embedded in a link. an unrecognized page on a known source host fails instead of being mistaken for a plain downloadable file. figshare uses the same institutional-host classification for article parsing and page refusal; its API and download endpoints remain plain URLs.
 
 github and gitlab file-page URLs are normalized to raw URLs before ordinary URL resolution. [URL references](../../user/sources/urls-and-dois.md) owns accepted forms and HTML warnings.
 
@@ -70,7 +70,7 @@ no credential is read for either store and none is attached to these hosts; `no_
 ## invariants and traps
 
 - credentials come from the context, never a `Remote` field or a serialized lock. dataverse attaches its installation account to both HTTP refusals and restricted-file metadata errors, including the port when it is not 443.
-- project references reject recognized secret query keys. masking a URL is explicit through `Shown` or `shown`, not an invariant of `url::Url`.
+- project references reject recognized secret query and fragment keys. masking a URL is explicit through `Shown` or `shown`, not an invariant of `url::Url`.
 - a reported MD5 is checked against the bytes a URL served before its mapping to SHA-256 can be reused, and only for that URL. the remembered SHA-256 must agree with any SHA-256 the source states, including when its listing omits the size.
 - mutable services cannot guarantee historical listings. the lock's hashes establish byte identity even when a source changes.
 - default tests use recorded responses or local servers. [ignored live tests](../engineering/ci.md#live-source-checks) check current services separately.
