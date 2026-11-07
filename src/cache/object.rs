@@ -1,6 +1,6 @@
 //! new objects written in one go, such as the members of an archive. each is created read-only in
-//! `tmp/`, written and hashed in one pass, flushed and closed, then linked into place, so putting
-//! it in the cache costs two calls to the filesystem.
+//! `tmp/`, written and hashed in one pass, flushed and closed, then published through the cache's
+//! new-object policy. the optional linux no-replace rename removes the separate source unlink.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -57,7 +57,7 @@ impl Cache {
         if !syncfs_reports_errors(&release) {
             return Ok(None);
         }
-        Ok(Some(Batch(File::open(self.root.join("tmp"))?)))
+        Ok(Some(Batch::open(&self.root.join("tmp"))?))
     }
 
     /// on macos fsync only hands a file to the drive, and only `F_FULLFSYNC` empties the drive's
@@ -105,14 +105,47 @@ impl Cache {
 /// new objects written since the batch began, flushed together.
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
-pub(crate) struct Batch(File);
+pub(crate) struct Batch {
+    file: File,
+    device: u64,
+}
 
 #[cfg(target_os = "linux")]
 impl Batch {
+    pub(super) fn open(folder: &Path) -> io::Result<Batch> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let file = File::open(folder)?;
+        let device = file.metadata()?.dev();
+        Ok(Batch { file, device })
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_file_for_test(file: File) -> Batch {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let device = file.metadata().unwrap().dev();
+        Batch { file, device }
+    }
+
+    pub(super) fn covers(&self, metadata: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+
+        self.device == metadata.dev()
+    }
+
+    pub(super) fn supports_local_fsync(&self) -> io::Result<bool> {
+        // linux/magic.h; rustix exposes statfs but names only a subset of its filesystem kinds.
+        const EXT4: rustix::fs::FsWord = 0xef53;
+        const XFS: rustix::fs::FsWord = 0x5846_5342;
+        let kind = rustix::fs::fstatfs(&self.file)?.f_type;
+        Ok(matches!(kind, EXT4 | XFS))
+    }
+
     /// flushes everything written to the cache's filesystem. each call reports a write-back
     /// error since the one before, so a batch may flush more than once.
     pub(crate) fn flush(&self) -> io::Result<()> {
-        rustix::fs::syncfs(&self.0)?;
+        rustix::fs::syncfs(&self.file)?;
         Ok(())
     }
 }

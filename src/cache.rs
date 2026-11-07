@@ -2,6 +2,7 @@
 
 mod changed;
 mod deferred;
+mod failure;
 mod held;
 mod object;
 mod partial;
@@ -22,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 
 pub(crate) use changed::{Doubt, may_follow};
+pub(crate) use failure::Failure;
 pub(crate) use held::Access;
 #[cfg(target_os = "linux")]
 pub(crate) use object::syncfs_reports_errors;
@@ -45,6 +47,8 @@ const FOLDERS: [&str; 8] = [
 pub(crate) struct Cache {
     root: PathBuf,
     exp: Experiments,
+    #[cfg(target_os = "linux")]
+    no_replace: Arc<NoReplace>,
     /// which folders under `objects/`, by the first byte of their hashes, this run has seen to be
     /// real folders.
     checked: Arc<[AtomicBool; 256]>,
@@ -68,7 +72,9 @@ pub(crate) struct Stored {
 /// how a server identified the bytes it sent, so a later request can ask whether they changed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Validators {
+    #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) etag: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) last_modified: Option<String>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub(crate) date: Option<String>,
@@ -83,6 +89,7 @@ pub(crate) struct UrlRecord {
     pub(crate) sha256: Sha256,
     pub(crate) size: u64,
     /// the file name the server gave, when it gave one.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) name: Option<String>,
     pub(crate) validators: Validators,
 }
@@ -153,9 +160,13 @@ impl Cache {
             deferred: Arc::default(),
             held: None,
             exp: Experiments::default(),
+            #[cfg(target_os = "linux")]
+            no_replace: Arc::default(),
         };
         let tag = cache.root.join("CACHEDIR.TAG");
         if !tag.exists() {
+            #[cfg(target_os = "macos")]
+            exclude_native_backup_and_indexing(&cache.root)?;
             cache.write_atomically(&tag, TAG.as_bytes())?;
         }
         Ok(cache)
@@ -190,6 +201,8 @@ impl Cache {
             deferred: Arc::default(),
             held: None,
             exp: Experiments::default(),
+            #[cfg(target_os = "linux")]
+            no_replace: Arc::default(),
         })
     }
 
@@ -197,6 +210,11 @@ impl Cache {
     pub(crate) fn pretending(&self) -> Cache {
         Cache {
             volume: Arc::new(Volume::pretend(self.root.join("tmp"))),
+            #[cfg(target_os = "linux")]
+            no_replace: Arc::new(NoReplace {
+                unavailable: AtomicBool::new(true),
+                ..NoReplace::default()
+            }),
             ..self.clone()
         }
     }
@@ -234,7 +252,7 @@ impl Cache {
         if !is_plain(&metadata) || size.is_some_and(|size| metadata.len() != size) {
             return None;
         }
-        if changed::doubted(&metadata, self.changed_at(digest))
+        if changed::doubted(&metadata, self.changed_at(digest).ok()?)
             && hash_object(&path).ok()? != *digest
         {
             return None;
@@ -382,14 +400,16 @@ impl Cache {
         })
     }
 
-    /// links `source` to `path` unless the object is there already, then removes `source`. says
-    /// whether the link is new. a file at `path` that does not hold these bytes, such as one an
+    /// publishes `source` at `path` unless the object is there already, then removes `source`.
+    /// says whether the object is new. a file at `path` that does not hold these bytes, such as one an
     /// edit through a writable hardlink changed, is marked as changed and replaced, since keeping
     /// it would place the edit in every project instead of these bytes. one that cannot be read
     /// stays: nothing shows it changed.
     fn link_new(&self, source: &Path, path: &Path, digest: &Sha256, size: u64) -> io::Result<bool> {
         let volume = &self.volume;
-        let new = match volume.hard_link(source, path) {
+        let (published, renamed) = self.link_or_rename_new(source, path);
+        let new = match published {
+            Ok(()) if renamed => return Ok(true),
             Ok(()) => true,
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
             // something removed the object's folder since this run checked it
@@ -399,6 +419,7 @@ impl Cache {
                 }
                 return self.link_new(source, path, digest, size);
             }
+            Err(err) if renamed => return Err(err),
             // a filesystem without hardlinks gets a plain rename, guarded by a check
             Err(_) if path.exists() => false,
             Err(_) => match volume.rename(source, path) {
@@ -423,6 +444,7 @@ impl Cache {
                     let written = fs::metadata(source).and_then(|metadata| metadata.modified());
                     match volume.replace(source, path) {
                         Ok(()) => {
+                            sync_publication(source, path, crate::project::sync_directory)?;
                             // without the replacement's time the object stays in doubt and is
                             // hashed when found, which costs time but trusts nothing changed
                             if found.is_ok()
@@ -449,6 +471,91 @@ impl Cache {
         }
         volume.remove(source)?;
         Ok(new)
+    }
+
+    /// tries the switched native move before the unchanged hardlink fallback. the boolean says
+    /// the operation was a rename, so success already removed the source name.
+    fn link_or_rename_new(&self, source: &Path, path: &Path) -> (io::Result<()>, bool) {
+        #[cfg(target_os = "linux")]
+        if self.experiments().on("CACHE_RENAME_NOREPLACE")
+            && let Some(result) = self.no_replace.try_rename(source, path)
+        {
+            return (result, true);
+        }
+        (self.volume.hard_link(source, path), false)
+    }
+}
+
+#[cfg(target_os = "macos")]
+const BACKUP_EXCLUSION: &str = "com.apple.metadata:com_apple_backup_excludeItem";
+
+#[cfg(target_os = "macos")]
+fn exclude_native_backup_and_indexing(root: &Path) -> io::Result<()> {
+    match rustix::fs::setxattr(
+        root,
+        BACKUP_EXCLUSION,
+        b"com.apple.backupd",
+        rustix::fs::XattrFlags::CREATE,
+    ) {
+        Ok(()) | Err(rustix::io::Errno::EXIST | rustix::io::Errno::NOTSUP) => {}
+        Err(err) => return Err(err.into()),
+    }
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(root.join(".metadata_never_index"))
+    {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct NoReplace {
+    unavailable: AtomicBool,
+    rename: fn(&Path, &Path) -> io::Result<()>,
+}
+
+#[cfg(target_os = "linux")]
+impl Default for NoReplace {
+    fn default() -> Self {
+        Self {
+            unavailable: AtomicBool::new(false),
+            rename: |source, path| {
+                rustix::fs::renameat_with(
+                    rustix::fs::CWD,
+                    source,
+                    rustix::fs::CWD,
+                    path,
+                    rustix::fs::RenameFlags::NOREPLACE,
+                )?;
+                Ok(())
+            },
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl NoReplace {
+    fn try_rename(&self, source: &Path, path: &Path) -> Option<io::Result<()>> {
+        use rustix::io::Errno;
+
+        if self.unavailable.load(Ordering::Relaxed) {
+            return None;
+        }
+        match (self.rename)(source, path) {
+            Err(err)
+                if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP]
+                    .iter()
+                    .any(|unsupported| err.raw_os_error() == Some(unsupported.raw_os_error())) =>
+            {
+                self.unavailable.store(true, Ordering::Relaxed);
+                None
+            }
+            result => Some(result),
+        }
     }
 }
 
@@ -489,19 +596,66 @@ fn existing(
 /// writes `bytes` into the new file at `temporary`, flushes them to disk when `durable` and moves
 /// the file to `path`.
 fn fill_and_rename(
-    mut file: File,
+    file: File,
     bytes: &[u8],
     temporary: &Path,
     path: &Path,
     durable: bool,
 ) -> io::Result<()> {
+    fill_and_rename_with(
+        file,
+        bytes,
+        [temporary, path],
+        durable,
+        File::sync_all,
+        |from, to| fs::rename(from, to),
+        crate::project::sync_directory,
+    )
+}
+
+fn fill_and_rename_with(
+    mut file: File,
+    bytes: &[u8],
+    [temporary, path]: [&Path; 2],
+    durable: bool,
+    sync_file: impl FnOnce(&File) -> io::Result<()>,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    sync_directory: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     file.write_all(bytes)?;
     if durable {
-        file.sync_all()?;
+        sync_file(&file)?;
     }
     drop(file);
     // a rename moves a name: a link at `path` is replaced, never followed
-    fs::rename(temporary, path)
+    rename(temporary, path)?;
+    if durable {
+        sync_publication(temporary, path, sync_directory)?;
+    }
+    Ok(())
+}
+
+/// flushes a published name before the source name's removal, when its folder differs.
+fn sync_publication(
+    source: &Path,
+    path: &Path,
+    mut sync_directory: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let destination = path.parent().unwrap_or_else(|| Path::new("."));
+    let source = source.parent().unwrap_or_else(|| Path::new("."));
+    for folder in std::iter::once(destination).chain((source != destination).then_some(source)) {
+        sync_directory(folder).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "{} was published, but could not flush directory {}: {err}",
+                    path.display(),
+                    folder.display()
+                ),
+            )
+        })?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -596,6 +750,430 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn durable_record_renames_sync_both_parents() {
+        use std::cell::RefCell;
+
+        let (_dir, cache) = cache();
+        for durable in [false, true] {
+            let temporary = cache.root.join("tmp/record");
+            let destination = cache.root.join("projects/record");
+            let events = RefCell::new(Vec::new());
+            fill_and_rename_with(
+                File::create(&temporary).unwrap(),
+                b"registered",
+                [&temporary, &destination],
+                durable,
+                |_| {
+                    events.borrow_mut().push("file");
+                    Ok(())
+                },
+                |from, to| {
+                    events.borrow_mut().push("rename");
+                    fs::rename(from, to)
+                },
+                |folder| {
+                    events
+                        .borrow_mut()
+                        .push(if folder == destination.parent().unwrap() {
+                            "destination"
+                        } else {
+                            assert_eq!(folder, temporary.parent().unwrap());
+                            "source"
+                        });
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(fs::read(&destination).unwrap(), b"registered");
+            assert_eq!(
+                events.into_inner(),
+                if durable {
+                    vec!["file", "rename", "destination", "source"]
+                } else {
+                    vec!["rename"]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn durable_record_flush_errors_stop_acknowledgement() {
+        use std::cell::RefCell;
+
+        let (_dir, cache) = cache();
+        for (index, failing) in ["file", "rename", "destination", "source"]
+            .into_iter()
+            .enumerate()
+        {
+            let temporary = cache.root.join(format!("tmp/record-{index}"));
+            let destination = cache.root.join(format!("projects/record-{index}"));
+            let events = RefCell::new(Vec::new());
+            let step = |name| {
+                events.borrow_mut().push(name);
+                if name == failing {
+                    Err(io::Error::other("injected flush failure"))
+                } else {
+                    Ok(())
+                }
+            };
+            let result = fill_and_rename_with(
+                File::create(&temporary).unwrap(),
+                b"registered",
+                [&temporary, &destination],
+                true,
+                |_| step("file"),
+                |from, to| {
+                    step("rename")?;
+                    fs::rename(from, to)
+                },
+                |folder| {
+                    assert_eq!(fs::read(&destination).unwrap(), b"registered");
+                    assert!(!temporary.exists());
+                    step(if folder == destination.parent().unwrap() {
+                        "destination"
+                    } else {
+                        "source"
+                    })
+                },
+            );
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert_eq!(
+                events.into_inner(),
+                ["file", "rename", "destination", "source"][..=index]
+            );
+            if index >= 2 {
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&destination.display().to_string()),
+                    "{error}"
+                );
+            }
+        }
+        let temporary = cache.root.join("tmp/record");
+        let destination = cache.root.join("tmp/published");
+        let mut folders = Vec::new();
+        fill_and_rename_with(
+            File::create(&temporary).unwrap(),
+            b"registered",
+            [&temporary, &destination],
+            true,
+            File::sync_all,
+            |from, to| fs::rename(from, to),
+            |folder| {
+                folders.push(folder.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(folders, [cache.root.join("tmp")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_record_directory_flush_is_retried_on_registration() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let (dir, cache) = cache();
+        let folder = cache.root.join("projects");
+        let permissions = fs::metadata(&folder).unwrap().permissions();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o333)).unwrap();
+        let first = cache.register(dir.path());
+        let retried = cache.register(dir.path());
+        fs::set_permissions(&folder, permissions).unwrap();
+        assert_eq!(first.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(retried.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        cache.register(dir.path()).unwrap();
+        assert_eq!(
+            cache
+                .registered_projects(&crate::stop::Stop::default())
+                .unwrap(),
+            [dir.path()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_repair_is_not_marked_complete_before_directory_flush() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let (_dir, cache) = cache();
+        let digest = store(&cache, b"good").digest;
+        let path = cache.object_path(&digest);
+        rewrite(&path, b"evil");
+        seal(&path);
+        let mut object = cache.new_object().unwrap();
+        object.write_all(b"good").unwrap();
+        let sealed = object.seal(true).unwrap();
+        let folder = path.parent().unwrap();
+        let permissions = fs::metadata(folder).unwrap().permissions();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o333)).unwrap();
+        let result = sealed.publish(&cache);
+        fs::set_permissions(folder, permissions).unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(path).unwrap(), b"good");
+        assert_eq!(cache.marks().unwrap()[&digest].replacement, None);
+    }
+
+    #[test]
+    fn publication_settings_preserve_new_existing_and_damaged_objects() {
+        for enabled in ["0", "1"] {
+            let (_dir, cache) = cache();
+            let cache = cache
+                .with_experiments(Experiments::default().with("CACHE_RENAME_NOREPLACE", enabled));
+            let stored = store(&cache, b"good");
+            assert!(stored.new);
+            let path = cache.object_path(&stored.digest);
+            let first = cache.root.join("first");
+            let linked = fs::hard_link(&path, &first).is_ok();
+            assert!(!store(&cache, b"good").new);
+            if linked {
+                assert!(same_file::is_same_file(&path, &first).unwrap());
+            }
+            rewrite(&path, b"evil");
+            seal(&path);
+            assert!(store(&cache, b"good").new);
+            assert_eq!(fs::read(&path).unwrap(), b"good");
+            assert!(cache.marks().unwrap()[&stored.digest].replacement.is_some());
+            if linked {
+                assert_eq!(fs::read(&first).unwrap(), b"evil");
+                assert!(fs::metadata(&first).unwrap().permissions().readonly());
+            }
+            assert_eq!(fs::read_dir(cache.root.join("tmp")).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn racing_publications_keep_one_new_name_with_either_setting() {
+        for enabled in ["0", "1"] {
+            let (dir, cache) = cache();
+            if !hardlinks(dir.path()) {
+                return;
+            }
+            let cache = cache
+                .with_experiments(Experiments::default().with("CACHE_RENAME_NOREPLACE", enabled));
+            let ready = || {
+                let mut object = cache.new_object().unwrap();
+                object.write_all(b"good").unwrap();
+                object.seal(true).unwrap()
+            };
+            let (first, second) = (ready(), ready());
+            let barrier = std::sync::Barrier::new(3);
+            let results = std::thread::scope(|scope| {
+                let first = scope.spawn(|| {
+                    barrier.wait();
+                    first.publish(&cache).unwrap()
+                });
+                let second = scope.spawn(|| {
+                    barrier.wait();
+                    second.publish(&cache).unwrap()
+                });
+                barrier.wait();
+                [first.join().unwrap(), second.join().unwrap()]
+            });
+            assert_eq!(results.iter().filter(|stored| stored.new).count(), 1);
+            assert_eq!(
+                fs::read(cache.object_path(&results[0].digest)).unwrap(),
+                b"good"
+            );
+            assert_eq!(fs::read_dir(cache.root.join("tmp")).unwrap().count(), 0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    thread_local! {
+        static NATIVE_ERROR: std::cell::Cell<Option<rustix::io::Errno>> = const { std::cell::Cell::new(None) };
+        static NATIVE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(target_os = "linux")]
+    fn injected_rename(source: &Path, path: &Path) -> io::Result<()> {
+        NATIVE_CALLS.set(NATIVE_CALLS.get() + 1);
+        match NATIVE_ERROR.get() {
+            Some(error) => Err(error.into()),
+            None => (NoReplace::default().rename)(source, path),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_publication_is_switched_and_remembers_unsupported_calls() {
+        use rustix::io::Errno;
+        for error in [
+            None,
+            Some(Errno::INVAL),
+            Some(Errno::NOSYS),
+            Some(Errno::NOTSUP),
+        ] {
+            for enabled in ["0", "1"] {
+                let (_dir, cache) = cache();
+                let mut cache = cache.with_experiments(
+                    Experiments::default().with("CACHE_RENAME_NOREPLACE", enabled),
+                );
+                cache.no_replace = Arc::new(NoReplace {
+                    rename: injected_rename,
+                    ..NoReplace::default()
+                });
+                NATIVE_ERROR.set(error);
+                NATIVE_CALLS.set(0);
+                for (run, bytes) in [
+                    (&cache, b"first".as_slice()),
+                    (&cache.clone(), b"second".as_slice()),
+                ] {
+                    let stored = store(run, bytes);
+                    assert!(stored.new);
+                    assert_eq!(fs::read(run.object_path(&stored.digest)).unwrap(), bytes);
+                }
+                assert!(!store(&cache, b"first").new);
+                assert_eq!(
+                    NATIVE_CALLS.get(),
+                    if enabled == "0" {
+                        0
+                    } else if cache.no_replace.unavailable.load(Ordering::Relaxed) {
+                        1
+                    } else {
+                        3
+                    }
+                );
+                if error.is_some() || enabled == "0" {
+                    assert_eq!(
+                        cache.no_replace.unavailable.load(Ordering::Relaxed),
+                        enabled == "1" && error.is_some()
+                    );
+                }
+                assert_eq!(fs::read_dir(cache.root.join("tmp")).unwrap().count(), 0);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_publication_errors_leave_existing_names_untouched() {
+        use rustix::io::Errno;
+        for error in [Errno::IO, Errno::ACCESS, Errno::XDEV] {
+            let (_dir, cache) = cache();
+            let mut cache =
+                cache.with_experiments(Experiments::default().with("CACHE_RENAME_NOREPLACE", "1"));
+            cache.no_replace = Arc::new(NoReplace {
+                rename: injected_rename,
+                ..NoReplace::default()
+            });
+            let source = cache.root.join("tmp/source");
+            let destination = cache.root.join("objects/destination");
+            fs::write(&source, b"good").unwrap();
+            fs::write(&destination, b"keep").unwrap();
+            NATIVE_ERROR.set(Some(error));
+            NATIVE_CALLS.set(0);
+            let result = cache.link_new(&source, &destination, &digest::sha256(b"good"), 4);
+            assert_eq!(
+                result.unwrap_err().raw_os_error(),
+                Some(error.raw_os_error())
+            );
+            assert_eq!(NATIVE_CALLS.get(), 1);
+            assert!(!cache.no_replace.unavailable.load(Ordering::Relaxed));
+            assert_eq!(fs::read(source).unwrap(), b"good");
+            assert_eq!(fs::read(destination).unwrap(), b"keep");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_no_replace_preserves_existing_files_and_links() {
+        let (_dir, cache) = cache();
+        let source = cache.root.join("tmp/source");
+        let destination = cache.root.join("objects/destination");
+        let outside = cache.root.join("outside");
+        fs::write(&source, b"good").unwrap();
+        fs::write(&outside, b"keep").unwrap();
+        for linked in [false, true] {
+            if linked {
+                std::os::unix::fs::symlink(&outside, &destination).unwrap();
+            } else {
+                fs::write(&destination, b"keep").unwrap();
+            }
+            let Some(result) = NoReplace::default().try_rename(&source, &destination) else {
+                return;
+            };
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&source).unwrap(), b"good");
+            assert_eq!(fs::read(&destination).unwrap(), b"keep");
+            if linked {
+                assert_eq!(fs::read_link(&destination).unwrap(), outside);
+            }
+            fs::remove_file(&destination).unwrap();
+        }
+        assert_eq!(fs::read(outside).unwrap(), b"keep");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_publication_keeps_dry_runs_read_only() {
+        let (_dir, cache) = cache();
+        let cache = cache
+            .with_experiments(Experiments::default().with("CACHE_RENAME_NOREPLACE", "1"))
+            .pretending();
+        let source = cache.root.join("tmp/source");
+        let destination = cache.root.join("objects/destination");
+        fs::write(&source, b"good").unwrap();
+        assert!(
+            cache
+                .link_new(&source, &destination, &digest::sha256(b"good"), 4)
+                .is_err()
+        );
+        assert!(source.exists());
+        assert!(!destination.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_marks_the_root_once_for_backup_and_indexing() {
+        let (_dir, cache) = cache();
+        let marker = cache.root.join(".metadata_never_index");
+        assert_eq!(fs::read(&marker).unwrap(), b"");
+        let mut value = [0; 64];
+        match rustix::fs::getxattr(&cache.root, BACKUP_EXCLUSION, &mut value[..]) {
+            Ok(size) => assert_eq!(&value[..size], b"com.apple.backupd"),
+            Err(rustix::io::Errno::NOTSUP) => {}
+            Err(err) => panic!("backup exclusion could not be read: {err}"),
+        }
+        fs::write(&marker, b"kept").unwrap();
+        Cache::open(cache.root.clone()).unwrap();
+        assert_eq!(fs::read(marker).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn cache_records_require_explicit_nullable_fields() {
+        let validators = serde_json::to_value(Validators::default()).unwrap();
+        for field in ["etag", "last_modified", "date"] {
+            let mut missing = validators.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<Validators>(missing).is_err(),
+                "missing {field}"
+            );
+        }
+        let record = UrlRecord {
+            url: "https://example.org/object".to_owned(),
+            sha256: digest::sha256(b"good"),
+            size: 4,
+            name: None,
+            validators: Validators::default(),
+        };
+        let mut stored = serde_json::to_value(&record).unwrap();
+        let mut read = serde_json::from_value::<UrlRecord>(stored.clone()).unwrap();
+        assert_eq!(read.url, url_identity(&record.url));
+        read.url.clone_from(&record.url);
+        assert_eq!(read, record);
+        stored.as_object_mut().unwrap().remove("name");
+        assert!(serde_json::from_value::<UrlRecord>(stored).is_err());
+    }
+
+    #[test]
     fn a_new_cache_marks_itself_for_backup_tools() {
         let (_dir, cache) = cache();
         let tag = fs::read_to_string(cache.root.join("CACHEDIR.TAG")).unwrap();
@@ -618,7 +1196,7 @@ pub(crate) mod tests {
         assert_eq!(checked.bytes, 3);
         assert_eq!(checked.changed, []);
         assert_eq!(checked.stuck, []);
-        assert_eq!(checked.unreadable, Vec::<PathBuf>::new());
+        assert_eq!(checked.unreadable, []);
         assert_eq!(cache.projects(), Vec::<PathBuf>::new());
 
         let later = std::time::SystemTime::now() + std::time::Duration::from_hours(48);
@@ -797,7 +1375,7 @@ pub(crate) mod tests {
             let other = Cache::open(cache.root().to_path_buf()).unwrap();
             for run in [&cache, &other] {
                 assert!(
-                    run.trusted(&stored.digest, Some(4), &run.doubts())
+                    run.trusted(&stored.digest, Some(4), &run.doubts().unwrap())
                         .unwrap()
                         .is_none()
                 );
@@ -840,8 +1418,8 @@ pub(crate) mod tests {
                         .new
                 );
                 assert_eq!(fs::read(&object).unwrap(), b"good");
-                let marked =
-                    UNIX_EPOCH + Duration::from_nanos(cache.changed_at(&stored.digest).unwrap());
+                let marked = UNIX_EPOCH
+                    + Duration::from_nanos(cache.changed_at(&stored.digest).unwrap().unwrap());
                 assert!(marked < fs::metadata(&object).unwrap().modified().unwrap());
                 marked
             };
@@ -885,7 +1463,7 @@ pub(crate) mod tests {
             let metadata = fs::metadata(&object).unwrap();
             assert!(!changed::doubted(
                 &metadata,
-                cache.changed_at(&stored.digest)
+                cache.changed_at(&stored.digest).unwrap()
             ));
         }
     }
@@ -1012,7 +1590,7 @@ pub(crate) mod tests {
         assert!(published.is_err());
         assert_eq!(cache.find(&digest, Some(4)), None);
         assert!(matches!(
-            cache.trusted(&digest, Some(4), &cache.doubts()),
+            cache.trusted(&digest, Some(4), &cache.doubts().unwrap()),
             Ok(None)
         ));
     }

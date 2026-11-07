@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::io;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 
@@ -17,6 +18,11 @@ const QUEUED: usize = 16;
 const BATCH: usize = 1024 * 1024;
 
 enum Message {
+    #[cfg(test)]
+    Pause {
+        ready: SyncSender<()>,
+        release: Receiver<()>,
+    },
     Chunks(Vec<Bytes>),
     Range {
         start: u64,
@@ -39,13 +45,13 @@ pub(super) struct HashPipe {
 }
 
 struct Inline {
-    file: File,
+    file: Arc<File>,
     hasher: Hasher,
     received: u64,
 }
 
 impl HashPipe {
-    pub(super) fn new(hasher: Hasher, file: File, received: u64) -> io::Result<Self> {
+    pub(super) fn new(hasher: Hasher, file: Arc<File>, received: u64) -> io::Result<Self> {
         let (sender, inbox) = mpsc::sync_channel(QUEUED);
         let worker = thread::Builder::new()
             .name("fetchloom-hash".to_owned())
@@ -60,7 +66,7 @@ impl HashPipe {
     }
 
     /// hashes on the caller's thread, for downloads too small to be worth a worker.
-    pub(super) fn inline(hasher: Hasher, file: File, received: u64) -> Self {
+    pub(super) fn inline(hasher: Hasher, file: Arc<File>, received: u64) -> Self {
         Self {
             sender: None,
             worker: None,
@@ -187,6 +193,8 @@ fn hash(
 ) -> io::Result<(Hasher, u64)> {
     while let Ok(message) = inbox.recv() {
         match message {
+            #[cfg(test)]
+            Message::Pause { ready, release } => tests::wait_for_release(&ready, &release),
             Message::Chunks(chunks) => {
                 for bytes in chunks {
                     hasher.update(&bytes);

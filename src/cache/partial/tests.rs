@@ -95,9 +95,6 @@ fn a_sealed_download_is_dropped_and_its_object_stays_read_only() {
     // object it was publishing
     fs::remove_file(&partial.bytes).unwrap();
     fs::hard_link(cache.object_path(&object.digest), &partial.bytes).unwrap();
-    drop(partial);
-
-    let partial = owned(&cache, url);
     assert!(partial.resumable().is_none());
     let mut writer = partial
         .writer(0, None, Validators::default(), false, false)
@@ -129,9 +126,6 @@ fn a_sealed_download_is_dropped_on_fat() {
     drop(writer);
     // a run that died while publishing leaves its record and the bytes it sealed
     seal(&partial.bytes);
-    drop(partial);
-
-    let partial = owned(&cache, url);
     assert!(partial.resumable().is_none());
     let mut writer = partial
         .writer(0, None, Validators::default(), false, false)
@@ -153,8 +147,9 @@ fn a_download_belongs_to_one_process_at_a_time() {
         cache.claim("https://example.org/other").unwrap(),
         Claim::Owned(_)
     ));
+    let held = Arc::downgrade(first.lock.as_ref().unwrap());
     drop(first);
-    assert!(matches!(cache.claim(url).unwrap(), Claim::Owned(_)));
+    assert!(held.upgrade().is_none());
 }
 
 #[test]
@@ -165,11 +160,12 @@ fn a_writer_keeps_its_download_claimed_until_it_stops() {
     let writer = partial
         .writer(0, None, Validators::default(), false, false)
         .unwrap();
+    let held = Arc::downgrade(partial.lock.as_ref().unwrap());
     // a stopped run drops its claim while a writer thread may still be writing
     drop(partial);
     assert!(matches!(cache.claim(url).unwrap(), Claim::Busy));
     drop(writer);
-    assert!(matches!(cache.claim(url).unwrap(), Claim::Owned(_)));
+    assert!(held.upgrade().is_none());
 }
 
 #[test]
@@ -428,7 +424,7 @@ fn pipelined_write_errors_preserve_the_last_checkpoint() {
             .unwrap();
         writer.write_all(b"abc").unwrap();
         writer.save().unwrap();
-        writer.file = File::open(&partial.bytes).unwrap();
+        writer.file = Arc::new(File::open(&partial.bytes).unwrap());
         let refused = write_all_at(&writer.file, 3, b"x").unwrap_err();
         let chunk = Bytes::from(vec![b'x'; size]);
         let error = writer
@@ -480,7 +476,7 @@ fn pipelined_writes_preserve_full_disk_errors() {
     let mut writer = partial
         .writer(0, None, Validators::default(), false, false)
         .unwrap();
-    writer.file = OpenOptions::new().write(true).open("/dev/full").unwrap();
+    writer.file = Arc::new(OpenOptions::new().write(true).open("/dev/full").unwrap());
     let error = writer
         .write_chunk(0, &Bytes::from(vec![0; BUFFER]))
         .unwrap_err();
@@ -492,4 +488,256 @@ fn pipelined_writes_preserve_full_disk_errors() {
         crate::error::advice(&error),
         Some("free some space on that disk, then run the command again")
     );
+}
+
+#[test]
+fn lean_partials_keep_the_same_bytes_and_sealing() {
+    for enabled in [false, true] {
+        let (_dir, cache) = cache();
+        let cache = cache.with_experiments(
+            crate::exp::Experiments::default()
+                .with("CACHE_LEAN_PARTIAL", if enabled { "1" } else { "0" }),
+        );
+        for (index, bytes) in [Vec::new(), b"small".to_vec(), vec![7; BUFFER + 1]]
+            .iter()
+            .enumerate()
+        {
+            let partial = owned(&cache, &format!("https://example.org/lean/{index}"));
+            let mut writer = partial
+                .writer(
+                    0,
+                    Some(bytes.len() as u64),
+                    Validators::default(),
+                    true,
+                    false,
+                )
+                .unwrap();
+            writer.write_all(bytes).unwrap();
+            writer.save().unwrap();
+            assert_eq!(partial.record.exists(), !enabled || bytes.len() > BUFFER);
+            let stored = writer.finish().unwrap();
+            let mut expected = Hasher::with_md5();
+            expected.update(bytes);
+            assert_eq!((stored.digest, stored.md5), expected.finish());
+            let object = cache.object_path(&stored.digest);
+            assert_eq!(fs::read(&object).unwrap(), *bytes);
+            assert!(fs::metadata(object).unwrap().permissions().readonly());
+            assert!(!partial.bytes.exists());
+            assert!(!partial.record.exists());
+        }
+    }
+}
+
+#[test]
+fn lean_partials_keep_checkpoints_for_incomplete_downloads() {
+    for enabled in [false, true] {
+        let (_dir, cache) = cache();
+        let cache = cache.with_experiments(
+            crate::exp::Experiments::default()
+                .with("CACHE_LEAN_PARTIAL", if enabled { "1" } else { "0" }),
+        );
+        let partial = owned(&cache, "https://example.org/incomplete");
+        let mut writer = partial
+            .writer(0, Some(6), Validators::default(), true, false)
+            .unwrap();
+        writer.write_all(b"abc").unwrap();
+        writer.save().unwrap();
+        drop(writer);
+        let (offset, validators) = partial.resumable().unwrap();
+        assert_eq!(offset, 3);
+        let mut writer = partial
+            .writer(offset, Some(6), validators, true, false)
+            .unwrap();
+        assert!(!writer.lean);
+        writer.write_all(b"def").unwrap();
+        assert_eq!(writer.finish().unwrap().digest, digest::sha256(b"abcdef"));
+    }
+}
+
+#[test]
+fn lean_partials_never_reopen_a_sealed_object_for_writing() {
+    for enabled in [false, true] {
+        for ((dir, cache), links) in [(cache(), true), (fat(), false)] {
+            let cache = cache.with_experiments(
+                crate::exp::Experiments::default()
+                    .with("CACHE_LEAN_PARTIAL", if enabled { "1" } else { "0" }),
+            );
+            let stored = store(&cache, b"old");
+            let object = cache.object_path(&stored.digest);
+            let partial = owned(&cache, "https://example.org/sealed");
+            if links && hardlinks(dir.path()) {
+                fs::hard_link(&object, &partial.bytes).unwrap();
+            } else {
+                fs::write(&partial.bytes, b"old").unwrap();
+                seal(&partial.bytes);
+            }
+            let mut writer = partial
+                .writer(0, Some(3), Validators::default(), false, false)
+                .unwrap();
+            writer.write_all(b"new").unwrap();
+            let replacement = writer.finish().unwrap();
+            assert_eq!(
+                fs::read(cache.object_path(&replacement.digest)).unwrap(),
+                b"new"
+            );
+            assert_eq!(fs::read(&object).unwrap(), b"old");
+            assert!(fs::metadata(object).unwrap().permissions().readonly());
+        }
+    }
+}
+
+#[test]
+fn lean_partials_leave_split_and_unknown_lengths_unchanged() {
+    for enabled in [false, true] {
+        let (_dir, cache) = cache();
+        let cache = cache.with_experiments(
+            crate::exp::Experiments::default()
+                .with("CACHE_LEAN_PARTIAL", if enabled { "1" } else { "0" }),
+        );
+        let partial = owned(&cache, "https://example.org/kinds");
+        for (length, keep) in [(None, false), (Some(SMALL + 1), false), (Some(12), true)] {
+            let writer = partial
+                .writer(0, length, Validators::default(), false, keep)
+                .unwrap();
+            assert!(!writer.lean);
+        }
+        fs::write(&partial.bytes, b"an earlier longer version").unwrap();
+        let mut writer = partial
+            .writer(0, Some(3), Validators::default(), false, false)
+            .unwrap();
+        writer.write_all(b"new").unwrap();
+        let stored = writer.finish().unwrap();
+        assert_eq!(fs::read(cache.object_path(&stored.digest)).unwrap(), b"new");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_fsync_uses_the_sealed_original_handle_before_naming() {
+    use std::cell::Cell;
+    use std::os::unix::io::AsRawFd as _;
+
+    for enabled in [false, true] {
+        let (_dir, cache) = cache();
+        let cache = cache.with_experiments(
+            crate::exp::Experiments::default()
+                .with("CACHE_LOCAL_FSYNC", if enabled { "1" } else { "0" }),
+        );
+        let batch = cache.batch().unwrap();
+        let batching = batch.is_some();
+        let local = enabled
+            && batch
+                .as_ref()
+                .is_some_and(|batch| batch.supports_local_fsync().unwrap());
+        assert_eq!(cache.defer_downloads().unwrap(), batching);
+        let partial = owned(&cache, "https://example.org/local-fsync");
+        let mut writer = partial
+            .writer(0, Some(3), Validators::default(), false, false)
+            .unwrap();
+        let original = writer.file.as_raw_fd();
+        writer.write_all(b"abc").unwrap();
+        let synced = Cell::new(false);
+        let digest = digest::sha256(b"abc");
+        let stored = writer
+            .finish_with(|file| {
+                assert_eq!(file.as_raw_fd(), original);
+                assert!(file.metadata()?.permissions().readonly());
+                assert_eq!(file.metadata()?.len(), 3);
+                assert!(!cache.object_path(&digest).exists());
+                synced.set(true);
+                file.sync_all()
+            })
+            .unwrap();
+        assert_eq!(synced.get(), local || !batching);
+        assert_eq!(cache.object_path(&digest).exists(), synced.get());
+        cache.publish_downloads().unwrap();
+        assert_eq!(fs::read(cache.object_path(&stored.digest)).unwrap(), b"abc");
+        assert_eq!(cache.batch().unwrap().is_some(), batching);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_local_fsync_never_names_the_download() {
+    let (_dir, cache) = cache();
+    let cache =
+        cache.with_experiments(crate::exp::Experiments::default().with("CACHE_LOCAL_FSYNC", "1"));
+    let Some(batch) = cache.batch().unwrap() else {
+        return;
+    };
+    if !batch.supports_local_fsync().unwrap() {
+        return;
+    }
+    assert!(cache.defer_downloads().unwrap());
+    let partial = owned(&cache, "https://example.org/local-fsync-error");
+    let mut writer = partial
+        .writer(0, Some(3), Validators::default(), false, false)
+        .unwrap();
+    writer.write_all(b"abc").unwrap();
+    let error = writer
+        .finish_with(|file| {
+            assert!(file.metadata()?.permissions().readonly());
+            Err(rustix::io::Errno::IO.into())
+        })
+        .unwrap_err();
+    assert_eq!(
+        error.raw_os_error(),
+        Some(rustix::io::Errno::IO.raw_os_error())
+    );
+    assert!(!cache.object_path(&digest::sha256(b"abc")).exists());
+    assert!(partial.bytes.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_fsync_keeps_large_downloads_in_the_batch() {
+    for enabled in [false, true] {
+        let (_dir, cache) = cache();
+        let cache = cache.with_experiments(
+            crate::exp::Experiments::default()
+                .with("CACHE_LOCAL_FSYNC", if enabled { "1" } else { "0" }),
+        );
+        if !cache.defer_downloads().unwrap() {
+            return;
+        }
+        let partial = owned(&cache, "https://example.org/large-batch");
+        let bytes = vec![3; (1 << 20) + 1];
+        let mut writer = partial
+            .writer(
+                0,
+                Some(bytes.len() as u64),
+                Validators::default(),
+                false,
+                false,
+            )
+            .unwrap();
+        writer.write_all(&bytes).unwrap();
+        let stored = writer
+            .finish_with(|_| panic!("a large download retains its group flush"))
+            .unwrap();
+        assert!(!cache.object_path(&stored.digest).exists());
+        cache.publish_downloads().unwrap();
+        assert_eq!(fs::read(cache.object_path(&stored.digest)).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn partial_records_require_length_and_ranges() {
+    let (_dir, cache) = cache();
+    let partial = owned(&cache, "https://example.org/record-schema");
+    let mut writer = partial
+        .writer(0, None, Validators::default(), false, false)
+        .unwrap();
+    writer.write_all(b"abc").unwrap();
+    writer.save().unwrap();
+    let stored: serde_json::Value =
+        serde_json::from_slice(&fs::read(&partial.record).unwrap()).unwrap();
+    assert_eq!(stored["length"], serde_json::Value::Null);
+    assert_eq!(stored["ranges"], serde_json::json!([]));
+    for field in ["length", "ranges"] {
+        let mut missing = stored.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        fs::write(&partial.record, serde_json::to_vec(&missing).unwrap()).unwrap();
+        assert!(partial.recorded().is_none(), "missing {field}");
+    }
 }

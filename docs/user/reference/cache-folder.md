@@ -37,7 +37,7 @@ nonempty `FETCHLOOM_CACHE` overrides the root and may be relative to the working
   tmp/
 ```
 
-`CACHEDIR.TAG` starts with `Signature: 8a477f597d28d172789f06886806bc55` to let backup tools skip the cache. `gc.lock` is empty; commands that use the cache hold it with a shared OS lock and `cache gc` holds it alone, so gc waits for them ([runs that use the cache](../commands/cache.md#runs-that-use-the-cache)). `reminded` is empty; its modification time is when fetchloom last [checked for bytes no project needs](../commands/cache.md#reminder). opening, verifying and collecting the cache ignore unknown top-level files.
+`CACHEDIR.TAG` starts with `Signature: 8a477f597d28d172789f06886806bc55` to let backup tools skip the cache. `gc.lock` is empty; commands that use the cache hold it with a shared OS lock and `cache gc` holds it alone, so gc waits for them ([runs that use the cache](../commands/cache.md#runs-that-use-the-cache)). `reminded` is empty; its modification time is when fetchloom last [checked for bytes no project needs](../commands/cache.md#reminder). opening, verifying and collecting the cache ignore unknown top-level files. on macos, first initialization also creates `.metadata_never_index` for spotlight and sets the time machine backup-exclusion attribute when the filesystem supports it. these markers belong to the cache root, not to each object.
 
 objects hold read-only payloads. each archive stages its read-only `.new` members in a unique `.stage` folder under `tmp/`. its writer holds the empty `lock` file open with an exclusive OS lock through publication and cleanup.
 
@@ -45,7 +45,7 @@ the next unpack or gc removes a staging folder as soon as it can take that lock.
 
 where locking fails, `unlocked` replaces `lock`, and cleanup waits until the folder and every file are older than 24 hours. the writer locks `lock.new` before renaming it to `lock`, so a folder without `lock` is still being set up and also waits for the age rule.
 
-random names use 16 hexadecimal digits. older loose `.new` files still use the age rule.
+random names use 16 hexadecimal digits. unclaimed loose `.new` files use the age rule.
 
 `tmp/` also holds atomic record writes, private downloads when file locking is unavailable, and the empty files that test whether the volume can hardlink. these records are local cache indexes, not files to commit.
 
@@ -67,11 +67,11 @@ partial JSON records have `url`, `received`, `sha256`, `length` and the same `va
 
 lookup requires the matching fingerprint and restores the request URL only in memory. plaintext URL records are not accepted. cache bodies and other metadata are not sanitized output.
 
-a split download adds `ranges`, the pieces finished past the prefix, each with `start`, `end` and the `sha256` of its bytes; the field is absent when there are none.
+`ranges` lists pieces finished past the prefix, each with `start`, `end` and the `sha256` of its bytes; it is an empty array when there are none. every declared URL, validator and partial-record field is required. optional values are explicit nulls, not missing fields. incomplete records are discarded as hints; there is no record migration.
 
 progress is saved about once a second while writing. resumption rehashes the prefix, keeps the ranges whose bytes still hash to their record when the download may split again, and truncates or overwrites the rest.
 
-the `.lock` file coordinates writers; its contents are unused. gc removes an abandoned download's `.part` and `.json`, and the `.lock` of any download nobody holds, finished or abandoned, without counting it among the freed leftovers. a run that opened a `.lock` just before gc removed it notices, once it holds the lock, that the name now points elsewhere or nowhere, and opens the name again, so two runs never own one download. without OS file locks, downloads use unique names under `tmp/` and cannot resume across runs.
+the `.lock` file coordinates writers; its contents are unused. a run waiting for another writer first flushes and publishes its own finished downloads, so runs sharing a cold cache do not wait for each other's unpublished files. gc removes an abandoned download's `.part` and `.json`, and the `.lock` of any download nobody holds, finished or abandoned, without counting it among the freed leftovers. a run that opened a `.lock` just before gc removed it notices, once it holds the lock, that the name now points elsewhere or nowhere, and opens the name again, so two runs never own one download. without OS file locks, downloads use unique names under `tmp/` and cannot resume across runs.
 
 ## other indexes
 
@@ -87,5 +87,9 @@ project-local lock and placement records live in [the project folder](project-fo
 ## sharing and retention
 
 [cache sharing](../concepts.md#cache) covers per-user caches and trusted group access.
+
+on unix, registrations and change marks flush their containing directory after replacement, as well as their file contents. a reported directory-flush failure means the new name exists but its persistence is uncertain; fix the storage error and retry. registrations retry this flush even when the record already exists. this directory guarantee is not extended to windows here. a lost new cache object name after a power cut causes a later fetch, so it does not substitute for a project's pinned lock.
+
+an unreadable `changed/` folder or change mark stops sync and get with `local.io` (exit 50), before they place files or record a completed sync. fix storage access and read/search permissions, run `fetchloom cache verify`, then retry. keep the marks: deleting them can hide damage from another project's hardlinks.
 
 objects are not rehashed on every use. run `fetchloom cache verify` to check their bytes. [cache commands](../commands/cache.md) covers the 24-hour collection rule, registrations and partial failures.

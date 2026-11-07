@@ -92,8 +92,8 @@ fn unreadable_objects_have_their_own_report() -> Result {
             assert_eq!(document["result"]["bytes"], 3);
             assert_eq!(document["result"]["changed"], serde_json::json!([]));
             assert_eq!(
-                document["result"]["unreadable"],
-                serde_json::json!([object])
+                document["result"]["unreadable"][0]["path"],
+                serde_json::json!(object)
             );
             document["warnings"]
                 .as_array()
@@ -219,7 +219,10 @@ fn verify_reports_unenumerable_object_folders() -> Result {
     let document: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(output.status.code(), Some(50), "{document}");
     assert_eq!(document["errors"][0]["kind"], "local.io");
-    assert_eq!(document["result"]["unreadable"], serde_json::json!([fan]));
+    assert_eq!(
+        document["result"]["unreadable"][0]["path"],
+        serde_json::json!(fan)
+    );
     assert_eq!(document["result"]["objects"], 0);
     Ok(())
 }
@@ -335,7 +338,7 @@ fn sync_warns_when_gc_registration_fails() -> Result {
 fn verify_handles_ctrl_c_during_a_large_hash() -> Result {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let sandbox = Sandbox::new()?;
     let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -365,6 +368,7 @@ fn verify_handles_ctrl_c_during_a_large_hash() -> Result {
         .spawn()?;
     let stderr = child.stderr.take().ok_or("missing child stderr")?;
     let (sender, receiver) = std::sync::mpsc::channel();
+    let (done, ended) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
         let mut report = String::new();
         for line in BufReader::new(stderr)
@@ -377,6 +381,7 @@ fn verify_handles_ctrl_c_during_a_large_hash() -> Result {
             report.push_str(&line);
             report.push('\n');
         }
+        let _ = done.send(());
         report
     });
     if receiver.recv_timeout(Duration::from_secs(10)).is_err() {
@@ -389,19 +394,13 @@ fn verify_handles_ctrl_c_during_a_large_hash() -> Result {
         .args(["-INT", &child.id().to_string()])
         .status()?;
     assert!(signal.success());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = reader.join();
-            return Err("verification ignored ctrl-c while hashing".into());
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    if ended.recv_timeout(Duration::from_secs(10)).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = reader.join();
+        return Err("verification ignored ctrl-c while hashing".into());
+    }
+    let status = child.wait()?;
     let report = reader.join().unwrap();
     assert_eq!(status.code(), Some(130), "{report}");
     assert!(report.contains("stopped"), "{report}");
@@ -444,8 +443,8 @@ fn gc_reports_refused_removals_to_people_and_scripts() -> Result {
             let document: serde_json::Value = serde_json::from_slice(&output.stdout)?;
             assert_eq!(document["errors"][0]["kind"], "local.io");
             assert_eq!(
-                document["result"]["not_removed"],
-                serde_json::json!([object])
+                document["result"]["not_removed"][0]["path"],
+                serde_json::json!(object)
             );
             assert_eq!(document["result"]["objects"], 0);
             assert_eq!(document["result"]["bytes"], 0);
@@ -485,5 +484,157 @@ fn gc_forgets_a_project_only_when_its_manifest_is_missing() -> Result {
     let output = sandbox.run(&["--json", "cache", "gc"])?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
     assert_eq!(fs::read_dir(registrations)?.count(), 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_unreadable_change_marks(mode: Option<u32>) -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(
+        "/good.bin",
+        vec![file(b"good", "\"v1\""), file(b"good", "\"v1\"")],
+    )?;
+    fs::write(
+        sandbox.work().join("data.toml"),
+        format!("[datasets.sample]\nref = \"{}\"\ncopy = true\n", server.url),
+    )?;
+    let prepared = sandbox.run(&["sync"])?;
+    assert!(prepared.status.success(), "{}", text(&prepared.stderr)?);
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(sandbox.work().join(".fetchloom/state"))?)?;
+    let digest = state["files"]["data/sample/good.bin"]["sha256"]
+        .as_str()
+        .ok_or("a placed file has a digest")?;
+    let object = sandbox
+        .cache()
+        .join("objects")
+        .join(&digest[..2])
+        .join(&digest[2..]);
+    crate::support::edit(&object, b"evil")?;
+    let mut permissions = fs::metadata(&object)?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&object, permissions)?;
+    let verified = sandbox.run(&["--json", "cache", "verify"])?;
+    assert_eq!(
+        verified.status.code(),
+        Some(30),
+        "{}",
+        text(&verified.stdout)?
+    );
+    let copier = sandbox.folder("copier")?;
+    for name in ["data.toml", "data.lock"] {
+        fs::copy(sandbox.work().join(name), copier.join(name))?;
+    }
+    let changed = sandbox.cache().join("changed");
+    let unreadable = if mode.is_some() {
+        changed.clone()
+    } else {
+        changed.join(digest)
+    };
+    let before = fs::metadata(&unreadable)?.permissions();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(mode.unwrap_or(0)))?;
+    let output = sandbox
+        .command_in(&copier, &["--json", "sync", "--offline"])
+        .output();
+    fs::set_permissions(&unreadable, before)?;
+    let output = output?;
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(output.status.code(), Some(50), "{report}");
+    assert_eq!(report["errors"][0]["kind"], "local.io", "{report}");
+    assert!(
+        report
+            .to_string()
+            .contains(&unreadable.display().to_string()),
+        "{report}"
+    );
+    assert!(
+        !copier.join("data/sample/good.bin").exists(),
+        "unknown cache bytes were placed"
+    );
+    let state_path = copier.join(".fetchloom/state");
+    if state_path.exists() {
+        let state: serde_json::Value = serde_json::from_slice(&fs::read(&state_path)?)?;
+        assert_ne!(state["synced"]["complete"], true, "{state}");
+    }
+    let recovered = sandbox.command_in(&copier, &["--json", "sync"]).output()?;
+    assert_eq!(
+        recovered.status.code(),
+        Some(0),
+        "{}",
+        text(&recovered.stdout)?
+    );
+    assert_eq!(fs::read(copier.join("data/sample/good.bin"))?, b"good");
+    let state: serde_json::Value = serde_json::from_slice(&fs::read(state_path)?)?;
+    assert_eq!(state["synced"]["complete"], true, "{state}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unenumerable_change_marks_stop_sync_before_placing() -> Result {
+    check_unreadable_change_marks(Some(0o111))
+}
+
+#[cfg(unix)]
+#[test]
+fn inaccessible_change_marks_stop_sync_before_placing() -> Result {
+    check_unreadable_change_marks(Some(0o000))
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_change_mark_stops_sync_before_placing() -> Result {
+    check_unreadable_change_marks(None)
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_change_marks_stop_a_settled_sync() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/good.bin", vec![file(b"good", "\"v1\"")])?;
+    fs::write(
+        sandbox.work().join("data.toml"),
+        format!("[datasets.sample]\nref = \"{}\"\n", server.url),
+    )?;
+    assert!(sandbox.run(&["sync"])?.status.success());
+    let state_path = sandbox.work().join(".fetchloom/state");
+    let state = fs::read(&state_path)?;
+    let changed = sandbox.cache().join("changed");
+    let before = fs::metadata(&changed)?.permissions();
+    fs::set_permissions(&changed, fs::Permissions::from_mode(0o111))?;
+    let output = sandbox.run(&["--json", "sync", "--offline"]);
+    fs::set_permissions(&changed, before)?;
+    let output = output?;
+    assert_eq!(output.status.code(), Some(50), "{}", text(&output.stdout)?);
+    assert_eq!(fs::read(state_path)?, state);
+    Ok(())
+}
+
+#[test]
+fn small_downloads_keep_their_bytes_with_lean_partials() -> Result {
+    for (enabled, local) in [("0", "0"), ("0", "1"), ("1", "0"), ("1", "1")] {
+        let sandbox = Sandbox::new()?;
+        let server = Server::start("/abc.bin", vec![file(b"abc", "\"v1\"")])?;
+        let output = sandbox
+            .command(&["--json", "get", &server.url])
+            .env("FETCHLOOM_EXP_CACHE_LEAN_PARTIAL", enabled)
+            .env("FETCHLOOM_EXP_CACHE_LOCAL_FSYNC", local)
+            .output()?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+        assert_eq!(fs::read(sandbox.work().join("abc/abc.bin"))?, b"abc");
+        let object = sandbox
+            .cache()
+            .join("objects/ba/7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(fs::read(&object)?, b"abc");
+        assert!(fs::metadata(object)?.permissions().readonly());
+    }
     Ok(())
 }

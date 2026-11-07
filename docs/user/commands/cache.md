@@ -51,11 +51,11 @@ a missing manifest removes a registration. an unreadable registration, manifest 
 
 removing a cache object leaves placed files intact. removed bytes are not necessarily freed disk space because a hardlink can still hold them.
 
-gc warns about paths it could not remove or inspect for cleanup. JSON retains successful counts and failed paths in `result.not_removed`, alongside the error. close programs holding those paths or fix permissions, then retry. already absent paths do not count as failed removals.
+gc warns about paths it could not remove or inspect for cleanup. JSON retains successful counts and failure records in `result.not_removed`, alongside the error. each record has `path`, `kind`, `os_code` and `message`. follow the cause-specific advice: fix access for permission errors, or check storage for I/O errors, then retry. already absent paths do not count as failed removals.
 
 ### runs that use the cache
 
-every command that opens the cache to work with it, such as `add`, `sync`, `get`, `cache` and `cache verify`, holds the empty `gc.lock` file in the cache folder with a shared OS lock while it works, and `cache gc` takes that lock alone, as cargo and uv lock their caches. so gc never removes an object that a running command has found and is about to place. while another command uses the cache, gc prints `Waiting for other fetchloom runs to finish with the cache` and starts once they have; a command started during gc waits for it in the same way. ctrl-c stops either wait. dry runs, `cache gc --dry-run` among them, take no lock and never wait, so what a gc dry run lists can differ from what a gc run later frees. a filesystem without file locks leaves the cache unlocked.
+every command that opens the cache to work with it, such as `add`, `sync`, `get`, `cache` and `cache verify`, holds the empty `gc.lock` file in the cache folder with a shared OS lock while it works, and `cache gc` takes that lock alone, as cargo and uv lock their caches. so gc never removes an object that a running command has found and is about to place. while another command uses the cache, gc prints `Waiting for other fetchloom runs to finish with the cache` and starts once they have; a command started during gc waits for it in the same way. ctrl-c stops either wait. dry runs, `cache gc --dry-run` among them, take no lock and never wait, so what a gc dry run lists can differ from what a gc run later frees. when the filesystem explicitly reports that locks are unsupported, shared-cache commands can continue, but gc refuses to delete without an exclusive lock. other lock errors stop the command. gc also refuses when a read-only cache root prevents creating its lock. a read-only `gc.lock` can still protect shared readers; on NFS, gc needs write access to that file to take its exclusive lock.
 
 ### reminder
 
@@ -90,6 +90,8 @@ fetchloom cache gc --now --dry-run
 
 unreadable objects stay unmarked with warnings. failures to write change marks are also reported. JSON retains counts and findings in `result` beside the error. unreadable directories can hide objects from the totals; counts cover only objects whose metadata could be read.
 
+sync and get refuse unreadable change marks with `local.io` (exit 50), because a read failure cannot show that cached bytes are safe. fix the named path's storage or permissions, verify the cache and retry; do not delete the marks to bypass the error.
+
 verification does not check independent copies in `data/`. after repairing cache damage, sync each project that needs the affected files. a project whose own linked file shows changed bytes keeps it as an edit; save any needed changes and use `fetchloom sync --force` there. see [shared edits](sync.md#local-changes). cache scans check cancellation between entries; verification also checks between hash reads.
 
 ## exit codes
@@ -99,6 +101,7 @@ verification does not check independent copies in `data/`. after repairing cache
 | successful inspection, gc or verification | 0 |
 | verification found changed bytes | 30, `integrity.mismatch` |
 | verification found unreadable paths but no changed bytes | 50, `local.io` |
+| gc could not acquire its exclusive cache lock | 50, `local.io`; nothing is removed |
 | gc could not remove or inspect a cleanup path | 50, `local.io`, even after other removals succeeded |
 | interrupted work | 130 |
 
@@ -111,4 +114,4 @@ verification does not check independent copies in `data/`. after repairing cache
 | a recent unused object remains | gc uses a 24-hour age rule | collect later or use `cache gc --now` |
 | `get` data is collected | one-off downloads do not register a project | use a project for inputs whose cache retention matters |
 | a damaged independent copy passes cache verification | only cache objects are checked | inspect that project's files separately |
-| gc reports errors after deleting files | cleanup can partially succeed | inspect `not_removed` and retry after fixing access |
+| gc reports errors after deleting files | cleanup can partially succeed | inspect the causes in `not_removed` and retry after fixing them |

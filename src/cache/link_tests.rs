@@ -190,7 +190,7 @@ fn a_changed_folder_swapped_for_a_link_never_redirects_work() {
     link_folder(&outside, &folder);
 
     assert!(cache.mark_changed(&digest).is_err());
-    assert!(cache.changed().is_empty());
+    assert!(cache.marks().is_err());
     cache.forget_changed(&std::collections::HashSet::new());
 
     assert_eq!(fs::read(kept).unwrap(), b"keep these bytes");
@@ -226,7 +226,7 @@ fn a_swept_folder_swapped_for_a_link_keeps_what_it_points_at() {
         freed
             .not_removed
             .iter()
-            .any(|path| path.ends_with("old.tmp"))
+            .any(|failure| failure.path.ends_with("old.tmp"))
     );
 }
 
@@ -251,7 +251,7 @@ fn a_staging_folder_reached_through_a_swapped_tmp_keeps_its_files() {
 
     assert_eq!(fs::read(&payload).unwrap(), b"keep these bytes");
     assert!(stage.join("lock").exists());
-    assert_ne!(freed.not_removed, Vec::<std::path::PathBuf>::new());
+    assert_ne!(freed.not_removed, []);
 }
 
 #[cfg(unix)]
@@ -312,7 +312,7 @@ fn trusting_never_hashes_an_object_swapped_for_a_symlink() {
     fs::rename(&object, dir.path().join("original")).unwrap();
     std::os::unix::fs::symlink(&outside, &object).unwrap();
 
-    let found = cache.trusted(&stored.digest, Some(4), &cache.doubts());
+    let found = cache.trusted(&stored.digest, Some(4), &cache.doubts().unwrap());
 
     assert!(!matches!(found, Ok(Some(_))));
     assert_eq!(fs::read(&outside).unwrap(), b"good");

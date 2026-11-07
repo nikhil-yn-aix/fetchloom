@@ -11,9 +11,9 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use super::Cache;
+use super::{Cache, Failure};
 use crate::digest::{self, Sha256};
-use crate::error::{Error, Kind};
+use crate::error::Error;
 use crate::stop::Stop;
 
 /// how long an object no project needs stays, so a download a project has not locked yet, or a
@@ -30,7 +30,7 @@ pub(crate) struct Object {
 #[derive(Default)]
 pub(crate) struct Scan {
     pub(crate) objects: Vec<Object>,
-    pub(crate) unreadable: Vec<PathBuf>,
+    pub(crate) unreadable: Vec<Failure>,
 }
 
 /// what the projects using a cache need from it.
@@ -48,7 +48,7 @@ pub(crate) struct Freed {
     pub(crate) bytes: u64,
     /// unfinished downloads and temporary files nobody came back for.
     pub(crate) leftovers: u64,
-    pub(crate) not_removed: Vec<PathBuf>,
+    pub(crate) not_removed: Vec<Failure>,
     /// objects no project needs that stay because they are younger than a day.
     pub(crate) kept_objects: u64,
     pub(crate) kept_bytes: u64,
@@ -63,7 +63,7 @@ pub(crate) struct Checked {
     /// changed objects whose repair marks could not be written.
     pub(crate) stuck: Vec<Sha256>,
     /// objects or folders that could not be read, left untouched without a new change mark.
-    pub(crate) unreadable: Vec<PathBuf>,
+    pub(crate) unreadable: Vec<Failure>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -76,7 +76,8 @@ impl Cache {
     pub(crate) fn register(&self, root: &Path) -> io::Result<()> {
         let path = self.registration(root);
         if path.exists() {
-            return Ok(());
+            // a previous write may have published the name but failed to flush its folder
+            return super::sync_publication(&path, &path, crate::project::sync_directory);
         }
         let text = serde_json::to_vec(&Registration {
             root: root.to_path_buf(),
@@ -147,7 +148,7 @@ impl Cache {
         if !crate::volume::is_plain(&metadata) || metadata.len() != size {
             return Ok(false);
         }
-        let intact = !super::changed::doubted(&metadata, self.changed_at(digest))
+        let intact = !super::changed::doubted(&metadata, self.changed_at(digest)?)
             || hash(&path, stop).is_ok_and(|actual| actual == *digest);
         stop.check()?;
         Ok(intact)
@@ -180,12 +181,11 @@ impl Cache {
                         path: entry.path(),
                         modified,
                     }),
-                    Err(_) => scan.unreadable.push(entry.path()),
+                    Err(err) => scan.unreadable.push(Failure::new(&entry.path(), &err)),
                 }
             }
         }
-        scan.unreadable.sort();
-        scan.unreadable.dedup();
+        super::failure::sort(&mut scan.unreadable);
         Ok(scan)
     }
 
@@ -205,15 +205,8 @@ impl Cache {
             grace.is_zero() || now.duration_since(modified).is_ok_and(|age| age >= grace)
         };
         let scan = self.scan_objects(stop)?;
-        if let Some(path) = scan.unreadable.first() {
-            return Err(Error::new(
-                Kind::LocalIo,
-                format!(
-                    "cannot inspect {}, so the cache stays as it is",
-                    path.display()
-                ),
-            )
-            .help("check the cache folder's permissions, then run the command again"));
+        if let Some(failure) = scan.unreadable.first() {
+            return Err(failure.error("cannot inspect; the cache stays unchanged:"));
         }
         let mut freed = Freed::default();
         for object in scan.objects {
@@ -267,15 +260,14 @@ impl Cache {
             }
         }
         stop.check()?;
-        freed.not_removed.sort();
-        freed.not_removed.dedup();
+        super::failure::sort(&mut freed.not_removed);
         Ok(freed)
     }
 
     /// drops what the cache remembers about a link whose bytes it no longer holds, which would
     /// only grow: the next download of that link writes a new record. an archive's own bytes go
     /// once it is unpacked, and while its unpack record stays, the link's record still serves it.
-    fn forget_url_records(&self, stop: &Stop, not_removed: &mut Vec<PathBuf>) -> Result<(), Error> {
+    fn forget_url_records(&self, stop: &Stop, not_removed: &mut Vec<Failure>) -> Result<(), Error> {
         for entry in scan_entries(&self.root.join("urls"), not_removed, stop)? {
             stop.check()?;
             let path = entry.path();
@@ -372,43 +364,47 @@ impl Cache {
             unreadable: scan.unreadable,
             ..Checked::default()
         });
-        std::thread::scope(|scope| {
-            for _ in 0..threads.max(1) {
-                scope.spawn(|| {
-                    while let Some(object) = objects.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        if stop.is_asked() {
-                            break;
-                        }
-                        let actual = hash(&object.path, stop);
-                        if stop.is_asked() {
-                            break;
-                        }
-                        progress(object.size);
-                        if stop.is_asked() {
-                            break;
-                        }
-                        match actual {
-                            Ok(actual) if actual == object.digest => continue,
-                            Err(_) => {
-                                checked
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .unreadable
-                                    .push(object.path.clone());
-                                continue;
-                            }
-                            Ok(_) => {}
-                        }
-                        let marked = self.mark_changed(&object.digest).is_ok();
-                        let mut found = checked
+        let verify = || {
+            while let Some(object) = objects.get(next.fetch_add(1, Ordering::Relaxed)) {
+                if stop.is_asked() {
+                    break;
+                }
+                let actual = hash(&object.path, stop);
+                if stop.is_asked() {
+                    break;
+                }
+                progress(object.size);
+                if stop.is_asked() {
+                    break;
+                }
+                match actual {
+                    Ok(actual) if actual == object.digest => continue,
+                    Err(err) => {
+                        checked
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        found.changed.push(object.digest);
-                        if !marked {
-                            found.stuck.push(object.digest);
-                        }
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .unreadable
+                            .push(Failure::new(&object.path, &err));
+                        continue;
                     }
-                });
+                    Ok(_) => {}
+                }
+                let marked = self.mark_changed(&object.digest).is_ok();
+                let mut found = checked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                found.changed.push(object.digest);
+                if !marked {
+                    found.stuck.push(object.digest);
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads.max(1))
+                .map(|_| crate::threads::scoped(scope, &verify))
+                .collect();
+            for worker in workers {
+                worker.join();
             }
         });
         stop.check()?;
@@ -417,8 +413,7 @@ impl Cache {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         checked.changed.sort();
         checked.stuck.sort();
-        checked.unreadable.sort();
-        checked.unreadable.dedup();
+        super::failure::sort(&mut checked.unreadable);
         Ok(checked)
     }
 
@@ -432,7 +427,7 @@ impl Cache {
 /// a folder that cannot be read is recorded in `unreadable`.
 pub(super) fn scan_entries(
     folder: &Path,
-    unreadable: &mut Vec<PathBuf>,
+    unreadable: &mut Vec<Failure>,
     stop: &Stop,
 ) -> Result<Vec<fs::DirEntry>, Error> {
     stop.check()?;
@@ -443,7 +438,7 @@ pub(super) fn scan_entries(
                 stop.check()?;
                 match entry {
                     Ok(entry) => found.push(entry),
-                    Err(_) => unreadable.push(folder.to_path_buf()),
+                    Err(err) => unreadable.push(Failure::new(folder, &err)),
                 }
             }
         }
@@ -451,17 +446,17 @@ pub(super) fn scan_entries(
             if err.kind() == io::ErrorKind::NotFound
                 && fs::symlink_metadata(folder)
                     .is_err_and(|err| err.kind() == io::ErrorKind::NotFound) => {}
-        Err(_) => unreadable.push(folder.to_path_buf()),
+        Err(err) => unreadable.push(Failure::new(folder, &err)),
     }
     Ok(found)
 }
 
-pub(super) fn removed(path: &Path, result: io::Result<()>, not_removed: &mut Vec<PathBuf>) -> bool {
+pub(super) fn removed(path: &Path, result: io::Result<()>, not_removed: &mut Vec<Failure>) -> bool {
     match result {
         Ok(()) => true,
         Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-        Err(_) => {
-            not_removed.push(path.to_path_buf());
+        Err(err) => {
+            not_removed.push(Failure::new(path, &err));
             false
         }
     }
@@ -491,6 +486,8 @@ fn hash(path: &Path, stop: &Stop) -> io::Result<Sha256> {
 mod tests {
     use std::io::Write;
 
+    use crate::error::Kind;
+
     use super::super::tests::{cache, fat, hold, seal, store};
     use super::*;
 
@@ -516,6 +513,62 @@ mod tests {
             self.verify_with_stop(threads, progress, &Stop::default())
                 .unwrap()
         }
+    }
+
+    #[test]
+    fn maintenance_failures_keep_their_io_causes() {
+        for (remove, kind, message) in [
+            (
+                (|_: &Path| Err(io::Error::other("injected storage error")))
+                    as fn(&Path) -> io::Result<()>,
+                "Other",
+                "injected storage error",
+            ),
+            (
+                (|_: &Path| {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "injected access error",
+                    ))
+                }) as fn(&Path) -> io::Result<()>,
+                "PermissionDenied",
+                "injected access error",
+            ),
+        ] {
+            let (_dir, mut cache) = cache();
+            let digest = store(&cache, b"good").digest;
+            let path = cache.object_path(&digest);
+            cache.volume = std::sync::Arc::new(
+                crate::volume::Volume::new(cache.root.join("tmp")).with_removal(remove),
+            );
+            let freed = cache
+                .sweep_with_stop(
+                    &Needed::default(),
+                    SystemTime::now(),
+                    Duration::ZERO,
+                    &Stop::default(),
+                )
+                .unwrap();
+            let report = serde_json::to_value(&freed).unwrap();
+            assert_eq!(report["not_removed"].as_array().unwrap().len(), 1);
+            assert_eq!(report["not_removed"][0]["path"], serde_json::json!(path));
+            assert_eq!(report["not_removed"][0]["kind"], kind, "{report}");
+            assert_eq!(report["not_removed"][0]["message"], message, "{report}");
+            assert_eq!(fs::read(path).unwrap(), b"good");
+        }
+    }
+
+    #[test]
+    fn verification_runs_on_the_caller_when_workers_are_refused() {
+        let (_dir, cache) = cache();
+        store(&cache, b"good");
+        let caller = std::thread::current().id();
+        let _refusing = crate::threads::refuse_after(0);
+        let checked = cache.verify_all(2, &|_| assert_eq!(std::thread::current().id(), caller));
+        assert_eq!(checked.objects, 1);
+        assert_eq!(checked.bytes, 4);
+        assert_eq!(checked.changed, []);
+        assert_eq!(checked.unreadable, []);
     }
 
     #[test]
@@ -578,7 +631,12 @@ mod tests {
             } else {
                 folder
             };
-            assert_eq!(checked.unreadable, [unreadable]);
+            assert_eq!(checked.unreadable.len(), 1);
+            assert_eq!(checked.unreadable[0].path, unreadable);
+            assert_eq!(
+                serde_json::to_value(&checked.unreadable[0]).unwrap()["kind"],
+                "PermissionDenied"
+            );
             assert_eq!(checked.objects, 0);
             assert_eq!(checked.changed, []);
             assert!(object.exists());
@@ -660,8 +718,16 @@ mod tests {
         let report = serde_json::to_value(&freed).unwrap();
         let paths = report["not_removed"].as_array().unwrap();
         assert_eq!(paths.len(), 2);
-        assert!(paths.contains(&serde_json::json!(object)));
-        assert!(paths.contains(&serde_json::json!(leftover)));
+        assert!(
+            paths
+                .iter()
+                .any(|failure| failure["path"] == serde_json::json!(object))
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|failure| failure["path"] == serde_json::json!(leftover))
+        );
         assert!(object.exists());
         assert!(leftover.exists());
     }
@@ -720,11 +786,11 @@ mod tests {
     fn a_sweep_keeps_the_lock_of_a_download_in_progress_and_drops_finished_ones() {
         let (_dir, cache) = cache();
         let running = cache.claim("https://example.org/running").unwrap();
-        drop(cache.claim("https://example.org/finished").unwrap());
         let lock = |url: &str| {
             let key = digest::sha256(url.as_bytes()).hex();
             cache.root.join("partial").join(format!("{key}.lock"))
         };
+        fs::write(lock("https://example.org/finished"), b"").unwrap();
         let freed = cache.sweep(&Needed::default(), SystemTime::now());
         assert_eq!(freed.leftovers, 0, "a lock file frees nothing");
         assert!(lock("https://example.org/running").exists());
@@ -783,7 +849,6 @@ mod tests {
     fn a_run_that_opened_a_lock_before_a_sweep_removed_it_never_owns_the_download_twice() {
         let (_dir, cache) = cache();
         let url = "https://example.org/raced";
-        drop(cache.claim(url).unwrap());
         let key = digest::sha256(url.as_bytes()).hex();
         let lock = cache.root.join("partial").join(format!("{key}.lock"));
         // a run waiting for the download opens the lock, gc sweeps, then the run takes the lock
@@ -964,8 +1029,8 @@ mod tests {
         assert_eq!(checked.objects, 1);
         assert_eq!(checked.bytes, 6);
         assert_eq!(
-            serde_json::to_value(&checked).unwrap()["unreadable"],
-            serde_json::json!([object])
+            serde_json::to_value(&checked).unwrap()["unreadable"][0]["path"],
+            serde_json::json!(object)
         );
     }
 

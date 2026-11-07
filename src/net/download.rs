@@ -323,15 +323,24 @@ impl Net {
         self.typed
             .check(&fetch.from)
             .map_err(|reason| failure::refused(&fetch.from, &reason))?;
+        self.claim_and_download(fetch, cache, known, on).await
+    }
+
+    async fn claim_and_download(
+        &self,
+        fetch: &Fetch,
+        cache: &Cache,
+        known: Option<UrlRecord>,
+        on: Listener<'_>,
+    ) -> Result<Fetched, Error> {
         let (partial, waited) = self.claim(&fetch.url, cache, on).await?;
-        if waited {
-            // the other download may have finished what this one came for
-            if let Some(found) = self.in_cache(fetch, cache) {
-                return Ok(found);
-            }
-            if let Some(record) = fetch.revalidate.then(|| remembered(cache, fetch)).flatten() {
-                return Ok(fetched(record, Origin::Cache));
-            }
+        // another run can publish between the lookup and a claim that never reports contention.
+        if let Some(found) = self.in_cache(fetch, cache) {
+            return Ok(found);
+        }
+        if waited && let Some(record) = fetch.revalidate.then(|| remembered(cache, fetch)).flatten()
+        {
+            return Ok(fetched(record, Origin::Cache));
         }
         self.transfer(fetch, cache, &partial, known, on).await
     }
@@ -477,20 +486,27 @@ impl Net {
         loop {
             match cache.claim(url.as_str()) {
                 Ok(Claim::Owned(partial)) => return Ok((partial, waited)),
-                // this run may hold the link itself, finished and waiting for its batch flush
-                Ok(Claim::Busy)
-                    if cache
-                        .publish_download_of(url.as_str())
-                        .map_err(|err| local(&err))? =>
-                {
-                    waited = true;
-                    continue;
+                Ok(Claim::Busy) => {
+                    let cache = cache.clone();
+                    let waiting_for = url.as_str().to_owned();
+                    let published = tokio::task::spawn_blocking(move || {
+                        if cache.publish_download_of(&waiting_for)? {
+                            return Ok(true);
+                        }
+                        cache.publish_waiting_downloads()
+                    })
+                    .await
+                    .map_err(|err| local(&io::Error::other(err)))?
+                    .map_err(|err| local(&err))?;
+                    if published {
+                        waited = true;
+                        continue;
+                    }
+                    if !waited {
+                        on(Event::Waiting)?;
+                        waited = true;
+                    }
                 }
-                Ok(Claim::Busy) if !waited => {
-                    on(Event::Waiting)?;
-                    waited = true;
-                }
-                Ok(Claim::Busy) => {}
                 Err(err) => return Err(local(&err)),
             }
             tokio::select! {

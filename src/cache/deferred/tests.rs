@@ -24,6 +24,85 @@ fn finished(cache: &Cache, url: &str, bytes: &[u8]) -> Stored {
     writer.finish().unwrap()
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_batch_flush_never_names_its_downloads() {
+    let (_dir, cache) = cache();
+    deferring(&cache);
+    // syncfs rejects an O_PATH handle, so this exercises a real flush error without disk faults.
+    let file = rustix::fs::open(
+        cache.root.join("tmp"),
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
+    lock(&cache.deferred.pending).as_mut().unwrap().batch = Arc::new(
+        super::super::object::Batch::with_file_for_test(File::from(file)),
+    );
+    let stored = finished(&cache, "https://example.org/flush-error", b"unflushed");
+    assert!(cache.publish_downloads().is_err());
+    assert!(!cache.object_path(&stored.digest).exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_latched_flush_failure_blocks_the_final_pending_group() {
+    let (_dir, cache) = cache();
+    deferring(&cache);
+    let stored = finished(&cache, "https://example.org/later-group", b"later");
+    *lock(&cache.deferred.publishing) = Publishing {
+        failed: Some(io::ErrorKind::StorageFull.into()),
+        unflushed: true,
+    };
+    assert_eq!(
+        cache.publish_downloads().unwrap_err().kind(),
+        io::ErrorKind::StorageFull
+    );
+    assert!(
+        !cache.object_path(&stored.digest).exists(),
+        "a latched flush failure cannot publish later downloads"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn discarding_a_duplicate_updates_only_its_last_pending_digest() {
+    let (_dir, cache) = cache();
+    deferring(&cache);
+    let pending = |url: &str, bytes: &[u8]| {
+        let Claim::Owned(partial) = cache.claim(url).unwrap() else {
+            panic!("the test owns every download");
+        };
+        let mut writer = partial
+            .writer(0, None, Validators::default(), false, false)
+            .unwrap();
+        writer.write_at(0, bytes).unwrap();
+        let stored = writer.finish().unwrap();
+        (partial, stored)
+    };
+    let (first, first_stored) = pending("https://example.org/a", b"same");
+    let (second, second_stored) = pending("https://example.org/b", b"same");
+    assert!(first_stored.new);
+    assert!(!second_stored.new);
+    let other = finished(&cache, "https://example.org/c", b"other");
+    first.discard();
+    let (third, third_stored) = pending("https://example.org/d", b"same");
+    assert!(!third_stored.new, "another copy still waits in the batch");
+    second.discard();
+    third.discard();
+    let (_last, last) = pending("https://example.org/e", b"same");
+    assert!(
+        last.new,
+        "no copy of these bytes remains in the batch or cache"
+    );
+    cache.publish_downloads().unwrap();
+    assert_eq!(fs::read(cache.object_path(&last.digest)).unwrap(), b"same");
+    assert_eq!(
+        fs::read(cache.object_path(&other.digest)).unwrap(),
+        b"other"
+    );
+}
+
 #[test]
 fn a_long_batch_keeps_only_its_latest_downloads_claimed() {
     let (_dir, cache) = cache();
@@ -35,15 +114,17 @@ fn a_long_batch_keeps_only_its_latest_downloads_claimed() {
         .iter()
         .map(|url| finished(&cache, url, url.as_bytes()))
         .collect();
-    // each claimed download holds a file open, of which a process may have only so many
-    let claimed = urls
-        .iter()
-        .filter(|url| matches!(cache.claim(url).unwrap(), Claim::Busy))
-        .count();
-    assert!(
-        claimed < GROUP,
-        "{claimed} finished downloads still hold their claims"
+    assert_eq!(
+        lock(&cache.deferred.pending)
+            .as_ref()
+            .unwrap()
+            .finished
+            .len(),
+        10
     );
+    for stored in &stored[..GROUP] {
+        assert!(cache.object_path(&stored.digest).is_file());
+    }
     cache.publish_downloads().unwrap();
     for (url, stored) in urls.iter().zip(&stored) {
         assert_eq!(
@@ -104,6 +185,12 @@ fn a_batch_names_its_downloads_only_after_one_flush() {
     assert!(cache.defer_downloads().unwrap());
     let first = finished(&cache, "https://example.org/first", b"first");
     let second = finished(&cache, "https://example.org/second", b"second");
+    let claim = Arc::downgrade(
+        lock(&cache.deferred.pending).as_ref().unwrap().finished[0]
+            .lock
+            .as_ref()
+            .unwrap(),
+    );
     assert_eq!(first.digest, digest::sha256(b"first"));
     assert!(first.new, "the cache did not hold these bytes");
     for stored in [&first, &second] {
@@ -123,10 +210,7 @@ fn a_batch_names_its_downloads_only_after_one_flush() {
     for (stored, bytes) in [(&first, &b"first"[..]), (&second, &b"second"[..])] {
         assert_eq!(fs::read(cache.object_path(&stored.digest)).unwrap(), bytes);
     }
-    assert!(matches!(
-        cache.claim("https://example.org/first").unwrap(),
-        Claim::Owned(_)
-    ));
+    assert!(claim.upgrade().is_none());
     let later = finished(&cache, "https://example.org/later", b"later");
     assert!(
         cache.object_path(&later.digest).is_file(),
@@ -179,6 +263,12 @@ fn a_second_download_of_the_same_link_puts_the_first_in_place_instead_of_waiting
     assert!(cache.defer_downloads().unwrap());
     let url = "https://example.org/twice";
     let stored = finished(&cache, url, b"twice");
+    let claim = Arc::downgrade(
+        lock(&cache.deferred.pending).as_ref().unwrap().finished[0]
+            .lock
+            .as_ref()
+            .unwrap(),
+    );
     assert!(
         !cache
             .publish_download_of("https://example.org/other")
@@ -186,6 +276,78 @@ fn a_second_download_of_the_same_link_puts_the_first_in_place_instead_of_waiting
     );
     assert!(cache.publish_download_of(url).unwrap());
     assert!(cache.object_path(&stored.digest).is_file());
-    assert!(matches!(cache.claim(url).unwrap(), Claim::Owned(_)));
+    assert!(claim.upgrade().is_none());
+    cache.publish_downloads().unwrap();
+}
+
+#[test]
+fn an_early_publication_keeps_a_failed_flush_sticky() {
+    let (_dir, cache) = cache();
+    deferring(&cache);
+    let url = "https://example.org/after-failed-flush";
+    let stored = finished(&cache, url, b"unflushed");
+    *lock(&cache.deferred.publishing) = Publishing {
+        failed: Some(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "batch flush failed",
+        )),
+        unflushed: true,
+    };
+
+    let error = cache.publish_download_of(url).unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    assert!(!cache.object_path(&stored.digest).exists());
+    assert_eq!(
+        cache.publish_downloads().unwrap_err().kind(),
+        io::ErrorKind::StorageFull
+    );
+}
+
+#[test]
+fn flushing_waiting_claims_keeps_the_batch_open() {
+    let (_dir, cache) = cache();
+    deferring(&cache);
+    assert!(!cache.publish_waiting_downloads().unwrap());
+    let first = finished(&cache, "https://example.org/first", b"first");
+    assert!(cache.publish_waiting_downloads().unwrap());
+    assert_eq!(
+        fs::read(cache.object_path(&first.digest)).unwrap(),
+        b"first"
+    );
+    let next = finished(&cache, "https://example.org/next", b"next");
+    assert!(!cache.object_path(&next.digest).exists());
+    cache.publish_downloads().unwrap();
+    assert_eq!(fs::read(cache.object_path(&next.digest)).unwrap(), b"next");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_download_outside_the_batch_filesystem_flushes_itself() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (_dir, cache) = cache();
+    deferring(&cache);
+    assert_ne!(
+        fs::metadata("/proc").unwrap().dev(),
+        fs::metadata(cache.root()).unwrap().dev()
+    );
+    lock(&cache.deferred.pending).as_mut().unwrap().batch =
+        Arc::new(super::super::object::Batch::open(Path::new("/proc")).unwrap());
+
+    let stored = finished(
+        &cache,
+        "https://example.org/another-filesystem",
+        b"own flush",
+    );
+
+    assert!(
+        cache.object_path(&stored.digest).is_file(),
+        "a different filesystem cannot wait for this batch's flush"
+    );
+    assert_eq!(
+        fs::read(cache.object_path(&stored.digest)).unwrap(),
+        b"own flush"
+    );
     cache.publish_downloads().unwrap();
 }

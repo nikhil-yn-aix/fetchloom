@@ -43,6 +43,8 @@ pub(super) struct Deferred {
 struct Pending {
     #[cfg(target_os = "linux")]
     batch: Arc<super::object::Batch>,
+    #[cfg(target_os = "linux")]
+    local_fsync: bool,
     finished: Vec<Finished>,
     /// the digest of every download in this batch, so a large batch is not searched once for
     /// each download.
@@ -64,6 +66,18 @@ struct Publishing {
     /// a flush failed. it may have taken the report of a write-back error in a later group's
     /// bytes, so no later group takes its names either.
     unflushed: bool,
+}
+
+impl Publishing {
+    fn result(&self) -> io::Result<()> {
+        match &self.failed {
+            Some(error) => Err(match error.raw_os_error() {
+                Some(code) => io::Error::from_raw_os_error(code),
+                None => io::Error::new(error.kind(), error.to_string()),
+            }),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Finished {
@@ -125,6 +139,8 @@ impl Cache {
             let mut pending = lock(&self.deferred.pending);
             *lock(&self.deferred.publishing) = Publishing::default();
             *pending = Some(Pending {
+                local_fsync: self.experiments().on("CACHE_LOCAL_FSYNC")
+                    && batch.supports_local_fsync()?,
                 batch: Arc::new(batch),
                 finished: Vec::new(),
                 digests: HashSet::new(),
@@ -147,11 +163,21 @@ impl Cache {
     /// keeps a finished download for the batch flush, answering as if it were in place, or
     /// hands it back when no batch is open. once a group of downloads waits, they are flushed and
     /// put in place before this one returns.
-    pub(super) fn defer(&self, finished: Finished) -> Result<Stored, Box<Finished>> {
+    pub(super) fn defer(
+        &self,
+        finished: Finished,
+        metadata: &fs::Metadata,
+    ) -> Result<Stored, Box<Finished>> {
         let mut pending = lock(&self.deferred.pending);
         let Some(batch) = pending.as_mut() else {
             return Err(Box::new(finished));
         };
+        #[cfg(target_os = "linux")]
+        if !batch.batch.covers(metadata) || (batch.local_fsync && finished.size <= 1 << 20) {
+            return Err(Box::new(finished));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = metadata;
         // the same bytes from another link in this batch are stored once
         let waiting = !batch.digests.insert(finished.digest);
         let stored = Stored {
@@ -182,6 +208,22 @@ impl Cache {
         drop(pending);
         self.publish_group(&mut publishing, batch.take());
         std::mem::take(&mut *publishing).failed.map_or(Ok(()), Err)
+    }
+
+    /// releases this run's completed claims before it waits on another run's download.
+    /// the batch stays open so later downloads still share their flushes.
+    pub(crate) fn publish_waiting_downloads(&self) -> io::Result<bool> {
+        let mut pending = lock(&self.deferred.pending);
+        let Some(batch) = pending.as_mut() else {
+            return Ok(false);
+        };
+        let group = batch.take();
+        let any = !group.finished.is_empty();
+        let mut publishing = lock(&self.deferred.publishing);
+        drop(pending);
+        self.publish_group(&mut publishing, group);
+        publishing.result()?;
+        Ok(any)
     }
 
     /// flushes the cache's filesystem once, then puts every download of `group` in place and
@@ -226,22 +268,25 @@ impl Cache {
         drop(pending);
     }
 
-    /// puts a deferred download of `url` in place now, with its own flush, so another download
-    /// of the same link in this batch can claim it instead of waiting for the batch to end.
+    /// publishes a waiting download through the batch's original flush and error guard.
     /// false when no download of `url` waits.
     pub(crate) fn publish_download_of(&self, url: &str) -> io::Result<bool> {
-        let finished = {
-            let mut pending = lock(&self.deferred.pending);
-            let Some(batch) = pending.as_mut() else {
-                return Ok(false);
-            };
-            let Some(index) = batch.finished.iter().position(|item| item.url == url) else {
-                return Ok(false);
-            };
-            batch.finished.swap_remove(index)
+        let mut pending = lock(&self.deferred.pending);
+        let Some(batch) = pending.as_mut() else {
+            return Ok(false);
         };
-        File::open(&finished.bytes)?.sync_all()?;
-        finished.publish(self)?;
+        let Some(index) = batch.finished.iter().position(|item| item.url == url) else {
+            return Ok(false);
+        };
+        let group = Group {
+            #[cfg(target_os = "linux")]
+            batch: Arc::clone(&batch.batch),
+            finished: vec![batch.finished.swap_remove(index)],
+        };
+        let mut publishing = lock(&self.deferred.publishing);
+        drop(pending);
+        self.publish_group(&mut publishing, group);
+        publishing.result()?;
         Ok(true)
     }
 
