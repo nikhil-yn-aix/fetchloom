@@ -55,6 +55,10 @@ flowchart TD
 
 settling writes newer state so later runs need not hash the same intact files. `smudge_edited` stores an impossible size for hidden edits, preventing that newer state from accidentally vouching for them. a racy read failure is treated conservatively as an edit; a failed explicit doubtful-hardlink check stops the command.
 
+### parallel metadata scan experiment
+
+`FETCHLOOM_EXP_PROJECT_PARALLEL_SCAN=1` keeps directory traversal and no-follow file-type checks serial, then reads file metadata with the placement worker helper. each batch holds at most 4,096 directory entries from at most eight parents and preserves discovery order. retaining those bounded parent handles avoids resolving every full path again without exhausting a small descriptor limit. batches below 512 files stay serial to avoid launching workers for sparse folders. worker groups obey available parallelism and `FETCHLOOM_THREADS`; the default keeps the original serial scan. state parsing, racy hashing, aliases and hardlink audits use the same rules in both modes.
+
 ### settled-sync shortcut
 
 `Synced` stores the SHA-256 of the exact manifest and lock text plus a completion flag. `untouched` requires matching inputs, complete state, matching recorded files and no unsettled scan work. it skips relocking, archive-member records and planning, but still registers the project with the cache. `sync_all` hashes the lock text `write_lock` wrote, so the lock is rendered once.
@@ -63,13 +67,17 @@ a run that leaves files out, preserves edits or encounters a placement failure r
 
 ### plan before fetching
 
-unknown archive trees must be learned before destination planning can finish. after that, `missing` checks only objects needed by place or replace actions, deduplicates them and verifies doubtful cache entries. already correct destinations need no download just to refill the cache.
+the plan checked before writing data.lock is retained for placement, rather than reading cached member records and validating the same paths again. unknown archive trees must be learned before destination planning can finish; only then is the plan rebuilt. after that, `missing` checks only objects needed by place or replace actions, deduplicates them and verifies doubtful cache entries. already correct destinations need no download just to refill the cache.
 
 placement rechecks files before destructive work, flushes copied payloads, then writes state. the state captures each file's metadata immediately after placement and the start of the scan, so edits or cache marks arriving during later work remain visible.
 
 ### dry run
 
 `--dry-run` splits the run where planning ends and applying begins. `preview_all` in project.rs follows `sync_all`, taking the settled-sync shortcut through `place::untouched` without creating a missing data folder: `Loop::relock_dry` drafts entries as `relock` does but gives each hash only a download or unpacking can learn a stand-in that matches no cached object, and returns the download jobs instead of running them. `Loop::preview` builds the same `Placing` and asks `Placing::preview` what `apply` would do, reading cached objects with `Cache::find` so nothing is sealed or marked. edited hardlinks are audited read-only first. damaged digests stay in the preview's missing-object set even if their cache files are read-only and unmarked; this also applies to MD5 hints and offline checks. no change mark is written. `remove` uses `Placing::preview_removal`. `Placing::new` uses `Project::planned_data_dir`, so even a missing data folder is not created; `apply` makes it. `cache gc --dry-run` sweeps through `Cache::pretending`, whose `Volume` records each removal instead of making it, so the sweep code decides once for both runs.
+
+## bounded pinned-job experiment
+
+`FETCHLOOM_EXP_PROJECT_LAZY_JOBS=1` validates every pinned download before approval or transfer, then retains one parsed URL and its small batch description. the full fetch and recovery values are reconstructed only when one of the existing `jobs * 2` scheduler slots admits the file. initial-host interleaving, original result indexes, unknown-size approval, expired-link recovery and final batch publication share the normal scheduler. off retains eager jobs. this trades reconstruction work for lower retained memory while large projects wait for their first responses.
 
 ## invariants and traps
 
@@ -88,6 +96,8 @@ placement rechecks files before destructive work, flushes copied payloads, then 
 | [dry_run.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/dry_run.rs) | `cargo test --locked --test cli dry_run::` |
 | [placing.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/placing.rs), [recovery.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/recovery.rs) | `cargo test --locked --test cli placing::`; `cargo test --locked --test cli recovery::` |
 | [archives.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/archives.rs) | `cargo test --locked --test cli archives::` |
+
+fixed placement models cover every combination of force, writable mode and shared ownership across missing, untracked, changed, vouched and damaged observations. a separate 32-case model checks which unwanted records are removed, retained or forgotten.
 
 ## related
 

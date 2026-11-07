@@ -34,7 +34,7 @@
 
 mutating commands acquire the OS file lock on `.fetchloom/lock`, then publish `.fetchloom/owner`. the owner record matters when windows and WSL share a project but cannot see each other's OS locks. `Held` removes its owner record before releasing the OS lock, including on an error path.
 
-waiting commands poll every 200 ms, report the holder once and remain cancellable. a same-OS owner can be reclaimed after the OS lock is acquired; an owner from another OS needs conservative handling. an empty reservation becomes stale only after 10 s. stale removal rereads the owner before deleting it.
+waiting commands poll every 200 ms, report the holder once and remain cancellable. a same-OS owner can be reclaimed after the OS lock is acquired; an owner from another OS needs conservative handling. an empty reservation never expires automatically: its writer may be paused on another OS, whose lock this process cannot observe. stale removal rereads the owner before deleting it.
 
 `status`, `list`, a ready `path` and `lock --check` need no mutation hold. a `path` that waits must reread the manifest and check readiness again because the preceding command may have completed the work.
 
@@ -45,6 +45,18 @@ metadata writes stage in `.fetchloom` when it exists, otherwise beside their des
 before a new add changes metadata, it saves exact recovery copies with exclusive names. the copies must be flushed before the first metadata replacement. a failed restoration retains them and reports their paths; their contents never enter diagnostics. a guard removes them on success or complete rollback.
 
 payload durability belongs to [placement](placing.md#copy-durability). writing state only after copied bytes are flushed is part of the sync contract, not something `write_state` can enforce by itself.
+
+## commented lock reader experiment
+
+`FETCHLOOM_EXP_PROJECT_LOCK_COMMENTS=1` keeps already canonical locks on the narrow reader, then tries a reader that skips blank lines and valid TOML comments around the writer’s fields and after values. hash signs inside escaped or plain strings stay data. field order, duplicate checks, sizes and safe paths retain the same validation; other hand-edited TOML falls back to the general parser. off keeps the original narrow reader.
+
+## streaming state experiment
+
+`FETCHLOOM_EXP_PROJECT_STREAM_STATE=1` serializes state through a 256 KiB buffer into the existing staged metadata file. the buffer and file are flushed before rename; a write failure keeps the previous state and removes the staging file. off retains the complete in-memory JSON buffer. both modes write identical bytes and preserve the metadata publication rules.
+
+## ready waiter experiment
+
+`FETCHLOOM_EXP_PROJECT_WAIT_READY=1` lets a waiting `path` notice a changed state file and run the normal read-only readiness check before trying the mutation hold again. waiters whose files are now ready can finish together instead of handing the owner record from reader to reader. the state stamp only triggers a recheck: fresh state alone never vouches for missing, changed or doubtful files. unchanged stamps and failed readiness checks keep the normal hold-and-reread path. off retains the original lock handover.
 
 ## invariants and traps
 
@@ -61,6 +73,10 @@ payload durability belongs to [placement](placing.md#copy-durability). writing s
 | [project.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project.rs), [manifest.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project/manifest.rs), [lock.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project/lock.rs), [state.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project/state.rs) | `cargo test --locked --lib project::` |
 | [concurrent.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/concurrent.rs) | `cargo test --locked --test cli concurrent::` |
 | [project.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/project.rs), [moved.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/moved.rs) | `cargo test --locked --test cli project::`; `cargo test --locked --test cli moved::` |
+
+the lock reader models use fixed generated inputs and mutations to compare canonical and general TOML decoding, including escaped strings, integer limits, line endings, path rejection and deterministic rendering.
+
+`path` and `status` reject portable case collisions in the plan before reporting locations or creating project metadata. Linux command tests cover this independently of the host filesystem’s case sensitivity.
 
 ## related
 

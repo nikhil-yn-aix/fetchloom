@@ -30,9 +30,11 @@ command handlers order effects across modules. `Context` reads settings once and
 
 `run` parses before creating the command context. `-C` changes the working folder before command work. output style is decided once; the context then applies offline mode, job and thread limits, bandwidth settings and split policy. the runtime uses up to four workers, subject to `Threads`.
 
+built-in environment help describes the four-request cap per initial hostname; redirects keep that initial host’s slots.
+
 network clients are created only where commands need them. `Net` delays TLS roots and proxy setup until the first request. version and help paths avoid that work.
 
-help routing reads short-option bundles from clap metadata. `-qh` still requests help, and attached or following values of `-C` do not become command names. help and JSON flags are found before `--`, including after malformed arguments.
+help routing reads short-option bundles from clap metadata. `-qh` still requests help, and attached or following values of `-C`, including non-UTF-8 paths, do not become command names. only option spellings are read lossily; command names still need valid UTF-8. help and JSON flags are found before `--`, including after malformed arguments.
 
 ### command boundaries
 
@@ -43,7 +45,7 @@ help routing reads short-option bundles from clap metadata. `-qh` still requests
 | `sync` | hold the project, read inputs, reject a stale lock under `--locked`, then enter `sync_all` |
 | `lock` | resolve changed entries and learn pins; already pinned files need not fill the cache |
 | `lock --check` | compare specs without network access or mutation locking |
-| `path` | answer directly when the dataset is ready; otherwise hold, reread and sync before answering |
+| `path` | read the lock and build its plan once per readiness check, sharing that plan with member validation and the answer; open the cache at most once; otherwise hold, reread and sync before answering |
 | `get` | share download, archive and placement machinery without writing project metadata; a lone link prechecks its known folder, while batches check final names and collision suffixes after downloading |
 | `status` | inspect local state without taking the mutation lock |
 | `list` | read manifest and lock on a cancellable blocking task, without scanning placements or taking the mutation lock |
@@ -66,6 +68,8 @@ plain-word `add` and `get` call `search::pick` before source resolution. an inte
 5. extend the command list in [unattended.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/unattended.rs) so a pipe left open on stdin cannot make it wait for input. cover choices separately if the command is interactive.
 6. add its page under [docs/user/commands](../../user/commands/README.md), link it from that index, the [user guide](../../user/README.md) and the book's [SUMMARY.md](https://github.com/nikhil-yn-aix/fetchloom/blob/main/docs/SUMMARY.md), and update [llms.txt](https://github.com/nikhil-yn-aix/fetchloom/blob/main/llms.txt). document its result and failure payloads in the [JSON reference](../../user/reference/json-output.md).
 7. run the owning tests, [review snapshots](../engineering/building-and-testing.md#update-snapshots), then run the full gate.
+
+`cache verify` has no other name. `auth status` is a hidden name for `auth`, the form people know from other tools.
 
 ### adding an option
 

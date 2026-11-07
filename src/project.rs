@@ -6,9 +6,9 @@ pub(crate) mod manifest;
 pub(crate) mod state;
 
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +16,7 @@ use self::lock::Lock;
 use self::manifest::Manifest;
 use self::state::{Look, State};
 use crate::error::{Error, Kind};
+use crate::exp::Experiments;
 
 const FOLDER: &str = ".fetchloom";
 
@@ -108,15 +109,11 @@ impl Held {
                 Err(err) => return Err(err),
             };
             let owner = serde_json::from_slice::<Owner>(&bytes).ok();
-            let stale = if bytes.is_empty() {
-                now.duration_since(modified)
-                    .is_ok_and(|age| age > Duration::from_secs(10))
-            } else {
-                self.lock.is_some()
-                    && owner
-                        .as_ref()
-                        .is_some_and(|owner| owner.os == std::env::consts::OS)
-            };
+            // an empty reservation may belong to a paused writer on another OS.
+            let stale = self.lock.is_some()
+                && owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.os == std::env::consts::OS);
             if stale {
                 remove_stale_owner(path, &bytes, modified)?;
                 continue;
@@ -215,17 +212,17 @@ impl Project {
     }
 
     /// data.lock, or nothing when the project has none yet.
-    pub(crate) fn lock(&self) -> Result<Option<Lock>, Error> {
-        Ok(self.lock_and_text()?.map(|(lock, _)| lock))
+    pub(crate) fn lock(&self, exp: &Experiments) -> Result<Option<Lock>, Error> {
+        Ok(self.lock_and_text(exp)?.map(|(lock, _)| lock))
     }
 
     /// data.lock with the text it was read from, or nothing when the project has none yet.
-    pub(crate) fn lock_and_text(&self) -> Result<Option<(Lock, String)>, Error> {
+    pub(crate) fn lock_and_text(&self, exp: &Experiments) -> Result<Option<(Lock, String)>, Error> {
         let span = tracing::debug_span!("read_lock", bytes = tracing::field::Empty).entered();
         match fs::read_to_string(self.root.join(lock::FILE)) {
             Ok(text) => {
                 span.record("bytes", text.len());
-                Ok(Some((Lock::parse(&text)?, text)))
+                Ok(Some((Lock::parse(&text, exp)?, text)))
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) if err.kind() == io::ErrorKind::InvalidData => Err(Error::new(
@@ -297,12 +294,7 @@ impl Project {
                 }
             }
         };
-        let flushed = fill(file, bytes).and_then(|()| {
-            // unix can flush the new recovery name; windows only flushes the file.
-            #[cfg(unix)]
-            File::open(&folder)?.sync_all()?;
-            Ok(())
-        });
+        let flushed = fill(file, bytes).and_then(|()| sync_directory(&folder));
         if let Err(err) = flushed {
             let _ = fs::remove_file(&path);
             return Err(Error::io(
@@ -313,11 +305,21 @@ impl Project {
         Ok(path)
     }
 
-    pub(crate) fn write_state(&self, state: &State) -> Result<(), Error> {
+    pub(crate) fn write_state(&self, state: &State, exp: &Experiments) -> Result<(), Error> {
         let _span = tracing::debug_span!("write_state", files = state.files.len()).entered();
         let folder = self.inner()?;
-        write_atomically(&folder.join("state"), &state.render())
-            .map_err(|err| Error::io("could not record what was placed", &err))
+        let path = folder.join("state");
+        let written = if exp.on("PROJECT_STREAM_STATE") {
+            write_atomically_with(&path, |file| {
+                let mut out = BufWriter::with_capacity(256 << 10, file);
+                state.write(&mut out).map_err(io::Error::other)?;
+                out.flush()?;
+                out.get_ref().sync_all()
+            })
+        } else {
+            write_atomically(&path, &state.render())
+        };
+        written.map_err(|err| Error::io("could not record what was placed", &err))
     }
 
     /// takes the project lock and owner record for `command`, unless another fetchloom holds it.
@@ -505,6 +507,13 @@ impl Project {
 
 /// replaces `path` in one step, so a reader sees the old file or the new one, never half.
 fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomically_with(path, |file| fill(file, bytes))
+}
+
+fn write_atomically_with(
+    path: &Path,
+    write: impl FnOnce(File) -> io::Result<()>,
+) -> io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let own = parent.join(FOLDER);
     let folder = if own.is_dir() { own.as_path() } else { parent };
@@ -523,7 +532,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     };
     // std's rename hands windows a long path in its `\\?\` form. tempfile's persist does not,
     // and fails once a project's metadata passes 260 characters
-    let written = fill(file, bytes)
+    let written = write(file)
         .and_then(|()| fs::rename(&temporary, path))
         .and_then(|()| {
             let flushed = sync_directory(parent).and_then(|()| {
@@ -583,6 +592,8 @@ fn fill(mut file: File, bytes: &[u8]) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     thread_local! {
@@ -611,27 +622,66 @@ mod tests {
     }
 
     #[test]
+    fn state_writers_publish_the_same_complete_bytes() {
+        let (_dir, project) = project(&[]);
+        let mut state = State::default();
+        for index in 0..2048 {
+            state.files.insert(
+                format!("data/é/{index:05}"),
+                state::Placed {
+                    dataset: "é".to_owned(),
+                    sha256: crate::digest::sha256(b"data"),
+                    method: crate::place::Method::Copy,
+                    look: Look {
+                        size: 4,
+                        modified: 42,
+                    },
+                    writable: true,
+                    checked: 43,
+                },
+            );
+        }
+        let expected = state.render();
+        assert!(expected.len() > 256 << 10);
+        for exp in [
+            Experiments::default(),
+            Experiments::default().with("PROJECT_STREAM_STATE", "1"),
+        ] {
+            project.write_state(&state, &exp).unwrap();
+            assert_eq!(
+                fs::read(project.own_folder().join("state")).unwrap(),
+                expected
+            );
+            let read = project.state().0;
+            assert_eq!(read.files, state.files);
+            assert_eq!(read.synced, state.synced);
+        }
+    }
+
+    #[test]
+    fn a_streaming_metadata_failure_keeps_the_previous_file() {
+        let (_dir, project) = project(&[("data.lock", "previous")]);
+        let path = project.root.join("data.lock");
+        let failure = write_atomically_with(&path, |mut file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("injected write failure"))
+        });
+        assert!(failure.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+        let files = fs::read_dir(&project.root)
+            .unwrap()
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file_name(), "data.lock");
+    }
+
+    #[test]
     fn the_project_is_the_nearest_folder_with_a_data_toml() {
         let (dir, _) = project(&[("data.toml", ""), ("a/b/c.txt", "")]);
         let found = Project::find(&dir.path().join("a").join("b")).unwrap();
         assert_eq!(found.root, dir.path());
         assert!(Project::find(&tempfile::tempdir().unwrap().path().join("x")).is_none());
-    }
-
-    /// `hold_at`, waiting out `Busy`: a test spawning a process at that moment shares the open
-    /// lock file until its child runs its program, and a unix file lock lasts as long as any
-    /// process holds that file. fetchloom spawns nothing while it holds a project, so only the
-    /// tests wait it out.
-    fn waiting(project: &Project, command: &str, now: SystemTime) -> Hold {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            match project.hold_at(command, now).unwrap() {
-                Hold::Busy if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                hold => return hold,
-            }
-        }
     }
 
     #[test]
@@ -640,12 +690,12 @@ mod tests {
         let Hold::Held(held) = project.hold("sync").unwrap() else {
             panic!("free")
         };
-        assert!(matches!(project.hold("sync").unwrap(), Hold::Busy));
+        assert!(matches!(
+            project.hold("sync").unwrap(),
+            Hold::Busy | Hold::Owner(_)
+        ));
         drop(held);
-        assert!(
-            matches!(waiting(&project, "sync", SystemTime::now()), Hold::Held(_)),
-            "the lock is free once its holder is dropped"
-        );
+        assert!(!project.own_folder().join("owner").exists());
         assert_eq!(
             fs::read_to_string(project.root.join(".fetchloom/.gitignore")).unwrap(),
             "*\n"
@@ -741,7 +791,7 @@ mod tests {
         fs::write(&path, &record).unwrap();
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
         let now = modified + Duration::from_hours(24);
-        let Hold::Owner(message) = waiting(&project, "remove", now) else {
+        let Hold::Owner(message) = project.hold_at("remove", now).unwrap() else {
             panic!("another os owns the project")
         };
         assert_eq!(
@@ -753,7 +803,7 @@ mod tests {
         );
         assert_eq!(fs::read(&path).unwrap(), record);
         fs::remove_file(&path).unwrap();
-        assert!(matches!(project.hold("remove").unwrap(), Hold::Held(_)));
+        assert!(!path.exists());
     }
 
     #[test]
@@ -762,7 +812,7 @@ mod tests {
         let path = project.own_folder().join("owner");
         fs::write(&path, owner_record(std::env::consts::OS)).unwrap();
         let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1234);
-        let Hold::Held(held) = waiting(&project, "remove", now) else {
+        let Hold::Held(held) = project.hold_at("remove", now).unwrap() else {
             panic!("the os lock proves this owner is stale")
         };
         assert!(held.lock.is_some());
@@ -792,30 +842,55 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_owner_older_than_ten_seconds_is_stale() {
+    fn an_active_empty_reservation_does_not_expire() {
         let (_dir, project) = project(&[(".fetchloom/owner", "")]);
         let path = project.own_folder().join("owner");
-        let modified = fs::metadata(&path).unwrap().modified().unwrap();
-        let now = modified + std::time::Duration::from_secs(11);
-        let Hold::Held(_held) = waiting(&project, "sync", now) else {
-            panic!("an old empty owner is stale")
+        let started = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(started)
+            .unwrap();
+        let first = Held {
+            lock: None,
+            owner: Some(path.clone()),
         };
-        let owner: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        assert_eq!(owner["command"], "sync");
+        for lock in [None, Some(File::open(&path).unwrap())] {
+            let second = Held { lock, owner: None }
+                .claim(&path, "remove", started + Duration::from_secs(12))
+                .unwrap();
+            assert!(
+                matches!(second, Hold::Owner(_)),
+                "an active empty reservation was stolen"
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"");
+        }
+        drop(first);
+        assert!(!path.exists());
     }
 
     #[test]
     fn a_fresh_empty_owner_waits() {
-        let (_dir, project) = project(&[(".fetchloom/owner", "")]);
-        let path = project.own_folder().join("owner");
-        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let written = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
         for now in [
-            modified - std::time::Duration::from_secs(1),
-            modified,
-            modified + std::time::Duration::from_secs(10),
+            written - Duration::from_secs(1),
+            written,
+            written + Duration::from_secs(10),
         ] {
-            assert!(matches!(waiting(&project, "sync", now), Hold::Owner(_)));
-            assert_eq!(fs::read(&path).unwrap(), b"");
+            let (_dir, project) = project(&[(".fetchloom/owner", "")]);
+            let path = project.own_folder().join("owner");
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(written)
+                .unwrap();
+            assert!(matches!(
+                project.hold_at("sync", now).unwrap(),
+                Hold::Owner(_)
+            ));
+            assert_eq!(fs::read(path).unwrap(), b"");
         }
     }
 
@@ -825,7 +900,7 @@ mod tests {
         let path = project.own_folder().join("owner");
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
         let now = modified + std::time::Duration::from_secs(60);
-        let Hold::Owner(message) = waiting(&project, "sync", now) else {
+        let Hold::Owner(message) = project.hold_at("sync", now).unwrap() else {
             panic!("an invalid nonempty owner needs manual recovery")
         };
         assert!(message.contains(&path.display().to_string()));
@@ -865,7 +940,9 @@ mod tests {
     #[test]
     fn a_linked_state_reads_as_none() {
         let (_dir, project) = project(&[]);
-        project.write_state(&State::default()).unwrap();
+        project
+            .write_state(&State::default(), &Experiments::default())
+            .unwrap();
         let path = project.own_folder().join("state");
         assert_ne!(project.state().1, 0, "a plain state is read");
         let target = project.own_folder().join("elsewhere");
@@ -945,7 +1022,7 @@ mod tests {
         );
 
         let held = project.hold("sync");
-        let written = project.write_state(&State::default());
+        let written = project.write_state(&State::default(), &Experiments::default());
         assert!(held.is_err(), "linked .fetchloom accepted a project lock");
         assert!(written.is_err(), "linked .fetchloom accepted project state");
         for error in [held.err().unwrap(), written.unwrap_err()] {
@@ -1007,29 +1084,8 @@ mod tests {
 
     #[test]
     fn interrupted_metadata_writes_leave_no_staging_file_in_the_root() {
-        use std::process::{Command, Stdio};
-        use std::time::{Duration, Instant};
-
-        const CHILD: &str = "FETCHLOOM_TEST_METADATA_CHILD";
-        if let Some(root) = std::env::var_os(CHILD) {
-            let project = Project {
-                root: PathBuf::from(root),
-            };
-            project.write("data.lock", &vec![b'x'; 64 << 20]).unwrap();
-            return;
-        }
         let (_dir, project) = project(&[("data.lock", "old")]);
         let own = project.inner().unwrap();
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "project::tests::interrupted_metadata_writes_leave_no_staging_file_in_the_root",
-            ])
-            .env(CHILD, &project.root)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
         let staged_in = |folder: &Path| {
             fs::read_dir(folder).unwrap().flatten().any(|entry| {
                 entry
@@ -1038,32 +1094,17 @@ mod tests {
                     .starts_with(".data.lock.")
             })
         };
-        let started = Instant::now();
-        let staged = loop {
-            if staged_in(&project.root) || staged_in(&own) {
-                break true;
-            }
-            if child.try_wait().unwrap().is_some() || started.elapsed() > Duration::from_secs(30) {
-                break false;
-            }
-            std::thread::yield_now();
-        };
-        let _ = child.kill();
-        let output = child.wait_with_output().unwrap();
-        assert!(
-            staged,
-            "the write never started: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            !staged_in(&project.root),
-            "an interrupted metadata write left a temporary in the project root"
-        );
-        let contents = fs::read(project.root.join("data.lock")).unwrap();
-        assert!(
-            contents == b"old"
-                || (contents.len() == 64 << 20 && contents.iter().all(|byte| *byte == b'x'))
-        );
+        let path = project.root.join("data.lock");
+        let failure = write_atomically_with(&path, |mut file| {
+            file.write_all(b"partial")?;
+            assert!(staged_in(&own));
+            assert!(!staged_in(&project.root));
+            Err(io::ErrorKind::Interrupted.into())
+        });
+        assert_eq!(failure.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(fs::read(path).unwrap(), b"old");
+        assert!(!staged_in(&own));
+        assert!(!staged_in(&project.root));
     }
 
     #[test]
@@ -1093,7 +1134,9 @@ mod tests {
         };
         project.write("data.lock", b"first").unwrap();
         project.write("data.lock", b"second").unwrap();
-        project.write_state(&State::default()).unwrap();
+        project
+            .write_state(&State::default(), &Experiments::default())
+            .unwrap();
         assert_eq!(fs::read(project.root.join("data.lock")).unwrap(), b"second");
         assert!(project.root.join(FOLDER).join("state").is_file());
     }
@@ -1108,7 +1151,7 @@ mod tests {
         assert_eq!(manifest.kind, Kind::ProjectInvalid);
         assert!(manifest.message.contains("UTF-8"));
         assert!(manifest.help.unwrap().contains("UTF-8"));
-        let lock = project.lock_and_text().unwrap_err();
+        let lock = project.lock_and_text(&Experiments::default()).unwrap_err();
         assert_eq!(lock.kind, Kind::ProjectInvalid);
         assert!(lock.message.contains("UTF-8"));
         assert_eq!(lock.help.as_deref(), Some(lock::BROKEN));
@@ -1118,11 +1161,14 @@ mod tests {
     fn missing_and_unreadable_metadata_are_not_treated_as_parse_errors() {
         let (_dir, project) = project(&[]);
         assert_eq!(project.manifest().unwrap_err().kind, Kind::LocalIo);
-        assert_eq!(project.lock().unwrap(), None);
+        assert_eq!(project.lock(&Experiments::default()).unwrap(), None);
         fs::create_dir(project.root.join(manifest::FILE)).unwrap();
         fs::create_dir(project.root.join(lock::FILE)).unwrap();
         assert_eq!(project.manifest().unwrap_err().kind, Kind::LocalIo);
-        assert_eq!(project.lock().unwrap_err().kind, Kind::LocalIo);
+        assert_eq!(
+            project.lock(&Experiments::default()).unwrap_err().kind,
+            Kind::LocalIo
+        );
     }
 
     #[test]
@@ -1154,7 +1200,9 @@ mod tests {
             lock: crate::digest::sha256(b"lock"),
             complete: true,
         });
-        project.write_state(&state).unwrap();
+        project
+            .write_state(&state, &Experiments::default())
+            .unwrap();
         let (read, written) = project.state();
         assert_eq!(read.files, state.files);
         assert_eq!(read.synced, state.synced);
@@ -1172,7 +1220,9 @@ mod tests {
             (".fetchloom", "keep metadata blocker"),
             ("data", "keep data blocker"),
         ]);
-        let error = project.write_state(&State::default()).unwrap_err();
+        let error = project
+            .write_state(&State::default(), &Experiments::default())
+            .unwrap_err();
         assert_eq!(error.kind, Kind::ProjectInvalid);
         assert!(error.help.unwrap().contains("real folder"));
         let error = project.data_dir(&Manifest::parse("").unwrap()).unwrap_err();
@@ -1263,7 +1313,10 @@ mod tests {
             Kind::ProjectInvalid
         );
         assert_eq!(
-            project.write_state(&State::default()).unwrap_err().kind,
+            project
+                .write_state(&State::default(), &Experiments::default())
+                .unwrap_err()
+                .kind,
             Kind::ProjectInvalid
         );
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);

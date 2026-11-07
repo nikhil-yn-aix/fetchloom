@@ -14,6 +14,7 @@ use super::sync::disk::{self, Survey};
 use super::sync::place::{self, Changes, Placement, Preview, Seen};
 use super::sync::{self as engine, Loop, Upgrade};
 use super::{Context, fetch, open_cache, peek_cache};
+use crate::cache::Cache;
 use crate::digest;
 use crate::error::{Error, Kind};
 use crate::name;
@@ -22,7 +23,7 @@ use crate::output::Output;
 use crate::plan;
 use crate::project::lock::{self, Lock};
 use crate::project::manifest::{self, Manifest};
-use crate::project::state::Synced;
+use crate::project::state::{Look, Synced};
 use crate::project::{Held, Hold, Project};
 use crate::source::{Listing, Parsed, Reference};
 use crate::units;
@@ -131,7 +132,7 @@ pub(super) async fn add(context: &Context, mut args: Add) -> Result<Report, Erro
         open_cache()?
     };
     let mut addition = resolve_add(context, &net, &args, &parsed).await?;
-    let (old, lock_text) = project.lock_and_text()?.unzip();
+    let (old, lock_text) = project.lock_and_text(&context.exp)?.unzip();
     let lock_seen = lock_text
         .as_deref()
         .map(|text| digest::sha256(text.as_bytes()));
@@ -552,7 +553,7 @@ fn tell_added(work: &Loop<'_>, manifest: &Manifest, name: &str) -> Result<(), Er
 }
 
 fn has_files(work: &Loop<'_>, manifest: &Manifest, name: &str) -> Result<bool, Error> {
-    let lock = work.project.lock()?.unwrap_or_default();
+    let lock = work.project.lock(&work.context.exp)?.unwrap_or_default();
     Ok(plan::from_cache(manifest, &lock, &work.cache)?
         .targets
         .iter()
@@ -571,14 +572,19 @@ pub(super) async fn remove(context: &Context, args: Remove) -> Result<Report, Er
     known(&manifest, &args.name, "remove")?;
     let updated = manifest::without_dataset(&text, &args.name)?;
     let new_manifest = Manifest::parse(&updated)?;
-    let mut lock = project.lock()?.unwrap_or_default();
+    let mut lock = project.lock(&context.exp)?.unwrap_or_default();
     lock.datasets.retain(|dataset| dataset.name != args.name);
     let cache = if dry_run {
         peek_cache()?
     } else {
         open_cache()?
     };
-    let survey = Survey::read(&project, &new_manifest.data_dir, context.threads);
+    let survey = Survey::read(
+        &project,
+        &new_manifest.data_dir,
+        context.threads,
+        &context.exp,
+    );
     let placing = place::Placing::new(&project, &new_manifest, &lock, &cache, false, survey)?;
     if dry_run {
         let preview = placing.preview_removal();
@@ -618,7 +624,7 @@ pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, 
         Some(hold(context, &project, "sync").await?)
     };
     let (text, manifest) = project.manifest()?;
-    let read = project.lock_and_text()?;
+    let read = project.lock_and_text(&context.exp)?;
     if args.locked {
         let Some((lock, _)) = &read else {
             return Err(Error::new(Kind::Outdated, "there is no data.lock yet")
@@ -743,7 +749,7 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
         Some(hold(context, &project, "lock").await?)
     };
     let (_, manifest) = project.manifest()?;
-    let old = project.lock()?;
+    let old = project.lock(&context.exp)?;
     if args.check {
         return check(&project, &manifest, old.as_ref());
     }
@@ -824,50 +830,92 @@ fn check(project: &Project, manifest: &Manifest, old: Option<&Lock>) -> Result<R
 
 pub(super) async fn path(context: &Context, args: args::Path) -> Result<PathBuf, Error> {
     let project = find(&context.output)?;
-    let (_, mut manifest) = project.manifest()?;
+    let before = context
+        .exp
+        .on("PROJECT_WAIT_READY")
+        .then(|| state_stamp(&project))
+        .flatten();
+    let (_, manifest) = project.manifest()?;
     let (name, file) = match args.target.split_once('/') {
         Some((name, file)) => (name, Some(file.trim_matches('/'))),
         None => (args.target.as_str(), None),
     };
     known(&manifest, name, "path")?;
-    check_member(&project, &manifest, name, file)?;
-    if !ready(context, &project, &manifest, name)? {
-        let _held = hold(context, &project, "path").await?;
-        // many jobs on a cluster may ask at once: the first syncs, and the rest find its work
-        // done once they hold the lock, so they answer without syncing in turn
-        let (text, reread) = project.manifest()?;
-        manifest = reread;
-        known(&manifest, name, "path")?;
-        check_member(&project, &manifest, name, file)?;
-        if !ready(context, &project, &manifest, name)? {
-            let work = Loop::new(
-                context,
-                &project,
-                Arc::new(net(context, &manifest)),
-                open_cache()?,
-            );
-            let read = project.lock_and_text()?;
-            let seen = Seen {
-                manifest: digest::sha256(text.as_bytes()),
-                lock: read
-                    .as_ref()
-                    .map(|(_, text)| digest::sha256(text.as_bytes())),
-            };
-            sync_all(
-                &work,
-                &manifest,
-                read.map(|(lock, _)| lock),
-                &Upgrade::Nothing,
-                false,
-                None,
-                Read::Planned(&seen),
-            )
-            .await?;
+    let lock = project.lock(&context.exp)?;
+    let mut cache = None;
+    let path = if let Some(path) = ready_path(
+        context,
+        &project,
+        &manifest,
+        lock.as_ref(),
+        &mut cache,
+        name,
+        file,
+    )? {
+        path
+    } else {
+        drop(lock);
+        drop(manifest);
+        match hold_path(context, &project, &mut cache, name, file, before).await? {
+            Waited::Ready(path) => path,
+            Waited::Held(held) => {
+                let (text, manifest) = project.manifest()?;
+                known(&manifest, name, "path")?;
+                let read = project.lock_and_text(&context.exp)?;
+                if let Some(path) = ready_path(
+                    context,
+                    &project,
+                    &manifest,
+                    read.as_ref().map(|(lock, _)| lock),
+                    &mut cache,
+                    name,
+                    file,
+                )? {
+                    path
+                } else {
+                    let cache = match cache {
+                        Some(cache) => cache,
+                        None => open_cache()?,
+                    };
+                    let work =
+                        Loop::new(context, &project, Arc::new(net(context, &manifest)), cache);
+                    let seen = Seen {
+                        manifest: digest::sha256(text.as_bytes()),
+                        lock: read
+                            .as_ref()
+                            .map(|(_, text)| digest::sha256(text.as_bytes())),
+                    };
+                    sync_all(
+                        &work,
+                        &manifest,
+                        read.map(|(lock, _)| lock),
+                        &Upgrade::Nothing,
+                        false,
+                        None,
+                        Read::Planned(&seen),
+                    )
+                    .await?;
+                    drop(held);
+                    let lock = project.lock(&context.exp)?.unwrap_or_default();
+                    let planned = plan::from_cache(&manifest, &lock, &work.cache)?;
+                    planned_path(&project, &manifest, &planned, name, file)?
+                }
+            }
         }
-    }
-    let lock = project.lock()?.unwrap_or_default();
-    let targets = plan::from_cache(&manifest, &lock, &open_cache()?)?.targets;
-    if !targets.iter().any(|target| target.dataset == name) {
+    };
+    context.output.answer(&path.display().to_string());
+    Ok(path)
+}
+
+/// validates the answer against the same plan used to check readiness.
+fn planned_path(
+    project: &Project,
+    manifest: &Manifest,
+    planned: &plan::Plan<'_>,
+    name: &str,
+    file: Option<&str>,
+) -> Result<PathBuf, Error> {
+    if !planned.targets.iter().any(|target| target.dataset == name) {
         return Err(Error::new(
             Kind::Usage,
             format!("{name} has no regular files after extraction"),
@@ -876,76 +924,31 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<PathBuf,
             "set extract = false on {name} in data.toml, then run `fetchloom sync` to keep the packed archive"
         )));
     }
-    let folder = plan::folder(&manifest, name);
+    let folder = plan::folder(manifest, name);
     let relative = match file.filter(|file| !file.is_empty()) {
         None => folder,
         Some(file) => {
             let wanted = format!("{folder}/{file}");
-            if !targets.iter().any(|target| {
-                target.path == wanted || target.path.starts_with(&format!("{wanted}/"))
+            let prefix = format!("{wanted}/");
+            if !planned.targets.iter().any(|target| {
+                target.dataset == name
+                    && (target.path == wanted || target.path.starts_with(&prefix))
             }) {
-                let inside: Vec<&str> = targets
+                let prefix = format!("{folder}/");
+                let inside: Vec<&str> = planned
+                    .targets
                     .iter()
-                    .filter_map(|target| target.path.strip_prefix(&format!("{folder}/")))
+                    .filter(|target| target.dataset == name)
+                    .filter_map(|target| target.path.strip_prefix(&prefix))
                     .collect();
                 return Err(not_in(name, file, &inside));
             }
             wanted
         }
     };
-    let path = project
+    Ok(project
         .root
-        .join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
-    context.output.answer(&path.display().to_string());
-    Ok(path)
-}
-
-/// rejects a member only when the current lock and cached trees prove it cannot exist.
-fn check_member(
-    project: &Project,
-    manifest: &Manifest,
-    name: &str,
-    file: Option<&str>,
-) -> Result<(), Error> {
-    let Some(file) = file.filter(|file| !file.is_empty()) else {
-        return Ok(());
-    };
-    let Some(lock) = project.lock()? else {
-        return Ok(());
-    };
-    let Some(locked) = lock.get(name) else {
-        return Ok(());
-    };
-    if manifest
-        .datasets
-        .get(name)
-        .is_none_or(|entry| locked.spec != lock::spec(entry))
-    {
-        return Ok(());
-    }
-    let planned = plan::from_cache(manifest, &lock, &open_cache()?)?;
-    if planned.unknown.iter().any(|(dataset, _)| *dataset == name) {
-        return Ok(());
-    }
-    let folder = plan::folder(manifest, name);
-    let wanted = format!("{folder}/{file}");
-    if planned.targets.iter().any(|target| {
-        target.dataset == name
-            && (target.path == wanted || target.path.starts_with(&format!("{wanted}/")))
-    }) {
-        return Ok(());
-    }
-    let inside: Vec<&str> = planned
-        .targets
-        .iter()
-        .filter(|target| target.dataset == name)
-        .filter_map(|target| target.path.strip_prefix(&format!("{folder}/")))
-        .collect();
-    // a dataset with no files at all gets the fuller answer that explains why
-    if inside.is_empty() {
-        return Ok(());
-    }
-    Err(not_in(name, file, &inside))
+        .join(relative.replace('/', std::path::MAIN_SEPARATOR_STR)))
 }
 
 /// a path `fetchloom path` did not find in dataset `name`, with the paths `inside` it nearest to
@@ -976,16 +979,18 @@ fn not_in(name: &str, file: &str, inside: &[&str]) -> Error {
     ))
 }
 
-/// whether a dataset is locked as data.toml asks and every file of it sits unchanged where it
-/// belongs, so `path` can answer without the project lock.
-fn ready(
+/// a ready answer from one lock snapshot and one plan, without a mutation hold.
+fn ready_path(
     context: &Context,
     project: &Project,
     manifest: &Manifest,
+    lock: Option<&Lock>,
+    cache: &mut Option<Cache>,
     name: &str,
-) -> Result<bool, Error> {
-    let Some(lock) = project.lock()? else {
-        return Ok(false);
+    file: Option<&str>,
+) -> Result<Option<PathBuf>, Error> {
+    let Some(lock) = lock else {
+        return Ok(None);
     };
     let fresh = lock.get(name).is_some_and(|locked| {
         manifest
@@ -994,17 +999,21 @@ fn ready(
             .is_some_and(|entry| locked.spec == lock::spec(entry))
     });
     if !fresh {
-        return Ok(false);
+        return Ok(None);
     }
-    let survey = Survey::read(project, &manifest.data_dir, context.threads);
-    let cache = open_cache()?;
-    // a file a mark puts in doubt waits for a sync, which hashes it once and records it
-    let doubted = survey.doubted(&project.root, &cache)?;
-    let planned = plan::from_cache(manifest, &lock, &cache)?;
+    let cache = match cache {
+        Some(cache) => cache,
+        slot @ None => slot.insert(open_cache()?),
+    };
+    let planned = plan::from_cache(manifest, lock, cache)?;
     if planned.unknown.iter().any(|(dataset, _)| *dataset == name) {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(planned
+    // reject a known impossible member before a missing file can trigger downloads.
+    let answer = planned_path(project, manifest, &planned, name, file)?;
+    let survey = Survey::read(project, &manifest.data_dir, context.threads, &context.exp);
+    let doubted = survey.doubted(&project.root, cache)?;
+    let ready = planned
         .targets
         .iter()
         .filter(|target| target.dataset == name)
@@ -1016,7 +1025,8 @@ fn ready(
                         && !survey.edited.contains(&target.path)
                         && (!target.copy || placed.writable)
                 })
-        }))
+        });
+    Ok(ready.then_some(answer))
 }
 
 /// data.toml and data.lock as a run read them, which the state records as the run leaves them.
@@ -1040,7 +1050,12 @@ async fn sync_all(
     given: Option<(String, Listing)>,
     read: Read<'_>,
 ) -> Result<(bool, Placement), Error> {
-    let mut survey = Survey::read(work.project, &manifest.data_dir, work.context.threads);
+    let mut survey = Survey::read(
+        work.project,
+        &manifest.data_dir,
+        work.context.threads,
+        &work.context.exp,
+    );
     survey.check_doubted(&work.project.root, &work.cache)?;
     disk::audit(work.project, &survey, &work.cache)?;
     let seen = match read {
@@ -1060,7 +1075,7 @@ async fn sync_all(
         .await?;
     // a lock whose files cannot all land is refused before it is written, so data.lock never
     // pins what no sync can place. archives not unpacked here yet are checked once they are
-    plan::from_cache(manifest, &lock, &work.cache)?;
+    let plan = plan::from_cache(manifest, &lock, &work.cache)?;
     let written = work.write_lock(&before, &lock)?;
     let changed = written.is_some();
     let written = match &written {
@@ -1072,7 +1087,9 @@ async fn sync_all(
         lock,
         complete: false,
     });
-    let placement = work.place(manifest, &lock, force, survey, synced).await?;
+    let placement = work
+        .place(manifest, &lock, plan, force, survey, synced)
+        .await?;
     work.drop_unpacked(&lock);
     register(work);
     Ok((changed, placement))
@@ -1091,7 +1108,12 @@ async fn preview_all(
     given: Option<(String, Listing)>,
     seen: Option<&Seen>,
 ) -> Result<(bool, Preview), Error> {
-    let mut survey = Survey::read(work.project, &manifest.data_dir, work.context.threads);
+    let mut survey = Survey::read(
+        work.project,
+        &manifest.data_dir,
+        work.context.threads,
+        &work.context.exp,
+    );
     survey.check_doubted(&work.project.root, &work.cache)?;
     let damaged = work.damaged_objects(&survey)?;
     if let Some(seen) = seen
@@ -1171,7 +1193,66 @@ pub(super) fn find(output: &Output) -> Result<Project, Error> {
 }
 
 /// takes the project lock, waiting while another fetchloom changes the project.
+enum Waited<T> {
+    Held(Held),
+    Ready(T),
+}
+
 async fn hold(context: &Context, project: &Project, command: &str) -> Result<Held, Error> {
+    match hold_until(context, project, command, || {
+        Ok(None::<std::convert::Infallible>)
+    })
+    .await?
+    {
+        Waited::Held(held) => Ok(held),
+        Waited::Ready(never) => match never {},
+    }
+}
+
+fn state_stamp(project: &Project) -> Option<Look> {
+    let metadata = std::fs::symlink_metadata(project.own_folder().join("state")).ok()?;
+    metadata.is_file().then(|| Look::of(&metadata))
+}
+
+async fn hold_path(
+    context: &Context,
+    project: &Project,
+    cache: &mut Option<Cache>,
+    name: &str,
+    file: Option<&str>,
+    mut before: Option<Look>,
+) -> Result<Waited<PathBuf>, Error> {
+    if !context.exp.on("PROJECT_WAIT_READY") {
+        return hold(context, project, "path").await.map(Waited::Held);
+    }
+    hold_until(context, project, "path", || {
+        let current = state_stamp(project);
+        if current == before {
+            return Ok(None);
+        }
+        before = current;
+        let (_, manifest) = project.manifest()?;
+        known(&manifest, name, "path")?;
+        let lock = project.lock(&context.exp)?;
+        ready_path(
+            context,
+            project,
+            &manifest,
+            lock.as_ref(),
+            cache,
+            name,
+            file,
+        )
+    })
+    .await
+}
+
+async fn hold_until<T>(
+    context: &Context,
+    project: &Project,
+    command: &str,
+    mut ready: impl FnMut() -> Result<Option<T>, Error>,
+) -> Result<Waited<T>, Error> {
     let mut told = false;
     let mut told_owner = false;
     loop {
@@ -1181,8 +1262,11 @@ async fn hold(context: &Context, project: &Project, command: &str) -> Result<Hel
                 "stopped while waiting for another fetchloom",
             ));
         }
+        if told && let Some(answer) = ready()? {
+            return Ok(Waited::Ready(answer));
+        }
         match project.hold(command)? {
-            Hold::Held(held) => return Ok(held),
+            Hold::Held(held) => return Ok(Waited::Held(held)),
             Hold::Busy if !told => {
                 context
                     .output
@@ -1436,11 +1520,11 @@ mod tests {
         let before = std::fs::read(&path).unwrap();
         block_on(async {
             let mut waiting = Box::pin(hold(&context, &project, "remove"));
-            assert!(
-                tokio::time::timeout(Duration::from_millis(20), &mut waiting)
-                    .await
-                    .is_err()
-            );
+            std::future::poll_fn(|task| {
+                assert!(std::future::Future::poll(waiting.as_mut(), task).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
             context.stop.ask();
             let Err(error) = tokio::time::timeout(Duration::from_secs(2), &mut waiting)
                 .await
@@ -1466,11 +1550,11 @@ mod tests {
         let path = project.own_folder().join("owner");
         block_on(async {
             let mut waiting = Box::pin(hold(&context, &project, "remove"));
-            assert!(
-                tokio::time::timeout(Duration::from_millis(20), &mut waiting)
-                    .await
-                    .is_err()
-            );
+            std::future::poll_fn(|task| {
+                assert!(std::future::Future::poll(waiting.as_mut(), task).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
             std::fs::remove_file(&path).unwrap();
             let held = tokio::time::timeout(Duration::from_secs(2), &mut waiting)
                 .await
@@ -1482,6 +1566,133 @@ mod tests {
             drop(held);
         });
         assert!(!path.exists());
+    }
+
+    fn waiter_state(
+        project: &Project,
+        stamp: std::time::SystemTime,
+    ) -> crate::project::state::State {
+        use crate::project::state::{Placed, State};
+        let text = "[datasets.a]\nref = 'https://example.org/a'\n";
+        project.write(manifest::FILE, text.as_bytes()).unwrap();
+        let manifest = Manifest::parse(text).unwrap();
+        let digest = digest::sha256(b"data");
+        let lock = Lock {
+            datasets: vec![pinned(
+                "a",
+                lock::spec(&manifest.datasets["a"]),
+                vec![lock::LockedFile {
+                    path: "x".to_owned(),
+                    size: 4,
+                    sha256: digest,
+                    md5: None,
+                    url: "https://example.org/a".to_owned(),
+                    unpacks_to: None,
+                }],
+            )],
+        };
+        project.write(lock::FILE, lock.render().as_bytes()).unwrap();
+        let mut state = State::default();
+        state.files.insert(
+            "data/a/x".to_owned(),
+            Placed {
+                dataset: "a".to_owned(),
+                sha256: digest,
+                method: crate::place::Method::Copy,
+                look: Look {
+                    size: 4,
+                    modified: crate::project::state::nanos(stamp),
+                },
+                writable: true,
+                checked: 1,
+            },
+        );
+        state.synced = Some(Synced {
+            manifest: digest::sha256(text.as_bytes()),
+            lock: digest::sha256(lock.render().as_bytes()),
+            complete: true,
+        });
+        state
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn path_waiters_recheck_changed_state_without_claiming_the_owner() {
+        for enabled in [false, true] {
+            let (dir, project, mut context) = waiting_project();
+            if enabled {
+                context.exp = crate::exp::Experiments::default().with("PROJECT_WAIT_READY", "1");
+            }
+            let owner = project.own_folder().join("owner");
+            let owner_before = std::fs::read(&owner).unwrap();
+            let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+            let state = waiter_state(&project, stamp);
+            let mut cache = Some(Cache::open(dir.path().join("cache")).unwrap());
+            let mut waiting = Box::pin(hold_path(
+                &context,
+                &project,
+                &mut cache,
+                "a",
+                Some("x"),
+                None,
+            ));
+            std::future::poll_fn(|task| {
+                assert!(std::future::Future::poll(waiting.as_mut(), task).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            let state_path = project.own_folder().join("state");
+            project.write_state(&state, &context.exp).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&state_path)
+                .unwrap()
+                .set_modified(stamp + Duration::from_secs(5))
+                .unwrap();
+            tokio::time::advance(Duration::from_millis(200)).await;
+            std::future::poll_fn(|task| {
+                assert!(
+                    std::future::Future::poll(waiting.as_mut(), task).is_pending(),
+                    "state alone cannot vouch for a missing file"
+                );
+                std::task::Poll::Ready(())
+            })
+            .await;
+            let target = project.root.join("data/a/x");
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(&target, b"data").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&target)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+            project.write_state(&state, &context.exp).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&state_path)
+                .unwrap()
+                .set_modified(stamp + Duration::from_secs(6))
+                .unwrap();
+            tokio::time::advance(Duration::from_millis(200)).await;
+            if enabled {
+                let Waited::Ready(answer) = waiting.await.unwrap() else {
+                    panic!("a ready reader must not claim the owner");
+                };
+                assert_eq!(answer, target);
+            } else {
+                std::future::poll_fn(|task| {
+                    assert!(std::future::Future::poll(waiting.as_mut(), task).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                context.stop.ask();
+                let Err(error) = waiting.await else {
+                    panic!("the unchanged path must wait for its owner");
+                };
+                assert_eq!(error.kind, Kind::Interrupted);
+            }
+            assert_eq!(std::fs::read(owner).unwrap(), owner_before);
+        }
     }
 
     fn offline_context() -> Context {
@@ -1661,6 +1872,6 @@ mod tests {
             old.render(),
             "data.lock lists a path twice"
         );
-        assert!(Lock::parse(&old.render()).is_ok());
+        assert!(Lock::parse(&old.render(), &crate::exp::Experiments::default()).is_ok());
     }
 }

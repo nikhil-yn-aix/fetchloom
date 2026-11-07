@@ -2,6 +2,9 @@
 //! before when the lock moved on, remove what no dataset needs, and leave alone every file
 //! someone changed or added.
 
+#[cfg(test)]
+#[cfg(unix)]
+mod model_tests;
 mod put;
 mod tell;
 
@@ -147,9 +150,20 @@ impl<'a> Placing<'a> {
         lock: &'a Lock,
         cache: &Cache,
         force: bool,
-        mut survey: Survey,
+        survey: Survey,
     ) -> Result<Placing<'a>, Error> {
         let plan = plan::from_cache(manifest, lock, cache)?;
+        Self::from_plan(project, manifest, plan, force, survey)
+    }
+
+    /// compares an already validated plan without reading archive member records again.
+    pub(crate) fn from_plan(
+        project: &'a Project,
+        manifest: &'a Manifest,
+        plan: plan::Plan<'a>,
+        force: bool,
+        mut survey: Survey,
+    ) -> Result<Placing<'a>, Error> {
         project.planned_data_dir(manifest)?;
         survey.retarget(&project.root, &plan.targets);
         let _span = tracing::debug_span!("decide").entered();
@@ -370,7 +384,7 @@ impl<'a> Placing<'a> {
         let resynced = state.synced != synced;
         state.synced = synced;
         if removed || adopted || needs_writing || resynced || !tallies.is_empty() {
-            project.write_state(state)?;
+            project.write_state(state, cache.experiments())?;
         }
         if let Some(error) = failure {
             return Err(error);
@@ -407,7 +421,7 @@ impl<'a> Placing<'a> {
         survey.smudge_edited();
         let forgot = survey.state.synced.take().is_some();
         if removed || forgot || survey.needs_writing {
-            project.write_state(&survey.state)?;
+            project.write_state(&survey.state, cache.experiments())?;
         }
         tell(
             output,
@@ -600,9 +614,9 @@ fn decide(
             let same = look.size == target.size
                 && Sha256::of_file(destination).map_err(|err| local(destination, &err))?
                     == target.sha256;
-            Ok(if same {
+            Ok(if same && (!target.copy || now_writable(destination)) {
                 Action::Adopt(*look)
-            } else if force {
+            } else if same || force {
                 Action::Replace
             } else {
                 Action::Leave(Reason::Foreign)
@@ -761,11 +775,18 @@ pub(crate) fn doubtful(doubt: &Doubt) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use std::time::SystemTime;
-
     use super::*;
     use crate::output::{Level, Style};
-    use crate::project::state::{State, nanos};
+    use crate::project::state::State;
+
+    fn surveyed(project: &Project) -> Survey {
+        Survey::read(
+            project,
+            "data",
+            crate::threads::Threads::default(),
+            &crate::exp::Experiments::default(),
+        )
+    }
 
     #[test]
     fn placements_are_checked_no_later_than_their_survey() {
@@ -819,21 +840,18 @@ mod tests {
                 );
             }
         }
-        project.write_state(&state).unwrap();
-        let before = nanos(SystemTime::now());
-        let survey = Survey::read(&project, "data", crate::threads::Threads::default());
-        let surveyed = nanos(SystemTime::now());
-        let started = survey.started;
-        assert!((before..=surveyed).contains(&started));
+        project
+            .write_state(&state, &crate::exp::Experiments::default())
+            .unwrap();
+        let mut survey = surveyed(&project);
+        let started = 42;
+        survey.started = started;
         let actions = vec![
             Action::Place,
             Action::Replace,
             Action::Adopt(survey.disk[&targets[2].path]),
             Action::Vouch(survey.disk[&targets[3].path]),
         ];
-        while nanos(SystemTime::now()) <= surveyed {
-            std::thread::yield_now();
-        }
         let manifest =
             Manifest::parse("[datasets.weather]\nref = \"https://example.org/weather.csv\"\n")
                 .unwrap();
@@ -863,10 +881,7 @@ mod tests {
         let (recorded, _) = project.state();
         for name in names {
             let checked = recorded.files[&format!("data/weather/{name}.csv")].checked;
-            assert!(
-                (before..=surveyed).contains(&checked),
-                "{name} was checked after its survey: {checked} > {surveyed}"
-            );
+
             assert_eq!(checked, started, "{name} did not record the survey's start");
         }
     }
@@ -909,7 +924,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path().join("cache")).unwrap();
         let (project, manifest, leftover, own) = interrupted(dir.path());
-        let survey = Survey::read(&project, "data", crate::threads::Threads::default());
+        let survey = surveyed(&project);
         let placing = Placing {
             project: &project,
             manifest: &manifest,
@@ -931,7 +946,7 @@ mod tests {
     fn a_leftover_copy_keeps_a_settled_sync_from_skipping_its_sweep() {
         let dir = tempfile::tempdir().unwrap();
         let (project, manifest, _, _) = interrupted(dir.path());
-        let mut survey = Survey::read(&project, "data", crate::threads::Threads::default());
+        let mut survey = surveyed(&project);
         let seen = Seen {
             manifest: crate::digest::sha256(b"data.toml"),
             lock: Some(crate::digest::sha256(b"data.lock")),

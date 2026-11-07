@@ -253,16 +253,17 @@ fn help_topic(command: &clap::Command, line: &[std::ffi::OsString]) -> Option<Ve
         if std::mem::take(&mut value_next) {
             continue;
         }
-        let Some(word) = word.to_str() else {
-            names = false;
-            continue;
-        };
-        if word.starts_with('-') {
-            let (help, value) = help_option(command, current, word);
+        let option = word.to_string_lossy();
+        if option.starts_with('-') {
+            let (help, value) = help_option(command, current, &option);
             asked |= help;
             value_next = value;
             continue;
         }
+        let Some(word) = word.to_str() else {
+            names = false;
+            continue;
+        };
         if names {
             match current.find_subcommand(word) {
                 Some(sub) if sub.get_name() != "help" => {
@@ -530,7 +531,7 @@ pub(crate) enum CacheAction {
     Gc(Gc),
 
     /// check cached files and mark changed files for replacement
-    #[command(alias = "check", override_usage = "fetchloom cache verify [options]", help_template = TEMPLATE, after_help = examples::VERIFY)]
+    #[command(override_usage = "fetchloom cache verify [options]", help_template = TEMPLATE, after_help = examples::VERIFY)]
     Verify,
 }
 
@@ -791,6 +792,33 @@ mod tests {
             "{help}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn cache_verify_has_one_name_and_auth_status_reports_auth() {
+        assert_eq!(
+            Args::try_parse_from(["fetchloom", "cache", "check"])
+                .unwrap_err()
+                .kind(),
+            clap::error::ErrorKind::InvalidSubcommand
+        );
+        for line in [
+            &["fetchloom", "auth"][..],
+            &["fetchloom", "auth", "status"][..],
+        ] {
+            assert_eq!(
+                Args::try_parse_from(line).unwrap().command.unwrap().name(),
+                "auth"
+            );
+        }
+        assert_eq!(
+            Args::try_parse_from(["fetchloom", "cache", "verify"])
+                .unwrap()
+                .command
+                .unwrap()
+                .name(),
+            "cache verify"
+        );
     }
 
     #[test]
