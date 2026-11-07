@@ -323,3 +323,102 @@ fn an_install_on_another_port_keeps_its_port_in_the_account() {
         );
     }
 }
+
+#[test]
+fn pasted_versions_are_not_discarded() {
+    for page in [
+        "dataset.xhtml?persistentId=doi:10.7910/DVN/TJCLKP",
+        "citation?persistentId=doi:10.7910/DVN/TJCLKP",
+        "file.xhtml?fileId=6867336",
+        "file.xhtml?persistentId=doi:10.7910/DVN/27245/DMEVUB",
+    ] {
+        for version in ["release-1", "", ":draft", ":DRAFT", "DRAFT"] {
+            let url = format!("https://dataverse.harvard.edu/{page}&version={version}");
+            let error = Reference::parse(&url).unwrap_err();
+            assert_eq!(error.kind, Kind::ReferenceInvalid, "{url}");
+            assert!(error.help.is_some(), "{url}");
+        }
+    }
+}
+
+#[test]
+fn pasted_published_versions_keep_their_one_request_pin() {
+    for (page, endpoint, fixture, pinned) in [
+        (
+            "dataset.xhtml?persistentId=doi:10.7910/DVN/TJCLKP&version=5.0",
+            VERSION,
+            "dataverse/version.json",
+            "dataverse:dataverse.harvard.edu/doi:10.7910/DVN/TJCLKP@5.0",
+        ),
+        (
+            "file.xhtml?fileId=6867336&version=5.0",
+            "https://dataverse.harvard.edu/api/files/6867336/versions/5.0?returnDatasetVersion=true",
+            "dataverse/file.json",
+            "dataverse:dataverse.harvard.edu/file:6867336@5.0",
+        ),
+        (
+            "dataset.xhtml?persistentId=doi:10.7910/DVN/TJCLKP&version=:latest-published",
+            LATEST,
+            "dataverse/version.json",
+            "dataverse:dataverse.harvard.edu/doi:10.7910/DVN/TJCLKP@5.0",
+        ),
+    ] {
+        let recorded = Recorded::default().fixture(endpoint, fixture);
+        let reference = Reference::parse(&format!("https://dataverse.harvard.edu/{page}"))
+            .unwrap()
+            .reference;
+        assert_eq!(
+            Reference::parse(&reference.to_string()).unwrap().reference,
+            reference
+        );
+        let listing = block_on(reference.resolve(&recorded)).unwrap();
+        assert_eq!(listing.resolved.to_string(), pinned);
+        assert_eq!(recorded.asked(), [endpoint]);
+    }
+    let doi = Reference::parse(
+        "https://doi.org/10.1234/dataset.xhtml?persistentId=doi:10.1/X&version=bad",
+    )
+    .unwrap();
+    assert_eq!(doi.reference.to_string(), "doi:10.1234/dataset.xhtml");
+}
+
+#[test]
+fn http_refusals_name_the_install_account() {
+    for (host, account_host) in [
+        ("dataverse.harvard.edu", "dataverse.harvard.edu"),
+        ("dv.example.edu:443", "dv.example.edu"),
+        ("DV.example.edu:8443", "dv.example.edu:8443"),
+        ("[::1]:8443", "[::1]:8443"),
+    ] {
+        let account = crate::auth::Account::Dataverse(account_host.to_owned());
+        for (item, path) in [
+            (
+                "doi:10.7910/DVN/TJCLKP",
+                "/api/datasets/:persistentId/versions/:latest-published?persistentId=doi%3A10.7910%2FDVN%2FTJCLKP",
+            ),
+            (
+                "file:6867336",
+                "/api/files/6867336/versions/:latest-published?returnDatasetVersion=true",
+            ),
+        ] {
+            let url = Url::parse(&format!("https://{host}{path}")).unwrap();
+            let dataset = Dataset::parse(&format!("{host}/{item}")).unwrap();
+            for status in [401, 403] {
+                let recorded = Recorded::default().on(
+                    url.as_str(),
+                    status,
+                    fixture_bytes("dataverse/refused.json"),
+                );
+                let error = block_on(dataset.resolve(&recorded)).unwrap_err();
+                assert_eq!(error.kind, Kind::AuthRequired);
+                assert_eq!(
+                    error.need.as_ref().map(|need| &need.account),
+                    Some(&account),
+                    "{host}, {item}, {status}"
+                );
+                assert!(error.help.unwrap().contains(&account.command()));
+                assert_eq!(recorded.asked(), [url.as_str()]);
+            }
+        }
+    }
+}

@@ -25,7 +25,7 @@ fn resolve(text: &str, recorded: &Recorded) -> Result<Listing, Error> {
     block_on(reference(text).resolve(recorded))
 }
 
-/// a one-page S3 listing of `(key, etag)` objects, each with a size of 1.
+/// a one-page S3 listing of `(key, etag)` objects: one byte, or zero for folder markers.
 fn page(escaped: bool, objects: &[(&str, &str)]) -> Vec<u8> {
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>b</Name>",
@@ -35,9 +35,10 @@ fn page(escaped: bool, objects: &[(&str, &str)]) -> Vec<u8> {
     }
     xml.push_str("<IsTruncated>false</IsTruncated>");
     for (key, etag) in objects {
+        let size = u8::from(!key.ends_with('/') && !key.ends_with("%2F"));
         let _ = write!(
             xml,
-            "<Contents><Key>{key}</Key><LastModified>2020-08-21T20:24:12.000Z</LastModified><ETag>{etag}</ETag><Size>1</Size></Contents>"
+            "<Contents><Key>{key}</Key><LastModified>2020-08-21T20:24:12.000Z</LastModified><ETag>{etag}</ETag><Size>{size}</Size></Contents>"
         );
     }
     xml.push_str("</ListBucketResult>");
@@ -241,6 +242,66 @@ fn s3_follows_a_bucket_to_its_region_once() {
 }
 
 #[test]
+fn soap_objects_use_path_style_at_global_and_regional_endpoints() {
+    for bucket in ["bucket", "open.data"] {
+        for region in [None, Some("eu-west-1")] {
+            let service = region.map_or_else(
+                || "s3.amazonaws.com".to_owned(),
+                |region| format!("s3.{region}.amazonaws.com"),
+            );
+            let base = |service: &str| {
+                if bucket.contains('.') {
+                    format!("https://{service}/{bucket}/")
+                } else {
+                    format!("https://{bucket}.{service}/")
+                }
+            };
+            let initial = listing_url(&base("s3.amazonaws.com"), "");
+            let active = listing_url(&base(&service), "");
+            let body = page(
+                false,
+                &[
+                    ("soap", "\"x\""),
+                    ("folder/soap", "\"x\""),
+                    ("SOAP", "\"x\""),
+                ],
+            );
+            let recorded = if let Some(region) = region {
+                Recorded::default()
+                    .on(
+                        &initial,
+                        301,
+                        format!("<Error><Region>{region}</Region></Error>"),
+                    )
+                    .on(&active, 200, body)
+            } else {
+                Recorded::default().on(&initial, 200, body)
+            };
+            let listing = resolve(&format!("s3://{bucket}/"), &recorded).unwrap();
+            assert_eq!(listing.files.len(), 3);
+            assert_eq!(
+                listing.files[0].url.as_str(),
+                format!("https://{service}/{bucket}/soap")
+            );
+            assert_eq!(
+                listing.files[1].url.as_str(),
+                format!("{}folder/soap", base(&service))
+            );
+            assert_eq!(
+                listing.files[2].url.as_str(),
+                format!("{}SOAP", base(&service))
+            );
+            let asked = if region.is_some() {
+                vec![initial, active]
+            } else {
+                vec![initial]
+            };
+            assert_eq!(recorded.asked(), asked);
+        }
+    }
+}
+
+#[test]
 fn a_dotted_bucket_moves_to_the_regional_path_named_in_the_error() {
     let global = listing_url("https://s3.amazonaws.com/open.data/", "x/");
     let regional = listing_url("https://s3.eu-west-1.amazonaws.com/open.data/", "x/");
@@ -441,6 +502,62 @@ fn a_prefix_without_a_slash_names_one_object_or_one_folder() {
 }
 
 #[test]
+fn nonempty_folder_objects_are_not_ignored_by_s3() {
+    let url = listing_url("https://bucket.s3.amazonaws.com/", "d/");
+    for key in ["d/", "d/payload/"] {
+        let encoded = key.replace('/', "%2F");
+        let body = String::from_utf8(page(
+            true,
+            &[("d%2Fkeep.csv", "\"x\""), (&encoded, "\"x\"")],
+        ))
+        .unwrap()
+        .replace("<Size>0</Size>", "<Size>7</Size>");
+        let recorded = Recorded::default().on(&url, 200, body);
+        let error = resolve("s3://bucket/d/", &recorded).unwrap_err();
+        assert_eq!(error.kind, Kind::SourceInvalid);
+        assert!(error.message.contains("nonempty object"));
+        assert!(error.message.contains(key));
+        assert_eq!(recorded.asked(), [url.clone()]);
+    }
+}
+
+#[test]
+fn nonempty_folder_objects_are_not_ignored_by_gcs() {
+    let url = STATES
+        .replace("cloud-samples-data", "bucket")
+        .replace("bigquery%2Fus-states%2F", "d%2F");
+    for key in ["d/", "d/payload/"] {
+        let body = serde_json::json!({"items": [
+            {"name": "d/keep.csv", "size": "1", "generation": "1"},
+            {"name": key, "size": "7", "generation": "1"},
+        ]});
+        let recorded = Recorded::default().on(&url, 200, body.to_string());
+        let error = resolve("gs://bucket/d/", &recorded).unwrap_err();
+        assert_eq!(error.kind, Kind::SourceInvalid);
+        assert!(error.message.contains("nonempty object"));
+        assert!(error.message.contains(key));
+        assert_eq!(recorded.asked(), [url.clone()]);
+    }
+}
+
+#[test]
+fn nonempty_folder_objects_outside_the_selected_prefix_are_ignored() {
+    let url = listing_url("https://bucket.s3.amazonaws.com/", "d");
+    for (key, marker, path) in [
+        ("d%2Fkeep.csv", "different%2Fpayload%2F", "keep.csv"),
+        ("d", "d%2Fpayload%2F", "d"),
+    ] {
+        let body = String::from_utf8(page(true, &[(key, "\"x\""), (marker, "\"x\"")]))
+            .unwrap()
+            .replace("<Size>0</Size>", "<Size>7</Size>");
+        let recorded = Recorded::default().on(&url, 200, body);
+        let listing = resolve("s3://bucket/d", &recorded).unwrap();
+        assert_eq!(listing.files.len(), 1);
+        assert_eq!(listing.files[0].path, path);
+    }
+}
+
+#[test]
 fn an_empty_prefix_is_unresolved() {
     let url = listing_url("https://bucket.s3.amazonaws.com/", "nothing/");
     let recorded = Recorded::default().on(&url, 200, page(true, &[("nothing%2F", "\"x\"")]));
@@ -541,6 +658,27 @@ fn gcs_pages_list_generations_and_md5_hashes() {
             .as_str()
             .contains("/bigquery/us-states/us-states.csv?generation=")
     );
+}
+
+#[test]
+fn missing_gcs_generations_are_refused() {
+    let url = STATES
+        .replace("cloud-samples-data", "bucket")
+        .replace("bigquery%2Fus-states%2F", "d%2F");
+    for explicit_null in [false, true] {
+        let mut body = serde_json::json!({"items": [
+            {"name": "d/keep.csv", "size": "1"},
+        ]});
+        if explicit_null {
+            body["items"][0]["generation"] = serde_json::Value::Null;
+        }
+        let recorded = Recorded::default().on(&url, 200, body.to_string());
+        let error = resolve("gs://bucket/d/", &recorded).unwrap_err();
+        assert_eq!(error.kind, Kind::SourceInvalid);
+        assert!(error.message.contains("generation"));
+        assert!(error.message.contains("d/keep.csv"));
+        assert_eq!(recorded.asked(), [url.clone()]);
+    }
 }
 
 #[test]

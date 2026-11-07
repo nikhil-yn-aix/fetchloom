@@ -320,6 +320,120 @@ fn a_gcs_prefix_pins_each_object_generation() -> Result {
 }
 
 #[test]
+fn nonempty_folder_objects_are_not_ignored() -> Result {
+    let sandbox = Sandbox::new()?;
+    let base = "/marker-bucket.s3.amazonaws.com/";
+    let listing = s3_listing(base, "data/", None);
+    let routes = Routes::start(vec![
+        (
+            listing.clone(),
+            s3_page(
+                &[
+                    ("data/keep.csv", PARTICIPANTS),
+                    ("data/payload/", b"payload"),
+                ],
+                None,
+            ),
+        ),
+        (
+            format!("{base}data/keep.csv"),
+            file(PARTICIPANTS, &format!("\"{}\"", md5(PARTICIPANTS))),
+        ),
+    ])?;
+    let output = command(
+        &sandbox,
+        &routes,
+        &["--json", "add", "s3://marker-bucket/data/"],
+    )
+    .output()?;
+    assert_eq!(output.status.code(), Some(10), "{}", text(&output.stderr)?);
+    let document = json(&output)?;
+    assert_eq!(
+        document["errors"][0]["kind"], "source.invalid",
+        "{document}"
+    );
+    assert!(
+        document["errors"][0]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("data/payload/")
+    );
+    assert!(!sandbox.work().join("data.toml").exists());
+    assert!(!sandbox.work().join("data.lock").exists());
+    assert!(!sandbox.work().join("data").exists());
+    assert_eq!(routes.targets(), [listing]);
+    Ok(())
+}
+
+#[test]
+fn soap_objects_download_through_path_style_urls() -> Result {
+    let sandbox = Sandbox::new()?;
+    let listing = s3_listing("/soap-bucket.s3.amazonaws.com/", "", None);
+    let object = "/s3.amazonaws.com/soap-bucket/soap".to_owned();
+    let routes = Routes::start(vec![
+        (listing.clone(), s3_page(&[("soap", SCAN)], None)),
+        (object.clone(), file(SCAN, &format!("\"{}\"", md5(SCAN)))),
+    ])?;
+    let output = command(
+        &sandbox,
+        &routes,
+        &["add", "s3://soap-bucket/", "--as", "soap-data"],
+    )
+    .output()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    assert_eq!(fs::read(sandbox.work().join("data/soap-data/soap"))?, SCAN);
+    assert_eq!(routes.targets(), [listing, object]);
+    assert_anonymous(&routes);
+    Ok(())
+}
+
+#[test]
+fn missing_gcs_generations_are_refused_before_downloads() -> Result {
+    let sandbox = Sandbox::new()?;
+    let listing = "/storage.googleapis.com/storage/v1/b/generation-bucket/o?prefix=data%2F&fields=items%28name%2Csize%2Cmd5Hash%2Cgeneration%29%2CnextPageToken";
+    let page = serde_json::json!({"items": [
+        {"name": "data/keep.csv", "size": PARTICIPANTS.len().to_string()},
+    ]});
+    let routes = Routes::start(vec![
+        (
+            listing.to_owned(),
+            reply(
+                "200 OK",
+                &[("Content-Type", "application/json")],
+                &serde_json::to_vec(&page)?,
+            ),
+        ),
+        (
+            "/storage.googleapis.com/generation-bucket/data/keep.csv".to_owned(),
+            file(PARTICIPANTS, "\"v1\""),
+        ),
+    ])?;
+    let output = command(
+        &sandbox,
+        &routes,
+        &["--json", "add", "gs://generation-bucket/data/"],
+    )
+    .output()?;
+    assert_eq!(output.status.code(), Some(10), "{}", text(&output.stderr)?);
+    let document = json(&output)?;
+    assert_eq!(
+        document["errors"][0]["kind"], "source.invalid",
+        "{document}"
+    );
+    assert!(
+        document["errors"][0]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("generation")
+    );
+    assert!(!sandbox.work().join("data.toml").exists());
+    assert!(!sandbox.work().join("data.lock").exists());
+    assert!(!sandbox.work().join("data").exists());
+    assert_eq!(routes.targets(), [listing]);
+    Ok(())
+}
+
+#[test]
 fn a_private_bucket_is_refused_with_auth_required() -> Result {
     let sandbox = Sandbox::new()?;
     let denied = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>";

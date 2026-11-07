@@ -16,6 +16,8 @@ fetchloom get dataverse:dataverse.harvard.edu/file:6867336
 | a dataset or file page | read its dataset or file reference |
 | a `doi:` or `hdl:` persistent id on a dataverse host | resolve the published dataset or file version |
 
+a pasted link keeps its supplied `version`. drafts, empty values and non-version text are errors, never a request for the latest version. omit `version` to use the newest published version.
+
 ## pins
 
 resolved dataset references contain the host, persistent id and `@major.minor` version. resolved file references contain the host, numeric file id and version. a file PID is converted to its numeric id.
@@ -39,7 +41,7 @@ the first line is for harvard's installation. `DATAVERSE_API_TOKEN` also works w
 
 an installation on another port than 443 is signed in to with its port, as references name it: `fetchloom auth login dataverse --host dv.example.edu:8443`, or `DATAVERSE_URL=https://dv.example.edu:8443`. that key goes to that port only, and a key for port 443 never goes to another port.
 
-signing in and `fetchloom auth` check the key with the installation, even one on a private network, such as a university intranet, since you named that host yourself.
+signing in and `fetchloom auth` check the key with the installation, even one on a private network, such as a university intranet, since you named that host yourself. a sign-in offer after a dataset or file metadata refusal uses that same installation and port.
 
 without a key for its host, a dataset with any restricted file is refused before selection, naming those files, so `--exclude` cannot leave them out. sign in with an account that has access, or request access on the dataset's page. a key the installation does not allow for a file fails at that file's download. selection cannot bypass the listing-size limit.
 

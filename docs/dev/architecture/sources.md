@@ -30,7 +30,7 @@ adapters own source-specific identifiers, versions, listing pages and access err
 
 ### parse before resolving
 
-`Reference::parse` recognizes identifiers and known pasted-link shapes. `Parsed.file` keeps an individual file selection embedded in a link. an unrecognized page on a known source host fails instead of being mistaken for a plain downloadable file.
+`Reference::parse` recognizes identifiers and known pasted-link shapes. dataverse link parsing returns explicit errors for invalid version queries, so routing cannot discard the version or fall back to downloading the page. figshare distinguishes a modern article type segment from legacy title/id links, then reads the id and version by position rather than guessing from their values. `Parsed.file` keeps an individual file selection embedded in a link. an unrecognized page on a known source host fails instead of being mistaken for a plain downloadable file. figshare uses the same institutional-host classification for article parsing and page refusal; its API and download endpoints remain plain URLs.
 
 github and gitlab file-page URLs are normalized to raw URLs before ordinary URL resolution. [URL references](../../user/sources/urls-and-dois.md) owns accepted forms and HTML warnings.
 
@@ -42,9 +42,9 @@ DOIs ask the JSON handle API at `doi.org` for their registered URL. that URL's h
 
 ### keep listing and transfer separate
 
-`Listing.resolved` names the version to resolve again where the source supports one. each `Remote` carries a relative path, URL and any known size, SHA-256 or MD5. unavailable entries retain their paths and reasons so filters can explicitly leave them out. `Listing.warnings` carries what a person should know about a listing that is not an error, such as the components an OSF project leaves out; `tell_resolved` in cli/sync.rs prints each one as a warning after the `Resolved` line, so it shows without `-vv` and reaches `--json` `warnings`.
+`Listing.resolved` names the version to resolve again where the source supports one. zenodo accepts a different concrete id only when the answer names the requested concept id; an unrelated record is an invalid listing. each `Remote` carries a relative path, URL and any known size, SHA-256 or MD5. unavailable entries retain their paths and reasons so filters can explicitly leave them out. `Listing.warnings` carries what a person should know about a listing that is not an error, such as the components an OSF project leaves out; `tell_resolved` in cli/sync.rs prints each one as a warning after the `Resolved` line, so it shows without `-vv` and reaches `--json` `warnings`.
 
-listings accept at most 100,000 files per dataset before selection; OSF's walk also counts folders. pagination is handled in the adapter and each page is parsed once. this cap does not bound total project size or the number of members inside archives.
+listings accept at most 100,000 files per dataset before selection; OSF's walk also counts folders. the OSF walk validates paths before descent and escapes rejected names in its errors, as the shared listing check does. pagination is handled in the adapter and each page is parsed once. this cap does not bound total project size or the number of members inside archives.
 
 `fetch_plan` adds download-page handlers for drive and dropbox and expired-storage-link recognition for OSF. stable source URLs stay in the lock; redirected storage URLs and credentials do not become pins. `may_wrap` names the links whose file may arrive as a zip of itself, kaggle competition files: `Remote::expected_size` then checks no listed size, and `cli::fetch::wrapped` renames a file whose bytes are a zip of only that file to `<path>.zip`, so draft and `get` unpack it through the archive path and the lock records it with `unpacks_to`.
 
@@ -52,7 +52,7 @@ listings accept at most 100,000 files per dataset before selection; OSF's walk a
 
 `bucket::Prefix` holds a store, a bucket and a key prefix. `s3://` and `gs://` references parse directly; `Prefix::from_link` takes only HTTP and HTTPS links without a query whose path ends in `/` or names the bucket alone, so a single object link stays `Reference::Url`.
 
-S3 listing uses ListObjectsV2 with `encoding-type=url`, so keys with control characters survive the XML. a dotted bucket name goes path-style on `s3.amazonaws.com`, since the wildcard certificate does not cover it. a 301 or 400 that names a region, through `Response.region` (the `x-amz-bucket-region` header) or the error body, moves the listing to that regional endpoint once. [bucket/xml.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/source/bucket/xml.rs) reads elements, text, the five named entities and character references; it refuses document types and CDATA, so nothing can expand, and stops at 32 levels of nesting. cloud storage uses the JSON API with `fields` trimmed to name, size, `md5Hash` and generation, and pins each object URL to its generation.
+S3 listing uses ListObjectsV2 with `encoding-type=url`, so keys with control characters survive the XML. a dotted bucket name goes path-style on `s3.amazonaws.com`, since the wildcard certificate does not cover it. a 301 or 400 that names a region, through `Response.region` (the `x-amz-bucket-region` header) or the error body, moves the listing to that regional endpoint once. [bucket/xml.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/source/bucket/xml.rs) reads elements, text, the five named entities and character references; it refuses document types and CDATA, so nothing can expand, and stops at 32 levels of nesting. cloud storage uses the JSON API with `fields` trimmed to name, size, `md5Hash` and generation, and requires a generation before pinning each object URL to it. a missing generation is an invalid listing, not an unversioned download.
 
 no credential is read for either store and none is attached to these hosts; `no_credential_is_kept_for_a_storage_host` checks `auth::credentials`. an S3 ETag becomes an MD5 only without a `-`. in debug builds, `FETCHLOOM_TEST_BUCKETS` sends every request for an `amazonaws.com` or `storage.googleapis.com` host, listings and object bytes alike, to `/<host><path>` on a local server, which [CLI bucket tests](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/buckets.rs) serve with `Routes`.
 
@@ -69,9 +69,9 @@ no credential is read for either store and none is attached to these hosts; `no_
 
 ## invariants and traps
 
-- credentials come from the context, never a `Remote` field or a serialized lock.
+- credentials come from the context, never a `Remote` field or a serialized lock. dataverse attaches its installation account to both HTTP refusals and restricted-file metadata errors, including the port when it is not 443.
 - project references reject recognized secret query keys. masking a URL is explicit through `Shown` or `shown`, not an invariant of `url::Url`.
-- a reported MD5 is checked against the bytes a URL served before its mapping to SHA-256 can be reused, and only for that URL.
+- a reported MD5 is checked against the bytes a URL served before its mapping to SHA-256 can be reused, and only for that URL. the remembered SHA-256 must agree with any SHA-256 the source states, including when its listing omits the size.
 - mutable services cannot guarantee historical listings. the lock's hashes establish byte identity even when a source changes.
 - default tests use recorded responses or local servers. [ignored live tests](../engineering/ci.md#live-source-checks) check current services separately.
 

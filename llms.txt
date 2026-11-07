@@ -17,18 +17,21 @@ fetchloom is uv for research data on windows, linux and macos, on x86_64 and arm
 - [status](docs/user/commands/status.md): local differences and success-with-differences behavior
 - [path](docs/user/commands/path.md): absolute paths and implicit sync
 - [remove](docs/user/commands/remove.md): remove entries and unchanged managed files
-- [get](docs/user/commands/get.md): one-off downloads and existing-folder rules
+- [get](docs/user/commands/get.md): one-off downloads, real generated folders and explicit output-folder link rules
 - [cache](docs/user/commands/cache.md): inspection, garbage collection and verification
 - [auth](docs/user/commands/auth.md): signing in once, with keys shared with each source's own tools
 - [completions](docs/user/commands/completions.md): shell completion scripts for bash, zsh, fish, powershell and elvish
 - [sources](docs/user/sources/README.md): reference spellings, pins, credentials and limits for each family
+- [zenodo](docs/user/sources/zenodo.md): concrete record pins, checked source identity and re-resolution limits
+- [figshare](docs/user/sources/figshare.md): article links, explicit versions, numeric titles, portal-page refusal and download restrictions
+- [dataverse](docs/user/sources/dataverse.md): published dataset and file pins, explicit link versions and installation-scoped access
 - [public cloud buckets](docs/user/sources/buckets.md): anonymous `s3://` and `gs://` prefixes, listing, pins and the public-only rule
-- [data.toml](docs/user/reference/data-toml.md): manifest keys, path rules and patterns
+- [data.toml](docs/user/reference/data-toml.md): manifest keys, path rules, secret-URL rejection and credential-safe diagnostic citations
 - [data.lock](docs/user/reference/data-lock.md): lock fields, source records and hash encodings
 - [JSON output](docs/user/reference/json-output.md): schema, command results, partial cache failures and work counters
 - [exit codes](docs/user/reference/exit-codes.md): stable error kinds and recovery decisions
 - [environment](docs/user/reference/environment.md): runtime settings, credentials and color behavior
-- [cache folder](docs/user/reference/cache-folder.md): shared cache layout and indexes
+- [cache folder](docs/user/reference/cache-folder.md): shared cache layout, indexes and URL fingerprints
 - [project folder](docs/user/reference/project-folder.md): owner records and placement state
 - [scripting](docs/user/scripting.md): JSON recipes, conflict checks and the python helper
 - [AI agents](docs/user/ai-agents.md): the agent skill, JSON contract and why there is no MCP server
