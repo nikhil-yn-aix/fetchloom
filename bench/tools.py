@@ -1,6 +1,5 @@
 """Native workflows, with preparation kept outside the measured command."""
 import json
-import os
 from pathlib import Path
 import shlex
 import shutil
@@ -40,6 +39,10 @@ class Tool:
 
     def supports(self, scenario):
         return scenario["id"] in self.scenarios
+
+    @property
+    def prepared_as(self):
+        return self.name
 
     def cwd(self, workdir):
         return workdir
@@ -98,7 +101,7 @@ class Fetchloom(Tool):
     name = "fetchloom"
 
     def version(self):
-        return subprocess.check_output([self.fetchloom, "--version"], text=True).strip()
+        return subprocess.check_output([self.fetchloom, "--version"], env=lab.environment(), text=True).strip()
 
     def populate(self, scenario, workdir):
         for name in ("data.toml", "data.lock"):
@@ -118,12 +121,46 @@ class Fetchloom(Tool):
                 for i, item in enumerate(scenario["files"])]
 
 
+class Variant(Fetchloom):
+    """fetchloom with extra environment, measured beside the plain build in the same rounds."""
+
+    def __init__(self, fetchloom, label, settings):
+        super().__init__(fetchloom)
+        self.name = f"fetchloom+{label}"
+        self.settings = dict(settings)
+
+    @property
+    def prepared_as(self):
+        return Fetchloom.name
+
+    def populate(self, scenario, workdir):
+        for name in ("data.toml", "data.lock"):
+            shutil.copyfile(Path(scenario["prepared"]) / Fetchloom.name / name, workdir / "project" / name)
+
+    def env(self, workdir):
+        return {**super().env(workdir), **self.settings}
+
+
+def variant(value):
+    """parses `label:KEY=VALUE,KEY=VALUE`, where every key is a fetchloom setting."""
+    label, _, pairs = value.partition(":")
+    if not label or not all(c.islower() or c.isdigit() or c == "-" for c in label):
+        raise ValueError("a variant needs a lowercase label before ':'")
+    settings = {}
+    for pair in pairs.split(","):
+        key, sep, setting = pair.partition("=")
+        if not sep or not key.startswith("FETCHLOOM_") or key == "FETCHLOOM_CACHE" or key in settings:
+            raise ValueError(f"{pair!r} is not a distinct FETCHLOOM_ setting other than the cache")
+        settings[key] = setting
+    return label, settings
+
+
 class Curl(Tool):
     name = "curl"
     scenarios = Tool.scenarios - {"s5"}
 
     def command(self, scenario, workdir):
-        argv = ["curl", "--parallel", "--parallel-max", "4"]
+        argv = ["curl", "-q", "--parallel", "--parallel-max", "4"]
         for i, item in enumerate(scenario["files"]):
             if i:
                 argv.append("--next")
@@ -143,7 +180,7 @@ class Wget(Tool):
     def command(self, scenario, workdir):
         urls = workdir / "urls.txt"
         urls.write_text("".join(item["url"] + "\n" for item in scenario["files"]))
-        argv = ["wget", "-i", urls, "-P", "data"]
+        argv = ["wget", "--no-config", "-i", urls, "-P", "data"]
         if scenario["id"] == "s6":
             argv.append("-nc")
         if scenario["id"] == "s7":
@@ -171,8 +208,8 @@ class Pooch(Tool):
     name = "pooch"
 
     def version(self):
-        return subprocess.check_output(["/opt/fl-bench/venv/bin/python", "-c",
-                                        "import pooch; print(pooch.__version__)"], text=True).strip()
+        return subprocess.check_output([str(lab.VENV / "bin" / "python"), "-c",
+                                        "import pooch; print(pooch.__version__)"], env=lab.environment(), text=True).strip()
 
     def command(self, scenario, workdir):
         registry = workdir / "registry.json"
@@ -184,7 +221,7 @@ class Pooch(Tool):
                           "    pooch.retrieve(url=item['url'], known_hash='sha256:' + item['sha256'],\n"
                           "                   fname=item['name'], path=os.environ['POOCH_CACHE'],\n"
                           f"                   processor={processor})\n")
-        return ["/opt/fl-bench/venv/bin/python", str(source)]
+        return [str(lab.VENV / "bin" / "python"), str(source)]
 
     def outputs(self, scenario, workdir):
         root = workdir / "cache" / "pooch"
@@ -237,5 +274,9 @@ class Datalad(Tool):
 CLASSES = (Fetchloom, Curl, Aria2c, Wget, Pooch, Dvc, Datalad)
 
 
-def available(fetchloom):
-    return {cls.name: cls(fetchloom) for cls in CLASSES}
+def available(fetchloom, variants=(), only=None):
+    adapters = {cls.name: cls(fetchloom) for cls in CLASSES if only is None or cls.name in only}
+    for label, settings in variants:
+        tool = Variant(fetchloom, label, settings)
+        adapters[tool.name] = tool
+    return adapters

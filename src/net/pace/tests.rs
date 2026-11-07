@@ -1,5 +1,4 @@
-//! a host on this machine that limits how often it may be asked, the way zenodo does: a quota for
-//! each second, stated on every answer, and a 429 for a request past it.
+//! rate-limit headers, fixed-time admission decisions and concurrent downloads.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -14,7 +13,7 @@ use url::Url;
 use super::*;
 use crate::cache::Cache;
 use crate::net::download::Fetch;
-use crate::net::{Net, Notice, Offline, Options};
+use crate::net::{Net, Offline, Options};
 use crate::source::recorded::block_on;
 
 /// requests the host takes in each second.
@@ -78,27 +77,19 @@ fn answer(mut stream: TcpStream, window: &Mutex<(u64, u64)>, refused: &AtomicUsi
 }
 
 #[test]
-fn a_host_is_asked_no_faster_than_its_limit_allows() {
+fn concurrent_downloads_respect_the_hosts_quota() {
     let host = serve();
     let options = Options {
+        exp: crate::exp::Experiments::default(),
         offline: Offline::No,
         jobs: 8,
         credentials: Vec::new(),
         split: crate::net::Splitting::WhenSlow,
     };
-    let waits = Arc::new(Mutex::new(Vec::new()));
-    let heard = waits.clone();
-    let notify: crate::net::Notify = Arc::new(move |notice| {
-        if let Notice::Waiting { quota, .. } = notice {
-            heard.lock().unwrap().push(quota);
-        }
-    });
-    let net = Net::new(options, Arc::default(), Arc::default(), notify);
+    let net = Net::new(options, Arc::default(), Arc::default(), Arc::new(|_| {}));
     net.typed(&host.url);
     let folder = tempfile::tempdir().unwrap();
     let cache = Cache::open(folder.path().join("cache")).unwrap();
-    let started = Instant::now();
-    // four at a time, as many as one host gets
     let batch = |first: usize| {
         let (net, cache, url) = (&net, &cache, &host.url);
         async move {
@@ -114,22 +105,58 @@ fn a_host_is_asked_no_faster_than_its_limit_allows() {
         0,
         "a request went past the limit"
     );
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed >= Duration::from_secs(1),
-        "12 requests at 5 a second took {elapsed:?}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(10),
-        "retry-after on answers that worked slowed the run to {elapsed:?}"
-    );
     assert_eq!(net.work.counts().retries, 0);
-    let waits = waits.lock().unwrap();
+}
+
+#[test]
+fn a_host_is_asked_no_faster_than_its_limit_allows() {
+    let paces = Paces::default();
+    let start = Instant::now();
+    for window in 0..3 {
+        let at = start + Duration::from_secs(window);
+        for remaining in (0..5).rev() {
+            let ticket = paces.admit("zenodo.org", at).unwrap();
+            Paces::heard(
+                ticket,
+                vec![Limit {
+                    name: String::new(),
+                    quota: Some(5),
+                    window: None,
+                    remaining,
+                    reset: Duration::from_secs(1),
+                    stamp: Some(1_793_350_507 + window),
+                }],
+                at,
+            );
+        }
+        for request in 0..4 {
+            assert_eq!(
+                paces.admit("zenodo.org", at).unwrap_err(),
+                Hold {
+                    until: at + Duration::from_secs(1),
+                    quota: Some(5),
+                    window: None,
+                    announce: window == 0 && request == 0,
+                }
+            );
+        }
+        assert_eq!(
+            paces
+                .admit("zenodo.org", at + Duration::from_millis(999))
+                .unwrap_err(),
+            Hold {
+                until: at + Duration::from_secs(1),
+                quota: Some(5),
+                window: None,
+                announce: false,
+            }
+        );
+    }
     assert!(
-        (1..=3).contains(&waits.len()),
-        "one notice for each reset waited for, not one for each request: {waits:?}"
+        paces
+            .admit("zenodo.org", start + Duration::from_secs(3))
+            .is_ok()
     );
-    assert!(waits.iter().all(|quota| *quota == Some(QUOTA)), "{waits:?}");
 }
 
 fn date(text: &str) -> SystemTime {

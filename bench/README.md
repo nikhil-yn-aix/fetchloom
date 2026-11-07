@@ -4,7 +4,7 @@ this suite measures time to checked files, cache reuse, no-op work and interrupt
 
 ## requirements
 
-use linux x86_64, python 3.12, root, network namespaces, loop devices, ext4 and xfs. the client and nginx share a kernel but use separate network namespaces. all measured files, caches and logs live under `/srv/fl-bench`, not a windows mount. leave at least 30 GiB free. do not run other benchmarks at the same time: dropping page caches affects the whole machine.
+use linux x86_64, python 3.12, root, network namespaces, loop devices, ext4 and xfs. the client and nginx share a kernel but use separate network namespaces. all measured files, caches and logs live under `FL_BENCH_ROOT` (default `/srv/fl-bench`), not a windows mount. leave at least 30 GiB free. do not run other benchmarks at the same time: dropping page caches affects the whole machine.
 
 on Ubuntu 24.04, these are the native package pins used by the smoke test:
 
@@ -16,11 +16,12 @@ apt-get install -y \
   git-annex=10.20240129-1build1 git=1:2.43.0-1ubuntu7.4 \
   iproute2=6.1.0-1ubuntu6.4 xfsprogs=6.6.0-1ubuntu2.1 \
   e2fsprogs=1.47.0-2.4~exp1ubuntu4.1 unzip=6.0-28ubuntu4.1 \
-  openssl=3.0.13-0ubuntu3.15 python3=3.12.3-0ubuntu2.1 python3-venv \
+  openssl=3.0.13-0ubuntu3.15 python3=3.12.3-0ubuntu2.1 \
   time=1.9-0.2build1
+systemctl disable --now nginx
 ```
 
-use an Ubuntu package snapshot if a pin has left the mirror. python clients share one environment, pinned in [pyproject.toml](pyproject.toml) and locked with every transitive version and hash in [uv.lock](uv.lock); each measured command has its own empty home and cache. the runner and the chart renderer import only the standard library. install [uv](https://docs.astral.sh/uv/getting-started/installation/) where root can run it.
+the lab starts its own nginx in a network namespace; disable the system service after installation. use an Ubuntu package snapshot if a pin has left the mirror. python clients share one environment, pinned in [pyproject.toml](pyproject.toml) and locked with every transitive version and hash in [uv.lock](uv.lock); each measured command has its own empty home and cache. the runner and the chart renderer import only the standard library. install [uv](https://docs.astral.sh/uv/getting-started/installation/) where root can run it. uv creates the environment without `python3-venv`; `FL_BENCH_VENV` selects its path (default `/opt/fl-bench/venv`).
 
 ## build the measured executable
 
@@ -35,16 +36,18 @@ in WSL, open that shell from powershell at the repository root with `wsl --cd $P
 
 ## setup
 
-use a root shell in the same checkout for setup and runs. from powershell at the repository root, `wsl --cd $PWD.Path --user root` opens one in the default WSL distribution. on native linux, enter the same checkout after switching to your root shell. set the binary path in that shell:
+use a root shell in the same checkout for setup and runs. from powershell at the repository root, `wsl --cd $PWD.Path --user root` opens one in the default WSL distribution. on native linux, enter the same checkout after switching to your root shell. set the binary and lab paths in that shell. the two paths are canonicalized at startup, so a directory symlink names the same lab for setup, output checks and teardown. keep both `FL_BENCH_` variables set for setup, tests, runs and teardown; with sudo, pass them explicitly through `sudo env`:
 
 ```sh
 benchmark_binary="$(realpath target/release/fetchloom)"
 "$benchmark_binary" --version
+export FL_BENCH_ROOT="${FL_BENCH_ROOT:-/srv/fl-bench}"
+export FL_BENCH_VENV="${FL_BENCH_VENV:-/opt/fl-bench/venv}"
 python3 bench/lab.py setup
 export REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
 export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
-export TMPDIR=/srv/fl-bench/scratch
-UV_PROJECT_ENVIRONMENT=/opt/fl-bench/venv uv sync --project bench --locked
+export TMPDIR="$FL_BENCH_ROOT/scratch"
+UV_PROJECT_ENVIRONMENT="$FL_BENCH_VENV" UV_PYTHON_DOWNLOADS=never uv sync --project bench --locked
 python3 -m unittest discover -s bench -p 'test_*.py'
 ```
 
@@ -59,12 +62,12 @@ full lab and live runs. ext4 runs every scenario on every profile it applies to.
 ```sh
 python3 bench/run.py --fetchloom "$benchmark_binary" \
   --profiles lan,home,far,poor --scenarios s1,s2,s3,s4,s5,s6,s7 \
-  --fs ext4 --seed 1729 --out /srv/fl-bench/results/full/lab-ext4
+  --fs ext4 --seed 1729 --out "$FL_BENCH_ROOT/results/full/lab-ext4"
 python3 bench/run.py --fetchloom "$benchmark_binary" \
   --profiles lan --scenarios s5,s6 \
-  --fs xfs --seed 1729 --out /srv/fl-bench/results/full/lab-xfs
+  --fs xfs --seed 1729 --out "$FL_BENCH_ROOT/results/full/lab-xfs"
 python3 bench/live.py --fetchloom "$benchmark_binary" \
-  --seed 1729 --out /srv/fl-bench/results/full/live
+  --seed 1729 --out "$FL_BENCH_ROOT/results/full/live"
 ```
 
 there are 5 measured rounds on lan and home and 7 on far and poor, plus one warmup per case. `--rounds N` overrides that count. the runner prints a planning estimate before fixture preparation, assuming a minute per run, which overstates lan cases; the estimate is for planning, not a promised completion time.
@@ -73,36 +76,71 @@ smoke tests use 12 files per set, a 2 MiB large file and one measured round. s7 
 
 ```sh
 python3 bench/run.py --fetchloom "$benchmark_binary" --quick \
-  --profiles lan,home --fs ext4 --out /srv/fl-bench/results/quick/lab
+  --profiles lan,home --fs ext4 --out "$FL_BENCH_ROOT/results/quick/lab"
 python3 bench/live.py --fetchloom "$benchmark_binary" --quick \
-  --out /srv/fl-bench/results/quick/live
+  --out "$FL_BENCH_ROOT/results/quick/live"
 ```
 
-a campaign may also be run in parts, one `--profiles`/`--scenarios` slice per `--out` folder under one results root; each case draws its own seeded order, and the renderer combines the parts as long as no case is measured twice. `--only-tools fetchloom,curl` narrows the lab adapters. `--services zenodo,huggingface` narrows live services. a new output directory is required for every invocation. a failed command, timeout or wrong hash is a failed record, not a short timing. unsupported combinations are omitted: s3 to s6 use lan, and s7 uses home. a default 20-minute timeout applies to each measured command.
+a campaign may also be run in parts, one `--profiles`/`--scenarios` slice per `--out` folder under one results root; each case draws its own seeded order, and the renderer combines the parts as long as no case is measured twice. `--only-tools fetchloom,curl` narrows the lab adapters. a fetchloom-only run needs no other client or python environment; only selected clients get native preparation and version checks. `--services zenodo,huggingface` narrows live services. a new output directory is required for every invocation. a failed command, timeout or wrong hash is a failed record, not a short timing. unsupported combinations are omitted: s3 to s6 use lan, and s7 uses home. a default 20-minute timeout applies to each measured command. `--timeout` must be finite and positive; invalid settings are rejected before a client starts. timer setup failures kill and reap the started group. interruption and timeout deadlines include process startup.
 
-s5 fills that client's cache from s2 before each run. s6 runs the same s2 workflow once before timing. DVC uses one shared cache directory and pooch returns its shared cached paths. datalad's clone, of the prepared dataset or for s5 of the first project, is made before the clock starts, like DVC's project copy. cache population is outside the clock. prepared download inputs, DVC repositories and URL-registered annex datasets are built once, before the runs.
+to compare a fetchloom setting accepted by the measured build, add `--variant label:FETCHLOOM_X=1` (repeatable). each variant syncs the same prepared project with its own environment and is shuffled into the same rounds as the plain build. there is no variant-count limit; twelve variants plus the base are covered by the runner tests. the case seed gives the same order for the same selected names, and each row records its variant settings. adding variants changes the shuffle and can lengthen the gap between paired runs. `python3 bench/ab.py <out>` reports each metric from matched successful rounds: the median log ratio `ln(variant) - ln(plain)`, its exponentiated ratio, a paired percentile bootstrap 95% interval, wins and metric-specific pair counts. it includes wall, cpu, memory, disk, server bytes and requests. a metric enters a pair only when both sides have finite values. zero and negative pairs retain their win/tie counts but have no log ratio. `FETCHLOOM_SPLIT=1` asks eligible large downloads to split from the first answer.
 
-live runs check a separately downloaded reference against the public manifest, then compare the clients' file SHA-256s and layouts. quick inputs are zenodo's iris record, one hugging face iris CSV, kaggle's iris dataset, the two sub-KiB figshare files and the sub-KiB dataverse file. inaccessible services and anonymous kaggle refusals have recorded skip reasons. the hugging face and kaggle commands include the expected SHA-256 check because their download APIs have no such option. live results have no speed ratios.
+```sh
+python3 bench/run.py --fetchloom "$benchmark_binary" --only-tools fetchloom --profiles lan \
+  --scenarios s1 --fs ext4 --rounds 20 --variant split:FETCHLOOM_SPLIT=1 \
+  --out "$FL_BENCH_ROOT/results/ab/split"
+python3 bench/ab.py "$FL_BENCH_ROOT/results/ab/split" --threshold .03 \
+  --json "$FL_BENCH_ROOT/results/ab/split/comparison.json"
+```
+
+the bootstrap uses 20,000 resamples and seed 1729 by default; `--resamples` and `--seed` change those analysis settings. seeds are separate per case, variant and metric, so adding a variant does not change another interval. a win requires the entire interval below `1 - threshold`, at least 10 positive pairs (`--min-pairs`), and no failed, unmatched or excluded metric pairs. `--threshold .03` means an upper bound strictly below 0.97. increase `--rounds` to the noise-floor recommendation; bootstrap draws do not replace measured rounds. a quick run cannot establish a win. duplicate round identities and mixed workload sizes, quick modes or CPU masks are rejected; unmatched round numbers remain explicit in the results. intervals are per comparison, without a multiple-comparison correction; confirm selected winners independently.
+
+s5 fills that client's cache from s2 before each run. s6 runs the same s2 workflow once before timing. DVC uses one shared cache directory and pooch returns its shared cached paths. datalad's clone, of the prepared dataset or for s5 of the first project, is made before the clock starts, like DVC's project copy. cache population is outside the clock. prepared download inputs, DVC repositories and URL-registered annex datasets are built once, before the runs. fixture manifests record their dimensions, seed and generator digest; preparation markers record fixture inputs, harness/lock digests and the fetchloom executable digest where applicable. a mismatch rebuilds the owned preparation outside the clock. old unversioned markers are rebuilt once.
+
+live runs check a separately downloaded reference against the public manifest, then compare the clients' file SHA-256s and layouts. metadata is atomically saved and flushed before each measured command, so interrupted campaigns retain their inputs, orders and command wrappers. preparation and checker exceptions become failed rows rather than disappearing from the record. quick inputs are zenodo's iris record, one hugging face iris CSV, kaggle's iris dataset, the two sub-KiB figshare files and the sub-KiB dataverse file. inaccessible services and anonymous kaggle refusals have recorded skip reasons. the hugging face and kaggle commands include the expected SHA-256 check because their download APIs have no such option. live results have no speed ratios.
 
 datahugger uses an explicit dataverse landing URL and an identified User-Agent because its DOI parser and the default Python User-Agent are rejected there. its generated checksum reports are excluded from dataset comparisons, but still count toward time and disk.
 
 the full dataverse TSV/TAB representation difference is reported as a content mismatch; the quick shared file has identical bytes.
 
+client processes do not inherit service credentials, native client configuration overrides, Git overrides or Python import/cache-location overrides. Git reads neither system nor global configuration; repository-local settings still apply. curl starts with `-q` to disable curlrc, and wget uses `--no-config`. these controls and the remaining flags are recorded. continue to use a clean dedicated environment; proxy settings for public live services remain intentional inputs.
+
+## measurement island
+
+on linux, set `FL_BENCH_CPUS=0-7` or pass `--cpus 0-7` to `run.py` or `live.py`. the runner validates the list against its available CPUs, pins nginx's master and worker threads to it, and gives every measured command the mask before it can execute. children inherit it. `lab.py setup --cpus 0-7` also starts nginx on that mask. every run records the effective command and nginx masks. an unset or empty setting uses the runner's available CPUs, including when resetting a server left pinned by an earlier run.
+
+CPU affinity does not isolate shared cache, memory bandwidth, filesystem flushes or disk traffic. keep ordinary builds under the lab's busy/measurement-lock protocol until a controlled check establishes acceptable noise. do not claim a quieter island from unit tests alone.
+
+`island.py check` is an operator-only measurement. it runs full-size ext4/lan s2, s3 and s5 A/A campaigns first with a quiet island, then with a repeated release build on disjoint cores. use the unchanged executable from the quiet noise campaign. it compares both paired noise distributions with `noise.json` and reports the loaded/quiet-island wall shift. default acceptance requires 20 complete pairs per case, A/A 95% intervals within 0.97 to 1.03, robust log spread no more than twice the old spread (with a 0.01 log-scale floor), and a central loaded/quiet-island shift within 3%. these are explicit operational checks, not a proof of independence or an 80% power guarantee.
+
+hold the exclusive measurement lock around the entire check. the compiler is deliberate load inside that experiment; do not put it through `busy` inside `timed`, which would deadlock. unrelated builds remain excluded. choose a new target directory used by no other process: the worker repeatedly cleans only fetchloom in that target before rebuilding. load failure aborts the measurement, and the worker group is stopped on exit. source is read without modification. for the deep-phase operator, after sourcing the Rust toolchain environment:
+
+```sh
+/datadisk/fl-work/bin/timed sudo env PATH="$PATH" \
+  FL_BENCH_ROOT="$FL_BENCH_ROOT" FL_BENCH_VENV="$FL_BENCH_VENV" \
+  python3 -B bench/island.py check --fetchloom "$benchmark_binary" \
+  --cpus 0-7 --build-cpus 8-23 --noise /datadisk/fl-work/phase2/noise.json \
+  --worktree "$PWD" --target /dev/shm/fl-target/island-load-new \
+  --out "$FL_BENCH_ROOT/results/island-new"
+```
+
+keep `island.json`, both campaigns and `build.log`. the target directory is left for inspection. `--effect`, `--noise-multiple`, `--rounds` and `--jobs` state the acceptance and load settings; choose them before measuring. a check failure means builds should remain excluded, not that the benchmark should discard its slower observations.
+
 ## render and keep results
 
 ```sh
-python3 bench/render.py /srv/fl-bench/results/full
+python3 bench/render.py "$FL_BENCH_ROOT/results/full"
 mkdir -p bench/results
-cp -a /srv/fl-bench/results/full bench/results/
+cp -a "$FL_BENCH_ROOT/results/full" bench/results/
 ```
 
 rendering writes `docs/dev/performance/benchmarks.md` and one SVG card per scenario in `docs/assets/bench/`, each with a `-dark.svg` twin for github's dark theme. it first removes every SVG card already in that folder, so no card, including a `hero-*` card, outlives the results that produced it. a card's title states the result, including when another tool wins. quick output is marked as smoke data; do not publish it. the ignored `bench/results/` copy is an archive, never a measured workspace.
 
-`meta.json` records the machine, binary and repository versions, seed, random orders, exact commands and package versions. `runs.jsonl` contains metrics, checker failures and exit statuses. command logs retain errors. s7 records both attempts, file-body bytes across them and the second attempt's wall time.
+`meta.json` records the machine, versions, seed, random orders, exact commands and package versions. `fetchloom_binary` records the supplied executable's resolved path, size and SHA-256; `repo_head` identifies the harness checkout, not a separately built product. keep the supplied executable unchanged throughout a campaign. for a dispatcher executable the digest identifies the dispatcher; preserve the selected product binaries and their build provenance separately. its inventories record missing native packages as `not installed` and a missing python environment as `no python env`; neither stops a run that does not use them. `runs.jsonl` contains metrics, checker failures and exit statuses. command logs retain errors. s7 records both attempts, file-body bytes across them and the second attempt's wall time.
 
 ## teardown
 
-copy wanted results first. teardown removes the namespace, its nginx processes, hosts entry, CA, mounts, images, fixtures and every file under `/srv/fl-bench`, including results.
+copy wanted results first. teardown removes the namespace, its nginx processes, hosts entry, CA, mounts, images, fixtures and every file under `FL_BENCH_ROOT`, including results.
 
 ```sh
 python3 bench/lab.py teardown
@@ -110,7 +148,7 @@ python3 bench/lab.py setup
 python3 bench/lab.py teardown
 ```
 
-the second setup checks the lifecycle is repeatable. the package environment under `/opt/fl-bench/venv` is not part of lab state and is kept for another run.
+the second setup checks the lifecycle is repeatable. the package environment at `FL_BENCH_VENV` is not part of lab state and is kept for another run.
 
 ## add a client
 

@@ -3,6 +3,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -37,43 +38,58 @@ def verify(outputs):
     return failures
 
 
-def measure(argv, cwd, env, logfile, timeout=1200, interrupt_after=None):
+def positive_seconds(value):
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("deadline must be a finite positive number of seconds") from None
+    if not math.isfinite(result) or result <= 0:
+        raise ValueError("deadline must be a finite positive number of seconds")
+    return result
+
+
+def seconds_choice(value):
+    try:
+        return positive_seconds(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
+def measure(argv, cwd, env, logfile, timeout=1200, interrupt_after=None, *, cpus=None):
+    timeout = positive_seconds(timeout)
+    if interrupt_after is not None:
+        interrupt_after = positive_seconds(interrupt_after)
     if not os.access(TIME, os.X_OK):
         raise RuntimeError(f"{TIME} is missing; install GNU time")
-    usage_file = Path(f"{logfile}.usage")
+    usage_file = Path(f"{logfile}.usage").resolve()
     usage_file.unlink(missing_ok=True)
     launcher = [TIME, "-o", str(usage_file), "-f", "%M %x", *(str(x) for x in argv)]
-    log = os.open(logfile, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
     home = os.getcwd()
-    try:
-        os.chdir(cwd)
-        start = time.monotonic()
-        # a child made by fork starts from this process's peak memory and pays to unmap it. GNU time
-        # is spawned without a copy of this process, and only the command it starts is reported.
-        pid = os.posix_spawn(TIME, launcher, dict(env), setsid=True,
-                             file_actions=[(os.POSIX_SPAWN_DUP2, log, 1), (os.POSIX_SPAWN_DUP2, log, 2)])
-    finally:
-        os.chdir(home)
-        os.close(log)
+    effective_cpus = sorted(cpus if cpus is not None else os.sched_getaffinity(0))
     interrupted = False
     timed_out = False
     signalled = None
     stage = 0
+    pid = None
+    waited = False
+    handler_set = False
+    previous_handler = signal.getsignal(signal.SIGALRM)
 
     def alarm(_signal, _frame):
         nonlocal interrupted, timed_out, signalled, stage
         stage += 1
         if stage == 1:
-            signalled = time.monotonic()
-            interrupted = interrupt_after is not None and interrupt_after < timeout
-            timed_out = not interrupted
+            now = time.monotonic()
             try:
                 os.killpg(pid, signal.SIGINT)
             except ProcessLookupError:
                 return
+            signalled = now
+            interrupted = interrupt_after is not None and interrupt_after < timeout
+            timed_out = not interrupted
             signal.setitimer(signal.ITIMER_REAL, 5)
         elif stage == 2:
-            # GNU time ignores SIGINT and survives this, so it can still report the killed command
+            # GNU time survives so it can report the killed command's status and usage.
             for member in group(pid):
                 if member != pid:
                     try:
@@ -87,28 +103,55 @@ def measure(argv, cwd, env, logfile, timeout=1200, interrupt_after=None):
             except ProcessLookupError:
                 pass
 
-    previous_handler = signal.signal(signal.SIGALRM, alarm)
-    signal.setitimer(signal.ITIMER_REAL, min(timeout, interrupt_after) if interrupt_after is not None else timeout)
     try:
+        log = os.open(logfile, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            os.chdir(cwd)
+            # affinity is inherited before the client can execute or create workers.
+            with lab.affinity(cpus):
+                start = time.monotonic()
+                # posix_spawn avoids giving GNU time a forked copy of the harness's peak memory.
+                pid = os.posix_spawn(TIME, launcher, dict(env), setsid=True,
+                                     file_actions=[(os.POSIX_SPAWN_DUP2, log, 1), (os.POSIX_SPAWN_DUP2, log, 2)])
+        finally:
+            try:
+                os.chdir(home)
+            finally:
+                os.close(log)
+        signal.signal(signal.SIGALRM, alarm)
+        handler_set = True
+        deadline = min(timeout, interrupt_after) if interrupt_after is not None else timeout
+        signal.setitimer(signal.ITIMER_REAL, max(1e-6, deadline - (time.monotonic() - start)))
         _, status, usage = os.wait4(pid, 0)
+        waited = True
         now = time.monotonic()
     except BaseException:
-        try:
-            os.killpg(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        os.wait4(pid, 0)
+        if pid is not None:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if not waited:
+                try:
+                    os.wait4(pid, 0)
+                except ChildProcessError:
+                    pass
+            lab.end_group(pid)
         usage_file.unlink(missing_ok=True)
         raise
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous_handler)
+        if handler_set:
+            try:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+            finally:
+                signal.signal(signal.SIGALRM, previous_handler)
     # a shell may exit before a child handles SIGINT; keep the next run isolated.
     if signalled is not None:
         lab.end_group(pid, signalled + 5 - time.monotonic())
     result = dict(wall_seconds=now - start, user_seconds=usage.ru_utime, sys_seconds=usage.ru_stime,
                   maxrss_bytes=None, exit_code=os.waitstatus_to_exitcode(status), timeout=timed_out,
-                  interruption_sent=interrupted)
+                  interruption_sent=interrupted, cpu_affinity=effective_cpus,
+                  timeout_seconds=timeout, interrupt_after_seconds=interrupt_after)
     try:
         report = usage_file.read_text().splitlines()
         usage_file.unlink()
@@ -184,6 +227,47 @@ def repo_head():
     return "unavailable"
 
 
+def native_versions(packages=("nginx", "aria2", "wget", "curl", "git-annex", "git", "iproute2",
+                              "python3", "xfsprogs", "e2fsprogs", "unzip", "openssl", "time")):
+    try:
+        result = subprocess.run(["dpkg-query", "-W", "-f=${Package}\t${db:Status-Status}\t${Version}\n",
+                                 *packages], capture_output=True, text=True)
+    except OSError as error:
+        return [f"native package inventory unavailable: {error}"]
+    if result.returncode not in (0, 1):
+        return [f"native package inventory unavailable: {result.stderr.strip()}"]
+    installed = {}
+    for line in result.stdout.splitlines():
+        name, status, version = line.split("\t", 2)
+        if status == "installed":
+            installed[name] = version
+    return [f"{name}\t{installed.get(name, 'not installed')}" for name in packages]
+
+
+def python_packages():
+    try:
+        return subprocess.check_output(
+            [str(lab.VENV / "bin" / "python"), "-c",
+             "import importlib.metadata as m\n"
+             "print('\\n'.join(sorted(f'{d.name}=={d.version}' for d in m.distributions())))"],
+            env=lab.environment(), text=True).splitlines()
+    except FileNotFoundError:
+        return ["no python env"]
+    except (OSError, subprocess.CalledProcessError) as error:
+        return [f"python env unavailable: {error}"]
+
+
+def binary_identity(path):
+    path = Path(path).resolve(strict=True)
+    before = path.stat()
+    digest = fixtures.sha256(path)
+    after = path.stat()
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+        raise RuntimeError(f"measured executable changed while recording its identity: {path}")
+    return dict(path=str(path), sha256=digest, size=after.st_size)
+
+
 def metadata(args, adapters):
     cpu = next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                 if line.startswith("model name")), platform.machine())
@@ -198,17 +282,31 @@ def metadata(args, adapters):
                              for fs in args.fs},
                 tool_versions={name: tool.version() for name, tool in adapters.items()},
                 repo_head=repo_head(),
+                fetchloom_binary=binary_identity(args.fetchloom) if any(
+                    name == "fetchloom" or name.startswith("fetchloom+") for name in adapters) else None,
                 seed=args.seed, quick=args.quick, profiles=args.profiles, network_profiles=lab.PROFILES,
                 commands={}, orders=[], cases=[],
-                native_packages=subprocess.check_output(["dpkg-query", "-W", "nginx", "aria2", "wget", "curl",
-                                                         "git-annex", "git", "iproute2", "python3", "xfsprogs",
-                                                         "e2fsprogs", "unzip", "openssl", "time"], text=True).splitlines(),
+                native_packages=native_versions(),
                 lock_sha256=hashlib.sha256(Path(__file__).with_name("uv.lock").read_bytes()).hexdigest(),
-                installed_packages=subprocess.check_output(
-                    ["/opt/fl-bench/venv/bin/python", "-c",
-                     "import importlib.metadata as m\n"
-                     "print('\\n'.join(sorted(f'{d.name}=={d.version}' for d in m.distributions())))"],
-                    text=True).splitlines())
+                installed_packages=python_packages())
+
+
+def write_metadata(path, value):
+    pending = path.with_suffix(path.suffix + ".new")
+    try:
+        with pending.open("w") as output:
+            json.dump(value, output, indent=2, allow_nan=False)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        pending.replace(path)
+        folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 def append(path, row):
@@ -227,7 +325,7 @@ def exact_command(argv, workdir):
     return result
 
 
-def one_run(tool, case, workdir, out, number, warmup, timeout):
+def one_run(tool, case, workdir, out, number, warmup, timeout, *, cpus=None):
     row = dict(kind="lab", tool=tool.name, scenario=case["id"], profile=case["profile"],
                filesystem=workdir.parent.name, round=number, warmup=warmup, quick=case["quick"],
                count=case["count"], file_size=case["size"], status="failed")
@@ -241,9 +339,9 @@ def one_run(tool, case, workdir, out, number, warmup, timeout):
         row["command"] = exact_command(argv, workdir)
         row["command"]["cwd"] = str(tool.cwd(workdir))
         row["environment"] = {key: value for key, value in tool.env(workdir).items()
-                              if key in ("HOME", "XDG_CACHE_HOME", "FETCHLOOM_CACHE", "POOCH_CACHE",
-                                         "TMPDIR", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "DVC_NO_ANALYTICS",
-                                         "DVC_SITE_CACHE_DIR")}
+                              if key.startswith("FETCHLOOM_") or key in (
+                                  "HOME", "XDG_CACHE_HOME", "POOCH_CACHE", "TMPDIR", "REQUESTS_CA_BUNDLE",
+                                  "SSL_CERT_FILE", "DVC_NO_ANALYTICS", "DVC_SITE_CACHE_DIR", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL")}
         if cold:
             server_files = list(Path(case["server_dir"]).rglob("*"))
             server_files += list((lab.ROOT / "www" / "dvc" / case["key"]).rglob("*"))
@@ -253,12 +351,12 @@ def one_run(tool, case, workdir, out, number, warmup, timeout):
         before = settled_free_bytes(workdir)
         row["free_before_bytes"] = before
         if case["id"] == "s7":
-            first = measure(argv, tool.cwd(workdir), tool.env(workdir), log, timeout, interrupt_after=10)
+            first = measure(argv, tool.cwd(workdir), tool.env(workdir), log, timeout, interrupt_after=10, cpus=cpus)
             row["first_attempt"] = first
             argv = tool.command(case, workdir)
             row["resume_command"] = exact_command(argv, workdir)
             row["resume_command"]["cwd"] = str(tool.cwd(workdir))
-        row.update(measure(argv, tool.cwd(workdir), tool.env(workdir), log, timeout))
+        row.update(measure(argv, tool.cwd(workdir), tool.env(workdir), log, timeout, cpus=cpus))
         if case["id"] == "s7":
             row["user_seconds"] += first["user_seconds"]
             row["sys_seconds"] += first["sys_seconds"]
@@ -302,6 +400,13 @@ def case_rng(seed, fs, case):
     return random.Random(f"{seed}/{fs}/{case['profile']}/{case['id']}")
 
 
+def variant_choice(value):
+    try:
+        return tools.variant(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fetchloom", required=True, type=Path)
@@ -313,20 +418,25 @@ def main():
     parser.add_argument("--seed", type=int, default=1729)
     parser.add_argument("--out", type=Path, default=lab.ROOT / "results" / "lab")
     parser.add_argument("--only-tools", type=lambda x: csv_choices(x, tuple(t.name for t in tools.CLASSES)))
-    parser.add_argument("--timeout", type=float, default=1200)
+    parser.add_argument("--variant", action="append", default=[], type=variant_choice,
+                        help="label:FETCHLOOM_X=1,... runs fetchloom again with these settings, "
+                             "shuffled into the same rounds; repeatable")
+    parser.add_argument("--timeout", type=seconds_choice, default=1200)
+    parser.add_argument("--cpus", type=lab.cpu_choice, default=os.environ.get("FL_BENCH_CPUS", ""),
+                        help="CPU list inherited by measured commands and nginx; defaults to available CPUs")
     args = parser.parse_args()
     lab.require_root()
     if args.rounds is not None and args.rounds < 1 or args.timeout <= 0:
         parser.error("rounds and timeout must be positive")
     if not args.out.resolve().is_relative_to(lab.ROOT):
-        parser.error("write results under /srv/fl-bench; copy them out after measurement")
+        parser.error(f"write results under {lab.ROOT}; copy them out after measurement")
     if not (lab.ROOT / "owned.json").exists():
         parser.error("run lab.py setup first")
+    if len({label for label, _ in args.variant}) != len(args.variant):
+        parser.error("each variant needs its own label")
     lock = lab.exclusive()
     args.fetchloom = args.fetchloom.resolve()
-    adapters = tools.available(args.fetchloom)
-    if args.only_tools:
-        adapters = {name: adapters[name] for name in args.only_tools}
+    adapters = tools.available(args.fetchloom, args.variant, args.only_tools)
     cases = [case for case in fixtures.case_specs(args.profiles, args.scenarios, args.quick)
              if any(tool.supports(case) for tool in adapters.values())]
     if not cases:
@@ -337,7 +447,9 @@ def main():
     for fs in args.fs:
         if not os.path.ismount(lab.ROOT / "fs" / fs):
             parser.error(f"{fs} is not mounted")
+    server_cpus = lab.pin_server(args.cpus)
     meta = metadata(args, adapters)
+    meta.update(cpu_affinity=list(args.cpus), nginx_cpu_affinity=server_cpus)
     meta_path = args.out / "meta.json"
     estimate = 0
     for case in cases:
@@ -356,7 +468,7 @@ def main():
             preparation_errors = {}
             for name in eligible:
                 try:
-                    case = fixtures.prepare_native(case, args.fetchloom, [name])
+                    case = fixtures.prepare_native(case, args.fetchloom, [eligible[name].prepared_as])
                 except Exception as error:
                     preparation_errors[name] = f"native preparation failed: {error}"
             rounds = 1 if args.quick else args.rounds or ROUNDS[case["profile"]]
@@ -369,7 +481,7 @@ def main():
                 order = list(eligible)
                 rng.shuffle(order)
                 meta["orders"].append(dict(filesystem=fs, profile=case["profile"], scenario=case["id"], round=number, tools=order))
-                meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+                write_metadata(meta_path, meta)
                 for name in order:
                     workdir = lab.ROOT / "fs" / fs / "work"
                     if name in preparation_errors:
@@ -379,7 +491,7 @@ def main():
                                    error=preparation_errors[name])
                         append(args.out / "runs.jsonl", row)
                     else:
-                        row = one_run(eligible[name], case, workdir, args.out, number, number == 0, args.timeout)
+                        row = one_run(eligible[name], case, workdir, args.out, number, number == 0, args.timeout, cpus=args.cpus)
                     meta["commands"][f"{fs}/{case['profile']}/{case['id']}/{name}"] = row.get("command")
                     failed = row["status"] != "passed"
                     failures += failed
@@ -387,7 +499,7 @@ def main():
                     print(f"{fs}/{case['profile']}/{case['id']} round {number}/{rounds} {name}: {row['status']} {wall}", flush=True)
                     if workdir.exists():
                         shutil.rmtree(workdir)
-    meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+    write_metadata(meta_path, meta)
     print(f"recorded {failures} failed runs (including warmups); results: {args.out}")
     lock.close()
     return 1 if failures else 0

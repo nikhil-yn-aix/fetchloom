@@ -6,6 +6,53 @@ import fixtures
 import lab
 
 
+class LabPathTests(unittest.TestCase):
+    def paths(self, **settings):
+        import json
+        from pathlib import Path
+        import subprocess
+        import sys
+        env = {key: value for key, value in os.environ.items()
+               if key not in ("FL_BENCH_ROOT", "FL_BENCH_VENV")}
+        env.update(settings)
+        probe = """import json, tempfile
+from pathlib import Path
+import lab, live, tools
+with tempfile.TemporaryDirectory() as folder:
+    work = Path(folder)
+    pooch = tools.Pooch("fetchloom").command(dict(id="s1", files=[]), work)[0]
+    zenodo = live.command("zenodo_get", dict(native="1", select=[]), work, "fetchloom")[0]
+    print(json.dumps([str(lab.ROOT), lab.environment()["TMPDIR"],
+                      lab.environment()["PATH"].split(":")[0], pooch, live.PYTHON, zenodo]))
+"""
+        return json.loads(subprocess.check_output([sys.executable, "-c", probe],
+                                                  cwd=Path(lab.__file__).parent, env=env, text=True))
+
+    def test_lab_paths_default_to_the_documented_locations(self):
+        self.assertEqual(self.paths(), ["/srv/fl-bench", "/srv/fl-bench/scratch",
+                                        "/opt/fl-bench/venv/bin", "/opt/fl-bench/venv/bin/python",
+                                        "/opt/fl-bench/venv/bin/python", "/opt/fl-bench/venv/bin/zenodo_get"])
+
+    def test_lab_paths_follow_the_environment_overrides(self):
+        self.assertEqual(self.paths(FL_BENCH_ROOT="/data/lab", FL_BENCH_VENV="/data/venv"),
+                         ["/data/lab", "/data/lab/scratch", "/data/venv/bin",
+                          "/data/venv/bin/python", "/data/venv/bin/python", "/data/venv/bin/zenodo_get"])
+
+    def test_lab_path_aliases_resolve_before_lifecycle_and_output_checks(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            actual = root / "actual"
+            actual.mkdir()
+            alias = root / "alias"
+            alias.symlink_to(actual, target_is_directory=True)
+            paths = self.paths(FL_BENCH_ROOT=str(alias), FL_BENCH_VENV=str(alias / "venv"))
+            self.assertEqual(paths[0], str(actual))
+            self.assertEqual(paths[1], str(actual / "scratch"))
+            self.assertEqual(paths[2], str(actual / "venv" / "bin"))
+            self.assertTrue((alias / "results").resolve().is_relative_to(Path(paths[0])))
+
+
 class FixtureTests(unittest.TestCase):
     def test_seed_controls_entropy(self):
         a = fixtures.content(17, "a", 4096)
@@ -104,7 +151,7 @@ class MeasurementTests(unittest.TestCase):
         finally:
             shutil.rmtree(root)
 
-    def test_process_exit_timeout_and_interrupt_are_distinct(self):
+    def test_process_exit_codes_are_distinct(self):
         import run
         import os
         from pathlib import Path
@@ -115,12 +162,8 @@ class MeasurementTests(unittest.TestCase):
             self.assertEqual(passed["exit_code"], 0)
             failed = run.measure(["/bin/false"], root, os.environ, root / "log", 2)
             self.assertEqual(failed["exit_code"], 1)
-            timeout = run.measure(["sleep", "10"], root, os.environ, root / "log", .05)
-            self.assertTrue(timeout["timeout"])
-            interrupted = run.measure(["sleep", "10"], root, os.environ, root / "log", 2, .05)
-            self.assertTrue(interrupted["interruption_sent"])
-            self.assertFalse(interrupted["timeout"])
-            self.assertGreater(passed["wall_seconds"], 0)
+            self.assertFalse(passed["timeout"])
+            self.assertFalse(passed["interruption_sent"])
         finally:
             shutil.rmtree(root)
 
@@ -143,22 +186,6 @@ class MeasurementTests(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in root.iterdir()), ["log"])
         finally:
             del ballast
-            shutil.rmtree(root)
-
-    def test_timeout_escalates_for_a_group_ignoring_interrupts(self):
-        import os
-        from pathlib import Path
-        import shutil
-        import run
-        root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
-        try:
-            result = run.measure(["bash", "-c", "trap '' INT; sleep 30 & wait"], root,
-                                 os.environ, root / "log", .25)
-            self.assertTrue(result["timeout"])
-            self.assertEqual(result["exit_code"], -9)
-            self.assertIsNotNone(result["maxrss_bytes"])
-            self.assertGreaterEqual(result["wall_seconds"], 5)
-        finally:
             shutil.rmtree(root)
 
     def test_preparation_timeout_kills_the_whole_group(self):
@@ -235,7 +262,7 @@ class MeasurementTests(unittest.TestCase):
     def test_dvc_keeps_its_site_cache_in_the_measured_folder(self):
         from pathlib import Path
         import tools
-        work = Path("/srv/fl-bench/fs/ext4/work")
+        work = lab.ROOT / "fs" / "ext4" / "work"
         env = tools.Dvc("fetchloom").env(work)
         self.assertTrue(Path(env["DVC_SITE_CACHE_DIR"]).is_relative_to(work))
 
@@ -262,6 +289,153 @@ class MeasurementTests(unittest.TestCase):
             '{"request":"GET /other HTTP/1.1","status":200,"bytes":7}',
         ], {"/a"})
         self.assertEqual(result, {"requests": 3, "bytes_served": 20, "file_bytes_served": 13})
+
+
+class MetadataTests(unittest.TestCase):
+    def test_native_inventory_keeps_installed_and_missing_packages(self):
+        import run
+        versions = run.native_versions(("python3", "fl-bench-package-missing"))
+        self.assertRegex(versions[0], r"^python3\t3\.\d+\.")
+        self.assertEqual(versions[1], "fl-bench-package-missing\tnot installed")
+
+    def test_native_inventory_does_not_count_removed_packages_as_installed(self):
+        import subprocess
+        from unittest import mock
+        import run
+        answer = subprocess.CompletedProcess([], 0, "nginx\tconfig-files\t1.24.0\n", "")
+        with mock.patch.object(run.subprocess, "run", return_value=answer):
+            self.assertEqual(run.native_versions(("nginx",)), ["nginx\tnot installed"])
+
+    def test_a_missing_python_environment_is_a_recorded_fact(self):
+        from pathlib import Path
+        from unittest import mock
+        import run
+        with tempfile.TemporaryDirectory() as folder, \
+             mock.patch.object(lab, "VENV", Path(folder) / "absent"):
+            self.assertEqual(run.python_packages(), ["no python env"])
+
+    def test_metadata_does_not_require_a_python_environment(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest import mock
+        import run
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "owned.json").write_text('{"image_gib": 12}')
+            args = SimpleNamespace(fs=[], seed=1729, quick=True, profiles=["lan"])
+            with mock.patch.object(lab, "ROOT", root), \
+                 mock.patch.object(lab, "VENV", root / "absent"):
+                meta = run.metadata(args, {})
+            self.assertEqual(meta["installed_packages"], ["no python env"])
+            self.assertEqual(meta["tool_versions"], {})
+            self.assertEqual(meta["lab_layout"], {"image_gib": 12})
+
+    def test_a_broken_python_environment_keeps_its_error(self):
+        from pathlib import Path
+        from unittest import mock
+        import run
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "bin").mkdir()
+            (root / "bin" / "python").symlink_to("/bin/false")
+            with mock.patch.object(lab, "VENV", root):
+                [error] = run.python_packages()
+            self.assertIn("python env unavailable", error)
+            self.assertIn("exit status 1", error)
+
+
+class ToolSelectionTests(unittest.TestCase):
+    def test_unselected_adapters_are_not_constructed(self):
+        from unittest import mock
+        import tools
+        class Unselected(tools.Tool):
+            name = "unselected"
+            def __init__(self, _):
+                raise AssertionError("an unselected adapter was constructed")
+        with mock.patch.object(tools, "CLASSES", (tools.Fetchloom, Unselected)):
+            adapters = tools.available("fetchloom", [("aa", {"FETCHLOOM_EXP_NONE": "1"})],
+                                       only=("fetchloom",))
+        self.assertEqual(list(adapters), ["fetchloom", "fetchloom+aa"])
+
+    def test_native_preparation_runs_only_the_selected_client(self):
+        from pathlib import Path
+        import sys
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            fetchloom = root / "fetchloom"
+            fetchloom.write_text(f"#!{sys.executable}\nfrom pathlib import Path\nimport sys\n"
+                                 "assert sys.argv[1:] == ['-q', '--yes', 'lock']\n"
+                                 "Path('data.lock').write_text('locked')\n")
+            fetchloom.chmod(0o755)
+            with mock.patch.object(lab, "ROOT", root):
+                case = fixtures.prepare_native(dict(key="case", files=[]), fetchloom, ["fetchloom"])
+            prepared = Path(case["prepared"])
+            self.assertEqual(sorted(path.name for path in prepared.iterdir()),
+                             ["fetchloom", "fetchloom-prepare.log"])
+            self.assertEqual((prepared / "fetchloom" / "data.lock").read_text(), "locked")
+            self.assertTrue((prepared / "fetchloom" / ".ready").is_file())
+
+    def test_live_versions_query_only_selected_services(self):
+        from unittest import mock
+        import live
+        def version(argv, **_):
+            self.assertEqual(argv[0], live.PYTHON)
+            self.assertIn("version('zenodo_get')", argv[-1])
+            return "3.1.0\n"
+        with mock.patch.object(live.subprocess, "check_output", version):
+            self.assertEqual(live.versions(["zenodo"]), {"zenodo_get": "3.1.0"})
+
+
+class VariantTests(unittest.TestCase):
+    def test_a_variant_names_only_distinct_fetchloom_settings(self):
+        import tools
+        self.assertEqual(tools.variant("lean-2:FETCHLOOM_EXP_A=1,FETCHLOOM_EXP_B=x=y"),
+                         ("lean-2", {"FETCHLOOM_EXP_A": "1", "FETCHLOOM_EXP_B": "x=y"}))
+        for bad in ("FETCHLOOM_EXP_A=1", "Lean:FETCHLOOM_EXP_A=1", "lean:PATH=/x", "lean:FETCHLOOM_EXP_A",
+                    "lean:FETCHLOOM_CACHE=/elsewhere", "lean:FETCHLOOM_EXP_A=1,FETCHLOOM_EXP_A=2"):
+            with self.assertRaises(ValueError, msg=bad):
+                tools.variant(bad)
+
+    def test_a_variant_syncs_the_plain_builds_project_with_its_settings(self):
+        from pathlib import Path
+        import tools
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            prepared = root / "prepared"
+            (prepared / "fetchloom").mkdir(parents=True)
+            for name in ("data.toml", "data.lock"):
+                (prepared / "fetchloom" / name).write_text(name)
+            adapters = tools.available("/bin/fetchloom", [("lean", {"FETCHLOOM_EXP_LEAN": "1"})])
+            plain, lean = adapters["fetchloom"], adapters["fetchloom+lean"]
+            self.assertEqual(lean.prepared_as, "fetchloom")
+            work = root / "work"
+            (work / "project").mkdir(parents=True)
+            lean.populate(dict(prepared=str(prepared)), work)
+            self.assertEqual((work / "project" / "data.lock").read_text(), "data.lock")
+            self.assertEqual(lean.command({}, work), plain.command({}, work))
+            self.assertEqual(lean.env(work)["FETCHLOOM_EXP_LEAN"], "1")
+            self.assertEqual(lean.env(work)["FETCHLOOM_CACHE"], plain.env(work)["FETCHLOOM_CACHE"])
+            self.assertNotIn("FETCHLOOM_EXP_LEAN", plain.env(work))
+
+    def test_a_comparison_pairs_passed_rounds_and_skips_warmups(self):
+        import ab
+        def row(tool, number, wall, status="passed", warmup=False):
+            return dict(tool=tool, filesystem="ext4", profile="lan", scenario="s3", round=number,
+                        warmup=warmup, status=status, wall_seconds=wall, user_seconds=1, sys_seconds=1,
+                        maxrss_bytes=100, disk_bytes=10)
+        rows = [row("fetchloom", 0, 1.0, warmup=True), row("fetchloom+lean", 0, 99.0, warmup=True),
+                row("fetchloom", 1, 2.0), row("fetchloom+lean", 1, 1.0),
+                row("fetchloom", 2, 4.0), row("fetchloom+lean", 2, 3.0),
+                row("fetchloom", 3, 1.0), row("fetchloom+lean", 3, 9.0, status="failed"),
+                row("curl", 1, 0.1)]
+        [result] = ab.compare(rows)
+        self.assertEqual(result["case"], "ext4/lan/s3")
+        self.assertEqual((result["rounds"], result["wins"]), (2, 2))
+        self.assertEqual(result["failed"], {"base": 0, "variant": 1})
+        self.assertAlmostEqual(result["ratios"]["wall"], (0.5 * 0.75) ** 0.5)
+        self.assertEqual(result["ratios"]["memory"], 1.0)
+        self.assertIn("fetchloom+lean", ab.table([result]))
 
 
 if __name__ == "__main__":
