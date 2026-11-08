@@ -63,7 +63,7 @@ unwanted tracked files are removed only if unchanged. an edited unwanted file le
 
 new placements try reflink, hardlink, then copy, except read-only placements on windows try hardlinks first to reuse an already scanned file. a reflink shares disk blocks until either file is written; a hardlink is another name for the same file. writable placement skips hardlinks. default placements are read-only; synced folders detected as onedrive, dropbox or icloud also skip hardlinks but may use reflinks. on macos a reflink is an apfs clone made with `fclonefileat`; hfs+ and other disks without clones fall back to hardlinks or copies.
 
-`Placer` remembers refused methods. its capability probes use the opened root. the first file runs alone to learn capabilities; later work spreads across folders on bounded worker groups. `place_all` rebuilds `Order` paths per file instead of retaining full paths for the entire batch. results retain only the metadata selected by the caller, normally `Look`. owned worker partitions allocate for their own items rather than retaining unused capacity from the remaining batch.
+`Placer` remembers refused methods. its capability probes use the opened root. each mutation resolves its parent through that root rather than canonicalizing its full path; parent handles are not cached between mutations. the first file runs alone to learn capabilities; later work spreads across folders on bounded worker groups. `place_all` rebuilds `Order` paths per file instead of retaining full paths for the entire batch. results retain only the metadata selected by the caller, normally `Look`. owned worker partitions allocate for their own items rather than retaining unused capacity from the remaining batch.
 
 the non-linux pipelined copy uses the same fallible thread helper: a refused reader copies on the caller instead of waiting on a queue with no consumer. small reads are bounded too, even if a cached file grows after its size check. both borrowed and owned placement jobs keep their input when a worker cannot start. the shared [thread helper](primitives.md#worker-budgets) runs refused work on the caller, preserving result order.
 
@@ -73,7 +73,7 @@ copy input opens through `read_unfollowed`. a copy, and on linux and windows a r
 
 sync calls `Placer::flush_copies` after placement and before `Project::write_state`, even when some placements failed. a flush failure stops the state write: state must not vouch for copied payloads that have not reached disk.
 
-on linux 5.8 and later, `batches_copies` opens the destination root before the first copy so one `syncfs` flushes the filesystem and reports write-back failures. copies on that filesystem then skip their own flush; a parent on a nested mount still flushes its own copy. `place_all` keeps such copies under their hidden names, flushes once, and only then names them, reading each one's `Look` right after, as the cache names a batch of downloads only after its flush; a crash before the flush leaves hidden copies, never a name over bytes that may not have reached the disk, and a failed flush names none. `get` places through `place_all` too, after it has checked every target, its parent folders and any required cached object before clearing any existing file, so its copies take their names only after the same flush. `place` names each copy at once and leaves the flush to `flush_copies`. when batching is unavailable, including other platforms, each copy calls `sync_all` before publication. on macos, rust's `sync_all` asks the drive itself to flush with `F_FULLFSYNC`, not only the operating system. this ordering is explicit at the sync call site; callers using `Placer` directly must account for its batch flush.
+on linux 5.8 and later, `batches_copies` opens the destination root before the first copy so one `syncfs` flushes the filesystem and reports write-back failures. copies on that filesystem then skip their own flush; a parent on a nested mount still flushes its own copy. `place_all` keeps such copies under their hidden names, flushes once, and only then names them, reading each one's `Look` right after, as the cache names a batch of downloads only after its flush; a crash before the flush leaves hidden copies, never a name over bytes that may not have reached the disk, and a failed flush names none. `get` places through `place_all` too, after it has checked every target, its parent folders and any required cached object before clearing any existing file, so its copies take their names only after the same flush. `place` names each copy at once and leaves the flush to `flush_copies`. when batching is unavailable, each copy calls `sync_all` before publication. macos batches copies with plain `fsync` per file followed by one `F_FULLFSYNC` before naming them. windows flushes each file through its original handle. this ordering is explicit at the sync call site; callers using `Placer` directly must account for its batch flush.
 
 ### cancellation
 
@@ -112,27 +112,15 @@ placement-order tests pause at the first metadata observation before later names
 
 [sync loop](sync-loop.md), [cache](cache.md), [archives](archives.md), [filesystem CI](../engineering/ci.md), [copy measurements](../performance/measurements.md#storage-and-memory).
 
-## folder-aware worker experiment
+## folder-aware workers
 
-`FETCHLOOM_EXP_PLACE_DIR_THREADS=1` limits namespace mutations to four workers per parent folder. other folders can use the remaining command budget. both staging and publication take the same parent permit; an explicit `FETCHLOOM_THREADS` limit still wins. unset or zero keeps the original eight-worker scheduling and makes no filesystem probe.
+namespace mutations use at most four workers per parent folder. other folders can use the remaining command budget. both staging and publication take the same parent permit; an explicit `FETCHLOOM_THREADS` limit still wins. readonly metadata scans use the shared worker ceiling without taking mutation permits.
 
-the enabled policy checks the opened root's filesystem once per placer. exfat and fat serialize namespace changes across folders, so they use one worker for the whole placement. linux reads `fstatfs` magic values; macos reads its filesystem name. windows uses the safe `sysinfo` disk-only API, without storage/IO refreshes, and matches the longest canonical mount path. unknown or failed probes keep the per-parent policy. the native drivers must be measured independently; a linux loop image does not establish a windows or macos speedup.
+the placer checks the opened root's filesystem once. exfat and fat serialize namespace changes across folders, so they use one worker for the whole placement. linux reads `fstatfs` magic values; macos reads its filesystem name. windows uses the safe `sysinfo` disk-only API, without storage/IO refreshes, and matches the longest canonical mount path. unknown or failed probes keep the per-parent limit. an empty placement does not consume the probe before its root exists.
 
-the saved 10,000-file single-folder grid uses 1.005 cpu s at four ext4 workers versus 1.890 at eight, with similar wall time; multiple folders still use eight workers. the private linux exfat follow-up uses 1,000 distinct 4 KiB files to keep each run short: eight workers take 6.667 cpu s and 1.071 wall s; the enabled serial policy takes 1.022 cpu s and 1.067 wall s. this is a CPU reduction, not evidence of a wall-time win. raw captures and setup are in the group c exfat proof bundle.
+## macos copy durability
 
-## small-copy experiment
-
-on linux, `FETCHLOOM_EXP_PLACE_SMALL_COPY_BYTES` sets a maximum file size for buffered copies after this placer has successfully made a reflink. zero or an unset value preserves the method order. an initial unsupported reflink still falls back to hardlinks. later small files use independent bytes, not hardlinks, and keep hidden staging, read-only mode and flush-before-publication. buffered reads and writes deliberately avoid `copy_file_range`, which can clone extents on xfs; interrupted reads retry, and cancellation is checked between blocks. the comparison uses `4096`, not a new default.
-
-## parent-handle experiment
-
-`FETCHLOOM_EXP_PLACE_PARENT_FD=1` retains up to 128 verified parent handles on unix. both settings use the same anchored resolver; enabling reuse skips repeated parent opens and identity reads during placement. removal and pruning still reopen parents without following links, and eviction bounds the open-handle budget. queued copies retain the root and parent identity, not a handle per copy. windows already holds directory handles to prevent replacement and does not use this unix cache.
-
-the per-file `canonicalize` call is absent in both settings: containment removed its repeated `readlink` walk. cached handles continue to refer to the original directory if another process renames it; they never follow the replacement link.
-
-## macos copy flush experiment
-
-`FETCHLOOM_EXP_PLACE_MAC_BATCH=1` seals each copy with plain `fsync`, retains one original writer handle for the batch, then issues one `F_FULLFSYNC` before publishing any copy. a filesystem that rejects full-drive flushing keeps the per-file `fsync` guarantee, as cache batches do. a flush error publishes none of the waiting copies. nested filesystems keep per-file full flushing. apfs clones never enter this copy path and need no payload flush. unset or zero retains `sync_all` per copy. native wall-time measurement is still required; xcheck only checks the platform code.
+macos seals each copy with plain `fsync`, retains one original writer handle for the batch, then issues one `F_FULLFSYNC` before publishing any copy. a filesystem that rejects full-drive flushing keeps the per-file `fsync` guarantee, as cache batches do. a flush error publishes none of the waiting copies. nested filesystems keep per-file full flushing. apfs clones never enter this copy path and need no payload flush. [native checks](../performance/native-checks.md) cover flush calls and cross-volume copy verification; cross-compilation alone does not establish native behavior.
 
 ## windows copy durability
 

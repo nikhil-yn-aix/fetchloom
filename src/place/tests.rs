@@ -250,7 +250,6 @@ fn a_copy_goes_only_into_the_file_that_claimed_the_name() {
         false,
         Threads::default(),
         &Stop::default(),
-        false,
     )
     .unwrap();
 
@@ -277,14 +276,7 @@ fn a_writable_copy_needs_no_permission_change() {
         .open(&destination)
         .unwrap();
 
-    let result = fill(
-        &object,
-        &output,
-        true,
-        Threads::default(),
-        &Stop::default(),
-        false,
-    );
+    let result = fill(&object, &output, true, Threads::default(), &Stop::default());
 
     assert!(
         result.is_ok(),
@@ -299,7 +291,6 @@ fn a_writable_copy_needs_no_permission_change() {
             false,
             Threads::default(),
             &Stop::default(),
-            false,
         ),
         &destination,
     );
@@ -646,6 +637,14 @@ fn staged_copies(folder: &Path, object: &Path) -> (Vec<PathBuf>, Vec<(usize, Sta
     (destinations, staged)
 }
 
+fn publication_work(destinations: &[PathBuf]) -> schedule::Work {
+    let mut folders = schedule::Folders::new(destinations.len());
+    for (index, destination) in destinations.iter().enumerate() {
+        folders.record(index, destination);
+    }
+    folders.finish(false)
+}
+
 #[test]
 fn batched_copies_are_named_only_after_the_flush() {
     let (folder, object) = cache(true);
@@ -661,7 +660,7 @@ fn batched_copies_are_named_only_after_the_flush() {
         Threads::default(),
         &|metadata: &Metadata| metadata.len(),
         &Stop::default(),
-        None,
+        &publication_work(&destinations),
     );
 
     assert_eq!(
@@ -689,7 +688,7 @@ fn a_failed_flush_names_no_batched_copy() {
         Threads::default(),
         &|_: &Metadata| (),
         &Stop::default(),
-        None,
+        &publication_work(&destinations),
     );
 
     assert_eq!(results.len(), 3);
@@ -1235,7 +1234,7 @@ fn a_stopped_copy_batch_publishes_nothing_and_drops_staging() {
         Threads::default(),
         &|_: &Metadata| (),
         &stop,
-        None,
+        &publication_work(&destinations),
     );
     assert!(results.iter().all(|(_, result)| result.is_err()));
     assert!(destinations.iter().all(|path| !path.exists()));
@@ -1253,7 +1252,7 @@ fn a_stop_during_copy_publication_keeps_only_completed_files() {
         Threads::default(),
         &|_: &Metadata| stop.ask(),
         &stop,
-        None,
+        &publication_work(&destinations),
     );
     assert_eq!(
         results.iter().filter(|(_, result)| result.is_ok()).count(),
@@ -1276,24 +1275,21 @@ fn a_parent_component_cannot_escape_the_placement_root() {
 
 #[cfg(unix)]
 fn swapped_parent(first: Method) {
-    for value in ["0", "1"] {
-        let (folder, object) = cache(true);
-        let root = folder.path().join("data");
-        let parent = root.join("set");
-        let outside = folder.path().join("outside");
-        fs::create_dir(&outside).unwrap();
-        let destination = parent.join("file.csv");
-        let mut placer = Placer::starting_at(root.clone(), first, None)
-            .with_experiments(Experiments::default().with("PLACE_PARENT_FD", value));
-        placer.check_folders(&destination, true).unwrap();
-        fs::rename(&parent, root.join("saved")).unwrap();
-        std::os::unix::fs::symlink(&outside, &parent).unwrap();
-        let _ = placer.place(&object, &destination, false);
-        assert!(
-            !outside.join("file.csv").exists(),
-            "{first:?} followed a swapped parent"
-        );
-    }
+    let (folder, object) = cache(true);
+    let root = folder.path().join("data");
+    let parent = root.join("set");
+    let outside = folder.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let destination = parent.join("file.csv");
+    let mut placer = Placer::starting_at(root.clone(), first, None);
+    placer.check_folders(&destination, true).unwrap();
+    fs::rename(&parent, root.join("saved")).unwrap();
+    std::os::unix::fs::symlink(&outside, &parent).unwrap();
+    let _ = placer.place(&object, &destination, false);
+    assert!(
+        !outside.join("file.csv").exists(),
+        "{first:?} followed a swapped parent"
+    );
 }
 
 #[cfg(unix)]
@@ -1340,34 +1336,40 @@ fn undo_on_error<T>(result: io::Result<T>, destination: &Path) -> io::Result<T> 
 }
 
 #[test]
-fn folder_thread_experiment_keeps_results_and_probes_only_when_enabled() {
-    for value in ["0", "1"] {
-        let (folder, object) = cache(true);
-        let root = folder.path().join("data");
-        let mut placer = Placer::starting_at(root.clone(), Method::Copy, None)
-            .with_experiments(Experiments::default().with("PLACE_DIR_THREADS", value));
-        for batch in 0..2 {
-            let results = placer.place_all(
-                256,
-                |index| Order {
-                    object: object.clone(),
-                    destination: root.join(format!("{}/{batch}-{index}", index % 3)),
-                    writable: true,
-                },
-                Metadata::len,
+fn folder_aware_placement_preserves_results_and_probes_its_filesystem() {
+    let (folder, object) = cache(true);
+    let root = folder.path().join("data");
+    let mut placer = Placer::starting_at(root.clone(), Method::Copy, None);
+    assert!(placer.serial.get().is_none());
+    for batch in 0..2 {
+        let results = placer.place_all(
+            256,
+            |index| Order {
+                object: object.clone(),
+                destination: root.join(format!("{}/{batch}-{index}", index % 3)),
+                writable: true,
+            },
+            Metadata::len,
+        );
+        assert_eq!(results.len(), 256);
+        for (index, result) in results.into_iter().enumerate() {
+            assert_eq!(result.unwrap(), (Method::Copy, CONTENTS.len() as u64));
+            assert_eq!(
+                fs::read_to_string(root.join(format!("{}/{batch}-{index}", index % 3))).unwrap(),
+                CONTENTS
             );
-            assert_eq!(results.len(), 256);
-            for (index, result) in results.into_iter().enumerate() {
-                assert_eq!(result.unwrap(), (Method::Copy, CONTENTS.len() as u64));
-                assert_eq!(
-                    fs::read_to_string(root.join(format!("{}/{batch}-{index}", index % 3)))
-                        .unwrap(),
-                    CONTENTS
-                );
-            }
         }
-        assert_eq!(placer.serial.get().is_some(), value == "1");
+        assert!(placer.serial.get().is_some());
     }
+}
+
+#[test]
+fn an_empty_placement_does_not_latch_a_failed_filesystem_probe() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut placer = Placer::new(&folder.path().join("missing"));
+    let results = placer.place_all(0, |_| panic!("no order"), |_| ());
+    assert_eq!(results.len(), 0);
+    assert!(placer.serial.get().is_none());
 }
 
 #[test]
@@ -1384,108 +1386,6 @@ fn owned_partitions_do_not_retain_old_tail_capacity() {
         runs.into_iter().flatten().collect::<Vec<_>>(),
         (0..count).collect::<Vec<_>>()
     );
-}
-
-#[test]
-fn small_copy_experiment_preserves_bytes_and_isolation() {
-    for value in ["0", "4096"] {
-        let (folder, object) = cache(true);
-        let root = folder.path().join("data");
-        let exp = Experiments::default().with("PLACE_SMALL_COPY_BYTES", value);
-        let mut placer =
-            Placer::starting_at(root.clone(), Method::Reflink, None).with_experiments(exp);
-        placer.cloned.store(true, Ordering::Relaxed);
-        let results = placer.place_all(
-            2,
-            |index| Order {
-                object: object.clone(),
-                destination: root.join(format!("{index}.csv")),
-                writable: false,
-            },
-            Metadata::len,
-        );
-        for result in results {
-            let (method, length) = result.unwrap();
-            assert_eq!(length, CONTENTS.len() as u64);
-            if value != "0" && cfg!(target_os = "linux") {
-                assert_eq!(method, Method::Copy);
-            }
-        }
-        for name in ["0.csv", "1.csv"] {
-            assert_eq!(fs::read_to_string(root.join(name)).unwrap(), CONTENTS);
-            assert!(is_read_only(&root.join(name)));
-        }
-        if value != "0" && cfg!(target_os = "linux") {
-            let destination = root.join("0.csv");
-            let file = File::open(&destination).unwrap();
-            file.set_permissions(writable_as(file.metadata().unwrap().permissions(), true))
-                .unwrap();
-            fs::write(&destination, b"edited").unwrap();
-            assert_eq!(fs::read_to_string(&object).unwrap(), CONTENTS);
-            assert_eq!(fs::read_to_string(root.join("1.csv")).unwrap(), CONTENTS);
-            assert!(is_read_only(&object));
-        }
-        assert_eq!(placed_names(&root), ["0.csv", "1.csv"]);
-    }
-}
-
-#[test]
-fn small_copy_experiment_waits_for_a_successful_clone() {
-    let (folder, object) = cache(true);
-    let root = folder.path().join("data");
-    let mut baseline = Placer::starting_at(root.clone(), Method::Reflink, None);
-    let expected = baseline
-        .place(&object, &root.join("baseline"), false)
-        .unwrap();
-    let mut placer = Placer::starting_at(root.clone(), Method::Reflink, None)
-        .with_experiments(Experiments::default().with("PLACE_SMALL_COPY_BYTES", "4096"));
-    let method = placer
-        .place(&object, &root.join("candidate"), false)
-        .unwrap();
-    assert_eq!(method, expected);
-}
-
-#[test]
-fn a_buffered_copy_retries_interrupted_reads() {
-    struct Input {
-        interrupted: bool,
-        bytes: io::Cursor<&'static [u8]>,
-    }
-    impl Read for Input {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            if !self.interrupted {
-                self.interrupted = true;
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            self.bytes.read(buffer)
-        }
-    }
-    let input = Input {
-        interrupted: false,
-        bytes: io::Cursor::new(b"complete"),
-    };
-    let mut output = Vec::new();
-    copy_buffered(input, &mut output, &Stop::default()).unwrap();
-    assert_eq!(output, b"complete");
-}
-
-#[test]
-fn parent_handle_experiment_preserves_placement_and_removal() {
-    for value in ["0", "1"] {
-        let (folder, object) = cache(true);
-        let root = folder.path().join("data");
-        let mut placer = Placer::new(&root)
-            .with_experiments(Experiments::default().with("PLACE_PARENT_FD", value));
-        for name in ["set/a", "set/b"] {
-            let path = root.join(name);
-            let method = placer.place(&object, &path, false).unwrap();
-            assert_eq!(fs::read_to_string(&path).unwrap(), CONTENTS);
-            placer.remove(&path, false, Some(method)).unwrap();
-            assert!(!path.exists());
-        }
-        #[cfg(unix)]
-        assert_eq!(placer.parents.cached() != 0, value == "1");
-    }
 }
 
 #[test]
@@ -1510,29 +1410,25 @@ fn a_chosen_root_may_contain_parent_components() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_copy_batches_finish_flushing_before_they_return() {
-    for value in ["0", "1"] {
-        let (folder, object) = cache(true);
-        let root = folder.path().join("data");
-        let mut placer = Placer::starting_at(root.clone(), Method::Copy, None)
-            .with_experiments(Experiments::default().with("PLACE_MAC_BATCH", value));
-        assert_eq!(placer.batches_copies(), value == "1");
-        let results = placer.place_all(
-            3,
-            |index| Order {
-                object: object.clone(),
-                destination: root.join(format!("{index}")),
-                writable: false,
-            },
-            Metadata::len,
-        );
-        assert!(
-            results
-                .into_iter()
-                .all(|result| result.unwrap() == (Method::Copy, CONTENTS.len() as u64))
-        );
-        assert!(placer.copy_flush.lock().unwrap().is_none());
-        assert_eq!(placed_names(&root), ["0", "1", "2"]);
-    }
+    let (folder, object) = cache(true);
+    let root = folder.path().join("data");
+    let mut placer = Placer::starting_at(root.clone(), Method::Copy, None);
+    let results = placer.place_all(
+        3,
+        |index| Order {
+            object: object.clone(),
+            destination: root.join(format!("{index}")),
+            writable: false,
+        },
+        Metadata::len,
+    );
+    assert!(
+        results
+            .into_iter()
+            .all(|result| result.unwrap() == (Method::Copy, CONTENTS.len() as u64))
+    );
+    assert!(placer.copy_flush.lock().unwrap().is_none());
+    assert_eq!(placed_names(&root), ["0", "1", "2"]);
 }
 
 #[test]
