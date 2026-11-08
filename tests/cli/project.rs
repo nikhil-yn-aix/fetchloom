@@ -1706,3 +1706,109 @@ fn path_and_status_refuse_case_collisions_before_reporting_locations() -> Result
     assert_eq!(server.requests().len(), 1);
     Ok(())
 }
+
+/// a data folder that links elsewhere is refused. `data_dir` cannot lead out of the project, so
+/// the help says what works: a real folder there, or the whole project on the other disk.
+#[cfg(unix)]
+#[test]
+fn a_linked_data_folder_is_refused_with_advice_that_works() -> Result {
+    let sandbox = Sandbox::new()?;
+    let elsewhere = sandbox.folder("elsewhere")?;
+    std::os::unix::fs::symlink(&elsewhere, sandbox.work().join("data"))?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let output = sandbox.run(&["--json", "add", &server.url])?;
+    assert_eq!(output.status.code(), Some(50), "{}", text(&output.stdout)?);
+    let document = json(&output)?;
+    let help = document["errors"][0]["help"].as_str().unwrap_or_default();
+    assert!(!help.contains("set data_dir"), "{help}");
+    assert!(help.contains("move the whole project folder"), "{help}");
+    assert_eq!(fs::read_dir(&elsewhere)?.count(), 0);
+    Ok(())
+}
+
+/// a name given with `--as` is refused for its real reason, with the limit it breaks, and the
+/// suggested name keeps the letters it can and is one the next run accepts.
+#[test]
+fn a_refused_name_says_why_and_suggests_one_that_works() -> Result {
+    let sandbox = Sandbox::new()?;
+    let long = "x".repeat(300);
+    let short = "x".repeat(40);
+    for (asked, reason, suggested) in [
+        (
+            long.as_str(),
+            "it has 300 characters, and the most is 64",
+            short.as_str(),
+        ),
+        ("ïris-数据", "it holds ï, 数 and 据", "iris"),
+        ("CON", "it holds capital letters", "con-data"),
+        ("my iris", "it holds a space", "my-iris"),
+    ] {
+        let output = sandbox.run(&[
+            "--json",
+            "add",
+            "https://example.org/iris.csv",
+            "--as",
+            asked,
+        ])?;
+        assert_eq!(output.status.code(), Some(2), "{asked}");
+        let document = json(&output)?;
+        let error = &document["errors"][0];
+        let message = error["message"].as_str().unwrap_or_default();
+        let help = error["help"].as_str().unwrap_or_default();
+        assert_eq!(error["details"], serde_json::json!([reason]), "{asked}");
+        assert!(
+            help.ends_with(&format!("--as {suggested}")),
+            "{asked}: {help}"
+        );
+        assert!(message.len() < 120, "{asked}: {message}");
+        let retried = sandbox.run(&[
+            "--json",
+            "add",
+            "--dry-run",
+            "--offline",
+            "https://example.org/iris.csv",
+            "--as",
+            suggested,
+        ])?;
+        let kind = json(&retried)?["errors"][0]["kind"].clone();
+        assert_ne!(kind, "usage", "{suggested} is refused too");
+    }
+    assert!(!sandbox.work().join("data.toml").exists());
+    Ok(())
+}
+
+/// the owner record only tells a waiting command who holds the project, so a sync that cannot
+/// write it, as on a full disk, still runs under the project lock. a folder this test cannot
+/// write stands in for the full disk.
+#[cfg(unix)]
+#[test]
+fn a_sync_that_cannot_write_the_owner_record_still_works() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let own = sandbox.work().join(".fetchloom");
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o555))?;
+    // a user who may write anywhere, such as root, cannot show this
+    if fs::write(own.join("probe"), b"").is_ok() {
+        fs::remove_file(own.join("probe"))?;
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o755))?;
+        return Ok(());
+    }
+    let output = sandbox.run(&["sync"]);
+    let blocked = sandbox.run(&["--json", "sync"]);
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o755))?;
+    let (output, blocked) = (output?, blocked?);
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("nothing to do"), "{stderr}");
+    assert_eq!(blocked.status.code(), Some(0), "{}", text(&blocked.stdout)?);
+    let left: Vec<String> = fs::read_dir(&own)?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<std::io::Result<_>>()?;
+    assert!(
+        !left.iter().any(|name| name.starts_with("owner")),
+        "{left:?}"
+    );
+    Ok(())
+}

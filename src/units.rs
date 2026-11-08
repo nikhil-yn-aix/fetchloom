@@ -27,6 +27,29 @@ pub(crate) fn rate(bytes: u64, elapsed: Duration) -> String {
     size(per_second) + "/s"
 }
 
+/// what downloads brought, from each file's size and the bytes this run moved for it:
+/// `79.6 MiB in 3.2 s · 17.7 MiB/s · 23.0 MiB from an earlier run`. the rate counts only the
+/// bytes moved, so a resumed file does not look faster than the link.
+pub(crate) fn downloaded(files: impl IntoIterator<Item = (u64, u64)>, elapsed: Duration) -> String {
+    let (mut total, mut moved, mut earlier) = (0_u64, 0_u64, 0_u64);
+    for (file, moved_for_it) in files {
+        total = total.saturating_add(file);
+        moved = moved.saturating_add(moved_for_it);
+        earlier = earlier.saturating_add(file.saturating_sub(moved_for_it));
+    }
+    let mut text = format!("{} in {}", size(total), duration(elapsed));
+    if elapsed >= Duration::from_secs(1) {
+        text.push_str(" · ");
+        text.push_str(&rate(moved, elapsed));
+    }
+    if earlier > 0 {
+        text.push_str(" · ");
+        text.push_str(&size(earlier));
+        text.push_str(" from an earlier run");
+    }
+    text
+}
+
 /// a rate that is already in bytes per second, such as a moving average: `3.4 MiB/s`.
 pub(crate) fn speed(per_second: f64) -> String {
     const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
@@ -99,6 +122,8 @@ pub(crate) fn clip(text: &str, most: usize, more: &str) -> String {
         }
         _ => head,
     };
+    // a cut after a comma or a colon reads better without it
+    let kept = kept.trim_end_matches([',', ';', ':', ' ']);
     format!("{kept}{more}")
 }
 
@@ -185,6 +210,36 @@ mod tests {
     }
 
     #[test]
+    fn a_download_rates_only_the_bytes_this_run_moved() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(
+            downloaded([(80 * MIB, 80 * MIB)], Duration::from_secs(2)),
+            "80.0 MiB in 2.0 s · 40.0 MiB/s"
+        );
+        assert_eq!(
+            downloaded([(80 * MIB, 80 * MIB)], Duration::from_millis(803)),
+            "80.0 MiB in 803 ms",
+            "below a second a rate would only be noise"
+        );
+        assert_eq!(
+            downloaded(
+                [(40 * MIB, 10 * MIB), (40 * MIB, 40 * MIB)],
+                Duration::from_secs(2)
+            ),
+            "80.0 MiB in 2.0 s · 25.0 MiB/s · 30.0 MiB from an earlier run",
+            "an earlier run's bytes count in the size, not in the rate"
+        );
+        assert_eq!(
+            downloaded(
+                [(40 * MIB, 10 * MIB), (40 * MIB, 60 * MIB)],
+                Duration::from_secs(2)
+            ),
+            "80.0 MiB in 2.0 s · 35.0 MiB/s · 30.0 MiB from an earlier run",
+            "a file fetched twice does not hide another's kept bytes"
+        );
+    }
+
+    #[test]
     fn clipped_text_keeps_one_line_and_whole_words() {
         assert_eq!(clip("DatasetIris", 50, "…"), "DatasetIris");
         assert_eq!(clip(" Iris\n\tdata  set ", 50, "…"), "Iris data set");
@@ -204,6 +259,15 @@ mod tests {
         assert_eq!(
             clip(&"é".repeat(60), 50, "…"),
             format!("{}…", "é".repeat(50))
+        );
+        assert_eq!(
+            clip(
+                "Data files © Original Authors, as the description says",
+                32,
+                "…"
+            ),
+            "Data files © Original Authors…",
+            "a comma before the cut goes with it"
         );
     }
 }
