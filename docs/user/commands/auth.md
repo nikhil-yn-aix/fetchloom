@@ -34,11 +34,12 @@ an account name must be a source name or a plain host name, not a URL, query or 
          4. a gated dataset also needs its terms accepted on its own page, with the same account
         key hf_A...x9Qz · 37 characters
     Checked the key works for ada
-save it to /home/ada/.cache/huggingface/token, where the hf command and the hugging face python libraries read it? [Y/n] yes
+save it to /home/ada/.cache/huggingface/token? [Y/n] yes
   Signed in to hugging face as ada · saved to /home/ada/.cache/huggingface/token
+  hint: the hf command and the hugging face python libraries use this key too
 ```
 
-answering no keeps the key for that command only. a key the source refuses is never saved. zenodo and earthdata check a key without naming whose it is, and a login for any other host is not checked.
+when a key is already saved, it asks before replacing it; `--yes` answers both questions yes. a no to either question changes nothing: `auth login` ends with `Cancelled signing in to hugging face, so nothing changed` and exit 1. after [a refused download](#when-a-download-is-refused), a key you do not save serves only that command's next try. a key the source refuses is never saved. zenodo and earthdata check a key without naming whose it is, and a login for any other host is not checked.
 
 | account | where the key goes | also read by |
 |---|---|---|
@@ -82,7 +83,7 @@ fetchloom auth
 
 ```text
   Signed in hugging face as ada · /home/ada/.cache/huggingface/token
- Signed out kaggle, zenodo, figshare, osf, dataverse at dataverse.harvard.edu, nasa earthdata, physionet
+ Signed out kaggle, zenodo, figshare, osf, nasa earthdata, physionet
 ```
 
 a key the source refuses is marked `Refused` with the command to sign in again. `--offline` skips asking the sources. the key itself is never printed, in any output.
@@ -91,7 +92,7 @@ a key that holds a character no request header can carry, such as a line break, 
 
 ## signing out
 
-`fetchloom auth logout <account>` removes the saved key. when the source's own tools read the same file, it asks first, since they are signed out too; where nobody can answer, as in a script, it removes the file only with `--yes`. a key from an environment variable cannot be removed this way; unset the variable.
+`fetchloom auth logout <account>` removes the saved key. when the source's own tools read the same file, it asks first, since they are signed out too, and a no keeps the key and exits 1. `--yes` answers that question yes, and where nobody can answer, as in a script, the file goes only with `--yes`. a key from an environment variable cannot be removed this way; unset the variable.
 
 ## JSON
 

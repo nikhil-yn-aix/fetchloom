@@ -90,14 +90,18 @@ impl AddProject {
     fn changed(&self) -> Vec<&'static str> {
         [(manifest::FILE, &self.text), (lock::FILE, &self.lock_text)]
             .into_iter()
-            .filter(
-                |(name, found)| match std::fs::read(self.project.root.join(name)) {
-                    Ok(bytes) => found.as_ref().is_none_or(|text| text.as_bytes() != bytes),
-                    Err(err) => found.is_some() || err.kind() != std::io::ErrorKind::NotFound,
-                },
-            )
+            .filter(|(name, found)| self.differs(name, found.as_deref()))
             .map(|(name, _)| name)
             .collect()
+    }
+
+    /// whether the project file `name` no longer holds `found`, what the add read of it, or
+    /// exists when the add found none.
+    fn differs(&self, name: &str, found: Option<&str>) -> bool {
+        match std::fs::read(self.project.root.join(name)) {
+            Ok(bytes) => found.is_none_or(|text| text.as_bytes() != bytes),
+            Err(err) => found.is_some() || err.kind() != std::io::ErrorKind::NotFound,
+        }
     }
 
     /// ends an add that set out to start the project and added nothing, leaving its folder as
@@ -183,6 +187,8 @@ impl<'a> BeforeAdd<'a> {
                 };
             }
         }
+        #[cfg(test)]
+        tests::reached("saved", &project.root);
         Ok(saved)
     }
 
@@ -300,7 +306,7 @@ fn start_here(context: &Context, root: &Path, home: Option<&Path>) -> Result<(),
     );
     match context
         .output
-        .ask_yes_no(&format!("{why}. start the project there anyway?"), false)
+        .ask_yes_no(&start_question(root, what), false)
         .map_err(|error| error.cancelling(&cancel))?
     {
         Some(true) => Ok(()),
@@ -319,9 +325,18 @@ fn start_here(context: &Context, root: &Path, home: Option<&Path>) -> Result<(),
     }
 }
 
-/// `error`, once it has told a person what state the project is in when a stop ended the add:
-/// the stop's own message does not. `restored` says whether the add left no change of its own
-/// in data.toml and data.lock, having made none or put back what it made.
+/// the question before a project starts in `root`, which is `what`: the home folder or the
+/// root of a disk.
+fn start_question(root: &Path, what: &str) -> String {
+    format!(
+        "{} is {what}.\na project there takes in every folder below it. start one anyway?",
+        root.display()
+    )
+}
+
+/// `error`, once it says what state the project is in when a stop ended the add, which the stop's
+/// own message does not. `restored` says whether the add left no change of its own in data.toml
+/// and data.lock, having made none or put back what it made.
 fn stopped(context: &Context, error: Error, restored: bool) -> Error {
     // a cancel the person chose says itself what it cancelled, and a stop asked once the add was
     // in place changed nothing about it
@@ -330,18 +345,22 @@ fn stopped(context: &Context, error: Error, restored: bool) -> Error {
     {
         return error;
     }
-    if restored {
-        context.output.done(
-            "Stopped",
-            "nothing was added, and the add left data.toml and data.lock unchanged; anything downloaded so far stays in the cache, so the same add continues from there",
-        );
-    } else {
+    if !restored {
         // the error's details give the steps that put them back
         context
             .output
             .warn("stopped, but data.toml and data.lock could not be put back as they were");
+        return error;
     }
-    error
+    // what a stopped download kept stays in the details, so the same add continues from there.
+    // an error of another kind, met as the stop took effect, ends as the stop
+    let mut stop = if error.kind == Kind::Interrupted {
+        error
+    } else {
+        crate::stop::Stop::stopped()
+    };
+    "stopped, and nothing was added".clone_into(&mut stop.message);
+    stop
 }
 
 /// the add once the project is held: everything but the steps before holding it.
@@ -563,6 +582,12 @@ async fn sync_add(
     } else {
         None
     };
+    // the recovery copies are flushed to disk, which takes a while, so it looks again right
+    // before the first write
+    let changed = adding.changed();
+    if !changed.is_empty() {
+        return Err(changed_meanwhile(&changed));
+    }
     let manifest_text = updated.or(adding.text.as_deref()).unwrap_or_default();
     let committed = (|| -> Result<Outcome<Placement>, Error> {
         if let Some(updated) = updated {
@@ -570,6 +595,13 @@ async fn sync_add(
                 saved.writing(manifest::FILE, updated.as_bytes());
             }
             project.write(manifest::FILE, updated.as_bytes())?;
+            #[cfg(test)]
+            tests::reached("wrote data.toml", &project.root);
+            // writing data.lock would lose a change made to it meanwhile, so the add stops
+            // instead, and its failure puts data.toml back
+            if relocked.is_some() && adding.differs(lock::FILE, adding.lock_text.as_deref()) {
+                return Err(lock_changed_meanwhile());
+            }
         }
         let written = match relocked {
             Some(text) => {
@@ -629,6 +661,16 @@ fn changed_meanwhile(changed: &[&str]) -> Error {
     .help("your change is kept. run the same add again; what it downloaded is in the cache")
 }
 
+/// the error of an add that found data.lock changed once it wrote data.toml: it leaves data.lock
+/// as it is, and puts data.toml back as it found it.
+fn lock_changed_meanwhile() -> Error {
+    Error::new(
+        Kind::ProjectChanged,
+        "data.lock changed while the add wrote data.toml, so the add stopped before writing data.lock",
+    )
+    .help("your change is kept. run the same add again; what it downloaded is in the cache")
+}
+
 fn render_add(
     work: &Loop<'_>,
     manifest: &Manifest,
@@ -678,7 +720,7 @@ fn ignore_data(work: &Loop<'_>, manifest: &Manifest) -> Result<(), Error> {
 /// by hand, since restoring it would lose their change.
 fn restore(project: &Project, saved: &mut BeforeAdd<'_>, name: &str, mut failure: Error) -> Error {
     let mut complete = true;
-    let mut changed = false;
+    let mut restored = Vec::new();
     for file in &saved.files {
         let now = std::fs::read(project.root.join(file.name));
         let unchanged = match (&file.before, &now) {
@@ -699,8 +741,7 @@ fn restore(project: &Project, saved: &mut BeforeAdd<'_>, name: &str, mut failure
                 file.name
             ));
         } else {
-            changed = true;
-            let restored = match file.before {
+            let put_back = match file.before {
                 BeforeFile::Saved { text, .. } => project.write(file.name, text.as_bytes()),
                 BeforeFile::Absent => match std::fs::remove_file(project.root.join(file.name)) {
                     Ok(()) => Ok(()),
@@ -708,7 +749,8 @@ fn restore(project: &Project, saved: &mut BeforeAdd<'_>, name: &str, mut failure
                     Err(err) => Err(Error::io(format!("could not remove {}", file.name), &err)),
                 },
             };
-            let Err(err) = restored else {
+            let Err(err) = put_back else {
+                restored.push(file.name);
                 continue;
             };
             failure = failure.detail(format!("could not restore {}: {err}", file.name));
@@ -730,14 +772,19 @@ fn restore(project: &Project, saved: &mut BeforeAdd<'_>, name: &str, mut failure
         };
     }
     saved.keep = !complete;
-    if complete && !changed {
-        return failure;
+    if !complete {
+        return failure.detail(
+            "could not finish rolling back data.toml and data.lock; follow the recovery steps above",
+        );
     }
-    failure.detail(if complete {
-        "restored data.toml and data.lock to their state before add"
-    } else {
-        "could not finish rolling back data.toml and data.lock; follow the recovery steps above"
-    })
+    match restored.as_slice() {
+        [] => failure,
+        [file] => failure.detail(format!("restored {file} to its state before add")),
+        files => failure.detail(format!(
+            "restored {} to their state before add",
+            files.join(" and ")
+        )),
+    }
 }
 
 /// the dataset in data.toml that already pins what was just resolved, under any spelling of its
@@ -1510,6 +1557,13 @@ async fn sync_all(
         Read::Settled(seen) => {
             if let Some(placement) = place::untouched(work.project, manifest, &survey, seen, true)?
             {
+                // nothing is left to do, so a stop asked from here on, as by ctrl-c while the
+                // last lines print, leaves the sync done
+                work.context
+                    .stop
+                    .check()
+                    .map_err(|error| work.before_placing(error))?;
+                work.context.stop.finish();
                 register(work);
                 return Ok(Outcome {
                     lock_changed: false,
@@ -1524,7 +1578,8 @@ async fn sync_all(
     let (lock, before) = work
         .relock(manifest, old, upgrade, given)
         .instrument(tracing::debug_span!("relock"))
-        .await?;
+        .await
+        .map_err(|error| work.before_placing(error))?;
     // a lock whose files cannot all land is refused before it is written, so data.lock never
     // pins what no sync can place. archives not unpacked here yet are checked once they are
     let plan = plan::from_cache(manifest, &lock, &work.cache)?;
@@ -1637,10 +1692,13 @@ pub(super) fn dry_run_done(output: &Output, nothing_to_do: Option<&str>) {
 /// here only risks a later download.
 fn register(work: &Loop<'_>) {
     if let Err(err) = work.cache.register(&work.project.root) {
-        work.context.output.warn(&format!(
-            "could not add this project to the cache's list of projects in {}: {err}. `fetchloom cache gc` may then delete files this project needs; check the cache folder's permissions, then run the command again",
-            work.cache.root().display()
-        ));
+        work.context.output.warn_with(
+            &format!(
+                "could not add this project to the cache's list of projects in {}: {err}. `fetchloom cache gc` may then delete files this project needs",
+                work.cache.root().display()
+            ),
+            "check the cache folder's permissions, then run the command again",
+        );
     }
 }
 
@@ -1735,10 +1793,11 @@ async fn hold_until<T>(
         }
         match project.hold(command)? {
             Hold::Held(held) => return Ok(Waited::Held(held)),
-            Hold::Busy if !told => {
+            Hold::Busy(holder) if !told => {
+                let who = holder.as_deref().unwrap_or("another fetchloom");
                 context
                     .output
-                    .step("Waiting", "for another fetchloom working in this project");
+                    .step("Waiting", &format!("for {who} working in this project"));
                 told = true;
             }
             Hold::Owner(message) if !told_owner => {
@@ -1746,7 +1805,7 @@ async fn hold_until<T>(
                 told = true;
                 told_owner = true;
             }
-            Hold::Busy | Hold::Owner(_) => {}
+            Hold::Busy(_) | Hold::Owner(_) => {}
         }
         tokio::select! {
             () = tokio::time::sleep(Duration::from_millis(200)) => {}
@@ -1802,7 +1861,10 @@ async fn learn_name(
 
     let job = fetch::listed_job(remote, &remote.path, extract);
     let started = std::time::Instant::now();
-    let fetched = fetch::all(context, net, cache, vec![job]).await?;
+    // the add changes nothing before its downloads are done
+    let fetched = fetch::all(context, net, cache, vec![job])
+        .await
+        .map_err(Error::unchanged)?;
     if let Some(fetched) = fetched.first() {
         if let Some(given) = fetched.name.as_deref().and_then(name::sanitize) {
             remote.path = given;
@@ -1905,9 +1967,10 @@ fn choose_name(
     let Some(numbered) = numbered else {
         return Err(taken(&name));
     };
-    output.warn(&format!(
-        "{name} was taken, so this one is {numbered}; choose a name with --as <name>"
-    ));
+    output.warn_with(
+        &format!("{name} was taken, so this one is {numbered}"),
+        "choose a name with --as <name>",
+    );
     Ok(numbered)
 }
 
@@ -1966,6 +2029,22 @@ mod tests {
     use super::*;
     use crate::output::{Level, Output, Style};
     use crate::source::recorded::block_on;
+
+    /// a named point of an add, and an edit made in the project folder there.
+    type EditAt = (&'static str, fn(&Path));
+
+    thread_local! {
+        /// an edit a test makes at a point of an add, as a person's edit landing there would.
+        static EDIT_AT: std::cell::Cell<Option<EditAt>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// makes the edit a test set for `point`, once, in the project folder `root`.
+    pub(super) fn reached(point: &str, root: &Path) {
+        match EDIT_AT.take() {
+            Some((at, edit)) if at == point => edit(root),
+            other => EDIT_AT.set(other),
+        }
+    }
 
     fn waiting_project() -> (tempfile::TempDir, Project, Context) {
         let dir = tempfile::tempdir().unwrap();
@@ -2156,6 +2235,23 @@ mod tests {
         context.yes = true;
         assert!(start_here(&context, root, None).is_ok());
         assert!(start_here(&context, dir.path(), Some(dir.path())).is_ok());
+    }
+
+    #[test]
+    fn the_question_before_a_project_in_home_fits_an_80_column_terminal() {
+        for (root, what) in [
+            ("/home/ada", "your home folder"),
+            ("/", "the root of a disk"),
+        ] {
+            let question = start_question(std::path::Path::new(root), what);
+            for line in format!("{question} [y/N] ").lines() {
+                assert!(
+                    line.chars().count() < 80,
+                    "{} columns: {line}",
+                    line.chars().count()
+                );
+            }
+        }
     }
 
     #[test]
@@ -2512,5 +2608,194 @@ mod tests {
             "data.lock lists a path twice"
         );
         assert!(Lock::parse(&old.render()).is_ok());
+    }
+
+    /// a sync that finds its project settled has nothing left to do, so a stop asked once it
+    /// found so, as by ctrl-c while it prints its last lines, leaves it done, while one asked
+    /// before ends it as stopped.
+    #[test]
+    fn a_stop_once_a_settled_sync_found_nothing_to_do_leaves_it_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project {
+            root: dir.path().join("project"),
+        };
+        std::fs::create_dir(&project.root).unwrap();
+        project.write(manifest::FILE, b"").unwrap();
+        let manifest = Manifest::parse("").unwrap();
+        let cache = Cache::open(dir.path().join("cache")).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        // a first sync writes data.lock and the state that vouch for the project
+        let first = offline_context();
+        let unlocked = Seen {
+            manifest: digest::sha256(b""),
+            lock: None,
+        };
+        let work = Loop::new(&first, &project, Arc::new(first.net()), cache.clone());
+        let synced = sync_all(
+            &work,
+            &manifest,
+            None,
+            &Upgrade::Nothing,
+            false,
+            false,
+            None,
+            Read::Planned(&unlocked),
+        );
+        assert!(super::super::block_on(&first, synced).is_ok());
+        let (lock, text) = project.lock_and_text().unwrap().unwrap();
+        let seen = Seen {
+            manifest: digest::sha256(b""),
+            lock: Some(digest::sha256(text.as_bytes())),
+        };
+        let survey = Survey::read(&project, &manifest.data_dir, first.threads);
+        assert!(
+            place::untouched(&project, &manifest, &survey, &seen, false)
+                .unwrap()
+                .is_some(),
+            "the project is not settled"
+        );
+        let mut stopped = Vec::new();
+        for late in [true, false] {
+            let context = offline_context();
+            let work = Loop::new(&context, &project, Arc::new(context.net()), cache.clone());
+            let synced = super::super::block_on(&context, async {
+                if !late {
+                    context.stop.ask();
+                }
+                let synced = sync_all(
+                    &work,
+                    &manifest,
+                    Some(lock.clone()),
+                    &Upgrade::Nothing,
+                    false,
+                    false,
+                    None,
+                    Read::Settled(&seen),
+                )
+                .await;
+                context.stop.ask();
+                synced.map(|_| ())
+            });
+            stopped.push(synced.err().map(|error| error.kind));
+        }
+        assert_eq!(stopped, [None, Some(Kind::Interrupted)]);
+    }
+
+    /// a project whose data.toml and data.lock pin dataset a, as an add of dataset b holds and
+    /// reads it, with both files in the cache. returns data.toml with b added, and b's listing.
+    fn adding_b(dir: &Path) -> (AddProject, Cache, String, Listing) {
+        let project = Project {
+            root: dir.join("project"),
+        };
+        std::fs::create_dir(&project.root).unwrap();
+        let text = "[datasets.a]\nref = \"https://example.org/a\"\n";
+        let manifest = Manifest::parse(text).unwrap();
+        let old = Lock {
+            datasets: vec![pinned(
+                "a",
+                lock::spec(&manifest.datasets["a"]),
+                vec![pinned_file("a", "https://example.org/a", b"a")],
+            )],
+        };
+        project.write(manifest::FILE, text.as_bytes()).unwrap();
+        project.write(lock::FILE, old.render().as_bytes()).unwrap();
+        let cache = Cache::open(dir.join("cache")).unwrap();
+        for bytes in [b"a", b"b"] {
+            crate::cache::tests::store(&cache, bytes);
+        }
+        let mut adding = AddProject {
+            project,
+            held: None,
+            text: None,
+            manifest: Manifest::parse("").unwrap(),
+            old: None,
+            lock_text: None,
+            unrestored: AtomicBool::new(false),
+        };
+        adding.read().unwrap();
+        let updated = format!("{text}\n[datasets.b]\nref = \"https://example.org/b\"\n");
+        let listing = listed(
+            "https://example.org/b",
+            vec![stated("b", "https://example.org/b", b"b")],
+        );
+        (adding, cache, updated, listing)
+    }
+
+    /// runs the add of b that [`adding_b`] readies, with `edit` made at `point` of it, and says
+    /// how it ended.
+    fn add_b_editing(dir: &Path, point: &'static str, edit: fn(&Path)) -> (AddProject, Error) {
+        let (mut adding, cache, updated, listing) = adding_b(dir);
+        let context = offline_context();
+        let manifest = Manifest::parse(&updated).unwrap();
+        let old = adding.old.take();
+        let work = Loop::new(&context, &adding.project, Arc::new(context.net()), cache);
+        EDIT_AT.set(Some((point, edit)));
+        let outcome = block_on(sync_add(
+            &work,
+            &adding,
+            &manifest,
+            Some(&updated),
+            old,
+            ("b", Some(listing)),
+        ));
+        EDIT_AT.set(None);
+        drop(work);
+        let error = outcome.err();
+        (
+            adding,
+            error.unwrap_or_else(|| Error::new(Kind::LocalIo, "the add went through")),
+        )
+    }
+
+    /// an edit to data.toml made while the add saves its recovery copies, which it flushes to
+    /// disk, stays: the add looks again right before its first write, and writes neither file.
+    #[test]
+    fn an_add_keeps_an_edit_made_while_it_saves_its_recovery_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adding, error) = add_b_editing(dir.path(), "saved", |root| {
+            std::fs::write(root.join(manifest::FILE), "# a note made meanwhile\n").unwrap();
+        });
+        let root = &adding.project.root;
+        assert_eq!(
+            std::fs::read_to_string(root.join(manifest::FILE)).unwrap(),
+            "# a note made meanwhile\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(lock::FILE)).unwrap(),
+            adding.lock_text.clone().unwrap()
+        );
+        assert_eq!(error.kind, Kind::ProjectChanged, "{error:?}");
+        assert!(!root.join("data").join("b").exists());
+    }
+
+    /// an edit to data.lock made once the add wrote data.toml stays: the add does not write
+    /// data.lock, and its failure puts data.toml back as it found it.
+    #[test]
+    fn an_add_keeps_an_edit_to_data_lock_made_after_it_wrote_data_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adding, error) = add_b_editing(dir.path(), "wrote data.toml", |root| {
+            std::fs::write(root.join(lock::FILE), "# a note made meanwhile\n").unwrap();
+        });
+        let root = &adding.project.root;
+        assert_eq!(
+            std::fs::read_to_string(root.join(lock::FILE)).unwrap(),
+            "# a note made meanwhile\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(manifest::FILE)).unwrap(),
+            adding.text.clone().unwrap()
+        );
+        assert_eq!(error.kind, Kind::ProjectChanged, "{error:?}");
+        assert!(
+            error
+                .details
+                .contains(&"restored data.toml to its state before add".to_owned()),
+            "{error:?}"
+        );
+        assert!(!root.join("data").join("b").exists());
     }
 }

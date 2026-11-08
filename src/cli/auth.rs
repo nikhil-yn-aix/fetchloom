@@ -51,7 +51,7 @@ pub(super) async fn run(context: &Arc<Context>, args: Auth) -> Result<Report, Er
         None | Some(AuthAction::Status) => status(context).await,
         Some(AuthAction::Login(login)) => {
             let account = Account::parse(&login.account, login.host.as_deref())?;
-            sign_in(context, &account, &login)
+            sign_in(context, &account, &login, false)
                 .await
                 .map(Report::Login)
                 .map_err(|error| {
@@ -74,11 +74,13 @@ async fn status(context: &Arc<Context>) -> Result<Report, Error> {
         .cautioned
         .store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(path) = auth::netrc::path(&auth::env).filter(|path| auth::netrc::too_open(path)) {
-        output.warn(&format!(
-            "other users of this machine can open {}, which holds logins; limit it to yourself with `chmod 600 {}`",
-            path.display(),
-            path.display()
-        ));
+        output.warn_with(
+            &format!(
+                "other users of this machine can open {}, which holds logins",
+                path.display()
+            ),
+            &format!("limit it to yourself with `chmod 600 {}`", path.display()),
+        );
     }
     for account in auth::listed(&auth::env) {
         let found = account.find(&auth::env);
@@ -127,11 +129,13 @@ async fn status(context: &Arc<Context>) -> Result<Report, Error> {
 }
 
 /// signs in to `account`: shows where to get a key, takes it, checks it with the source, and
-/// saves it where the source's own tools read it, once the person agrees.
+/// saves it where the source's own tools read it, once the person agrees. `rerun` says the
+/// command runs again after signing in, which a key kept out of files still serves.
 async fn sign_in(
     context: &Arc<Context>,
     account: &Account,
     login: &Login,
+    rerun: bool,
 ) -> Result<Outcome, Error> {
     let output = &context.output;
     let (secret, user_name) = if login.with_token {
@@ -156,7 +160,8 @@ async fn sign_in(
                 "Found",
                 &format!("a {} key in {}", title(account), found.origin),
             );
-            if output.ask_yes_no("replace it?", false)? != Some(true) {
+            if agree(context, "replace it?", false)? != Some(true) {
+                after_no(rerun)?;
                 return Ok(Outcome {
                     account: account.id(),
                     user: None,
@@ -178,11 +183,7 @@ async fn sign_in(
         check(context, account, &found).await
     };
     if valid == Some(false) {
-        return Err(Error::new(
-            Kind::AuthRequired,
-            format!("{} did not accept this key", title(account)),
-        )
-        .help("check that you copied all of it and that it has not expired, then sign in again"));
+        return Err(refused(account));
     }
     if valid == Some(true) {
         let who = user
@@ -197,8 +198,9 @@ async fn sign_in(
         user_name.as_deref(),
         login.with_token,
     )?;
-    // a key kept out of files still serves this command, as when it runs again after signing in
     if saved_to.is_none() {
+        after_no(rerun)?;
+        // a key kept out of files still serves this command, as when it runs again after signing in
         context
             .unsaved
             .lock()
@@ -226,6 +228,41 @@ async fn sign_in(
         user,
         saved_to,
     })
+}
+
+/// what a no while signing in, to replacing a key or to saving it, leaves: a command that runs
+/// again after signing in, `rerun`, goes on with the key it has. nothing runs after `auth login`
+/// to use a key, so there the no is a cancel that changed nothing.
+fn after_no(rerun: bool) -> Result<(), Error> {
+    if rerun {
+        return Ok(());
+    }
+    Err(answered_no())
+}
+
+/// a no to a question about a key, as a cancel of what its caller names. like ctrl-c at the same
+/// question, it changed nothing.
+fn answered_no() -> Error {
+    Error::new(Kind::Unconfirmed, "answered no").cancelled("the question")
+}
+
+/// the error for a key, or a login's username and password, the source refused.
+fn refused(account: &Account) -> Error {
+    let (secret, help) = match account.secret() {
+        Secret::Password => (
+            "username and password",
+            "check the username and the password, then sign in again",
+        ),
+        Secret::Token => (
+            "key",
+            "check that you copied all of it and that it has not expired, then sign in again",
+        ),
+    };
+    Error::new(
+        Kind::AuthRequired,
+        format!("{} did not accept this {secret}", title(account)),
+    )
+    .help(help)
 }
 
 /// the steps to get a key, with each page as a link a person can click.
@@ -345,6 +382,15 @@ async fn check(
 
 /// saves the key where it belongs, asking first. returns where it went, or none when it was
 /// kept for this command only.
+/// asks `question`, unless `--yes` answered it, as it answers every question a person could
+/// have been asked. nobody to ask still answers none.
+fn agree(context: &Context, question: &str, default: bool) -> Result<Option<bool>, Error> {
+    if context.yes && context.output.can_ask() {
+        return Ok(Some(true));
+    }
+    context.output.ask_yes_no(question, default)
+}
+
 fn save(
     context: &Context,
     account: &Account,
@@ -358,17 +404,14 @@ fn save(
         if told {
             return Ok(true);
         }
-        Ok(output.ask_yes_no(&question, default)? == Some(true))
+        Ok(agree(context, &question, default)? == Some(true))
     };
     let failed =
         |err: std::io::Error| Error::io(format!("could not save the {} key", title(account)), &err);
     match account.home(var, secret) {
         Home::File(path) => {
-            let readers = account.shared_with().unwrap_or("its own tools");
-            if !agrees(
-                format!("save it to {}, where {readers} read it?", path.display()),
-                true,
-            )? {
+            let (question, default) = save_question(account, &path);
+            if !agrees(question, default)? {
                 return Ok(None);
             }
             let text = if path.file_name().is_some_and(|name| name == "kaggle.json") {
@@ -381,13 +424,8 @@ fn save(
             Ok(Some(path.display().to_string()))
         }
         Home::Netrc(path) => {
-            if !agrees(
-                format!(
-                    "save it to {}, where curl and wget read it too?",
-                    path.display()
-                ),
-                true,
-            )? {
+            let (question, default) = save_question(account, &path);
+            if !agrees(question, default)? {
                 return Ok(None);
             }
             let Account::Login(host) = account else {
@@ -414,23 +452,43 @@ fn save(
                     "this machine has no credential store, so the key is saved in {}, readable only by you",
                     file.display()
                 ));
-            } else if !agrees(
-                format!(
-                    "this machine has no credential store. save it in {}, readable only by you?",
-                    file.display()
-                ),
-                false,
-            )? {
-                output.hint(&format!(
-                    "to keep it out of files, set {} in your environment instead",
-                    variable(account)
-                ));
-                return Ok(None);
+            } else {
+                let (question, default) = save_question(account, &file);
+                if !agrees(question, default)? {
+                    output.hint(&format!(
+                        "to keep it out of files, set {} in your environment instead",
+                        variable(account)
+                    ));
+                    return Ok(None);
+                }
             }
             store::save(var, &id, secret, store::Place::File).map_err(failed)?;
             Ok(Some(file.display().to_string()))
         }
     }
+}
+
+/// the question before saving `account`'s key to the file `path`, and the answer enter gives:
+/// yes for a file the source's own tools read, no for the file a machine with no credential store
+/// keeps keys in. the tools are named once the key is saved, so the question fits a terminal.
+fn save_question(account: &Account, path: &std::path::Path) -> (String, bool) {
+    let save = format!("save it to {}?", path.display());
+    if account.shared_with().is_some() {
+        (save, true)
+    } else {
+        (
+            format!("no credential store here, so it would go in a file only you can read\n{save}"),
+            false,
+        )
+    }
+}
+
+/// the question before removing a key from `path`, a file `tools` read too.
+fn remove_question(tools: &str, path: &std::path::Path) -> String {
+    format!(
+        "{tools} use this key too\nremove it from {}?",
+        path.display()
+    )
 }
 
 /// on windows a saved file takes its folder's permissions. the profile keeps other users out, but
@@ -446,10 +504,13 @@ fn warn_if_shared(output: &crate::output::Output, path: &std::path::Path) {
         .map(std::path::PathBuf::from)
         .is_some_and(|profile| lower(path).starts_with(lower(&profile)));
     if !inside {
-        output.warn(&format!(
-            "{} is outside your user folder, so other users of this machine may be able to read it; keep the key in your profile, or limit the folder's permissions",
-            path.display()
-        ));
+        output.warn_with(
+            &format!(
+                "{} is outside your user folder, so other users of this machine may be able to read it",
+                path.display()
+            ),
+            "keep the key in your profile, or limit the folder's permissions",
+        );
     }
 }
 
@@ -500,20 +561,14 @@ fn sign_out(context: &Context, logout: &Logout) -> Result<Report, Error> {
         Origin::File(path) => {
             let shared = account.shared_with();
             if let Some(tools) = shared {
-                let question = format!("{tools} read {} too. remove it?", path.display());
+                let question = remove_question(tools, path);
                 let removing = format!("removing the {} key, so nothing changed", title(&account));
-                match output
-                    .ask_yes_no(&question, false)
-                    .map_err(|error| error.cancelling(removing))?
+                match agree(context, &question, false)
+                    .map_err(|error| error.cancelling(&removing))?
                 {
                     Some(true) => {}
                     None if context.yes => {}
-                    Some(false) => {
-                        return Ok(Report::Logout {
-                            account: account.id(),
-                            removed_from: None,
-                        });
-                    }
+                    Some(false) => return Err(answered_no().cancelling(removing)),
                     // nobody can be asked, so a file other tools need stays unless --yes says so
                     None => {
                         return Err(Error::new(
@@ -545,12 +600,17 @@ fn sign_out(context: &Context, logout: &Logout) -> Result<Report, Error> {
     );
     // another configured location may still supply a key for the same source
     if let Some(left) = account.find(var) {
-        output.warn(&format!(
-            "a {} key is still read from {}; run `fetchloom auth logout {}` again to remove it too",
-            title(&account),
-            left.origin,
-            logout.account
-        ));
+        output.warn_with(
+            &format!(
+                "a {} key is still read from {}",
+                title(&account),
+                left.origin
+            ),
+            &format!(
+                "run `fetchloom auth logout {}` again to remove it too",
+                logout.account
+            ),
+        );
     }
     Ok(Report::Logout {
         account: account.id(),
@@ -580,16 +640,18 @@ pub(super) async fn offer(context: &Arc<Context>, need: &Need) -> Result<bool, E
             "{:>11} some datasets wait for the owner's approval",
             "2."
         ));
-        let again = output
-            .ask_yes_no("try again now?", true)
+        let again = agree(context, "try again now?", true)
             .map_err(|error| error.cancelling("trying again"))?;
         return Ok(again == Some(true));
     }
     let signing = format!("signing in to {}", title(account));
-    if !output
-        .ask_yes_no(&format!("sign in to {} now?", title(account)), true)
-        .map_err(|error| error.cancelling(&signing))?
-        .unwrap_or(false)
+    if !agree(
+        context,
+        &format!("sign in to {} now?", title(account)),
+        true,
+    )
+    .map_err(|error| error.cancelling(&signing))?
+    .unwrap_or(false)
     {
         return Ok(false);
     }
@@ -605,7 +667,7 @@ pub(super) async fn offer(context: &Arc<Context>, need: &Need) -> Result<bool, E
         host: None,
         with_token: false,
     };
-    sign_in(context, account, &login)
+    sign_in(context, account, &login, true)
         .await
         .map_err(|error| error.cancelling(signing))?;
     Ok(true)
@@ -617,11 +679,14 @@ fn warn_unsendable(output: &crate::output::Output, account: &Account, found: &Fo
         Origin::Variable(name) => format!("set {name} to the key alone"),
         _ => format!("sign in again with `{}`", account.command()),
     };
-    output.warn(&format!(
-        "the {} key in {} is never sent, since it holds a character no request header can carry, such as a line break; {fix}",
-        title(account),
-        found.origin,
-    ));
+    output.warn_with(
+        &format!(
+            "the {} key in {} is never sent, since it holds a character no request header can carry, such as a line break",
+            title(account),
+            found.origin,
+        ),
+        &fix,
+    );
 }
 
 fn title(account: &Account) -> String {
@@ -697,5 +762,74 @@ mod tests {
             heard.recv_timeout(Duration::from_secs(5)).is_ok(),
             "the key was never checked on the host the person typed"
         );
+    }
+
+    /// a login is a username and a password a person types, so its refusal names those rather
+    /// than a key copied from a page.
+    #[test]
+    fn a_refused_login_names_the_username_and_password_not_a_key() {
+        let login = refused(&Account::parse("earthdata", None).unwrap());
+        assert_eq!(
+            login.message,
+            "nasa earthdata did not accept this username and password"
+        );
+        assert_eq!(
+            login.help.as_deref(),
+            Some("check the username and the password, then sign in again")
+        );
+        let key = refused(&Account::HuggingFace);
+        assert_eq!(key.message, "hugging face did not accept this key");
+        assert_eq!(
+            key.help.as_deref(),
+            Some("check that you copied all of it and that it has not expired, then sign in again")
+        );
+    }
+
+    /// a no while signing in, to replacing a key or to saving it, ends `auth login` as a cancel
+    /// that changed nothing, with exit 1 as any no does, since nothing runs after it to use the
+    /// key. a command that runs again after signing in goes on with the key it has.
+    #[test]
+    fn a_no_ends_auth_login_as_a_cancel_but_lets_a_rerun_go_on() {
+        assert!(after_no(true).is_ok());
+        let cancel = after_no(false)
+            .unwrap_err()
+            .cancelling("signing in to hugging face, so nothing changed");
+        assert_eq!(cancel.kind.exit_code(), 1);
+        assert_eq!(
+            cancel.cancelled.as_deref(),
+            Some("signing in to hugging face, so nothing changed")
+        );
+    }
+
+    /// each line of a question about saving or removing a key fits an 80-column terminal at the
+    /// paths a home folder usually gives, so its `[y/N]` never splits.
+    #[test]
+    fn the_questions_about_a_saved_key_fit_an_80_column_terminal() {
+        let earthdata = Account::parse("earthdata", None).unwrap();
+        let mut questions = Vec::new();
+        for (account, path) in [
+            (&Account::HuggingFace, "/home/ada/.cache/huggingface/token"),
+            (&Account::Kaggle, "/home/ada/.kaggle/access_token"),
+            (&earthdata, "/home/ada/.netrc"),
+            (
+                &Account::Zenodo,
+                "/home/ada/.config/fetchloom/credentials.json",
+            ),
+        ] {
+            let path = std::path::Path::new(path);
+            questions.push(save_question(account, path).0);
+            if let Some(tools) = account.shared_with() {
+                questions.push(remove_question(tools, path));
+            }
+        }
+        for question in questions {
+            for line in format!("{question} [y/N] ").lines() {
+                assert!(
+                    line.chars().count() < 80,
+                    "{} columns: {line}",
+                    line.chars().count()
+                );
+            }
+        }
     }
 }

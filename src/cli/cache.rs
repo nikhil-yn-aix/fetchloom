@@ -413,11 +413,10 @@ fn report_checked(context: &Context, cache: &Cache, checked: &Checked) -> Result
 }
 
 fn warn_failure(output: &Output, action: &str, failure: &Failure) {
-    output.warn(&format!(
-        "{action} {}; {}",
-        failure.description(),
-        failure.advice()
-    ));
+    output.warn_with(
+        &format!("{action} {}", failure.description()),
+        failure.advice(),
+    );
 }
 
 fn with_failures(mut error: Error, failures: &[Failure]) -> Error {
@@ -482,7 +481,7 @@ fn remind_at(output: &Output, root: &Path, stop: &Stop) {
         .filter(|object| {
             !needed.objects.contains(&object.digest)
                 && now
-                    .duration_since(object.modified)
+                    .duration_since(object.changed)
                     .is_ok_and(|age| age >= crate::cache::GRACE)
                 && !crate::place::has_other_names(&object.path)
         })

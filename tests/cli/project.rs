@@ -34,7 +34,7 @@ fn an_automatic_name_that_is_taken_gets_a_number() -> Result {
     let output = sandbox.run(&["add", &server.url])?;
     let stderr = text(&output.stderr)?;
     assert_eq!(output.status.code(), Some(0), "{stderr}");
-    let warning = "iris was taken, so this one is iris-2; choose a name with --as <name>";
+    let warning = "iris was taken, so this one is iris-2\n  help: choose a name with --as <name>";
     assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
     assert!(
         fs::read_to_string(sandbox.work().join("data.toml"))?.contains("[datasets.iris-2]"),
@@ -2170,11 +2170,153 @@ fn a_stopped_add_keeps_an_edit_made_meanwhile_and_says_nothing_was_added() -> Re
     running.interrupt()?;
     let (code, stderr) = running.finish()?;
     assert_eq!(code, Some(130), "{stderr}");
+    told_a_stop(&stderr, "    Stopped, and nothing was added")?;
+    assert!(!stderr.contains("could not be put back"), "{stderr}");
+    assert_eq!(fs::read_to_string(work.join("data.toml"))?, edited);
+    Ok(())
+}
+
+/// the line under `stopped` in `stderr`, which says what a stopped download kept, once stderr
+/// shows a stop as a person asked for it: a note that a second ctrl-c quits at once, then
+/// `stopped` and that line last, and no `error:`.
+#[cfg(unix)]
+fn told_a_stop<'s>(stderr: &'s str, stopped: &str) -> Result<&'s str> {
+    let told: Vec<&str> = stderr.lines().collect();
     assert!(
-        stderr.contains("nothing was added") && !stderr.contains("could not be put back"),
+        told.contains(&"   Stopping (press ctrl-c again to quit at once)"),
         "{stderr}"
     );
-    assert_eq!(fs::read_to_string(work.join("data.toml"))?, edited);
+    assert!(!stderr.contains("error:"), "{stderr}");
+    let [.., last, kept] = told.as_slice() else {
+        return Err(format!("stderr ends before the stop's lines: {stderr}").into());
+    };
+    assert_eq!(*last, stopped, "{stderr}");
+    assert!(
+        kept.ends_with(" downloaded so far is kept, and the next run continues from there"),
+        "{stderr}"
+    );
+    Ok(kept)
+}
+
+/// ctrl-c during a sync's download is a stop, not an error: one `Stopped` line says where it
+/// stopped and that nothing changed, since the sync wrote neither data.lock nor the data folder
+/// before every file was in, and a dim line under it what the download kept. the exit code stays
+/// 130.
+#[cfg(unix)]
+#[test]
+fn a_stopped_sync_says_so_in_a_plain_line() -> Result {
+    let sandbox = Sandbox::new()?;
+    let body: Vec<u8> = (0..1u32 << 20).map(|n| (n % 251) as u8).collect();
+    let slow = Server::slow_file("/files/cows.csv", body)?;
+    fs::write(
+        sandbox.work().join("data.toml"),
+        format!("[datasets.cows]\nref = \"{}\"\n", slow.url),
+    )?;
+    let running = Background::start(sandbox.command(&["sync"]))?;
+    wait_until(
+        "bytes to arrive",
+        || Ok(partial_bytes(&sandbox.cache()) > 0),
+    )?;
+    running.interrupt()?;
+    let (code, stderr) = running.finish()?;
+    assert_eq!(code, Some(130), "{stderr}");
+    let kept = told_a_stop(
+        &stderr,
+        "    Stopped while talking to 127.0.0.1, so nothing changed",
+    )?;
+    assert!(kept.starts_with("            the "), "{stderr}");
+    assert!(!sandbox.work().join("data.lock").exists(), "{stderr}");
+    Ok(())
+}
+
+/// a sync stopped while it downloads several files says what all of them keep, which is what the
+/// next sync goes on from, not what one of them keeps.
+#[cfg(unix)]
+#[test]
+fn a_stopped_download_of_several_files_says_what_they_all_keep() -> Result {
+    let sandbox = Sandbox::new()?;
+    let body: Vec<u8> = (0..1u32 << 20).map(|n| (n % 251) as u8).collect();
+    let cows = Server::slow_file("/files/cows.csv", body.clone())?;
+    let pigs = Server::slow_file("/files/pigs.csv", body)?;
+    fs::write(
+        sandbox.work().join("data.toml"),
+        format!(
+            "[datasets.cows]\nref = \"{}\"\n\n[datasets.pigs]\nref = \"{}\"\n",
+            cows.url, pigs.url
+        ),
+    )?;
+    let running = Background::start(sandbox.command(&["sync"]))?;
+    wait_until("bytes of both files to arrive", || {
+        let started = crate::support::partial_files(&sandbox.cache())
+            .iter()
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "part")
+            })
+            .filter(|path| fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0))
+            .count();
+        Ok(started == 2)
+    })?;
+    running.interrupt()?;
+    let (code, stderr) = running.finish()?;
+    assert_eq!(code, Some(130), "{stderr}");
+    let kept = told_a_stop(
+        &stderr,
+        "    Stopped while talking to 127.0.0.1, so nothing changed",
+    )?;
+    let kept = kept
+        .trim_start()
+        .strip_prefix("the ")
+        .and_then(|rest| rest.split_once(" downloaded so far"))
+        .map(|(size, _)| size)
+        .ok_or_else(|| format!("no size in {kept}"))?;
+    let rerun = sandbox.run(&["sync"])?;
+    let told = text(&rerun.stderr)?;
+    assert!(rerun.status.success(), "{told}");
+    let earlier = told
+        .lines()
+        .find_map(|line| {
+            line.strip_suffix(" from an earlier run")?
+                .rsplit(" \u{b7} ")
+                .next()
+        })
+        .ok_or_else(|| format!("the second sync continued nothing: {told}"))?;
+    assert_eq!(kept, earlier, "{stderr}\n{told}");
+    Ok(())
+}
+
+/// a sync stopped while it downloads the files data.lock already pins, as after a clone, says
+/// that nothing changed: it places files only once every one is in the cache.
+#[cfg(unix)]
+#[test]
+fn a_sync_stopped_while_it_downloads_pinned_files_says_nothing_changed() -> Result {
+    let sandbox = Sandbox::new()?;
+    let body: Vec<u8> = (0..1u32 << 20).map(|n| (n % 251) as u8).collect();
+    let site = crate::support::Ranged::start("/files/cows.csv", body, 0)?;
+    let work = sandbox.work();
+    fs::write(
+        work.join("data.toml"),
+        format!("[datasets.cows]\nref = \"{}\"\n", site.url),
+    )?;
+    let locked = sandbox.run(&["lock"])?;
+    assert!(locked.status.success(), "{}", text(&locked.stderr)?);
+    let lock = fs::read_to_string(work.join("data.lock"))?;
+    site.pace(64 * 1024);
+    // a cache without the file, as on another machine
+    let cache = sandbox.folder("another cache")?;
+    let mut sync = sandbox.command(&["sync"]);
+    sync.env("FETCHLOOM_CACHE", &cache);
+    let running = Background::start(sync)?;
+    wait_until("bytes to arrive", || Ok(partial_bytes(&cache) > 0))?;
+    running.interrupt()?;
+    let (code, stderr) = running.finish()?;
+    assert_eq!(code, Some(130), "{stderr}");
+    told_a_stop(
+        &stderr,
+        "    Stopped while talking to 127.0.0.1, so nothing changed",
+    )?;
+    assert_eq!(fs::read_to_string(work.join("data.lock"))?, lock);
+    assert!(!work.join("data/cows").exists(), "{stderr}");
     Ok(())
 }
 
@@ -2211,11 +2353,9 @@ fn a_stopped_add_says_the_project_is_as_it_was_and_a_rerun_continues() -> Result
     running.interrupt()?;
     let (code, stderr) = running.finish()?;
     assert_eq!(code, Some(130), "{stderr}");
-    assert!(
-        stderr.contains("Stopped")
-            && stderr.contains("the add left data.toml and data.lock unchanged"),
-        "{stderr}"
-    );
+    let kept = told_a_stop(&stderr, "    Stopped, and nothing was added")?;
+    assert!(kept.starts_with("            the "), "{stderr}");
+    assert_eq!(stderr.matches("nothing was added").count(), 1, "{stderr}");
     assert_eq!(
         (
             fs::read(work.join("data.toml"))?,
@@ -2418,7 +2558,7 @@ fn a_first_add_cancelled_at_a_terminal_leaves_nothing() -> Result {
     let home = sandbox.folder("home")?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
     let asked = sandbox.command(&["add", &server.url]);
-    let Some((code, screen)) = crate::support::typed(&home, &asked, "", "", "n")? else {
+    let Some((code, screen)) = crate::support::typed(&home, &asked, "", "", "n\r")? else {
         return Ok(());
     };
     assert!(screen.contains("your home folder"), "{screen}");
@@ -2468,14 +2608,9 @@ fn a_cancel_at_a_question_is_no_error() -> Result {
     let home = sandbox.folder("home")?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
     let asked = sandbox.command(&["add", &server.url]);
-    for (keys, code) in [("n", 1), ("\u{3}", 130)] {
-        let Some((exit, screen)) = crate::support::typed(
-            &home,
-            &asked,
-            "-isig",
-            "start the project there anyway?",
-            keys,
-        )?
+    for (keys, code) in [("n\r", 1), ("\u{3}", 130)] {
+        let Some((exit, screen)) =
+            crate::support::typed(&home, &asked, "-isig", "start one anyway?", keys)?
         else {
             return Ok(());
         };
@@ -2492,6 +2627,107 @@ fn a_cancel_at_a_question_is_no_error() -> Result {
         assert_eq!(listed(&home)?, Vec::<String>::new(), "{screen}");
     }
     assert_eq!(server.requests().len(), 0);
+    Ok(())
+}
+
+/// no or ctrl-c at the question about a large download an add needs is a cancel, and the add has
+/// changed nothing by then: it writes data.toml and data.lock only once every file is in.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cancelled_download_of_an_add_says_nothing_changed() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let work = sandbox.work();
+    let before = (
+        fs::read(work.join("data.toml"))?,
+        fs::read(work.join("data.lock"))?,
+    );
+    let huge = || reply("200 OK", &[("Content-Length", "2147483648")], b"");
+    let large = Server::start("/huge.bin", (0..4).map(|_| huge()).collect())?;
+    let command = sandbox.command(&["add", &large.url]);
+    for (keys, code) in [("n\r", 1), ("\u{3}", 130)] {
+        // -isig lets ctrl-c reach the question as the key it reads, whenever it is typed
+        let Some((exit, screen)) = crate::support::typed(
+            &work,
+            &command,
+            "-isig",
+            "download huge.bin (2.0 GiB)?",
+            keys,
+        )?
+        else {
+            return Ok(());
+        };
+        assert_eq!(exit, Some(code), "{keys:?}: {screen}");
+        assert!(
+            screen.contains("  Cancelled the download of huge.bin (2.0 GiB), so nothing changed\n"),
+            "{keys:?}: {screen}"
+        );
+        assert!(!screen.contains("error:"), "{keys:?}: {screen}");
+        assert_eq!(
+            (
+                fs::read(work.join("data.toml"))?,
+                fs::read(work.join("data.lock"))?
+            ),
+            before,
+            "{screen}"
+        );
+    }
+    Ok(())
+}
+
+/// a sync asks before it downloads what placing needs, once data.lock is as data.toml asks. no
+/// to that question says nothing changed when data.lock was already so, and does not say it
+/// when the same sync just wrote data.lock.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cancelled_download_of_a_sync_says_nothing_changed_only_when_so() -> Result {
+    let sandbox = Sandbox::new()?;
+    let work = sandbox.work();
+    let large = Server::start("/files/huge.bin", vec![file(b"eleven byte", "\"h\"")])?;
+    let cows = Server::start("/files/cows.csv", vec![file(b"cow\n", "\"c\"")])?;
+    for (server, name) in [(&large, "huge"), (&cows, "cows")] {
+        let output = sandbox.run(&["add", &server.url, "--as", name])?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    }
+    // data.lock now pins 2 GiB for the file, which the cache does not hold, so placing it again
+    // asks first
+    let pinned = fs::read_to_string(work.join("data.lock"))?;
+    let grown = pinned.replace("size = 11,", "size = 2147483648,");
+    assert_ne!(grown, pinned);
+    fs::write(work.join("data.lock"), &grown)?;
+    delete(&work.join("data/huge/huge.bin"))?;
+    let sync = sandbox.command(&["sync"]);
+    let question = "download 1 file (2.0 GiB)?";
+    let Some((exit, screen)) = crate::support::typed(&work, &sync, "", question, "n\r")? else {
+        return Ok(());
+    };
+    assert_eq!(exit, Some(1), "{screen}");
+    assert!(
+        screen.contains("  Cancelled the download of 1 file (2.0 GiB), so nothing changed\n"),
+        "{screen}"
+    );
+    assert_eq!(fs::read_to_string(work.join("data.lock"))?, grown);
+    // with cows gone from data.toml, the sync writes data.lock before it asks
+    let manifest = fs::read_to_string(work.join("data.toml"))?;
+    let kept: Vec<&str> = manifest
+        .split("\n\n")
+        .filter(|table| !table.starts_with("[datasets.cows]"))
+        .collect();
+    fs::write(work.join("data.toml"), kept.join("\n\n"))?;
+    let Some((exit, screen)) = crate::support::typed(&work, &sync, "", question, "n\r")? else {
+        return Ok(());
+    };
+    assert_eq!(exit, Some(1), "{screen}");
+    assert!(
+        screen.contains("  Cancelled the download of 1 file (2.0 GiB)\n"),
+        "{screen}"
+    );
+    assert!(!screen.contains("nothing changed"), "{screen}");
+    assert!(
+        !fs::read_to_string(work.join("data.lock"))?.contains("cows"),
+        "{screen}"
+    );
     Ok(())
 }
 

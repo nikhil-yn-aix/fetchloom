@@ -56,7 +56,8 @@ save your files before using `--force`. it can overwrite edited and untracked fi
 a file placed as a hardlink is the cache's own copy, which every project placing that file shares. an edit made in place through any link to it, after making the read-only file writable, changes that shared copy, so it is not kept as an edit: sync marks the cached copy as changed, downloads the file again and puts the pinned file back, without `--force`, in each project whose file is still that copy, the one that made the edit included. to edit a dataset's files, set `copy = true` for it. a file saved anew, as most editors save, is the project's own and stays an edit. the warning reads, with `<path>` replaced by the affected path:
 
 ```text
-<path> was put back as pinned: it is linked to the cache's copy, which was changed. to edit a dataset's files, set copy = true for it in data.toml
+warning: <path> was put back as pinned: it is linked to the cache's copy, which was changed
+  help: to edit a dataset's files, set copy = true for it in data.toml
 ```
 
 a changed hardlink still shared by other projects whose shared copy the cache no longer holds or records, as after the cache folder was deleted, stays with kept reason `shared` until `fetchloom sync --force`, since nothing tells which project made the change.
@@ -97,6 +98,8 @@ each file it would download is listed with its size, or `size unknown` when only
 | inputs reject writes | placement is read-only | set `copy = true` in the dataset and sync |
 | the lock changed unexpectedly | sync updates stale locks | use `sync --locked` in a job that requires committed pins |
 
-## stopping placement
+## stopping a sync
 
-the first ctrl-c stops starting new placements and removals. an operation already in the filesystem may finish. completed files stay recorded; unfinished copies never take their final names. run sync again to finish.
+ctrl-c while a sync resolves or downloads stops it before it places any file. it ends with `Stopped while talking to zenodo.org, so nothing changed`, and a dim line under it says how much the unfinished downloads keep, which is what the next sync goes on from. a sync that already wrote `data.lock`, which it does before it downloads what placing needs, keeps the new `data.lock` and says `so the data folder is as it was` instead.
+
+during placement, the first ctrl-c stops starting new placements and removals. an operation already in the filesystem may finish. completed files stay recorded; unfinished copies never take their final names. run sync again to finish.

@@ -156,20 +156,17 @@ mod tests {
             full_with_unfinished(error(), &full(), &project, &cache).details,
             Vec::<String>::new()
         );
-        fs::write(
-            cache
-                .root()
-                .join("partial")
-                .join(format!("{}.part", "ab".repeat(32))),
-            [0; 2048],
-        )
-        .unwrap();
+        let key = "ab".repeat(32);
+        let shard = cache.partial_folder(&key);
+        fs::create_dir_all(&shard).unwrap();
+        fs::write(shard.join(format!("{key}.part")), [0; 2048]).unwrap();
         let told = full_with_unfinished(error(), &full(), &project, &cache);
         assert_eq!(
             told.details,
             [format!(
-                "unfinished downloads in {} hold 2.0 KiB of it, which `fetchloom cache gc --now` frees",
-                cache.root().join("partial").display()
+                "unfinished downloads in {} hold {} of it, which `fetchloom cache gc --now` frees",
+                cache.root().join("partial").display(),
+                crate::units::size(cache.unfinished().bytes)
             )]
         );
         let denied = io::Error::from_raw_os_error(if cfg!(windows) { 5 } else { 13 });

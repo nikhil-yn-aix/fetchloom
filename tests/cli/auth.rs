@@ -266,3 +266,106 @@ fn a_key_the_source_refuses_is_not_saved() -> Result {
     );
     Ok(())
 }
+
+/// q typed to quit at the question whether to save a key is no answer: the question asks again,
+/// and the key is never saved as if it were a yes, though enter alone means yes there.
+#[cfg(target_os = "linux")]
+#[test]
+fn q_at_the_question_to_save_a_key_asks_again_and_saves_nothing() -> Result {
+    let sandbox = Sandbox::new()?;
+    let login = sandbox.command(&["auth", "login", "hf", "--offline"]);
+    let Some((_, screen)) = crate::support::typed(
+        &sandbox.work(),
+        &login,
+        "",
+        "        key ",
+        "hf_test1234567890\rq\rn\r",
+    )?
+    else {
+        return Ok(());
+    };
+    assert!(
+        !home(&sandbox).join(".cache/huggingface/token").exists(),
+        "{screen}"
+    );
+    assert!(!screen.contains("saved to"), "{screen}");
+    assert!(screen.contains("? [Y/n] q\n"), "{screen}");
+    assert!(
+        screen.contains("type y or n, or press ctrl-c to cancel\n"),
+        "{screen}"
+    );
+    Ok(())
+}
+
+/// `--yes` answers the questions signing in asks, as it answers every other question, so a key
+/// typed once is saved without another question.
+#[cfg(target_os = "linux")]
+#[test]
+fn yes_answers_the_question_to_save_a_key() -> Result {
+    let sandbox = Sandbox::new()?;
+    let login = sandbox.command(&["auth", "login", "hf", "--offline", "--yes"]);
+    let Some((code, screen)) = crate::support::typed(
+        &sandbox.work(),
+        &login,
+        "",
+        "        key ",
+        "hf_test1234567890\r",
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(0), "{screen}");
+    assert!(
+        home(&sandbox).join(".cache/huggingface/token").exists(),
+        "{screen}"
+    );
+    assert!(!screen.contains("[Y/n]"), "{screen}");
+    Ok(())
+}
+
+/// a no while signing in, to saving the key or to replacing one, and while signing out, to
+/// removing a key other tools read, changes nothing and ends as a cancel: one line says what was
+/// cancelled, and the exit code is 1, as for any no.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_no_while_signing_in_or_out_is_a_cancel_that_changes_nothing() -> Result {
+    let sandbox = Sandbox::new()?;
+    let token = home(&sandbox).join(".cache/huggingface/token");
+    let login = sandbox.command(&["auth", "login", "hf", "--offline"]);
+    let signing = "  Cancelled signing in to hugging face, so nothing changed\n";
+    let Some((code, screen)) = crate::support::typed(
+        &sandbox.work(),
+        &login,
+        "",
+        "        key ",
+        "hf_test1234567890\rn\r",
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(1), "{screen}");
+    assert!(screen.contains(signing), "{screen}");
+    assert!(!token.exists(), "{screen}");
+    std::fs::create_dir_all(token.parent().ok_or("no folder")?)?;
+    std::fs::write(&token, "hf_old\n")?;
+    let Some((code, screen)) =
+        crate::support::typed(&sandbox.work(), &login, "", "replace it?", "n\r")?
+    else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(1), "{screen}");
+    assert!(screen.contains(signing), "{screen}");
+    let logout = sandbox.command(&["auth", "logout", "hf"]);
+    let Some((code, screen)) =
+        crate::support::typed(&sandbox.work(), &logout, "", "remove it from", "n\r")?
+    else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(1), "{screen}");
+    assert!(
+        screen.contains("  Cancelled removing the hugging face key, so nothing changed\n"),
+        "{screen}"
+    );
+    assert_eq!(std::fs::read_to_string(&token)?, "hf_old\n");
+    Ok(())
+}

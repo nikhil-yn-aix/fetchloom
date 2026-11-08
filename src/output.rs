@@ -122,6 +122,10 @@ struct WorkDone {
     elapsed_ms: u64,
 }
 
+/// the widest a list of datasets lets its reference column grow. a longer reference runs past it
+/// on its own row, so one long name does not push every other title and fact off the terminal.
+pub(crate) const REFERENCE_COLUMN: usize = 48;
+
 impl Output {
     /// `logs` says debug logs share stderr, which bars would garble.
     pub(crate) fn new(style: Style, level: Level, json: bool, logs: bool) -> Output {
@@ -142,10 +146,13 @@ impl Output {
             hints: true,
         };
         if !unread.is_empty() {
-            output.warn(&format!(
-                "FETCHLOOM_COLORS: kept the default for {}; entries look like done=green, work=214 or accent=#d787ff",
-                unread.join(", ")
-            ));
+            output.warn_with(
+                &format!(
+                    "FETCHLOOM_COLORS: kept the default for {}",
+                    unread.join(", ")
+                ),
+                "entries look like done=green, work=214 or accent=#d787ff",
+            );
         }
         output
     }
@@ -212,6 +219,23 @@ impl Output {
             self.line(&format!(
                 "{yellow}warning:{yellow:#} {}",
                 accented(&plain(text), Paint::new(), self.style.color)
+            ));
+        }
+    }
+
+    /// a warning and what to do about it, the help on a line of its own as an error's is, so
+    /// neither runs long. `--json` and the python package get them as one sentence.
+    pub(crate) fn warn_with(&self, text: &str, help: &str) {
+        self.warnings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(format!("{text}; {help}"));
+        if self.tells(Level::Quiet) {
+            let yellow = toned(self.style.color, Tone::Warn);
+            self.line(&format!(
+                "{yellow}warning:{yellow:#} {}\n{}",
+                accented(&plain(text), Paint::new(), self.style.color),
+                help_line(help, self.style.color)
             ));
         }
     }
@@ -380,19 +404,12 @@ impl Output {
     }
 
     /// a failure: the sentence, its supporting lines, and what to do next. a cancel the person
-    /// chose is no failure, so it is one plain line of what was cancelled, then the help as a hint.
+    /// chose is no failure, so it is one plain line of what was cancelled, then the help as a
+    /// hint, and neither is a stop they asked for, which is one plain line of where it stopped.
     pub(crate) fn error(&self, error: &Error) {
-        if self.json {
-            return;
+        if !self.json {
+            self.line(&failure_text(error, self.level, self.style.color));
         }
-        if let Some(what) = &error.cancelled {
-            self.line(&verb_line("Cancelled", what, Tone::Warn, self.style.color));
-            if let Some(help) = &error.help {
-                self.line(&hint_line(help, self.style.color));
-            }
-            return;
-        }
-        self.line(&error_text(error, self.level, self.style.color));
     }
 
     /// a bar for one download, hidden unless a person is watching the terminal.
@@ -454,7 +471,8 @@ impl Output {
         !self.json && self.style.interactive && std::io::stdin().is_terminal()
     }
 
-    /// a yes or no question whose enter key means `default`, or none when nobody can answer.
+    /// a yes or no question whose enter key means `default`, or none when nobody can answer. an
+    /// answer that is neither yes nor no asks it again.
     pub(crate) fn ask_yes_no(&self, question: &str, default: bool) -> Result<Option<bool>, Error> {
         if !self.can_ask() {
             return Ok(None);
@@ -462,23 +480,34 @@ impl Output {
         let ask = || {
             let terminal = console::Term::stderr();
             let choices = if default { "[Y/n]" } else { "[y/N]" };
-            let _ = terminal.write_str(&format!("{question} {choices} "));
-            // read ctrl-c as a key on both platforms instead of leaving a blocking read
-            // waiting after the signal handler asks network tasks to stop.
-            let answer = loop {
-                match confirmation_key(terminal.read_key_raw(), default) {
-                    Ok(None) => {}
-                    answer => break answer,
+            loop {
+                let _ = terminal.write_str(&format!("{question} {choices} "));
+                let mut shown = 0_usize;
+                // read ctrl-c as a key on both platforms instead of leaving a blocking read
+                // waiting after the signal handler asks network tasks to stop.
+                let answer = answer(
+                    || terminal.read_key_raw(),
+                    |edit| {
+                        match edit {
+                            Edit::Typed(_) => shown += 1,
+                            Edit::Erased(_) => shown -= 1,
+                        }
+                        echo(&terminal, edit);
+                    },
+                    default,
+                );
+                // enter alone shows what it chose, after the question, which may have wrapped
+                let chosen = match answer {
+                    Ok(Some(true)) if shown == 0 => "yes",
+                    Ok(Some(false)) if shown == 0 => "no",
+                    _ => "",
+                };
+                let _ = terminal.write_line(chosen);
+                if !matches!(answer, Ok(None)) {
+                    return answer;
                 }
-            };
-            // the question may have wrapped, so the answer goes after it rather than over it
-            let selected = match &answer {
-                Ok(Some(true)) => "yes",
-                Ok(Some(false)) => "no",
-                _ => "",
-            };
-            let _ = terminal.write_line(selected);
-            answer
+                let _ = terminal.write_line("type y or n, or press ctrl-c to cancel");
+            }
         };
         self.asking(ask)
     }
@@ -499,14 +528,9 @@ impl Output {
                 let read = typed_line(
                     || terminal.read_key_raw(),
                     |edit| {
-                        let mut bytes = [0; 4];
-                        let _ = match edit {
-                            _ if hidden => Ok(()),
-                            Edit::Typed(typed) => terminal.write_str(typed.encode_utf8(&mut bytes)),
-                            Edit::Erased(erased) => terminal.clear_chars(
-                                console::measure_text_width(erased.encode_utf8(&mut bytes)),
-                            ),
-                        };
+                        if !hidden {
+                            echo(&terminal, edit);
+                        }
                     },
                 );
                 // keys read one by one bring no line break of their own
@@ -730,7 +754,7 @@ impl Output {
 
     /// says that a first ctrl-c was heard, and what a second one does.
     pub(crate) fn stopping(&self) {
-        self.mark("Stopping", "press ctrl-c again to quit now");
+        self.mark("Stopping", "(press ctrl-c again to quit at once)");
     }
 
     /// clears the bars and shows the cursor again, for a run that ends at once, as at a second
@@ -980,9 +1004,55 @@ fn verb_line(verb: &str, text: &str, tone: Tone, color: bool) -> String {
     )
 }
 
+/// what [`Output::error`] writes for `error`.
+fn failure_text(error: &Error, level: Level, color: bool) -> String {
+    if let Some(what) = &error.cancelled {
+        let mut text = verb_line("Cancelled", what, Tone::Warn, color);
+        if let Some(help) = &error.help {
+            text.push('\n');
+            text.push_str(&hint_line(help, color));
+        }
+        return text;
+    }
+    if error.kind == crate::error::Kind::Interrupted {
+        return stopped_text(error, color);
+    }
+    error_text(error, level, color)
+}
+
+/// a stop the person asked for: a `Stopped` line made from the error's sentence, which every stop
+/// starts with "stopped", its supporting lines dim under it, and its help as a hint.
+fn stopped_text(error: &Error, color: bool) -> String {
+    let style = toned(color, Tone::Warn);
+    let dim = paint(color, Paint::new().dimmed());
+    let message = plain(&error.message);
+    let rest = match message.strip_prefix("stopped") {
+        Some(rest) => Cow::Borrowed(rest),
+        // a sentence that does not say so still reads, after a colon
+        None => Cow::Owned(format!(": {message}")),
+    };
+    let mut text = format!(
+        "{style}{:>11}{style:#}{}",
+        "Stopped",
+        accented(&rest, Paint::new(), color)
+    );
+    for line in &error.details {
+        let _ = write!(
+            text,
+            "\n{:>11} {dim}{}{dim:#}",
+            "",
+            accented(&plain(line), dim, color)
+        );
+    }
+    if let Some(help) = &error.help {
+        text.push('\n');
+        text.push_str(&hint_line(help, color));
+    }
+    text
+}
+
 fn error_text(error: &Error, level: Level, color: bool) -> String {
     let red = toned(color, Tone::Fail);
-    let cyan = paint(color, accent().bold());
     let dim = paint(color, Paint::new().dimmed());
     let mut text = format!(
         "{red}error:{red:#} {}",
@@ -996,11 +1066,8 @@ fn error_text(error: &Error, level: Level, color: bool) -> String {
         );
     }
     if let Some(help) = &error.help {
-        let _ = write!(
-            text,
-            "\n  {cyan}help:{cyan:#} {}",
-            accented(&plain(help), Paint::new(), color)
-        );
+        text.push('\n');
+        text.push_str(&help_line(help, color));
     }
     if level >= Level::Verbose {
         let _ = write!(text, "\n  {dim}kind: {}{dim:#}", error.kind.name());
@@ -1011,6 +1078,15 @@ fn error_text(error: &Error, level: Level, color: bool) -> String {
 fn hint_line(text: &str, color: bool) -> String {
     let dim = paint(color, Paint::new().dimmed());
     format!("  {dim}hint: {}{dim:#}", accented(&plain(text), dim, color))
+}
+
+/// what to do about a warning or an error, on a line of its own.
+fn help_line(text: &str, color: bool) -> String {
+    let cyan = paint(color, accent().bold());
+    format!(
+        "  {cyan}help:{cyan:#} {}",
+        accented(&plain(text), Paint::new(), color)
+    )
 }
 
 /// the one color for what a person types, commands and options, wherever they appear. the stream
@@ -1112,24 +1188,41 @@ fn typed_line(
     }
 }
 
-fn confirmation_key(
-    key: std::io::Result<console::Key>,
+/// one answer to a yes or no question, a line typed with `key` and each change told to
+/// `edited`: y or yes, n or no in any case, or enter alone for `default`. any other line, such as
+/// q typed to quit, is none, so the question is asked again rather than taking the default.
+/// ctrl-c cancels the question, and a terminal that closed answers no.
+fn answer(
+    key: impl FnMut() -> std::io::Result<console::Key>,
+    edited: impl FnMut(Edit),
     default: bool,
 ) -> Result<Option<bool>, Error> {
-    let key = match key {
-        Ok(key) => key,
-        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => console::Key::CtrlC,
+    let line = match typed_line(key, edited) {
+        Ok(line) => line,
+        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+            return Err(
+                Error::new(crate::error::Kind::Interrupted, "stopped").cancelled("the question")
+            );
+        }
         Err(_) => return Ok(Some(false)),
     };
-    match key {
-        console::Key::CtrlC => {
-            Err(Error::new(crate::error::Kind::Interrupted, "stopped").cancelled("the question"))
-        }
-        console::Key::Char('y' | 'Y') => Ok(Some(true)),
-        console::Key::Char('n' | 'N') => Ok(Some(false)),
-        console::Key::Enter => Ok(Some(default)),
+    match line.trim().to_lowercase().as_str() {
+        "" => Ok(Some(default)),
+        "y" | "yes" => Ok(Some(true)),
+        "n" | "no" => Ok(Some(false)),
         _ => Ok(None),
     }
+}
+
+/// shows on `terminal` a change to an answer as it is typed.
+fn echo(terminal: &console::Term, edit: Edit) {
+    let mut bytes = [0; 4];
+    let _ = match edit {
+        Edit::Typed(typed) => terminal.write_str(typed.encode_utf8(&mut bytes)),
+        Edit::Erased(erased) => {
+            terminal.clear_chars(console::measure_text_width(erased.encode_utf8(&mut bytes)))
+        }
+    };
 }
 
 /// a pasted secret shown without giving it away: a long key keeps 4 characters at each end so a
@@ -1144,7 +1237,10 @@ fn masked(secret: &str) -> String {
     } else {
         "*".repeat(count.min(12))
     };
-    format!("{shown} \u{b7} {count} characters")
+    format!(
+        "{shown} \u{b7} {}",
+        units::count(count as u64, "character", "characters")
+    )
 }
 
 /// `text` with control characters written out as escapes, so text from a server cannot move the
@@ -1285,6 +1381,57 @@ mod tests {
         );
     }
 
+    /// a stop the person asked for is no failure, as a cancel they chose is not: a `Stopped`
+    /// line in the warning color made from the error's sentence, its supporting lines dim under
+    /// it and its help as a hint, never `error:`, even with -v.
+    #[test]
+    fn a_stop_is_a_plain_line_not_an_error() {
+        use crate::error::{Error, Kind};
+        let kept = "the 18.3 MiB downloaded so far is kept, and the next run continues from there";
+        let stop = Error::new(Kind::Interrupted, "stopped while talking to 127.0.0.1")
+            .detail(kept)
+            .help("run `fetchloom sync` again");
+        assert_eq!(
+            super::failure_text(&stop, Level::Verbose, false)
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "    Stopped while talking to 127.0.0.1",
+                &format!("            {kept}"),
+                "  hint: run `fetchloom sync` again",
+            ]
+        );
+        for (message, shown) in [
+            ("stopped", "    Stopped"),
+            (
+                "stopped, and nothing was added",
+                "    Stopped, and nothing was added",
+            ),
+            ("the list closed", "    Stopped: the list closed"),
+        ] {
+            let stop = Error::new(Kind::Interrupted, message);
+            assert_eq!(super::failure_text(&stop, Level::Normal, false), shown);
+        }
+        let warn = super::toned(true, super::Tone::Warn);
+        let dim = Paint::new().dimmed();
+        assert_eq!(
+            super::failure_text(&stop, Level::Normal, true)
+                .lines()
+                .take(2)
+                .collect::<Vec<_>>(),
+            [
+                format!("{warn}    Stopped{warn:#} while talking to 127.0.0.1"),
+                format!("            {dim}{kept}{dim:#}"),
+            ]
+        );
+        // a cancel at a question, which ctrl-c ends as interrupted too, still says what it cancelled
+        let cancel = Error::new(Kind::Interrupted, "stopped").cancelled("the question");
+        assert_eq!(
+            super::failure_text(&cancel, Level::Normal, false),
+            "  Cancelled the question"
+        );
+    }
+
     #[test]
     fn a_pasted_secret_shows_only_its_ends_and_length() {
         assert_eq!(
@@ -1293,6 +1440,11 @@ mod tests {
         );
         assert_eq!(masked("hunter2"), "******* \u{b7} 7 characters");
         assert_eq!(masked(&"p".repeat(20)), "************ \u{b7} 20 characters");
+    }
+
+    #[test]
+    fn a_pasted_secret_of_one_character_is_counted_as_one_character() {
+        assert_eq!(masked("q"), "* \u{b7} 1 character");
     }
 
     #[test]
@@ -1490,29 +1642,49 @@ mod tests {
             Ok(console::Key::CtrlC),
             Err(std::io::ErrorKind::Interrupted.into()),
         ] {
-            let error = super::confirmation_key(key, false).unwrap_err();
+            let mut keys = std::iter::once(key);
+            let error = super::answer(|| keys.next().unwrap(), |_| {}, false).unwrap_err();
             assert_eq!(error.kind, crate::error::Kind::Interrupted);
             assert_eq!(error.kind.exit_code(), 130);
             assert_eq!(error.message, "stopped");
+            assert_eq!(error.cancelled.as_deref(), Some("the question"));
         }
     }
 
+    /// y or yes and n or no answer a question in any case, and enter alone takes its default.
+    /// anything else, such as q typed to quit, is asked again, so it never saves or downloads
+    /// anything as a yes would.
     #[test]
-    fn a_question_keeps_yes_no_and_default_answers() {
-        for (key, answer) in [
-            (console::Key::Char('y'), Some(true)),
-            (console::Key::Char('Y'), Some(true)),
-            (console::Key::Char('n'), Some(false)),
-            (console::Key::Char('N'), Some(false)),
-            (console::Key::Enter, Some(false)),
-            (console::Key::Unknown, None),
-        ] {
-            assert_eq!(super::confirmation_key(Ok(key), false).unwrap(), answer);
+    fn an_answer_other_than_yes_or_no_is_asked_again_not_taken_as_the_default() {
+        for default in [true, false] {
+            for (typed, said) in [
+                ("y", Some(true)),
+                ("Yes", Some(true)),
+                (" yes ", Some(true)),
+                ("n", Some(false)),
+                ("NO", Some(false)),
+                ("", Some(default)),
+                ("q", None),
+                ("quit", None),
+                ("yeah", None),
+                ("y n", None),
+            ] {
+                let mut keys = typed
+                    .chars()
+                    .map(console::Key::Char)
+                    .chain([console::Key::Enter])
+                    .map(Ok);
+                let read = super::answer(|| keys.next().unwrap(), |_| {}, default);
+                assert_eq!(read.unwrap(), said, "{typed:?}, {default} by default");
+            }
         }
-        assert_eq!(
-            super::confirmation_key(Err(std::io::ErrorKind::UnexpectedEof.into()), false).unwrap(),
-            Some(false)
-        );
+    }
+
+    /// a terminal that closed before an answer came, as at the end of its input, answers no.
+    #[test]
+    fn a_question_whose_terminal_closed_is_answered_no() {
+        let closed = || Err(std::io::ErrorKind::UnexpectedEof.into());
+        assert_eq!(super::answer(closed, |_| {}, true).unwrap(), Some(false));
     }
 
     #[test]

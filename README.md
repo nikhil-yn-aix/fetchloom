@@ -3,12 +3,14 @@
 fetchloom is uv for research data on windows, linux and macos, on x86_64 and arm64.
 
 ```text
+$ mkdir iris-study && cd iris-study
 $ fetchloom add https://huggingface.co/datasets/scikit-learn/iris
    Resolved hf:datasets/scikit-learn/iris@0bda0ce · 4 files · 18.1 KiB · cc0-1.0
  Downloaded 4 files · 18.1 KiB in 287 ms
     Started a project in /home/ada/iris-study
       Added iris, its files are in data/iris
   hint: scripts can find it with `fetchloom path iris`
+  next: commit data.toml and data.lock; anyone who clones runs `fetchloom sync`
 ```
 
 `fetchloom add iris` does the same from a name: it searches hugging face, kaggle and zenodo and lets you choose. a link, a DOI or an id such as `kaggle:uciml/iris` works too, and `fetchloom get iris` downloads once, without a project.

@@ -229,6 +229,50 @@ fn a_killed_download_continues_with_a_range_from_its_last_second() -> Result {
     Ok(())
 }
 
+/// ctrl-c during a download is a stop the person asked for, not an error: a note says a second
+/// ctrl-c quits at once, then one `Stopped` line says where it stopped and a dim line under it
+/// what the download kept. the exit code stays 130.
+#[cfg(unix)]
+#[test]
+fn a_stopped_get_says_so_in_a_plain_line() -> Result {
+    let body: Vec<u8> = (0..1u32 << 20).map(|n| (n % 251) as u8).collect();
+    let sandbox = Sandbox::new()?;
+    let server = Server::slow_file("/big.bin", body)?;
+    let mut child = sandbox
+        .command(&["get", &server.url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let arrived = part_reaches(&sandbox, 1, &mut child)?;
+    let sent = std::process::Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()?;
+    let output = child.wait_with_output()?;
+    let stderr = text(&output.stderr)?;
+    assert!(arrived > 0 && sent.success(), "{stderr}");
+    assert_eq!(output.status.code(), Some(130), "{stderr}");
+    let told: Vec<&str> = stderr.lines().collect();
+    assert!(
+        told.contains(&"   Stopping (press ctrl-c again to quit at once)"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("error:"), "{stderr}");
+    let [.., stopped, kept] = told.as_slice() else {
+        return Err(format!("stderr ends before the stop's lines: {stderr}").into());
+    };
+    assert_eq!(
+        *stopped, "    Stopped while talking to 127.0.0.1",
+        "{stderr}"
+    );
+    assert!(
+        kept.starts_with("            the ")
+            && kept.ends_with(" downloaded so far is kept, and the next run continues from there"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
 /// waits until an unfinished download in the cache holds `size` bytes, or the run ends, and says
 /// how many it holds.
 fn part_reaches(sandbox: &Sandbox, size: u64, run: &mut Child) -> Result<u64> {
@@ -488,7 +532,8 @@ fn a_large_download_needs_a_yes_when_nobody_can_answer() -> Result {
 }
 
 /// at a terminal, no or ctrl-c at the question about a large download is a cancel, not an
-/// error: one line says what was cancelled, and the exit codes stay 1 and 130.
+/// error: one line says what was cancelled and that nothing changed, and the exit codes stay 1
+/// and 130.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_large_download_cancelled_at_its_question_is_no_error() -> Result {
@@ -496,7 +541,7 @@ fn a_large_download_cancelled_at_its_question_is_no_error() -> Result {
     let huge = || reply("200 OK", &[("Content-Length", "2147483648")], b"");
     let server = Server::start("/huge.bin", vec![huge(), huge()])?;
     let command = sandbox.command(&["get", &server.url]);
-    for (keys, code) in [("n", 1), ("\u{3}", 130)] {
+    for (keys, code) in [("n\r", 1), ("\u{3}", 130)] {
         // -isig lets ctrl-c reach the question as the key it reads, whenever it is typed
         let Some((exit, screen)) = crate::support::typed(
             &sandbox.work(),
@@ -511,7 +556,7 @@ fn a_large_download_cancelled_at_its_question_is_no_error() -> Result {
         assert!(screen.contains("download huge.bin (2.0 GiB)?"), "{screen}");
         assert_eq!(exit, Some(code), "{keys:?}: {screen}");
         assert!(
-            screen.contains("  Cancelled the download of huge.bin (2.0 GiB)\n"),
+            screen.contains("  Cancelled the download of huge.bin (2.0 GiB), so nothing changed\n"),
             "{keys:?}: {screen}"
         );
         assert!(!screen.contains("error:"), "{keys:?}: {screen}");
@@ -700,7 +745,7 @@ fn data_file_links_warn_when_the_server_returns_html() -> Result {
         let stderr = text(&output.stderr)?;
         assert_eq!(output.status.code(), Some(0), "{stderr}");
         let message = format!(
-            "{} came back as a web page, not a data file. the link may open a page instead of downloading; look for a download or raw link",
+            "{} came back as a web page, not a data file. the link may open a page instead of downloading\n  help: look for a download or raw link",
             &path[1..]
         );
         assert_eq!(stderr.contains(&message), warns, "{stderr}");

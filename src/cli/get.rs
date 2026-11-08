@@ -273,7 +273,11 @@ async fn one(
     approve(context, &cache, &wanted.jobs)?;
     let started = Instant::now();
     let jobs = std::mem::take(&mut wanted.jobs);
-    let fetched = fetch::all(context, net, &cache, jobs).await?;
+    // nothing is placed before every file is in, so a download cancelled at its question
+    // changed nothing
+    let fetched = fetch::all(context, net, &cache, jobs)
+        .await
+        .map_err(Error::unchanged)?;
     let done = finish(
         context,
         &cache,
@@ -325,10 +329,10 @@ async fn many(
     let started = Instant::now();
     let mut fetched: Vec<Vec<Result<Fetched, Error>>> = links.iter().map(|_| Vec::new()).collect();
     if !jobs.is_empty() {
-        for (owner, result) in owners
-            .into_iter()
-            .zip(fetch::apart(context, net, &cache, jobs).await?)
-        {
+        let fetched_all = fetch::apart(context, net, &cache, jobs)
+            .await
+            .map_err(Error::unchanged)?;
+        for (owner, result) in owners.into_iter().zip(fetched_all) {
             fetched[owner].push(result);
         }
     }
@@ -770,14 +774,18 @@ fn some_failed(links: &[String], failed: &[(usize, Error)]) -> Error {
         .all(|(_, error)| error.help == first.help)
         .then(|| first.help.clone())
         .flatten();
-    let mut error = Error::new(
-        first.kind,
-        format!(
-            "{} of {} could not be fetched",
-            failed.len(),
-            units::count(links.len() as u64, "link", "links")
-        ),
+    let failed_links = format!(
+        "{} of {} could not be fetched",
+        failed.len(),
+        units::count(links.len() as u64, "link", "links")
     );
+    // a stop says first that it stopped, as every stop does
+    let message = if first.kind == Kind::Interrupted {
+        format!("stopped, and {failed_links}")
+    } else {
+        failed_links
+    };
+    let mut error = Error::new(first.kind, message);
     error.failures = failed
         .iter()
         .map(|(index, failure)| FileFailure {
@@ -805,6 +813,8 @@ fn some_failed(links: &[String], failed: &[(usize, Error)]) -> Error {
     }))
 }
 
+/// asks before the run's downloads when they are large. nothing is placed yet, so a cancel there
+/// changed nothing.
 fn approve(context: &Context, cache: &Cache, jobs: &[Job]) -> Result<(), Error> {
     if context.offline.enabled() {
         return Ok(());
@@ -823,6 +833,7 @@ fn approve(context: &Context, cache: &Cache, jobs: &[Job]) -> Result<(), Error> 
         &units::count(missing.len() as u64, "file", "files"),
         size,
     )
+    .map_err(Error::unchanged)
 }
 
 /// the names the files will have, and the paths they will take in the folder when the cache
@@ -1204,6 +1215,24 @@ mod tests {
             "https://***@example.org/a.csv?token=***&v=1"
         );
         assert_eq!(shown("zenodo:1"), "zenodo:1");
+    }
+
+    /// links that a stop kept from their folders end the run as that stop, which says first that
+    /// it stopped, as every stop does.
+    #[test]
+    fn links_a_stop_kept_from_their_folders_end_as_a_stop() {
+        let links = [
+            "https://example.org/a.csv".to_owned(),
+            "zenodo:1".to_owned(),
+        ];
+        let stopped = some_failed(&links, &[(1, crate::stop::Stop::stopped())]);
+        assert_eq!(stopped.kind, Kind::Interrupted);
+        assert_eq!(
+            stopped.message,
+            "stopped, and 1 of 2 links could not be fetched"
+        );
+        let failed = some_failed(&links, &[(0, Error::new(Kind::SourceInvalid, "x"))]);
+        assert_eq!(failed.message, "1 of 2 links could not be fetched");
     }
 
     fn approval_context() -> Context {
