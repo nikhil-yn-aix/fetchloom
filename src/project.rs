@@ -276,7 +276,52 @@ impl Project {
     /// replaces a file at the project's root in one step.
     pub(crate) fn write(&self, name: &str, bytes: &[u8]) -> Result<(), Error> {
         write_atomically(&self.root.join(name), bytes)
-            .map_err(|err| Error::io(format_args!("could not write {name}"), &err))
+            .map_err(|err| self.refused(format_args!("could not write {name}"), &err))
+    }
+
+    /// fails, naming the folder, when the project folder is read-only for this user, so a
+    /// command finds out before it does work it could not record. elsewhere than unix the first
+    /// write finds out instead.
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::unnecessary_wraps,
+            clippy::unused_self,
+            reason = "unix asks the folder; other platforms learn it from the first write"
+        )
+    )]
+    pub(crate) fn check_writable(&self) -> Result<(), Error> {
+        #[cfg(unix)]
+        if let Err(err) = rustix::fs::access(&self.root, rustix::fs::Access::WRITE_OK) {
+            let err = io::Error::from(err);
+            if read_only(&self.root, &err) {
+                return Err(Error::new(
+                    Kind::LocalIo,
+                    format!(
+                        "the project folder {} is read-only, so nothing in it can change",
+                        self.root.display()
+                    ),
+                )
+                .help("make that folder writable for you, then run the command again"));
+            }
+        }
+        Ok(())
+    }
+
+    /// the error for `doing`, which failed with `err`: one naming the project folder when that
+    /// folder is read-only for this user, as that is what to fix.
+    fn refused(&self, doing: impl std::fmt::Display, err: &io::Error) -> Error {
+        if read_only(&self.root, err) {
+            return Error::new(
+                Kind::LocalIo,
+                format!(
+                    "{doing}: the project folder {} is read-only",
+                    self.root.display()
+                ),
+            )
+            .help("make that folder writable for you, then run the command again");
+        }
+        Error::io(doing, err)
     }
 
     /// saves exact metadata before a command changes it, without exposing recovery text in logs.
@@ -330,24 +375,106 @@ impl Project {
     }
 
     fn hold_at(&self, command: &str, now: SystemTime) -> Result<Hold, Error> {
-        let folder = self.inner()?;
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(folder.join("lock"))
-            .map_err(|err| Error::io("could not open the project lock", &err))?;
-        let lock = match file.try_lock() {
-            Ok(()) => Some(file),
-            Err(TryLockError::WouldBlock) => return Ok(Hold::Busy),
-            Err(TryLockError::Error(err)) => {
-                tracing::debug!(%err, "this filesystem has no file locks");
-                None
-            }
+        self.hold_with(command, now, names)
+    }
+
+    /// [`Project::hold_at`], with `named` telling whether `.fetchloom/lock` still names the file
+    /// locked. a lock that loses its name is opened again, a few times at most, since only a
+    /// command that set out to start the project and did not removes it, and only once.
+    fn hold_with(
+        &self,
+        command: &str,
+        now: SystemTime,
+        named: impl Fn(&Path, &File) -> io::Result<bool>,
+    ) -> Result<Hold, Error> {
+        const TRIES: usize = 8;
+        let opening = |err: io::Error| Error::io("could not open the project lock", &err);
+        for _ in 0..TRIES {
+            let folder = self.inner()?;
+            let path = folder.join("lock");
+            let file = match crate::cache::open_unfollowed(&path, true) {
+                Ok(file) => file,
+                // a command that set out to start this project, and did not, removed the folder
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                // fetchloom never makes a link there, and a lock on what one names keeps nobody out
+                Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+                    return Err(Error::new(
+                        Kind::ProjectInvalid,
+                        format!(
+                            "{} is a link or a special file, and the project lock must be a plain file",
+                            path.display()
+                        ),
+                    )
+                    .help(format!(
+                        "remove {}, which fetchloom did not make; the next command makes a plain one",
+                        path.display()
+                    )));
+                }
+                Err(err) => return Err(opening(err)),
+            };
+            let lock = match file.try_lock() {
+                // such a command also removes the lock, and a lock on a file with no name keeps
+                // nobody out
+                Ok(()) if !named(&path, &file).map_err(opening)? => continue,
+                Ok(()) => Some(file),
+                Err(TryLockError::WouldBlock) => return Ok(Hold::Busy),
+                Err(TryLockError::Error(err)) => {
+                    tracing::debug!(%err, "this filesystem has no file locks");
+                    None
+                }
+            };
+            return Held { lock, owner: None }
+                .claim(&folder.join("owner"), command, now)
+                .map_err(|err| Error::io("could not claim the project owner", &err));
+        }
+        Err(Error::new(
+            Kind::LocalIo,
+            format!(
+                "could not take the project lock in {}: its lock file kept being removed or replaced",
+                self.own_folder().display()
+            ),
+        )
+        .help("check that nothing but fetchloom changes the .fetchloom folder, then run the command again"))
+    }
+
+    /// ends `held`, the hold of a command that set out to start this project and did not, so its
+    /// folder is as it was. `data`, the data folder it did not find there, goes when it holds only
+    /// empty folders. `.fetchloom` goes when `own` says the command made it and it holds only
+    /// fetchloom's own records, the state among them only once no data folder is left for it to
+    /// describe. a folder holding anything else stays, with all it holds.
+    pub(crate) fn unstart(&self, mut held: Held, data: Option<&Path>, own: bool) {
+        if let Some(data) = data {
+            remove_empty_folders(data);
+        }
+        if !own {
+            return;
+        }
+        let folder = self.own_folder();
+        let described = data.is_none_or(Path::exists);
+        let Ok(entries) = fs::read_dir(&folder) else {
+            return;
         };
-        Held { lock, owner: None }
-            .claim(&folder.join("owner"), command, now)
-            .map_err(|err| Error::io("could not claim the project owner", &err))
+        for entry in entries {
+            let ours = entry.is_ok_and(|entry| match entry.file_name().to_str() {
+                Some(".gitignore" | "lock" | "owner") => true,
+                Some("state") => !described,
+                _ => false,
+            });
+            if !ours {
+                return;
+            }
+        }
+        if let Some(owner) = held.owner.take() {
+            let _ = fs::remove_file(owner);
+        }
+        for name in [".gitignore", "state"] {
+            let _ = fs::remove_file(folder.join(name));
+        }
+        // the lock goes last and while it is still held. a command that waited for it opens its
+        // name again, and finds the lock it takes there to be the only one
+        let _ = fs::remove_file(folder.join("lock"));
+        drop(held);
+        let _ = fs::remove_dir(&folder);
     }
 
     /// the data folder, made sure to be a real folder inside the project with no link on the way,
@@ -465,10 +592,9 @@ impl Project {
             Ok(()) => true,
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
             Err(err) => {
-                return Err(Error::io(
-                    format_args!("could not create {}", folder.display()),
-                    &err,
-                ));
+                return Err(
+                    self.refused(format_args!("could not create {}", folder.display()), &err)
+                );
             }
         };
         let found = fs::symlink_metadata(&folder)
@@ -505,6 +631,64 @@ impl Project {
             format_args!("could not read {}", self.root.join(name).display()),
             err,
         )
+    }
+}
+
+/// whether `path` still names the file `file` has open.
+fn names(path: &Path, file: &File) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let held = file.metadata()?;
+        match fs::symlink_metadata(path) {
+            Ok(named) => Ok(named.dev() == held.dev() && named.ino() == held.ino()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(windows)]
+    {
+        let held = winapi_util::file::information(file)?;
+        let named = match crate::cache::read_unfollowed(path) {
+            Ok(named) => winapi_util::file::information(&named)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        Ok(held.volume_serial_number() == named.volume_serial_number()
+            && held.file_index() == named.file_index())
+    }
+}
+
+/// removes `folder` and the folders in it, when none of them holds anything but empty folders,
+/// and says whether it did. a link is never followed.
+fn remove_empty_folders(folder: &Path) -> bool {
+    if !fs::symlink_metadata(folder).is_ok_and(|found| found.is_dir()) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(folder) else {
+        return false;
+    };
+    let mut empty = true;
+    for entry in entries {
+        empty &= entry.is_ok_and(|entry| remove_empty_folders(&entry.path()));
+    }
+    empty && fs::remove_dir(folder).is_ok()
+}
+
+/// whether `err` means `folder` takes no new entries from this user: the folder, or the disk it
+/// is on, is read-only. a refused rename into a folder says nothing about which side refused, so
+/// the folder is asked. elsewhere than unix only a read-only disk is known for sure.
+fn read_only(folder: &Path, err: &io::Error) -> bool {
+    match err.kind() {
+        io::ErrorKind::ReadOnlyFilesystem => true,
+        #[cfg(unix)]
+        io::ErrorKind::PermissionDenied => {
+            rustix::fs::access(folder, rustix::fs::Access::WRITE_OK).is_err()
+        }
+        _ => {
+            let _ = folder;
+            false
+        }
     }
 }
 
@@ -919,6 +1103,67 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"{}");
     }
 
+    /// a link at `.fetchloom/lock`, which fetchloom never makes, is refused rather than followed,
+    /// whether it names a file or nothing: no lock on what it names would keep anyone out.
+    #[test]
+    fn a_linked_project_lock_is_refused_and_never_followed() {
+        let (_dir, project) = project(&[(".fetchloom/elsewhere", "")]);
+        let folder = project.own_folder();
+        let path = folder.join("lock");
+        for target in [folder.join("elsewhere"), folder.join("nothing")] {
+            let _ = fs::remove_file(&path);
+            #[cfg(unix)]
+            let made = std::os::unix::fs::symlink(&target, &path).is_ok();
+            // making a symlink on windows needs developer mode or admin
+            #[cfg(windows)]
+            let made = std::os::windows::fs::symlink_file(&target, &path).is_ok();
+            if !made {
+                return;
+            }
+            let (answer, answered) = std::sync::mpsc::channel();
+            let holder = Project {
+                root: project.root.clone(),
+            };
+            std::thread::spawn(move || {
+                let refused = holder
+                    .hold("sync")
+                    .err()
+                    .map(|error| (error.kind, error.message, error.help));
+                let _ = answer.send(refused);
+            });
+            let (kind, message, help) = answered
+                .recv_timeout(Duration::from_secs(60))
+                .expect("holding a linked lock never returned")
+                .expect("a linked lock was held");
+            assert_eq!(kind, Kind::ProjectInvalid);
+            assert!(message.contains(&path.display().to_string()), "{message}");
+            assert!(help.is_some());
+        }
+        assert!(!folder.join("nothing").exists());
+        assert!(!folder.join("owner").exists());
+    }
+
+    /// a lock whose name never seems to hold it, as on a filesystem whose names and open files
+    /// disagree, ends the hold with an error rather than trying forever.
+    #[test]
+    fn a_lock_that_never_keeps_its_name_is_given_up() {
+        let (_dir, project) = project(&[]);
+        let (answer, answered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let given_up = project
+                .hold_with("sync", SystemTime::now(), |_, _| Ok(false))
+                .err()
+                .map(|error| (error.kind, error.message));
+            let _ = answer.send(given_up);
+        });
+        let (kind, message) = answered
+            .recv_timeout(Duration::from_secs(60))
+            .expect("holding a lock that never kept its name never returned")
+            .expect("a lock that never kept its name was held");
+        assert_eq!(kind, Kind::LocalIo);
+        assert!(message.contains("project lock"), "{message}");
+    }
+
     #[test]
     fn a_linked_state_reads_as_none() {
         let (_dir, project) = project(&[]);
@@ -1117,6 +1362,94 @@ mod tests {
         project.write_state(&State::default()).unwrap();
         assert_eq!(fs::read(project.root.join("data.lock")).unwrap(), b"second");
         assert!(project.root.join(FOLDER).join("state").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_project_folder_is_named_when_a_write_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        for own in [false, true] {
+            let (_dir, project) = project(&[("data.lock", "before")]);
+            if own {
+                project.inner().unwrap();
+            }
+            fs::set_permissions(&project.root, fs::Permissions::from_mode(0o555)).unwrap();
+            // a user who may write anywhere, such as root, cannot show this
+            let writable = fs::write(project.root.join("probe"), b"").is_ok();
+            let written = project.write("data.lock", b"after");
+            let checked = project.check_writable();
+            fs::set_permissions(&project.root, fs::Permissions::from_mode(0o755)).unwrap();
+            if writable {
+                return;
+            }
+            let shown = format!("{} is read-only", project.root.display());
+            for error in [written.unwrap_err(), checked.unwrap_err()] {
+                assert!(error.message.contains(&shown), "{}", error.message);
+                assert!(error.help.unwrap().contains("writable"));
+            }
+            assert_eq!(fs::read(project.root.join("data.lock")).unwrap(), b"before");
+        }
+    }
+
+    /// a command that set out to start a project and did not leaves the folder as it found it,
+    /// but never removes what it did not make.
+    #[test]
+    fn a_project_never_started_leaves_its_folder_as_it_was() {
+        let (dir, project) = project(&[]);
+        let data = project.root.join("data");
+        let Hold::Held(held) = project.hold("add").unwrap() else {
+            panic!("free")
+        };
+        fs::create_dir_all(data.join("iris").join("empty")).unwrap();
+        project.unstart(held, Some(&data), true);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let Hold::Held(held) = project.hold("add").unwrap() else {
+            panic!("free")
+        };
+        fs::create_dir_all(data.join("iris")).unwrap();
+        fs::write(data.join("iris").join("mine.csv"), b"mine").unwrap();
+        fs::write(project.own_folder().join("notes"), b"mine").unwrap();
+        project.unstart(held, Some(&data), true);
+        assert_eq!(
+            fs::read(data.join("iris").join("mine.csv")).unwrap(),
+            b"mine"
+        );
+        assert_eq!(
+            fs::read(project.own_folder().join("notes")).unwrap(),
+            b"mine"
+        );
+        assert!(
+            !project.own_folder().join("owner").exists(),
+            "the hold ended all the same"
+        );
+        assert!(matches!(project.hold("add").unwrap(), Hold::Held(_)));
+    }
+
+    /// a lock taken on a file that lost its name keeps nobody out, as when a command that started
+    /// no project removed `.fetchloom` while another waited, so the name is opened again.
+    #[test]
+    fn a_lock_file_that_lost_its_name_is_not_taken() {
+        let (_dir, project) = project(&[]);
+        let path = project.inner().unwrap().join("lock");
+        let waiting = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(names(&path, &waiting).unwrap());
+        fs::remove_file(&path).unwrap();
+        // fat and exfat on windows keep a removed file's name until its last handle closes, so
+        // there no lock can lose its name while it is held
+        if path.exists() {
+            return;
+        }
+        assert!(!names(&path, &waiting).unwrap());
+        let Hold::Held(held) = project.hold("sync").unwrap() else {
+            panic!("free")
+        };
+        assert!(names(&path, held.lock.as_ref().unwrap()).unwrap());
     }
 
     #[test]

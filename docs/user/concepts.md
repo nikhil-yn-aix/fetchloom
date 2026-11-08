@@ -54,7 +54,7 @@ copy = true
 
 then run `fetchloom sync`. it replaces unchanged read-only files with writable reflinks or copies, never hardlinks. edited files stay. turning `copy` off leaves existing writable files as they are.
 
-keep results outside managed input paths. do not make a shared hardlink writable to edit it: every project using that link shares the change. sync keeps a visibly changed hardlink as an edit with reason `shared`; `sync --force` restores it. [shared edits](commands/sync.md#local-changes) explains detection and repair, including how windows, whose folder listings can hide such a change, is checked.
+keep results outside managed input paths. do not make a shared hardlink writable to edit it: every project using that link shares the change. sync treats such an edit as damage to the cache's copy: it downloads the file again and puts the pinned file back in each project still linked to the changed copy. set `copy = true` on a dataset whose files you edit. [shared edits](commands/sync.md#local-changes) explains detection and repair, including how windows, whose folder listings can hide such a change, is checked.
 
 sync preserves local conflicts unless forced. status differences and kept conflicts still exit 0. [scripting](scripting.md) shows how to inspect them.
 
@@ -124,4 +124,4 @@ unknown sizes are checked per file, with at most one such question per batch. of
 
 ## interruptions
 
-at a download question, a sign-in prompt or the dataset picker, ctrl-c cancels the question and stops with exit 130, and the terminal shows what you type again. during other work, the first ctrl-c requests a stop, prints `Stopping` with a reminder that a second ctrl-c quits at once, and preserves resumable bytes before exiting 130. cache scans check between entries, and verification checks between hash reads. a second ctrl-c clears the progress bars and exits immediately with code 130.
+at a download question, a sign-in prompt or the dataset picker, ctrl-c cancels the question and stops with exit 130, and the terminal shows what you type again. during other work, the first ctrl-c requests a stop, prints `Stopping` with a reminder that a second ctrl-c quits at once, and preserves resumable bytes before exiting 130. cache scans check between entries, and verification checks between hash reads. a second ctrl-c clears the progress bars and exits immediately with code 130. once a command's changes are in place, as when `add`, `sync`, `lock` or `remove` prints its last lines, a ctrl-c no longer stops it, and it exits 0.

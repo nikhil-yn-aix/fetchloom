@@ -22,20 +22,20 @@ fetchloom cache verify [options]
 
 `fetchloom cache` reports the cache path, the bytes it holds and the projects using it. it prints the bare path on stdout only when stdout is not a terminal or quiet mode hides the story; at a terminal the story already shows it. JSON returns it in `result.path`.
 
-byte totals exclude indexes and partial downloads. [cache folder](../reference/cache-folder.md) gives default locations and record formats; `FETCHLOOM_CACHE` overrides the root.
+byte totals exclude indexes and partial downloads. downloads a run stopped before they finished keep their bytes under `partial/`, so a later run can continue them; `fetchloom cache` names how many there are and what they hold in an `Unfinished` line, and JSON reports them as `result.unfinished_downloads` and `result.unfinished_bytes`. a full disk under the cache names what they hold too, in the error. [cache folder](../reference/cache-folder.md) gives default locations and record formats; `FETCHLOOM_CACHE` overrides the root.
 
 ## gc
 
 1. read registered project locks to find needed objects and unpacked members.
 2. remove unneeded objects and unpack records once they are at least 24 hours old by modification time, not last use; `--now` removes this grace period.
-3. clean abandoned partial and temporary files and the lock files of downloads nobody holds, and forget links whose bytes are gone, then report deleted counts and bytes.
+3. clean unfinished downloads nobody came back for in a day, or with `--now` every one no running fetchloom holds, old temporary files and the lock files of downloads nobody holds, and forget links whose bytes are gone, then report deleted counts and bytes.
 4. report unneeded objects kept because they are less than a day old.
 
 ```sh
 fetchloom cache gc --now
 ```
 
-`--now` ignores modification times for unneeded objects and unpack records, including future times that FAT timestamp rounding can produce. partial downloads and temporary files keep their one-day grace period even with `--now`. active partial-download locks are respected.
+`--now` ignores modification times for unneeded objects and unpack records, including future times that FAT timestamp rounding can produce. `--now` also removes unfinished downloads that no running fetchloom holds, however new, so the next run of those downloads starts over; a download in progress keeps its bytes, since its run holds its lock. temporary files keep their one-day grace period even with `--now`.
 
 the kept-file hint names the retained bytes:
 
@@ -47,7 +47,7 @@ a gc dry run shows the same hint. `cache gc` JSON reports these young unneeded o
 
 successful project sync registers the project, including sync through `add` or `path`. `get` and standalone `lock` do not register. a registration warning means gc may not keep that project's bytes; check permissions and sync again.
 
-`cache gc` removes a registration when its manifest is missing. a failed registration removal warns, appears in `result.not_removed` and returns `local.io` (exit 50), even if object cleanup succeeded. inspection skips that project but keeps its registration, in case its drive is disconnected. an unreadable registration, manifest or lock stops inspection or gc with an error naming the path. inaccessible paths do not count as missing.
+`cache gc` removes a registration when its manifest is missing, as when a project folder moved, and then frees what only that project needed. it names each project it forgets this way, in a `Forgot` line and in `result.forgotten`; a dry run names them with `-v` and in `result.forgotten`. run `fetchloom sync` in a project's new folder to register it again. a failed registration removal warns, appears in `result.not_removed` and returns `local.io` (exit 50), even if object cleanup succeeded. inspection skips that project but keeps its registration, in case its drive is disconnected. an unreadable registration, manifest or lock stops inspection or gc with an error naming the path. inaccessible paths do not count as missing.
 
 removing a cache object leaves placed files intact. removed bytes are not necessarily freed disk space because a hardlink can still hold them.
 
@@ -92,7 +92,7 @@ unreadable objects stay unmarked with warnings. failures to write change marks a
 
 sync and get refuse unreadable change marks with `local.io` (exit 50), because a read failure cannot show that cached bytes are safe. fix the named path's storage or permissions, verify the cache and retry; do not delete the marks to bypass the error.
 
-verification does not check independent copies in `data/`. after repairing cache damage, sync each project that needs the affected files. a project whose own linked file shows changed bytes keeps it as an edit; save any needed changes and use `fetchloom sync --force` there. see [shared edits](sync.md#local-changes). cache scans check cancellation between entries; verification also checks between hash reads.
+verification does not check independent copies in `data/`. after it finds changed bytes, run `fetchloom sync` in each project that needs the affected files: a file placed as a hardlink to the changed copy is put back without `--force`, even in the project whose link was edited, since that edit changed the copy every project shares. see [status](status.md#categories). cache scans check cancellation between entries; verification also checks between hash reads.
 
 ## exit codes
 

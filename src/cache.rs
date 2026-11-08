@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) use changed::{Doubt, may_follow};
+pub(crate) use changed::{Doubt, Identity, may_follow};
 pub(crate) use failure::Failure;
 pub(crate) use held::Access;
 #[cfg(target_os = "linux")]
@@ -243,6 +243,42 @@ impl Cache {
         }
     }
 
+    /// `err`, from writing in `folder` of this cache, in words that say what to fix. the system
+    /// names no path, and "the cache" alone says neither which folder refused the write nor
+    /// that unfinished downloads may be what fills its disk.
+    pub(crate) fn explained(&self, folder: &Path, err: io::Error) -> io::Error {
+        // an error fetchloom built already says what it concerns
+        if err.raw_os_error().is_none() {
+            return err;
+        }
+        let words = match err.kind() {
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+                format!("{} in {}", crate::error::said(&err), folder.display())
+            }
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+                match self.unfinished_held() {
+                    Some(held) => format!("{}; {held}", crate::error::said(&err)),
+                    None => return err,
+                }
+            }
+            _ => return err,
+        };
+        io::Error::new(err.kind(), Explained { words, cause: err })
+    }
+
+    /// what unfinished downloads hold of the cache's disk and how to free it, when they hold
+    /// anything.
+    pub(crate) fn unfinished_held(&self) -> Option<String> {
+        let unfinished = self.unfinished();
+        (unfinished.bytes > 0).then(|| {
+            format!(
+                "unfinished downloads in {} hold {} of it, which `fetchloom cache gc --now` frees",
+                self.root.join("partial").display(),
+                crate::units::size(unfinished.bytes)
+            )
+        })
+    }
+
     /// hashes an object again. changed bytes are marked for replacement and kept until a good
     /// copy arrives. the mark also tells projects to check their placed hardlinks. a read error
     /// leaves the object and its change mark untouched.
@@ -338,14 +374,14 @@ impl Cache {
             {
                 Ok(file) => break (temporary, file),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(err),
+                Err(err) => return Err(self.explained(&self.root.join("tmp"), err)),
             }
         };
         let written = fill_and_rename(file, bytes, &temporary, path, durable);
         if written.is_err() {
             let _ = fs::remove_file(&temporary);
         }
-        written
+        written.map_err(|err| self.explained(path.parent().unwrap_or(&self.root), err))
     }
 
     /// moves a sealed file into the cache under its hash. the link never replaces an intact
@@ -569,6 +605,26 @@ fn sync_publication(
     Ok(())
 }
 
+/// an io error in words that say what to fix, which keeps the error it explains as its source,
+/// so the system's own code stays within reach of [`crate::error::io_cause`].
+#[derive(Debug)]
+struct Explained {
+    words: String,
+    cause: io::Error,
+}
+
+impl std::fmt::Display for Explained {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.words)
+    }
+}
+
+impl std::error::Error for Explained {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -636,6 +692,60 @@ pub(crate) mod tests {
         let mut object = cache.new_object().unwrap();
         object.write_all(bytes).unwrap();
         object.seal(true).unwrap().publish(cache).unwrap()
+    }
+
+    /// a full disk under the cache says how much of it unfinished downloads hold and how to free
+    /// them, once they hold anything, and a refused write names the folder that refused it.
+    #[test]
+    fn a_write_the_cache_refuses_says_what_to_fix() {
+        let (_dir, cache) = cache();
+        let partial = cache.root.join("partial");
+        let full = || io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 });
+        let error = crate::error::Error::io(
+            "could not write to the cache",
+            &cache.explained(&partial, full()),
+        );
+        assert_eq!(
+            error.message,
+            "could not write to the cache: the disk is full"
+        );
+        fs::write(partial.join(format!("{}.part", "ab".repeat(32))), [0; 2048]).unwrap();
+        let error = crate::error::Error::io(
+            "could not write to the cache",
+            &cache.explained(&partial, full()),
+        );
+        assert_eq!(
+            error.message,
+            format!(
+                "could not write to the cache: the disk is full; unfinished downloads in {} hold 2.0 KiB of it, which `fetchloom cache gc --now` frees",
+                partial.display()
+            )
+        );
+        assert_eq!(
+            error.help.as_deref(),
+            Some("free some space on that disk, then run the command again")
+        );
+        let code = if cfg!(windows) { 5 } else { 13 };
+        let denied = cache.explained(&partial, io::Error::from_raw_os_error(code));
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        // the system's own cause stays within reach
+        assert_eq!(
+            crate::error::io_cause(&denied).and_then(io::Error::raw_os_error),
+            Some(code)
+        );
+        let error = crate::error::Error::io("could not write to the cache", &denied);
+        assert_eq!(
+            error.message,
+            format!(
+                "could not write to the cache: permission was denied in {}",
+                partial.display()
+            )
+        );
+        let built = io::Error::new(io::ErrorKind::StorageFull, "already explained");
+        assert_eq!(
+            cache.explained(&partial, built).to_string(),
+            "already explained"
+        );
     }
 
     #[test]
@@ -938,9 +1048,9 @@ pub(crate) mod tests {
 
         let later = std::time::SystemTime::now() + std::time::Duration::from_hours(48);
         let freed = cache.sweep(&Needed::default(), later);
-        assert_eq!(freed.objects, 1);
-        assert_eq!(freed.bytes, 3);
-        assert_eq!(freed.leftovers, 0);
+        assert_eq!(freed.removed_objects, 1);
+        assert_eq!(freed.removed_bytes, 3);
+        assert_eq!(freed.removed_leftovers, 0);
         for name in ["notes.txt", "unknown"] {
             assert_eq!(
                 fs::read(cache.root.join(name)).unwrap(),
@@ -1048,7 +1158,7 @@ pub(crate) mod tests {
 
     /// writes `bytes` over the object at `path`, as an edit through a hardlink someone made
     /// writable does.
-    pub(super) fn rewrite(path: &Path, bytes: &[u8]) {
+    pub(crate) fn rewrite(path: &Path, bytes: &[u8]) {
         let mut permissions = fs::metadata(path).unwrap().permissions();
         #[expect(
             clippy::permissions_set_readonly_false,

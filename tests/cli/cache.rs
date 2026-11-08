@@ -443,9 +443,9 @@ fn gc_reports_refused_removals_to_people_and_scripts() -> Result {
                 document["result"]["not_removed"][0]["path"],
                 serde_json::json!(object)
             );
-            assert_eq!(document["result"]["objects"], 0);
-            assert_eq!(document["result"]["bytes"], 0);
-            assert_eq!(document["result"]["leftovers"], 0);
+            assert_eq!(document["result"]["removed_objects"], 0);
+            assert_eq!(document["result"]["removed_bytes"], 0);
+            assert_eq!(document["result"]["removed_leftovers"], 0);
             assert!(
                 document["warnings"]
                     .as_array()
@@ -542,8 +542,8 @@ fn gc_reports_failed_registration_removal_with_partial_counts() -> Result {
         if json {
             let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
             assert_eq!(report["errors"][0]["kind"], "local.io");
-            assert_eq!(report["result"]["objects"], 1);
-            assert_eq!(report["result"]["bytes"], 3);
+            assert_eq!(report["result"]["removed_objects"], 1);
+            assert_eq!(report["result"]["removed_bytes"], 3);
             assert_eq!(report["result"]["not_removed"].as_array().unwrap().len(), 1);
             assert_eq!(
                 report["result"]["not_removed"][0]["path"],
@@ -721,5 +721,169 @@ fn small_downloads_keep_their_bytes_and_sealing() -> Result {
         .join("objects/ba/7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     assert_eq!(fs::read(&object)?, b"abc");
     assert!(fs::metadata(object)?.permissions().readonly());
+    Ok(())
+}
+
+/// a cache this user may not write to is named in the error a download ends with, for a person
+/// and in `--json`, since "the cache" alone does not say which folder to fix.
+#[cfg(unix)]
+#[test]
+fn a_cache_that_cannot_be_written_is_named_in_the_error() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/iris.csv", vec![file(IRIS, "\"v1\"")])?;
+    assert!(sandbox.run(&["cache"])?.status.success());
+    let mut folders = vec![sandbox.cache()];
+    for entry in fs::read_dir(sandbox.cache())? {
+        let path = entry?.path();
+        if path.is_dir() {
+            folders.push(path);
+        }
+    }
+    let before: Vec<_> = folders
+        .iter()
+        .map(|folder| fs::metadata(folder).map(|metadata| metadata.permissions()))
+        .collect::<std::io::Result<_>>()?;
+    for folder in &folders {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o555))?;
+    }
+    let people = sandbox.run(&["get", &server.url]);
+    let scripts = sandbox.run(&["--json", "get", &server.url]);
+    for (folder, permissions) in folders.iter().zip(before) {
+        fs::set_permissions(folder, permissions)?;
+    }
+    let (people, scripts) = (people?, scripts?);
+    let refused = format!(
+        "could not write to the cache: permission was denied in {}",
+        sandbox.cache().join("partial").display()
+    );
+    let stderr = text(&people.stderr)?;
+    assert_eq!(people.status.code(), Some(50), "{stderr}");
+    assert!(stderr.contains(&refused), "{stderr}");
+    assert!(stderr.contains("help: check its permissions"), "{stderr}");
+    let report: serde_json::Value = serde_json::from_slice(&scripts.stdout)?;
+    assert_eq!(scripts.status.code(), Some(50), "{report}");
+    assert_eq!(report["errors"][0]["kind"], "local.io", "{report}");
+    assert_eq!(report["errors"][0]["message"], refused.as_str(), "{report}");
+    Ok(())
+}
+
+/// a sync with nothing to do finds its project registered and its registration flushed already,
+/// so it leaves the cache's projects folder alone, even one it could not open to flush.
+#[cfg(unix)]
+#[test]
+fn a_sync_with_nothing_to_do_leaves_its_registration_alone() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let sandbox = Sandbox::new()?;
+    fs::write(sandbox.work().join("data.toml"), "")?;
+    let first = sandbox.run(&["sync"])?;
+    assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr)?);
+    let registrations = sandbox.cache().join("projects");
+    let before = fs::metadata(&registrations)?.permissions();
+    // writable and searchable, but no longer readable, so opening it to flush it fails
+    fs::set_permissions(&registrations, fs::Permissions::from_mode(0o333))?;
+    let again = sandbox.run(&["sync"]);
+    fs::set_permissions(&registrations, before)?;
+    let again = again?;
+    let stderr = text(&again.stderr)?;
+    assert_eq!(again.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("could not register"), "{stderr}");
+    Ok(())
+}
+
+/// a project folder that moved leaves its registration behind with no data.toml, and gc forgets
+/// that project and frees what only it needed. gc says which project it forgot, to a person and
+/// in `--json`, and a dry run says which it would forget, with `-v` and in `--json`.
+#[test]
+fn gc_names_each_project_it_forgets() -> Result {
+    for json in [false, true] {
+        let sandbox = Sandbox::new()?;
+        let server = Server::start("/iris.csv", vec![file(IRIS, "\"v1\"")])?;
+        let project = sandbox.folder("thesis")?;
+        let added = sandbox
+            .command_in(&project, &["add", &server.url])
+            .output()?;
+        assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+        fs::rename(&project, project.with_file_name("thesis-moved"))?;
+        let shown = project.display().to_string();
+        let gc = |dry: bool| {
+            let mut args = vec!["cache", "gc", "--now"];
+            if dry {
+                args.extend(["--dry-run", "-v"]);
+            }
+            if json {
+                args.insert(0, "--json");
+            }
+            sandbox.run(&args)
+        };
+        for dry in [true, false] {
+            let output = gc(dry)?;
+            assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+            if json {
+                let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+                assert_eq!(
+                    report["result"]["forgotten"],
+                    serde_json::json!([shown]),
+                    "{report}"
+                );
+            } else {
+                let stderr = text(&output.stderr)?;
+                let told = if dry {
+                    format!("would forget {shown}, which has no data.toml anymore")
+                } else {
+                    format!("Forgot {shown} · it has no data.toml anymore")
+                };
+                assert!(stderr.contains(&told), "{stderr}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// an interrupted download keeps its bytes under the cache's partial folder, so a later run can
+/// continue it. `fetchloom cache` says how much they hold, and `cache gc --now` frees those no
+/// running fetchloom holds, however new, while a download in progress keeps its bytes.
+#[test]
+fn unfinished_downloads_are_shown_and_freed_by_gc_now() -> Result {
+    let sandbox = Sandbox::new()?;
+    assert!(sandbox.run(&["cache"])?.status.success());
+    let partial = sandbox.cache().join("partial");
+    let left = "ab".repeat(32);
+    let running = "cd".repeat(32);
+    for (key, size) in [(&left, 3000), (&running, 1000)] {
+        fs::write(partial.join(format!("{key}.part")), vec![7_u8; size])?;
+        fs::write(partial.join(format!("{key}.json")), b"{}")?;
+        fs::write(partial.join(format!("{key}.lock")), b"")?;
+    }
+    let info = sandbox.run(&["--json", "cache"])?;
+    let report: serde_json::Value = serde_json::from_slice(&info.stdout)?;
+    assert_eq!(report["result"]["unfinished_downloads"], 2, "{report}");
+    assert_eq!(report["result"]["unfinished_bytes"], 4000, "{report}");
+    let told = text(&sandbox.run(&["cache"])?.stderr)?;
+    assert!(told.contains("Unfinished 2 downloads · 3.9 KiB"), "{told}");
+    let young = sandbox.run(&["cache", "gc"])?;
+    assert_eq!(young.status.code(), Some(0), "{}", text(&young.stderr)?);
+    assert!(
+        partial.join(format!("{left}.part")).exists(),
+        "a day's grace without --now"
+    );
+    let held = fs::File::options()
+        .write(true)
+        .open(partial.join(format!("{running}.lock")))?;
+    held.lock()?;
+    let now = sandbox.run(&["--json", "cache", "gc", "--now"])?;
+    drop(held);
+    let report: serde_json::Value = serde_json::from_slice(&now.stdout)?;
+    assert_eq!(now.status.code(), Some(0), "{report}");
+    assert!(!partial.join(format!("{left}.part")).exists(), "{report}");
+    assert!(!partial.join(format!("{left}.json")).exists(), "{report}");
+    assert!(partial.join(format!("{running}.part")).exists(), "{report}");
+    assert_eq!(report["result"]["removed_leftover_bytes"], 3002, "{report}");
     Ok(())
 }

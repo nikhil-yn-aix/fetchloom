@@ -30,8 +30,8 @@ on disk: edits data.toml and data.lock, and deletes the unchanged files it place
 
     pub(super) const SYNC: &str = "examples:
   fetchloom sync
-  fetchloom sync --offline
   fetchloom sync --locked
+  fetchloom sync --verify
   fetchloom sync --force --dry-run
 
 on disk: updates the data folder from data.lock, writing data.lock first if needed unless --locked. reports files it cannot replace without --force. --dry-run writes nothing";
@@ -40,11 +40,13 @@ on disk: updates the data folder from data.lock, writing data.lock first if need
   fetchloom lock
   fetchloom lock --check
   fetchloom lock --upgrade iris
+  fetchloom lock --upgrade --dry-run
 
-on disk: writes data.lock and may add files to the cache. --check writes nothing";
+on disk: writes data.lock and may add files to the cache. --check and --dry-run write nothing";
 
     pub(super) const STATUS: &str = "examples:
   fetchloom status
+  fetchloom status --verify
   fetchloom status --json
 
 on disk: nothing. it reads data.toml, data.lock and data/";
@@ -448,7 +450,7 @@ pub(crate) enum Command {
 
     /// list files that are missing, changed locally or extra
     #[command(override_usage = "fetchloom status [options]", help_template = TEMPLATE, after_help = examples::STATUS)]
-    Status,
+    Status(Status),
 
     /// list the project's datasets: source, size and folder
     #[command(override_usage = "fetchloom list [options] [name]", help_template = TEMPLATE, after_help = examples::LIST)]
@@ -490,7 +492,7 @@ impl Command {
             Command::Remove(_) => "remove",
             Command::Sync(_) => "sync",
             Command::Lock(_) => "lock",
-            Command::Status => "status",
+            Command::Status(_) => "status",
             Command::List(_) => "list",
             Command::Path(_) => "path",
             Command::Cache(Cache { action: None }) => "cache",
@@ -689,6 +691,19 @@ pub(crate) struct Sync {
 
     #[command(flatten)]
     pub(crate) dry: DryRun,
+
+    /// hash every placed file, and put back those whose bytes changed though their size and
+    /// time did not
+    #[arg(long, help_heading = "options")]
+    pub(crate) verify: bool,
+}
+
+/// list files that are missing, changed locally or extra
+#[derive(Clone, Debug, clap::Args)]
+pub(crate) struct Status {
+    /// hash every placed file, so a change that kept its size and time shows too
+    #[arg(long, help_heading = "options")]
+    pub(crate) verify: bool,
 }
 
 /// bring data.lock in line with data.toml
@@ -701,6 +716,9 @@ pub(crate) struct Lock {
     /// change nothing, and fail when data.lock is out of date, for CI
     #[arg(long, conflicts_with = "upgrade", help_heading = "options")]
     pub(crate) check: bool,
+
+    #[command(flatten)]
+    pub(crate) dry: DryRun,
 }
 
 /// list the project's datasets, or the files of one
@@ -923,6 +941,29 @@ mod tests {
             .collect()
     }
 
+    /// help wraps at the terminal's width between words: no width from 40 to 100 columns, the
+    /// range help uses, splits a word or loses one.
+    #[test]
+    fn help_wraps_between_words_and_never_inside_one() {
+        let mut screens = every_help();
+        let top = match Args::command().try_get_matches_from(["fetchloom", "--help"]) {
+            Ok(_) => String::new(),
+            Err(err) => err.render().to_string(),
+        };
+        screens.push(("fetchloom".to_owned(), top));
+        for (name, help) in screens {
+            let words: Vec<&str> = help.split_whitespace().collect();
+            assert!(words.len() > 20, "{name}\n{help}");
+            for width in 40..=100 {
+                let wrapped = crate::output::wrap_help(&help, width);
+                assert_eq!(
+                    wrapped.split_whitespace().collect::<Vec<_>>(),
+                    words,
+                    "{name} at {width} columns\n{wrapped}"
+                );
+            }
+        }
+    }
     #[test]
     fn every_command_shows_examples_to_copy_and_what_it_changes_on_disk() {
         for (name, help) in every_help() {

@@ -17,7 +17,7 @@ use serde::Serialize;
 use self::put::put_all;
 use self::tell::tell;
 pub(crate) use self::tell::tell_preview;
-use super::disk::Survey;
+use super::disk::{Blocker, Entry, Survey};
 use crate::cache::{Cache, Doubt};
 use crate::digest::Sha256;
 use crate::error::Error;
@@ -28,6 +28,7 @@ use crate::project::Project;
 use crate::project::lock::{Lock, LockedFile};
 use crate::project::manifest::Manifest;
 use crate::project::state::{Look, Placed, Synced};
+use crate::stop::Stop;
 use crate::work::Work;
 
 #[derive(Debug, Default, Serialize)]
@@ -38,14 +39,53 @@ pub(crate) struct Placement {
     pub(crate) unchanged: u64,
     /// files left alone: changed by hand, or never placed by fetchloom.
     pub(crate) kept: Vec<Kept>,
-    /// files replaced because another project changed the bytes they shared through a link.
+    /// files replaced though no edit of this project's showed: hardlinks to the cache's copy,
+    /// which an edit through a link changed, here or in another project, and files `--verify`
+    /// found changed under an unchanged size and time.
     pub(crate) restored: Vec<String>,
+    /// those of `restored` that were copies or reflinks, which only `--verify` finds changed.
+    #[serde(skip)]
+    pub(crate) repaired: HashSet<String>,
+    /// entries `--force` removed from the way of placed files, by path.
+    #[serde(skip)]
+    pub(crate) cleared: Vec<(String, Entry)>,
 }
 
 #[derive(Debug, Serialize)]
 pub(crate) struct Kept {
     pub(crate) path: String,
     pub(crate) reason: Reason,
+    /// for reason `blocked`, the entry in the way, as `blocked_by`: its path in the project.
+    #[serde(
+        rename = "blocked_by",
+        serialize_with = "blocker_path",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) blocker: Option<Blocker>,
+}
+
+impl Kept {
+    fn new(path: String, reason: Reason) -> Kept {
+        Kept {
+            path,
+            reason,
+            blocker: None,
+        }
+    }
+}
+
+#[expect(
+    clippy::ref_option,
+    reason = "serde hands a field to its serializer by reference"
+)]
+fn blocker_path<S: serde::Serializer>(
+    blocker: &Option<Blocker>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match blocker {
+        Some(blocker) => serializer.serialize_str(&blocker.path),
+        None => serializer.serialize_none(),
+    }
 }
 
 /// what a dry run would change, path by path, as `--json` prints it.
@@ -108,18 +148,30 @@ enum Unwanted {
 pub(crate) enum Reason {
     /// fetchloom placed it, and it changed since.
     Changed,
-    /// fetchloom placed it as a hardlink to the cache, and it changed since. the change is in
-    /// every project sharing that link, and fetchloom cannot tell which one made it.
+    /// fetchloom placed it as a hardlink to the cache, and it changed since, while other names
+    /// still share it. the cache neither holds nor records that copy, so nothing tells which
+    /// project made the change.
     Shared,
     /// fetchloom did not place it, and it holds other bytes than the lock pins.
     Foreign,
     /// no dataset needs it now, but it changed since fetchloom placed it.
     Unneeded,
+    /// another entry stands in its way: a link or special file at its path, or a file where a
+    /// folder on its way belongs. `--force` replaces that entry, though never a folder that
+    /// holds anything.
+    Blocked,
 }
 
 enum Action {
     Keep,
     Place,
+    /// `--force` removes the entry in the way, without following it, and places the file.
+    Unblock(Blocker),
+    Blocked(Blocker),
+    /// the entry in the way is a file fetchloom placed that no dataset needs now, or a folder of
+    /// only such files, so removing those first clears the way and the file is placed. one that
+    /// changed since the scan stays, and keeps the file out as blocked.
+    Freed(Blocker),
     Replace,
     Adopt(Look),
     /// a hardlink a mark put in doubt that still holds the locked bytes: kept, with the time
@@ -167,11 +219,28 @@ impl<'a> Placing<'a> {
         project.planned_data_dir(manifest)?;
         survey.retarget(&project.root, &plan.targets);
         let _span = tracing::debug_span!("decide").entered();
-        let actions = plan
+        let mut actions = plan
             .targets
             .iter()
             .map(|target| decide(target, &survey, force, &project.root.join(&target.path)))
             .collect::<Result<Vec<_>, _>>()?;
+        if actions
+            .iter()
+            .any(|action| matches!(action, Action::Blocked(_) | Action::Unblock(_)))
+        {
+            let going = going(&survey, &plan.targets, &plan.unknown);
+            actions = actions
+                .into_iter()
+                .map(|action| match action {
+                    Action::Blocked(blocker) | Action::Unblock(blocker)
+                        if survey.frees(&blocker, &going) =>
+                    {
+                        Action::Freed(blocker)
+                    }
+                    action => action,
+                })
+                .collect();
+        }
         Ok(Placing {
             project,
             manifest,
@@ -221,6 +290,7 @@ impl<'a> Placing<'a> {
         })
     }
 
+    /// what placing needs that `holds` says the cache lacks, as [`Placing::missing`] lists it.
     fn lacking(
         &self,
         holds: impl Fn(&Sha256, u64) -> Result<bool, Error> + Sync,
@@ -229,7 +299,12 @@ impl<'a> Placing<'a> {
             .targets
             .iter()
             .zip(&self.actions)
-            .filter(|(_, action)| matches!(action, Action::Place | Action::Replace))
+            .filter(|(_, action)| {
+                matches!(
+                    action,
+                    Action::Place | Action::Replace | Action::Unblock(_) | Action::Freed(_)
+                )
+            })
             .map(|(target, _)| target)
             .collect();
         let mut unique = HashSet::new();
@@ -266,14 +341,15 @@ impl<'a> Placing<'a> {
         for (target, action) in self.targets.iter().zip(&self.actions) {
             match action {
                 Action::Keep | Action::Adopt(_) | Action::Vouch(_) => placement.unchanged += 1,
-                Action::Leave(reason) => placement.kept.push(Kept {
-                    path: target.path.clone(),
-                    reason: *reason,
+                Action::Leave(reason) => {
+                    placement.kept.push(Kept::new(target.path.clone(), *reason));
+                }
+                Action::Blocked(blocker) => placement.kept.push(Kept {
+                    blocker: Some(blocker.clone()),
+                    ..Kept::new(target.path.clone(), Reason::Blocked)
                 }),
-                Action::Replace => {
-                    if self.survey.elsewhere.contains(&target.path) {
-                        placement.restored.push(target.path.clone());
-                    }
+                Action::Replace | Action::Unblock(_) => {
+                    restore(&self.survey, &target.path, placement);
                     placement.replaced += 1;
                     preview.changes.replace.push(target.path.clone());
                     preview
@@ -283,7 +359,7 @@ impl<'a> Placing<'a> {
                         .replace
                         .push(target.path.clone());
                 }
-                Action::Place => {
+                Action::Place | Action::Freed(_) => {
                     placement.placed += 1;
                     preview.changes.place.push(target.path.clone());
                     preview
@@ -317,17 +393,20 @@ impl<'a> Placing<'a> {
                     preview.placement.removed += 1;
                     preview.changes.remove.push(path);
                 }
-                Unwanted::Keep => preview.placement.kept.push(Kept {
-                    path,
-                    reason: Reason::Unneeded,
-                }),
+                Unwanted::Keep => preview
+                    .placement
+                    .kept
+                    .push(Kept::new(path, Reason::Unneeded)),
                 Unwanted::Gone => {}
             }
         }
     }
 
     /// removes what no dataset needs, places what is missing or outdated, and records it, with
-    /// `synced` marked complete when every file the lock asks for ended up in place.
+    /// `synced` marked complete when every file the lock asks for ended up in place. `told` is
+    /// the dataset an add adds: its line stays out of what this tells, since the add tells it
+    /// last, and when placing fails or stops, what this placed for it goes again, since the add
+    /// is then rolled back.
     pub(crate) fn apply(
         self,
         output: &Output,
@@ -335,7 +414,7 @@ impl<'a> Placing<'a> {
         cache: &Cache,
         synced: Option<Synced>,
         told: Option<&str>,
-        stop: &std::sync::Arc<crate::stop::Stop>,
+        stop: &std::sync::Arc<Stop>,
     ) -> Result<Placement, Error> {
         stop.check()?;
         let _span = tracing::debug_span!("place").entered();
@@ -363,6 +442,7 @@ impl<'a> Placing<'a> {
             &mut placement,
         )?;
         sweep(project, &mut placer, &survey, &wanted);
+        let adding = told.map(|name| added_here(name, &targets, &actions));
         let (todo, adopted) = settle(
             project,
             &mut placer,
@@ -375,25 +455,46 @@ impl<'a> Placing<'a> {
         survey.smudge_edited();
         let needs_writing = survey.needs_writing;
         let checked = survey.started;
+        let threads = survey.threads;
         let state = &mut survey.state;
         let (tallies, failure) = put_all(project, &mut placer, cache, &todo, state, checked, work);
+        // one look at the stop decides flushing, taking back an add's files and the result, so
+        // a stop asked between them cannot leave an add's files placed and the add rolled back
+        let stopped = stop.is_asked();
         // place_all has flushed published copies; a stop discards its unfinished batch.
-        if !stop.is_asked() {
+        let flushed = if stopped {
+            Ok(())
+        } else {
             placer
                 .flush_copies()
-                .map_err(|err| Error::io("could not flush the copied files to disk", &err))?;
-        }
-        let complete = !stop.is_asked()
-            && failure.is_none()
-            && placement.kept.is_empty()
-            && unknown.is_empty();
+                .map_err(|err| Error::io("could not flush the copied files to disk", &err))
+        };
+        // an add that fails is rolled back, so what it placed for its dataset goes too
+        let undone = (stopped || failure.is_some() || flushed.is_err())
+            && adding
+                .is_some_and(|adding| undo(project, &data_dir, threads, state, &adding, checked));
+        flushed?;
+        let complete =
+            !stopped && failure.is_none() && placement.kept.is_empty() && unknown.is_empty();
         let synced = synced.map(|synced| Synced { complete, ..synced });
         let resynced = state.synced != synced;
         state.synced = synced;
-        if removed || adopted || needs_writing || resynced || !tallies.is_empty() {
-            project.write_state(state)?;
+        // what the run placed, removed or took as placed must be recorded. a state that only
+        // settles files hashed as unchanged, or marks the run synced, spares later runs work, so
+        // a project folder that takes no write, as on a full disk, fails no run that changed
+        // nothing
+        let recorded = removed || adopted || undone || !tallies.is_empty();
+        if recorded || needs_writing || resynced {
+            match project.write_state(state) {
+                Err(error) if !recorded => {
+                    tracing::debug!(error = %error, "could not settle the state");
+                }
+                written => written?,
+            }
         }
-        stop.check()?;
+        if stopped {
+            return Err(Stop::stopped());
+        }
         if let Some(error) = failure {
             return Err(error);
         }
@@ -469,6 +570,7 @@ pub(crate) fn untouched(
         || survey.needs_writing
         || !survey.edited.is_empty()
         || !survey.elsewhere.is_empty()
+        || !survey.damaged.is_empty()
         || !survey.vouched.is_empty()
         || survey.leftovers().next().is_some()
         || state
@@ -490,6 +592,60 @@ pub(crate) fn untouched(
     }))
 }
 
+/// the paths of `dataset`'s files a placing records afresh, each with whether it places the file
+/// where nothing stood, rather than taking a file already there as placed.
+fn added_here(dataset: &str, targets: &[Target], actions: &[Action]) -> Vec<(String, bool)> {
+    targets
+        .iter()
+        .zip(actions)
+        .filter(|(target, _)| target.dataset == dataset)
+        .filter_map(|(target, action)| match action {
+            Action::Place | Action::Freed(_) => Some((target.path.clone(), true)),
+            Action::Adopt(_) => Some((target.path.clone(), false)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// takes back what this run recorded for the dataset an add adds, as `adding` names it, since
+/// the add is rolled back when placing fails: a file it placed where nothing stood goes, unless
+/// it changed since, and so does its record, while a file it took as placed stays and only its
+/// record goes. a record of a file that cannot be removed stays, so a later sync removes it. a
+/// stop asked for does not stop this, so the placer it removes with does not listen for one.
+/// says whether the state changed.
+fn undo(
+    project: &Project,
+    data_dir: &Path,
+    threads: crate::threads::Threads,
+    state: &mut crate::project::state::State,
+    adding: &[(String, bool)],
+    checked: u64,
+) -> bool {
+    let mut placer = Placer::new(data_dir).with_threads(threads);
+    let mut changed = false;
+    for (path, placed_here) in adding {
+        let Some(record) = state.files.get(path) else {
+            continue;
+        };
+        if record.checked != checked {
+            continue;
+        }
+        if *placed_here {
+            let file = project.root.join(path);
+            if now(&file) != Some(record.look) {
+                continue;
+            }
+            if let Err(err) = placer.remove(&file, true, Some(record.method)) {
+                tracing::debug!(%path, %err, "could not take back a file a failed add placed");
+                continue;
+            }
+        }
+        state.files.remove(path);
+        changed = true;
+    }
+    changed
+}
+
 /// carries out every decision short of placing files: counts what stays, records files found to
 /// hold the locked bytes, and removes files about to be replaced unless they changed since the
 /// scan. returns the targets left to place, and whether the state gained a file.
@@ -504,10 +660,45 @@ fn settle<'t, 'a>(
 ) -> Result<(Vec<&'t Target<'a>>, bool), Error> {
     let mut todo = Vec::new();
     let mut adopted = false;
+    // each entry in the way once, by path: whether it is gone
+    let mut cleared: BTreeMap<String, bool> = BTreeMap::new();
     for (target, action) in targets.iter().zip(actions) {
         placer.stop().check()?;
         match action {
             Action::Keep => placement.unchanged += 1,
+            Action::Unblock(blocker) => {
+                let gone = if let Some(gone) = cleared.get(&blocker.path) {
+                    *gone
+                } else {
+                    let gone = clear(project, placer, survey, &blocker)?;
+                    cleared.insert(blocker.path.clone(), gone);
+                    if gone {
+                        placement
+                            .cleared
+                            .push((blocker.path.clone(), blocker.found));
+                    }
+                    gone
+                };
+                if gone {
+                    placement.replaced += 1;
+                    todo.push(target);
+                } else {
+                    placement.kept.push(Kept {
+                        blocker: Some(blocker),
+                        ..Kept::new(target.path.clone(), Reason::Blocked)
+                    });
+                }
+            }
+            // removing what no dataset needs came first, and cleared the way unless it found
+            // what stood there changed
+            Action::Freed(blocker) if now(&project.root.join(&blocker.path)).is_none() => {
+                placement.placed += 1;
+                todo.push(target);
+            }
+            Action::Blocked(blocker) | Action::Freed(blocker) => placement.kept.push(Kept {
+                blocker: Some(blocker),
+                ..Kept::new(target.path.clone(), Reason::Blocked)
+            }),
             Action::Adopt(seen) => {
                 let found = adoption(
                     target,
@@ -528,10 +719,7 @@ fn settle<'t, 'a>(
                 placement.unchanged += 1;
                 adopted = true;
             }
-            Action::Leave(reason) => placement.kept.push(Kept {
-                path: target.path.clone(),
-                reason,
-            }),
+            Action::Leave(reason) => placement.kept.push(Kept::new(target.path.clone(), reason)),
             Action::Replace => {
                 let destination = project.root.join(&target.path);
                 match now(&destination) {
@@ -541,10 +729,7 @@ fn settle<'t, 'a>(
                         } else {
                             Reason::Foreign
                         };
-                        placement.kept.push(Kept {
-                            path: target.path.clone(),
-                            reason,
-                        });
+                        placement.kept.push(Kept::new(target.path.clone(), reason));
                         continue;
                     }
                     Some(_) => {
@@ -555,9 +740,7 @@ fn settle<'t, 'a>(
                     }
                     None => {}
                 }
-                if survey.elsewhere.contains(&target.path) {
-                    placement.restored.push(target.path.clone());
-                }
+                restore(survey, &target.path, placement);
                 placement.replaced += 1;
                 todo.push(target);
             }
@@ -570,11 +753,68 @@ fn settle<'t, 'a>(
     Ok((todo, adopted))
 }
 
+/// counts a replaced file as restored when no edit of this project's put it in the survey.
+fn restore(survey: &Survey, path: &str, placement: &mut Placement) {
+    if survey.elsewhere.contains(path) {
+        placement.restored.push(path.to_owned());
+    } else if survey.damaged.contains(path) {
+        placement.restored.push(path.to_owned());
+        placement.repaired.insert(path.to_owned());
+    }
+}
+
+/// removes the entry in the way of placing, without following it, once it still is what the
+/// survey listed: a link or special file, an empty folder, or a file whose size and time are
+/// unchanged, so a file written to since the scan stays. says whether it is gone.
+fn clear(
+    project: &Project,
+    placer: &mut Placer,
+    survey: &Survey,
+    blocker: &Blocker,
+) -> Result<bool, Error> {
+    let path = project.root.join(&blocker.path);
+    let Ok(metadata) = fs::symlink_metadata(&path) else {
+        return Ok(true);
+    };
+    let file_type = metadata.file_type();
+    let unchanged = match blocker.found {
+        Entry::File => {
+            file_type.is_file() && survey.disk.get(&blocker.path) == Some(&Look::of(&metadata))
+        }
+        Entry::Folder => file_type.is_dir(),
+        Entry::Link => file_type.is_symlink(),
+        Entry::Special => !file_type.is_file() && !file_type.is_dir() && !file_type.is_symlink(),
+    };
+    if !unchanged {
+        return Ok(false);
+    }
+    let removed = if blocker.found == Entry::Folder {
+        placer.delete_folder(&path)
+    } else {
+        // windows removes a link to a folder as a folder
+        placer
+            .remove(&path, false, None)
+            .or_else(|err| match blocker.found {
+                Entry::Link if cfg!(windows) => placer.delete_folder(&path),
+                _ => Err(err),
+            })
+    };
+    match removed {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
+        Err(err) => Err(Error::io(
+            format_args!("could not remove {}, which is in the way", path.display()),
+            &err,
+        )),
+    }
+}
+
 /// what the file at `destination` needs, as `survey` saw it. a hardlink a mark put in doubt is
 /// replaced when hashing found its bytes changed and kept when it found them intact, and a file
 /// hashing found changed is an edit, though its size and time may not show either. a changed file
 /// that holds the locked bytes is taken as placed if its mode fits the dataset: a run cut off
 /// after it replaced a file and before it wrote the state leaves the new bytes recorded as old.
+/// an entry in the way of a file that is not there stays unless `force` may replace it.
 fn decide(
     target: &Target,
     survey: &Survey,
@@ -583,10 +823,16 @@ fn decide(
 ) -> Result<Action, Error> {
     let path = &target.path;
     let Some(look) = survey.disk.get(path) else {
-        return Ok(Action::Place);
+        return Ok(match survey.blocker(path) {
+            None => Action::Place,
+            Some(blocker) if force && blocker.clearable => Action::Unblock(blocker),
+            Some(blocker) => Action::Blocked(blocker),
+        });
     };
     match survey.state.files.get(path) {
-        Some(_) if survey.elsewhere.contains(path) => Ok(Action::Replace),
+        Some(_) if survey.elsewhere.contains(path) || survey.damaged.contains(path) => {
+            Ok(Action::Replace)
+        }
         Some(placed) if survey.vouched.contains(path) => {
             let fits = !target.copy || placed.writable;
             Ok(if placed.sha256 == target.sha256 && fits {
@@ -660,17 +906,11 @@ fn remove_unwanted(
                             .map_err(|err| local(&file, &err))?;
                         placement.removed += 1;
                     }
-                    Some(_) => placement.kept.push(Kept {
-                        path,
-                        reason: Reason::Unneeded,
-                    }),
+                    Some(_) => placement.kept.push(Kept::new(path, Reason::Unneeded)),
                     None => {}
                 }
             }
-            Unwanted::Keep => placement.kept.push(Kept {
-                path,
-                reason: Reason::Unneeded,
-            }),
+            Unwanted::Keep => placement.kept.push(Kept::new(path, Reason::Unneeded)),
         }
     }
     Ok(changed)
@@ -692,6 +932,20 @@ fn sweep(project: &Project, placer: &mut Placer, survey: &Survey, wanted: &HashS
             tracing::debug!(%path, %err, "could not delete a leftover of a placement");
         }
     }
+}
+
+/// the files fetchloom placed that no dataset among `targets` needs now and nobody changed, which
+/// sync removes before it places anything, so they stand in no file's way.
+pub(crate) fn going(
+    survey: &Survey,
+    targets: &[Target],
+    unknown: &[(&str, &LockedFile)],
+) -> HashSet<String> {
+    let wanted: HashSet<&str> = targets.iter().map(|target| target.path.as_str()).collect();
+    unwanted(survey, &wanted, unknown)
+        .into_iter()
+        .filter_map(|(path, fate)| matches!(fate, Unwanted::Remove(_)).then_some(path))
+        .collect()
 }
 
 /// what becomes of each file fetchloom placed that no dataset needs now. the files of a dataset

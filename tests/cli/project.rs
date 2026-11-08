@@ -2,7 +2,9 @@
 
 use std::fs;
 
-use crate::support::{Result, Sandbox, Server, delete, edit, file, json, reply, text};
+use crate::support::{
+    Part, Result, Sandbox, Server, delete, edit, file, json, reply, text, wait_until,
+};
 
 const IRIS: &[u8] = b"sepal_length,species\n5.1,setosa\n";
 const PATH: &str = "/files/iris.csv";
@@ -229,7 +231,7 @@ fn a_second_sync_does_nothing_at_all() -> Result {
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(
         text(&output.stderr)?,
-        "         Ok all pinned files are in place, nothing to do\n"
+        "         Ok all pinned files are in place by size and time, nothing to do\n"
     );
     let quiet = json(&sandbox.run(&["--json", "sync"])?)?;
     assert_eq!(quiet["work"]["requests"], 0);
@@ -311,34 +313,43 @@ fn hand_edits_survive_sync_until_forced() -> Result {
     Ok(())
 }
 
+/// a hardlink is the cache's own copy, which every project placing the file shares, so an edit
+/// made in place through it is damage to that copy: status says so and sync puts the pinned file
+/// back. a reflink or a copy is the project's own, and its edit stays.
 #[test]
-fn an_edit_through_a_shared_link_says_every_project_sees_it() -> Result {
+fn an_edit_in_place_through_a_shared_link_is_put_back() -> Result {
     let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
     let added = json(&sandbox.run(&["--json", "add", &server.url])?)?;
     let placed = sandbox.work().join("data").join("iris").join("iris.csv");
     edit(&placed, b"changed in place\n")?;
     let status = text(&sandbox.run(&["status"])?.stderr)?;
-    let kept = sandbox.run(&["--json", "sync"])?;
-    let reason = &json(&kept)?["result"]["placement"]["kept"][0]["reason"];
+    let synced = json(&sandbox.run(&["--json", "sync"])?)?;
+    let placement = &synced["result"]["placement"];
     if added["work"]["hardlinks"] == 1 {
         assert!(
-            status.contains("changed through a hardlink other projects may share"),
+            status.contains(
+                "Damaged data/iris/iris.csv · linked to the cache's copy, which was changed"
+            ),
             "{status}"
         );
-        assert_eq!(reason, "shared");
-        let story = text(&sandbox.run(&["sync"])?.stderr)?;
-        assert!(
-            story.contains("it stays; `fetchloom sync --force` puts the original back"),
-            "{story}"
+        assert_eq!(
+            placement["restored"],
+            serde_json::json!(["data/iris/iris.csv"])
+        );
+        assert_eq!(fs::read(&placed)?, IRIS);
+        assert_eq!(
+            server.requests().len(),
+            2,
+            "the changed copy is downloaded again"
         );
     } else {
         assert_eq!(
-            reason, "changed",
+            placement["kept"][0]["reason"], "changed",
             "a reflink or a copy is this project's own"
         );
+        assert_eq!(fs::read(&placed)?, b"changed in place\n");
     }
-    assert_eq!(fs::read(&placed)?, b"changed in place\n");
     Ok(())
 }
 
@@ -357,7 +368,7 @@ fn an_edit_to_a_placed_file_never_spreads_to_other_projects() -> Result {
     // only a hardlink is the cached object itself, so only an edit through one damages the
     // object, which the next sync then downloads again
     let links = sandbox.links()?;
-    let hardlinked = links.hardlink && !links.reflink;
+    let hardlinked = links.hardlinks_read_only();
     assert_eq!(server.requests().len(), if hardlinked { 2 } else { 1 });
     let other = clone(&sandbox, "other")?;
     sandbox.command_in(&other, &["sync"]).output()?;
@@ -717,7 +728,7 @@ fn status_lists_what_differs() -> Result {
     let folder = sandbox.work().join("data").join("iris");
     assert_eq!(
         text(&sandbox.run(&["status"])?.stderr)?,
-        "         Ok everything matches data.lock\n"
+        "         Ok everything matches data.lock by size and time\n"
     );
     delete(&folder.join("iris.csv"))?;
     fs::write(folder.join("notes.txt"), "mine")?;
@@ -754,7 +765,7 @@ fn fetchloom_alone_in_a_project_sums_up_its_status() -> Result {
     assert!(calm.stdout.is_empty(), "{}", text(&calm.stdout)?);
     assert_eq!(
         text(&calm.stderr)?,
-        "         Ok everything matches data.lock\n"
+        "         Ok everything matches data.lock by size and time\n"
     );
     delete(&inner.join("iris.csv"))?;
     let missing = sandbox.run(&[])?;
@@ -824,13 +835,16 @@ fn the_cache_knows_its_projects_and_checks_its_files() -> Result {
     let young = sandbox.run(&["cache", "gc"])?;
     assert_eq!(
         text(&young.stderr)?,
-        "         Ok nothing to free yet\n  hint: 32 B no project needs is kept for a day in case you want it back; `fetchloom cache gc --now` frees it now\n"
+        format!(
+            "     Forgot {} · it has no data.toml anymore\n         Ok nothing to free yet\n  hint: 32 B no project needs is kept for a day in case you want it back; `fetchloom cache gc --now` frees it now\n  hint: if a project moved, run `fetchloom sync` in its new folder, so gc keeps its files\n",
+            sandbox.work().display()
+        )
     );
     let document = json(&sandbox.run(&["--json", "cache", "gc"])?)?;
     assert_eq!(document["result"]["kept_objects"], 1);
     assert_eq!(document["result"]["kept_bytes"], IRIS.len());
     let now = json(&sandbox.run(&["--json", "cache", "gc", "--now"])?)?;
-    assert_eq!(now["result"]["objects"], 1);
+    assert_eq!(now["result"]["removed_objects"], 1);
     assert_eq!(now["result"]["kept_objects"], 0);
     Ok(())
 }
@@ -1055,67 +1069,36 @@ fn status_and_sync_explain_untracked_conflicts() -> Result {
     Ok(())
 }
 
+/// data.toml turned into a folder while a first add downloads is a change the add keeps: it
+/// writes neither file, says so to a person and in json, and takes back the `.fetchloom` it made.
 #[test]
-fn failed_add_reports_manifest_and_lock_rollback_and_recovery() -> Result {
-    for before in [None, Some("# keep this comment\n[datasets]\n")] {
-        for machine in [false, true] {
-            let sandbox = Sandbox::new()?;
-            let manifest = sandbox.work().join("data.toml");
-            if let Some(before) = before {
-                fs::write(&manifest, before)?;
-            }
-            let blocked = manifest.clone();
-            let mut response = vec![crate::support::Part::Action(Box::new(move || {
-                fs::remove_file(&blocked).unwrap();
-                fs::create_dir(&blocked).unwrap();
-            }))];
-            response.extend(reply("403 Forbidden", &[], b"denied"));
-            let server = Server::start(PATH, vec![response])?;
-            let mut args = vec!["add", server.url.as_str(), "--as", "iris"];
-            if machine {
-                args.push("--json");
-            }
-            let output = sandbox.run(&args)?;
-            assert!(!output.status.success());
-            let details = if machine {
-                let document = json(&output)?;
-                document["errors"][0]["details"]
-                    .as_array()
-                    .ok_or("missing error details")?
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            } else {
-                text(&output.stderr)?
-            };
-            assert!(details.contains("could not restore data.toml"), "{details}");
-            assert!(details.contains("data.toml and data.lock"), "{details}");
-            assert!(!sandbox.work().join("data.lock").exists());
-            if let Some(before) = before {
-                assert!(
-                    details.contains("restore data.toml from the recovery copy"),
-                    "{details}"
-                );
-                let backups = fs::read_dir(sandbox.work().join(".fetchloom"))?
-                    .collect::<std::io::Result<Vec<_>>>()?;
-                assert!(
-                    backups.iter().any(|entry| {
-                        entry
-                            .file_name()
-                            .to_string_lossy()
-                            .starts_with("data.toml.recovery.")
-                            && fs::read_to_string(entry.path()).is_ok_and(|text| text == before)
-                    }),
-                    "{details}"
-                );
-            } else {
-                assert!(
-                    details.contains("remove the iris dataset entry"),
-                    "{details}"
-                );
-            }
+fn a_first_add_whose_data_toml_turns_into_a_folder_writes_nothing() -> Result {
+    for machine in [false, true] {
+        let sandbox = Sandbox::new()?;
+        let manifest = sandbox.work().join("data.toml");
+        let blocked = manifest.clone();
+        let mut response = vec![crate::support::Part::Action(Box::new(move || {
+            fs::create_dir(&blocked).unwrap();
+        }))];
+        response.extend(file(IRIS, "\"v1\""));
+        let server = Server::start(PATH, vec![response])?;
+        let mut args = vec!["add", server.url.as_str(), "--as", "iris"];
+        if machine {
+            args.push("--json");
         }
+        let output = sandbox.run(&args)?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(50), "{stderr}");
+        if machine {
+            assert_eq!(json(&output)?["errors"][0]["kind"], "project.changed");
+        } else {
+            assert!(
+                stderr.contains("data.toml changed while the add was downloading"),
+                "{stderr}"
+            );
+        }
+        assert!(manifest.is_dir(), "{stderr}");
+        assert_eq!(listed(&sandbox.work())?, ["data.toml"], "{stderr}");
     }
     Ok(())
 }
@@ -1349,41 +1332,37 @@ fn failed_add_restores_both_project_files_after_writing_the_lock() -> Result {
     Ok(())
 }
 
+/// data.lock turned into a folder while an add downloads is a change the add keeps: it writes
+/// neither data.toml nor data.lock, so it needs no recovery copy.
 #[test]
-fn failed_add_reports_lock_recovery_even_when_the_manifest_restores() -> Result {
+fn an_add_whose_data_lock_turns_into_a_folder_writes_nothing() -> Result {
     let sandbox = Sandbox::new()?;
     let initial = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
     added(&sandbox, &initial)?;
     let lock = sandbox.work().join("data.lock");
-    let before_lock = fs::read_to_string(&lock)?;
     let before_manifest = fs::read(sandbox.work().join("data.toml"))?;
+    let blocked = lock.clone();
     let mut response = vec![crate::support::Part::Action(Box::new(move || {
-        fs::remove_file(&lock).unwrap();
-        fs::create_dir(&lock).unwrap();
+        fs::remove_file(&blocked).unwrap();
+        fs::create_dir(&blocked).unwrap();
     }))];
-    response.extend(reply("403 Forbidden", &[], b"denied"));
+    response.extend(file(b"experiment\n", "\"e1\""));
     let server = Server::start("/experiment.csv", vec![response])?;
     let output = sandbox.run(&["add", &server.url, "--as", "experiment"])?;
     let stderr = text(&output.stderr)?;
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(50), "{stderr}");
+    assert!(
+        stderr.contains("data.lock changed while the add was downloading"),
+        "{stderr}"
+    );
     assert_eq!(fs::read(sandbox.work().join("data.toml"))?, before_manifest);
-    assert!(stderr.contains("could not restore data.lock"), "{stderr}");
-    assert!(
-        stderr.contains("restore data.lock from the recovery copy"),
-        "{stderr}"
-    );
-    let backups =
-        fs::read_dir(sandbox.work().join(".fetchloom"))?.collect::<std::io::Result<Vec<_>>>()?;
-    assert!(
-        backups.iter().any(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("data.lock.recovery.")
-                && fs::read_to_string(entry.path()).is_ok_and(|text| text == before_lock)
-        }),
-        "{stderr}"
-    );
+    assert!(lock.is_dir(), "{stderr}");
+    let copies = fs::read_dir(sandbox.work().join(".fetchloom"))?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".recovery."))
+        .count();
+    assert_eq!(copies, 0, "{stderr}");
     Ok(())
 }
 
@@ -1438,53 +1417,6 @@ fn manifest_citations_do_not_echo_reference_secrets() -> Result {
             let shown = format!("{}{}", text(&output.stdout)?, text(&output.stderr)?);
             assert!(shown.contains("data.toml:1"), "{shown}");
             assert!(!shown.contains("EM_CANARY"), "{shown}");
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn rollback_recovery_keeps_exact_private_files_without_echoing_secrets() -> Result {
-    for machine in [false, true] {
-        let sandbox = Sandbox::new()?;
-        let before = "# https://example.org/?token=EM_CANARY\n[datasets]\n";
-        let manifest = sandbox.work().join("data.toml");
-        fs::write(&manifest, before)?;
-        let blocked = manifest.clone();
-        let mut response = vec![crate::support::Part::Action(Box::new(move || {
-            fs::remove_file(&blocked).unwrap();
-            fs::create_dir(&blocked).unwrap();
-        }))];
-        response.extend(reply("403 Forbidden", &[], b"denied"));
-        let server = Server::start("/a.csv", vec![response])?;
-        let mut args = vec!["add", server.url.as_str(), "--as", "a"];
-        if machine {
-            args.push("--json");
-        }
-        let output = sandbox.run(&args)?;
-        assert!(!output.status.success());
-        let shown = format!("{}{}", text(&output.stdout)?, text(&output.stderr)?);
-        assert!(shown.contains("could not restore data.toml"), "{shown}");
-        assert!(!shown.contains("EM_CANARY"), "{shown}");
-        let backups = fs::read_dir(sandbox.work().join(".fetchloom"))?
-            .collect::<std::io::Result<Vec<_>>>()?
-            .into_iter()
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("data.toml.recovery.")
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(backups.len(), 1, "{shown}");
-        assert_eq!(fs::read_to_string(backups[0].path())?, before);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(backups[0].path())?.permissions().mode() & 0o777,
-                0o600
-            );
         }
     }
     Ok(())
@@ -1778,8 +1710,10 @@ fn a_refused_name_says_why_and_suggests_one_that_works() -> Result {
 }
 
 /// the owner record only tells a waiting command who holds the project, so a sync that cannot
-/// write it, as on a full disk, still runs under the project lock. a folder this test cannot
-/// write stands in for the full disk.
+/// write it, as on a full disk, still runs under the project lock. so does one that cannot write
+/// the state when all it would record is that files hashed as unchanged, as a filesystem that
+/// keeps whole seconds asks right after an add. a folder this test cannot write stands in for
+/// the full disk.
 #[cfg(unix)]
 #[test]
 fn a_sync_that_cannot_write_the_owner_record_still_works() -> Result {
@@ -1788,6 +1722,13 @@ fn a_sync_that_cannot_write_the_owner_record_still_works() -> Result {
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
     added(&sandbox, &server)?;
     let own = sandbox.work().join(".fetchloom");
+    // the state as new as the file it records, as a coarse clock leaves them, so sync hashes the
+    // file and would settle it
+    let placed = fs::metadata(sandbox.work().join("data/iris/iris.csv"))?.modified()?;
+    fs::File::options()
+        .write(true)
+        .open(own.join("state"))?
+        .set_times(fs::FileTimes::new().set_modified(placed))?;
     fs::set_permissions(&own, fs::Permissions::from_mode(0o555))?;
     // a user who may write anywhere, such as root, cannot show this
     if fs::write(own.join("probe"), b"").is_ok() {
@@ -1810,5 +1751,611 @@ fn a_sync_that_cannot_write_the_owner_record_still_works() -> Result {
         !left.iter().any(|name| name.starts_with("owner")),
         "{left:?}"
     );
+    Ok(())
+}
+
+/// a dataset that `lock` or `sync` pins for the first time gets a line of its own with what it
+/// pinned, so a typo in data.toml that pins an unrelated record stands out.
+#[test]
+fn a_first_pin_by_lock_or_sync_gets_a_line_of_its_own() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let manifest = sandbox.work().join("data.toml");
+    for (command, name) in [("lock", "cows"), ("sync", "hens")] {
+        let other = Server::start(
+            &format!("/files/{name}.csv"),
+            vec![file(b"cow\nbess\n", "\"c1\"")],
+        )?;
+        let updated = format!(
+            "{}\n[datasets.{name}]\nref = \"{}\"\n",
+            fs::read_to_string(&manifest)?,
+            other.url
+        );
+        fs::write(&manifest, updated)?;
+        let output = sandbox.run(&[command])?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        let line = format!(
+            "     Pinned {name}, new in data.lock: {} · 1 file · 9 B\n",
+            other.url
+        );
+        assert!(stderr.contains(&line), "{command}: {stderr}");
+        assert!(
+            !stderr.contains(&format!("Locked {name}")),
+            "{command}: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// `sync`, `sync --dry-run` and `lock` name in JSON the datasets whose pins changed: pinned for
+/// the first time, pinned to other data, or no longer pinned.
+#[test]
+fn json_names_the_datasets_whose_pins_changed() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let manifest = sandbox.work().join("data.toml");
+    let first = fs::read_to_string(&manifest)?;
+    let cows = Server::start("/files/cows.csv", vec![file(b"cow\n", "\"c\"")])?;
+    let hens = Server::start("/files/hens.csv", vec![file(b"hen\n", "\"h\"")])?;
+    let both = format!(
+        "{first}\n[datasets.cows]\nref = \"{}\"\n\n[datasets.hens]\nref = \"{}\"\n",
+        cows.url, hens.url
+    );
+    fs::write(&manifest, &both)?;
+    let previewed = json(&sandbox.run(&["--json", "sync", "--dry-run"])?)?;
+    assert_eq!(
+        previewed["result"]["datasets"],
+        serde_json::json!(["cows", "hens"])
+    );
+    let synced = json(&sandbox.run(&["--json", "sync"])?)?;
+    assert_eq!(synced["result"]["lock_changed"], true, "{synced}");
+    assert_eq!(
+        synced["result"]["datasets"],
+        serde_json::json!(["cows", "hens"])
+    );
+    fs::write(
+        &manifest,
+        both.replace("[datasets.iris]", "[datasets.iris-renamed]"),
+    )?;
+    let locked = json(&sandbox.run(&["--json", "lock"])?)?;
+    assert_eq!(
+        locked["result"]["datasets"],
+        serde_json::json!(["iris", "iris-renamed"]),
+        "{locked}"
+    );
+    let unchanged = json(&sandbox.run(&["--json", "sync"])?)?;
+    assert_eq!(unchanged["result"]["datasets"], serde_json::json!([]));
+    Ok(())
+}
+
+/// `lock --upgrade --dry-run`, or `-n`, tells what would change without writing data.lock or
+/// downloading. a link no checksum pins is listed as a file to fetch, not as a change, since
+/// only its bytes can tell.
+#[test]
+fn lock_dry_run_tells_what_would_change_and_writes_nothing() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let cows = Server::start("/files/cows.csv", vec![file(b"cow\n", "\"c\"")])?;
+    let manifest = sandbox.work().join("data.toml");
+    let updated = format!(
+        "{}\n[datasets.cows]\nref = \"{}\"\n",
+        fs::read_to_string(&manifest)?,
+        cows.url
+    );
+    fs::write(&manifest, updated)?;
+    let lock = fs::read(sandbox.work().join("data.lock"))?;
+    let output = sandbox.run(&["lock", "--upgrade", "--dry-run"])?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("  Would pin cows, new in data.lock:"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Would fetch iris/iris.csv"), "{stderr}");
+    assert!(!stderr.contains("upgrade iris"), "{stderr}");
+    assert!(stderr.contains("dry run, nothing was changed"), "{stderr}");
+    let document = json(&sandbox.run(&["--json", "lock", "--upgrade", "-n"])?)?;
+    let result = &document["result"];
+    assert_eq!(result["dry_run"], true, "{document}");
+    assert_eq!(result["lock_changed"], true);
+    assert_eq!(result["datasets"], serde_json::json!(["cows"]));
+    assert_eq!(result["placement"], serde_json::Value::Null);
+    assert_eq!(
+        result["changes"]["download"],
+        serde_json::json!([
+            { "path": "cows/cows.csv", "size": null },
+            { "path": "iris/iris.csv", "size": null },
+        ])
+    );
+    assert_eq!(fs::read(sandbox.work().join("data.lock"))?, lock);
+    assert_eq!(server.requests().len(), 1, "only the first add downloads");
+    assert_eq!(cows.requests().len(), 0);
+    Ok(())
+}
+
+/// an add into a project folder that is read-only names that folder, claims no rollback for files
+/// it never changed, and leaves no recovery copies behind.
+#[cfg(unix)]
+#[test]
+fn an_add_into_a_read_only_project_folder_names_it_and_leaves_no_copies() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let work = sandbox.work();
+    let before = (
+        fs::read(work.join("data.toml"))?,
+        fs::read(work.join("data.lock"))?,
+    );
+    let other = Server::start("/files/cows.csv", vec![file(b"cow\n", "\"c\"")])?;
+    fs::set_permissions(&work, fs::Permissions::from_mode(0o555))?;
+    // a user who may write anywhere, such as root, cannot show this
+    if fs::write(work.join("probe"), b"").is_ok() {
+        fs::remove_file(work.join("probe"))?;
+        fs::set_permissions(&work, fs::Permissions::from_mode(0o755))?;
+        return Ok(());
+    }
+    let output = sandbox.run(&["add", &other.url]);
+    fs::set_permissions(&work, fs::Permissions::from_mode(0o755))?;
+    let output = output?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(50), "{stderr}");
+    assert!(
+        stderr.contains(&format!("{} is read-only", work.display())),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("restore"), "{stderr}");
+    assert!(!stderr.contains("rolling back"), "{stderr}");
+    let copies: Vec<String> = fs::read_dir(work.join(".fetchloom"))?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<std::io::Result<_>>()?;
+    assert!(
+        !copies.iter().any(|name| name.contains(".recovery.")),
+        "{copies:?}"
+    );
+    assert_eq!(
+        (
+            fs::read(work.join("data.toml"))?,
+            fs::read(work.join("data.lock"))?
+        ),
+        before
+    );
+    Ok(())
+}
+
+/// what is in `folder`, by name.
+fn listed(folder: &std::path::Path) -> Result<Vec<String>> {
+    let mut names = fs::read_dir(folder)?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    names.sort();
+    Ok(names)
+}
+
+/// a server that sends the head of `body` and its first `sent` bytes, then holds the rest until
+/// the returned sender is dropped, as a download still running.
+fn held(path: &str, body: &[u8], sent: usize) -> Result<(Server, std::sync::mpsc::Sender<()>)> {
+    let (release, wait) = std::sync::mpsc::channel();
+    let length = body.len().to_string();
+    let mut response = reply(
+        "200 OK",
+        &[("Content-Length", &length), ("ETag", "\"held\"")],
+        &body[..sent],
+    );
+    response.push(Part::Wait(wait));
+    response.push(Part::Bytes(body[sent..].to_vec()));
+    Ok((Server::start(path, vec![response])?, release))
+}
+
+/// a command running in the background, with its stderr read as it comes.
+struct Background {
+    child: std::process::Child,
+    stderr: std::thread::JoinHandle<String>,
+}
+
+impl Background {
+    fn start(mut command: std::process::Command) -> Result<Background> {
+        let mut child = command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let mut stream = child.stderr.take().ok_or("no stderr")?;
+        let stderr = std::thread::spawn(move || {
+            let mut told = String::new();
+            let _ = std::io::Read::read_to_string(&mut stream, &mut told);
+            told
+        });
+        Ok(Background { child, stderr })
+    }
+
+    /// sends SIGINT, as ctrl-c at a terminal does.
+    #[cfg(unix)]
+    fn interrupt(&self) -> Result {
+        let sent = std::process::Command::new("kill")
+            .args(["-INT", &self.child.id().to_string()])
+            .status()?;
+        if sent.success() {
+            Ok(())
+        } else {
+            Err("kill -INT failed".into())
+        }
+    }
+
+    fn finish(mut self) -> Result<(Option<i32>, String)> {
+        let status = self.child.wait()?;
+        let stderr = self.stderr.join().map_err(|_| "reading stderr failed")?;
+        Ok((status.code(), stderr))
+    }
+}
+
+/// the sizes of the partial downloads in `cache`.
+#[cfg(unix)]
+fn partial_bytes(cache: &std::path::Path) -> u64 {
+    fs::read_dir(cache.join("partial")).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+            .filter_map(|entry| entry.metadata().ok())
+            .map(|metadata| metadata.len())
+            .sum()
+    })
+}
+
+/// an add cut off while it downloads, as by a second ctrl-c, a closed terminal or a killed job,
+/// has not changed data.toml or data.lock: it writes them only once every byte is in the cache.
+#[test]
+fn an_add_cut_off_while_it_downloads_leaves_the_project_as_it_was() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let work = sandbox.work();
+    let before = (
+        fs::read_to_string(work.join("data.toml"))?,
+        fs::read_to_string(work.join("data.lock"))?,
+    );
+    let body = vec![b'x'; 1 << 20];
+    let (cows, release) = held("/files/cows.csv", &body, 1 << 16)?;
+    let mut running = Background::start(sandbox.command(&["add", &cows.url, "--as", "cows"]))?;
+    wait_until("the download to start", || Ok(!cows.requests().is_empty()))?;
+    running.child.kill()?;
+    let (_, stderr) = running.finish()?;
+    drop(release);
+    assert_eq!(
+        (
+            fs::read_to_string(work.join("data.toml"))?,
+            fs::read_to_string(work.join("data.lock"))?
+        ),
+        before,
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// an edit to data.toml made while an add downloads stays: the add writes neither data.toml nor
+/// data.lock, says which file changed, and keeps what it downloaded in the cache.
+#[test]
+fn an_add_keeps_an_edit_made_while_it_downloads_and_writes_nothing() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let work = sandbox.work();
+    let lock = fs::read(work.join("data.lock"))?;
+    let body: Vec<u8> = (0..1u32 << 20).map(|n| (n % 251) as u8).collect();
+    let (cows, release) = held("/files/cows.csv", &body, 1 << 16)?;
+    let running = Background::start(sandbox.command(&["-v", "add", &cows.url, "--as", "cows"]))?;
+    wait_until("the download to start", || Ok(!cows.requests().is_empty()))?;
+    let edited = format!(
+        "{}# a note made meanwhile\n",
+        fs::read_to_string(work.join("data.toml"))?
+    );
+    fs::write(work.join("data.toml"), &edited)?;
+    drop(release);
+    let (code, stderr) = running.finish()?;
+    assert_eq!(code, Some(50), "{stderr}");
+    assert!(
+        stderr.contains("data.toml changed while the add was downloading")
+            && stderr.contains("kind: project.changed"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(work.join("data.toml"))?, edited);
+    assert_eq!(fs::read(work.join("data.lock"))?, lock, "{stderr}");
+    assert!(!work.join("data/cows").exists(), "{stderr}");
+    let digest = sha256_hex(&body);
+    assert!(
+        sandbox
+            .cache()
+            .join("objects")
+            .join(&digest[..2])
+            .join(&digest[2..])
+            .is_file(),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// ctrl-c during an add whose data.toml someone edited meanwhile says that nothing was added,
+/// and keeps the edit: the add never wrote either file, so there is nothing it failed to put back.
+#[cfg(unix)]
+#[test]
+fn a_stopped_add_keeps_an_edit_made_meanwhile_and_says_nothing_was_added() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let work = sandbox.work();
+    let body: Vec<u8> = (0..1u32 << 20).map(|n| (n % 251) as u8).collect();
+    let slow = Server::slow_file("/files/cows.csv", body)?;
+    let running = Background::start(sandbox.command(&["add", &slow.url, "--as", "cows"]))?;
+    wait_until(
+        "bytes to arrive",
+        || Ok(partial_bytes(&sandbox.cache()) > 0),
+    )?;
+    let edited = format!(
+        "{}# a note made meanwhile\n",
+        fs::read_to_string(work.join("data.toml"))?
+    );
+    fs::write(work.join("data.toml"), &edited)?;
+    running.interrupt()?;
+    let (code, stderr) = running.finish()?;
+    assert_eq!(code, Some(130), "{stderr}");
+    assert!(
+        stderr.contains("nothing was added") && !stderr.contains("could not be put back"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(work.join("data.toml"))?, edited);
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+/// ctrl-c during an add's download ends it with the project as it was, says so, and keeps what
+/// arrived in the cache, so the same add continues from there.
+#[cfg(unix)]
+#[test]
+fn a_stopped_add_says_the_project_is_as_it_was_and_a_rerun_continues() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let work = sandbox.work();
+    let before = (
+        fs::read(work.join("data.toml"))?,
+        fs::read(work.join("data.lock"))?,
+    );
+    let body: Vec<u8> = (0..1u32 << 20).map(|n| (n % 251) as u8).collect();
+    let slow = Server::slow_file("/files/cows.csv", body.clone())?;
+    let running = Background::start(sandbox.command(&["add", &slow.url, "--as", "cows"]))?;
+    wait_until(
+        "bytes to arrive",
+        || Ok(partial_bytes(&sandbox.cache()) > 0),
+    )?;
+    running.interrupt()?;
+    let (code, stderr) = running.finish()?;
+    assert_eq!(code, Some(130), "{stderr}");
+    assert!(
+        stderr.contains("Stopped")
+            && stderr.contains("the add left data.toml and data.lock unchanged"),
+        "{stderr}"
+    );
+    assert_eq!(
+        (
+            fs::read(work.join("data.toml"))?,
+            fs::read(work.join("data.lock"))?
+        ),
+        before,
+        "{stderr}"
+    );
+    let rerun = sandbox.run(&["add", &slow.url, "--as", "cows"])?;
+    assert_eq!(rerun.status.code(), Some(0), "{}", text(&rerun.stderr)?);
+    assert_eq!(fs::read(work.join("data/cows/cows.csv"))?, body);
+    let requests = slow.requests();
+    assert!(
+        requests.len() == 2 && requests[1].contains("range: bytes="),
+        "{requests:?}"
+    );
+    Ok(())
+}
+
+/// a first add that fails or is refused leaves its folder as it was: no `.fetchloom`, no data
+/// folder and no data.toml or data.lock.
+#[test]
+fn a_first_add_that_fails_leaves_the_folder_as_it_was() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![reply("403 Forbidden", &[], b"denied")])?;
+    let output = sandbox.run(&["add", &server.url])?;
+    assert!(!output.status.success());
+    assert_eq!(
+        listed(&sandbox.work())?,
+        Vec::<String>::new(),
+        "{}",
+        text(&output.stderr)?
+    );
+    let named = sandbox.run(&["add", &server.url, "--as", "Not A Name"])?;
+    assert_eq!(named.status.code(), Some(2));
+    assert_eq!(listed(&sandbox.work())?, Vec::<String>::new());
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+const SEARCHED: [(&str, &[u8]); 3] = [
+    (
+        "FETCHLOOM_TEST_HF_API",
+        include_bytes!("../fixtures/sources/search/hf.json"),
+    ),
+    (
+        "FETCHLOOM_TEST_KAGGLE_API",
+        include_bytes!("../fixtures/sources/search/kaggle.json"),
+    ),
+    (
+        "FETCHLOOM_TEST_ZENODO_API",
+        include_bytes!("../fixtures/sources/search/zenodo.json"),
+    ),
+];
+
+/// a first add of search words that ends without a dataset, because nobody can choose one here
+/// or because ctrl-c stopped the search, leaves its folder as it was.
+#[cfg(debug_assertions)]
+#[test]
+fn a_first_add_whose_search_ends_without_a_choice_leaves_nothing() -> Result {
+    let sandbox = Sandbox::new()?;
+    let mut catalogs = Vec::new();
+    let mut command = sandbox.command(&["add", "iris"]);
+    for (variable, body) in SEARCHED {
+        let catalog = Server::start(
+            "/",
+            vec![reply(
+                "200 OK",
+                &[("Content-Type", "application/json")],
+                body,
+            )],
+        )?;
+        command.env(variable, &catalog.url);
+        catalogs.push(catalog);
+    }
+    let output = command.output()?;
+    assert_eq!(output.status.code(), Some(10), "{}", text(&output.stderr)?);
+    assert_eq!(listed(&sandbox.work())?, Vec::<String>::new());
+    #[cfg(unix)]
+    {
+        let (release, wait) = std::sync::mpsc::channel();
+        let stalled = Server::start("/", vec![vec![Part::Wait(wait)]])?;
+        let mut command = sandbox.command(&["add", "iris"]);
+        for (variable, _) in SEARCHED {
+            command.env(variable, &stalled.url);
+        }
+        let running = Background::start(command)?;
+        wait_until("the search to start", || Ok(!stalled.requests().is_empty()))?;
+        running.interrupt()?;
+        let (code, stderr) = running.finish()?;
+        drop(release);
+        assert_eq!(code, Some(130), "{stderr}");
+        assert_eq!(listed(&sandbox.work())?, Vec::<String>::new(), "{stderr}");
+    }
+    Ok(())
+}
+
+/// the first add says it started a project, and where. in the home folder, where a project would
+/// take in every folder below, it asks first, and with nobody to ask it refuses unless --yes.
+#[test]
+fn a_first_add_says_where_it_started_a_project_and_asks_in_the_home_folder() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
+    let output = sandbox.run(&["add", &server.url])?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "    Started a project in {}\n",
+            sandbox.work().display()
+        )),
+        "{stderr}"
+    );
+    let again = sandbox.run(&["add", &server.url])?;
+    assert!(!text(&again.stderr)?.contains("Started"));
+    let home = sandbox.folder("home")?;
+    let refused = sandbox.command_in(&home, &["add", &server.url]).output()?;
+    let stderr = text(&refused.stderr)?;
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("your home folder"), "{stderr}");
+    assert!(stderr.contains("mkdir"), "{stderr}");
+    assert_eq!(listed(&home)?, Vec::<String>::new());
+    let approved = sandbox
+        .command_in(&home, &["--yes", "add", &server.url])
+        .output()?;
+    assert_eq!(
+        approved.status.code(),
+        Some(0),
+        "{}",
+        text(&approved.stderr)?
+    );
+    assert!(home.join("data.toml").is_file());
+    Ok(())
+}
+
+/// an add run in a folder below its project names the project once, for a person at a terminal,
+/// and shows where the files are from where the person stands.
+#[test]
+fn an_add_from_a_subfolder_names_the_project_and_shows_paths_from_there() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let below = sandbox.work().join("notebooks").join("week1");
+    fs::create_dir_all(&below)?;
+    let again = sandbox.command_in(&below, &["add", &server.url]).output()?;
+    let stderr = text(&again.stderr)?;
+    assert_eq!(again.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("Ok iris is already in data.toml, its files are in ../../data/iris"),
+        "{stderr}"
+    );
+    let cows = Server::start("/files/cows.csv", vec![file(b"cow\n", "\"c\"")])?;
+    let added_cows = sandbox.command_in(&below, &["add", &cows.url]).output()?;
+    let stderr = text(&added_cows.stderr)?;
+    assert_eq!(added_cows.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("Added cows, its files are in ../../data/cows"),
+        "{stderr}"
+    );
+    #[cfg(target_os = "linux")]
+    if let Some(screen) = sandbox.on_a_terminal(&["-C", "notebooks/week1", "add", &server.url])? {
+        assert!(
+            screen.contains(&format!(
+                "using the project in {}",
+                sandbox.work().display()
+            )),
+            "{screen}"
+        );
+    }
+    Ok(())
+}
+
+/// at a terminal, q at the list of search results, or no to starting a project in the home
+/// folder, cancels the add and leaves the folder as it was.
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+fn a_first_add_cancelled_at_a_terminal_leaves_nothing() -> Result {
+    let sandbox = Sandbox::new()?;
+    let mut catalogs = Vec::new();
+    let mut command = sandbox.command(&["add", "iris"]);
+    for (variable, body) in SEARCHED {
+        let catalog = Server::start(
+            "/",
+            vec![reply(
+                "200 OK",
+                &[("Content-Type", "application/json")],
+                body,
+            )],
+        )?;
+        command.env(variable, &catalog.url);
+        catalogs.push(catalog);
+    }
+    let Some((code, screen)) = crate::support::typed(&sandbox.work(), &command, "", "", "q")?
+    else {
+        return Ok(());
+    };
+    assert!(screen.contains("which one?"), "{screen}");
+    assert_ne!(code, Some(0), "{screen}");
+    assert_eq!(listed(&sandbox.work())?, Vec::<String>::new(), "{screen}");
+    let home = sandbox.folder("home")?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let asked = sandbox.command(&["add", &server.url]);
+    let Some((code, screen)) = crate::support::typed(&home, &asked, "", "", "n")? else {
+        return Ok(());
+    };
+    assert!(screen.contains("your home folder"), "{screen}");
+    assert_eq!(code, Some(1), "{screen}");
+    assert_eq!(listed(&home)?, Vec::<String>::new(), "{screen}");
+    assert_eq!(server.requests().len(), 0, "{screen}");
     Ok(())
 }

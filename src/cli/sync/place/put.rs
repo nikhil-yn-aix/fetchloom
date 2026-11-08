@@ -23,7 +23,8 @@ pub(super) struct Tally {
     pub(super) unlinked: u64,
 }
 
-/// places every file in `todo` several at once and records each one placed in `state`. a failure
+/// places every file in `todo` several at once and records each one placed in `state`, counting
+/// in `work` each method and the files placed from objects the run did not write. a failure
 /// leaves the others placed and recorded, and the first one is returned.
 pub(super) fn put_all<'t>(
     project: &Project,
@@ -52,7 +53,8 @@ pub(super) fn put_all<'t>(
             Err(err) => {
                 failure = failure.or_else(|| {
                     let order = order(index);
-                    Some(failed(target, &order.object, &order.destination, &err))
+                    let error = failed(target, &order.object, &order.destination, &err);
+                    Some(full_with_unfinished(error, &err, project, cache))
                 });
                 continue;
             }
@@ -64,6 +66,9 @@ pub(super) fn put_all<'t>(
             placed(target, method, look, writable, checked),
         );
         count(work, method);
+        if work.cached_before(&target.sha256) {
+            Work::add(&work.placed_from_cache, 1);
+        }
         let tally = tallies.entry(target.dataset).or_default();
         tally.files += 1;
         if method == Method::Copy {
@@ -100,6 +105,22 @@ fn failed(target: &Target, object: &Path, destination: &Path, err: &io::Error) -
     )
 }
 
+/// `error`, with what unfinished downloads hold when `err` says the disk is full and the cache
+/// shares that disk with the project, since freeing them is one way to make room.
+fn full_with_unfinished(error: Error, err: &io::Error, project: &Project, cache: &Cache) -> Error {
+    if !matches!(
+        err.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    ) || super::super::disk::apart(&project.root, cache.root())
+    {
+        return error;
+    }
+    match cache.unfinished_held() {
+        Some(held) => error.detail(held),
+        None => error,
+    }
+}
+
 fn count(work: &Work, method: Method) {
     let counter = match method {
         Method::Reflink => &work.reflinks,
@@ -120,6 +141,100 @@ mod tests {
 
     use super::*;
     use crate::project::lock::LockedFile;
+
+    #[test]
+    fn a_full_disk_the_cache_shares_names_what_unfinished_downloads_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("cache")).unwrap();
+        let project = Project {
+            root: dir.path().join("project"),
+        };
+        fs::create_dir(&project.root).unwrap();
+        let full = || io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 });
+        let error = || Error::io("could not place it", &full());
+        assert_eq!(
+            full_with_unfinished(error(), &full(), &project, &cache).details,
+            Vec::<String>::new()
+        );
+        fs::write(
+            cache
+                .root()
+                .join("partial")
+                .join(format!("{}.part", "ab".repeat(32))),
+            [0; 2048],
+        )
+        .unwrap();
+        let told = full_with_unfinished(error(), &full(), &project, &cache);
+        assert_eq!(
+            told.details,
+            [format!(
+                "unfinished downloads in {} hold 2.0 KiB of it, which `fetchloom cache gc --now` frees",
+                cache.root().join("partial").display()
+            )]
+        );
+        let denied = io::Error::from_raw_os_error(if cfg!(windows) { 5 } else { 13 });
+        let other = full_with_unfinished(Error::io("x", &denied), &denied, &project, &cache);
+        assert_eq!(other.details, Vec::<String>::new());
+    }
+
+    /// a file counts as placed from the cache when the run did not write its object, whatever
+    /// the object's time says: a filesystem that keeps whole seconds, or a file server with its
+    /// own clock, can date an object the run wrote long before the run began.
+    #[test]
+    fn placed_from_cache_counts_objects_the_run_did_not_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("cache")).unwrap();
+        let held = crate::cache::tests::store(&cache, b"held before the run\n");
+        let written = crate::cache::tests::store(&cache, b"written by the run\n");
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_hours(24);
+        for digest in [held.digest, written.digest] {
+            let mut options = fs::OpenOptions::new();
+            options.read(true);
+            // windows sets a read-only file's times through a handle that may write attributes
+            #[cfg(windows)]
+            std::os::windows::fs::OpenOptionsExt::access_mode(&mut options, 0x100);
+            options
+                .open(cache.object_path(&digest))
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(long_ago))
+                .unwrap();
+        }
+        let work = Work::default();
+        work.wrote(&written.digest);
+        let files: Vec<LockedFile> = [(&held, "held.csv"), (&written, "written.csv")]
+            .into_iter()
+            .map(|(stored, name)| LockedFile {
+                path: name.to_owned(),
+                size: stored.size,
+                sha256: stored.digest,
+                md5: None,
+                url: format!("https://example.org/{name}"),
+                unpacks_to: None,
+            })
+            .collect();
+        let targets: Vec<Target> = files
+            .iter()
+            .map(|locked| Target {
+                dataset: "both",
+                path: format!("data/both/{}", locked.path),
+                sha256: locked.sha256,
+                size: locked.size,
+                copy: false,
+                locked,
+            })
+            .collect();
+        let todo: Vec<&Target> = targets.iter().collect();
+        let project = Project {
+            root: dir.path().join("project"),
+        };
+        let mut placer = Placer::new(&project.root.join("data"));
+        let mut state = State::default();
+        let (_, failure) = put_all(&project, &mut placer, &cache, &todo, &mut state, 0, &work);
+        assert!(failure.is_none());
+        let counts = work.counts();
+        assert_eq!(counts.objects_written, 1);
+        assert_eq!(counts.placed_from_cache, 1);
+    }
 
     #[test]
     fn an_edit_made_while_later_files_are_placed_is_not_recorded_as_placed() {
@@ -167,6 +282,7 @@ mod tests {
         std::thread::scope(|scope| {
             let placing = scope.spawn(|| {
                 let mut placer = placer;
+
                 put_all(&project, &mut placer, &cache, &todo, &mut state, 0, &work)
             });
             let observed = ready.recv();

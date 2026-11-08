@@ -6,6 +6,7 @@
 fetchloom sync
 fetchloom sync --offline
 fetchloom sync --locked
+fetchloom sync --verify
 fetchloom sync --force --dry-run
 ```
 
@@ -17,8 +18,9 @@ fetchloom sync [options]
 
 | option | effect |
 |---|---|
-| `--force` | replace conflicting files at locked paths, including untracked files |
+| `--force` | replace conflicting files at locked paths, including untracked files, and remove what stands in a locked file's way: a link, never what it points to, a file where a folder belongs, or an empty folder |
 | `--locked` | fail instead of updating data.lock when it is out of date with data.toml, for CI |
+| `--verify` | hash every placed file, and put back those whose bytes changed though their size and time did not |
 | `-n`, `--dry-run` | plan locking, downloads, placement and removal without applying project or cache changes |
 
 [global options](README.md#global-options) also apply.
@@ -26,10 +28,12 @@ fetchloom sync [options]
 ## what happens
 
 1. find the project and read its manifest and lock.
-2. fail if `--locked` finds a missing or stale lock; otherwise update it, retaining unchanged entries.
+2. fail if `--locked` finds a missing or stale lock; otherwise update it, retaining unchanged entries. a dataset pinned for the first time gets a `Pinned` line of its own, with what it resolved to, its title, file count and size, so an entry whose id has a typo and pins an unrelated record stands out.
 3. reuse unchanged local files and cached objects, downloading missing bytes when online.
 4. check downloads against locked sizes and hashes, then place files and remove unchanged managed files no longer needed.
 5. save project state and register the project with the cache.
+
+with `--json`, `result.datasets` names the datasets whose pins changed: pinned for the first time, pinned to other data, or no longer in `data.lock`. [JSON output](../reference/json-output.md) describes the rest.
 
 placement tries a reflink, then a hardlink, then a copy; read-only placement on windows tries hardlinks first. files are read-only by default. recognized synced folders skip hardlinks. `copy = true` requests writable reflinks or copies. see [placement](../concepts.md#placement).
 
@@ -49,24 +53,28 @@ without `--force`, edited files and conflicting untracked files stay in place. J
 
 save your files before using `--force`. it can overwrite edited and untracked files at locked paths. it does not delete unrelated extras or edited files no longer needed.
 
-a hardlink edit can change every project sharing the cache object. when the local file shows that change, sync preserves it with kept reason `shared`; it cannot tell which project edited it. this is the usual behavior on linux. save the edit, then use `fetchloom sync --force` in each affected project to restore its pins.
-
-the kept-shared warning uses this wording, with `<path>` replaced by the affected path:
+a file placed as a hardlink is the cache's own copy, which every project placing that file shares. an edit made in place through any link to it, after making the read-only file writable, changes that shared copy, so it is not kept as an edit: sync marks the cached copy as changed, downloads the file again and puts the pinned file back, without `--force`, in each project whose file is still that copy, the one that made the edit included. to edit a dataset's files, set `copy = true` for it. a file saved anew, as most editors save, is the project's own and stays an edit. the warning reads, with `<path>` replaced by the affected path:
 
 ```text
-<path> was edited, and the file is shared with other projects, so they see the edit too. it stays; `fetchloom sync --force` puts the original back
+<path> was put back as pinned: it is linked to the cache's copy, which was changed. to edit a dataset's files, set copy = true for it in data.toml
 ```
 
-on windows, a folder's listing can keep a hardlink's old size and time after another link changed it, so `status` and `sync` open each file placed as a hardlink to read it as it is. an edit made through another project's link then shows here at once, as on linux, and stays with the `shared` warning until `sync --force`.
+a changed hardlink still shared by other projects whose shared copy the cache no longer holds or records, as after the cache folder was deleted, stays with kept reason `shared` until `fetchloom sync --force`, since nothing tells which project made the change.
+
+on windows, a folder's listing can keep a hardlink's old size and time after another link changed it, so `status` and `sync` open each file placed as a hardlink to read it as it is. an edit made through another project's link then shows here at once, as on linux.
+
+an entry in a locked file's way, such as a link at its path or a file where its folder belongs, stays without `--force`, with kept reason `blocked` and the entry's path as `blocked_by`. with `--force`, sync removes it, a link itself and never what it points to, and places the files; a folder that holds anything stays even then. a file fetchloom placed that no dataset needs now is in nobody's way: sync removes it first, as it removes any such file, so when a pinned file becomes a folder of files, or a folder becomes one file, one sync places the new files. an old file you changed stays, and still keeps the new files out as blocked.
+
+sync compares sizes and times, and hashes only files those cannot vouch for, so with nothing to do it says `Ok all pinned files are in place by size and time, nothing to do`. `--verify` hashes every placed file too: one whose bytes changed though its size and time did not is put back without `--force`, while an edit that shows in its size or time keeps the rule above.
 
 if cache registration fails, sync still succeeds with a warning that gc may not keep the project's files. check cache permissions and run sync again.
 
 ## dry run
 
-`sync --dry-run`, or `-n`, prints what sync would change without downloading files for placement, writing `data.lock` or state, changing `data/` or writing the cache. explicit `FETCHLOOM_TRACE` output is still created or truncated. to see whether `data.lock` would change, it resolves changed entries as `lock` does, so a source may still be asked what a link holds; for a kaggle competition whose rules the account may not have accepted, that means reading its smallest file when its listed size is at most 4 MiB. a zip wrapper can make the response larger; the probe uses the 64 MiB API-response limit and keeps none of the bytes. stderr after a dataset `cows` was added to `data.toml`, matching a test:
+`sync --dry-run`, or `-n`, prints what sync would change without downloading files for placement, writing `data.lock` or state, changing `data/` or writing the cache. explicit `FETCHLOOM_TRACE` output is still created or truncated. to see whether `data.lock` would change, it resolves changed entries as `lock` does, so a source may still be asked what a link holds; for a kaggle competition whose rules the account may not have accepted, that means reading its smallest file when its listed size is at most 4 MiB. a zip wrapper can make the response larger; the probe uses the 64 MiB API-response limit and keeps none of the bytes. stderr after a dataset `cows` was added to `data.toml`, matching a test, where `[port]` stands for the test server's port:
 
 ```text
- Would lock cows · 1 file in data.lock
+  Would pin cows, new in data.lock: http://127.0.0.1:[port]/files/cows.csv · 1 file · size unknown
 Would fetch cows/cows.csv · size unknown
 Would place data/cows · 1 file
          Ok dry run, nothing was changed

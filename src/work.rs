@@ -1,8 +1,12 @@
 //! counts of the work a run did. tests assert them, `-v` prints them and `--json` carries them.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use serde::Serialize;
+
+use crate::digest::Sha256;
 
 #[derive(Default)]
 pub(crate) struct Work {
@@ -11,10 +15,20 @@ pub(crate) struct Work {
     pub(crate) retries: AtomicU64,
     pub(crate) resumes: AtomicU64,
     pub(crate) objects_written: AtomicU64,
-    pub(crate) cache_hits: AtomicU64,
+    /// downloads skipped because the cache already held their bytes, as a link's record or a
+    /// stated MD5 showed.
+    pub(crate) downloads_skipped: AtomicU64,
     pub(crate) reflinks: AtomicU64,
     pub(crate) hardlinks: AtomicU64,
     pub(crate) copies: AtomicU64,
+    /// files placed from objects the run did not write itself.
+    pub(crate) placed_from_cache: AtomicU64,
+    /// the objects the run wrote to the cache, by the first 8 bytes of each digest, so placing
+    /// tells them from objects the cache held already. no clock can: a filesystem that keeps
+    /// whole seconds, or a file server with its own clock, dates an object the run wrote before
+    /// the run began. 8 bytes keep a million objects apart but for a chance near one in 37
+    /// million, and a clash only miscounts `placed_from_cache`.
+    wrote: Mutex<HashSet<u64>>,
 }
 
 /// the counters at one moment, as `--json` prints them.
@@ -25,15 +39,38 @@ pub(crate) struct Counts {
     pub(crate) retries: u64,
     pub(crate) resumes: u64,
     pub(crate) objects_written: u64,
-    pub(crate) cache_hits: u64,
+    pub(crate) downloads_skipped: u64,
     pub(crate) reflinks: u64,
     pub(crate) hardlinks: u64,
     pub(crate) copies: u64,
+    pub(crate) placed_from_cache: u64,
 }
 
 impl Work {
     pub(crate) fn add(counter: &AtomicU64, n: u64) {
         counter.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// counts an object the run wrote to the cache, by download or unpacking, and notes it.
+    pub(crate) fn wrote(&self, digest: &Sha256) {
+        let new = self
+            .wrote
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key(digest));
+        if new {
+            Work::add(&self.objects_written, 1);
+        }
+    }
+
+    /// whether the cache held the object for `digest` before the run, which did not write it, so
+    /// placing it takes no bytes the run downloaded or unpacked.
+    pub(crate) fn cached_before(&self, digest: &Sha256) -> bool {
+        !self
+            .wrote
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&key(digest))
     }
 
     pub(crate) fn counts(&self) -> Counts {
@@ -44,10 +81,18 @@ impl Work {
             retries: read(&self.retries),
             resumes: read(&self.resumes),
             objects_written: read(&self.objects_written),
-            cache_hits: read(&self.cache_hits),
+            downloads_skipped: read(&self.downloads_skipped),
             reflinks: read(&self.reflinks),
             hardlinks: read(&self.hardlinks),
             copies: read(&self.copies),
+            placed_from_cache: read(&self.placed_from_cache),
         }
     }
+}
+
+/// the first 8 bytes of `digest`, which tell objects apart well enough to count them.
+fn key(digest: &Sha256) -> u64 {
+    let mut first = [0; 8];
+    first.copy_from_slice(&digest.bytes()[..8]);
+    u64::from_le_bytes(first)
 }

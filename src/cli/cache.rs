@@ -26,6 +26,10 @@ pub(super) struct Info {
     /// bytes some registered project's data.lock needs.
     needed: u64,
     projects: Vec<PathBuf>,
+    /// downloads a run stopped before they finished, kept so a later run can continue them.
+    unfinished_downloads: u64,
+    /// the bytes those downloads hold.
+    unfinished_bytes: u64,
 }
 
 pub(super) fn info(context: &Context) -> Result<Info, Error> {
@@ -57,6 +61,17 @@ pub(super) fn info(context: &Context) -> Result<Info, Error> {
     for project in &projects {
         output.step("Used by", &project.display().to_string());
     }
+    let unfinished = cache.unfinished();
+    if unfinished.downloads > 0 {
+        output.step(
+            "Unfinished",
+            &format!(
+                "{} · {}, kept so a later run can continue",
+                units::count(unfinished.downloads, "download", "downloads"),
+                units::size(unfinished.bytes)
+            ),
+        );
+    }
     if objects.is_empty() {
         output.done("Ok", "the cache has no data files");
     } else if objects
@@ -71,6 +86,9 @@ pub(super) fn info(context: &Context) -> Result<Info, Error> {
         );
         output.hint("`fetchloom cache gc` frees the rest once it is a day old; `fetchloom cache gc --now` frees it now");
     }
+    if unfinished.downloads > 0 {
+        output.hint("`fetchloom cache gc --now` also frees unfinished downloads no fetchloom is running; those start over next time");
+    }
     output.answer_untold(&cache.root().display().to_string());
     Ok(Info {
         path: cache.root().to_path_buf(),
@@ -78,6 +96,8 @@ pub(super) fn info(context: &Context) -> Result<Info, Error> {
         bytes,
         needed: kept,
         projects,
+        unfinished_downloads: unfinished.downloads,
+        unfinished_bytes: unfinished.bytes,
     })
 }
 
@@ -141,8 +161,9 @@ pub(super) fn gc(context: &Context, now: bool, dry_run: bool) -> Result<Collecte
     for failure in &freed.not_removed {
         warn_failure(output, "could not read or remove", failure);
     }
+    tell_forgotten(output, &freed.forgotten);
     let kept = kept(&freed);
-    if freed.objects == 0 && freed.leftovers == 0 && freed.not_removed.is_empty() {
+    if freed.removed_objects == 0 && freed.removed_leftovers == 0 && freed.not_removed.is_empty() {
         match &kept {
             Some(kept) => {
                 output.done("Ok", "nothing to free yet");
@@ -150,24 +171,10 @@ pub(super) fn gc(context: &Context, now: bool, dry_run: bool) -> Result<Collecte
             }
             None => output.done("Ok", "nothing to free"),
         }
+        hint_forgotten(output, &freed);
         return Ok(collected(freed));
     }
-    if freed.objects > 0 {
-        output.step(
-            "Removed",
-            &format!(
-                "{} · {} from the cache",
-                units::count(freed.objects, "file", "files"),
-                units::size(freed.bytes)
-            ),
-        );
-    }
-    if freed.leftovers > 0 {
-        output.step(
-            "Removed",
-            &units::count(freed.leftovers, "leftover item", "leftover items"),
-        );
-    }
+    tell_removed(output, "Removed", "Removed", &freed);
     if !freed.not_removed.is_empty() {
         let result = serde_json::to_value(&freed).map_err(|err| {
             Error::new(
@@ -197,7 +204,33 @@ pub(super) fn gc(context: &Context, now: bool, dry_run: bool) -> Result<Collecte
     if let Some(kept) = &kept {
         output.hint(kept);
     }
+    hint_forgotten(output, &freed);
     Ok(collected(freed))
+}
+
+/// the lines for the objects and the leftovers a sweep removed, or would remove, under `objects`
+/// and `leftovers` as their verbs.
+fn tell_removed(output: &Output, objects: &str, leftovers: &str, freed: &Freed) {
+    if freed.removed_objects > 0 {
+        output.step(
+            objects,
+            &format!(
+                "{} · {} from the cache",
+                units::count(freed.removed_objects, "file", "files"),
+                units::size(freed.removed_bytes)
+            ),
+        );
+    }
+    if freed.removed_leftovers > 0 {
+        output.step(
+            leftovers,
+            &format!(
+                "{} · {} of unfinished downloads and temporary files",
+                units::count(freed.removed_leftovers, "leftover item", "leftover items"),
+                units::size(freed.removed_leftover_bytes)
+            ),
+        );
+    }
 }
 
 fn collected(freed: Freed) -> Collected {
@@ -205,6 +238,25 @@ fn collected(freed: Freed) -> Collected {
         freed,
         dry_run: false,
         changes: None,
+    }
+}
+
+/// a line for each project gc forgets, since the files only it needed go with it.
+fn tell_forgotten(output: &Output, forgotten: &[PathBuf]) {
+    for root in forgotten {
+        output.mark(
+            "Forgot",
+            &format!("{} · it has no data.toml anymore", root.display()),
+        );
+    }
+}
+
+/// how a project gc forgot because it moved gets its files kept again.
+fn hint_forgotten(output: &Output, freed: &Freed) {
+    if !freed.forgotten.is_empty() {
+        output.hint(
+            "if a project moved, run `fetchloom sync` in its new folder, so gc keeps its files",
+        );
     }
 }
 
@@ -228,27 +280,18 @@ fn tell_dry_gc(context: &Context, freed: Freed, remove: Vec<PathBuf>) -> Collect
             failure,
         );
     }
-    if freed.objects > 0 {
-        output.step(
-            "Would free",
-            &format!(
-                "{} · {} from the cache",
-                units::count(freed.objects, "file", "files"),
-                units::size(freed.bytes)
-            ),
-        );
+    for root in &freed.forgotten {
+        output.detail(&format!(
+            "would forget {}, which has no data.toml anymore",
+            root.display()
+        ));
     }
-    if freed.leftovers > 0 {
-        output.step(
-            "Would drop",
-            &units::count(freed.leftovers, "leftover item", "leftover items"),
-        );
-    }
+    tell_removed(output, "Would free", "Would drop", &freed);
     for path in &remove {
         output.detail(&path.display().to_string());
     }
     let nothing = match (
-        freed.objects == 0 && freed.leftovers == 0,
+        freed.removed_objects == 0 && freed.removed_leftovers == 0,
         freed.kept_objects > 0,
     ) {
         (false, _) => None,
@@ -351,7 +394,7 @@ fn report_checked(context: &Context, cache: &Cache, checked: &Checked) -> Result
     );
     if checked.stuck.is_empty() {
         return Err(error.help(if checked.unreadable.is_empty() {
-            "run `fetchloom sync` in each project. a project whose own linked file holds the changed bytes keeps it as an edit; there, save any change you need, then run `fetchloom sync --force`"
+            "run `fetchloom sync` in each project; it puts the pinned file back wherever a project's file is linked to a changed copy"
         } else {
             "close programs using the unreadable files or check their permissions, then run `fetchloom cache verify` again and `fetchloom sync` in each project"
         }));

@@ -79,11 +79,12 @@ impl Cache {
     pub(crate) fn claim(&self, url: &str) -> io::Result<Claim> {
         let key = digest::sha256(url.as_bytes()).hex();
         let partial = self.root.join("partial");
-        real_folder(&partial, FolderUse::Cache)?;
+        real_folder(&partial, FolderUse::Cache).map_err(|err| self.explained(&self.root, err))?;
         // the lock gets its own file because windows locks are mandatory: a locked download
         // could not be read through the object it turns into
         let path = partial.join(format!("{key}.lock"));
-        let (folder, stem, lock) = match take_lock(&path, open_unfollowed(&path, true)?) {
+        let opened = open_unfollowed(&path, true).map_err(|err| self.explained(&partial, err))?;
+        let (folder, stem, lock) = match take_lock(&path, opened) {
             Ok(lock) => (partial, key, Some(Arc::new(lock))),
             Err(TryLockError::WouldBlock) => return Ok(Claim::Busy),
             // without locks, a private file keeps processes apart, at the cost of resuming
@@ -167,7 +168,10 @@ impl Partial {
         keep: bool,
     ) -> io::Result<PartialWriter> {
         let lean = offset == 0 && !keep && length.is_some_and(|length| length <= SMALL);
-        let file = Arc::new(self.open(offset, keep, lean)?);
+        let file = Arc::new(
+            self.open(offset, keep, lean)
+                .map_err(|err| self.cache.explained(folder_of(&self.bytes), err))?,
+        );
         let mut hasher = if md5 {
             Hasher::with_md5()
         } else {
@@ -429,6 +433,11 @@ impl PartialWriter {
     /// shares response chunks with the hash worker, avoiding a copy on the download path.
     /// bytes past the prefix are read back only once the prefix reaches them.
     pub(crate) fn write_chunk(&mut self, at: u64, bytes: &Bytes) -> io::Result<()> {
+        self.put_chunk(at, bytes)
+            .map_err(|err| self.cache.explained(folder_of(&self.bytes), err))
+    }
+
+    fn put_chunk(&mut self, at: u64, bytes: &Bytes) -> io::Result<()> {
         let end = at + bytes.len() as u64;
         let overlaps =
             at < self.prefix || self.runs.iter().any(|run| at < run.end && run.start < end);
@@ -533,6 +542,11 @@ impl PartialWriter {
     /// skips a durable flush to avoid stalling every second; a resume rechecks the saved hashes
     /// in case a power cut kept the record but lost some bytes.
     pub(crate) fn save(&mut self) -> io::Result<()> {
+        self.checkpoint()
+            .map_err(|err| self.cache.explained(folder_of(&self.record_path), err))
+    }
+
+    fn checkpoint(&mut self) -> io::Result<()> {
         self.flush_pending()?;
         if self.lean && self.runs.is_empty() && self.record.length == Some(self.prefix) {
             return Ok(());
@@ -556,7 +570,14 @@ impl PartialWriter {
 
     /// puts the finished file into the cache under its hash. a download with bytes missing
     /// before its end fails with [`io::ErrorKind::InvalidData`].
-    pub(crate) fn finish(mut self) -> io::Result<Stored> {
+    pub(crate) fn finish(self) -> io::Result<Stored> {
+        let cache = self.cache.clone();
+        let folder = folder_of(&self.bytes).to_path_buf();
+        self.seal_and_publish()
+            .map_err(|err| cache.explained(&folder, err))
+    }
+
+    fn seal_and_publish(mut self) -> io::Result<Stored> {
         self.flush_pending()?;
         if !self.runs.is_empty() {
             return Err(io::Error::new(
@@ -613,10 +634,18 @@ impl PartialWriter {
             Err(finished) => {
                 file.sync_all()?;
                 drop(file);
-                (*finished).publish(&cache)
+                let objects = cache.object_path(&finished.digest);
+                (*finished)
+                    .publish(&cache)
+                    .map_err(|err| cache.explained(folder_of(&objects), err))
             }
         }
     }
+}
+
+/// the folder `path` is in.
+fn folder_of(path: &Path) -> &Path {
+    path.parent().unwrap_or(path)
 }
 
 impl Write for PartialWriter {

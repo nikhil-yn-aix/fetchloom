@@ -360,30 +360,40 @@ fn an_edit_a_coarse_clock_hides_is_found_by_hashing() -> Result {
     set_time(&placed, second)?;
 
     let status = text(&sandbox.run(&["status"])?.stderr)?;
+    let links = sandbox.links()?;
+    if links.hardlinks_read_only() {
+        // a hardlink is the cache's own copy, so the edit changed what every project reads, and
+        // the sync path runs downloads the file again to put it back
+        assert!(status.contains("Damaged data/iris/iris.csv"), "{status}");
+        let path = text(&sandbox.run(&["path", "iris"])?.stderr)?;
+        assert!(
+            path.contains("data/iris/iris.csv was put back as pinned"),
+            "path trusted the file without syncing: {path}"
+        );
+        assert_eq!(fs::read(&placed)?, V1, "the locked bytes are back");
+        assert_eq!(server.requests().len(), 2);
+        return Ok(());
+    }
     assert!(status.contains("Edited data/iris/iris.csv"), "{status}");
     let path = text(&sandbox.run(&["path", "iris"])?.stderr)?;
-    // a project's own copy "has changed", a shared hardlink "was edited"
     assert!(
-        path.contains("data/iris/iris.csv has changed")
-            || path.contains("data/iris/iris.csv was edited"),
+        path.contains("data/iris/iris.csv has changed"),
         "path trusted the file without syncing: {path}"
     );
-    // the sync path ran found the object behind a hardlink changed and marked it, which must
-    // not turn this project's own edit into one made elsewhere
     let synced = text(&sandbox.run(&["sync"])?.stderr)?;
     assert!(
-        synced.contains("data/iris/iris.csv has changed")
-            || synced.contains("data/iris/iris.csv was edited"),
+        synced.contains("data/iris/iris.csv has changed"),
         "{synced}"
     );
     assert_eq!(fs::read(&placed)?, edited, "the edit stays without --force");
     let forced = sandbox.run(&["sync", "--force"])?;
     assert_eq!(forced.status.code(), Some(0), "{}", text(&forced.stderr)?);
     assert_eq!(fs::read(&placed)?, V1, "the locked bytes are back");
-    // only an edit through a hardlink reaches the cached object, which is then downloaded again
-    let links = sandbox.links()?;
-    let hardlinked = links.hardlink && !links.reflink;
-    assert_eq!(server.requests().len(), if hardlinked { 2 } else { 1 });
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "a project's own copy shares nothing"
+    );
     Ok(())
 }
 
@@ -583,7 +593,10 @@ fn a_sync_with_nothing_to_do_writes_nothing() -> Result {
 #[test]
 fn a_settled_project_syncs_without_planning_and_still_finds_edits() -> Result {
     let sandbox = Sandbox::new()?;
-    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    let server = Server::start(
+        "/files/iris.csv",
+        vec![file(V1, "\"v1\""), file(V1, "\"v1\"")],
+    )?;
     let added = sandbox.run(&["add", &server.url])?;
     assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
     // the state the first sync writes must be newer than the file, even on a coarse clock
@@ -615,11 +628,14 @@ fn a_settled_project_syncs_without_planning_and_still_finds_edits() -> Result {
     let placed = sandbox.work().join("data").join("iris").join("iris.csv");
     edit(&placed, b"sepal_length,species\n5.1,setosa\nedited\n")?;
     let (said, third) = sync("third.json")?;
-    assert!(
-        said.contains("data/iris/iris.csv has changed")
-            || said.contains("data/iris/iris.csv was edited"),
-        "{said}"
-    );
+    // a hardlink is the cache's own copy, which the edit changed, so it is put back
+    let links = sandbox.links()?;
+    let told = if links.hardlinks_read_only() {
+        "data/iris/iris.csv was put back as pinned"
+    } else {
+        "data/iris/iris.csv has changed"
+    };
+    assert!(said.contains(told), "{said}");
     assert!(plans(&third), "{third}");
     Ok(())
 }
@@ -731,6 +747,21 @@ fn a_trace_shows_each_phase_of_a_sync() -> Result {
 /// file, with iris then edited through the first project's link. nothing, on a filesystem
 /// without hardlinks.
 fn shared_and_edited(sandbox: &Sandbox, server: &Server) -> Result<Option<std::path::PathBuf>> {
+    let Some(other) = shared(sandbox, server)? else {
+        return Ok(None);
+    };
+    let mut edited = V1.to_vec();
+    edited[0] = b'S';
+    edit(
+        &sandbox.work().join("data").join("iris").join("iris.csv"),
+        &edited,
+    )?;
+    Ok(Some(other))
+}
+
+/// a project in `work` and a second one in `other`, both holding iris as a link to one cached
+/// file. nothing, on a filesystem without hardlinks.
+fn shared(sandbox: &Sandbox, server: &Server) -> Result<Option<std::path::PathBuf>> {
     if !sandbox.links()?.hardlink {
         return Ok(None);
     }
@@ -763,13 +794,66 @@ fn shared_and_edited(sandbox: &Sandbox, server: &Server) -> Result<Option<std::p
             fs::write(&state, fs::read(&state)?)?;
         }
     }
-    let mut edited = V1.to_vec();
-    edited[0] = b'S';
-    edit(
-        &sandbox.work().join("data").join("iris").join("iris.csv"),
-        &edited,
-    )?;
     Ok(Some(other))
+}
+
+/// the case a person met: two projects hold one cached file through links, and someone makes it
+/// writable and appends to it through the first project's link, which changes the cache's own
+/// copy. the other project's status calls that damage to the cached copy, not its own edit, and
+/// its plain sync downloads the file again and puts it back. the first project's plain sync then
+/// puts its link back too, since it is still the very copy the cache found changed.
+#[test]
+fn an_edit_through_a_shared_link_is_put_back_in_every_project() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(
+        "/files/iris.csv",
+        vec![file(V1, "\"v1\""), file(V1, "\"v1\"")],
+    )?;
+    let Some(other) = shared(&sandbox, &server)? else {
+        return Ok(());
+    };
+    let mine = sandbox.work().join("data").join("iris").join("iris.csv");
+    let theirs = other.join("data").join("iris").join("iris.csv");
+    let mut grown = V1.to_vec();
+    grown.extend_from_slice(b"local tweak\n");
+    edit(&mine, &grown)?;
+
+    let status = sandbox.command_in(&other, &["--json", "status"]).output()?;
+    let report: serde_json::Value = serde_json::from_slice(&status.stdout)?;
+    assert_eq!(
+        report["result"]["edited_elsewhere"],
+        serde_json::json!(["data/iris/iris.csv"]),
+        "{report}"
+    );
+    assert_eq!(
+        report["result"]["edited"],
+        serde_json::json!([]),
+        "{report}"
+    );
+    let synced = sandbox.command_in(&other, &["sync"]).output()?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    assert_eq!(fs::read(&theirs)?, V1, "{stderr}");
+    assert!(!stderr.contains("left unchanged"), "{stderr}");
+    assert_eq!(
+        server.requests().len(),
+        2,
+        "the changed file is fetched again"
+    );
+
+    let synced = sandbox.run(&["sync"])?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    assert_eq!(fs::read(&mine)?, V1, "{stderr}");
+    assert_eq!(server.requests().len(), 2, "{stderr}");
+    for project in [sandbox.work(), other] {
+        let status = sandbox.command_in(&project, &["status"]).output()?;
+        assert_eq!(
+            text(&status.stderr)?,
+            "         Ok everything matches data.lock by size and time\n"
+        );
+    }
+    Ok(())
 }
 
 /// gives the fixture real hardlinks even when the filesystem chose reflinks or copies.
@@ -903,13 +987,17 @@ fn status_shows_a_link_another_project_edited_once_the_cache_knows() -> Result {
     );
     let status = sandbox.command_in(&other, &["status"]).output()?;
     let stderr = text(&status.stderr)?;
-    assert!(stderr.contains("Edited data/iris/iris.csv"), "{stderr}");
+    assert!(
+        stderr
+            .contains("Damaged data/iris/iris.csv · linked to the cache's copy, which was changed"),
+        "{stderr}"
+    );
     Ok(())
 }
 
 /// on windows a folder's listing keeps the old size and time of a hardlink edited through another
 /// name, so fetchloom opens each hardlink to see it as it is. the other project then finds the
-/// edit at once, as on linux, and keeps it as an edit that `--force` puts back.
+/// edit at once, as on linux, and its plain sync puts the pinned file back.
 #[cfg(windows)]
 #[test]
 fn another_projects_edit_through_a_link_is_seen_at_once_on_windows() -> Result {
@@ -925,17 +1013,13 @@ fn another_projects_edit_through_a_link_is_seen_at_once_on_windows() -> Result {
     let stderr = text(&synced.stderr)?;
     assert_eq!(synced.status.code(), Some(0), "{stderr}");
     assert!(
-        stderr.contains("data/iris/iris.csv was edited, and the file is shared"),
+        stderr.contains("data/iris/iris.csv was put back as pinned"),
         "{stderr}"
     );
-    let forced = sandbox.command_in(&other, &["sync", "--force"]).output()?;
-    assert_eq!(forced.status.code(), Some(0), "{}", text(&forced.stderr)?);
     assert_eq!(
         fs::read(other.join("data").join("iris").join("iris.csv"))?,
         V1
     );
-    let edited = fs::read(sandbox.work().join("data").join("iris").join("iris.csv"))?;
-    assert_eq!(edited[0], b'S', "the project that made the edit keeps it");
     Ok(())
 }
 
@@ -992,13 +1076,13 @@ fn a_marked_link_whose_size_and_time_stayed_is_put_back() -> Result {
         "{stderr}"
     );
     assert!(
-        stderr.contains("data/iris/iris.csv is a linked file whose contents changed"),
+        stderr.contains("data/iris/iris.csv was put back as pinned"),
         "{stderr}"
     );
     let after = sandbox.command_in(&other, &["status"]).output()?;
     assert_eq!(
         text(&after.stderr)?,
-        "         Ok everything matches data.lock\n"
+        "         Ok everything matches data.lock by size and time\n"
     );
     // a ready dataset answers without taking the project lock
     let lock = other.join(".fetchloom").join("lock");
@@ -1010,10 +1094,11 @@ fn a_marked_link_whose_size_and_time_stayed_is_put_back() -> Result {
 }
 
 /// a coarse clock can give a project's state the same time as the link it records, and then an
-/// edit that keeps the size and time is racy: hashing finds it, but neither that nor a later
-/// change mark says which project made it. the edit stays with a warning until --force.
+/// edit that keeps the size and time is racy: hashing finds it. the link is still the cache's
+/// copy, so the edit changed what every project sharing it reads, and a plain sync puts the
+/// pinned file back.
 #[test]
-fn a_racy_edit_of_a_marked_link_stays_until_forced() -> Result {
+fn a_racy_edit_through_a_shared_link_is_put_back() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(
         "/files/iris.csv",
@@ -1042,15 +1127,11 @@ fn a_racy_edit_of_a_marked_link_stays_until_forced() -> Result {
 
     let stderr = text(&synced.stderr)?;
     assert_eq!(synced.status.code(), Some(0), "{stderr}");
-    assert_eq!(fs::read(&placed)?[0], b'S', "{stderr}");
+    assert_eq!(fs::read(&placed)?, V1, "{stderr}");
     assert!(
-        stderr
-            .contains("data/iris/iris.csv was edited, and the file is shared with other projects"),
+        stderr.contains("data/iris/iris.csv was put back as pinned"),
         "{stderr}"
     );
-    let forced = sandbox.run(&["sync", "--force"])?;
-    assert_eq!(forced.status.code(), Some(0), "{}", text(&forced.stderr)?);
-    assert_eq!(fs::read(&placed)?, V1);
     Ok(())
 }
 
@@ -1159,7 +1240,7 @@ fn read_only_files_of_a_dataset_that_asks_for_copies_need_a_sync() -> Result {
     let after = sandbox.run(&["status"])?;
     assert_eq!(
         text(&after.stderr)?,
-        "         Ok everything matches data.lock\n"
+        "         Ok everything matches data.lock by size and time\n"
     );
     Ok(())
 }
@@ -1512,7 +1593,7 @@ fn a_link_that_still_holds_the_locked_bytes_is_kept_after_a_mark() -> Result {
     let status = sandbox.command_in(&other, &["status"]).output()?;
     assert_eq!(
         text(&status.stderr)?,
-        "         Ok everything matches data.lock\n"
+        "         Ok everything matches data.lock by size and time\n"
     );
     Ok(())
 }
@@ -1608,6 +1689,440 @@ fn a_later_get_conflict_preserves_earlier_files() -> Result {
         fs::read(sandbox.work().join("out/a.csv")).ok().as_deref(),
         Some(b"old-a".as_slice()),
         "{document}"
+    );
+    Ok(())
+}
+
+/// a link someone put where data.lock places a file is in the way: status calls it blocked
+/// rather than missing, a plain sync leaves it with a warning, and `--force` replaces the link
+/// itself, never what it points to.
+#[cfg(unix)]
+#[test]
+fn force_replaces_a_link_at_a_pinned_path_without_following_it() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    let added = sandbox.run(&["add", &server.url])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
+    let precious = sandbox.folder("important")?.join("thesis.txt");
+    fs::write(&precious, b"precious")?;
+    delete(&placed)?;
+    std::os::unix::fs::symlink(&precious, &placed)?;
+
+    let status = sandbox.run(&["--json", "status"])?;
+    let report: serde_json::Value = serde_json::from_slice(&status.stdout)?;
+    assert_eq!(
+        report["result"]["blocked"],
+        serde_json::json!(["data/iris/iris.csv"]),
+        "{report}"
+    );
+    assert_eq!(
+        report["result"]["missing"],
+        serde_json::json!([]),
+        "{report}"
+    );
+    let kept = sandbox.run(&["sync"])?;
+    let stderr = text(&kept.stderr)?;
+    assert_eq!(kept.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("data/iris/iris.csv is a link where data.lock places a file"),
+        "{stderr}"
+    );
+    assert!(fs::symlink_metadata(&placed)?.file_type().is_symlink());
+    let forced = sandbox.run(&["sync", "--force"])?;
+    let stderr = text(&forced.stderr)?;
+    assert_eq!(forced.status.code(), Some(0), "{stderr}");
+    assert!(
+        fs::symlink_metadata(&placed)?.file_type().is_file(),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&placed)?, V1);
+    assert_eq!(fs::read(&precious)?, b"precious");
+    let status = sandbox.run(&["status"])?;
+    assert_eq!(
+        text(&status.stderr)?,
+        "         Ok everything matches data.lock by size and time\n"
+    );
+    Ok(())
+}
+
+/// a file where a dataset's folder belongs keeps every file of the dataset out. status names
+/// that one file as blocking rather than each file as missing, a plain sync leaves it with a
+/// warning, and `--force` replaces it with the folder and its files.
+#[test]
+fn force_replaces_a_file_where_a_dataset_folder_belongs() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    let added = sandbox.run(&["add", &server.url])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let folder = sandbox.work().join("data").join("iris");
+    delete(&folder.join("iris.csv"))?;
+    fs::remove_dir(&folder)?;
+    fs::write(&folder, b"notes\n")?;
+
+    let status = sandbox.run(&["--json", "status"])?;
+    let report: serde_json::Value = serde_json::from_slice(&status.stdout)?;
+    assert_eq!(
+        report["result"]["blocked"],
+        serde_json::json!(["data/iris"]),
+        "{report}"
+    );
+    assert_eq!(
+        report["result"]["missing"],
+        serde_json::json!([]),
+        "{report}"
+    );
+    assert_eq!(report["result"]["extra"], serde_json::json!([]), "{report}");
+    let kept = sandbox.run(&["sync"])?;
+    let stderr = text(&kept.stderr)?;
+    assert_eq!(kept.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("data/iris is a file where data.lock needs a folder"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&folder)?, b"notes\n");
+    let forced = sandbox.run(&["sync", "--force"])?;
+    let stderr = text(&forced.stderr)?;
+    assert_eq!(forced.status.code(), Some(0), "{stderr}");
+    assert_eq!(fs::read(folder.join("iris.csv"))?, V1, "{stderr}");
+    Ok(())
+}
+
+/// a project that placed iris.csv, its data.lock, and that lock as it is and with iris.csv made a
+/// folder holding the same file.
+fn reshaped(sandbox: &Sandbox, server: &Server) -> Result<(std::path::PathBuf, String, String)> {
+    let added = sandbox.run(&["add", &server.url])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let lock = sandbox.work().join("data.lock");
+    let as_file = fs::read_to_string(&lock)?;
+    let as_folder = as_file.replace("path = \"iris.csv\"", "path = \"iris.csv/iris.csv\"");
+    assert_ne!(as_folder, as_file);
+    Ok((lock, as_file, as_folder))
+}
+
+/// a pinned file that becomes a folder of pinned files, and back, is placed by the sync that
+/// removes what was placed in its way, rather than reported blocked until a second sync.
+#[test]
+fn a_file_that_becomes_a_folder_and_back_is_placed_in_one_sync() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    let (lock, as_file, as_folder) = reshaped(&sandbox, &server)?;
+    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
+    for (pins, file) in [(&as_folder, placed.join("iris.csv")), (&as_file, placed)] {
+        fs::write(&lock, pins)?;
+        let output = sandbox.run(&["--json", "sync"])?;
+        let document: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(output.status.code(), Some(0), "{document}");
+        let placement = &document["result"]["placement"];
+        assert_eq!(placement["kept"], serde_json::json!([]), "{document}");
+        assert_eq!(
+            (&placement["placed"], &placement["removed"]),
+            (&serde_json::json!(1), &serde_json::json!(1)),
+            "{document}"
+        );
+        assert_eq!(fs::read(&file)?, V1, "{document}");
+        let status = sandbox.run(&["status"])?;
+        assert_eq!(
+            text(&status.stderr)?,
+            "         Ok everything matches data.lock by size and time\n"
+        );
+    }
+    assert_eq!(server.requests().len(), 1);
+    Ok(())
+}
+
+/// status agrees with sync: a file fetchloom placed that sync removes before it places anything,
+/// or a folder of only such files, is extra rather than in the way, and the file behind it is
+/// missing rather than blocked.
+#[test]
+fn status_lists_what_sync_removes_as_extra_rather_than_blocking() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    let (lock, as_file, as_folder) = reshaped(&sandbox, &server)?;
+    for (pins, missing, extra) in [
+        (
+            &as_folder,
+            "data/iris/iris.csv/iris.csv",
+            "data/iris/iris.csv",
+        ),
+        (
+            &as_file,
+            "data/iris/iris.csv",
+            "data/iris/iris.csv/iris.csv",
+        ),
+    ] {
+        fs::write(&lock, pins)?;
+        let status = sandbox.run(&["--json", "status"])?;
+        let report: serde_json::Value = serde_json::from_slice(&status.stdout)?;
+        assert_eq!(
+            report["result"]["blocked"],
+            serde_json::json!([]),
+            "{report}"
+        );
+        assert_eq!(
+            report["result"]["missing"],
+            serde_json::json!([missing]),
+            "{report}"
+        );
+        assert_eq!(
+            report["result"]["extra"],
+            serde_json::json!([extra]),
+            "{report}"
+        );
+        // --force places it either way, so the next round starts from it in place
+        let forced = sandbox.run(&["sync", "--force"])?;
+        assert_eq!(forced.status.code(), Some(0), "{}", text(&forced.stderr)?);
+    }
+    Ok(())
+}
+
+/// an add whose placing fails is rolled back, and the files it placed for the dataset go with
+/// data.toml and data.lock, so a failed add leaves nothing of the dataset in the data folder.
+#[cfg(unix)]
+#[test]
+fn a_rolled_back_add_takes_the_files_it_placed_with_it() -> Result {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let sandbox = Sandbox::new()?;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, bytes) in [("a.csv", b"first"), ("sub/b.csv", b"other")] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())?;
+        zip.write_all(bytes)?;
+    }
+    let bytes = zip.finish()?.into_inner();
+    let server = Server::start("/files.zip", vec![file(&bytes, "\"v1\"")])?;
+    // a folder the dataset needs that refuses new files, so its second file cannot be placed
+    let refusing = sandbox.work().join("data").join("rolled").join("sub");
+    fs::create_dir_all(&refusing)?;
+    fs::set_permissions(&refusing, fs::Permissions::from_mode(0o555))?;
+
+    let added = sandbox.run(&["add", &server.url, "--as", "rolled"]);
+    fs::set_permissions(&refusing, fs::Permissions::from_mode(0o755))?;
+    let added = added?;
+
+    let stderr = text(&added.stderr)?;
+    assert_eq!(added.status.code(), Some(50), "{stderr}");
+    assert!(
+        stderr.contains("restored data.toml and data.lock"),
+        "{stderr}"
+    );
+    assert!(!sandbox.work().join("data.toml").exists(), "{stderr}");
+    assert!(
+        !sandbox.work().join("data/rolled/a.csv").exists(),
+        "{stderr}"
+    );
+    let state = sandbox.work().join(".fetchloom").join("state");
+    if state.exists() {
+        let state: serde_json::Value = serde_json::from_slice(&fs::read(&state)?)?;
+        assert_eq!(state["files"], serde_json::json!({}), "{state}");
+    }
+    Ok(())
+}
+
+/// the work counters say how many files a run placed from bytes the cache already held, so a
+/// sync that downloads nothing does not read as one that found nothing in the cache. `-v` says
+/// it in words.
+#[test]
+fn the_counters_tell_files_placed_from_the_cache() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    let added = sandbox.run(&["--json", "add", &server.url])?;
+    let report: serde_json::Value = serde_json::from_slice(&added.stdout)?;
+    assert_eq!(report["work"]["placed_from_cache"], 0, "{report}");
+    assert!(report["work"].get("cache_hits").is_none(), "{report}");
+    for (name, args) in [
+        ("clone", &["--json", "sync"][..]),
+        ("other", &["-v", "sync"][..]),
+    ] {
+        let clone = sandbox.folder(name)?;
+        for file in ["data.toml", "data.lock"] {
+            fs::copy(sandbox.work().join(file), clone.join(file))?;
+        }
+        let synced = sandbox.command_in(&clone, args).output()?;
+        assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+        if name == "clone" {
+            let report: serde_json::Value = serde_json::from_slice(&synced.stdout)?;
+            assert_eq!(report["work"]["placed_from_cache"], 1, "{report}");
+            assert_eq!(report["work"]["requests"], 0, "{report}");
+        } else {
+            let stderr = text(&synced.stderr)?;
+            assert!(
+                stderr.contains("1 from the cache, 0 downloaded"),
+                "{stderr}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// status compares sizes and times, and hashes only files those cannot vouch for, so its last line
+/// says what it compared rather than claiming the bytes match: an edit that kept a copy's size
+/// and time passes unseen.
+#[test]
+fn status_says_it_compared_sizes_and_times() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    fs::write(
+        sandbox.work().join("data.toml"),
+        format!("[datasets.iris]\nref = \"{}\"\ncopy = true\n", server.url),
+    )?;
+    let synced = sandbox.run(&["sync"])?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    let state = sandbox.work().join(".fetchloom").join("state");
+    sandbox.wait_for_a_later_time(fs::metadata(&state)?.modified()?)?;
+    fs::write(&state, fs::read(&state)?)?;
+    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
+    let mut edited = V1.to_vec();
+    edited[0] = b'S';
+    let modified = fs::metadata(&placed)?.modified()?;
+    edit(&placed, &edited)?;
+    set_time(&placed, modified)?;
+
+    let status = sandbox.run(&["status"])?;
+
+    assert_eq!(
+        text(&status.stderr)?,
+        "         Ok everything matches data.lock by size and time\n"
+    );
+    Ok(())
+}
+
+/// a copy of iris placed in its own project, with its time no longer as new as the state, then
+/// changed in place keeping its size and time, as a failing disk or a tool that restores times
+/// leaves it.
+fn quietly_changed_copy(sandbox: &Sandbox, server: &Server) -> Result<std::path::PathBuf> {
+    fs::write(
+        sandbox.work().join("data.toml"),
+        format!("[datasets.iris]\nref = \"{}\"\ncopy = true\n", server.url),
+    )?;
+    let synced = sandbox.run(&["sync"])?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    let state = sandbox.work().join(".fetchloom").join("state");
+    sandbox.wait_for_a_later_time(fs::metadata(&state)?.modified()?)?;
+    fs::write(&state, fs::read(&state)?)?;
+    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
+    let mut edited = V1.to_vec();
+    edited[0] = b'S';
+    let modified = fs::metadata(&placed)?.modified()?;
+    edit(&placed, &edited)?;
+    set_time(&placed, modified)?;
+    Ok(placed)
+}
+
+/// a change that keeps a copy's size and time shows in no listing. `status --verify` hashes every
+/// placed file and lists it as damaged, a plain sync still finds nothing to do, and
+/// `sync --verify` puts the pinned file back without --force.
+#[test]
+fn verify_finds_and_puts_back_a_change_that_kept_its_size_and_time() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    let placed = quietly_changed_copy(&sandbox, &server)?;
+
+    let checked = sandbox.run(&["--json", "status", "--verify"])?;
+    let report: serde_json::Value = serde_json::from_slice(&checked.stdout)?;
+    assert_eq!(
+        report["result"]["damaged"],
+        serde_json::json!(["data/iris/iris.csv"]),
+        "{report}"
+    );
+    let told = text(&sandbox.run(&["status", "--verify"])?.stderr)?;
+    assert!(
+        told.contains(
+            "Damaged data/iris/iris.csv · its bytes changed though its size and time did not"
+        ),
+        "{told}"
+    );
+    assert!(told.contains("`fetchloom sync --verify`"), "{told}");
+    let plain = text(&sandbox.run(&["sync"])?.stderr)?;
+    assert_eq!(
+        plain,
+        "         Ok all pinned files are in place by size and time, nothing to do\n"
+    );
+    let repaired = sandbox.run(&["sync", "--verify"])?;
+    let stderr = text(&repaired.stderr)?;
+    assert_eq!(repaired.status.code(), Some(0), "{stderr}");
+    assert_eq!(fs::read(&placed)?, V1, "{stderr}");
+    assert!(
+        stderr.contains(
+            "data/iris/iris.csv was put back as pinned: its bytes had changed though its size and time had not"
+        ),
+        "{stderr}"
+    );
+    let after = sandbox.run(&["status", "--verify"])?;
+    assert_eq!(
+        text(&after.stderr)?,
+        "         Ok everything matches data.lock, checked byte for byte\n"
+    );
+    let again = sandbox.run(&["sync", "--verify"])?;
+    assert_eq!(
+        text(&again.stderr)?,
+        "         Ok all pinned files are in place, checked byte for byte; nothing to do\n"
+    );
+    assert_eq!(server.requests().len(), 1, "the cache still held iris");
+    Ok(())
+}
+
+/// `sync --verify` keeps the rule for an edit that shows: a copy whose size or time changed is the
+/// project's own, and it stays with the usual warning until --force.
+#[test]
+fn verify_keeps_an_edit_that_shows() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    let placed = quietly_changed_copy(&sandbox, &server)?;
+    let mut grown = V1.to_vec();
+    grown.extend_from_slice(b"6.3,edited\n");
+    edit(&placed, &grown)?;
+
+    let kept = sandbox.run(&["sync", "--verify"])?;
+
+    let stderr = text(&kept.stderr)?;
+    assert_eq!(kept.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("data/iris/iris.csv has changed, so it stays"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&placed)?, grown);
+    Ok(())
+}
+
+/// a change through a shared link that keeps the size and time, with the file made read-only
+/// again, changes the cache's own copy unseen, so `sync --verify` marks it, downloads the file
+/// again and puts the link back.
+#[test]
+fn verify_puts_back_a_link_whose_cached_copy_quietly_changed() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(
+        "/files/iris.csv",
+        vec![file(V1, "\"v1\""), file(V1, "\"v1\"")],
+    )?;
+    let Some(_) = shared_and_edited(&sandbox, &server)? else {
+        return Ok(());
+    };
+    keep_time(&sandbox.work())?;
+    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
+    let mut sealed = fs::metadata(&placed)?.permissions();
+    sealed.set_readonly(true);
+    fs::set_permissions(&placed, sealed)?;
+    let checked = sandbox.run(&["--json", "status", "--verify"])?;
+    let report: serde_json::Value = serde_json::from_slice(&checked.stdout)?;
+    assert_eq!(
+        report["result"]["edited_elsewhere"],
+        serde_json::json!(["data/iris/iris.csv"]),
+        "{report}"
+    );
+
+    let repaired = sandbox.run(&["sync", "--verify"])?;
+
+    let stderr = text(&repaired.stderr)?;
+    assert_eq!(repaired.status.code(), Some(0), "{stderr}");
+    assert_eq!(fs::read(&placed)?, V1, "{stderr}");
+    assert_eq!(
+        server.requests().len(),
+        2,
+        "the changed copy is fetched again"
     );
     Ok(())
 }

@@ -36,11 +36,45 @@ pub(crate) struct Survey {
     /// files that still look as recorded but hold other bytes, which hashing found among those
     /// as new as the state itself.
     pub(crate) edited: HashSet<String>,
+    /// copies and reflinks that still look as placed but hold other bytes, which only hashing
+    /// every placed file finds, as `--verify` asks: a change that kept the size and time, as a
+    /// failing disk or a tool that restores times makes. sync puts them back with or without
+    /// --force.
+    pub(crate) damaged: HashSet<String>,
     /// whether hashing found files as new as the state unchanged, so a state written now settles
     /// them for later runs, or a record moved to another spelling of its path.
     pub(crate) needs_writing: bool,
     /// files under the hidden names placement stages files in, by their paths in the project.
     temporaries: Vec<String>,
+    /// what else the data folder holds, by path in the project: folders, and links and special
+    /// files, which the survey never follows or reads.
+    pub(crate) entries: HashMap<String, Entry>,
+    /// the data folder's path in the project, below which entries can stand in a file's way.
+    data_dir: String,
+}
+
+/// what stands at a path in the data folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Entry {
+    File,
+    Folder,
+    Link,
+    /// a device, a socket or a named pipe.
+    Special,
+}
+
+/// an entry that keeps a file data.lock places from its path: one that is not a folder where
+/// the file needs a folder on its way, or one that is not a plain file at the file's own path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Blocker {
+    /// the entry's path in the project.
+    pub(crate) path: String,
+    pub(crate) found: Entry,
+    /// whether data.lock needs a folder at that path, rather than a file.
+    pub(crate) folder: bool,
+    /// whether `sync --force` may remove it. a folder holding anything stays, since its files
+    /// may be someone's work.
+    pub(crate) clearable: bool,
 }
 
 impl Survey {
@@ -49,7 +83,7 @@ impl Survey {
     pub(crate) fn read(project: &Project, data_dir: &str, threads: Threads) -> Survey {
         let started = nanos(SystemTime::now());
         let (state, written) = project.state();
-        let (disk, temporaries) = scan(&project.root, data_dir, threads);
+        let (disk, temporaries, entries) = scan(&project.root, data_dir, threads);
         let mut survey = Survey {
             threads,
             started,
@@ -59,8 +93,11 @@ impl Survey {
             elsewhere: HashSet::new(),
             vouched: HashSet::new(),
             edited: HashSet::new(),
+            damaged: HashSet::new(),
             needs_writing: false,
             temporaries,
+            entries,
+            data_dir: data_dir.to_owned(),
         };
         let other_device = !survey.state.files.is_empty()
             && apart(&project.root.join(data_dir), &project.own_folder());
@@ -186,7 +223,12 @@ impl Survey {
             if let Some(record) = record {
                 self.state.files.remove(&previous);
                 self.state.files.insert(path.clone(), record);
-                for paths in [&mut self.edited, &mut self.elsewhere, &mut self.vouched] {
+                for paths in [
+                    &mut self.edited,
+                    &mut self.elsewhere,
+                    &mut self.vouched,
+                    &mut self.damaged,
+                ] {
                     if paths.remove(&previous) {
                         paths.insert(path.clone());
                     }
@@ -209,6 +251,81 @@ impl Survey {
         }
     }
 
+    /// what keeps a file data.lock places at `path` from being placed, when no plain file stands
+    /// there: a file, link or special file where a folder on its way belongs, or a folder, link
+    /// or special file at the path itself. none when nothing does, as when the path is free.
+    pub(crate) fn blocker(&self, path: &str) -> Option<Blocker> {
+        let start = self.data_dir.len() + 1;
+        let below = path
+            .strip_prefix(self.data_dir.as_str())?
+            .strip_prefix('/')?;
+        for (end, _) in below.match_indices('/') {
+            let folder = &path[..start + end];
+            let found = if self.disk.contains_key(folder) {
+                Entry::File
+            } else {
+                match self.entries.get(folder) {
+                    Some(Entry::Folder) => continue,
+                    Some(entry) => *entry,
+                    None => return None,
+                }
+            };
+            return Some(Blocker {
+                path: folder.to_owned(),
+                found,
+                folder: true,
+                clearable: true,
+            });
+        }
+        let found = *self.entries.get(path)?;
+        let clearable = found != Entry::Folder || self.holds_nothing_under(path);
+        Some(Blocker {
+            path: path.to_owned(),
+            found,
+            folder: false,
+            clearable,
+        })
+    }
+
+    /// whether removing the files in `going`, with the folders that leaves empty, takes
+    /// `blocker` out of the way: a file in the way that is one of them, or a folder that holds
+    /// nothing else, since a folder goes with the last file removed from it.
+    pub(crate) fn frees(&self, blocker: &Blocker, going: &HashSet<String>) -> bool {
+        match blocker.found {
+            Entry::File => going.contains(&blocker.path),
+            Entry::Folder => {
+                let prefix = format!("{}/", blocker.path);
+                let mut files = self
+                    .disk
+                    .keys()
+                    .filter(|path| path.starts_with(&prefix))
+                    .peekable();
+                files.peek().is_some()
+                    && files.all(|path| going.contains(path))
+                    && self
+                        .entries
+                        .iter()
+                        .filter(|(path, _)| path.starts_with(&prefix))
+                        .all(|(path, entry)| {
+                            let below = format!("{path}/");
+                            *entry == Entry::Folder
+                                && going.iter().any(|file| file.starts_with(&below))
+                        })
+            }
+            Entry::Link | Entry::Special => false,
+        }
+    }
+
+    /// whether the folder at `path` was empty when the survey listed it.
+    fn holds_nothing_under(&self, path: &str) -> bool {
+        let prefix = format!("{path}/");
+        !self
+            .disk
+            .keys()
+            .chain(self.entries.keys())
+            .any(|inner| inner.starts_with(&prefix))
+    }
+
     /// the files an interrupted placement left under the hidden names it stages files in, which
     /// no record claims. only placement makes such names.
     pub(crate) fn leftovers(&self) -> impl Iterator<Item = &String> {
@@ -217,41 +334,62 @@ impl Survey {
             .filter(|path| !self.state.files.contains_key(*path))
     }
 
-    /// files placed as hardlinks whose object the cache marked as changed after fetchloom last
-    /// knew them to hold their bytes, while they still show the size and time they were placed
-    /// with, so the mark is the only sign of an edit made through another project. the link may also name
-    /// an older copy of the object than the one that changed, so only hashing settles it. a mark
-    /// within a coarse clock's step of that time is in doubt too, as its time may be cut down. a
-    /// link that is the very file a repair put in place is that copy, which the cache trusts; a
-    /// shared time alone proves nothing, since two files can carry the same coarse time.
+    /// files placed as hardlinks that only hashing can tell intact from changed, with the cache's
+    /// copy of their bytes in doubt.
+    ///
+    /// one kind still shows the size and time it was placed with, while its object was marked as
+    /// changed after fetchloom last knew the link to hold its bytes, so the mark is the only sign
+    /// of an edit made through another project. the link may also name an older copy of the
+    /// object than the one that changed. a mark within a coarse clock's step of that time is in
+    /// doubt too, as its time may be cut down. a link that is the very file a repair put in place
+    /// is that copy, which the cache trusts; a shared time alone proves nothing, since two files
+    /// can carry the same coarse time.
+    ///
+    /// the other kind changed, and is still the cache's own copy, or the very copy a mark records
+    /// the cache found changed. an edit through any link to that copy, in this project or
+    /// another, changed what every project sharing it reads, so it is damage to the cached copy
+    /// rather than this project's own file. a link replaced by a file of the project's own is
+    /// another file, and stays an edit.
     pub(crate) fn doubted(&self, root: &Path, cache: &Cache) -> Result<Vec<String>, Error> {
         let marks = cache.marks()?;
-        if marks.is_empty() {
-            return Ok(Vec::new());
-        }
         Ok(self
             .state
             .files
             .iter()
             .filter(|(path, placed)| {
-                placed.method == Method::Hardlink
-                    && marks.get(&placed.sha256).is_some_and(|mark| {
+                if placed.method != Method::Hardlink {
+                    return false;
+                }
+                let Some(seen) = self.disk.get(*path) else {
+                    return false;
+                };
+                let mark = marks.get(&placed.sha256);
+                let is_object = || {
+                    same_file::is_same_file(
+                        root.join(path.as_str()),
+                        cache.object_path(&placed.sha256),
+                    )
+                    .unwrap_or(false)
+                };
+                let changed = *seen != placed.look
+                    || (!self.edited.is_empty() && self.edited.contains(*path));
+                if !changed {
+                    return mark.is_some_and(|mark| {
                         cache::may_follow(mark.found, placed.look.modified.max(placed.checked))
-                            && !(mark.replacement == Some(placed.look.modified)
-                                && same_file::is_same_file(
-                                    root.join(path.as_str()),
-                                    cache.object_path(&placed.sha256),
-                                )
-                                .unwrap_or(false))
+                            && !(mark.replacement == Some(placed.look.modified) && is_object())
+                    });
+                }
+                is_object()
+                    || mark.is_some_and(|mark| {
+                        cache::Identity::of(&root.join(path.as_str()))
+                            .is_ok_and(|copy| mark.copies.contains(&copy))
                     })
-                    && self.disk.get(*path) == Some(&placed.look)
-                    && !self.edited.contains(*path)
             })
             .map(|(path, _)| path.clone())
             .collect())
     }
 
-    /// hashes the files a mark puts in doubt, separating changed links from intact ones.
+    /// hashes the files [`Survey::doubted`] names, separating changed links from intact ones.
     /// an unreadable file stops the check.
     pub(crate) fn check_doubted(&mut self, root: &Path, cache: &Cache) -> Result<(), Error> {
         let doubted = self.doubted(root, cache)?;
@@ -281,6 +419,53 @@ impl Survey {
                         &err,
                     ));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// hashes every placed file that still looks as placed and that nothing here hashed or put
+    /// in doubt already, so changed bytes that kept their size and time show too, as `--verify`
+    /// asks. a hardlink found changed is the cache's copy, so it joins `elsewhere`; any other
+    /// file joins `damaged`. a file that cannot be read stops the check.
+    pub(crate) fn verify(&mut self, root: &Path) -> Result<(), Error> {
+        let files: Vec<(&String, &crate::project::state::Placed)> = self
+            .state
+            .files
+            .iter()
+            .filter(|(path, placed)| {
+                self.disk.get(*path) == Some(&placed.look)
+                    && !self.edited.contains(*path)
+                    && !self.elsewhere.contains(*path)
+                    && !self.vouched.contains(*path)
+            })
+            .collect();
+        if files.is_empty() {
+            return Ok(());
+        }
+        let _span = tracing::debug_span!("verify", files = files.len()).entered();
+        let intact = place::run_all(&files, self.threads, |(path, placed)| {
+            Sha256::of_file(&root.join(path.as_str())).map(|digest| digest == placed.sha256)
+        });
+        let mut changed = Vec::new();
+        for ((path, placed), intact) in files.into_iter().zip(intact) {
+            match intact {
+                Ok(true) => {}
+                Ok(false) => changed.push((path.clone(), placed.method == Method::Hardlink)),
+                Err(err) => {
+                    return Err(Error::io(
+                        format_args!("could not read {path} to check it"),
+                        &err,
+                    ));
+                }
+            }
+        }
+        for (path, linked) in changed {
+            tracing::debug!(%path, "hashing found bytes changed under an unchanged look");
+            if linked {
+                self.elsewhere.insert(path);
+            } else {
+                self.damaged.insert(path);
             }
         }
         Ok(())
@@ -371,7 +556,7 @@ const COARSE: u64 = 2_000_000_000;
 
 /// whether `a` and `b` sit on different devices, whose filesystems may keep times to different
 /// steps. folders that cannot be read count as apart.
-fn apart(a: &Path, b: &Path) -> bool {
+pub(crate) fn apart(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -394,36 +579,47 @@ fn apart(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// every file under the data folder and how it looks, by its path in the project, and the paths
-/// of those under the hidden names placement stages files in. links are neither followed nor
-/// touched.
-fn scan(root: &Path, data_dir: &str, threads: Threads) -> (HashMap<String, Look>, Vec<String>) {
+/// what a scan of the data folder found: every file and how it looks, by its path in the
+/// project, the paths of those under the hidden names placement stages files in, and every other
+/// entry.
+type Scanned = (HashMap<String, Look>, Vec<String>, HashMap<String, Entry>);
+
+/// every file under the data folder and how it looks, by its path in the project, the paths of
+/// those under the hidden names placement stages files in, and the folders, links and special
+/// files beside them. links are neither followed nor touched.
+fn scan(root: &Path, data_dir: &str, threads: Threads) -> Scanned {
     let span = tracing::debug_span!("scan", files = tracing::field::Empty).entered();
     let mut found = HashMap::new();
     let mut temporaries = Vec::new();
+    let mut entries = HashMap::new();
     let mut pending = Vec::new();
     let mut last_parent = None;
     let mut parents = 0;
-    visit_files(root, data_dir, |entry, path, temporary, parent| {
-        if last_parent != Some(parent) {
-            // DirEntry retains its parent handle on unix; bound distinct parents too.
-            if parents == 8 {
+    visit_files(
+        root,
+        data_dir,
+        &mut entries,
+        |entry, path, temporary, parent| {
+            if last_parent != Some(parent) {
+                // DirEntry retains its parent handle on unix; bound distinct parents too.
+                if parents == 8 {
+                    scan_pending(&mut pending, threads, &mut found, &mut temporaries);
+                    parents = 0;
+                }
+                parents += 1;
+                last_parent = Some(parent);
+            }
+            pending.push((entry, path, temporary));
+            if pending.len() == 4096 {
                 scan_pending(&mut pending, threads, &mut found, &mut temporaries);
                 parents = 0;
+                last_parent = None;
             }
-            parents += 1;
-            last_parent = Some(parent);
-        }
-        pending.push((entry, path, temporary));
-        if pending.len() == 4096 {
-            scan_pending(&mut pending, threads, &mut found, &mut temporaries);
-            parents = 0;
-            last_parent = None;
-        }
-    });
+        },
+    );
     scan_pending(&mut pending, threads, &mut found, &mut temporaries);
     span.record("files", found.len());
-    (found, temporaries)
+    (found, temporaries, entries)
 }
 
 fn scan_pending(
@@ -452,6 +648,7 @@ fn scan_pending(
 fn visit_files(
     root: &Path,
     data_dir: &str,
+    others: &mut HashMap<String, Entry>,
     mut visit: impl FnMut(fs::DirEntry, String, bool, usize),
 ) {
     let mut folders = vec![(root.join(data_dir), data_dir.to_owned())];
@@ -469,10 +666,15 @@ fn visit_files(
             let name = name.to_string_lossy();
             let path = format!("{relative}/{name}");
             if kind.is_dir() {
+                others.insert(path.clone(), Entry::Folder);
                 folders.push((entry.path(), path));
             } else if kind.is_file() {
                 let temporary = place::is_copy_temporary(&name);
                 visit(entry, path, temporary, parent);
+            } else if kind.is_symlink() {
+                others.insert(path, Entry::Link);
+            } else {
+                others.insert(path, Entry::Special);
             }
         }
     }
@@ -480,19 +682,31 @@ fn visit_files(
 
 /// hashes the objects behind hardlinks someone edited, before anything downloads. an edit
 /// through a hardlink also changes the cached object, which is then dropped and fetched again,
-/// so it never spreads to other projects.
+/// so it never spreads to other projects. a link hashing found changed that is still the object
+/// itself marks the object at once, since its bytes are the object's.
 pub(crate) fn audit(project: &Project, survey: &Survey, cache: &Cache) -> Result<(), Error> {
     let _span = tracing::debug_span!("audit").entered();
     for (path, placed) in &survey.state.files {
-        if placed.method == Method::Hardlink
-            && (survey.edited.contains(path)
-                || survey
-                    .disk
-                    .get(path)
-                    .is_some_and(|seen| *seen != placed.look))
+        if placed.method != Method::Hardlink {
+            continue;
+        }
+        let file = project.root.join(path);
+        if survey.elsewhere.contains(path) {
+            if same_file::is_same_file(&file, cache.object_path(&placed.sha256)).unwrap_or(false) {
+                cache
+                    .mark_changed(&placed.sha256)
+                    .map_err(|err| local(&file, &err))?;
+            }
+            continue;
+        }
+        if (survey.edited.contains(path)
+            || survey
+                .disk
+                .get(path)
+                .is_some_and(|seen| *seen != placed.look))
             && !cache
                 .verify(&placed.sha256)
-                .map_err(|err| local(&project.root.join(path), &err))?
+                .map_err(|err| local(&file, &err))?
         {
             tracing::debug!(%path, "an edit through a hardlink changed its cached object");
         }
@@ -538,7 +752,7 @@ mod tests {
             fs::create_dir_all(&folder).unwrap();
             fs::write(folder.join("x"), b"data").unwrap();
         }
-        let (found, _) = scan(dir.path(), "data", Threads::default());
+        let (found, _, _) = scan(dir.path(), "data", Threads::default());
         assert_eq!(found.len(), 512);
     }
 
@@ -572,7 +786,10 @@ mod tests {
             let threads = Threads::read(&|_| Some(count.into())).unwrap();
             let actual = scan(root, "data", threads);
             assert_eq!(actual, expected);
-            assert_eq!(scan(root, "absent", threads), (HashMap::new(), Vec::new()));
+            assert_eq!(
+                scan(root, "absent", threads),
+                (HashMap::new(), Vec::new(), HashMap::new())
+            );
         }
     }
 
@@ -655,6 +872,60 @@ mod tests {
         assert_eq!(survey.state.files["data/changed"].look.size, u64::MAX);
         assert_eq!(survey.state.files["data/intact"].look.size, 8);
         assert_eq!(fs::read(path).unwrap(), b"modified");
+    }
+
+    /// a change that keeps a file's size and time shows in no listing; only hashing every placed
+    /// file finds it. a hardlink found so is the cache's copy, any other file is damaged, and
+    /// files hashing already settled are not hashed again.
+    #[test]
+    fn verifying_finds_changes_that_kept_their_size_and_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project {
+            root: dir.path().to_path_buf(),
+        };
+        fs::create_dir(project.root.join("data")).unwrap();
+        let placed = [
+            ("copy", Method::Copy),
+            ("link", Method::Hardlink),
+            ("intact", Method::Copy),
+            ("edited", Method::Copy),
+        ];
+        for (name, _) in placed {
+            fs::write(project.root.join("data").join(name), b"original").unwrap();
+        }
+        let mut survey = Survey::read(&project, "data", Threads::default());
+        for (name, method) in placed {
+            let path = format!("data/{name}");
+            let record = record(&project.root, &path, b"original", method);
+            survey.state.files.insert(path, record);
+        }
+        for name in ["copy", "link", "edited"] {
+            let path = project.root.join("data").join(name);
+            let modified = fs::metadata(&path).unwrap().modified().unwrap();
+            fs::write(&path, b"Original").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+        survey.edited.insert("data/edited".to_owned());
+
+        survey.verify(&project.root).unwrap();
+
+        assert_eq!(survey.damaged, HashSet::from(["data/copy".to_owned()]));
+        assert_eq!(survey.elsewhere, HashSet::from(["data/link".to_owned()]));
+        assert_eq!(survey.edited, HashSet::from(["data/edited".to_owned()]));
+        fs::remove_file(project.root.join("data/intact")).unwrap();
+        survey.disk.insert(
+            "data/intact".to_owned(),
+            survey.state.files["data/intact"].look,
+        );
+        assert!(
+            survey.verify(&project.root).is_err(),
+            "an unreadable file stops it"
+        );
     }
 
     #[test]
@@ -829,6 +1100,77 @@ mod tests {
                 "{seconds}"
             );
         }
+    }
+
+    /// a link that changed is damage to the cached copy while it is still the cache's own copy,
+    /// or the copy a mark records the cache found changed after a repair gave the object a new
+    /// one. a file the project put at the link's name is its own edit, which no hash is needed for.
+    #[test]
+    fn a_changed_link_that_is_the_cached_copy_is_doubted_and_found_damaged() {
+        use crate::cache::tests::{hardlinks, rewrite, seal, store};
+
+        let dir = tempfile::tempdir().unwrap();
+        if !hardlinks(dir.path()) {
+            return;
+        }
+        let project = Project {
+            root: dir.path().to_path_buf(),
+        };
+        fs::create_dir(project.root.join("data")).unwrap();
+        let cache = Cache::open(project.root.join("cache")).unwrap();
+        let stored = store(&cache, b"good");
+        let object = cache.object_path(&stored.digest);
+        for name in ["mine", "theirs", "replaced"] {
+            fs::hard_link(&object, project.root.join("data").join(name)).unwrap();
+        }
+        let records: Vec<_> = ["mine", "theirs", "replaced"]
+            .iter()
+            .map(|name| {
+                let path = format!("data/{name}");
+                let placed = record(&project.root, &path, b"good", Method::Hardlink);
+                (path, placed)
+            })
+            .collect();
+        let replaced = project.root.join("data/replaced");
+        fs::remove_file(&replaced).unwrap();
+        fs::write(&replaced, b"a file of its own").unwrap();
+        rewrite(
+            &project.root.join("data/mine"),
+            b"good, edited through a link",
+        );
+        seal(&object);
+        let surveyed = || {
+            let mut survey = Survey::read(&project, "data", Threads::default());
+            survey.state.files.extend(records.iter().cloned());
+            // as reading a state that records them does, so windows reads the links as they are
+            survey.look_through_links(&project.root);
+            survey
+        };
+
+        let mut survey = surveyed();
+        assert_eq!(
+            survey.doubted(&project.root, &cache).unwrap(),
+            ["data/mine", "data/theirs"]
+        );
+        survey.check_doubted(&project.root, &cache).unwrap();
+        assert_eq!(
+            survey.elsewhere,
+            HashSet::from(["data/mine".to_owned(), "data/theirs".to_owned()])
+        );
+
+        assert!(!cache.verify(&stored.digest).unwrap());
+        assert!(store(&cache, b"good").new);
+        fs::remove_file(project.root.join("data/mine")).unwrap();
+        fs::hard_link(&object, project.root.join("data/mine")).unwrap();
+        let mut survey = surveyed();
+        survey.state.files.get_mut("data/mine").unwrap().look =
+            Look::of(&fs::metadata(project.root.join("data/mine")).unwrap());
+        assert_eq!(
+            survey.doubted(&project.root, &cache).unwrap(),
+            ["data/theirs"]
+        );
+        survey.check_doubted(&project.root, &cache).unwrap();
+        assert_eq!(survey.elsewhere, HashSet::from(["data/theirs".to_owned()]));
     }
 
     /// a repair replaces a changed object. its mark must still reach a link to the old copy that
@@ -1040,6 +1382,55 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn whatever_stands_in_a_files_way_is_found_from_the_scan_alone() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project {
+            root: dir.path().to_path_buf(),
+        };
+        let data = project.root.join("data");
+        for folder in ["real", "empty.csv", "full.csv/inner"] {
+            fs::create_dir_all(data.join(folder)).unwrap();
+        }
+        fs::write(data.join("file"), b"notes").unwrap();
+        fs::write(data.join("full.csv/inner/kept"), b"work").unwrap();
+        symlink(dir.path(), data.join("linked")).unwrap();
+        symlink(dir.path().join("elsewhere"), data.join("real/link.csv")).unwrap();
+        let survey = Survey::read(&project, "data", Threads::default());
+        let blocker = |path: &str| {
+            survey
+                .blocker(path)
+                .map(|found| (found.path, found.found, found.folder, found.clearable))
+        };
+
+        assert_eq!(
+            blocker("data/file/a.csv"),
+            Some(("data/file".to_owned(), Entry::File, true, true))
+        );
+        assert_eq!(
+            blocker("data/linked/deep/a.csv"),
+            Some(("data/linked".to_owned(), Entry::Link, true, true))
+        );
+        assert_eq!(
+            blocker("data/real/link.csv"),
+            Some(("data/real/link.csv".to_owned(), Entry::Link, false, true))
+        );
+        assert_eq!(
+            blocker("data/empty.csv"),
+            Some(("data/empty.csv".to_owned(), Entry::Folder, false, true))
+        );
+        assert_eq!(
+            blocker("data/full.csv"),
+            Some(("data/full.csv".to_owned(), Entry::Folder, false, false))
+        );
+        assert_eq!(blocker("data/real/free.csv"), None);
+        assert_eq!(blocker("data/absent/a.csv"), None);
+        assert_eq!(blocker("elsewhere/a.csv"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn scanning_skips_links_even_when_their_targets_are_files_or_folders() {
         use std::os::unix::fs::symlink;
 
@@ -1058,10 +1449,18 @@ mod tests {
             dir.path().join("data/file-link"),
         )
         .unwrap();
-        let (files, leftovers) = scan(dir.path(), "data", Threads::default());
+        let (files, leftovers, entries) = scan(dir.path(), "data", Threads::default());
         assert_eq!(files.len(), 1);
         assert_eq!(files["data/nested/kept"].size, 6);
         assert_eq!(leftovers, Vec::<String>::new());
+        assert_eq!(
+            entries,
+            HashMap::from([
+                ("data/nested".to_owned(), Entry::Folder),
+                ("data/folder-link".to_owned(), Entry::Link),
+                ("data/file-link".to_owned(), Entry::Link),
+            ])
+        );
         assert_eq!(scan(dir.path(), "missing", Threads::default()).0.len(), 0);
     }
 }

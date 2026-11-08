@@ -2,8 +2,9 @@
 //! takes its lock when it changes something, and leaves the order of work to the sync loop.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -11,11 +12,11 @@ use tracing::Instrument as _;
 
 use super::args::{self, Add, Remove};
 use super::sync::disk::{self, Survey};
-use super::sync::place::{self, Changes, Placement, Preview, Seen};
+use super::sync::place::{self, Changes, Download, Placement, Preview, Seen};
 use super::sync::{self as engine, Loop, Upgrade};
 use super::{Context, fetch, open_cache, peek_cache};
 use crate::cache::Cache;
-use crate::digest;
+use crate::digest::{self, Sha256};
 use crate::error::{Error, Kind};
 use crate::name;
 use crate::net::Net;
@@ -45,14 +46,14 @@ pub(super) struct Report {
 
 impl Report {
     /// what a dry run found: whether data.lock would change and what placing would do.
-    fn dry(project: PathBuf, datasets: Vec<String>, lock_changed: bool, preview: Preview) -> Self {
+    fn dry(project: PathBuf, datasets: Vec<String>, outcome: Outcome<Preview>) -> Self {
         Report {
             project,
             datasets,
-            lock_changed,
-            placement: Some(preview.placement),
+            lock_changed: outcome.lock_changed,
+            placement: Some(outcome.placed.placement),
             dry_run: true,
-            changes: Some(preview.changes),
+            changes: Some(outcome.placed.changes),
         }
     }
 }
@@ -60,9 +61,82 @@ impl Report {
 struct AddProject {
     project: Project,
     /// none for a dry run, which changes nothing and so needs no hold.
-    _held: Option<Held>,
+    held: Option<Held>,
+    /// data.toml as read, or none when there was none.
     text: Option<String>,
     manifest: Manifest,
+    /// data.lock as read, until the add takes it to lock again.
+    old: Option<Lock>,
+    /// the text data.lock was read from.
+    lock_text: Option<String>,
+    /// a failed add could not put back what it changed in data.toml or data.lock, so its error
+    /// holds the steps that do.
+    unrestored: AtomicBool,
+}
+
+impl AddProject {
+    /// reads data.toml and data.lock as the add finds them once it holds the project.
+    fn read(&mut self) -> Result<(), Error> {
+        if self.project.manifest_path().is_file() {
+            let (text, manifest) = self.project.manifest()?;
+            self.text = Some(text);
+            self.manifest = manifest;
+        }
+        (self.old, self.lock_text) = self.project.lock_and_text()?.unzip();
+        Ok(())
+    }
+
+    /// which of data.toml and data.lock are no longer as the add found them.
+    fn changed(&self) -> Vec<&'static str> {
+        [(manifest::FILE, &self.text), (lock::FILE, &self.lock_text)]
+            .into_iter()
+            .filter(
+                |(name, found)| match std::fs::read(self.project.root.join(name)) {
+                    Ok(bytes) => found.as_ref().is_none_or(|text| text.as_bytes() != bytes),
+                    Err(err) => found.is_some() || err.kind() != std::io::ErrorKind::NotFound,
+                },
+            )
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    /// ends an add that set out to start the project and added nothing, leaving its folder as
+    /// `fresh` found it.
+    fn unstart(&mut self, fresh: Fresh) {
+        if let Some(held) = self.held.take() {
+            let data = fresh
+                .data
+                .then(|| self.project.root.join(manifest::DATA_DIR));
+            self.project.unstart(held, data.as_deref(), fresh.own);
+        }
+    }
+}
+
+/// what a first add found in its folder, so that one which adds nothing leaves it as it was.
+#[derive(Clone, Copy)]
+struct Fresh {
+    /// `.fetchloom` was not there.
+    own: bool,
+    /// the data folder was not there.
+    data: bool,
+}
+
+impl Fresh {
+    fn look(project: &Project) -> Fresh {
+        let absent = |path: PathBuf| std::fs::symlink_metadata(path).is_err();
+        Fresh {
+            own: absent(project.own_folder()),
+            data: absent(project.root.join(manifest::DATA_DIR)),
+        }
+    }
+}
+
+/// a dataset data.toml already has, which an add asked for again.
+#[derive(Clone, Copy)]
+struct Present<'a> {
+    name: &'a str,
+    entry: &'a manifest::Entry,
+    listing: &'a Listing,
 }
 
 struct Addition {
@@ -77,29 +151,46 @@ enum BeforeFile<'a> {
     Saved { text: &'a str, backup: PathBuf },
 }
 
+/// one project file as an add found it, and what the add set out to write there.
+struct SavedFile<'a> {
+    name: &'static str,
+    before: BeforeFile<'a>,
+    /// the digest of the bytes the add writes, recorded before it writes them, so a write that
+    /// failed after the bytes were in place still counts as the add's.
+    writing: Option<Sha256>,
+}
+
 struct BeforeAdd<'a> {
-    files: [(&'static str, BeforeFile<'a>); 2],
+    files: [SavedFile<'a>; 2],
     keep: bool,
 }
 
 impl<'a> BeforeAdd<'a> {
     fn save(project: &Project, before: (Option<&'a str>, Option<&'a str>)) -> Result<Self, Error> {
         let mut saved = Self {
-            files: [
-                (manifest::FILE, BeforeFile::Absent),
-                (lock::FILE, BeforeFile::Absent),
-            ],
+            files: [manifest::FILE, lock::FILE].map(|name| SavedFile {
+                name,
+                before: BeforeFile::Absent,
+                writing: None,
+            }),
             keep: false,
         };
-        for ((name, previous), text) in saved.files.iter_mut().zip([before.0, before.1]) {
+        for (file, text) in saved.files.iter_mut().zip([before.0, before.1]) {
             if let Some(text) = text {
-                *previous = BeforeFile::Saved {
+                file.before = BeforeFile::Saved {
                     text,
-                    backup: project.backup(name, text.as_bytes())?,
+                    backup: project.backup(file.name, text.as_bytes())?,
                 };
             }
         }
         Ok(saved)
+    }
+
+    /// notes that the add is about to write `bytes` to the project file `name`.
+    fn writing(&mut self, name: &str, bytes: &[u8]) {
+        if let Some(file) = self.files.iter_mut().find(|file| file.name == name) {
+            file.writing = Some(digest::sha256(bytes));
+        }
     }
 }
 
@@ -108,8 +199,8 @@ impl Drop for BeforeAdd<'_> {
         if self.keep {
             return;
         }
-        for (_, previous) in &self.files {
-            if let BeforeFile::Saved { backup, .. } = previous
+        for file in &self.files {
+            if let BeforeFile::Saved { backup, .. } = &file.before
                 && let Err(err) = std::fs::remove_file(backup)
                 && err.kind() != std::io::ErrorKind::NotFound
             {
@@ -121,40 +212,163 @@ impl Drop for BeforeAdd<'_> {
 
 pub(super) async fn add(context: &Context, mut args: Add) -> Result<Report, Error> {
     let dry_run = args.dry.dry_run;
-    let adding = discover_add(context, dry_run).await?;
+    let here =
+        std::env::current_dir().map_err(|err| Error::io("cannot read the current folder", &err))?;
+    let found = Project::find(&here);
+    let starting = found.is_none();
+    let project = found.unwrap_or_else(|| Project { root: here.clone() });
+    if project.root != here {
+        context
+            .output
+            .aside(&format!("using the project in {}", project.root.display()));
+    }
+    before_holding(context, &mut args, &project.root, starting && !dry_run)
+        .await
+        .map_err(|error| stopped(context, error, true))?;
+    let fresh = starting.then(|| Fresh::look(&project));
+    let held = if dry_run {
+        None
+    } else {
+        Some(
+            hold(context, &project, "add")
+                .await
+                .map_err(|error| stopped(context, error, true))?,
+        )
+    };
+    let mut adding = AddProject {
+        project,
+        held,
+        text: None,
+        manifest: Manifest::parse("")?,
+        old: None,
+        lock_text: None,
+        unrestored: AtomicBool::new(false),
+    };
+    let added = match adding.read() {
+        Ok(()) => add_held(context, &mut adding, args, &here, starting).await,
+        Err(error) => Err(error),
+    };
+    added.map_err(|error| {
+        let restored = !adding.unrestored.load(Ordering::Relaxed);
+        if restored && let Some(fresh) = fresh {
+            adding.unstart(fresh);
+        }
+        stopped(context, error, restored)
+    })
+}
+
+/// what an add settles before it holds the project: whether to start a project in `root`, and
+/// which dataset search words name. a question answered no, q at the list or ctrl-c then leaves
+/// nothing behind.
+async fn before_holding(
+    context: &Context,
+    args: &mut Add,
+    root: &Path,
+    starting: bool,
+) -> Result<(), Error> {
+    if starting {
+        start_here(context, root, std::env::home_dir().as_deref())?;
+    }
+    if crate::source::search::is_search(&args.link) {
+        args.link = super::search::pick(context, &context.net(), &args.link, "add").await?;
+    }
+    Ok(())
+}
+
+/// asks before starting a project in `root` when a project there takes in far more than one
+/// project's folders: `root` is the home folder or the root of a disk. with nobody to ask it
+/// refuses, unless `--yes` said yes.
+fn start_here(context: &Context, root: &Path, home: Option<&Path>) -> Result<(), Error> {
+    let what = if root.parent().is_none() {
+        "the root of a disk"
+    } else if home.is_some_and(|home| same_file::is_same_file(home, root).unwrap_or(false)) {
+        "your home folder"
+    } else {
+        return Ok(());
+    };
+    if context.yes {
+        return Ok(());
+    }
+    let why = format!(
+        "{} is {what}, and a project there takes in every folder below it",
+        root.display()
+    );
+    let elsewhere = "make a folder for the project and go into it, such as with `mkdir my-project` and `cd my-project`, then run the command again";
+    match context
+        .output
+        .ask_yes_no(&format!("{why}. start the project there anyway?"), false)?
+    {
+        Some(true) => Ok(()),
+        Some(false) => Err(Error::new(
+            Kind::Unconfirmed,
+            format!(
+                "did not start a project in {}, so nothing changed",
+                root.display()
+            ),
+        )
+        .help(elsewhere)),
+        None => Err(Error::new(Kind::Unconfirmed, why).help(format!(
+            "{elsewhere}, or add --yes to start the project there anyway"
+        ))),
+    }
+}
+
+/// `error`, once it has told a person what state the project is in when a stop ended the add:
+/// the stop's own message does not. `restored` says whether the add left no change of its own
+/// in data.toml and data.lock, having made none or put back what it made.
+fn stopped(context: &Context, error: Error, restored: bool) -> Error {
+    // a stop asked once the add was in place changed nothing about it
+    if error.kind != Kind::Interrupted && context.stop.check_unfinished().is_ok() {
+        return error;
+    }
+    if restored {
+        context.output.done(
+            "Stopped",
+            "nothing was added, and the add left data.toml and data.lock unchanged; anything downloaded so far stays in the cache, so the same add continues from there",
+        );
+    } else {
+        // the error's details give the steps that put them back
+        context
+            .output
+            .warn("stopped, but data.toml and data.lock could not be put back as they were");
+    }
+    error
+}
+
+/// the add once the project is held: everything but the steps before holding it.
+async fn add_held(
+    context: &Context,
+    adding: &mut AddProject,
+    mut args: Add,
+    here: &Path,
+    starting: bool,
+) -> Result<Report, Error> {
+    let dry_run = args.dry.dry_run;
+    let old = adding.old.take();
+    let adding = &*adding;
     let project = &adding.project;
+    if !dry_run {
+        project.check_writable()?;
+    }
     let manifest = &adding.manifest;
     let net = Arc::new(net(context, manifest));
-    let parsed = validate_add(context, manifest, &net, &mut args).await?;
+    let parsed = validate_add(context, manifest, &net, &args)?;
     let cache = if dry_run {
         peek_cache()?
     } else {
         open_cache()?
     };
     let mut addition = resolve_add(context, &net, &args, &parsed).await?;
-    let (old, lock_text) = project.lock_and_text()?.unzip();
-    let lock_seen = lock_text
-        .as_deref()
-        .map(|text| digest::sha256(text.as_bytes()));
     if args.name.is_none()
         && let Some(name) = present(manifest, old.as_ref(), &addition.entry, &addition.listing)
     {
         let work = Loop::new(context, project, net, cache);
-        let seen = Seen {
-            manifest: digest::sha256(adding.text.as_deref().unwrap_or_default().as_bytes()),
-            lock: lock_seen,
+        let present = Present {
+            name: &name,
+            entry: &addition.entry,
+            listing: &addition.listing,
         };
-        return again(
-            &work,
-            manifest,
-            old,
-            &name,
-            &addition.entry,
-            &addition.listing,
-            dry_run,
-            &seen,
-        )
-        .await;
+        return again(&work, adding, old, &present, dry_run, here).await;
     }
     // a dry run downloads nothing, so it names the dataset from the link alone. patterns were
     // written against the link's own name, which the server's name would replace before they apply
@@ -177,69 +391,33 @@ pub(super) async fn add(context: &Context, mut args: Add) -> Result<Report, Erro
     let (updated, new_manifest) = added(text, &name, &args, &addition)?;
     let work = Loop::new(context, project, net, cache).telling(&name);
     if dry_run {
-        return preview_add(&work, &new_manifest, old, name, addition.listing).await;
+        return preview_add(&work, &new_manifest, old, name, addition.listing, here).await;
     }
-    let mut before = BeforeAdd::save(project, (adding.text.as_deref(), lock_text.as_deref()))?;
-    project
-        .write(manifest::FILE, updated.as_bytes())
-        .map_err(|error| restore(project, &mut before, &name, error))?;
-    // data.toml as just written and data.lock as read, for the state to record as synced
-    let seen = Seen {
-        manifest: digest::sha256(updated.as_bytes()),
-        lock: lock_seen,
-    };
-    let (lock_changed, placement) = sync_add(
+    let outcome = sync_add(
         &work,
+        adding,
         &new_manifest,
+        Some(&updated),
         old,
-        &mut before,
-        &seen,
-        &name,
-        addition.listing,
+        (&name, Some(addition.listing)),
     )
     .await?;
-    render_add(&work, &new_manifest, &name)?;
+    render_add(&work, &new_manifest, &name, here, starting)?;
     Ok(Report {
-        project: adding.project.root,
+        project: project.root.clone(),
         datasets: vec![name],
-        lock_changed,
-        placement: Some(placement),
+        lock_changed: outcome.lock_changed,
+        placement: Some(outcome.placed),
         ..Report::default()
     })
 }
 
-async fn discover_add(context: &Context, dry_run: bool) -> Result<AddProject, Error> {
-    let here =
-        std::env::current_dir().map_err(|err| Error::io("cannot read the current folder", &err))?;
-    let project = Project::find(&here).unwrap_or(Project { root: here });
-    let held = if dry_run {
-        None
-    } else {
-        Some(hold(context, &project, "add").await?)
-    };
-    let text = if project.manifest_path().is_file() {
-        Some(project.manifest()?.0)
-    } else {
-        None
-    };
-    let manifest = Manifest::parse(text.as_deref().unwrap_or_default())?;
-    Ok(AddProject {
-        project,
-        _held: held,
-        text,
-        manifest,
-    })
-}
-
-async fn validate_add(
+fn validate_add(
     context: &Context,
     manifest: &Manifest,
     net: &Net,
-    args: &mut Add,
+    args: &Add,
 ) -> Result<Parsed, Error> {
-    if crate::source::search::is_search(&args.link) {
-        args.link = super::search::pick(context, net, &args.link, "add").await?;
-    }
     let parsed = Reference::parse(&args.link)?;
     engine::tell_raw(&context.output, &args.link, &parsed.reference);
     parsed.reference.check_shareable()?;
@@ -306,59 +484,157 @@ fn added(
     Ok((updated, manifest))
 }
 
-/// `add --dry-run`: what adding the dataset would change, with data.toml as it would be.
+/// `add --dry-run`: what adding the dataset would change, with data.toml as it would be, told
+/// from `here`.
 async fn preview_add(
     work: &Loop<'_>,
     manifest: &Manifest,
     old: Option<Lock>,
     name: String,
     listing: Listing,
+    here: &Path,
 ) -> Result<Report, Error> {
     let given = Some((name.clone(), listing));
-    let (lock_changed, preview) = preview_all(work, manifest, old, false, given, None).await?;
+    let outcome = preview_all(work, manifest, old, false, false, given, None).await?;
     let output = &work.context.output;
     preview_ignore(work, manifest)?;
     output.step(
         "Would add",
         &format!(
             "{name} to data.toml, its files in {}",
-            plan::folder(manifest, &name)
+            from_here(work.project, here, &plan::folder(manifest, &name))
         ),
     );
     dry_run_done(output, None);
-    Ok(Report::dry(
-        work.project.root.clone(),
-        vec![name],
-        lock_changed,
-        preview,
-    ))
+    Ok(Report::dry(work.project.root.clone(), vec![name], outcome))
 }
 
+/// brings the project in line with `manifest`, an add's data.toml, whose text is `updated`
+/// when the add changes data.toml, with data.lock as read, `old`. `dataset` names the dataset
+/// added and gives its listing when that was resolved already. every byte the project needs goes
+/// into the cache first, and only then are data.toml and data.lock written and the files placed,
+/// so an add cut off while it downloads, even killed, has changed nothing. a failure or a stop
+/// once the project is changing puts data.toml and data.lock back.
 async fn sync_add(
     work: &Loop<'_>,
+    adding: &AddProject,
     manifest: &Manifest,
+    updated: Option<&str>,
     old: Option<Lock>,
-    before: &mut BeforeAdd<'_>,
-    seen: &Seen,
-    name: &str,
-    listing: Listing,
-) -> Result<(bool, Placement), Error> {
-    sync_all(
-        work,
-        manifest,
-        old,
-        &Upgrade::Nothing,
-        false,
-        Some((name.to_owned(), listing)),
-        Read::Planned(seen),
-    )
-    .await
-    .map_err(|error| restore(work.project, before, name, error))
+    dataset: (&str, Option<Listing>),
+) -> Result<Outcome<Placement>, Error> {
+    let (name, listing) = dataset;
+    let project = work.project;
+    let mut survey = Survey::read(project, &manifest.data_dir, work.context.threads);
+    survey.check_doubted(&project.root, &work.cache)?;
+    disk::audit(project, &survey, &work.cache)?;
+    let given = listing.map(|listing| (name.to_owned(), listing));
+    let (lock, before) = work
+        .relock(manifest, old, &Upgrade::Nothing, given)
+        .instrument(tracing::debug_span!("relock"))
+        .await?;
+    // a lock whose files cannot all land is refused before anything is written, so data.lock
+    // never pins what no sync can place
+    let plan = plan::from_cache(manifest, &lock, &work.cache)?;
+    let placing = work.prepare(manifest, &lock, plan, false, survey).await?;
+    // every byte is in the cache now, and a stop asked meanwhile ends the add before anything in
+    // the project changed
+    work.context.stop.check()?;
+    // an edit made meanwhile stays, since writing what the add read would lose it
+    let changed = adding.changed();
+    if !changed.is_empty() {
+        return Err(changed_meanwhile(&changed));
+    }
+    let relocked = (!before.holds(&lock)).then(|| lock.render());
+    let mut saved = if updated.is_some() || relocked.is_some() {
+        Some(BeforeAdd::save(
+            project,
+            (adding.text.as_deref(), adding.lock_text.as_deref()),
+        )?)
+    } else {
+        None
+    };
+    let manifest_text = updated.or(adding.text.as_deref()).unwrap_or_default();
+    let committed = (|| -> Result<Outcome<Placement>, Error> {
+        if let Some(updated) = updated {
+            if let Some(saved) = saved.as_mut() {
+                saved.writing(manifest::FILE, updated.as_bytes());
+            }
+            project.write(manifest::FILE, updated.as_bytes())?;
+        }
+        let written = match relocked {
+            Some(text) => {
+                if let Some(saved) = saved.as_mut() {
+                    saved.writing(lock::FILE, text.as_bytes());
+                }
+                Some(work.write_rendered(&before, &lock, text)?)
+            }
+            None => None,
+        };
+        let lock_text = written.as_deref().or(adding.lock_text.as_deref());
+        let synced = lock_text.map(|text| Synced {
+            manifest: digest::sha256(manifest_text.as_bytes()),
+            lock: digest::sha256(text.as_bytes()),
+            complete: false,
+        });
+        // a stop while files are placed fails the placement, which takes back the files it
+        // placed for the new dataset, so the add is undone whole. once every file is in, the
+        // add is complete, and a later stop finds it so
+        let placement = work.apply(placing, synced)?;
+        work.context.stop.finish();
+        Ok(Outcome {
+            lock_changed: written.is_some(),
+            pins: engine::repinned(&before, &lock),
+            placed: placement,
+        })
+    })();
+    match committed {
+        Ok(outcome) => {
+            work.drop_unpacked(&lock);
+            register(work);
+            Ok(outcome)
+        }
+        Err(error) => Err(match saved.as_mut() {
+            Some(saved) => {
+                let error = restore(project, saved, name, error);
+                if saved.keep {
+                    adding.unrestored.store(true, Ordering::Relaxed);
+                }
+                error
+            }
+            None => error,
+        }),
+    }
 }
 
-fn render_add(work: &Loop<'_>, manifest: &Manifest, name: &str) -> Result<(), Error> {
+/// the error of an add that found data.toml or data.lock, as `changed` names them, changed once
+/// its downloads were done: it writes neither, so the change stays.
+fn changed_meanwhile(changed: &[&str]) -> Error {
+    let files = changed.join(" and ");
+    Error::new(
+        Kind::ProjectChanged,
+        format!(
+            "{files} changed while the add was downloading, so the add stopped and wrote nothing"
+        ),
+    )
+    .help("your change is kept. run the same add again; what it downloaded is in the cache")
+}
+
+fn render_add(
+    work: &Loop<'_>,
+    manifest: &Manifest,
+    name: &str,
+    here: &Path,
+    starting: bool,
+) -> Result<(), Error> {
+    if starting {
+        work.context.output.step(
+            "Started",
+            &format!("a project in {}", work.project.root.display()),
+        );
+    }
     ignore_data(work, manifest)?;
-    tell_added(work, manifest, name)
+    tell_added(work, manifest, name, here)
 }
 
 fn preview_ignore(work: &Loop<'_>, manifest: &Manifest) -> Result<(), Error> {
@@ -387,34 +663,67 @@ fn ignore_data(work: &Loop<'_>, manifest: &Manifest) -> Result<(), Error> {
     Ok(())
 }
 
-/// restores both project files after a failed add, including their original absence.
+/// restores both project files after a failed add, including their original absence. a file the
+/// add never wrote needs nothing restored, so a failure to write it again is no failure. a file
+/// someone changed after the add wrote it stays as they left it, with the steps that put it back
+/// by hand, since restoring it would lose their change.
 fn restore(project: &Project, saved: &mut BeforeAdd<'_>, name: &str, mut failure: Error) -> Error {
     let mut complete = true;
-    for (file, before) in &saved.files {
-        let restored = match before {
-            BeforeFile::Saved { text, .. } => project.write(file, text.as_bytes()),
-            BeforeFile::Absent => match std::fs::remove_file(project.root.join(file)) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(err) => Err(Error::io(format!("could not remove {file}"), &err)),
-            },
+    let mut changed = false;
+    for file in &saved.files {
+        let now = std::fs::read(project.root.join(file.name));
+        let unchanged = match (&file.before, &now) {
+            (BeforeFile::Saved { text, .. }, Ok(bytes)) => bytes == text.as_bytes(),
+            (BeforeFile::Absent, Err(err)) => err.kind() == std::io::ErrorKind::NotFound,
+            _ => false,
         };
-        if let Err(err) = restored {
-            complete = false;
-            failure = failure.detail(format!("could not restore {file}: {err}"));
+        // a file the add never wrote holds nothing of it, whoever changed it
+        let Some(writing) = file.writing.filter(|_| !unchanged) else {
+            continue;
+        };
+        let theirs = !now
+            .as_ref()
+            .is_ok_and(|bytes| digest::sha256(bytes) == writing);
+        if theirs {
+            failure = failure.detail(format!(
+                "{} changed after the add wrote it, so it was left as it is",
+                file.name
+            ));
+        } else {
+            changed = true;
+            let restored = match file.before {
+                BeforeFile::Saved { text, .. } => project.write(file.name, text.as_bytes()),
+                BeforeFile::Absent => match std::fs::remove_file(project.root.join(file.name)) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(Error::io(format!("could not remove {}", file.name), &err)),
+                },
+            };
+            let Err(err) = restored else {
+                continue;
+            };
+            failure = failure.detail(format!("could not restore {}: {err}", file.name));
             if let Some(help) = err.help {
                 failure = failure.detail(help);
             }
-            failure = match before {
-                BeforeFile::Saved { backup, .. } => failure
-                    .detail(format!("restore {file} from the recovery copy at {}", backup.display())),
-                BeforeFile::Absent => failure.detail(format!(
-                    "remove the {name} dataset entry from {file}, or remove {file} if it holds nothing else"
-                )),
-            };
         }
+        complete = false;
+        failure = match &file.before {
+            BeforeFile::Saved { backup, .. } => failure.detail(format!(
+                "restore {} from the recovery copy at {}",
+                file.name,
+                backup.display()
+            )),
+            BeforeFile::Absent => failure.detail(format!(
+                "remove the {name} dataset entry from {0}, or remove {0} if it holds nothing else",
+                file.name
+            )),
+        };
     }
     saved.keep = !complete;
+    if complete && !changed {
+        return failure;
+    }
     failure.detail(if complete {
         "restored data.toml and data.lock to their state before add"
     } else {
@@ -451,23 +760,23 @@ fn present(
         .map(|(name, _)| name.clone())
 }
 
-/// `add` of a dataset data.toml already has. with the same settings nothing changes, so running
-/// the same `add` twice is safe; other settings need a choice only the person can make. `seen`
-/// holds data.toml and data.lock as read.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the add it continues has resolved each of them already"
-)]
+/// `add` of a dataset data.toml already has, as `present`. with the same settings nothing
+/// changes, so running the same `add` twice is safe; other settings need a choice only the person
+/// can make. paths are told from `here`.
 async fn again(
     work: &Loop<'_>,
-    manifest: &Manifest,
+    adding: &AddProject,
     old: Option<Lock>,
-    name: &str,
-    entry: &manifest::Entry,
-    listing: &Listing,
+    present: &Present<'_>,
     dry_run: bool,
-    seen: &Seen,
+    here: &Path,
 ) -> Result<Report, Error> {
+    let Present {
+        name,
+        entry,
+        listing,
+    } = *present;
+    let manifest = &adding.manifest;
     let existing = &manifest.datasets[name];
     let differs = if existing.select != entry.select || existing.exclude != entry.exclude {
         Some(("other patterns", "the patterns of"))
@@ -489,33 +798,22 @@ async fn again(
         )));
     }
     if dry_run {
-        let (lock_changed, preview) = preview_all(work, manifest, old, false, None, None).await?;
+        let outcome = preview_all(work, manifest, old, false, false, None, None).await?;
         preview_ignore(work, manifest)?;
         dry_run_done(
             &work.context.output,
             Some(&format!("{name} is already in data.toml")),
         );
-        return Ok(Report::dry(
-            work.project.root.clone(),
-            Vec::new(),
-            lock_changed,
-            preview,
-        ));
+        return Ok(Report::dry(work.project.root.clone(), Vec::new(), outcome));
     }
-    let (lock_changed, placement) = sync_all(
-        work,
-        manifest,
-        old,
-        &Upgrade::Nothing,
-        false,
-        None,
-        Read::Planned(seen),
-    )
-    .await?;
+    let outcome = sync_add(work, adding, manifest, None, old, (name, None)).await?;
     // a project that became a git repository after its first add gets its ignore rule now
     ignore_data(work, manifest)?;
     let contents = if has_files(work, manifest, name)? {
-        format!("its files are in {}", plan::folder(manifest, name))
+        format!(
+            "its files are in {}",
+            from_here(work.project, here, &plan::folder(manifest, name))
+        )
     } else {
         "its archives contain no regular files".to_owned()
     };
@@ -525,15 +823,15 @@ async fn again(
     Ok(Report {
         project: work.project.root.clone(),
         datasets: Vec::new(),
-        lock_changed,
-        placement: Some(placement),
+        lock_changed: outcome.lock_changed,
+        placement: Some(outcome.placed),
         ..Report::default()
     })
 }
 
-fn tell_added(work: &Loop<'_>, manifest: &Manifest, name: &str) -> Result<(), Error> {
+fn tell_added(work: &Loop<'_>, manifest: &Manifest, name: &str, here: &Path) -> Result<(), Error> {
     if has_files(work, manifest, name)? {
-        let folder = plan::folder(manifest, name);
+        let folder = from_here(work.project, here, &plan::folder(manifest, name));
         work.context
             .output
             .done("Added", &format!("{name}, its files are in {folder}"));
@@ -550,6 +848,14 @@ fn tell_added(work: &Loop<'_>, manifest: &Manifest, name: &str) -> Result<(), Er
         .output
         .next("commit data.toml and data.lock; anyone who clones runs `fetchloom sync`");
     Ok(())
+}
+
+/// `path`, relative to the project's folder, as it reads from `here`, a folder inside it.
+fn from_here(project: &Project, here: &Path, path: &str) -> String {
+    let depth = here
+        .strip_prefix(&project.root)
+        .map_or(0, |inside| inside.components().count());
+    format!("{}{path}", "../".repeat(depth))
 }
 
 fn has_files(work: &Loop<'_>, manifest: &Manifest, name: &str) -> Result<bool, Error> {
@@ -589,8 +895,17 @@ pub(super) async fn remove(context: &Context, args: Remove) -> Result<Report, Er
         );
         place::tell_preview(&context.output, &new_manifest, &preview);
         dry_run_done(&context.output, None);
-        return Ok(Report::dry(project.root, vec![args.name], true, preview));
+        let outcome = Outcome {
+            lock_changed: true,
+            pins: Vec::new(),
+            placed: preview,
+        };
+        return Ok(Report::dry(project.root, vec![args.name], outcome));
     }
+    // a stop asked while the data folder was read leaves the project as it was; once the files
+    // change, the removal runs to its end
+    context.stop.check()?;
+    context.stop.finish();
     project.write(manifest::FILE, updated.as_bytes())?;
     project.write(lock::FILE, lock.render().as_bytes())?;
     let placement = placing.remove_only(&context.output).map_err(|error| {
@@ -636,7 +951,7 @@ pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, 
             .map(|(_, text)| digest::sha256(text.as_bytes())),
     };
     if dry_run {
-        return preview_sync(context, &project, &manifest, read, &seen, args.force).await;
+        return preview_sync(context, &project, &manifest, read, &seen, &args).await;
     }
     let old = read.map(|(lock, _)| lock);
     let work = Loop::new(
@@ -645,23 +960,51 @@ pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, 
         Arc::new(net(context, &manifest)),
         open_cache()?,
     );
-    let (lock_changed, placement) = sync_all(
+    let Outcome {
+        lock_changed,
+        pins,
+        placed: placement,
+    } = sync_all(
         &work,
         &manifest,
         old,
         &Upgrade::Nothing,
         args.force,
+        args.verify,
         None,
         Read::Settled(&seen),
     )
     .await?;
+    tell_synced(context, &manifest, lock_changed, &placement, args.verify);
+    Ok(Report {
+        project: project.root,
+        datasets: pins,
+        lock_changed,
+        placement: Some(placement),
+        ..Report::default()
+    })
+}
+
+/// the last lines of a sync: nothing to do, or what it synced and what to do next.
+fn tell_synced(
+    context: &Context,
+    manifest: &Manifest,
+    lock_changed: bool,
+    placement: &Placement,
+    verified: bool,
+) {
     if !lock_changed
         && placement.placed + placement.replaced + placement.removed == 0
         && placement.kept.is_empty()
     {
-        context
-            .output
-            .done("Ok", "all pinned files are in place, nothing to do");
+        context.output.done(
+            "Ok",
+            if verified {
+                "all pinned files are in place, checked byte for byte; nothing to do"
+            } else {
+                "all pinned files are in place by size and time, nothing to do"
+            },
+        );
     } else {
         let datasets = crate::units::count(manifest.datasets.len() as u64, "dataset", "datasets");
         if placement.kept.is_empty() {
@@ -694,12 +1037,6 @@ pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, 
             ));
         }
     }
-    Ok(Report {
-        project: project.root,
-        lock_changed,
-        placement: Some(placement),
-        ..Report::default()
-    })
 }
 
 /// `sync --dry-run`: what syncing would change, given data.lock as `read` and both files as
@@ -710,7 +1047,7 @@ async fn preview_sync(
     manifest: &Manifest,
     read: Option<(Lock, String)>,
     seen: &Seen,
-    force: bool,
+    args: &args::Sync,
 ) -> Result<Report, Error> {
     let old = read.map(|(lock, _)| lock);
     let work = Loop::new(
@@ -719,26 +1056,34 @@ async fn preview_sync(
         Arc::new(net(context, manifest)),
         peek_cache()?,
     );
-    let (lock_changed, preview) =
-        preview_all(&work, manifest, old, force, None, Some(seen)).await?;
-    let nothing = !lock_changed && preview.changes_nothing();
+    let outcome = preview_all(
+        &work,
+        manifest,
+        old,
+        args.force,
+        args.verify,
+        None,
+        Some(seen),
+    )
+    .await?;
+    let nothing = !outcome.lock_changed && outcome.placed.changes_nothing();
     dry_run_done(
         &context.output,
-        nothing.then_some("all pinned files are in place"),
+        nothing.then_some(if args.verify {
+            "all pinned files are in place, checked byte for byte"
+        } else {
+            "all pinned files are in place by size and time"
+        }),
     );
-    Ok(Report::dry(
-        project.root.clone(),
-        Vec::new(),
-        lock_changed,
-        preview,
-    ))
+    let pins = outcome.pins.clone();
+    Ok(Report::dry(project.root.clone(), pins, outcome))
 }
 
 pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, Error> {
     let project = find(&context.output)?;
-    // a check changes nothing, so it needs no hold. anything else reads what it changes only
-    // once no other fetchloom can change it
-    let _held = if args.check {
+    // a check or a dry run changes nothing, so it needs no hold. anything else reads what it
+    // changes only once no other fetchloom can change it
+    let _held = if args.check || args.dry.dry_run {
         None
     } else {
         Some(hold(context, &project, "lock").await?)
@@ -758,6 +1103,9 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
             Upgrade::Only(names.into_iter().collect::<BTreeSet<_>>())
         }
     };
+    if args.dry.dry_run {
+        return preview_lock(context, &project, &manifest, old, &upgrade).await;
+    }
     let work = Loop::new(
         context,
         &project,
@@ -765,9 +1113,19 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
         open_cache()?,
     );
     let (lock, before) = work.relock(&manifest, old, &upgrade, None).await?;
+    // a stop asked while the datasets were resolved leaves data.lock as it was
+    context.stop.check()?;
+    context.stop.finish();
     let changed = work.write_lock(&before, &lock)?.is_some();
     work.drop_unpacked(&lock);
-    let moved = engine::tell_upgrades(&context.output, &before, &lock);
+    engine::tell_upgrades(
+        &context.output,
+        &before,
+        &lock,
+        "Upgraded",
+        &std::collections::HashSet::new(),
+    );
+    let pins = engine::repinned(&before, &lock);
     if changed {
         context.output.done("Locked", "data.toml into data.lock");
         context.output.next(&format!(
@@ -781,10 +1139,82 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
     }
     Ok(Report {
         project: project.root,
-        datasets: moved,
+        datasets: pins,
         lock_changed: changed,
         placement: None,
         ..Report::default()
+    })
+}
+
+/// `lock --dry-run`: what locking would change, found without downloading, unpacking or
+/// writing. a file no checksum pins is planned with the pin it had and listed as a download,
+/// since only its bytes can tell whether it changed.
+async fn preview_lock(
+    context: &Context,
+    project: &Project,
+    manifest: &Manifest,
+    old: Option<Lock>,
+    upgrade: &Upgrade,
+) -> Result<Report, Error> {
+    let work = Loop::new(
+        context,
+        project,
+        Arc::new(net(context, manifest)),
+        peek_cache()?,
+    );
+    let dry = work.relock_dry(manifest, old, upgrade, None).await?;
+    let output = &context.output;
+    let changed = !dry.before.holds(&dry.lock);
+    if changed {
+        engine::tell_lock(
+            output,
+            &dry.before,
+            &dry.lock,
+            engine::Verbs::WOULD,
+            None,
+            &engine::sizeless(&dry.jobs),
+        );
+    }
+    engine::tell_upgrades(
+        output,
+        &dry.before,
+        &dry.lock,
+        "Would upgrade",
+        &dry.guessed,
+    );
+    let download: Vec<Download> = dry
+        .jobs
+        .iter()
+        .map(|job| Download {
+            path: job.label.clone(),
+            size: job.fetch.expect.size,
+        })
+        .collect();
+    for download in &download {
+        let size = download
+            .size
+            .map_or_else(|| "size unknown".to_owned(), units::size);
+        output.step("Would fetch", &format!("{} · {size}", download.path));
+    }
+    for archive in &dry.unpack {
+        output.step("Would open", archive);
+    }
+    if !matches!(upgrade, Upgrade::Nothing) && dry.jobs.iter().any(|job| job.fetch.revalidate) {
+        output.hint("whether a file no checksum pins has changed shows only once it is downloaded");
+    }
+    let nothing = !changed && download.is_empty() && dry.unpack.is_empty();
+    dry_run_done(output, nothing.then_some("data.lock is already up to date"));
+    Ok(Report {
+        project: project.root.clone(),
+        datasets: engine::repinned(&dry.before, &dry.lock),
+        lock_changed: changed,
+        placement: None,
+        dry_run: true,
+        changes: Some(Changes {
+            download,
+            unpack: dry.unpack,
+            ..Changes::default()
+        }),
     })
 }
 
@@ -881,6 +1311,7 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<PathBuf,
                         &manifest,
                         read.map(|(lock, _)| lock),
                         &Upgrade::Nothing,
+                        false,
                         false,
                         None,
                         Read::Planned(&seen),
@@ -1030,26 +1461,49 @@ enum Read<'a> {
     Planned(&'a Seen),
 }
 
+/// what a run did, or with `--dry-run` would do, to data.lock and the data folder.
+#[derive(Debug)]
+struct Outcome<T> {
+    lock_changed: bool,
+    /// the datasets whose pins changed: pinned for the first time, pinned to other data or files,
+    /// or no longer pinned.
+    pins: Vec<String>,
+    /// what placing did, or would do.
+    placed: T,
+}
+
 /// the lock, the cache and the data folder brought in line, in that order, and the state left
 /// recording data.toml and data.lock as `read` and as this run leaves them.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one independent choice a command makes for the run"
+)]
 async fn sync_all(
     work: &Loop<'_>,
     manifest: &Manifest,
     old: Option<Lock>,
     upgrade: &Upgrade,
     force: bool,
+    verify: bool,
     given: Option<(String, Listing)>,
     read: Read<'_>,
-) -> Result<(bool, Placement), Error> {
+) -> Result<Outcome<Placement>, Error> {
     let mut survey = Survey::read(work.project, &manifest.data_dir, work.context.threads);
     survey.check_doubted(&work.project.root, &work.cache)?;
+    if verify {
+        survey.verify(&work.project.root)?;
+    }
     disk::audit(work.project, &survey, &work.cache)?;
     let seen = match read {
         Read::Settled(seen) => {
             if let Some(placement) = place::untouched(work.project, manifest, &survey, seen, true)?
             {
                 register(work);
-                return Ok((false, placement));
+                return Ok(Outcome {
+                    lock_changed: false,
+                    pins: Vec::new(),
+                    placed: placement,
+                });
             }
             seen
         }
@@ -1064,6 +1518,7 @@ async fn sync_all(
     let plan = plan::from_cache(manifest, &lock, &work.cache)?;
     let written = work.write_lock(&before, &lock)?;
     let changed = written.is_some();
+    let pins = engine::repinned(&before, &lock);
     let written = match &written {
         Some(text) => Some(digest::sha256(text.as_bytes())),
         None => seen.lock,
@@ -1076,9 +1531,14 @@ async fn sync_all(
     let placement = work
         .place(manifest, &lock, plan, force, survey, synced)
         .await?;
+    work.context.stop.finish();
     work.drop_unpacked(&lock);
     register(work);
-    Ok((changed, placement))
+    Ok(Outcome {
+        lock_changed: changed,
+        pins,
+        placed: placement,
+    })
 }
 
 /// what [`sync_all`] would do, told as it is found: the lock it would write when that changes,
@@ -1091,30 +1551,44 @@ async fn preview_all(
     manifest: &Manifest,
     old: Option<Lock>,
     force: bool,
+    verify: bool,
     given: Option<(String, Listing)>,
     seen: Option<&Seen>,
-) -> Result<(bool, Preview), Error> {
+) -> Result<Outcome<Preview>, Error> {
     let mut survey = Survey::read(work.project, &manifest.data_dir, work.context.threads);
     survey.check_doubted(&work.project.root, &work.cache)?;
+    if verify {
+        survey.verify(&work.project.root)?;
+    }
     let damaged = work.damaged_objects(&survey)?;
     if let Some(seen) = seen
         && let Some(placement) = place::untouched(work.project, manifest, &survey, seen, false)?
     {
-        return Ok((
-            false,
-            Preview {
+        return Ok(Outcome {
+            lock_changed: false,
+            pins: Vec::new(),
+            placed: Preview {
                 placement,
                 ..Preview::default()
             },
-        ));
+        });
     }
-    let (lock, before, jobs) = work
+    let engine::DryRelock {
+        lock, before, jobs, ..
+    } = work
         .relock_dry(manifest, old, &Upgrade::Nothing, given)
         .await?;
     let changed = !before.holds(&lock);
     let output = &work.context.output;
     if changed {
-        engine::tell_lock(output, &before, &lock, ("Would lock", "Would drop"), None);
+        engine::tell_lock(
+            output,
+            &before,
+            &lock,
+            engine::Verbs::WOULD,
+            None,
+            &engine::sizeless(&jobs),
+        );
     }
     let preview = work.preview(manifest, &lock, force, survey, jobs, &damaged)?;
     for download in &preview.changes.download {
@@ -1130,7 +1604,11 @@ async fn preview_all(
         output.hint("an archive's files are known once it is unpacked, so they are not counted");
     }
     place::tell_preview(output, manifest, &preview);
-    Ok((changed, preview))
+    Ok(Outcome {
+        lock_changed: changed,
+        pins: engine::repinned(&before, &lock),
+        placed: preview,
+    })
 }
 
 /// the last line of every dry run, with what it found when there is nothing to do.
@@ -1506,6 +1984,168 @@ mod tests {
         (dir, project, context)
     }
 
+    /// a rollback puts back only what the add changed. one that failed before changing anything
+    /// claims no rollback at all, and no recovery copy is kept.
+    #[test]
+    fn a_rollback_restores_only_what_the_add_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project {
+            root: dir.path().to_path_buf(),
+        };
+        let manifest_path = project.root.join(manifest::FILE);
+        std::fs::write(&manifest_path, "[datasets]\n").unwrap();
+        let failure = || Error::new(Kind::LocalIo, "could not write data.toml");
+        let mut saved = BeforeAdd::save(&project, (Some("[datasets]\n"), None)).unwrap();
+        let untouched = restore(&project, &mut saved, "iris", failure());
+        assert!(untouched.details.is_empty(), "{:?}", untouched.details);
+        assert!(!saved.keep);
+        drop(saved);
+        std::fs::write(&manifest_path, "[datasets.iris]\nref = 'x'\n").unwrap();
+        std::fs::write(project.root.join(lock::FILE), "version = 1\n").unwrap();
+        let mut saved = BeforeAdd::save(&project, (Some("[datasets]\n"), None)).unwrap();
+        saved.writing(manifest::FILE, b"[datasets.iris]\nref = 'x'\n");
+        saved.writing(lock::FILE, b"version = 1\n");
+        let restored = restore(&project, &mut saved, "iris", failure());
+        assert_eq!(
+            restored.details,
+            ["restored data.toml and data.lock to their state before add"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&manifest_path).unwrap(),
+            "[datasets]\n"
+        );
+        assert!(!project.root.join(lock::FILE).exists());
+        drop(saved);
+        let left: Vec<_> = std::fs::read_dir(project.own_folder())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [std::ffi::OsString::from(".gitignore")]);
+    }
+
+    /// a file someone changed after the add wrote it stays as they left it, since putting it back
+    /// would lose their change: the rollback says so and keeps the recovery copy, and still puts
+    /// back the other file, which only the add changed.
+    #[test]
+    fn a_rollback_keeps_a_change_made_after_the_add_wrote_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project {
+            root: dir.path().to_path_buf(),
+        };
+        let manifest_path = project.root.join(manifest::FILE);
+        std::fs::write(&manifest_path, "[datasets]\n").unwrap();
+        let mut saved = BeforeAdd::save(&project, (Some("[datasets]\n"), None)).unwrap();
+        let added = "[datasets.iris]\nref = 'x'\n";
+        saved.writing(manifest::FILE, added.as_bytes());
+        std::fs::write(&manifest_path, added).unwrap();
+        saved.writing(lock::FILE, b"version = 1\n");
+        std::fs::write(project.root.join(lock::FILE), "version = 1\n").unwrap();
+        let theirs = format!("{added}# a note made meanwhile\n");
+        std::fs::write(&manifest_path, &theirs).unwrap();
+        let failure = Error::new(Kind::LocalIo, "could not place a file");
+        let restored = restore(&project, &mut saved, "iris", failure);
+        assert_eq!(std::fs::read_to_string(&manifest_path).unwrap(), theirs);
+        assert!(!project.root.join(lock::FILE).exists());
+        assert!(saved.keep);
+        let details = restored.details.join("\n");
+        assert!(
+            details.contains("data.toml changed after the add wrote it")
+                && details.contains("recovery copy"),
+            "{details}"
+        );
+        drop(saved);
+        let copies = std::fs::read_dir(project.own_folder())
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("data.toml.recovery.")
+            })
+            .count();
+        assert_eq!(copies, 1);
+    }
+
+    /// a rollback that cannot put a file back names the recovery copy, which holds the exact
+    /// bytes, readable by the owner only, and never shows what the file holds, which may be a
+    /// credential.
+    #[cfg(unix)]
+    #[test]
+    fn a_rollback_that_cannot_finish_names_a_private_copy_without_its_text() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project {
+            root: dir.path().to_path_buf(),
+        };
+        let manifest_path = project.root.join(manifest::FILE);
+        let before = "# https://example.org/?token=EM_CANARY\n[datasets]\n";
+        std::fs::write(&manifest_path, before).unwrap();
+        let mut saved = BeforeAdd::save(&project, (Some(before), None)).unwrap();
+        let added = format!("{before}[datasets.a]\nref = 'x'\n");
+        saved.writing(manifest::FILE, added.as_bytes());
+        std::fs::write(&manifest_path, &added).unwrap();
+        // the project folder takes no new file, so data.toml cannot be put back
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&project.root, mode(0o555)).unwrap();
+        let failure = Error::new(Kind::LocalIo, "could not place a file");
+        let restored = restore(&project, &mut saved, "a", failure);
+        std::fs::set_permissions(&project.root, mode(0o755)).unwrap();
+        let shown = format!("{}\n{}", restored.message, restored.details.join("\n"));
+        assert!(
+            shown.contains("could not restore data.toml")
+                && shown.contains("restore data.toml from the recovery copy"),
+            "{shown}"
+        );
+        assert!(!shown.contains("EM_CANARY"), "{shown}");
+        assert!(saved.keep);
+        drop(saved);
+        let copies: Vec<PathBuf> = std::fs::read_dir(project.own_folder())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("data.toml.recovery."))
+            })
+            .collect();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(std::fs::read_to_string(&copies[0]).unwrap(), before);
+        assert_eq!(
+            std::fs::metadata(&copies[0]).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    /// a project in the home folder or at a disk's root takes in every folder below it, so
+    /// starting one there asks first, and with nobody to ask it needs --yes.
+    #[test]
+    fn starting_a_project_at_a_disk_root_or_in_home_asks_first() {
+        let style = Style {
+            color: false,
+            unicode: false,
+            interactive: false,
+            watched: false,
+            links: false,
+        };
+        let mut context = Context::new(Output::new(style, Level::Quiet, false, false));
+        let root = std::path::Path::new(std::path::MAIN_SEPARATOR_STR);
+        let refused = start_here(&context, root, None).unwrap_err();
+        assert_eq!(refused.kind, Kind::Unconfirmed);
+        assert!(refused.message.contains("the root of a disk"), "{refused}");
+        assert!(refused.help.unwrap().contains("--yes"));
+        let dir = tempfile::tempdir().unwrap();
+        assert!(start_here(&context, dir.path(), None).is_ok());
+        let home = start_here(&context, dir.path(), Some(dir.path())).unwrap_err();
+        assert!(home.message.contains("your home folder"), "{home}");
+        context.yes = true;
+        assert!(start_here(&context, root, None).is_ok());
+        assert!(start_here(&context, dir.path(), Some(dir.path())).is_ok());
+    }
+
     #[test]
     fn an_owner_wait_stops_on_ctrl_c() {
         let (_dir, project, context) = waiting_project();
@@ -1663,8 +2303,17 @@ mod tests {
             .set_modified(stamp + Duration::from_secs(6))
             .unwrap();
         tokio::time::advance(Duration::from_millis(200)).await;
-        let Waited::Ready(answer) = waiting.await.unwrap() else {
-            panic!("a ready reader must not claim the owner");
+        // a waiter that never sees the project ready fails here, saying what it saw, rather than
+        // waiting for ever
+        let waited = tokio::time::timeout(Duration::from_secs(60), waiting).await;
+        let look = |path: &Path| std::fs::metadata(path).map(|metadata| Look::of(&metadata));
+        let Ok(Ok(Waited::Ready(answer))) = waited else {
+            panic!(
+                "the waiter never answered: state {:?}, file {:?}, recorded {:?}",
+                look(&state_path),
+                look(&target),
+                state.files.get("data/a/x").map(|placed| placed.look),
+            );
         };
         assert_eq!(answer, target);
         assert_eq!(std::fs::read(owner).unwrap(), owner_before);
@@ -1774,6 +2423,7 @@ mod tests {
             Some(old.clone()),
             &Upgrade::Nothing,
             false,
+            false,
             Some(given),
             Read::Planned(&unread()),
         ))
@@ -1829,6 +2479,7 @@ mod tests {
             &manifest,
             Some(old.clone()),
             &Upgrade::Nothing,
+            false,
             false,
             Some(given),
             Read::Planned(&unread()),

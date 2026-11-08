@@ -4,6 +4,7 @@
 
 ```sh
 fetchloom status
+fetchloom status --verify
 fetchloom status --json
 ```
 
@@ -13,7 +14,11 @@ fetchloom status --json
 fetchloom status [options]
 ```
 
-there are no command-specific options. [global options](README.md#global-options) apply.
+| option | effect |
+|---|---|
+| `--verify` | hash every placed file, so a change that kept its size and time shows too |
+
+[global options](README.md#global-options) also apply.
 
 ## what happens
 
@@ -21,7 +26,7 @@ there are no command-specific options. [global options](README.md#global-options
 2. compare file sizes and modification times, hashing where those records need checking.
 3. report changed manifest entries, missing or different files, extra paths and unavailable archive trees.
 
-status changes no project files. it is not a full integrity scan. [state records](../reference/project-folder.md#placement-state) explains when metadata can be trusted.
+status changes no project files. without `--verify` it is not a full integrity scan: when nothing differs, its last line says what it compared, `Ok everything matches data.lock by size and time`, since a change that keeps a file's size and modification time does not show that way. `--verify` hashes every placed file, lists the ones whose bytes changed as damaged, and ends with `Ok everything matches data.lock, checked byte for byte` when none did; `fetchloom sync --verify` puts them back. [state records](../reference/project-folder.md#placement-state) explains when metadata can be trusted.
 
 stderr when `iris.csv` is missing and `notes.txt` is extra:
 
@@ -42,25 +47,41 @@ stderr when `iris.csv` is missing and `notes.txt` is extra:
 | `edited` | a managed path treated as locally changed; a metadata change is ignored when the file already holds the wanted bytes |
 | `untracked` | a target exists without a state record |
 | `outdated` | an unchanged managed file needs a new pin or writable placement |
-| `edited_elsewhere` | a shared hardlink was marked changed and its bytes differ |
+| `damaged` | a placed copy or reflink holds other bytes though its size and modification time are unchanged, which only hashing every placed file finds |
+| `blocked` | an entry stands in a file's way: a link, a special file or a folder where the file belongs, or a file or link where a folder on its way belongs |
+| `edited_elsewhere` | a hardlink to the cache's copy holds other bytes, because an edit through a link, here or in another project, changed that shared copy |
 | `extra` | a scanned path is outside known targets |
 | `not_unpacked` | an archive's member record is unavailable here |
 
 files modified too close to the state write are hashed because a coarse filesystem clock can hide an edit. that check can detect changed bytes even when the saved size and modification time still match.
 
-a visibly changed hardlink appears as edited, with the path followed by `· changed through a hardlink other projects may share`. sync preserves it with reason `shared`; [local changes](sync.md#local-changes) covers restoration and the narrower `edited_elsewhere` repair case.
+files placed as hardlinks are the cache's own copy of their bytes, which every project using that file shares. an edit made in place through any of those links, after making the read-only file writable, changes that shared copy, so status reports the file as damaged rather than as your edit, and a plain `fetchloom sync` puts the pinned file back:
+
+```text
+    Damaged data/iris/iris.csv · linked to the cache's copy, which was changed
+```
+
+this holds while the file is still the cache's copy, or the very copy the cache found changed, even after another project's sync gave the cache a new one. a file saved anew, as most editors save, is your own file and stays an edit. a changed hardlink whose shared copy the cache no longer knows appears as edited, followed by `· changed through a hardlink other projects may share`; sync keeps it with reason `shared`, as [local changes](sync.md#local-changes) describes.
+
+an entry in a file's way is listed once as blocked, rather than each file behind it as missing, with what it is:
+
+```text
+    Blocked data/iris · a file is where a folder belongs
+```
+
+a plain `fetchloom sync` leaves it and warns. `fetchloom sync --force` removes it, a link itself and never what it points to, then places the files; a folder that holds anything stays even then, since its files may be your work. a file fetchloom placed that no dataset needs now, which sync removes anyway, blocks nothing: it is listed as extra, and the files behind it as missing.
 
 human output shows at most 20 paths per file category. unlocked or removed datasets and not-unpacked archives are not truncated. JSON includes every difference. without an archive record, files placed from it can also appear as extra.
 
 ## exit codes
 
-0 means status completed, even when it found differences. scripts must inspect all nine arrays. invalid usage exits 2; local and project errors use 50. see [exit codes](../reference/exit-codes.md) for all failure kinds.
+0 means status completed, even when it found differences. scripts must inspect all eleven arrays. invalid usage exits 2; local and project errors use 50. see [exit codes](../reference/exit-codes.md) for all failure kinds.
 
 ## common mistakes
 
 | symptom | cause | fix |
 |---|---|---|
 | exit 0 despite missing files | differences are results, not command failures | inspect arrays in JSON |
-| a file shows as edited that you did not touch | another project edited the hardlink you share | `sync --force` puts the original back; use `copy = true` on datasets you edit |
+| a file shows as damaged that you did not touch | an edit through another project's link changed the cache's copy you share | run `fetchloom sync`; use `copy = true` on datasets you edit |
 | fewer paths appear in the terminal | human categories are limited to 20 paths | use `--json` |
 | an unchanged file is outdated after `copy = true` | it still needs writable placement | run `fetchloom sync` |

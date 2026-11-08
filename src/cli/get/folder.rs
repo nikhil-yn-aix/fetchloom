@@ -157,6 +157,9 @@ pub(super) fn put_all(
             Method::Copy => &context.work.copies,
         };
         Work::add(counter, 1);
+        if context.work.cached_before(&targets[*index].sha256) {
+            Work::add(&context.work.placed_from_cache, 1);
+        }
         outcomes[*index] = if before.is_some() {
             Outcome::Replaced(method)
         } else {
