@@ -7,7 +7,7 @@ this page is for a cluster or a shared server: a small home folder, a large scra
 fetchloom keeps one copy of each file in its cache and links it into each project. a link only works when the project's data folder and the cache are on the same drive. on most clusters, home and scratch are different drives. a project in home with its cache on scratch still works, but every project gets its own full copy of the files, in home:
 
 ```text
-warning: the cache is on another drive, so files were copied
+warning: the cache is on another drive than the project, so files were copied. to link files instead, put both on one drive: move the project to the cache's drive, or set FETCHLOOM_CACHE to a folder on the drive of the project. see https://nikhil-yn-aix.github.io/fetchloom/user/hpc.html
 ```
 
 pick one of these:
@@ -51,6 +51,18 @@ python train.py --data "$(fetchloom --offline path iris)"
 ## the cache on a shared disk
 
 the cache uses file locks, so `cache gc` never deletes a file another fetchloom is about to use. on NFS, the locks work between machines. on lustre, they work between machines only when the disk is mounted with the `flock` option; with `localflock` each machine sees only its own locks, so run `fetchloom cache gc` only when no job is using the cache. if your cluster mounts it with `noflock`, fetchloom cannot lock the cache and says so; ask your admins, or keep the cache on a disk that allows locks.
+
+## one cache for a whole lab
+
+each person's cache is theirs alone: a cache folder fetchloom makes is readable by its owner only. a cache several accounts write is safe only among people who trust each other, since anyone who can write it can change what every project reads. to share one, make its folder first, owned by the lab's group, with the group allowed to write and new files keeping the group:
+
+```sh
+mkdir -p /scratch/lab/fetchloom-cache
+chgrp mylab /scratch/lab/fetchloom-cache
+chmod 2770 /scratch/lab/fetchloom-cache
+```
+
+then each member runs `umask 002`, so the files and folders they add stay writable for the group, and sets `FETCHLOOM_CACHE=/scratch/lab/fetchloom-cache`. fetchloom keeps a folder's permissions once it exists. linux usually refuses a hardlink to a file someone else owns, so fetchloom places files another member downloaded as reflinks or copies. [concepts](concepts.md#cache) has the rules for sharing a cache.
 
 ## no internet on compute nodes
 

@@ -196,6 +196,39 @@ impl Cache {
         })
     }
 
+    /// the folder an unfinished download of a link whose key is `key` sits in: one of 16 under
+    /// `partial/`, by the key's first character, so downloads running at once do not all wait
+    /// on one folder.
+    pub(super) fn partial_folder(&self, key: &str) -> PathBuf {
+        self.root
+            .join("partial")
+            .join(key.get(..1).unwrap_or_default())
+    }
+
+    /// the folders unfinished downloads sit in: the shards under `partial/`, and `partial/`
+    /// itself, so gc frees whatever lies there too. a link in place of any of them is never
+    /// entered, so nothing outside the cache is counted or swept.
+    pub(super) fn partial_folders(&self) -> Vec<PathBuf> {
+        let folder = self.root.join("partial");
+        if !fs::symlink_metadata(&folder).is_ok_and(|found| found.is_dir()) {
+            return Vec::new();
+        }
+        let mut folders = vec![folder.clone()];
+        if let Ok(entries) = fs::read_dir(&folder) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let shard = name.len() == 1
+                    && name
+                        .to_str()
+                        .is_some_and(|name| name.chars().all(|c| c.is_ascii_hexdigit()));
+                if shard && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    folders.push(entry.path());
+                }
+            }
+        }
+        folders
+    }
+
     /// this cache, with every removal recorded instead of made, so gc can say what it would free.
     pub(crate) fn pretending(&self) -> Cache {
         Cache {
@@ -218,16 +251,16 @@ impl Cache {
         self.root.join("objects").join(&hex[..2]).join(&hex[2..])
     }
 
-    /// the object's path, when the cache holds it. a known size must match, and writable or
-    /// marked objects must still hash to their names.
+    /// the object's path, when the cache holds it. a known size must match, and writable,
+    /// marked or retimed objects must still hash to their names.
     pub(crate) fn find(&self, digest: &Sha256, size: Option<u64>) -> Option<PathBuf> {
         let path = self.object_path(digest);
         let metadata = fs::symlink_metadata(&path).ok()?;
         if !is_plain(&metadata) || size.is_some_and(|size| metadata.len() != size) {
             return None;
         }
-        if changed::doubted(&metadata, self.changed_at(digest).ok()?)
-            && hash_object(&path).ok()? != *digest
+        if changed::doubted(&path, &metadata, self.changed_at(digest).ok()?)
+            && !changed::vouch(&path, &metadata, digest).ok()?
         {
             return None;
         }
@@ -1309,6 +1342,7 @@ pub(crate) mod tests {
             );
             let metadata = fs::metadata(&object).unwrap();
             assert!(!changed::doubted(
+                &object,
                 &metadata,
                 cache.changed_at(&stored.digest).unwrap()
             ));

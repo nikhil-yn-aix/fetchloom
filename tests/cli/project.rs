@@ -99,7 +99,7 @@ fn an_offline_add_of_a_new_link_says_it_must_be_fetched_once() -> Result {
     assert_eq!(output.status.code(), Some(20));
     let stderr = text(&output.stderr)?;
     assert!(
-        stderr.contains("a new link must be downloaded once to learn its fingerprint"),
+        stderr.contains("a new link must be downloaded once to learn its SHA-256"),
         "{stderr}"
     );
     assert_eq!(server.requests().len(), 0, "offline sends nothing");
@@ -456,7 +456,7 @@ fn changed_bytes_from_a_source_that_states_md5_get_the_same_fix() -> Result {
     assert_eq!(output.status.code(), Some(30));
     let stderr = text(&output.stderr)?;
     assert!(
-        stderr.contains("is not the file that was locked"),
+        stderr.contains("is not the file data.lock records"),
         "{stderr}"
     );
     assert!(stderr.contains("fetchloom lock --upgrade iris"), "{stderr}");
@@ -864,7 +864,10 @@ fn a_changed_object_fails_verify_and_waits_for_replacement() -> Result {
     assert_eq!(verify.status.code(), Some(30));
     let stderr = text(&verify.stderr)?;
     assert!(
-        stderr.contains("changed and was marked for replacement"),
+        stderr.contains(&format!(
+            "warning: {} has changed, so fetchloom downloads it again the next time it is needed",
+            object.display()
+        )),
         "{stderr}"
     );
     assert_eq!(fs::read(&object)?, b"damaged on disk");
@@ -1709,6 +1712,70 @@ fn a_refused_name_says_why_and_suggests_one_that_works() -> Result {
     Ok(())
 }
 
+/// a project fetchloom cannot lock is named as the project, not by the files fetchloom keeps
+/// inside `.fetchloom` to lock it, and the help names the one file to delete when nothing else
+/// holds it. a file far larger than any fetchloom writes there stands in for a damaged one.
+#[test]
+fn a_project_that_cannot_be_locked_is_named_plainly() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let owner = sandbox.work().join(".fetchloom").join("owner");
+    fs::write(&owner, vec![b' '; 1 << 20])?;
+    delete(&sandbox.work().join("data/iris/iris.csv"))?;
+    let output = sandbox.run(&["sync"])?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(50), "{stderr}");
+    assert!(
+        stderr.starts_with("error: could not lock the project: "),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "help: if no other fetchloom is working in this project, delete {}, then run `fetchloom sync` again",
+            owner.display()
+        )),
+        "{stderr}"
+    );
+    for internal in ["claim", "owner record"] {
+        assert!(!stderr.contains(internal), "{internal}: {stderr}");
+    }
+    Ok(())
+}
+
+/// a sync that cannot save its list of placed files names that file and what it holds, with no
+/// internal name for it. a folder this test cannot write stands in for a full disk.
+#[cfg(unix)]
+#[test]
+fn a_sync_that_cannot_save_what_it_placed_names_the_file() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    delete(&sandbox.work().join("data/iris/iris.csv"))?;
+    let own = sandbox.work().join(".fetchloom");
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o555))?;
+    // a user who may write anywhere, such as root, cannot show this
+    if fs::write(own.join("probe"), b"").is_ok() {
+        fs::remove_file(own.join("probe"))?;
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o755))?;
+        return Ok(());
+    }
+    let output = sandbox.run(&["sync"]);
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o755))?;
+    let output = output?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(50), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "error: could not save the list of placed files in {}: permission was denied",
+            own.join("state").display()
+        )),
+        "{stderr}"
+    );
+    Ok(())
+}
+
 /// the owner record only tells a waiting command who holds the project, so a sync that cannot
 /// write it, as on a full disk, still runs under the project lock. so does one that cannot write
 /// the state when all it would record is that files hashed as unchanged, as a filesystem that
@@ -1996,14 +2063,15 @@ impl Background {
 /// the sizes of the partial downloads in `cache`.
 #[cfg(unix)]
 fn partial_bytes(cache: &std::path::Path) -> u64 {
-    fs::read_dir(cache.join("partial")).map_or(0, |entries| {
-        entries
-            .flatten()
-            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
-            .filter_map(|entry| entry.metadata().ok())
-            .map(|metadata| metadata.len())
-            .sum()
-    })
+    crate::support::partial_files(cache)
+        .iter()
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "part")
+        })
+        .filter_map(|path| fs::metadata(path).ok())
+        .map(|metadata| metadata.len())
+        .sum()
 }
 
 /// an add cut off while it downloads, as by a second ctrl-c, a closed terminal or a killed job,
@@ -2357,5 +2425,96 @@ fn a_first_add_cancelled_at_a_terminal_leaves_nothing() -> Result {
     assert_eq!(code, Some(1), "{screen}");
     assert_eq!(listed(&home)?, Vec::<String>::new(), "{screen}");
     assert_eq!(server.requests().len(), 0, "{screen}");
+    Ok(())
+}
+
+/// a cancel the person chose is no error: q at the list of search results, ctrl-c there, and no
+/// or ctrl-c at the question about starting a project in the home folder each say what was
+/// cancelled and that nothing changed on a line of their own, never `error:`. the exit codes
+/// stay those scripts know: 2 for q, 1 for no, 130 for ctrl-c.
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+fn a_cancel_at_a_question_is_no_error() -> Result {
+    let sandbox = Sandbox::new()?;
+    let mut catalogs = Vec::new();
+    let mut command = sandbox.command(&["add", "iris"]);
+    for (variable, body) in SEARCHED {
+        let catalog = Server::start(
+            "/",
+            vec![
+                reply("200 OK", &[("Content-Type", "application/json")], body),
+                reply("200 OK", &[("Content-Type", "application/json")], body),
+            ],
+        )?;
+        command.env(variable, &catalog.url);
+        catalogs.push(catalog);
+    }
+    for (keys, code) in [("q", 2), ("\u{3}", 130)] {
+        // -isig lets ctrl-c reach the list as the key it reads, whenever it is typed
+        let Some((exit, screen)) =
+            crate::support::typed(&sandbox.work(), &command, "-isig", "which one?", keys)?
+        else {
+            return Ok(());
+        };
+        assert!(screen.contains("which one?"), "{screen}");
+        assert_eq!(exit, Some(code), "{keys:?}: {screen}");
+        assert!(
+            screen.contains("  Cancelled the choice of a dataset, so nothing changed\n"),
+            "{keys:?}: {screen}"
+        );
+        assert!(!screen.contains("error:"), "{keys:?}: {screen}");
+        assert_eq!(listed(&sandbox.work())?, Vec::<String>::new(), "{screen}");
+    }
+    let home = sandbox.folder("home")?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let asked = sandbox.command(&["add", &server.url]);
+    for (keys, code) in [("n", 1), ("\u{3}", 130)] {
+        let Some((exit, screen)) = crate::support::typed(
+            &home,
+            &asked,
+            "-isig",
+            "start the project there anyway?",
+            keys,
+        )?
+        else {
+            return Ok(());
+        };
+        assert!(screen.contains("your home folder"), "{screen}");
+        assert_eq!(exit, Some(code), "{keys:?}: {screen}");
+        assert!(
+            screen.contains(&format!(
+                "  Cancelled starting a project in {}, so nothing changed\n",
+                home.display()
+            )),
+            "{keys:?}: {screen}"
+        );
+        assert!(!screen.contains("error:"), "{keys:?}: {screen}");
+        assert_eq!(listed(&home)?, Vec::<String>::new(), "{screen}");
+    }
+    assert_eq!(server.requests().len(), 0);
+    Ok(())
+}
+
+/// `path -v` tells where the bytes really are, in one plain line: a placed file is a link to its
+/// file in the cache folder, or a copy of it, and `fetchloom cache` shows that folder. without
+/// `-v` the answer stays alone.
+#[test]
+fn verbose_path_says_where_the_bytes_are() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let line = "a placed file is a link to its file in the cache folder, or a copy of it; `fetchloom cache` shows the cache";
+    let plain = sandbox.run(&["path", "iris"])?;
+    assert_eq!(plain.status.code(), Some(0), "{}", text(&plain.stderr)?);
+    assert!(!text(&plain.stderr)?.contains(line));
+    for target in ["iris", "iris/iris.csv"] {
+        let verbose = sandbox.run(&["-v", "path", target])?;
+        let stderr = text(&verbose.stderr)?;
+        assert_eq!(verbose.status.code(), Some(0), "{stderr}");
+        assert!(
+            stderr.lines().any(|told| told.trim() == line),
+            "{target}: {stderr}"
+        );
+    }
     Ok(())
 }

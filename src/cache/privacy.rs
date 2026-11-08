@@ -1,9 +1,8 @@
 use super::tests::cache;
 use super::*;
 
-const SECRET: &str = "wave1-record-secret";
-const URL: &str =
-    "https://example.org/data?token=wave1-record-secret#access_token=wave1-record-secret";
+const SECRET: &str = "record-secret";
+const URL: &str = "https://example.org/data?token=record-secret#access_token=record-secret";
 
 fn record() -> UrlRecord {
     UrlRecord {
@@ -37,10 +36,10 @@ fn checkpoint(cache: &Cache) -> partial::Partial {
 }
 
 fn checkpoint_path(cache: &Cache, url: &str, extension: &str) -> PathBuf {
-    cache.root.join("partial").join(format!(
-        "{}.{extension}",
-        digest::sha256(url.as_bytes()).hex()
-    ))
+    let key = digest::sha256(url.as_bytes()).hex();
+    cache
+        .partial_folder(&key)
+        .join(format!("{key}.{extension}"))
 }
 
 #[test]

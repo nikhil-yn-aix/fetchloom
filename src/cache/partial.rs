@@ -78,8 +78,14 @@ impl Cache {
     /// claims the unfinished download of `url` for this process, unless another process has it.
     pub(crate) fn claim(&self, url: &str) -> io::Result<Claim> {
         let key = digest::sha256(url.as_bytes()).hex();
-        let partial = self.root.join("partial");
-        real_folder(&partial, FolderUse::Cache).map_err(|err| self.explained(&self.root, err))?;
+        let partial = self.partial_folder(&key);
+        // the shard is checked as a real folder, and so is the folder it is made in, so a link
+        // in place of either never takes a download out of the cache
+        for folder in [self.root.join("partial"), partial.clone()] {
+            // a folder that cannot be made is refused by the one it would be made in
+            let within = folder.parent().unwrap_or(&self.root);
+            real_folder(&folder, FolderUse::Cache).map_err(|err| self.explained(within, err))?;
+        }
         // the lock gets its own file because windows locks are mandatory: a locked download
         // could not be read through the object it turns into
         let path = partial.join(format!("{key}.lock"));
@@ -314,6 +320,23 @@ pub(crate) fn open_unfollowed(path: &Path, create: bool) -> io::Result<File> {
 /// shares the no-follow checks so reading an object never needs write access to its bytes.
 pub(crate) fn read_unfollowed(path: &Path) -> io::Result<File> {
     open_plain(path, OpenOptions::new().read(true))
+}
+
+/// opens an object to hash it and then date it again: to read, and on windows also to set its
+/// times, which a read-only file allows. unix lets the owner set times through any handle.
+pub(crate) fn open_to_redate(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        open_plain(
+            path,
+            OpenOptions::new().access_mode(GENERIC_READ | FILE_WRITE_ATTRIBUTES),
+        )
+    }
+    #[cfg(not(windows))]
+    read_unfollowed(path)
 }
 
 fn open_plain(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
@@ -609,6 +632,10 @@ impl PartialWriter {
         let metadata = file.metadata()?;
         if metadata.len() != prefix {
             file.set_len(prefix)?;
+        }
+        // dated while the handle may still set times, before the flag and the flush
+        if let Err(err) = super::object::date_by_birth(&file) {
+            tracing::debug!(%err, "could not date a download by its birth");
         }
         // sealed through the handle that wrote it: by name, a link swapped in since would be
         // sealed in its place

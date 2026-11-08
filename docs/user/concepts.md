@@ -1,18 +1,18 @@
 # concepts
 
-fetchloom turns a dataset shopping list into pinned files that projects can reuse from one cache.
+fetchloom turns the list of datasets in `data.toml` into pinned files that projects can reuse from one cache. to pin a dataset is to record its exact files and their SHA-256 in `data.lock`.
 
 ```sh
 fetchloom add zenodo:3608990
 fetchloom sync
 ```
 
-| part | analogy | purpose |
-|---|---|---|
-| `data.toml` | shopping list | name the datasets and selection rules you want |
-| `data.lock` | receipt | record the exact files, sizes and fingerprints |
-| shared cache | pantry | keep bytes for reuse across projects |
-| `sync` | restocking | fill `data/` from the receipt |
+| part | purpose |
+|---|---|
+| `data.toml` | name the datasets and selection rules you want |
+| `data.lock` | record the exact files, their sizes and SHA-256 |
+| the cache folder | keep each file once, for reuse across projects |
+| `sync` | fill `data/` from `data.lock` |
 
 ## manifest and lock
 
@@ -20,7 +20,7 @@ fetchloom sync
 
 `data.lock` records selected source files by SHA-256 and size, plus stated MD5 when available. source metadata and resolved versions make the origin inspectable. archive extraction adds a hash of the unpacked file tree.
 
-downloads must match their locked size and hashes. cached objects are not rehashed on every use. file metadata and saved state avoid unnecessary reads; [cache verify](commands/cache.md#verify) checks cached bytes explicitly.
+downloads must match their locked size and hashes. cached objects are not rehashed on every use: sealing dates each object by its birth, and one whose time has moved since, as an edit through a placed hardlink moves it, is hashed before it is used. file metadata and saved state avoid unnecessary reads; [cache verify](commands/cache.md#verify) checks cached bytes explicitly.
 
 source checksum support covers MD5 and SHA-256. a known SHA-256 and size can allow a file to be locked without downloading it. hashes pin bytes after resolution; a source reference is not always immutable. see [lock rules](reference/data-lock.md#the-spec-hash).
 
@@ -91,7 +91,7 @@ fetchloom --offline path iris
 
 offline mode prevents fetchloom from making HTTP or DNS requests. a locked project can use unchanged placed files, cached objects and unpack records.
 
-search and entries needing resolution fail offline, even when you already know a source id or plain URL. repository listings are not cached for offline resolution. offline `get` of a direct URL needs its URL record and cached bytes. an unpinned new link reports "offline, and a new link must be downloaded once to learn its fingerprint". the help names the flag or environment setting to change, followed by "to pin it. `fetchloom get <link> --offline` reuses a file fetched before".
+search and entries needing resolution fail offline, even when you already know a source id or plain URL. repository listings are not cached for offline resolution. offline `get` of a direct URL needs its URL record and cached bytes. an unpinned new link reports "offline, and a new link must be downloaded once to learn its SHA-256". the help names the flag or environment setting to change, followed by "to pin it. `fetchloom get <link> --offline` reuses a file fetched before".
 
 prepare the project online before disconnecting and keep its manifest and lock unchanged. `FETCHLOOM_OFFLINE=1` also enables offline mode. to reconnect, remove `--offline` and unset that variable if it is `1`.
 
@@ -124,4 +124,4 @@ unknown sizes are checked per file, with at most one such question per batch. of
 
 ## interruptions
 
-at a download question, a sign-in prompt or the dataset picker, ctrl-c cancels the question and stops with exit 130, and the terminal shows what you type again. during other work, the first ctrl-c requests a stop, prints `Stopping` with a reminder that a second ctrl-c quits at once, and preserves resumable bytes before exiting 130. cache scans check between entries, and verification checks between hash reads. a second ctrl-c clears the progress bars and exits immediately with code 130. once a command's changes are in place, as when `add`, `sync`, `lock` or `remove` prints its last lines, a ctrl-c no longer stops it, and it exits 0.
+at a download question, a sign-in prompt or the dataset picker, ctrl-c cancels the question and stops with exit 130, and the terminal shows what you type again. a cancel you choose is not an error: fetchloom prints one `Cancelled` line saying what was cancelled, such as `Cancelled the download of huge.bin (2.0 GiB)`, instead of `error:`. during other work, the first ctrl-c requests a stop, prints `Stopping` with a reminder that a second ctrl-c quits at once, and preserves resumable bytes before exiting 130. cache scans check between entries, and verification checks between hash reads. a second ctrl-c clears the progress bars and exits immediately with code 130. once a command's changes are in place, as when `add`, `sync`, `lock` or `remove` prints its last lines, a ctrl-c no longer stops it, and it exits 0.

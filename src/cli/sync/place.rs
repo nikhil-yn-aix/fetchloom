@@ -43,6 +43,8 @@ pub(crate) struct Placement {
     /// which an edit through a link changed, here or in another project, and files `--verify`
     /// found changed under an unchanged size and time.
     pub(crate) restored: Vec<String>,
+    /// files `--force` replaced that sync would otherwise keep, with the reason it would have.
+    pub(crate) overwritten: Vec<Kept>,
     /// those of `restored` that were copies or reflinks, which only `--verify` finds changed.
     #[serde(skip)]
     pub(crate) repaired: HashSet<String>,
@@ -173,6 +175,8 @@ enum Action {
     /// changed since the scan stays, and keeps the file out as blocked.
     Freed(Blocker),
     Replace,
+    /// `--force` replaces a file sync would otherwise keep for this reason, and names it.
+    Overwrite(Reason),
     Adopt(Look),
     /// a hardlink a mark put in doubt that still holds the locked bytes: kept, with the time
     /// the scan began and how it looks by name now.
@@ -302,7 +306,11 @@ impl<'a> Placing<'a> {
             .filter(|(_, action)| {
                 matches!(
                     action,
-                    Action::Place | Action::Replace | Action::Unblock(_) | Action::Freed(_)
+                    Action::Place
+                        | Action::Replace
+                        | Action::Overwrite(_)
+                        | Action::Unblock(_)
+                        | Action::Freed(_)
                 )
             })
             .map(|(target, _)| target)
@@ -348,7 +356,12 @@ impl<'a> Placing<'a> {
                     blocker: Some(blocker.clone()),
                     ..Kept::new(target.path.clone(), Reason::Blocked)
                 }),
-                Action::Replace | Action::Unblock(_) => {
+                Action::Replace | Action::Overwrite(_) | Action::Unblock(_) => {
+                    if let Action::Overwrite(reason) = action {
+                        placement
+                            .overwritten
+                            .push(Kept::new(target.path.clone(), *reason));
+                    }
                     restore(&self.survey, &target.path, placement);
                     placement.replaced += 1;
                     preview.changes.replace.push(target.path.clone());
@@ -573,10 +586,13 @@ pub(crate) fn untouched(
         || !survey.damaged.is_empty()
         || !survey.vouched.is_empty()
         || survey.leftovers().next().is_some()
-        || state
-            .files
-            .iter()
-            .any(|(path, placed)| survey.disk.get(path) != Some(&placed.look))
+        || state.files.iter().any(|(path, placed)| {
+            survey.disk.get(path) != Some(&placed.look)
+                // a link made writable leaves the cache's copy open to edits until sealed again
+                || (placed.method == Method::Hardlink
+                    && !placed.writable
+                    && survey.writable.contains(path))
+        })
     {
         return Ok(None);
     }
@@ -720,7 +736,7 @@ fn settle<'t, 'a>(
                 adopted = true;
             }
             Action::Leave(reason) => placement.kept.push(Kept::new(target.path.clone(), reason)),
-            Action::Replace => {
+            Action::Replace | Action::Overwrite(_) => {
                 let destination = project.root.join(&target.path);
                 match now(&destination) {
                     Some(look) if survey.disk.get(&target.path) != Some(&look) => {
@@ -739,6 +755,11 @@ fn settle<'t, 'a>(
                             .map_err(|err| local(&destination, &err))?;
                     }
                     None => {}
+                }
+                if let Action::Overwrite(reason) = action {
+                    placement
+                        .overwritten
+                        .push(Kept::new(target.path.clone(), reason));
                 }
                 restore(survey, &target.path, placement);
                 placement.replaced += 1;
@@ -834,7 +855,7 @@ fn decide(
             Ok(Action::Replace)
         }
         Some(placed) if survey.vouched.contains(path) => {
-            let fits = !target.copy || placed.writable;
+            let fits = fits(target, placed, survey);
             Ok(if placed.sha256 == target.sha256 && fits {
                 Action::Vouch(*look)
             } else {
@@ -842,7 +863,7 @@ fn decide(
             })
         }
         Some(placed) if placed.look == *look && !survey.edited.contains(path) => {
-            let fits = !target.copy || placed.writable;
+            let fits = fits(target, placed, survey);
             Ok(if placed.sha256 == target.sha256 && fits {
                 Action::Keep
             } else {
@@ -856,21 +877,29 @@ fn decide(
                 Action::Replace
             })
         }
-        Some(placed) => Ok(if force {
-            Action::Replace
-        } else if placed.method == Method::Hardlink && place::has_other_names(destination) {
-            Action::Leave(Reason::Shared)
-        } else {
-            Action::Leave(Reason::Changed)
-        }),
+        Some(placed) => {
+            let reason = if placed.method == Method::Hardlink && place::has_other_names(destination)
+            {
+                Reason::Shared
+            } else {
+                Reason::Changed
+            };
+            Ok(if force {
+                Action::Overwrite(reason)
+            } else {
+                Action::Leave(reason)
+            })
+        }
         None => {
             let same = look.size == target.size
                 && Sha256::of_file(destination).map_err(|err| local(destination, &err))?
                     == target.sha256;
             Ok(if same && (!target.copy || now_writable(destination)) {
                 Action::Adopt(*look)
-            } else if same || force {
+            } else if same {
                 Action::Replace
+            } else if force {
+                Action::Overwrite(Reason::Foreign)
             } else {
                 Action::Leave(Reason::Foreign)
             })
@@ -1018,6 +1047,17 @@ pub(crate) fn now_writable(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.permissions().readonly())
 }
 
+/// whether a file placed as `placed` has the mode its dataset asks for: writable for `copy =
+/// true`, and otherwise no link to the cache's copy someone made writable, which leaves the copy
+/// every project shares open to an edit.
+pub(crate) fn fits(target: &Target, placed: &Placed, survey: &Survey) -> bool {
+    if target.copy {
+        placed.writable
+    } else {
+        placed.method != Method::Hardlink || !survey.writable.contains(&target.path)
+    }
+}
+
 pub(super) fn local(path: &Path, err: &std::io::Error) -> Error {
     Error::io(format_args!("could not place {}", path.display()), err)
 }
@@ -1027,12 +1067,12 @@ pub(crate) fn doubtful(doubt: &Doubt) -> Error {
     let object = doubt.object.display();
     if doubt.changed {
         Error::io(
-            format_args!("could not mark {object}, a cached file whose bytes changed"),
+            format_args!("could not note that {object}, a file in the cache, changed"),
             &doubt.error,
         )
     } else {
         Error::io(
-            format_args!("could not check and seal {object} for placement"),
+            format_args!("could not check {object}, a file in the cache, before placing it"),
             &doubt.error,
         )
     }
@@ -1043,6 +1083,47 @@ mod tests {
     use super::*;
     use crate::output::{Level, Style};
     use crate::project::state::State;
+
+    /// a project's data folder cannot leave the project, so a sync whose cache is on another
+    /// drive tells the person to move the project, while other reasons name the data folder.
+    #[test]
+    fn a_copy_warning_names_the_project_when_the_cache_is_on_another_drive() {
+        assert!(
+            tell::copy_warning(crate::place::Unlinked::OtherDrive, "data").starts_with(
+                "the cache is on another drive than the project, so files were copied. "
+            )
+        );
+        assert_eq!(
+            tell::copy_warning(crate::place::Unlinked::NoLinks, "data"),
+            "the drive holding data cannot link files, so files were copied"
+        );
+    }
+
+    /// a cached file that cannot be checked or noted as changed is named as a file in the cache,
+    /// without the words fetchloom uses inside for those steps.
+    #[test]
+    fn a_cached_file_that_cannot_be_checked_is_named_plainly() {
+        let object = Path::new("cache").join("objects").join("ab").join("cdef");
+        let doubt = |changed| Doubt {
+            object: object.clone(),
+            changed,
+            error: std::io::Error::other("the disk is full"),
+        };
+        assert_eq!(
+            doubtful(&doubt(true)).message,
+            format!(
+                "could not note that {}, a file in the cache, changed: the disk is full",
+                object.display()
+            )
+        );
+        assert_eq!(
+            doubtful(&doubt(false)).message,
+            format!(
+                "could not check {}, a file in the cache, before placing it: the disk is full",
+                object.display()
+            )
+        );
+    }
 
     fn surveyed(project: &Project) -> Survey {
         Survey::read(project, "data", crate::threads::Threads::default())

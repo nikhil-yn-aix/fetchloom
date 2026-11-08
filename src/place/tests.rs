@@ -53,15 +53,17 @@ fn copy_advice_on_drives_without_links_names_the_place() {
     );
 }
 
+/// on a cluster the cache stays on scratch while a project may stay in home, so the advice
+/// offers both ways to one drive, and the page that helps choose.
 #[test]
-fn a_cache_on_another_drive_explains_the_copy() {
+fn a_cache_on_another_drive_explains_the_copy_and_both_ways_to_links() {
     assert_eq!(
-        Unlinked::OtherDrive.copied_because("data", "files were"),
-        "the cache is on another drive, so files were copied. set FETCHLOOM_CACHE to a folder on this drive to let fetchloom try links"
+        Unlinked::OtherDrive.copied_because("the project", "files were"),
+        "the cache is on another drive than the project, so files were copied. to link files instead, put both on one drive: move the project to the cache's drive, or set FETCHLOOM_CACHE to a folder on the drive of the project. see https://nikhil-yn-aix.github.io/fetchloom/user/hpc.html"
     );
     assert_eq!(
         Unlinked::OtherDrive.copied_because("iris", "the file was"),
-        "the cache is on another drive, so the file was copied. set FETCHLOOM_CACHE to a folder on this drive to let fetchloom try links"
+        "the cache is on another drive than iris, so the file was copied. to link files instead, put both on one drive: move iris to the cache's drive, or set FETCHLOOM_CACHE to a folder on the drive of iris. see https://nikhil-yn-aix.github.io/fetchloom/user/hpc.html"
     );
 }
 
@@ -1461,4 +1463,55 @@ fn aliases_above_the_selected_root_keep_their_filesystem_meaning() {
         fs::read_to_string(real.join("data/file")).unwrap(),
         CONTENTS
     );
+}
+
+/// what placing returns for each new name is what that name holds, though a hardlink takes it
+/// from the object rather than opening the name.
+#[test]
+fn placing_records_what_each_new_name_holds() {
+    for first in [Method::Hardlink, Method::Copy] {
+        let (folder, object) = cache(true);
+        let root = folder.path().join("data");
+        let destinations: Vec<PathBuf> = ["a/one.csv", "b/two.csv", "b/three.csv"]
+            .iter()
+            .map(|path| root.join(path))
+            .collect();
+        let mut placer = Placer::starting_at(root.clone(), first, None);
+        placer.check_folders(&destinations[0], true).unwrap();
+        placer.check_folders(&destinations[1], true).unwrap();
+        let results = placer.place_all(
+            destinations.len(),
+            |index| Order {
+                object: object.clone(),
+                destination: destinations[index].clone(),
+                writable: false,
+            },
+            |metadata| (metadata.len(), metadata.modified().unwrap()),
+        );
+        for (destination, result) in destinations.iter().zip(results) {
+            let (_, (size, modified)) = result.unwrap();
+            let actual = fs::symlink_metadata(destination).unwrap();
+            assert_eq!(size, actual.len(), "{first:?}");
+            assert_eq!(modified, actual.modified().unwrap(), "{first:?}");
+            assert_eq!(fs::read_to_string(destination).unwrap(), CONTENTS);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hardlink_still_refuses_an_object_swapped_for_a_symlink() {
+    let (folder, object) = cache(true);
+    let outside = folder.path().join("outside");
+    fs::write(&outside, CONTENTS).unwrap();
+    fs::rename(&object, folder.path().join("original")).unwrap();
+    std::os::unix::fs::symlink(&outside, &object).unwrap();
+    let root = folder.path().join("data");
+    let destination = root.join("placed.csv");
+    let mut placer = Placer::starting_at(root, Method::Hardlink, None);
+
+    let error = placer.place(&object, &destination, false).unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(fs::symlink_metadata(&destination).is_err());
 }

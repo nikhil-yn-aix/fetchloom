@@ -19,7 +19,7 @@ words may be quoted or separate arguments. empty or whitespace-only words are a 
 
 | option | meaning |
 |---|---|
-| `--source <source>` | ask only this catalog: `hf`, `kaggle` or `zenodo`. repeat it or separate names with commas. any other name is a usage error |
+| `--source <source>` | search only this site: `hf`, `kaggle` or `zenodo`. repeat it or separate names with commas. any other name is a usage error |
 | `--limit <n>` | keep up to n matches from each site, 1 to 20. the default is 3 |
 
 [global options](README.md#global-options) apply.
@@ -43,7 +43,7 @@ fetchloom get "fashion mnist"
 
 a search must be the only argument, so quote a multi-word search. `get` takes several links, ids or DOIs, but no search words among them; extra bare words produce a usage error with a quote hint.
 
-with interactive stdin and stderr, an arrow-key picker asks which dataset you mean, in the same columns, and its last line says how to see more matches. up/down or j/k moves; enter selects the current row; 1-9 selects a numbered row. q or esc cancels with exit 2 and `usage`; ctrl-c exits 130. `--yes` approves downloads but never selects a dataset.
+with interactive stdin and stderr, an arrow-key picker asks which dataset you mean, in the same columns, and its last line says how to see more matches. up/down or j/k moves; enter selects the current row; 1-9 selects a numbered row. q or esc cancels with exit 2 and `usage`; ctrl-c exits 130. either way stderr shows `Cancelled the choice of a dataset, so nothing changed`, not an error. `--yes` approves downloads but never selects a dataset.
 
 without an interactive terminal, or with `--json`, fetchloom refuses to choose even a single match. it exits 10 with `reference.ambiguous`, lists candidates in error details and preserves them in `result.candidates`. rerun with the intended canonical reference. a successful `add` stores that reference in `data.toml`, not the search words.
 

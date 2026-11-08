@@ -4,7 +4,9 @@ use std::fs;
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::support::{Part, Result, Sandbox, Server, file, json, link_folder, reply, text};
+use crate::support::{
+    Part, Result, Sandbox, Server, file, json, link_folder, partial_files, reply, text,
+};
 
 const IRIS: &[u8] =
     b"sepal_length,sepal_width,petal_length,petal_width,species\n5.1,3.5,1.4,0.2,setosa\n";
@@ -236,11 +238,8 @@ fn part_reaches(sandbox: &Sandbox, size: u64, run: &mut Child) -> Result<u64> {
         std::thread::sleep(Duration::from_millis(20));
         // the size a folder listing shows lags behind a file another process still writes on
         // windows, so each file is asked directly
-        on_disk = fs::read_dir(sandbox.cache().join("partial"))
+        on_disk = partial_files(&sandbox.cache())
             .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
             .filter(|path| {
                 path.extension()
                     .is_some_and(|extension| extension == "part")
@@ -488,6 +487,39 @@ fn a_large_download_needs_a_yes_when_nobody_can_answer() -> Result {
     Ok(())
 }
 
+/// at a terminal, no or ctrl-c at the question about a large download is a cancel, not an
+/// error: one line says what was cancelled, and the exit codes stay 1 and 130.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_large_download_cancelled_at_its_question_is_no_error() -> Result {
+    let sandbox = Sandbox::new()?;
+    let huge = || reply("200 OK", &[("Content-Length", "2147483648")], b"");
+    let server = Server::start("/huge.bin", vec![huge(), huge()])?;
+    let command = sandbox.command(&["get", &server.url]);
+    for (keys, code) in [("n", 1), ("\u{3}", 130)] {
+        // -isig lets ctrl-c reach the question as the key it reads, whenever it is typed
+        let Some((exit, screen)) = crate::support::typed(
+            &sandbox.work(),
+            &command,
+            "-isig",
+            "download huge.bin (2.0 GiB)?",
+            keys,
+        )?
+        else {
+            return Ok(());
+        };
+        assert!(screen.contains("download huge.bin (2.0 GiB)?"), "{screen}");
+        assert_eq!(exit, Some(code), "{keys:?}: {screen}");
+        assert!(
+            screen.contains("  Cancelled the download of huge.bin (2.0 GiB)\n"),
+            "{keys:?}: {screen}"
+        );
+        assert!(!screen.contains("error:"), "{keys:?}: {screen}");
+        assert!(!sandbox.work().join("huge").exists(), "{screen}");
+    }
+    Ok(())
+}
+
 #[test]
 fn the_server_can_name_the_file() -> Result {
     let sandbox = Sandbox::new()?;
@@ -606,6 +638,20 @@ fn a_folder_named_through_a_link_gets_the_files_and_their_updates() -> Result {
     Ok(())
 }
 
+/// `-v` counts the files a run added to the cache as that, not by the name the cache gives them
+/// inside.
+#[test]
+fn verbose_counters_name_new_files_in_the_cache() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let output = sandbox.run(&["-v", "get", &server.url])?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains(" · 1 new file in the cache · "), "{stderr}");
+    assert!(!stderr.contains("new object"), "{stderr}");
+    Ok(())
+}
+
 #[test]
 fn get_reports_zero_byte_copies_in_a_synced_folder() -> Result {
     let sandbox = Sandbox::new()?;
@@ -617,7 +663,7 @@ fn get_reports_zero_byte_copies_in_a_synced_folder() -> Result {
     let stderr = text(&output.stderr)?;
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     if sandbox.links()?.reflink {
-        assert!(stderr.contains("linked from the cache"), "{stderr}");
+        assert!(stderr.contains("linked to the cache"), "{stderr}");
     } else {
         assert!(stderr.contains("copied, 0 B"), "{stderr}");
         assert!(stderr.contains("1 copy"), "{stderr}");
@@ -989,7 +1035,12 @@ fn several_links_take_no_search_words_and_one_sha256_takes_one_link() -> Result 
     fs::write(sandbox.work().join("empty.txt"), "# nothing yet\n\n")?;
     let empty = sandbox.run(&["get", "-i", "empty.txt"])?;
     assert_eq!(empty.status.code(), Some(2));
-    assert!(text(&empty.stderr)?.contains("empty.txt lists no links"));
+    let stderr = text(&empty.stderr)?;
+    assert!(stderr.contains("empty.txt lists no links"), "{stderr}");
+    assert!(
+        stderr.contains("help: put one link per line in it."),
+        "{stderr}"
+    );
     Ok(())
 }
 #[test]

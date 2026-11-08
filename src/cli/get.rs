@@ -104,8 +104,8 @@ impl Item {
                 kind: error.kind.name(),
                 message: error.message.clone(),
                 details: error.details.clone(),
-                help: error.help.clone(),
-                failures: error.failures.clone(),
+                help: error.help.as_deref().map(str::to_owned),
+                failures: error.failures.to_vec(),
             }),
         }
     }
@@ -214,8 +214,11 @@ async fn links(context: &Context, args: &Get) -> Result<Vec<String>, Error> {
         links.push(line.to_owned());
     }
     if links.len() == before {
-        return Err(Error::new(Kind::Usage, format!("{name} lists no links"))
-            .help("put one link a line in it. blank lines and lines starting with # are skipped"));
+        return Err(
+            Error::new(Kind::Usage, format!("{name} lists no links")).help(
+                "put one link per line in it. blank lines and lines starting with # are skipped",
+            ),
+        );
     }
     Ok(links)
 }
@@ -782,7 +785,7 @@ fn some_failed(links: &[String], failed: &[(usize, Error)]) -> Error {
             kind: failure.kind.name(),
             message: failure.message.clone(),
             details: failure.details.clone(),
-            help: failure.help.clone(),
+            help: failure.help.as_deref().map(str::to_owned),
         })
         .collect();
     for (index, failure) in failed.iter().take(fetch::NAMED) {
@@ -798,7 +801,7 @@ fn some_failed(links: &[String], failed: &[(usize, Error)]) -> Error {
     }
     error.help(shared_help.unwrap_or_else(|| {
         "fetched links stay in place and downloaded files stay in the cache. fix the errors above, then run the same command again"
-            .to_owned()
+            .into()
     }))
 }
 

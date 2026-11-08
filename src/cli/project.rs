@@ -294,9 +294,14 @@ fn start_here(context: &Context, root: &Path, home: Option<&Path>) -> Result<(),
         root.display()
     );
     let elsewhere = "make a folder for the project and go into it, such as with `mkdir my-project` and `cd my-project`, then run the command again";
+    let cancel = format!(
+        "starting a project in {}, so nothing changed",
+        root.display()
+    );
     match context
         .output
-        .ask_yes_no(&format!("{why}. start the project there anyway?"), false)?
+        .ask_yes_no(&format!("{why}. start the project there anyway?"), false)
+        .map_err(|error| error.cancelling(&cancel))?
     {
         Some(true) => Ok(()),
         Some(false) => Err(Error::new(
@@ -306,7 +311,8 @@ fn start_here(context: &Context, root: &Path, home: Option<&Path>) -> Result<(),
                 root.display()
             ),
         )
-        .help(elsewhere)),
+        .help(elsewhere)
+        .cancelled(cancel)),
         None => Err(Error::new(Kind::Unconfirmed, why).help(format!(
             "{elsewhere}, or add --yes to start the project there anyway"
         ))),
@@ -317,8 +323,11 @@ fn start_here(context: &Context, root: &Path, home: Option<&Path>) -> Result<(),
 /// the stop's own message does not. `restored` says whether the add left no change of its own
 /// in data.toml and data.lock, having made none or put back what it made.
 fn stopped(context: &Context, error: Error, restored: bool) -> Error {
-    // a stop asked once the add was in place changed nothing about it
-    if error.kind != Kind::Interrupted && context.stop.check_unfinished().is_ok() {
+    // a cancel the person chose says itself what it cancelled, and a stop asked once the add was
+    // in place changed nothing about it
+    if error.cancelled.is_some()
+        || (error.kind != Kind::Interrupted && context.stop.check_unfinished().is_ok())
+    {
         return error;
     }
     if restored {
@@ -1326,6 +1335,9 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<PathBuf,
         }
     };
     context.output.answer(&path.display().to_string());
+    context.output.detail(
+        "a placed file is a link to its file in the cache folder, or a copy of it; `fetchloom cache` shows the cache",
+    );
     Ok(path)
 }
 
@@ -1626,7 +1638,7 @@ pub(super) fn dry_run_done(output: &Output, nothing_to_do: Option<&str>) {
 fn register(work: &Loop<'_>) {
     if let Err(err) = work.cache.register(&work.project.root) {
         work.context.output.warn(&format!(
-            "could not register this project with {}: {err}. gc may not keep this project's files; check the cache folder's permissions and run the command again",
+            "could not add this project to the cache's list of projects in {}: {err}. `fetchloom cache gc` may then delete files this project needs; check the cache folder's permissions, then run the command again",
             work.cache.root().display()
         ));
     }
@@ -2275,7 +2287,7 @@ mod tests {
             .write(true)
             .open(&state_path)
             .unwrap()
-            .set_modified(stamp + Duration::from_secs(5))
+            .set_modified(stamp + Duration::from_secs(4))
             .unwrap();
         tokio::time::advance(Duration::from_millis(200)).await;
         std::future::poll_fn(|task| {
@@ -2296,11 +2308,12 @@ mod tests {
             .set_modified(stamp)
             .unwrap();
         project.write_state(&state).unwrap();
+        // whole even seconds apart, so a clock that keeps two second steps tells the writes apart
         std::fs::File::options()
             .write(true)
             .open(&state_path)
             .unwrap()
-            .set_modified(stamp + Duration::from_secs(6))
+            .set_modified(stamp + Duration::from_secs(8))
             .unwrap();
         tokio::time::advance(Duration::from_millis(200)).await;
         // a waiter that never sees the project ready fails here, saying what it saw, rather than

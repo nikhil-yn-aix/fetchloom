@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use crate::support::{Result, Sandbox, Server, file, text};
+use crate::support::{Result, Sandbox, Server, file, partial_files, text};
 
 const IRIS: &[u8] =
     b"sepal_length,sepal_width,petal_length,petal_width,species\n5.1,3.5,1.4,0.2,setosa\n";
@@ -26,10 +26,7 @@ fn a_download_sealed_but_never_published_is_fetched_again() -> Result {
     }
     let first = sandbox.run(&["--json", "get", &server.url])?;
     assert_eq!(first.status.code(), Some(50), "{}", text(&first.stdout)?);
-    let left: Vec<_> = fs::read_dir(sandbox.cache().join("partial"))?
-        .flatten()
-        .map(|entry| entry.path())
-        .collect();
+    let left = partial_files(&sandbox.cache());
     let named = |extension: &str| {
         left.iter()
             .find(|path| path.extension().is_some_and(|found| found == extension))
@@ -139,9 +136,12 @@ fn warnings_name_the_problem_with_or_without_color() -> Result {
             assert!(stderr.contains("\x1b[1m\x1b[33mwarning:"), "{stderr}");
         }
         assert!(
-            stderr.contains("changed and was marked for replacement"),
+            stderr.contains(
+                "has changed, so fetchloom downloads it again the next time it is needed"
+            ),
             "{stderr}"
         );
+        assert!(!stderr.contains("marked"), "{stderr}");
         assert_eq!(stderr.contains("\x1b["), colored, "{stderr}");
     }
     Ok(())
@@ -323,7 +323,17 @@ fn sync_warns_when_gc_registration_fails() -> Result {
         } else {
             text(&output.stderr)?
         };
-        assert!(warnings.contains("gc may not keep"), "{warnings}");
+        assert!(
+            warnings.contains(&format!(
+                "could not add this project to the cache's list of projects in {}",
+                sandbox.cache().display()
+            )),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("`fetchloom cache gc` may then delete files this project needs"),
+            "{warnings}"
+        );
         assert!(warnings.contains("permissions"), "{warnings}");
         assert!(warnings.contains("again"), "{warnings}");
     }
@@ -642,6 +652,15 @@ fn check_unreadable_change_marks(mode: Option<u32>) -> Result {
             .contains(&unreadable.display().to_string()),
         "{report}"
     );
+    let message = report["errors"][0]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with(&format!(
+            "could not read the cache's list of changed files at {}",
+            unreadable.display()
+        )),
+        "{report}"
+    );
+    assert!(!message.contains("mark"), "{report}");
     assert!(
         !copier.join("data/sample/good.bin").exists(),
         "unknown cache bytes were placed"
@@ -793,7 +812,10 @@ fn a_sync_with_nothing_to_do_leaves_its_registration_alone() -> Result {
     let again = again?;
     let stderr = text(&again.stderr)?;
     assert_eq!(again.status.code(), Some(0), "{stderr}");
-    assert!(!stderr.contains("could not register"), "{stderr}");
+    assert!(
+        !stderr.contains("could not add this project to the cache's list of projects"),
+        "{stderr}"
+    );
     Ok(())
 }
 

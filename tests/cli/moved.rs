@@ -50,7 +50,7 @@ fn a_dead_link_is_looked_up_again_through_the_source() -> Result {
         IRIS
     );
     assert!(
-        stderr.contains("iris/iris.csv is gone from its recorded link"),
+        stderr.contains("iris/iris.csv is gone from its link in data.lock"),
         "{stderr}"
     );
     let requests = server.requests();
@@ -86,7 +86,7 @@ fn bytes_found_elsewhere_must_match_the_lock() -> Result {
     let stderr = text(&synced.stderr)?;
     assert_eq!(synced.status.code(), Some(30), "{stderr}");
     assert!(
-        stderr.contains("is not the file that was locked"),
+        stderr.contains("is not the file data.lock records"),
         "{stderr}"
     );
     assert!(!clone.join("data").join("iris").join("iris.csv").exists());

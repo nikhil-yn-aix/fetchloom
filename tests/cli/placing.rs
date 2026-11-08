@@ -655,7 +655,7 @@ fn a_sync_that_left_a_file_out_is_never_taken_as_settled() -> Result {
     let foreign = clone.join("data").join("iris");
     fs::create_dir_all(&foreign)?;
     fs::write(foreign.join("iris.csv"), V2)?;
-    let kept = "data/iris/iris.csv is not recorded by fetchloom and has different contents";
+    let kept = "data/iris/iris.csv is not a file fetchloom placed, and it differs from data.lock, so it stays";
 
     for _ in 0..2 {
         let synced = sandbox.command_in(&clone, &["sync"]).output()?;
@@ -947,6 +947,53 @@ fn a_new_project_gets_the_locked_bytes_after_a_link_elsewhere_changed_size() -> 
     Ok(())
 }
 
+/// an edit in place through one project's hardlink that keeps the size, saved as vim's `:w!`
+/// saves a read-only file and then sealed again, leaves the cached object looking whole. its time
+/// moved, so a new project's sync checks it, downloads the file again and places the locked bytes.
+#[test]
+fn a_new_project_gets_the_locked_bytes_after_a_link_elsewhere_changed_them_in_place() -> Result {
+    let sandbox = Sandbox::new()?;
+    if !sandbox.links()?.hardlink {
+        return Ok(());
+    }
+    let server = Server::start(
+        "/files/iris.csv",
+        vec![file(V1, "\"v1\""), file(V1, "\"v1\"")],
+    )?;
+    let added = sandbox.run(&["add", &server.url])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    link_iris(&sandbox, &sandbox.work())?;
+    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
+    let before = fs::metadata(&placed)?;
+    if before.created().is_err() {
+        return Ok(());
+    }
+    let mut changed = V1.to_vec();
+    changed[0] = b'X';
+    edit(&placed, &changed)?;
+    fs::File::options()
+        .write(true)
+        .open(&placed)?
+        .set_modified(before.modified()? + std::time::Duration::from_secs(3600))?;
+    let mut permissions = fs::metadata(&placed)?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&placed, permissions)?;
+    let other = sandbox.folder("other")?;
+    for name in ["data.toml", "data.lock"] {
+        fs::copy(sandbox.work().join(name), other.join(name))?;
+    }
+
+    let synced = sandbox.command_in(&other, &["sync"]).output()?;
+
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    assert_eq!(
+        text(&fs::read(other.join("data").join("iris").join("iris.csv"))?)?,
+        text(V1)?
+    );
+    assert_eq!(server.requests().len(), 2);
+    Ok(())
+}
+
 #[test]
 fn sync_force_puts_back_a_link_another_project_edited() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1035,6 +1082,72 @@ fn keep_time(project: &Path) -> Result {
         .write(true)
         .open(project.join("data").join("iris").join("iris.csv"))?
         .set_modified(std::time::UNIX_EPOCH + Duration::from_nanos(modified))?;
+    Ok(())
+}
+
+/// a link to the cache's copy that someone made writable, but did not edit, leaves the copy every
+/// project shares open to an edit. status shows it, and a plain sync makes it read-only again,
+/// checking its bytes, with no download.
+#[test]
+fn a_link_made_writable_is_sealed_again() -> Result {
+    let sandbox = Sandbox::new()?;
+    if !sandbox.links()?.hardlink {
+        return Ok(());
+    }
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    let added = sandbox.run(&["add", &server.url])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    link_iris(&sandbox, &sandbox.work())?;
+    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
+    let mut permissions = fs::metadata(&placed)?.permissions();
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "the test opens a placed link to edits as a person can"
+    )]
+    permissions.set_readonly(false);
+    fs::set_permissions(&placed, permissions)?;
+
+    let status = sandbox.run(&["--json", "status"])?;
+    let report: serde_json::Value = serde_json::from_slice(&status.stdout)?;
+    assert_eq!(
+        report["result"]["outdated"],
+        serde_json::json!(["data/iris/iris.csv"]),
+        "{report}"
+    );
+    let synced = sandbox.run(&["sync"])?;
+
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    assert!(fs::metadata(&placed)?.permissions().readonly());
+    assert_eq!(fs::read(&placed)?, V1);
+    assert_eq!(server.requests().len(), 1, "the cache still holds iris");
+    Ok(())
+}
+
+/// an edit through a shared link that keeps the size and time leaves no mark, so only hashing
+/// finds it, and a plain sync could not: `status --verify` points to `sync --verify` alone.
+#[test]
+fn status_points_to_sync_verify_for_changes_only_hashing_finds() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(
+        "/files/iris.csv",
+        vec![file(V1, "\"v1\""), file(V1, "\"v1\"")],
+    )?;
+    let Some(other) = shared_and_edited(&sandbox, &server)? else {
+        return Ok(());
+    };
+    keep_time(&sandbox.work())?;
+
+    let status = sandbox
+        .command_in(&other, &["status", "--verify"])
+        .output()?;
+
+    let stderr = text(&status.stderr)?;
+    assert!(
+        stderr.contains("Damaged data/iris/iris.csv · linked to the cache's copy"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("`fetchloom sync --verify`"), "{stderr}");
+    assert!(!stderr.contains("`fetchloom sync` places"), "{stderr}");
     Ok(())
 }
 
@@ -1260,7 +1373,7 @@ fn sync_reports_zero_byte_writable_copies_in_a_synced_folder() -> Result {
     let stderr = text(&output.stderr)?;
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     if sandbox.links()?.reflink {
-        assert!(stderr.contains("linked from the cache"), "{stderr}");
+        assert!(stderr.contains("linked to the cache"), "{stderr}");
     } else {
         assert!(stderr.contains("1 file copied, 0 B"), "{stderr}");
         assert!(stderr.contains("1 copy"), "{stderr}");
