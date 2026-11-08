@@ -51,8 +51,8 @@ pub(super) struct Job<'a> {
     pub(super) pinned: bool,
     pub(super) total: u64,
     pub(super) on: Listener<'a>,
-    /// the rate of the one stream that proved slow before it handed over, in bytes a second.
-    pub(super) slow: Option<f64>,
+    /// the stream's measured rate before handover, in bytes a second.
+    pub(super) measured: Option<f64>,
 }
 
 pub(super) enum Streamed {
@@ -232,8 +232,6 @@ enum Ended {
 /// whether to add a stream, by the rate the download had before and after the last one.
 #[derive(Clone, Copy)]
 enum Probe {
-    /// the initial ranges must all start before their combined rate is measured.
-    Initial,
     /// one stream was measured at this rate before the download split, so a stream is added at
     /// once.
     Measured { rate: f64 },
@@ -269,13 +267,6 @@ impl Probe {
             bytes / seconds.max(f64::EPSILON)
         };
         match *self {
-            Probe::Initial if started => {
-                *self = Probe::Measure {
-                    since: now,
-                    delivered,
-                };
-                None
-            }
             Probe::Measured { rate } => Some(rate),
             Probe::Measure {
                 since,
@@ -311,35 +302,6 @@ impl Probe {
             }
             _ => None,
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Policy {
-    initial: usize,
-    maximum: usize,
-    window: Duration,
-}
-
-impl Policy {
-    fn for_run(net: &Net, validators: &Validators) -> Self {
-        if net.eager_split(validators) {
-            Self {
-                initial: 4,
-                maximum: crate::net::LINK_STREAMS,
-                window: Duration::from_millis(250),
-            }
-        } else {
-            Self {
-                initial: 1,
-                maximum: crate::net::PER_HOST,
-                window: net.split.window,
-            }
-        }
-    }
-
-    fn stop_after_failure(self, failures: u32, failure: &Failure) -> bool {
-        self.initial > 1 || failures >= FAILURES || matches!(failure, Failure::Final(_))
     }
 }
 
@@ -394,7 +356,7 @@ impl Net {
         allowed: &mut bool,
     ) -> Result<Streamed, Failure> {
         let (from, total) = (job.from, job.total);
-        let probe = match job.slow {
+        let probe = match job.measured {
             Some(rate) => Probe::Measured { rate },
             None => Probe::Measure {
                 since: Instant::now(),
@@ -452,18 +414,7 @@ impl Net {
         let mut running: Running<'_> = vec![Box::pin(async move {
             (0, self.split_stream(shared, 0, Some(response)).await)
         })];
-        let policy = Policy::for_run(self, shared.job.validators);
-        let initial = self.initial_ranges(shared, policy);
-        if !initial.is_empty() {
-            probe = Probe::Initial;
-        }
-        for (id, permits) in initial {
-            running.push(Box::pin(async move {
-                let _permits = permits;
-                (id, self.split_stream(shared, id, None).await)
-            }));
-        }
-        let mut tick = tokio::time::interval(policy.window / 8);
+        let mut tick = tokio::time::interval(self.split.window / 8);
         let (mut failures, mut outcome) = (0, None);
         let (mut interrupted, mut start_over) = (false, false);
         while !running.is_empty() {
@@ -491,19 +442,16 @@ impl Net {
                         }
                         Ended::Failed(failure) => {
                             failures += 1;
-                            if policy.stop_after_failure(failures, &failure) {
+                            if failures >= FAILURES || matches!(failure, Failure::Final(_)) {
                                 shared.board().stopped = true;
                             }
                             tracing::debug!(id, "a stream of a split download failed");
                             keep_failure(&mut outcome, failure);
-                            if policy.initial > 1 {
-                                break;
-                            }
                         }
                     }
                 }
                 _ = tick.tick() => {
-                    if let Some((id, permits)) = self.consider(shared, &mut probe, policy) {
+                    if let Some((id, permits)) = self.consider(shared, &mut probe) {
                         running.push(Box::pin(async move {
                             let _permits = permits;
                             (id, self.split_stream(shared, id, None).await)
@@ -685,7 +633,6 @@ impl Net {
         &self,
         shared: &Streams<'_>,
         probe: &mut Probe,
-        policy: Policy,
     ) -> Option<(usize, (OwnedSemaphorePermit, OwnedSemaphorePermit))> {
         let now = Instant::now();
         let (delivered, started, gone) = {
@@ -696,23 +643,12 @@ impl Net {
             };
             (
                 board.delivered,
-                if matches!(probe, Probe::Initial) {
-                    board.shares.iter().flatten().all(|share| share.started)
-                } else {
-                    board.share(id).is_some_and(|share| share.started)
-                },
+                board.share(id).is_some_and(|share| share.started),
                 board.share(id).is_none(),
             )
         };
-        let before = probe.step(now, delivered, started, gone, policy.window)?;
-        if policy.initial > 1 && before <= 0.0 {
-            *probe = Probe::Measure {
-                since: now,
-                delivered,
-            };
-            return None;
-        }
-        let added = self.add_stream(shared, policy.maximum);
+        let before = probe.step(now, delivered, started, gone, self.split.window)?;
+        let added = self.add_stream(shared);
         *probe = match &added {
             Some((id, _)) => Probe::Wait { id: *id, before },
             None => Probe::Measure {
@@ -723,24 +659,13 @@ impl Net {
         added
     }
 
-    fn initial_ranges(
-        &self,
-        shared: &Streams<'_>,
-        policy: Policy,
-    ) -> Vec<(usize, (OwnedSemaphorePermit, OwnedSemaphorePermit))> {
-        (1..policy.initial)
-            .map_while(|_| self.add_stream(shared, policy.maximum))
-            .collect()
-    }
-
-    /// a new stream, bounded by the policy, available permits and the smallest useful range.
+    /// a new stream, bounded by the host and job permits and the smallest useful range.
     fn add_stream(
         &self,
         shared: &Streams<'_>,
-        maximum: usize,
     ) -> Option<(usize, (OwnedSemaphorePermit, OwnedSemaphorePermit))> {
         let mut board = shared.board();
-        if board.stopped || board.shares.iter().flatten().count() >= maximum {
+        if board.stopped {
             return None;
         }
         let permits = self.try_permit(shared.job.key)?;

@@ -32,22 +32,28 @@ flowchart TD
     body --> queue["bounded writer queue: 16 batches of 256 KiB"]
     queue --> writer["writer thread: offsets and pending bytes"]
     writer --> disk["partial file"]
-    writer --> hash["HashPipe: separate hash thread, 16 batches of 1 MiB"]
+    writer -->|"large or unknown length"| hash["HashPipe: separate hash thread, 16 batches of 1 MiB"]
+    writer -->|"known length at most 1 MiB"| inline["hash on the writer thread"]
     disk -->|"read back joined ranges"| hash
     body --> slow{"eligible stream below 1 MB/s?"}
     slow -->|yes| handover["drain writer; retain response at written offset"]
     handover --> split["adaptive range streams"]
     split --> queue
     hash --> barrier["checkpoint barrier or final join"]
+    inline --> barrier
     barrier --> finish["seal; flush and publish, or wait for the batch flush"]
     finish --> check["check expected size and hashes"]
 ```
 
 `attempt` checks response status and resume offsets through `starting_offset`, then chooses a whole or split stream. `stream` owns the writer queue and joins it before reporting an error or a handover; `read_stream` owns the chunk loop and idle/rate deadlines. `split` opens and joins the range writer around `run_split`, which schedules streams and records why they stopped.
 
+known downloads of at most 1 MiB use `HashPipe::inline` on the writer thread. larger files and unknown lengths use the separate worker described below.
+
 `PartialWriter` shares `Bytes` chunks with `HashPipe`, so hashing can run beside disk writes without copying each response chunk. both handoffs carry batches, not single chunks: `read_stream` gathers chunks into a `Batch` of 256 KiB before waking the writer, and `HashPipe` gathers 1 MiB before waking the hash thread. waking a thread for every 16 KiB TLS record cost more than the download on a fast link; see [measurements](../performance/measurements.md#observations-and-rejected-experiments). a range, checkpoint or finish sends what is gathered first, so order holds, and every exit from the read loop flushes its batch, so a resume or split keeps every byte received. the prefix is the contiguous run of bytes from offset zero. out-of-order ranges have separate hashes; when the prefix reaches them, the writer flushes pending bytes before asking the hash worker to read those ranges back.
 
-checkpoint messages are FIFO barriers: every earlier chunk is hashed, later chunks are excluded, and the worker checks the requested prefix length. finishing joins the worker before truncating, flushing and publishing. dropping it also joins before the partial's ownership lock can be released. expected-size or checksum rejection happens after publication, so it can leave an unreferenced object for gc.
+checkpoint messages are FIFO barriers: every earlier chunk is hashed, later chunks are excluded, and the worker checks the requested prefix length. finishing joins the worker before truncating, flushing and publishing. dropping it also joins before the partial's ownership lock can be released. the final size and checksum comparisons follow storage and can leave an unreferenced object for gc. a response declaring the wrong size is refused before its body is read, and a body without a length is stopped when it exceeds the pin.
+
+after all response streams and the writer queue join, the download releases its network slots before final hashing, sealing and durable publication. its partial claim stays held. a checksum restart reacquires slots before sending again.
 
 ### batch durability
 
@@ -57,7 +63,7 @@ a download must be on disk before it takes its name in the cache, because the ca
 
 splitting requires at least 64 MiB, range support and proof that all answers belong to one version: a pinned SHA-256, a stated MD5 or an `If-Range` validator. one stream starts normally. after a 2 s window below 1 MB/s, with at least 16 MiB left, it hands its writer and remaining response to the split scheduler. the response continues at exactly the accepted offset; those bytes are not fetched again.
 
-the scheduler adds another stream immediately when the slow stream's rate is known. otherwise it waits for a measurement window. it checks every 250 ms, adds streams only while the last addition improved total rate by at least 15%, and stops when the host's four slots or the overall permits are taken. extra streams use separate HTTP/1.1 connections so they do not share one HTTP/2 connection's window.
+the scheduler adds another stream immediately when the slow stream's rate is known. otherwise it waits for a 2 s measurement window. it checks every 250 ms, adds streams only while the last addition improved total rate by at least 15%, and stops when the host's four slots or the overall permits are taken. extra streams use separate HTTP/1.1 connections so they do not share one HTTP/2 connection's window.
 
 a finished stream takes half the largest remaining range only when that half is at least 8 MiB. a `200` response to a range or three failed streams ends further splitting; remaining work falls back to one stream. a changed validator restarts an unpinned file. a file pinned by a SHA-256, or by a stated MD5 and its size, asks for parts without `If-Range` and keeps a part another server labels with other validators, since servers behind one name may do that for the same bytes; the final hash decides. a split checksum mismatch gets one full single-stream restart before failing.
 
@@ -70,6 +76,10 @@ resumption rehashes saved bytes and needs version proof before joining them to a
 unpinned `get` revalidates URL records with conditional requests. project pins can reuse checked objects without that request. MD5 is computed only when a source requires it and no pinned SHA-256 already identifies the bytes.
 
 ### request policy
+
+the bounded download queue takes one job from each initial hostname in turn, retaining order within a host and returning results in input order. a grouped slow host cannot fill the waiting task queue before another host is admitted. host grouping uses the initial request destination, not the cache identity or a redirect destination; ports of one hostname share a group.
+
+file bodies use pooled HTTP/1.1 connections, so concurrent bodies do not share a TCP connection. metadata keeps protocol negotiation and HTTP/2 multiplexing. both clients share cookies, checked redirects, credential scope, request permits and the byte-rate budget.
 
 | control | value |
 |---|---|
@@ -99,17 +109,6 @@ plain URLs a person writes, and manifest URL or dataverse hosts, can name privat
 redirects are checked hop by hop. credentials attach only to their configured host and port over HTTPS: port 443 unless the credential names another, as a key saved for a dataverse installation on another port does, or a `.netrc` machine written with a port. a key for port 443 never reaches another port of its host, nor the other way round, which is curl's CVE-2022-27776. a source key never returns after a redirect leaves the original origin; a `.netrc` login answers its own host on any hop, as curl does, for earthdata's sign-in round trip. the osf key is the other exception: `Account::credentials` adds it for `osf.io` and `files.osf.io` on every hop, since osf download links redirect between the two. offline mode stops both requests and DNS lookup. OSF retries a forbidden XML storage answer only when it explicitly identifies an expired `X-Amz` request.
 
 shown URLs and account arguments share `mask_query`: it masks userinfo and recognized credential fields in both queries and fragments, including URL control-character normalization and wholly percent-encoded pasted URLs. text without credentials is unchanged. project references reject those query or fragment fields before writing data.toml or data.lock; one-off `get` can use them with masked output.
-
-## network experiments
-
-experiment settings come from the run's `Experiments` value and are off by default.
-
-| switch | behavior |
-|---|---|
-| `FETCHLOOM_EXP_NET_INTERLEAVE_HOSTS=1` | the bounded download queue takes one job from each initial hostname in turn, retaining order within a host and returning results in input order. a grouped slow host cannot fill the waiting task queue before another host is admitted. off keeps input order. |
-| `FETCHLOOM_EXP_CACHE_RELEASE_PERMITS=1` | after all response streams and the writer queue join, release the download slots before final hashing, sealing and durable publication. the partial claim stays held. a checksum restart reacquires slots before sending again; off holds slots through publication as before. |
-| `FETCHLOOM_EXP_NET_SPLIT_LINK_RATE=1` | an eligible uncapped body with a strong range validator starts four ranges immediately. after all start, 250 ms aggregate-rate windows add streams only while each addition improves throughput by 15%, capped at eight. an empty rate window waits for progress instead of adding requests. this raises the initial-host request cap to eight, still bounded by jobs. the first error, including 429, stops the other streams and retries as one stream with its original retry delay. missing validators, small bodies, explicit split disable and rate caps retain the ordinary policy. |
-| `FETCHLOOM_EXP_NET_BODY_CONNECTIONS=1` | file bodies use the pooled HTTP/1.1 client, so concurrent bodies have separate TCP connections. metadata retains protocol negotiation and HTTP/2 multiplexing. the four-request host cap, overall job cap, cookies, redirect checks, credential scope, retries and byte-rate cap are unchanged. |
 
 ## invariants and traps
 

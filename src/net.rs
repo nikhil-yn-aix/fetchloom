@@ -1,4 +1,4 @@
-//! the network: one HTTP client, polite retries, resumable downloads, and rules about where a
+//! the network: bounded HTTP work, polite retries, resumable downloads, and rules about where a
 //! request may go and which credentials go with it.
 
 mod address;
@@ -28,7 +28,6 @@ pub(crate) use shown::{Shown, mask_query, secret};
 
 use self::failure::Failure;
 use crate::error::{Error, Kind};
-use crate::exp::Experiments;
 use crate::stop::Stop;
 use crate::work::Work;
 
@@ -38,7 +37,6 @@ const IDLE: Duration = Duration::from_secs(30);
 const REDIRECTS: usize = 10;
 /// requests running at once to one host, so no server sees fetchloom as a flood.
 const PER_HOST: usize = 4;
-const LINK_STREAMS: usize = 8;
 /// whether the logs already said a key cannot be sent, which they say once a run.
 static UNSENDABLE_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -114,8 +112,6 @@ pub(crate) struct Options {
     pub(crate) credentials: Vec<Credential>,
     /// when a large download is split across streams.
     pub(crate) split: Splitting,
-    /// experiment settings read once for this run.
-    pub(crate) exp: Experiments,
 }
 
 /// when a large download that may split across streams does.
@@ -163,7 +159,6 @@ pub(crate) struct Net {
     paces: pace::Paces,
     rate: Option<Arc<Rate>>,
     split: Split,
-    exp: Experiments,
     idle: Duration,
     work: Arc<Work>,
     stop: Arc<Stop>,
@@ -197,7 +192,7 @@ fn key_origin(host: &str) -> Option<(String, u16)> {
 /// the HTTP clients and the proxies their requests go through.
 struct Wire {
     client: reqwest::Client,
-    /// for the added streams of a split download: HTTP/1.1, so each request has a connection of
+    /// for file bodies and added ranges: HTTP/1.1, so each request has a connection of
     /// its own instead of sharing one with every other request to the host. made when first
     /// needed.
     apart: OnceLock<Result<reqwest::Client, Error>>,
@@ -209,7 +204,7 @@ struct Wire {
 }
 
 /// which client sends a request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Lane {
     Shared,
     Apart,
@@ -302,7 +297,6 @@ impl Net {
         Net {
             wire: OnceLock::new(),
             offline: options.offline,
-            exp: options.exp,
             typed: address::Typed::default(),
             credentials,
             jobs: Arc::new(Semaphore::new(options.jobs.max(1))),
@@ -355,11 +349,6 @@ impl Net {
             .collect()
     }
 
-    /// the experiment settings supplied for this run.
-    pub(crate) fn exp(&self) -> &Experiments {
-        &self.exp
-    }
-
     pub(crate) fn offline(&self) -> Offline {
         self.offline
     }
@@ -377,30 +366,12 @@ impl Net {
         self.send_on(Lane::Shared, url, shape).await
     }
 
-    fn link_ranges(&self) -> bool {
-        self.exp().on("NET_SPLIT_LINK_RATE")
-            && self.split.when != Splitting::Never
-            && self.rate.is_none()
-    }
-
-    fn eager_split(&self, validators: &crate::cache::Validators) -> bool {
-        self.link_ranges() && headers::if_range(validators).is_some()
-    }
-
-    fn body_lane(&self) -> Lane {
-        if self.exp().on("NET_BODY_CONNECTIONS") {
-            Lane::Apart
-        } else {
-            Lane::Shared
-        }
-    }
-
     async fn send_body(
         &self,
         url: &Url,
         shape: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, Failure> {
-        let response = self.send_on(self.body_lane(), url, shape).await?;
+        let response = self.send_on(Lane::Apart, url, shape).await?;
         tracing::debug!(host = host(url), version = ?response.version(), "file response transport");
         Ok(response)
     }
@@ -557,9 +528,7 @@ impl Net {
         permits: &mut Option<Permits>,
         finish: impl Future<Output = T>,
     ) -> T {
-        if self.exp().on("CACHE_RELEASE_PERMITS") {
-            drop(permits.take());
-        }
+        drop(permits.take());
         finish.await
     }
 
@@ -575,14 +544,7 @@ impl Net {
         let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
         hosts
             .entry(host(url).to_ascii_lowercase())
-            .or_insert_with(|| {
-                let cap = if self.link_ranges() {
-                    LINK_STREAMS
-                } else {
-                    PER_HOST
-                };
-                Arc::new(Semaphore::new(cap))
-            })
+            .or_insert_with(|| Arc::new(Semaphore::new(PER_HOST)))
             .clone()
     }
 }
@@ -622,7 +584,6 @@ mod tests {
     #[test]
     fn a_run_that_sends_nothing_loads_no_tls_roots() {
         let options = Options {
-            exp: crate::exp::Experiments::default(),
             offline: Offline::No,
             jobs: 1,
             credentials: Vec::new(),
@@ -643,7 +604,6 @@ mod tests {
             every_hop: false,
         };
         let options = Options {
-            exp: crate::exp::Experiments::default(),
             offline: Offline::No,
             jobs: 1,
             credentials: vec![credential("new"), credential("old")],
@@ -692,7 +652,6 @@ mod tests {
             heads
         });
         let options = Options {
-            exp: crate::exp::Experiments::default(),
             offline: Offline::No,
             jobs: 1,
             credentials: Vec::new(),
@@ -701,27 +660,18 @@ mod tests {
         let net = Net::new(options, Arc::default(), Arc::default(), Arc::new(|_| {}));
         net.typed(&url);
         assert!(block_on(net.send(&url, |request| request)).is_ok());
-        assert!(block_on(net.send_apart(&url, |request| request)).is_ok());
+        assert!(block_on(net.send_body(&url, |request| request)).is_ok());
         let heads = serving.join().unwrap();
         assert!(heads[1].contains("cookie: session=abc"), "{}", heads[1]);
     }
 
     #[test]
-    fn body_connection_settings_keep_the_default_and_bound_each_host() {
-        for (setting, cap, lane) in [
-            (None, 4, Lane::Shared),
-            (Some("0"), 4, Lane::Shared),
-            (Some(""), 4, Lane::Shared),
-            (Some("1"), 4, Lane::Apart),
-        ] {
-            let exp = setting.map_or_else(Experiments::default, |value| {
-                Experiments::default().with("NET_BODY_CONNECTIONS", value)
-            });
+    fn request_slots_are_shared_across_paths_and_ports_of_a_host() {
+        for jobs in [1, 8] {
             let net = Net::new(
                 Options {
-                    exp,
                     offline: Offline::No,
-                    jobs: 8,
+                    jobs,
                     credentials: Vec::new(),
                     split: Splitting::Never,
                 },
@@ -729,56 +679,44 @@ mod tests {
                 Arc::default(),
                 Arc::new(|_| {}),
             );
-            assert_eq!(net.body_lane(), lane, "{setting:?}");
             let url = Url::parse("https://example.org/one").unwrap();
-            assert_eq!(net.slots(&url).available_permits(), cap);
+            assert_eq!(net.slots(&url).available_permits(), PER_HOST);
             let held: Vec<_> = std::iter::from_fn(|| net.try_permit(&url)).collect();
-            assert_eq!(held.len(), cap.min(8), "{setting:?}");
+            assert_eq!(held.len(), PER_HOST.min(jobs));
             let other = Url::parse("https://EXAMPLE.org:8443/two").unwrap();
             assert!(net.try_permit(&other).is_none());
-            assert!(net.wire.get().is_none());
         }
     }
+
     #[test]
     fn finished_bodies_release_slots_before_the_publication_future_runs() {
         use crate::source::recorded::block_on;
 
-        for enabled in [false, true] {
-            let exp = if enabled {
-                Experiments::default().with("CACHE_RELEASE_PERMITS", "1")
-            } else {
-                Experiments::default()
-            };
-            let net = Net::new(
-                Options {
-                    exp,
-                    offline: Offline::No,
-                    jobs: 2,
-                    credentials: Vec::new(),
-                    split: Splitting::Never,
-                },
-                Arc::default(),
-                Arc::default(),
-                Arc::new(|_| {}),
-            );
-            let url = Url::parse("https://example.org/file").unwrap();
-            block_on(async {
-                let mut permits = Some(net.permit(&url).await.unwrap());
-                assert_eq!(net.jobs.available_permits(), 1);
-                assert_eq!(net.slots(&url).available_permits(), 3);
-                let value = net
-                    .after_body(&mut permits, async {
-                        assert_eq!(net.jobs.available_permits(), if enabled { 2 } else { 1 });
-                        assert_eq!(
-                            net.slots(&url).available_permits(),
-                            if enabled { 4 } else { 3 }
-                        );
-                        "published"
-                    })
-                    .await;
-                assert_eq!(value, "published");
-                assert_eq!(permits.is_none(), enabled);
-            });
-        }
+        let net = Net::new(
+            Options {
+                offline: Offline::No,
+                jobs: 2,
+                credentials: Vec::new(),
+                split: Splitting::Never,
+            },
+            Arc::default(),
+            Arc::default(),
+            Arc::new(|_| {}),
+        );
+        let url = Url::parse("https://example.org/file").unwrap();
+        block_on(async {
+            let mut permits = Some(net.permit(&url).await.unwrap());
+            assert_eq!(net.jobs.available_permits(), 1);
+            assert_eq!(net.slots(&url).available_permits(), 3);
+            let value = net
+                .after_body(&mut permits, async {
+                    assert_eq!(net.jobs.available_permits(), 2);
+                    assert_eq!(net.slots(&url).available_permits(), 4);
+                    "published"
+                })
+                .await;
+            assert_eq!(value, "published");
+            assert!(permits.is_none());
+        });
     }
 }

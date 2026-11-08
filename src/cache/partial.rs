@@ -166,10 +166,7 @@ impl Partial {
         md5: bool,
         keep: bool,
     ) -> io::Result<PartialWriter> {
-        let lean = self.cache.experiments().on("CACHE_LEAN_PARTIAL")
-            && offset == 0
-            && !keep
-            && length.is_some_and(|length| length <= SMALL);
+        let lean = offset == 0 && !keep && length.is_some_and(|length| length <= SMALL);
         let file = Arc::new(self.open(offset, keep, lean)?);
         let mut hasher = if md5 {
             Hasher::with_md5()
@@ -559,11 +556,7 @@ impl PartialWriter {
 
     /// puts the finished file into the cache under its hash. a download with bytes missing
     /// before its end fails with [`io::ErrorKind::InvalidData`].
-    pub(crate) fn finish(self) -> io::Result<Stored> {
-        self.finish_with(File::sync_all)
-    }
-
-    fn finish_with(mut self, sync: impl FnOnce(&File) -> io::Result<()>) -> io::Result<Stored> {
+    pub(crate) fn finish(mut self) -> io::Result<Stored> {
         self.flush_pending()?;
         if !self.runs.is_empty() {
             return Err(io::Error::new(
@@ -618,7 +611,7 @@ impl PartialWriter {
         match cache.defer(finished, &metadata) {
             Ok(stored) => Ok(stored),
             Err(finished) => {
-                sync(&file)?;
+                file.sync_all()?;
                 drop(file);
                 (*finished).publish(&cache)
             }

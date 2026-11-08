@@ -18,7 +18,7 @@ cargo run --locked -- --version
 
 the first cold build can take several minutes, especially while compiling native compression libraries and optimized development dependencies. subsequent focused test runs reuse those artifacts. python helper tests need python 3.9 or newer, matching `requires-python` in [pyproject.toml](https://github.com/nikhil-yn-aix/fetchloom/blob/main/pyproject.toml).
 
-the crate on crates.io holds `src`, `Cargo.lock`, the license and notice files, the README, and the two reference pages `fetchloom help` prints (`environment.md` and `exit-codes.md`); `include` in [Cargo.toml](https://github.com/nikhil-yn-aix/fetchloom/blob/main/Cargo.toml) keeps test data, docs and the benchmark out. [pyproject.toml](https://github.com/nikhil-yn-aix/fetchloom/blob/main/pyproject.toml) takes the package version from Cargo and uses maturin's binary binding mode; python calls the executable rather than rust bindings.
+the crate package includes `src`, `Cargo.toml`, `Cargo.lock`, the license and notice files, the README, and the two reference pages its help tests check (`environment.md` and `exit-codes.md`); `include` in [Cargo.toml](https://github.com/nikhil-yn-aix/fetchloom/blob/main/Cargo.toml) keeps test data, other docs and the benchmark out. `fetchloom help` prints shorter built-in topics, not the full reference pages. [pyproject.toml](https://github.com/nikhil-yn-aix/fetchloom/blob/main/pyproject.toml) takes the package version from Cargo and uses maturin's binary binding mode; python calls the executable rather than rust bindings.
 
 ## test layers
 
@@ -46,7 +46,7 @@ cargo test --locked --lib threads::tests::archives_share_the_cap_between_readers
 cargo test --locked --test cli basics::the_options_scope_names_are_the_ones_add_and_get_take -- --exact
 ```
 
-the second test checks a documentation option sentence against `add` and `get` help. other markdown transcripts are not executed. use `-- --list` with a filter when checking the test's exact name; a zero-test run is not coverage.
+the second test checks a documentation option sentence against `add` and `get` help. `tests/cli/docs.rs` checks the rest of the user documentation against `help --json`: every option of every command is on its command page, every `fetchloom` line in a fenced shell example names a real command and real options, and every `FETCHLOOM_` setting the code reads is in the environment reference, while every setting the user docs name is read by fetchloom or its installers. a renamed or new option therefore fails the suite until its page changes too. markdown transcripts are not executed. use `-- --list` with a filter when checking the test's exact name; a zero-test run is not coverage.
 
 ### update snapshots
 

@@ -1,6 +1,6 @@
 //! new objects written in one go, such as the members of an archive. each is created read-only in
 //! `tmp/`, written and hashed in one pass, flushed and closed, then published through the cache's
-//! new-object policy. the optional linux no-replace rename removes the separate source unlink.
+//! hardlink-or-rename policy.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -140,14 +140,6 @@ impl Batch {
         use std::os::unix::fs::MetadataExt as _;
 
         self.device == metadata.dev()
-    }
-
-    pub(super) fn supports_local_fsync(&self) -> io::Result<bool> {
-        // linux/magic.h; rustix exposes statfs but names only a subset of its filesystem kinds.
-        const EXT4: rustix::fs::FsWord = 0xef53;
-        const XFS: rustix::fs::FsWord = 0x5846_5342;
-        let kind = rustix::fs::fstatfs(&self.file)?.f_type;
-        Ok(matches!(kind, EXT4 | XFS))
     }
 
     /// flushes everything written to the cache's filesystem. each call reports a write-back

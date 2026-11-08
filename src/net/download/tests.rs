@@ -212,7 +212,6 @@ fn reply(status: &str, headers: &[(&str, &str)], body: &str) -> Vec<u8> {
 
 fn net(url: &Url) -> Net {
     let options = Options {
-        exp: crate::exp::Experiments::default(),
         offline: crate::net::Offline::No,
         jobs: 1,
         credentials: Vec::new(),
@@ -881,109 +880,58 @@ fn malformed_tags_do_not_enable_range_splitting() {
 }
 
 #[test]
-fn a_body_transport_setting_uses_the_selected_pool() {
-    for enabled in [false, true] {
-        let (url, asked) = serve(vec![reply("200 OK", &[], "data")]);
-        let folder = tempfile::tempdir().unwrap();
-        let cache = Cache::open(folder.path().join("cache")).unwrap();
-        let exp = if enabled {
-            crate::exp::Experiments::default().with("NET_BODY_CONNECTIONS", "1")
-        } else {
-            crate::exp::Experiments::default()
-        };
-        let net = Net::new(
-            Options {
-                exp,
-                offline: crate::net::Offline::No,
-                jobs: 8,
-                credentials: Vec::new(),
-                split: crate::net::Splitting::Never,
-            },
-            Arc::default(),
-            Arc::default(),
-            Arc::new(|_| {}),
-        );
-        net.typed(&url);
-        let fetched =
-            block_on(net.download(&Fetch::new(url.clone()), &cache, &|_| Ok(()))).unwrap();
-        assert_eq!(
-            fs::read(cache.object_path(&fetched.digest)).unwrap(),
-            b"data"
-        );
-        assert_eq!(net.wire().unwrap().apart.get().is_some(), enabled);
-        assert_eq!(asked.lock().unwrap().len(), 1);
-    }
-}
-
-#[test]
-fn early_splitting_needs_a_validator_and_respects_disabled_or_capped_runs() {
-    let url = Url::parse("https://example.org/file").unwrap();
-    let mut net = net(&url);
-    net.split.when = Splitting::WhenSlow;
-    let strong = Validators {
-        etag: Some("\"v1\"".to_owned()),
-        ..Validators::default()
-    };
-    assert!(!net.eager_split(&strong));
-    net.exp = crate::exp::Experiments::default().with("NET_SPLIT_LINK_RATE", "1");
-    assert!(net.eager_split(&strong));
-    assert!(!net.eager_split(&Validators::default()));
-    for tag in ["v1", "W/\"v1\""] {
-        assert!(!net.eager_split(&Validators {
-            etag: Some(tag.to_owned()),
-            ..Validators::default()
-        }));
-    }
-    net.split.when = Splitting::Never;
-    assert!(!net.eager_split(&strong));
-    net.split.when = Splitting::Always;
-    net.rate = crate::net::rate::Rate::read(&|_| Some("1".into())).unwrap();
-    assert!(!net.eager_split(&strong));
+fn file_bodies_use_the_separate_connection_pool() {
+    let (url, asked) = serve(vec![reply("200 OK", &[], "data")]);
+    let folder = tempfile::tempdir().unwrap();
+    let cache = Cache::open(folder.path().join("cache")).unwrap();
+    let net = net(&url);
+    let fetched = block_on(net.download(&Fetch::new(url.clone()), &cache, &|_| Ok(()))).unwrap();
+    assert_eq!(
+        fs::read(cache.object_path(&fetched.digest)).unwrap(),
+        b"data"
+    );
+    assert!(net.wire().unwrap().apart.get().is_some());
+    assert_eq!(asked.lock().unwrap().len(), 1);
 }
 
 #[test]
 fn a_checksum_restart_reacquires_released_download_slots() {
-    for enabled in [false, true] {
-        let (url, asked) = serve(vec![
-            reply(
-                "206 Partial Content",
-                &[("Content-Range", "bytes 4-7/8"), ("ETag", "\"v1\"")],
-                "bbbb",
-            ),
-            reply("200 OK", &[("ETag", "\"v1\"")], "bbbbbbbb"),
-        ]);
-        let folder = tempfile::tempdir().unwrap();
-        let cache = Cache::open(folder.path().join("cache")).unwrap();
-        let Claim::Owned(partial) = cache.claim(url.as_str()).unwrap() else {
-            panic!("the fixture owns its partial")
-        };
-        let mut writer = partial
-            .writer(
-                0,
-                Some(8),
-                Validators {
-                    etag: Some("\"v1\"".to_owned()),
-                    ..Validators::default()
-                },
-                false,
-                false,
-            )
-            .unwrap();
-        writer.write_all(b"aaaa").unwrap();
-        writer.save().unwrap();
-        drop(writer);
-        drop(partial);
-        let mut net = net(&url);
-        if enabled {
-            net.exp = crate::exp::Experiments::default().with("CACHE_RELEASE_PERMITS", "1");
-        }
-        let mut fetch = Fetch::new(url.clone());
-        fetch.expect.sha256 = Some(crate::digest::sha256(b"bbbbbbbb"));
-        let fetched = block_on(net.download(&fetch, &cache, &|_| Ok(()))).unwrap();
-        assert_eq!(
-            fs::read(cache.object_path(&fetched.digest)).unwrap(),
-            b"bbbbbbbb"
-        );
-        assert_eq!(asked.lock().unwrap().len(), 2);
-    }
+    let (url, asked) = serve(vec![
+        reply(
+            "206 Partial Content",
+            &[("Content-Range", "bytes 4-7/8"), ("ETag", "\"v1\"")],
+            "bbbb",
+        ),
+        reply("200 OK", &[("ETag", "\"v1\"")], "bbbbbbbb"),
+    ]);
+    let folder = tempfile::tempdir().unwrap();
+    let cache = Cache::open(folder.path().join("cache")).unwrap();
+    let Claim::Owned(partial) = cache.claim(url.as_str()).unwrap() else {
+        panic!("the fixture owns its partial")
+    };
+    let mut writer = partial
+        .writer(
+            0,
+            Some(8),
+            Validators {
+                etag: Some("\"v1\"".to_owned()),
+                ..Validators::default()
+            },
+            false,
+            false,
+        )
+        .unwrap();
+    writer.write_all(b"aaaa").unwrap();
+    writer.save().unwrap();
+    drop(writer);
+    drop(partial);
+    let net = net(&url);
+    let mut fetch = Fetch::new(url.clone());
+    fetch.expect.sha256 = Some(crate::digest::sha256(b"bbbbbbbb"));
+    let fetched = block_on(net.download(&fetch, &cache, &|_| Ok(()))).unwrap();
+    assert_eq!(
+        fs::read(cache.object_path(&fetched.digest)).unwrap(),
+        b"bbbbbbbb"
+    );
+    assert_eq!(asked.lock().unwrap().len(), 2);
 }

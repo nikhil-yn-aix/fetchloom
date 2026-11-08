@@ -210,9 +210,8 @@ impl Chunks for reqwest::Response {
 enum Run {
     /// every byte arrived.
     Whole(PartialWriter),
-    /// the stream moved less than the slow rate over a window, and hands what it wrote and the
-    /// rest of its answer over to be split. `rate` is what it moved, in bytes a second.
-    Slow {
+    /// a measured stream hands its accepted bytes and remaining answer to the range scheduler.
+    Handover {
         writer: PartialWriter,
         response: reqwest::Response,
         total: u64,
@@ -578,13 +577,12 @@ impl Net {
             Work::add(&self.work.resumes, 1);
         }
         // ranges kept past the prefix leave gaps that only the split path fills
-        let at_once =
-            self.split.when == Splitting::Always || kept > 0 || self.eager_split(&validators);
+        let at_once = self.split.when == Splitting::Always || kept > 0;
         let watch = total.filter(|_| splits);
         // a stream held back by FETCHLOOM_RATE looks slow, and more streams share the same cap
         let monitor = watch.filter(|_| self.rate.is_none());
         let capped = bounded(fetch, offset, on);
-        let (writer, response, total, slow) = match watch {
+        let (writer, response, total, measured) = match watch {
             Some(total) if at_once => (writer, response, total, None),
             _ => match self
                 .stream(from, writer, response, total, &capped, monitor)
@@ -598,7 +596,7 @@ impl Net {
                         resumed: offset + kept > 0,
                     });
                 }
-                Run::Slow {
+                Run::Handover {
                     writer,
                     response,
                     total,
@@ -613,7 +611,7 @@ impl Net {
             pinned: fetch.expect.pins(),
             total,
             on,
-            slow,
+            measured,
         };
         let (writer, pieced) = match self.split(job, writer, response, &mut state.split).await? {
             split::Streamed::Whole { writer, pieced } => (*writer, pieced),
@@ -676,11 +674,8 @@ impl Net {
         Ok(Ok(response))
     }
 
-    /// moves the body to a writer thread, so the network never waits on the disk. with `watch`,
-    /// the length of a file that may split, it measures its rate over each window and hands over
-    /// to the split path once one window moved less than the slow rate, while enough is left for
-    /// another stream to take a piece. the answer is then read exactly up to what the writer
-    /// holds.
+    /// batches a single body on a writer thread, measuring eligible downloads before handing
+    /// their accepted offset and remaining response to the range scheduler.
     async fn stream(
         &self,
         url: &Url,
@@ -716,7 +711,7 @@ impl Net {
                 at = writer.written(),
                 "one stream is slow, so the download splits"
             );
-            return Ok(Run::Slow {
+            return Ok(Run::Handover {
                 writer,
                 response,
                 total,

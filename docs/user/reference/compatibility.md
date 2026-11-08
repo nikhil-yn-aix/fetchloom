@@ -1,10 +1,12 @@
 # compatibility
 
-what fetchloom runs on, what it talks to and how long each holds. [versioning](../../dev/engineering/versioning.md) covers what a new release may change.
+fetchloom supports the systems, terminals and source APIs listed below. [versioning](../../dev/engineering/versioning.md) covers what a new release may change.
 
 ## systems
 
-tier 1 means every change is built and its tests run there before it merges. tier 2 means release binaries are built there, but tests do not run.
+the system table describes configured release targets. source builds depend on their selected rust target and its runtime libraries.
+
+tier 1 means CI builds the program and runs its tests there. tier 2 means the release workflow builds binaries there, but CI does not run tests there.
 
 | system | cpu | tier | needs |
 |---|---|---|---|
@@ -22,7 +24,7 @@ some speedups depend on the system and fall back without failing:
 | one flush for a batch of downloads and copies | linux 5.8 or later | each file is flushed on its own |
 | one drive flush for a batch of unpacked files | macos | each file gets a full flush |
 | reflinks, which share bytes until a file changes | btrfs, xfs, apfs, refs and dev drive | hardlinks |
-| hardlinks | ntfs, ext4, hfs+ and most local disks | copies, as on fat, exfat, network shares and synced folders |
+| hardlinks | ntfs, ext4, hfs+ and other filesystems that support them | copies when links are unavailable or disabled, including fat, exfat and recognized synced folders |
 
 ## terminals
 
@@ -31,7 +33,7 @@ any terminal works. colors, symbols and clickable links adapt to what the termin
 | setting | effect |
 |---|---|
 | windows terminal, vs code, conemu, and any terminal on macos or linux with a utf-8 locale | unicode symbols and color |
-| windows terminal, vs code, iterm2, wezterm, ghostty, vte 0.50 or later | links you can click, outside tmux and screen |
+| windows terminal, vs code, iterm2, wezterm, ghostty, vte 0.50 or later, konsole, kitty | links you can click, outside tmux and screen |
 | the legacy windows console | colors with plain ascii symbols |
 | `NO_COLOR`, `CLICOLOR=0`, `TERM=dumb` or `--color never` | no color |
 | `CI`, or a coding agent's variable such as `AI_AGENT` | no questions, color or animation |
@@ -51,7 +53,7 @@ rust 1.99 or later, the version in `rust-version`, and a C compiler: visual stud
 
 ## sources
 
-fetchloom talks to each source's public web API. when a source changes its API, a patch release follows; [live tests](../../dev/engineering/ci.md#live-source-checks) run against every source each monday to catch it early.
+fetchloom talks to each source's public web API. when a source changes its API, a patch release follows; [live tests](../../dev/engineering/ci.md#live-source-checks) exercise the configured public services each monday. not every adapter has a live check.
 
 | source | API | tested against |
 |---|---|---|
