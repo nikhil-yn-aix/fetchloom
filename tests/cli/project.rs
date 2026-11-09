@@ -152,6 +152,36 @@ fn no_hints_keeps_the_story_and_drops_the_hints() -> Result {
 
 /// after a change, a person at a terminal is told the usual next step. a pipe, `-q` and `--json`
 /// never are, so what scripts read stays the same.
+#[cfg(target_os = "linux")]
+#[test]
+fn get_offers_to_pin_a_download_in_the_project_it_ran_in() -> Result {
+    let sandbox = Sandbox::new()?;
+    let responses = vec![
+        file(IRIS, "\"v1\""),
+        file(IRIS, "\"v1\""),
+        file(IRIS, "\"v1\""),
+    ];
+    let server = Server::start(PATH, responses)?;
+    let Some(outside) = sandbox.on_a_terminal(&["get", &server.url])? else {
+        return Ok(());
+    };
+    assert!(
+        outside.contains("next: to pin this dataset in a project, run `fetchloom add "),
+        "{outside}"
+    );
+    assert!(sandbox.run(&["add", &server.url])?.status.success());
+
+    let inside = sandbox
+        .on_a_terminal(&["get", &server.url, "-o", "again"])?
+        .unwrap_or_default();
+
+    assert!(
+        inside.contains("next: to pin it in this project instead, run `fetchloom add "),
+        "{inside}"
+    );
+    Ok(())
+}
+
 #[test]
 fn the_next_step_is_told_only_at_a_terminal() -> Result {
     let sandbox = Sandbox::new()?;
@@ -314,16 +344,18 @@ fn hand_edits_survive_sync_until_forced() -> Result {
 }
 
 /// a hardlink is the cache's own copy, which every project placing the file shares, so an edit
-/// made in place through it is damage to that copy: status says so and sync puts the pinned file
-/// back. a reflink or a copy is the project's own, and its edit stays.
+/// made in place through it is damage to that copy: status says so, and sync puts the pinned file
+/// back and keeps the changed copy beside it. a reflink or a copy is the project's own, and its
+/// edit stays.
 #[test]
-fn an_edit_in_place_through_a_shared_link_is_put_back() -> Result {
+fn an_edit_in_place_through_a_shared_link_is_put_back_and_kept_beside_it() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
     let added = json(&sandbox.run(&["--json", "add", &server.url])?)?;
     let placed = sandbox.work().join("data").join("iris").join("iris.csv");
     edit(&placed, b"changed in place\n")?;
     let status = text(&sandbox.run(&["status"])?.stderr)?;
+    let preview = text(&sandbox.run(&["sync", "--dry-run"])?.stderr)?;
     let synced = json(&sandbox.run(&["--json", "sync"])?)?;
     let placement = &synced["result"]["placement"];
     if added["work"]["hardlinks"] == 1 {
@@ -333,11 +365,29 @@ fn an_edit_in_place_through_a_shared_link_is_put_back() -> Result {
             ),
             "{status}"
         );
+        assert!(
+            preview.contains(
+                "data/iris/iris.csv would be put back as pinned: it is linked to the cache's copy, \
+                 which was changed. the changed copy would be kept as data/iris/iris.csv.changed"
+            ),
+            "{preview}"
+        );
         assert_eq!(
             placement["restored"],
             serde_json::json!(["data/iris/iris.csv"])
         );
+        assert_eq!(
+            placement["changed_copies"],
+            serde_json::json!([
+                {"path": "data/iris/iris.csv", "kept_as": "data/iris/iris.csv.changed"}
+            ])
+        );
         assert_eq!(fs::read(&placed)?, IRIS);
+        assert_eq!(
+            fs::read(placed.with_file_name("iris.csv.changed"))?,
+            b"changed in place\n",
+            "the edit is kept, not dropped"
+        );
         assert_eq!(
             server.requests().len(),
             2,
@@ -350,6 +400,36 @@ fn an_edit_in_place_through_a_shared_link_is_put_back() -> Result {
         );
         assert_eq!(fs::read(&placed)?, b"changed in place\n");
     }
+    Ok(())
+}
+
+#[test]
+fn a_kept_changed_copy_never_replaces_a_file_already_there() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
+    let added = json(&sandbox.run(&["--json", "add", &server.url])?)?;
+    if added["work"]["hardlinks"] != 1 {
+        return Ok(());
+    }
+    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
+    fs::write(placed.with_file_name("iris.csv.changed"), "my notes\n")?;
+    edit(&placed, b"changed in place\n")?;
+    let synced = sandbox.run(&["sync"])?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("the changed copy is kept as data/iris/iris.csv.changed.2"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(placed.with_file_name("iris.csv.changed"))?,
+        "my notes\n"
+    );
+    assert_eq!(
+        fs::read(placed.with_file_name("iris.csv.changed.2"))?,
+        b"changed in place\n"
+    );
+    assert_eq!(fs::read(&placed)?, IRIS);
     Ok(())
 }
 
@@ -698,6 +778,31 @@ fn adding_again_after_git_init_ignores_the_data_folder() -> Result {
     assert!(output.status.success(), "{stderr}");
     assert!(stderr.contains("Ignored data/ in .gitignore"), "{stderr}");
     assert!(stderr.contains("iris is already in data.toml"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(sandbox.work().join(".gitignore"))?,
+        "/data/\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn syncing_after_git_init_ignores_the_data_folder() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    assert!(sandbox.run(&["add", &server.url])?.status.success());
+    fs::create_dir(sandbox.work().join(".git"))?;
+
+    let previewed = text(&sandbox.run(&["sync", "--dry-run"])?.stderr)?;
+    assert!(
+        previewed.contains("Would add data/ to .gitignore"),
+        "{previewed}"
+    );
+    assert!(!sandbox.work().join(".gitignore").exists());
+    let output = sandbox.run(&["sync"])?;
+
+    let stderr = text(&output.stderr)?;
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("Ignored data/ in .gitignore"), "{stderr}");
     assert_eq!(
         fs::read_to_string(sandbox.work().join(".gitignore"))?,
         "/data/\n"
@@ -2235,7 +2340,8 @@ fn a_stopped_sync_says_so_in_a_plain_line() -> Result {
 #[test]
 fn a_stopped_download_of_several_files_says_what_they_all_keep() -> Result {
     let sandbox = Sandbox::new()?;
-    let body: Vec<u8> = (0..1u32 << 20).map(|n| (n % 251) as u8).collect();
+    // about six seconds at the pace of a slow file's first answer, so the stop comes first
+    let body: Vec<u8> = (0..4u32 << 20).map(|n| (n % 251) as u8).collect();
     let cows = Server::slow_file("/files/cows.csv", body.clone())?;
     let pigs = Server::slow_file("/files/pigs.csv", body)?;
     fs::write(
@@ -2282,6 +2388,50 @@ fn a_stopped_download_of_several_files_says_what_they_all_keep() -> Result {
         })
         .ok_or_else(|| format!("the second sync continued nothing: {told}"))?;
     assert_eq!(kept, earlier, "{stderr}\n{told}");
+    Ok(())
+}
+
+/// ctrl-c at the question about a large download stops the downloads already running too,
+/// rather than waiting for them to finish.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cancel_at_a_question_stops_the_other_downloads() -> Result {
+    let sandbox = Sandbox::new()?;
+    let huge = || reply("200 OK", &[("Content-Length", "2147483648")], b"");
+    let large = Server::start("/huge.bin", vec![huge(), huge()])?;
+    // about six seconds at the pace of a slow file's first answer
+    let body: Vec<u8> = (0..4u32 << 20).map(|n| (n % 251) as u8).collect();
+    let slow = Server::slow_file("/files/slow.csv", body)?;
+    fs::write(
+        sandbox.work().join("data.toml"),
+        format!(
+            "[datasets.huge]\nref = \"{}\"\n\n[datasets.slow]\nref = \"{}\"\n",
+            large.url, slow.url
+        ),
+    )?;
+    // -isig lets ctrl-c reach the question as the key it reads
+    let Some((exit, screen)) = crate::support::typed(
+        &sandbox.work(),
+        &sandbox.command(&["sync"]),
+        "-isig",
+        "download huge/huge.bin (2.0 GiB)?",
+        "\u{3}",
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(exit, Some(130), "{screen}");
+    assert!(!screen.contains("error:"), "{screen}");
+    let mut folders = vec![sandbox.cache().join("objects")];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let found = entry.metadata()?;
+            assert!(found.is_dir() || found.len() != 4 << 20, "{screen}");
+            if found.is_dir() {
+                folders.push(entry.path());
+            }
+        }
+    }
     Ok(())
 }
 

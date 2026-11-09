@@ -27,6 +27,7 @@ one `test` job expands to five required runners, each with a 45-minute timeout. 
 | `cargo clippy --release --locked -- -D warnings` | x86_64 linux | release-only code and items used only by debug builds must satisfy the lints |
 | `cargo check --locked --release --target x86_64-apple-darwin` | macos | the x86_64 macos release target, C dependencies included, which the arm64 runner otherwise never compiles; `MACOSX_DEPLOYMENT_TARGET` is 11.0 as in the release |
 | `cargo test --locked` | all five | unit, CLI, documentation and short fuzz tests |
+| `otool -L target/debug/fetchloom` | macos | the build links only libraries under `/usr/lib` and `/System/Library`, as the release check demands, so a C library a build script found in homebrew fails a pull request instead of a release |
 | `cargo deny --locked check advisories licenses bans sources` | x86_64 linux | one policy check for the shared lockfile; CI installs cargo-deny 0.20.2 |
 | `python3 -m unittest discover -s python` | x86_64 linux, x86_64 windows and macos | subprocess-wrapper arguments and report handling |
 | `python3 -m unittest discover -s bench` | x86_64 linux | benchmark harness: fixtures, runs, live comparison and report rendering |
@@ -38,7 +39,7 @@ one `test` job expands to five required runners, each with a 45-minute timeout. 
 
 ## musl job
 
-the linux release ships `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, static binaries that use mimalloc in place of musl's allocator, while the `test` job builds for glibc. the `musl` job, named `x86_64-unknown-linux-musl`, builds that target on `ubuntu-latest` the way [release.yml](https://github.com/nikhil-yn-aix/fetchloom/blob/main/.github/workflows/release.yml) does: it installs musl-tools for the C dependencies and runs `cargo build --locked --release --target x86_64-unknown-linux-musl`. it then checks that the binary's `--version` prints `fetchloom` and the Cargo version. it has a 45-minute timeout and restores the rust cache. it does not run the tests or the release workflow's linkage checks.
+the linux release ships `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, static binaries that use mimalloc in place of musl's allocator for every allocation, libc's own too, while the `test` job builds for glibc. the `musl` job builds each of those targets on its own architecture, `x86_64-unknown-linux-musl` on `ubuntu-latest` and `aarch64-unknown-linux-musl` on `ubuntu-24.04-arm`, the way [release.yml](https://github.com/nikhil-yn-aix/fetchloom/blob/main/.github/workflows/release.yml) does: it installs musl-tools for the C dependencies and runs `cargo build --locked --release` for the target. its runs are named after the targets and do not fail fast. it then checks that the binary's `--version` prints `fetchloom` and the Cargo version. it has a 45-minute timeout and restores the rust cache. it does not run the tests or the release workflow's linkage checks.
 
 ## filesystem runs
 

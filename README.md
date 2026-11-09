@@ -17,7 +17,7 @@ $ fetchloom add https://huggingface.co/datasets/scikit-learn/iris
 
 `data.toml` lists the datasets you want. `data.lock` pins them: it records the exact files with their SHA-256 and size. the cache is one folder that keeps each file once for all your projects, and `fetchloom sync` puts the pinned files in `data/` as links to the cache, or as copies where a link cannot work.
 
-commit `data.toml` and `data.lock`, not `data/`. on another machine, a clone runs `fetchloom sync` and gets the same bytes, checked against the lock.
+commit `data.toml` and `data.lock`, not `data/`; in a git repository `add` and `sync` put `data/` in `.gitignore`. on another machine, a clone runs `fetchloom sync` and gets the same bytes, checked against the lock.
 
 ## install
 
@@ -57,7 +57,7 @@ the installers add the program's folder to your PATH; set `FETCHLOOM_NO_MODIFY_P
 fetchloom puts the exact research data a project needs into its data/ folder.
 
   data.toml  the datasets you want
-  pin        record a dataset's exact files and their SHA-256 in data.lock
+  pinning    recording a dataset's exact files and their SHA-256 in data.lock
   data.lock  the list of pinned files, so every machine gets the same bytes
   the cache  one folder that keeps each file once, for all your projects
 

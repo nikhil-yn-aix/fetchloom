@@ -34,7 +34,7 @@ on disk: edits data.toml and data.lock, and deletes the unchanged files it place
   fetchloom sync --verify
   fetchloom sync --force --dry-run
 
-on disk: updates the data folder from data.lock, writing data.lock first if needed unless --locked. reports files it cannot replace without --force. --dry-run writes nothing";
+on disk: updates the data folder from data.lock, writing data.lock first if needed unless --locked, and adds data/ to a git project's .gitignore. reports files it cannot replace without --force. --dry-run writes nothing";
 
     pub(super) const LOCK: &str = "examples:
   fetchloom lock
@@ -148,7 +148,7 @@ pub(crate) const INTRO: &str =
     "fetchloom puts the exact research data a project needs into its data/ folder.
 
   data.toml  the datasets you want
-  pin        record a dataset's exact files and their SHA-256 in data.lock
+  pinning    recording a dataset's exact files and their SHA-256 in data.lock
   data.lock  the list of pinned files, so every machine gets the same bytes
   the cache  one folder that keeps each file once, for all your projects
 
@@ -994,7 +994,7 @@ mod tests {
             if flat.contains(" pin") {
                 assert!(
                     flat.contains(
-                        "pin record a dataset's exact files and their SHA-256 in data.lock"
+                        "pinning recording a dataset's exact files and their SHA-256 in data.lock"
                     ),
                     "{name} says pin without explaining it\n{help}"
                 );

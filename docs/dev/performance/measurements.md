@@ -1,10 +1,136 @@
 # measurements
 
-historical workload observations explain retained and rejected performance changes.
+what the linux lab measured for this release, the a/b passes behind its performance decisions, and the historical observations before them.
+
+## final benchmark on the linux lab, 2026-11-09
+
+the [lab](benchmark-design.md) on an azure Standard_NC24ads_A100_v4 (EPYC 7V13, 24 vCPU, nvme, loop-mounted ext4 and xfs), which another user's training job shared. "final" is the static musl build of d2bc3e7, as linux ships it; "main" is the static musl build of d168842, from before these passes. a lan case ran a warmup round and then seven measured ones, every tool once a round in a new random order; on 2026-11-08 the home cases ran three and the lossy s2 cases five, and lossy s1 ran fifteen. a time is the median of the measured rounds, and final/main the median of the paired ratios with its 95% bootstrap interval. the commands, round orders and every run's record stay with the lab's results, outside the repository.
+
+curl, wget and aria2c, each within 17% of fetchloom on some lan case, ran in the same rounds. dvc, datalad and pooch had not changed and were at least 1.25 times slower than fetchloom on every lan case on 2026-11-08, so those runs stand, marked nov 8; main ran in both sessions, and its medians moved by 5.3% at most. the rows marked nov 8 in the first column are from that session too, with e8cff51: what changed since touches the cache, placement and process start, milliseconds against seconds of network time. that build kept transparent huge pages off, so their memory is left out. lossy s1 ran again, every run starting without tcp state from the one before ([scenarios](benchmark-design.md#scenarios)); its final/best interval resamples both tools' runs.
+
+| case | main s | final s | final/main [95%] | best other tool | its s | final/best | peak MiB final, main |
+|---|---:|---:|---|---|---:|---|---|
+| ext4 lan s1, 1 GiB | 2.444 | 2.304 | 0.939 [0.906, 0.952] | curl | 2.791 | 0.826 | 71, 27 |
+| ext4 lan s2, 1,000 files | 0.444 | 0.415 | 0.923 [0.898, 0.962] | curl | 0.484 | 0.858 | 75, 63 |
+| ext4 lan s3, 10,000 files | 2.427 | 1.584 | 0.658 [0.639, 0.669] | curl | 1.743 | 0.909 | 138, 117 |
+| ext4 lan s4, zip of 10,000 | 0.937 | 0.758 | 0.814 [0.803, 0.821] | curl and unzip | 0.835 | 0.908 | 119, 103 |
+| ext4 lan s5, second project | 0.076 | 0.077 | 1.017 [1.011, 1.047] | pooch (nov 8) | 0.280 | 0.275 | 39, 33 |
+| ext4 lan s6, no-op | 0.029 | 0.028 | 0.955 [0.944, 0.972] | wget | 0.116 | 0.239 | 23, 23 |
+| xfs lan s1, 1 GiB | 2.423 | 2.339 | 0.951 [0.946, 0.965] | curl | 2.641 | 0.886 | 75, 27 |
+| xfs lan s2, 1,000 files | 0.532 | 0.415 | 0.781 [0.759, 0.789] | curl | 0.495 | 0.839 | 77, 61 |
+| xfs lan s3, 10,000 files | 3.002 | 1.787 | 0.601 [0.593, 0.609] | curl | 1.800 | 0.993 | 152, 115 |
+| xfs lan s4, zip of 10,000 | 1.760 | 1.478 | 0.843 [0.831, 0.852] | curl and unzip | 0.849 | 1.741 | 123, 94 |
+| xfs lan s5, second project | 0.095 | 0.073 | 0.772 [0.759, 0.798] | pooch (nov 8) | 0.271 | 0.270 | 37, 31 |
+| xfs lan s6, no-op | 0.025 | 0.024 | 0.950 [0.931, 1.166] | wget | 0.116 | 0.204 | 23, 23 |
+| ext4 home s1, 256 MiB (nov 8) | 23.014 | 23.020 | 0.998 [0.997, 1.000] | wget | 22.928 | 1.004 |  |
+| ext4 home s2, 1,000 files (nov 8) | 8.949 | 8.957 | 1.001 [0.995, 1.001] | aria2c | 8.880 | 1.009 |  |
+| ext4 home s7, resume (nov 8) | 13.238 | 13.367 | 1.010 [1.010, 1.011] | curl | 13.390 | 0.998 |  |
+| ext4 far s1, 4 MiB |  | 17.795 |  | curl | 13.180 | 1.350 [0.694, 2.292] | 28 |
+| ext4 far s2, 50 files (nov 8) |  | 5.779 |  | aria2c | 5.648 | 1.023 |  |
+| ext4 poor s1, 1 MiB |  | 14.932 |  | wget | 16.994 | 0.879 [0.525, 1.212] | 21 |
+| ext4 poor s2, 20 files (nov 8) |  | 8.100 |  | aria2c | 7.437 | 1.089 |  |
+
+fetchloom verifies every downloaded byte, fills a reusable content-addressed cache and places from it; curl writes straight to its target and checks with `sha256sum` afterwards. fetchloom is ahead of curl on every ext4 lan case and level with it on xfs s3. it is behind on xfs s4, a zip of 10,000 members, where xfs's reflink bookkeeping and the lock on each folder's namespace dominate unpacking (see [placing](../architecture/placing.md)). on lossy single files no tool is reliably faster: every tool's 15 runs spread from about 3 to 30 s, by where losses fall in the transfer, and fetchloom's median is the slowest of the four on far s1 and the fastest on poor s1, both well inside their intervals. against main, only ext4 s5 is slower, by 1 ms, within the 2% the a/b rule allows.
+
+peak memory is higher than main's on downloads. file bodies now come over their own HTTP/1.1 connections, up to four a host, which cut far s2 to 0.288 of its time. without HTTP/2's flow control, a lan download arrives faster than SHA-256 hashes it, and the hash queue, bounded at 16 MiB, fills. sent a 256 MiB file over HTTP/1.1 at full speed, main peaks as high: in two runs each, 48 and 60 MiB with transparent huge pages off and 68 and 85 MiB with them on, against 42 and 47, and 70 and 72, for final. huge pages stay on, since turning them off slowed placement and short commands ([placement and startup passes](#ab-passes-on-placement-and-startup-2026-11)).
+
+### scale
+
+one dataset of 100,000 or 1,000,000 files of 2,560 bytes, 1,000 to a folder, from the lab server on the lan profile. rounds alternate final and main: three at 100,000 files and two at 1,000,000. cold fills an empty cache; warm places from a full cache into a new project; settled is a sync with nothing to do; status, path and path-member read the project, path printing the dataset's folder and path-member one file's.
+
+| case | main s | final s | final/main | peak MiB final, main |
+|---|---:|---:|---:|---|
+| 100,000 files, cold | 18.59 | 9.27 | 0.498 | 208, 223 |
+| 100,000 files, warm | 1.02 | 0.94 | 0.928 | 201, 197 |
+| 100,000 files, settled | 0.54 | 0.40 | 0.738 | 97, 97 |
+| 100,000 files, status | 0.60 | 0.43 | 0.725 | 120, 120 |
+| 100,000 files, path | 0.67 | 0.41 | 0.613 | 120, 97 |
+| 100,000 files, path-member | 0.76 | 0.40 | 0.532 | 118, 119 |
+| 1,000,000 files, cold | 215.77 | 116.47 | 0.540 | 1251, 1254 |
+| 1,000,000 files, warm | 11.85 | 10.66 | 0.900 | 1166, 1081 |
+| 1,000,000 files, settled | 6.41 | 4.55 | 0.710 | 754, 771 |
+| 1,000,000 files, status | 7.29 | 5.45 | 0.747 | 850, 850 |
+| 1,000,000 files, path | 7.35 | 5.78 | 0.786 | 850, 907 |
+| 1,000,000 files, path-member | 8.65 | 4.89 | 0.566 | 854, 909 |
+
+## a/b passes on the linux lab, 2026-11
+
+each change below ran behind a switch in one build, against the same build with the switch off, in paired rounds shuffled with the [lab](benchmark-design.md)'s other tools, five to twelve rounds a case. a ratio is the median of new over old, with its 95% bootstrap interval where one was kept; under 1 is faster or smaller. a change stayed only if it won where it aimed and made no lan case slower (an interval's lower end above 1.02); it then became the only code and its switch went. a change that lost went with its code.
+
+| change | commit | result | outcome |
+|---|---|---|---|
+| several connections per host for file bodies | 92bc25d | far s2 0.288, poor s2 0.424; lan and home flat | kept |
+| no closing resume record for small downloads | 0462f98 | ext4 s3 0.840, xfs s3 0.757, xfs s2 0.831 | kept |
+| archive staging spread over 16 folders | b4fd36a | ext4 s4 0.798, xfs s4 0.830; cpu 0.66 | kept |
+| download permits released before publication | 8fce749 | ext4 s3 0.925, s2 0.942 | kept |
+| placement workers limited by parent folder, one on exfat | ff9e441 | wall flat; cpu 0.79 to 0.81; exfat cpu 85% lower | kept |
+| project scan in bounded parallel batches | 12cdbf6 | status at 100,000 files 0.600 s to 0.442 s | kept |
+| fast lock reader for commented locks | 0f4ecab | list at 100,000 files 0.213 s to 0.100 s; peak memory 334 MB to 78 MB | kept |
+| waiting `path` calls finish once the project is ready | 7393540 | 32 waiters 3.24 s to 0.25 s | kept |
+| download jobs built at admission | cfabec6 | peak memory 228 MB to 205 MB at 100,000 pins | kept |
+| hosts interleaved in the download queue | 53957ca | two-host fixture 0.764 | kept |
+| transparent huge pages off for the process | 24cd618 | peak memory 0.33 to 0.73 on every lan case, as ext4 s2 0.327 [0.311, 0.331]; wall flat there, but slower for a no-op sync and for placing from the cache, [measured alone](#ab-passes-on-placement-and-startup-2026-11) | dropped |
+| unfinished downloads spread over 16 folders | faed8f4 | ext4 s3 0.902 [0.809, 0.962], xfs s5 0.712 [0.499, 0.814] | kept |
+| a hardlink's details taken from its object | 79cc47c | xfs s4 0.933 [0.876, 0.954] | kept |
+| one flush per file instead of one `syncfs` a batch | e803ca7 | ext4 s3 1.567, s2 1.183 | dropped |
+| no-replace rename for new objects | 3dca829 | ext4 s4 1.090 | dropped |
+| parent folder handles kept between batches | 8a93d8e | s5 1.268 and 1.297 | dropped |
+| small copies instead of reflinks on xfs | 052c4e9 | xfs s4 1.245 | dropped |
+| project state written as a stream | 0f4fddc | no measured win | dropped |
+| fast large files split into ranges, from a link-rate probe | c095724 | live hugging face, 548 MB: 3.7 s against 5.6 s; but lan 1 GiB 1.075, home s1 1.035 [1.032, 1.037] and s7 1.025, with 1.5 to 1.6 times the cpu | dropped; splitting waits for a slow stream |
+| shorter download queues | none kept | xfs s1 1.108 [1.060, 1.181]; peak memory 0.866 on xfs s1 alone | dropped |
+| xfs staging through `O_TMPFILE` | none kept | xfs s4 0.955 [0.914, 1.026]; cpu 0.827 | dropped, no wall win |
+| `panic = unwind` for a clean thread error | none kept | no faster anywhere; abort up to 4% faster on s2; binary 14.5% larger | abort kept, with a startup thread probe (7e6ab3b) |
+
+## a/b passes on placement and startup, 2026-11
+
+the final benchmark found two cases slower than main: a no-op sync and placing from a full cache. measured alone, the build before the changes below took 1.19 times main's time for the no-op and 1.25 times to place 100,000 files, and profiles traced it to three causes. each change ran as a static musl build against the build before it, with main and every build run once a round in a shuffled order: six rounds placing 100,000 files from a full cache, 15 placing 1,000 one-file datasets and 40 no-op syncs of those datasets. a ratio is the median of new over old with its 95% bootstrap interval, and the rule above applied.
+
+| change | commit | result | outcome |
+|---|---|---|---|
+| placement work per file cut: each folder checked and grouped once, the root stripped once, results put in order without a sort, a worker woken only when one waits | 5911edb | 100,000 files 0.840 [0.832, 0.862]; 1,000 datasets 0.955 [0.948, 0.962]; no-op flat | kept |
+| transparent huge pages left on | 914b739 | 100,000 files 0.884 [0.873, 0.889]; 1,000 datasets 0.971 [0.959, 0.977]; no-op 0.918 [0.910, 0.924]; peak memory 1.17, 2.47 and 1.72 | kept |
+| mimalloc for libc's own allocations on musl | d2bc3e7 | no-op 0.833 [0.828, 0.838]; 1,000 datasets 1.007 [0.995, 1.015]; 100,000 files 1.017 [1.002, 1.021] | kept |
+
+with all three, against main: 100,000 files 0.944 [0.934, 0.948], 1,000 datasets 1.003 [0.991, 1.017] and the no-op 0.909 [0.905, 0.917].
+
+## flushing a few files on a busy disk, 2026-11-09
+
+the readme's first `add`, 18 KiB from hugging face, took 14 s on this machine's os disk, which a training job kept busy: the batch's one `syncfs` waits for everything any program wrote to the filesystem, and one took 16.7 s. the final benchmark measured d2bc3e7, and this change was measured on its own, below. the other commits since change nothing the lab times but a check for a git repository after each sync, a few system calls.
+
+the flush alone, after the same writes on the lab's disks, with the median of seven rounds for one file and nine for 64:
+
+| flush | ext4 | xfs |
+|---|---:|---:|
+| one 1 GiB file: fsync, then one `syncfs` | 1006.9, 1004.9 ms | 925.8, 927.5 ms |
+| 64 files of 64 KiB: fsync each on 8 threads, then one `syncfs` | 7.6, 4.1 ms | 14.4, 5.8 ms |
+
+on the busy os disk, one `syncfs` took a median 424 ms after one small file and up to 14.9 s, where fsync for each of 64 files took 13 to 190 ms.
+
+a sync of four small files from a local server, each build once a round in a shuffled order, 15 rounds: on the busy os disk 684 ms (worst 1,860) before and 185 ms (worst 216) after, 0.264 of the time; on the lab's idle nvme 17 ms either way, 0.973.
+
+| change | commit | result | outcome |
+|---|---|---|---|
+| the first 64 files of every batch flushed on their own | none kept | ext4 s1 1.078 [1.064, 1.303] in seven rounds; peak memory ext4 s2 1.151 [1.028, 1.266] and s3 1.078 [1.002, 1.146]: those 64 flushes held threads in every large batch | dropped |
+| a run of up to 64 downloads, copies or archive members flushed one by one, larger runs as before | 4639987 | ext4 s1 0.985 [0.894, 1.041] and xfs s1 1.004 [0.988, 1.025] in 15 rounds; ext4 s4 1.003 [0.909, 1.199], peak memory 1.033 [0.984, 1.110]; s2, s3, s5 and s6 run the same code as before | kept |
+
+## live sites against their own tools, 2026-11-09
+
+each service's public dataset from the [benchmark design](benchmark-design.md#tools), fetched on the shared machine of the final benchmark by fetchloom and by the service's own tool: five rounds, both tools in a new random order each round, every run with empty caches. `bench/live.py` ran them. fetchloom is the static musl build of f49f38e; the others are zenodo_get 3.1.0, `hf download` from huggingface_hub 0.35.3 with hf_xet 1.8.0 followed by `sha256sum -c`, kagglehub 0.3.13 and datahugger 0.13. a run counts only when every file it fetched matches the service's published SHA-256. a live site's speed changes from minute to minute, so, as the design says, each tool gets its median and range rather than a ratio.
+
+| service | dataset | files · size | fetchloom, median and range | own tool | its median and range | CPU s, fetchloom and own tool |
+|---|---|---|---|---|---|---|
+| zenodo | 8164711 | 1 · 102.0 MiB | 42.3 s, 38.0 to 43.9 | zenodo_get | 56.0 s, 34.4 to 101.7 | 0.84, 1.20 |
+| hugging face | stanfordnlp/imdb, plain_text parquet | 3 · 79.6 MiB | 5.3 s, 4.1 to 6.7 | `hf download` | 18.6 s, 15.5 to 19.7 | 0.35, 0.97 |
+| kaggle | zynicide/wine-reviews, version 4 | 1 · 50.5 MiB | 1.95 s, 1.81 to 2.63 | kagglehub | 7.2 s, 3.3 to 13.2 | 0.22, 0.65 |
+| figshare | 10.6084/m9.figshare.5616403 | 3 · 7.1 MiB | 1.51 s, 1.50 to 1.53 | datahugger | 7.2 s, 6.0 to 9.0 | 0.07, 0.71 |
+| dataverse | doi:10.7910/DVN/TJCLKP | 3 · 295 KiB | 1.03 s, 0.99 to 1.34 | datahugger | failed in 5 of 5 | 0.03, none |
+
+on hugging face, kaggle and figshare, fetchloom's slowest run was faster than the other tool's fastest. zenodo sends one file at its own pace, and its spread covers the difference: zenodo_get's fastest run beat fetchloom's fastest, and its slowest took more than twice as long. datahugger fetched dataverse's ingested `.tab` copy of a table instead of the published `.tsv`, which its own check reported as a checksum mismatch, so none of its runs counted; fetchloom fetched the published files. peak memory was 27 to 55 MiB for fetchloom and 36 to 127 MiB for the others.
 
 ## evidence limits
 
-these are non-reproducible historical observations, not benchmark results from the current harness. raw run records and complete reproduction commands were not retained alongside these tables. commits establish the implementation, not the measured ratios. missing machines, profiles, counts or statistics remain unknown; do not infer them or treat a reported percentage as a current guarantee.
+the sections from here on are non-reproducible historical observations, not benchmark results from the current harness. raw run records and complete reproduction commands were not retained alongside these tables. commits establish the implementation, not the measured ratios. missing machines, profiles, counts or statistics remain unknown; do not infer them or treat a reported percentage as a current guarantee.
 
 use the [benchmark workflow](../engineering/benchmarks.md) for new comparisons with retained commands, run records and independent checking.
 
@@ -29,63 +155,6 @@ placement was 2 to 3 times slower than in the earlier quiet window. the no-readb
 ## network
 
 network clients ran on W against a local test server's eth0 address with shaped traffic and an empty cache per run. "lan", "home" and "far" are the recorded profile names; their exact shaping parameters are not retained here. live rows name the service. paired configurations alternated. these results cannot be treated as fixed speeds for those services.
-
-## final pass on the linux lab, 2026-11-08
-
-the [lab](benchmark-design.md) on an azure Standard_NC24ads_A100_v4 (EPYC 7V13, 24 vCPU, nvme, loop-mounted ext4 and xfs), median wall seconds of five measured rounds per arm. "final" is the static musl build of this release; "main" is the static musl build of d168842. the best other tool comes from the earlier baseline campaign on the same machine and lab, except s2 and s3, where curl, aria2c and wget were measured again in the same session because main's own times had drifted by more than 5%. far and poor are indicative: their wall time varies by about 45% between runs.
-
-| case | main s | final s | final/main | best other tool | its s | final/best |
-|---|---:|---:|---:|---|---:|---:|
-| ext4 lan s1, 1 GiB | 2.507 | 2.627 | 1.048 | curl | 2.704 | 0.972 |
-| ext4 lan s2, 1,000 files | 0.464 | 0.428 | 0.922 | curl | 0.502 | 0.852 |
-| ext4 lan s3, 10,000 files | 2.734 | 1.913 | 0.700 | curl | 1.755 | 1.090 |
-| ext4 lan s4, zip of 10,000 | 0.953 | 0.781 | 0.820 | curl and unzip | 0.789 | 0.990 |
-| ext4 lan s5, second project | 0.080 | 0.085 | 1.064 | pooch | 0.286 | 0.296 |
-| ext4 lan s6, no-op | 0.030 | 0.032 | 1.073 | wget | 0.109 | 0.296 |
-| xfs lan s1 | 2.535 | 2.593 | 1.023 | curl | 2.556 | 1.015 |
-| xfs lan s2 | 0.553 | 0.482 | 0.872 | curl | 0.487 | 0.989 |
-| xfs lan s3 | 3.122 | 2.406 | 0.771 | curl | 1.835 | 1.312 |
-| xfs lan s4 | 1.769 | 1.484 | 0.839 | curl and unzip | 0.862 | 1.723 |
-| xfs lan s5 | 0.096 | 0.107 | 1.111 | pooch | 0.308 | 0.348 |
-| xfs lan s6 | 0.026 | 0.028 | 1.087 | wget | 0.110 | 0.252 |
-| ext4 home s1 | 23.007 | 22.936 | 0.997 | wget | 22.910 | 1.001 |
-| ext4 home s2 | 8.966 | 8.954 | 0.999 | aria2c | 8.865 | 1.010 |
-| ext4 home s7, resume | 13.253 | 13.348 | 1.007 | curl | 13.376 | 0.998 |
-| ext4 far s1 | 15.512 | 19.651 | 1.267 | wget | 14.133 | 1.390 |
-| ext4 far s2 | 31.484 | 5.772 | 0.183 | aria2c | 6.130 | 0.942 |
-| ext4 poor s1 | 20.486 | 8.855 | 0.432 | pooch | 4.832 | 1.832 |
-| ext4 poor s2 | 26.831 | 9.308 | 0.347 | aria2c | 7.848 | 1.186 |
-
-fetchloom verifies every downloaded byte, fills a reusable content-addressed cache and places from it; curl writes straight to its target and checks with `sha256sum` afterwards. the remaining gaps are xfs s3 and s4, where the lock on each folder's namespace and xfs's reflink bookkeeping dominate placement (see the architecture notes on [placing](../architecture/placing.md)).
-
-## a/b passes on the linux lab, 2026-11
-
-each change below ran behind a switch in one build, against the same build with the switch off, in paired rounds shuffled with the [lab](benchmark-design.md)'s other tools, five to twelve rounds a case. a ratio is the median of new over old, with its 95% bootstrap interval where one was kept; under 1 is faster or smaller. a change stayed only if it won where it aimed and made no lan case slower (an interval's lower end above 1.02); it then became the only code and its switch went. a change that lost went with its code.
-
-| change | commit | result | outcome |
-|---|---|---|---|
-| several connections per host for file bodies | 92bc25d | far s2 0.288, poor s2 0.424; lan and home flat | kept |
-| no closing resume record for small downloads | 0462f98 | ext4 s3 0.840, xfs s3 0.757, xfs s2 0.831 | kept |
-| archive staging spread over 16 folders | b4fd36a | ext4 s4 0.798, xfs s4 0.830; cpu 0.66 | kept |
-| download permits released before publication | 8fce749 | ext4 s3 0.925, s2 0.942 | kept |
-| placement workers limited by parent folder, one on exfat | ff9e441 | wall flat; cpu 0.79 to 0.81; exfat cpu 85% lower | kept |
-| project scan in bounded parallel batches | 12cdbf6 | status at 100,000 files 0.600 s to 0.442 s | kept |
-| fast lock reader for commented locks | 0f4ecab | list at 100,000 files 0.213 s to 0.100 s; peak memory 334 MB to 78 MB | kept |
-| waiting `path` calls finish once the project is ready | 7393540 | 32 waiters 3.24 s to 0.25 s | kept |
-| download jobs built at admission | cfabec6 | peak memory 228 MB to 205 MB at 100,000 pins | kept |
-| hosts interleaved in the download queue | 53957ca | two-host fixture 0.764 | kept |
-| transparent huge pages off for the process | 24cd618 | peak memory 0.33 to 0.73 on every lan case, as ext4 s2 0.327 [0.311, 0.331]; wall flat | kept |
-| unfinished downloads spread over 16 folders | faed8f4 | ext4 s3 0.902 [0.809, 0.962], xfs s5 0.712 [0.499, 0.814] | kept |
-| a hardlink's details taken from its object | 79cc47c | xfs s4 0.933 [0.876, 0.954] | kept |
-| one flush per file instead of one `syncfs` a batch | e803ca7 | ext4 s3 1.567, s2 1.183 | dropped |
-| no-replace rename for new objects | 3dca829 | ext4 s4 1.090 | dropped |
-| parent folder handles kept between batches | 8a93d8e | s5 1.268 and 1.297 | dropped |
-| small copies instead of reflinks on xfs | 052c4e9 | xfs s4 1.245 | dropped |
-| project state written as a stream | 0f4fddc | no measured win | dropped |
-| fast large files split into ranges, from a link-rate probe | c095724 | live hugging face, 548 MB: 3.7 s against 5.6 s; but lan 1 GiB 1.075, home s1 1.035 [1.032, 1.037] and s7 1.025, with 1.5 to 1.6 times the cpu | dropped; splitting waits for a slow stream |
-| shorter download queues | none kept | xfs s1 1.108 [1.060, 1.181]; peak memory 0.866 on xfs s1 alone | dropped |
-| xfs staging through `O_TMPFILE` | none kept | xfs s4 0.955 [0.914, 1.026]; cpu 0.827 | dropped, no wall win |
-| `panic = unwind` for a clean thread error | none kept | no faster anywhere; abort up to 4% faster on s2; binary 14.5% larger | abort kept, with a startup thread probe (7e6ab3b) |
 
 ## observations and rejected experiments
 
