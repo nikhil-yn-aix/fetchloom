@@ -13,7 +13,10 @@ command handlers order effects across modules. `Context` reads settings once and
 | [main.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/main.rs), [lib.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/lib.rs) | executable and public library entry | `main` |
 | [cli.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli.rs) | startup, settings, runtime and dispatch | `Context`, `run`, `jobs`, `splits`, `open_cache` |
 | [args.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/args.rs) | clap declarations | `Args`, `Global`, `Command`, `Filter`, `read` |
-| [project.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/project.rs) | project-changing commands and ready-path lookup | `Report`, `add`, `remove`, `sync`, `lock`, `path`, `sync_all` |
+| [add.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/add.rs) | adding a dataset: its name, its own sync and putting the project back when it fails | `add`, `AddProject`, `BeforeAdd`, `sync_add`, `restore`, `again`, `choose_name` |
+| [remove.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/remove.rs) | removing a dataset from data.toml, data.lock and the data folder | `remove` |
+| [project.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/project.rs) | `sync`, `lock` and the steps the project commands share | `Report`, `Outcome`, `sync`, `lock`, `sync_all`, `preview_all`, `find`, `hold`, `known` |
+| [path.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/path.rs) | ready-path lookup and the sync it runs when files are missing | `path`, `ready_path`, `planned_path`, `hold_path` |
 | [get.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/get.rs), [get/folder.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/get/folder.rs) | one-off retrieval of one link or several, link lists and destination checks | `Report`, `run`, `one`, `many`, `Outcome`, `check`, `put_all` |
 | [search.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/search.rs) | catalog search, candidate rows and explicit selection | `Report`, `run`, `pick`, `find` |
 | [picker.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/output/picker.rs) | terminal candidate selection and cancellation | `choose`, `selection_key`, `row` |
@@ -28,9 +31,9 @@ command handlers order effects across modules. `Context` reads settings once and
 
 ### startup
 
-`run` parses before creating the command context. output style and logging start before `-C`; an explicit trace path is created or truncated there, even for a dry run. version, help and completions return before `-C` and resource-setting validation. other commands change the working folder and read `Threads`; named commands also read job and rate limits. bare welcome and project status bypass the job and rate checks. the runtime uses up to four workers, subject to `Threads`. a fallible startup probe is joined before runtime construction, so an immediate thread-creation refusal follows the ordinary I/O error path.
+`run` parses before creating the command context. output style and logging start before `-C`; an explicit trace path is created or truncated there, even for a dry run. version, help and completions return before `-C` and resource-setting validation. other commands change the working folder and read `Threads`; named commands also read the settings file, `Machine` and the [settings](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/settings.rs) built from them, then the rate limit. `Machine::read` raises the open-file limit as far as the system allows. bare welcome and project status bypass the settings and rate checks. the runtime uses up to four workers, subject to `Threads`. a fallible startup probe is joined before runtime construction, so an immediate thread-creation refusal follows the ordinary I/O error path.
 
-built-in environment help describes the four-request cap per initial hostname; redirects keep that initial host’s slots.
+built-in environment help describes `FETCHLOOM_HOST_JOBS`, the request cap per initial hostname; redirects keep that initial host’s slots.
 
 network clients are created only where commands need them. `Net` delays TLS roots and proxy setup until the first request. version and help paths avoid that work.
 
@@ -90,6 +93,7 @@ put parsing and conflicts in `args.rs`, then pass the value through `Context` or
 |---|---|
 | [args.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/args.rs), [cli.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli.rs) | `cargo test --locked --lib cli::args::`; `cargo test --locked --lib cli::tests::` |
 | [basics.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/basics.rs), [caps.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/caps.rs) | `cargo test --locked --test cli basics::`; `cargo test --locked --test cli caps::` |
+| [add.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/add.rs), [remove.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/remove.rs), [path.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/path.rs) | `cargo test --locked --test cli add::`; `cargo test --locked --test cli remove::`; `cargo test --locked --test cli path::` |
 | [project.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/project.rs), [get.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/get.rs) | `cargo test --locked --test cli project::`; `cargo test --locked --test cli get::` |
 | [search.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/search.rs), [source search tests](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/source/search/tests.rs) | `cargo test --locked --test cli search::`; `cargo test --locked --lib source::search::` |
 | [list.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/list.rs), [CLI project tests](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/project.rs) | `cargo test --locked --lib cli::list::`; `cargo test --locked --test cli project::list_shows_each_dataset_with_its_source_and_size -- --exact` |

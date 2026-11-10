@@ -30,7 +30,7 @@ source checksum support covers MD5 and SHA-256. a known SHA-256 and size can all
 
 the cache is local and content-addressed: objects are named by SHA-256. projects reuse the same bytes rather than downloading a separate copy for each project.
 
-one user's processes can share it. on shared machines, give each user their own cache. a cache folder fetchloom creates itself on linux and macos is readable by you only. a group-writable cache is suitable only among trusted users: create its folder first with the group permissions you want, or set them with ACLs, and fetchloom keeps them. fetchloom has no cross-user administration or group-permission layer. use `copy = true` for students or jobs that edit inputs.
+one user's processes can share it. on shared machines, give each user their own cache. a cache folder fetchloom creates itself on linux and macos is readable by you only. a group-writable cache is suitable only among trusted users: create its folder first with the group permissions you want, or set them with ACLs, and fetchloom keeps them; [one cache for a whole lab](hpc.md#one-cache-for-a-whole-lab) gives the commands, on a cluster or a shared desktop alike. fetchloom has no cross-user administration or group-permission layer. use `copy = true` for students or jobs that edit inputs.
 
 successful project sync registers its root for garbage collection. `get` and standalone `lock` do not. [cache commands](commands/cache.md) covers retention, verification and cleanup; [cache folder](reference/cache-folder.md) covers locations and records.
 
@@ -60,9 +60,9 @@ sync preserves local conflicts unless forced. status differences and kept confli
 
 ## archives
 
-extraction is enabled for `.zip`, `.tar`, `.tar.gz`, `.tar.xz`, `.tar.zst`, `.tar.bz2`, `.tgz`, `.txz`, `.tzst`, `.tbz` and `.tbz2`, ignoring case. the bytes choose the decoder.
+extraction is enabled for `.zip`, `.7z`, `.tar`, `.tar.gz`, `.tar.xz`, `.tar.zst`, `.tar.bz2`, `.tgz`, `.txz`, `.tzst`, `.tbz` and `.tbz2`, ignoring case. the bytes choose the decoder.
 
-other names stay intact, including `.fastq.gz`, `.xlsx`, `.npz`, `.pt` and extensionless downloads. `.7z`, `.rar` and recognized names containing unsupported bytes stay packed with a warning. unsafe or damaged supported archives fail extraction. nested archives are not unpacked recursively. zip directories are checked before their entries are collected: at most 1,000,000 entries, 4,096-byte paths and 256 MiB of directory metadata work. a refused archive can still be kept packed.
+other names stay intact, including `.fastq.gz`, `.xlsx`, `.npz`, `.pt` and extensionless downloads. `.rar` and recognized names containing unsupported bytes stay packed with a warning. unsafe, damaged or encrypted supported archives fail extraction, as does a 7z compressed with a method fetchloom does not read, such as ppmd. nested archives are not unpacked recursively. zip directories are checked before their entries are collected: at most 1,000,000 entries, 4,096-byte paths and 256 MiB of directory metadata work. a refused archive can still be kept packed.
 
 use `--no-extract` with `add` or `get`, or `extract = false` in an existing manifest entry, to keep packed bytes. select and exclude patterns match the listed archive, not its members.
 
@@ -109,19 +109,34 @@ transfers retry transient failures, 4 more times by default or as `FETCHLOOM_RET
 fetchloom sync --yes
 ```
 
-approval is required above 1 GiB, not at exactly 1 GiB.
+approval is required above 1 GiB, not at exactly 1 GiB. `FETCHLOOM_ASK_ABOVE`, or `ask_above` in the [settings file](reference/environment.md#settings-file), moves that line, as `FETCHLOOM_ASK_ABOVE=50G` on a machine meant for big data.
 
 | download | bytes checked |
 |---|---|
 | `get` | known bytes still needing download; cached checksummed files and unpacked archives do not count |
 | project commands | known bytes still missing from the cache |
-| unknown source size | the server's length against the remaining download, or received bytes after a file passes 1 GiB |
+| unknown source size | the server's length against the remaining download, or received bytes after a file passes that size |
 | known source size | counted up front, as in the rows above; an answer stating another length is refused before download, and a body without a stated length stops once it passes the known size, so a larger download never slips past the approval |
 
 unknown sizes are checked per file, with at most one such question per batch. offline runs never ask for download approval.
+
+the disk holding the cache is checked too. when what a run is about to download needs more than that disk has free, counting each archive whose files are not known yet once more for unpacking, fetchloom asks before anything starts, or stops with `unconfirmed` and both numbers when no one can answer. a sync asks once for all its downloads, so parts that fit alone but not together are caught. `--yes` goes on anyway, as a disk that compresses what it stores can hold more than it tells. a file of unknown size is checked once its server states the length.
 
 `--yes` or `-y` answers yes to every question a person could be asked, never a [dataset search choice](commands/search.md#choosing-a-dataset). a question shows its default in capitals, as `[y/N]`: downloads and a project in your home folder default to no, saving a key you typed to yes. questions require interactive stdin and stderr. answer with y or yes, or n or no, then enter; enter alone takes the default, and any other answer, such as q, asks the question again. pipes, CI, [coding agents](ai-agents.md) and JSON mode cannot answer; an unapproved download fails with exit 1 and `unconfirmed`. a run asks before it places any file, so a no at the question says that nothing changed. the exception is a `sync` that has already written `data.lock`, which it does before it downloads what placing needs: that change stays, and the `Cancelled` line does not say nothing changed.
 
 ## interruptions
 
 at a download question, a sign-in prompt or the dataset picker, ctrl-c cancels the question and stops with exit 130, and the terminal shows what you type again. a cancel you choose is not an error: fetchloom prints one `Cancelled` line saying what was cancelled, such as `Cancelled the download of huge.bin (2.0 GiB), so nothing changed`, instead of `error:`. during other work, the first ctrl-c requests a stop, prints `Stopping (press ctrl-c again to quit at once)`, and preserves resumable bytes before exiting 130. a stop you ask for is not an error either: the run ends with one `Stopped` line saying where it stopped, such as `Stopped while talking to 127.0.0.1`, and a dim line under it says how much the unfinished downloads keep, together, which is what the next run goes on from. cache scans check between entries, and verification checks between hash reads. a second ctrl-c clears the progress bars and exits immediately with code 130. once a command's changes are in place, as when `add`, `sync`, `lock` or `remove` prints its last lines, a ctrl-c no longer stops it, and it exits 0.
+
+## deleting a dataset from a machine
+
+a data-use agreement can require deleting a dataset's bytes from a machine. fetchloom keeps them in more than one place, and frees only the ones it manages:
+
+1. in each project that uses the dataset, run `fetchloom remove <name>`, after `fetchloom remove <name> --dry-run` to see what goes. it keeps files you edited and other files in the dataset's folder, such as the `<path>.changed` copies sync kept: delete those yourself. deleting a whole project folder works too.
+2. delete the folders `fetchloom get` wrote; no project records them.
+3. run `fetchloom cache gc --now`, after `fetchloom cache gc --now --dry-run` to see what goes. it deletes the cached files no project needs, including what a deleted project folder alone needed, and every unfinished download no running fetchloom holds. temporary files under the cache's `tmp/` folder keep their one-day grace period even then.
+4. repeat this on each machine and cache that fetched the dataset, such as other computers, CI caches, container volumes and a lab's shared cache.
+
+a cached file stays while another project using the same cache pins the same bytes, under any dataset name, since projects share files by SHA-256. `fetchloom cache` lists the projects that use the cache.
+
+fetchloom cannot reach copies it did not make: backups, a mirror or shared drive you copied files to, a synced folder's trash or version history, and copies other programs made. it deletes a file the way `rm` does, without overwriting it, so snapshots, copy-on-write clones or the disk itself can keep the bytes, and fetchloom does not verify erasure. when an agreement requires that, follow your institution's procedure for the disk. the git history of `data.toml` and `data.lock` keeps the dataset's reference, file names, sizes and SHA-256, not its bytes.

@@ -2,8 +2,11 @@
 //! once their files are in, and refused whole when unsafe.
 
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Output;
+
+use sevenz_rust2::{ArchiveEntry, ArchiveWriter, SourceReader};
 
 use crate::support::{Result, Sandbox, Server, delete, edit, file, json, reply, text};
 
@@ -285,6 +288,44 @@ fn add_with_no_extract_writes_extract_false() -> Result {
     assert!(manifest.contains("extract = false"), "{manifest}");
     let folder = sandbox.work().join("data").join("dataset");
     assert_eq!(fs::read(folder.join("dataset.zip"))?, zip);
+    Ok(())
+}
+
+/// the files python.zip holds, under the same top folder, in one solid 7z block.
+fn seven_zip() -> Result<Vec<u8>> {
+    let mut entries = Vec::new();
+    let mut readers = Vec::new();
+    for (path, bytes) in FILES {
+        let mut entry = ArchiveEntry::new_file(&format!("dataset/{path}"));
+        entry.has_stream = !bytes.is_empty();
+        entries.push(entry);
+        readers.push(SourceReader::from(bytes));
+    }
+    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new()))?;
+    writer.push_archive_entries(entries, readers)?;
+    Ok(writer.finish()?.into_inner())
+}
+
+#[test]
+fn a_7z_unpacks_and_no_extract_keeps_it_packed() -> Result {
+    let seven = seven_zip()?;
+    let server = Server::start(
+        "/files/dataset.7z",
+        vec![file(&seven, "\"s1\""), file(&seven, "\"s1\"")],
+    )?;
+    let unpacked = Sandbox::new()?;
+    ok(&unpacked.run(&["add", &server.url])?)?;
+    holds_the_archive(&unpacked.work().join("data").join("dataset"))?;
+    let lock = fs::read_to_string(unpacked.work().join("data.lock"))?;
+    assert!(
+        lock.contains(&format!("unpacks_to = \"sha256:{TREE}\"")),
+        "{lock}"
+    );
+    let packed = Sandbox::new()?;
+    ok(&packed.run(&["add", "--no-extract", &server.url])?)?;
+    let folder = packed.work().join("data").join("dataset");
+    assert_eq!(fs::read(folder.join("dataset.7z"))?, seven);
+    assert_eq!(fs::read_dir(&folder)?.count(), 1, "only the 7z");
     Ok(())
 }
 
@@ -622,6 +663,28 @@ fn sync_drops_an_archive_extracted_by_a_failed_get() -> Result {
     assert!(
         !zip_object(&sandbox.cache()).exists(),
         "placed cached members left their packed archive behind"
+    );
+    Ok(())
+}
+
+/// an archive past a limit says which setting lifts it, for a person who trusts the archive.
+#[test]
+fn an_archive_past_a_limit_names_the_setting_that_lifts_it() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(&fixture("python.zip")?, "\"z1\"")])?;
+    let output = sandbox
+        .command(&["--json", "get", &server.url])
+        .env("FETCHLOOM_ARCHIVE_FILES", "3")
+        .output()?;
+    assert_eq!(output.status.code(), Some(10), "{}", text(&output.stderr)?);
+    let document = json(&output)?;
+    assert_eq!(
+        document["errors"][0]["message"],
+        "the archive holds more than 3 entries, the most fetchloom unpacks from one archive"
+    );
+    assert_eq!(
+        document["errors"][0]["help"],
+        "if you trust the archive, raise FETCHLOOM_ARCHIVE_FILES, or archive_files in the settings file. otherwise keep the archive packed with extract = false on its dataset in data.toml, or with --no-extract"
     );
     Ok(())
 }

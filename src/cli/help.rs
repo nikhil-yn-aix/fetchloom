@@ -36,10 +36,10 @@ the cache keeps each file once, under its fingerprint. a file in data/ is a
 link to it where the disk allows, or a copy, so projects that use the same file
 store it once. files in data/ are read-only by default.
 
-commit data.toml and data.lock with your code, and leave data/ out. anyone who
-clones the project runs `fetchloom sync` to place the pinned files. sync warns
-when it keeps edited or conflicting files. `fetchloom status` shows what
-differs.
+commit data.toml and data.lock with your code, with data.lock.d when a big
+dataset keeps its file list there, and leave data/ out. anyone who clones the
+project runs `fetchloom sync` to place the pinned files. sync warns when it
+keeps edited or conflicting files. `fetchloom status` shows what differs.
 
 `fetchloom get` fetches a dataset once, with no list and no receipt, for a
 quick look.";
@@ -48,23 +48,42 @@ quick look.";
 /// has the details; a test keeps the two naming the same variables.
 const ENVIRONMENT: &str = "fetchloom environment
 
-  FETCHLOOM_CACHE     the cache folder, instead of the system's cache folder
-  FETCHLOOM_OFFLINE   1 works offline, as --offline does
-  FETCHLOOM_JOBS      how many files download at once, 1 to 256; 8 by default.
-                      each site gets at most 4 at once
-  FETCHLOOM_RATE      a cap on download speed in bytes a second, as 500K or 2.5M
-  FETCHLOOM_RETRIES   how many more times a failed request is tried, 0 to 20;
-                      4 by default. raise it on a network that drops for minutes
-  FETCHLOOM_THREADS   a cap on local worker threads, 1 to 256
-  FETCHLOOM_SPLIT     0 never splits a slow download into parts, 1 always does
-  FETCHLOOM_LOG       a log filter such as fetchloom=debug, as -vv uses
-  FETCHLOOM_TRACE     a file to write a timeline of the run to, for profiling
-  FETCHLOOM_COLORS    other colors, as done=blue:accent=#d787ff
-  FETCHLOOM_NO_HINTS  1 drops the hint: and next: lines
-  FETCHLOOM_KEYRING   0 keeps keys out of the system's credential store
+  FETCHLOOM_CACHE      the cache folder, instead of the system's cache folder
+  FETCHLOOM_OFFLINE    1 works offline, as --offline does
+  FETCHLOOM_JOBS       how many files download at once, 1 to 256; 8 by default
+  FETCHLOOM_HOST_JOBS  how many of those one site gets at once, 1 to 256;
+                       4 by default
+  FETCHLOOM_RATE       a cap on download speed in bytes a second, as 2.5M
+  FETCHLOOM_RETRIES    how many more times a failed request is tried, 0 to 20;
+                       4 by default. raise it if the network drops for minutes
+  FETCHLOOM_TIMEOUT    seconds a site may send nothing before a try fails,
+                       1 to 3600; 30 by default
+  FETCHLOOM_ASK_ABOVE  a download bigger than this needs a yes, as 20G;
+                       1G by default
+  FETCHLOOM_MEMORY     memory for download buffers, as 512M; on linux a quarter
+                       of what is free by default, from 256M to 4G; else 256M
+  FETCHLOOM_MOST_FILES the most files one dataset may list; by default 1 for
+                       each 2K of FETCHLOOM_MEMORY, at least 100000
+  FETCHLOOM_ARCHIVE_FILES, FETCHLOOM_ARCHIVE_SIZE, FETCHLOOM_ARCHIVE_RATIO
+                       the most entries, bytes and times its size one archive
+                       unpacks to: 10000000, 16T and 1000 by default
+  FETCHLOOM_THREADS    a cap on local worker threads, 1 to 256
+  FETCHLOOM_SPLIT      0 never splits a slow download into parts, 1 always does
+  FETCHLOOM_SETTINGS   the settings file, instead of settings.toml in
+                       fetchloom's folder
+  FETCHLOOM_LOG        a log filter such as fetchloom=debug, as -vv uses
+  FETCHLOOM_TRACE      a file to write a timeline of the run to, for profiling
+  FETCHLOOM_COLORS     other colors, as done=blue:accent=#d787ff
+  FETCHLOOM_NO_HINTS   1 drops the hint: and next: lines
+  FETCHLOOM_KEYRING    0 keeps keys out of the system's credential store
 
   NO_COLOR, CLICOLOR, CLICOLOR_FORCE, TERM=dumb   color, as most tools read them
   CI, AI_AGENT, coding agents' variables   no questions, color or animation
+
+a settings file keeps cache, jobs, host_jobs, retries, timeout, ask_above,
+memory, most_files and the archive_ settings for every run, one per line, as
+jobs = 16. a variable wins over the file. fetchloom settings shows each value
+and where it came from.
 
 keys are read where each source's own tools keep them: HF_TOKEN and the hugging
 face token file, KAGGLE_API_TOKEN and ~/.kaggle, ZENODO_TOKEN, FIGSHARE_TOKEN,
@@ -394,7 +413,7 @@ mod tests {
             ),
             "{CONCEPTS}"
         );
-        assert!(flat(ENVIRONMENT).contains("each site gets at most 4 at once"));
+        assert!(flat(ENVIRONMENT).contains("how many of those one site gets at once"));
         assert!(flat(EXIT_CODES).contains("say yes with --yes"));
         for (name, text) in TOPICS {
             for word in ["initial host", "approve"] {

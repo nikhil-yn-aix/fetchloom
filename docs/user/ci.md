@@ -29,7 +29,7 @@ steps:
 - after a change to `data.lock`, `restore-keys` brings back the last cache, so only the files that changed download.
 - `cache gc --now` drops the files the new lock no longer needs before the cache is saved, so it does not grow with every change.
 - `--locked` fails with `lock.outdated`, exit 1, when `data.toml` and `data.lock` disagree, instead of changing the lock in CI.
-- without `--yes`, a download larger than 1 GiB fails the job with `unconfirmed`, exit 1, instead of starting.
+- without `--yes`, a download larger than 1 GiB, or the size `FETCHLOOM_ASK_ABOVE` sets, or one the cache's disk has no room for, fails the job with `unconfirmed`, exit 1, instead of starting.
 
 ## gitlab ci
 
@@ -50,9 +50,21 @@ restore-data:
 
 jobs on different systems, such as linux and windows runners, should use different prefixes, as the github key does with `runner.os`.
 
+a kubernetes job or another container keeps its cache on a volume instead; [notebooks and containers](notebooks.md#a-kubernetes-job) has an example with a read-only root filesystem.
+
 ## keys
 
 a private, gated or competition dataset needs its source's key in the job's environment, from the CI system's secrets: `HF_TOKEN` for hugging face, `KAGGLE_API_TOKEN` for kaggle, and the others in [environment](reference/environment.md#credentials). never write a key into the cache folder or the repository; fetchloom keeps keys out of its cache, logs and output.
+
+## exact inputs
+
+`--locked` trusts a cached file whose size and time still match, so a cached file that changed but kept both is placed as it is. a job that needs exactly the pinned bytes adds `--verify`:
+
+```sh
+fetchloom sync --locked --verify --yes
+```
+
+it hashes every placed file, downloads again any whose bytes differ from `data.lock`, and keeps the changed copy beside it as `<path>.changed`, with a warning. it reads every byte of the data, so it takes longer than plain `--locked`.
 
 ## checking the result
 

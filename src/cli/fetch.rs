@@ -161,7 +161,29 @@ impl Overall {
     }
 }
 
-type Approval = OnceLock<Result<(), Error>>;
+/// the one answer a run's downloads share once a large download asks, the size above which a
+/// download asks, and the cache folder whose disk a download needs room on.
+struct Approval {
+    answer: OnceLock<Result<(), Error>>,
+    above: u64,
+    cache: Option<std::path::PathBuf>,
+}
+
+impl Approval {
+    fn new(above: u64) -> Approval {
+        Approval {
+            answer: OnceLock::new(),
+            above,
+            cache: None,
+        }
+    }
+
+    /// also asks before a download the disk holding `cache` has no room for.
+    fn with_room(mut self, cache: &std::path::Path) -> Approval {
+        self.cache = Some(cache.to_path_buf());
+        self
+    }
+}
 
 /// one download as it runs: its bar, its part of the overall progress, and the question before
 /// a large file whose size only its server tells.
@@ -217,15 +239,12 @@ impl<'a> Watch<'a> {
             .get_or_init(|| self.output.bar("Downloading", self.job.label.clone()))
     }
 
-    fn approve(&self, size: &str) -> Result<(), Error> {
-        if let Some(answer) = self.approval.get() {
+    /// the run's one answer, asking `question` when no download asked before.
+    fn approve(&self, question: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
+        if let Some(answer) = self.approval.answer.get() {
             return answer.clone();
         }
-        let decide = || {
-            self.approval
-                .get_or_init(|| super::ask(self.output, self.yes, &self.job.label, size))
-                .clone()
-        };
+        let decide = || self.approval.answer.get_or_init(question).clone();
         // a terminal question must not occupy a network worker while it waits for an answer.
         if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
             handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
@@ -258,8 +277,18 @@ impl<'a> Watch<'a> {
             Event::Started { total, resumed, .. } => {
                 let left = total.map_or(0, |total| total.saturating_sub(resumed));
                 if self.job.fetch.expect.size.is_none() {
-                    if left > super::ASK_ABOVE {
-                        self.approve(&units::size(left))?;
+                    // a disk without room asks instead, and its question names the size too
+                    let free = self.approval.cache.as_deref().map(crate::space::free);
+                    if let (Some(cache), Some(free)) = (self.approval.cache.as_deref(), free)
+                        && !self.yes
+                        && crate::space::short(left, free).is_some()
+                    {
+                        let doing = format!("downloading {}", self.job.label);
+                        let free = free.unwrap_or_default();
+                        self.approve(|| super::ask_room(self.output, &doing, left, free, cache))?;
+                    } else if left > self.approval.above {
+                        let size = units::size(left);
+                        self.approve(|| super::ask(self.output, self.yes, &self.job.label, &size))?;
                     }
                     if let Some(total) = total
                         && !self.sized.swap(true, Ordering::Relaxed)
@@ -294,9 +323,9 @@ impl<'a> Watch<'a> {
                 self.bar().advance(bytes);
                 self.count(self.position.fetch_add(bytes, Ordering::Relaxed) + bytes);
                 let received = self.received.fetch_add(bytes, Ordering::Relaxed) + bytes;
-                if self.unbounded.load(Ordering::Relaxed) && received > super::ASK_ABOVE {
-                    let size = format!("more than {}", units::size(super::ASK_ABOVE));
-                    self.approve(&size)?;
+                if self.unbounded.load(Ordering::Relaxed) && received > self.approval.above {
+                    let size = format!("more than {}", units::size(self.approval.above));
+                    self.approve(|| super::ask(self.output, self.yes, &self.job.label, &size))?;
                     self.unbounded.store(false, Ordering::Relaxed);
                 }
             }
@@ -472,10 +501,11 @@ async fn run_each(
         std::iter::repeat_with(|| None).take(count).collect();
     let mut tasks = JoinSet::new();
     // more tasks than download slots keep every slot busy, and few enough keep memory flat
-    let in_flight = context.jobs * 2;
+    let in_flight = context.settings.jobs.value * 2;
     let mut done = 0;
     // unknown source sizes share one answer, once headers or received bytes show a large file.
-    let approval = Arc::new(Approval::new());
+    let approval =
+        Arc::new(Approval::new(context.settings.ask_above.value).with_room(cache.root()));
     let listings = again::Listings::default();
     // what each unfinished download holds, which a stop keeps for the next run
     let held: Arc<[AtomicU64]> = std::iter::repeat_with(AtomicU64::default)
@@ -830,7 +860,7 @@ mod tests {
             false,
             false,
         ));
-        context.jobs = 2;
+        context.settings.jobs.value = 2;
         context.offline = crate::net::Offline::Flag;
         let net = Arc::new(context.net());
         let (descriptions, urls): (Vec<_>, Vec<_>) = (0..32)
@@ -862,7 +892,7 @@ mod tests {
         ));
         assert_eq!(result.unwrap_err().kind, Kind::OfflineMissing);
         assert!(
-            made.get() <= context.jobs * 2,
+            made.get() <= context.settings.jobs.value * 2,
             "{} jobs were admitted",
             made.get()
         );
@@ -894,11 +924,11 @@ mod tests {
             total: None,
             resumed: 0,
         };
-        let approval = Approval::new();
+        let approval = Approval::new(crate::settings::ASK_ABOVE);
         let position = AtomicU64::new(0);
         let watch = Watch::new(&job, &output, &overall, &approval, false, &position);
         watch.on(&unknown()).unwrap();
-        watch.on(&Event::Bytes(super::super::ASK_ABOVE)).unwrap();
+        watch.on(&Event::Bytes(crate::settings::ASK_ABOVE)).unwrap();
         let stopped = watch.on(&Event::Bytes(1)).unwrap_err();
         assert_eq!(stopped.kind, Kind::Unconfirmed);
         assert_eq!(
@@ -913,16 +943,16 @@ mod tests {
             watch.on(&Event::Bytes(1)).unwrap_err().kind,
             Kind::Unconfirmed
         );
-        let fresh = Approval::new();
+        let fresh = Approval::new(crate::settings::ASK_ABOVE);
         let approved = Watch::new(&job, &output, &overall, &fresh, true, &position);
         approved.on(&unknown()).unwrap();
         approved
-            .on(&Event::Bytes(2 * super::super::ASK_ABOVE))
+            .on(&Event::Bytes(2 * crate::settings::ASK_ABOVE))
             .unwrap();
         let another = Watch::new(&job, &output, &overall, &fresh, false, &position);
         another.on(&unknown()).unwrap();
         another
-            .on(&Event::Bytes(2 * super::super::ASK_ABOVE))
+            .on(&Event::Bytes(2 * crate::settings::ASK_ABOVE))
             .unwrap();
         let told = Watch::new(&job, &output, &overall, &fresh, false, &position);
         let small = Event::Started {
@@ -930,7 +960,8 @@ mod tests {
             resumed: 0,
         };
         told.on(&small).unwrap();
-        told.on(&Event::Bytes(2 * super::super::ASK_ABOVE)).unwrap();
+        told.on(&Event::Bytes(2 * crate::settings::ASK_ABOVE))
+            .unwrap();
     }
 
     #[test]
@@ -963,11 +994,11 @@ mod tests {
         };
         let position = AtomicU64::new(0);
         for (total, resumed, needs_approval) in [
-            (super::super::ASK_ABOVE, 0, false),
-            (super::super::ASK_ABOVE + 1, 0, true),
-            (super::super::ASK_ABOVE + 1, 1, false),
+            (crate::settings::ASK_ABOVE, 0, false),
+            (crate::settings::ASK_ABOVE + 1, 0, true),
+            (crate::settings::ASK_ABOVE + 1, 1, false),
         ] {
-            let approval = Approval::new();
+            let approval = Approval::new(crate::settings::ASK_ABOVE);
             let watch = Watch::new(&job, &output, &overall, &approval, false, &position);
             let result = watch.on(&Event::Started {
                 total: Some(total),
@@ -1008,9 +1039,9 @@ mod tests {
             ticker: output.ticker("Downloading", String::new(), std::iter::empty()),
             length: std::sync::Mutex::default(),
         };
-        let approval = Approval::new();
+        let approval = Approval::new(crate::settings::ASK_ABOVE);
         let event = Event::Started {
-            total: Some(super::super::ASK_ABOVE + 1),
+            total: Some(crate::settings::ASK_ABOVE + 1),
             resumed: 0,
         };
         let position = AtomicU64::new(0);

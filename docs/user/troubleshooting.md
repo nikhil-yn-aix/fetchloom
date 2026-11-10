@@ -20,7 +20,7 @@ fetchloom --version -v >> fetchloom-debug.txt
 
 on windows, run these lines in cmd or powershell 7; windows powershell 5.1 rewrites redirected stderr. attach `fetchloom-debug.txt`, the exit code, and the `data.toml` and `data.lock` entries for the dataset. debug lines say whether each file came from the cache or a download, why a placed file was hashed again, which placement method was used and why a better one was given up, which host a stored credential was sent to, and each retry and redirect.
 
-credentials are logged by host and header, not by value. URL logins and recognized secret fields show as `***`; arbitrary secret fields cannot be identified reliably. local paths and dataset references appear too, so read the file before sharing it. `FETCHLOOM_LOG=fetchloom::net=debug` limits the log to one part of fetchloom when the full log is too long.
+credentials are logged by host and header, not by value. URL logins and recognized secret fields show as `***`; arbitrary secret fields cannot be identified reliably. the log also names local paths, such as the project folder, dataset references, and every link fetchloom asked for with its query, search words included, so read the file before sharing it. `FETCHLOOM_LOG=fetchloom::net=debug` limits the log to one part of fetchloom when the full log is too long.
 
 ## errors
 
@@ -31,8 +31,11 @@ credentials are logged by host and header, not by value. URL logins and recogniz
 | `error: <link> is missing` or `error: <link>... is missing` | `add` or `get` needs a reference | pass a dataset link, or a list to `get -i`; use `fetchloom get --help` for syntax |
 | `error: offline, and 1 file data.lock names is not in the cache` | an offline project needs uncached bytes | sync online first; remove `--offline` and unset `FETCHLOOM_OFFLINE` if it is `1`. a CI job can restore a cache that holds them, as [CI](ci.md) shows |
 | `error: gave up on huggingface.co after 5 tries` | the network or the site stayed down longer than the retries wait | run the same command when the network is back; downloaded bytes are kept and the next run goes on from them. on a network that drops for minutes, set `FETCHLOOM_RETRIES=10` |
+| `error: gave up on huggingface.co after 5 tries: could not connect to huggingface.co`, on a network whose proxy asks for your windows sign-in | the proxy wants NTLM or Kerberos, which fetchloom cannot send | run a local relay that signs in for you, as [company proxies](#company-proxies) shows |
 | `error: iris/iris.csv is not the file data.lock records` | downloaded bytes differ from the pin | investigate the source; upgrade only if the change is intended |
 | `error: downloading huge.bin needs 2.0 GiB, and fetchloom cannot ask you here` | a large download needs a yes, and no one is at a terminal to answer | check the size, then pass `--yes` if you want it |
+| `error: SSL_CERT_FILE names /etc/ssl/corp.pem, which holds no certificates fetchloom can read` | the variable names a missing file, or one without PEM certificates | unset it to use the system's certificates, or set it to a file of PEM certificates |
+| `error: this sync needs at least 170.0 GiB on the disk holding the cache at /home/ada/.cache/fetchloom, which has 150.0 GiB free` | the downloads, and the archives they unpack, need more than the cache's disk has free | free space there, or set `FETCHLOOM_CACHE` to a folder on a bigger disk. downloads already in the cache are kept. `--yes` goes on anyway, as on a disk that compresses |
 | `error: iris/iris.csv already exists with other contents` | `get` found conflicting local bytes | move the file somewhere safe or choose another folder with `-o` |
 | `error: dataset has no file or folder called not-a-file.csv` | the requested member is absent | use one of the dataset paths named in the error details |
 
@@ -56,8 +59,9 @@ if the new input is intended, run the suggested upgrade, sync and commit the loc
 | `warning: <path> is a link where data.lock places a file` | a link, or another entry, stands where a pinned file belongs | move what you need, then run `fetchloom sync --force`; it removes the link itself, never what it points to |
 | `warning: hf:datasets/mozilla-foundation/common_voice_17_0 holds only .gitattributes and README.md, no data files` | the owner moved the data elsewhere and left a readme saying where | read the dataset's README.md; if the data is gone, run `fetchloom remove <name>` |
 | `warning: iris was taken, so this one is iris-2` | the project already has a dataset with that name | keep it, or run `fetchloom remove iris-2` and add again with `--as <name>` |
-| status exits 0 with differences | differences are a successful result | inspect all eleven status arrays |
+| status exits 0 with differences | differences are a successful result | inspect every status array |
 | an input is read-only | default placement protects shared bytes | set `copy = true` on the dataset and sync |
+| another account on the same machine downloads the same data again | each account has its own cache, readable by its owner only | share one cache among people who trust each other, as [one cache for a whole lab](hpc.md#one-cache-for-a-whole-lab) shows |
 | a glob matches no files | it differs from listed paths or targets archive members | quote the glob and check [pattern rules](reference/data-toml.md#patterns) |
 | adding the same reference rejects different filters | the existing entry already owns that reference and settings | edit `data.toml` or pass an unused `--as` name |
 | an archive remains packed | the extension or bytes are unsupported, or extraction is disabled | check [archive rules](concepts.md#archives) |
@@ -93,6 +97,38 @@ warning: iris is inside onedrive, which breaks links, so the file was copied
 ```
 
 move the project outside synced storage if you want fetchloom to try hardlinks. reflinks may still work inside a synced folder. [windows](windows.md) covers drive choice and Defender scanning.
+
+## company proxies
+
+fetchloom sends its requests through the proxy that `HTTPS_PROXY` or `HTTP_PROXY` names. on windows and macos, the system's proxy settings fill in when those variables are unset. a proxy that inspects https needs its certificate in the system's certificate store, as the certificate error says.
+
+a proxy that asks for your windows sign-in, by NTLM or Kerberos, refuses every request until it gets that sign-in, which fetchloom cannot send. an https link then fails as `could not connect to <host>` after every retry, and a plain http link as `<host> answered 407`. `curl -v -x http://proxy.example.org:8080 https://huggingface.co`, with your proxy's address, shows `407 Proxy Authentication Required` and a `Proxy-Authenticate` header naming `NTLM` or `Negotiate`. a local relay can sign in for you: [px](https://github.com/genotrance/px) uses your windows sign-in, and [cntlm](https://github.com/versat/cntlm) the user name and password in its settings. both take requests from this machine on port 3128 by default, so point fetchloom there:
+
+```powershell
+$env:HTTPS_PROXY = 'http://127.0.0.1:3128'
+$env:HTTP_PROXY = 'http://127.0.0.1:3128'
+```
+
+```sh
+export HTTPS_PROXY=http://127.0.0.1:3128
+export HTTP_PROXY=http://127.0.0.1:3128
+```
+
+the variables win over the system's settings, and fetchloom reaches a proxy on a private or loopback address, such as a relay on your own machine. to keep the variables, put the lines in your shell's profile, as the next section shows.
+
+## slow or metered links
+
+`FETCHLOOM_RATE` caps the bytes fetchloom receives, all downloads together, such as `500K` for 500 KiB a second; [environment](reference/environment.md) gives the units. the settings file has no key for it, so to keep a cap in every session, set it in your shell's profile: `~/.bashrc` for bash, `~/.zshrc` for zsh, or the file `$PROFILE` names in powershell.
+
+```sh
+export FETCHLOOM_RATE=500K
+```
+
+```powershell
+$env:FETCHLOOM_RATE = '500K'
+```
+
+in a new terminal, `fetchloom settings` shows the `rate` row coming from the environment.
 
 ## project recovery
 

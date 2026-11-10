@@ -12,6 +12,8 @@ a terminal is a window where you type a command and press enter to run it.
 
 type each command below on its own line and press enter after it.
 
+with a screen reader, run `export TERM=dumb` in that terminal first, or `$env:TERM = 'dumb'` in powershell. fetchloom then writes plain lines: no colors, no redrawn progress bars, and ` - ` in place of symbols such as `·`. it also asks no questions, so a download over 1 GiB needs `--yes`, and plain words such as `iris` list the matching datasets, to add by their id, instead of opening a list to move through. `-q` keeps only answers, warnings and errors, `NO_COLOR=1` turns off colors alone, and `--json` gives one document for a script.
+
 ## install
 
 no release has been published yet, so the one-line installers and `pip install fetchloom` do not work. until the first release, build fetchloom from its source code. you do this once and it takes a few minutes.
@@ -140,7 +142,7 @@ the shared cache still holds the bytes. `fetchloom cache gc` frees bytes no proj
 fetchloom cache gc --now
 ```
 
-to remove the whole project, delete its folder.
+to remove the whole project, delete its folder. to remove every copy of a dataset from a machine, as a data-use agreement can require, follow [deleting a dataset from a machine](concepts.md#deleting-a-dataset-from-a-machine).
 
 ## uninstall
 
@@ -166,5 +168,6 @@ projects keep their `data.toml`, `data.lock` and `data/`; delete them with the p
 | see missing or edited files | [`status`](commands/status.md) |
 | use another site, such as kaggle or hugging face | [sources](sources/README.md) |
 | work without internet | [offline](concepts.md#offline) |
+| keep data between sessions of a hosted notebook or a container | [notebooks and containers](notebooks.md) |
 | change files in `data/` | [writable copies](concepts.md#placement) |
 | fix an error | [troubleshooting](troubleshooting.md) |

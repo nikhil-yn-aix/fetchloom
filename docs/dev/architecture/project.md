@@ -14,6 +14,7 @@
 | [manifest.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project/manifest.rs) | manifest parsing and edits that preserve comments | `Manifest`, `Entry`, `Reader`, `parse`, `with_dataset`, `without_dataset` |
 | [lock.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project/lock.rs) | pin validation and deterministic serialization | `Lock`, `Locked`, `LockedFile`, `parse`, `render`, `spec`, `timestamp` |
 | [lock/canonical.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project/lock/canonical.rs) | fast reader for fetchloom's own lock output | `read` |
+| [lock/lists.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project/lock/lists.rs) | the compressed file lists of datasets past 50,000 files in `data.lock.d` | `Listed`, `texts`, `listed`, `read`, `compress`, `is_part`, `inline` |
 | [state.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project/state.rs) | local observations and settled-sync evidence | `State`, `Placed`, `Look`, `Synced`, `nanos` |
 
 ## how it works
@@ -38,7 +39,7 @@ waiting commands poll every 200 ms, report the holder once and remain cancellabl
 
 a command that set out to start a project and added nothing removes `.fetchloom` with `Project::unstart`, taking out the lock file last while it still holds it. `hold` therefore checks, once it has the lock, that `.fetchloom/lock` still names the locked file (device and inode on unix, volume serial and file index on windows), and opens the name again when it does not, as partial claims do.
 
-`status`, `list`, a ready `path` and `lock --check` need no mutation hold. a `path` that waits must reread the manifest and check readiness again because the preceding command may have completed the work.
+`status`, `list`, a ready `path` and `lock --check` need no mutation hold. a `sync` that cannot take the hold for a local I/O reason, as on a checkout this user may not write, answers without it when it would write nothing to the project: the settled check a dry run uses, plus an ignore rule already in place. it then takes the cache's shared hold to list the project, or only reads the cache when that hold fails too. anything else keeps the hold's error. a `path` that waits must reread the manifest and check readiness again because the preceding command may have completed the work.
 
 ### publication
 
@@ -50,7 +51,7 @@ payload durability belongs to [placement](placing.md#copy-durability). writing s
 
 ## lock reading
 
-already canonical locks use the narrow reader first. the next pass skips blank lines and valid TOML comments around the writer’s fields and after values. hash signs inside escaped or plain strings stay data. field order, duplicate checks, sizes and safe paths retain the same validation; other hand-edited TOML falls back to the general parser.
+runs read a lock with `Lock::read`, which loads and checks the lists a format 2 lock names below the project; `Lock::parse` is for tests. a writer writes missing list parts before `data.lock`, and `Project::sweep_lists` removes parts no lock names once the new lock is final: right after `lock` and `sync` write it, and after `add` commits, since a failed add puts the old lock back. already canonical locks use the narrow reader first. the next pass skips blank lines and valid TOML comments around the writer’s fields and after values. hash signs inside escaped or plain strings stay data. field order, duplicate checks, sizes and safe paths retain the same validation; other hand-edited TOML falls back to the general parser.
 
 ## ready path waiters
 
@@ -70,7 +71,7 @@ a waiting `path` notices a changed state file and runs the normal read-only read
 |---|---|
 | [project.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project.rs), [manifest.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project/manifest.rs), [lock.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project/lock.rs), [state.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project/state.rs) | `cargo test --locked --lib project::` |
 | [concurrent.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/concurrent.rs) | `cargo test --locked --test cli concurrent::` |
-| [project.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/project.rs), [moved.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/moved.rs) | `cargo test --locked --test cli project::`; `cargo test --locked --test cli moved::` |
+| [project.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/project.rs), [add.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/add.rs), [moved.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/moved.rs) | `cargo test --locked --test cli project::`; `cargo test --locked --test cli add::`; `cargo test --locked --test cli moved::` |
 
 the lock reader models use fixed generated inputs and mutations to compare canonical and general TOML decoding, including escaped strings, integer limits, line endings, path rejection and deterministic rendering.
 

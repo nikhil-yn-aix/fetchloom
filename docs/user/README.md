@@ -17,6 +17,7 @@ new to fetchloom? start with [getting started](getting-started.md).
 | [remove](commands/remove.md) | remove an entry without discarding edited files |
 | [get](commands/get.md) | fetch data once without project files |
 | [cache](commands/cache.md) | inspect, collect or verify cached bytes |
+| [settings](commands/settings.md) | see each setting and where it came from |
 | [auth](commands/auth.md) | sign in for private, restricted or gated data with one key |
 | [completions](commands/completions.md) | let your shell complete commands and options |
 | [sources](sources/README.md) | compare accepted references, pins, credentials and limits |
@@ -40,7 +41,8 @@ new to fetchloom? start with [getting started](getting-started.md).
 | [project folder](reference/project-folder.md) | inspect local owner records and placement state |
 | [scripting](scripting.md) | use JSON recipes or the python helper |
 | [CI](ci.md) | keep data between CI jobs so it downloads once per lock change |
-| [clusters](hpc.md) | use a cluster's home and scratch disks, many jobs and offline nodes |
+| [clusters](hpc.md) | use a cluster's home and scratch disks, many jobs and offline nodes, or share one cache in a lab |
+| [notebooks and containers](notebooks.md) | keep the cache in hosted notebooks, dev containers and kubernetes jobs, with read-only roots and small disks |
 | [AI agents](ai-agents.md) | let a coding agent find and fetch data safely |
 | [windows](windows.md) | choose drives, avoid synced-folder surprises and handle paths |
 | [macos](macos.md) | find the cache, use apfs clones and icloud drive, and handle unicode names |
