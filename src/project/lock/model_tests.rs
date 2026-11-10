@@ -1,6 +1,8 @@
 //! generated valid locks exercise both readers instead of mostly rejecting random text.
 
+use super::derived::{Code, Input};
 use super::*;
+use crate::cache::Member;
 
 struct Tape<'a> {
     bytes: &'a [u8],
@@ -72,6 +74,13 @@ fn generated(bytes: &[u8]) -> Lock {
                     .then(|| digest::sha256(input.text().as_bytes())),
             });
         }
+        let extract = input.byte() & 1 != 0;
+        let access = [
+            Access::Public,
+            Access::Login,
+            Access::Terms,
+            Access::Unknown,
+        ][usize::from(input.byte()) % 4];
         let mut optional = || (input.byte() & 1 != 0).then(|| input.text());
         let title = optional();
         let license = optional();
@@ -80,44 +89,114 @@ fn generated(bytes: &[u8]) -> Lock {
             name: format!("set{dataset_index}"),
             reference: format!("https://example.org/{}", input.text()),
             spec: format!("sha256:{}", digest::sha256(bytes)),
+            extract,
             resolved: input.text(),
             title,
             license,
             doi,
+            access,
             timestamp: input.text(),
             files,
         });
     }
-    Lock { datasets }
+    let derived = (0..input.byte() % 3)
+        .map(|index| recipe(&mut input, index))
+        .collect();
+    Lock { datasets, derived }
+}
+
+/// a recipe's result with names, arguments and variables of every awkward kind, which a program
+/// could still be given, so the readers check their form rather than refusing them.
+fn recipe(input: &mut Tape, index: u8) -> Derived {
+    let given = |text: String| text.replace('\0', "");
+    let from = (0..=input.byte() % 2)
+        .map(|place| Input {
+            name: format!("set{place}{}", input.text()),
+            content: digest::sha256(input.text().as_bytes()),
+        })
+        .collect();
+    let run = (0..=input.byte() % 3)
+        .map(|place| given(format!("{place}{}", input.text())))
+        .collect();
+    let code = (0..input.byte() % 3)
+        .map(|place| Code {
+            path: format!(
+                "code/{place}/{}.py",
+                ["a", "名", "quote\"", "é"][usize::from(input.byte()) % 4]
+            ),
+            sha256: digest::sha256(input.text().as_bytes()),
+        })
+        .collect();
+    let env = (0..input.byte() % 3)
+        .map(|_| {
+            let name = ["SEED", "two words", "é", "a-b_c"][usize::from(input.byte()) % 4];
+            (name.to_owned(), given(input.text()))
+        })
+        .collect();
+    let files: Vec<Member> = (0..input.byte() % 4)
+        .map(|place| Member {
+            path: format!(
+                "out/{place}/{}",
+                ["x.csv", "café.csv", "名.csv"][usize::from(input.byte()) % 3]
+            ),
+            size: input.number() & i64::MAX.unsigned_abs(),
+            sha256: digest::sha256(input.text().as_bytes()),
+        })
+        .collect();
+    Derived {
+        name: format!("result{index}"),
+        from,
+        run,
+        code,
+        env,
+        key: digest::sha256(input.text().as_bytes()),
+        timestamp: input.text(),
+        tree: crate::cache::tree_hash(&files),
+        files,
+    }
+}
+
+/// the most files a generated dataset lists in data.lock itself, so some keep a list beside it.
+const INLINE: usize = 2;
+
+/// writes the lists `lock` keeps beside data.lock into a project folder.
+fn project(lock: &Lock) -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join(lists::FOLDER)).unwrap();
+    for (part, text) in lock.lists_with(INLINE) {
+        std::fs::write(root.path().join(part), lists::compress(&text).unwrap()).unwrap();
+    }
+    root
 }
 
 fn compare(lock: &Lock) {
-    let rendered = lock.render();
+    let root = project(lock);
+    let read = |text: &str| Lock::read(text, root.path()).unwrap();
+    let rendered = lock.render_with(INLINE);
+    let fast = canonical::read(&rendered, false);
     assert_eq!(
-        canonical::read(&rendered, false).as_ref(),
-        Some(lock),
+        fast.as_ref(),
+        Some(&parse_toml(&rendered).unwrap()),
         "{rendered}"
     );
-    let generic = Lock::parse_toml(&rendered, None).unwrap();
-    assert_eq!(&generic, lock, "{rendered}");
-    assert_eq!(Lock::parse(&rendered).as_ref().unwrap(), lock);
+    assert_eq!(&read(&rendered), lock, "{rendered}");
     assert_eq!(
-        canonical::read(&rendered.replace('\n', "\r\n"), false).as_ref(),
-        Some(lock)
+        canonical::read(&rendered.replace('\n', "\r\n"), false),
+        fast
     );
-    assert_eq!(
-        Lock::parse(&format!("\u{feff}{rendered}"))
-            .as_ref()
-            .unwrap(),
-        lock
-    );
-    assert_eq!(generic.render(), rendered);
+    assert_eq!(&read(&format!("\u{feff}{rendered}")), lock);
+    assert_eq!(read(&rendered).render_with(INLINE), rendered);
     let mut shuffled = lock.clone();
     shuffled.datasets.reverse();
     for dataset in &mut shuffled.datasets {
         dataset.files.reverse();
     }
-    assert_eq!(shuffled.render(), rendered);
+    shuffled.derived.reverse();
+    for derived in &mut shuffled.derived {
+        derived.code.reverse();
+        derived.files.reverse();
+    }
+    assert_eq!(shuffled.render_with(INLINE), rendered);
 }
 
 #[test]
@@ -131,29 +210,34 @@ fn lock_round_trips_both_readers() {
 #[test]
 fn lock_reader_mutations_agree() {
     for bytes in inputs() {
-        let text = generated(&bytes).render();
+        let lock = generated(&bytes);
+        let root = project(&lock);
+        let text = lock.render_with(INLINE);
         let variants = [
             text.replacen("version = 1", "version=1", 1),
             text.replacen("version = 1", "version = 0", 1),
+            text.replacen("version = 1", "version = 2", 1),
             text.replacen("size = ", "size = +", 1),
             text.replacen("size = ", "size = 0", 1),
             text.replacen("sha256 = \"", "sha256 = \"x", 1),
             text.replacen("path = \"", "path = \"../", 1),
             text.replacen(" },\n", ", unknown = 1 },\n", 1),
+            text.replacen("file_count = ", "file_count = 1", 1),
+            text.replacen("files_in = [", "files = [", 1),
             text.replace('\n', "\r\n"),
             text.trim_end().to_owned(),
             format!("{text}# comment\n"),
         ];
         for changed in variants {
-            let generic = Lock::parse_toml(&changed, None);
-            let normal = Lock::parse(&changed);
+            let generic = parse_toml(&changed);
+            let normal = parse(&changed);
             assert_eq!(normal.as_ref().ok(), generic.as_ref().ok(), "{changed}");
             for comments in [false, true] {
                 if let Some(fast) = canonical::read(&changed, comments) {
                     assert_eq!(generic.as_ref().ok(), Some(&fast), "{changed}");
                 }
             }
-            if let Ok(lock) = normal {
+            if let Ok(lock) = normal.and_then(|parsed| resolve(parsed, Some(root.path()))) {
                 compare(&lock);
             }
         }

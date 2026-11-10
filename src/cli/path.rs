@@ -4,8 +4,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use serde::Serialize;
+
 use super::args;
-use super::project::{Read, Waited, find, hold_until, known, net, sync_all};
+use super::project::{Read, Waited, find, hold_until, ignore_data, known, locked, sync_all};
 use super::sync::disk::Survey;
 use super::sync::place::Seen;
 use super::sync::{Loop, Upgrade};
@@ -16,11 +18,18 @@ use crate::error::{Error, Kind};
 use crate::name;
 use crate::plan;
 use crate::project::Project;
-use crate::project::lock::{self, Lock};
+use crate::project::lock::Lock;
 use crate::project::manifest::Manifest;
 use crate::project::state::Look;
 
-pub(super) async fn path(context: &Context, args: args::Path) -> Result<PathBuf, Error> {
+/// what `path --json` reports, as an object so it can grow.
+#[derive(Serialize)]
+pub(super) struct Report {
+    /// the absolute path of the dataset, or of the file or folder in it.
+    path: PathBuf,
+}
+
+pub(super) async fn path(context: &Context, args: args::Path) -> Result<Report, Error> {
     let project = find(&context.output)?;
     let before = state_stamp(&project);
     let (_, manifest) = project.manifest()?;
@@ -61,12 +70,19 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<PathBuf,
                 )? {
                     path
                 } else {
+                    if args.locked {
+                        locked(
+                            &project,
+                            &manifest,
+                            read.as_ref().map(|(lock, _)| lock),
+                            "run path without --locked",
+                        )?;
+                    }
                     let cache = match cache {
                         Some(cache) => cache,
                         None => open_cache()?,
                     };
-                    let work =
-                        Loop::new(context, &project, Arc::new(net(context, &manifest)), cache);
+                    let work = Loop::new(context, &project, Arc::new(context.net()), cache);
                     let seen = Seen {
                         manifest: digest::sha256(text.as_bytes()),
                         lock: read
@@ -84,6 +100,7 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<PathBuf,
                         Read::Planned(&seen),
                     )
                     .await?;
+                    ignore_data(&work, &manifest)?;
                     drop(held);
                     let lock = project.lock()?.unwrap_or_default();
                     let planned = plan::from_cache(&manifest, &lock, &work.cache)?;
@@ -96,7 +113,7 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<PathBuf,
     context.output.detail(
         "a placed file is a link to its file in the cache folder, or a copy of it; `fetchloom cache` shows the cache",
     );
-    Ok(path)
+    Ok(Report { path })
 }
 
 /// validates the answer against the same plan used to check readiness.
@@ -188,7 +205,7 @@ fn ready_path(
         manifest
             .datasets
             .get(name)
-            .is_some_and(|entry| locked.spec == lock::spec(entry))
+            .is_some_and(|entry| locked.drift(entry).is_none())
     });
     if !fresh {
         return Ok(None);
@@ -263,8 +280,8 @@ mod tests {
 
     use super::*;
     use crate::cli::project::tests::{pinned, waiting_project};
-    use crate::project::manifest;
     use crate::project::state::Synced;
+    use crate::project::{lock, manifest};
 
     fn waiter_state(
         project: &Project,
@@ -288,6 +305,7 @@ mod tests {
                     unpacks_to: None,
                 }],
             )],
+            ..Lock::default()
         };
         project.write(lock::FILE, lock.render().as_bytes()).unwrap();
         let mut state = State::default();
@@ -303,6 +321,7 @@ mod tests {
                 },
                 writable: true,
                 checked: 1,
+                adopted: false,
             },
         );
         state.synced = Some(Synced {

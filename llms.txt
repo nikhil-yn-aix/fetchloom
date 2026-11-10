@@ -15,7 +15,7 @@ fetchloom is uv for research data on windows, linux and macos, on x86_64 and arm
 - [list](docs/user/commands/list.md): dataset references, locked sizes and folders, or one dataset's files; ctrl-c stops reading
 - [search](docs/user/commands/search.md): concurrent public catalog search and explicit selection
 - [status](docs/user/commands/status.md): local differences and success-with-differences behavior
-- [path](docs/user/commands/path.md): absolute paths and implicit sync
+- [path](docs/user/commands/path.md): absolute paths, implicit sync, `--locked` and the `result.path` JSON answer
 - [remove](docs/user/commands/remove.md): remove entries and unchanged managed files
 - [get](docs/user/commands/get.md): one-off downloads, repeatable real batch folders, cancellable link lists and explicit output-folder link rules
 - [cache](docs/user/commands/cache.md): inspection, exclusively locked garbage collection and verification; filesystem failures retain their causes
@@ -34,13 +34,13 @@ fetchloom is uv for research data on windows, linux and macos, on x86_64 and arm
 - [dropbox](docs/user/sources/dropbox.md): shared file links and folder zips
 - [public cloud buckets](docs/user/sources/buckets.md): anonymous `s3://` and `gs://` prefixes, listing, pins and the public-only rule
 - [data.toml](docs/user/reference/data-toml.md): manifest keys, path rules, secret-URL rejection and credential-safe diagnostic citations
-- [data.lock](docs/user/reference/data-lock.md): lock fields, source records and hash encodings
+- [data.lock](docs/user/reference/data-lock.md): lock fields, extract and access, recipe results, source records and hash encodings
 - [JSON output](docs/user/reference/json-output.md): schema, command results, serialization and stdout failures, partial cache failures and work counters
 - [exit codes](docs/user/reference/exit-codes.md): stable error kinds and recovery decisions
 - [environment](docs/user/reference/environment.md): runtime settings, credentials and color behavior
 - [compatibility](docs/user/reference/compatibility.md): configured platform targets, terminals and build requirements
 - [cache folder](docs/user/reference/cache-folder.md): shared cache layout, durable records, URL fingerprints and unreadable change-mark errors
-- [project folder](docs/user/reference/project-folder.md): owner records, placement state and metadata publication
+- [project folder](docs/user/reference/project-folder.md): finding the project inside its git repository, owner records, placement state and metadata publication
 - [scripting](docs/user/scripting.md): JSON recipes, conflict checks and the python helper
 - [CI](docs/user/ci.md): a cache kept between jobs and keyed on data.lock, recipes for github actions and gitlab, keys from CI secrets and exact-input checks
 - [clusters](docs/user/hpc.md): home and scratch disks, many jobs, offline compute nodes, shared-disk locks, one cache for a lab and backups that keep hardlinks

@@ -29,7 +29,7 @@ fetchloom sync [options]
 
 1. find the project and read its manifest and lock.
 2. fail if `--locked` finds a missing or stale lock; otherwise update it, retaining unchanged entries. a dataset pinned for the first time gets a `Pinned` line of its own, with what it resolved to, its title, file count and size, so an entry whose id has a typo and pins an unrelated record stands out.
-3. reuse unchanged local files and cached objects, downloading missing bytes when online.
+3. reuse unchanged local files and cached objects, downloading missing bytes when online. a file fetchloom did not place that already holds the pinned bytes is adopted, as [already in place](#already-in-place) describes.
 4. check downloads against locked sizes and hashes, then place files and remove unchanged managed files no longer needed.
 5. save project state and register the project with the cache.
 6. in a git repository, add the data folder to `.gitignore` if needed, as `add` does, so a repository started after the first `add` stops listing `data/`.
@@ -48,13 +48,23 @@ error: iris/iris.csv is not the file data.lock records
 
 follow the upgrade hint only when you intend to change the input. [recovery](../concepts.md#recovery) covers expired download URLs and interrupted transfers.
 
+## already in place
+
+a file someone put at a pinned path before fetchloom placed it, such as one downloaded by hand, is adopted when it holds the pinned bytes: sync takes it as placed and counts it as unchanged. when `data.lock` or the source states the file's SHA-256, nothing is downloaded for it; otherwise the download that learns the hash puts the bytes in the cache. when the cache holds them and the drive makes hardlinks, sync then replaces the file with a link to the cache's copy, so one copy stays on disk. the file keeps its bytes until the link takes its name in one rename, and a file changed since sync looked at it stays as it is. stderr, matching a test:
+
+```text
+    Adopted data/iris · 1 file already held the pinned bytes, so it is now linked to the cache
+```
+
+a file in a dataset with `copy = true`, a file with another name, and a file whose bytes the cache does not hold stay as they are, and the line says so: `so it stays as it is`. `remove` later deletes an adopted file as it deletes the files sync placed, and warns that it was already there. a dry run lists adoptions under `Would adopt`, and a file whose hash only its download can tell under `Would check`.
+
 ## local changes
 
 without `--force`, edited files and conflicting untracked files stay in place. JSON lists them in `result.placement.kept`. unrelated extras are not included there; use [status](status.md) to find them.
 
-save your files before using `--force`. it can overwrite edited and untracked files at locked paths, and names each one as it does, as in `Replaced data/iris/iris.csv · your edit`; JSON lists them in `result.placement.overwritten`, and `--dry-run` warns about each first. it does not delete unrelated extras or edited files no longer needed.
+save your files before using `--force`. it can overwrite edited and untracked files at locked paths, and names each one as it does, as in `Replaced data/iris/iris.csv · your edit`; JSON lists them in `result.placement.overwritten`, and `--dry-run` warns about each first. it does not delete unrelated extras or edited files no longer needed. a file it replaces, or takes out of a locked file's way, keeps its bytes until the pinned files are in place: sync first renames it to `.fetchloom-<hex>.old` in the same folder, deletes that once the pinned files have their names, and renames it back when placing fails or is stopped. a run cut off midway can leave such a file, which status lists as extra.
 
-a file placed as a hardlink is the cache's own copy, which every project placing that file shares. an edit made in place through any link to it, after making the read-only file writable, changes that shared copy, so sync treats it as damage, not as a project's edit: it marks the cached copy as changed, downloads the file again and puts the pinned file back, without `--force`, in each project whose file is still that copy, the one that made the edit included. each of those projects keeps the changed copy beside the pinned file as `<path>.changed`, or `<path>.changed.2` and on when that name is taken, so the edit is not lost; status lists it as extra until you delete it. to edit a dataset's files, set `copy = true` for it. a file saved anew, as most editors save, is the project's own and stays an edit. the warning reads, with `<path>` replaced by the affected path:
+a file placed as a hardlink is the cache's own copy, which every project placing that file shares. an edit made in place through any link to it, after making the read-only file writable, changes that shared copy, so sync treats it as damage, not as a project's edit: it marks the cached copy as changed, downloads the file again and puts the pinned file back, without `--force`, in each project whose file is still that copy, the one that made the edit included. each of those projects keeps the changed copy beside the pinned file as `<path>.changed`, or `<path>.changed.2` and on when that name is taken, so the edit is not lost; status lists it as extra until you delete it. each project's `.changed` file is its own: while other projects' links still share the changed copy, sync clones or copies it rather than linking it, so editing one project's `.changed` file changes no other's. to edit a dataset's files, set `copy = true` for it. a file saved anew, as most editors save, is the project's own and stays an edit. the warning reads, with `<path>` replaced by the affected path:
 
 ```text
 warning: <path> was put back as pinned: it is linked to the cache's copy, which was changed. the changed copy is kept as <path>.changed
@@ -82,7 +92,7 @@ Would place data/cows · 1 file
          Ok dry run, nothing was changed
 ```
 
-each file it would download is listed with its size, or `size unknown` when only the download tells. a file whose hash only a download can learn counts as one to place. an archive this machine has not unpacked is listed with `Would open`, and its members are not counted, since only unpacking lists them. with `--force`, files it would overwrite are listed under `Would renew`; without it, they are named in warnings, as a real sync names them. `-v` names each file.
+each file it would download is listed with its size, or `size unknown` when only the download tells. a file whose hash only a download can learn counts as one to place; when a file already stands where it goes, it is listed under `Would check` instead, with no warning, since only the download tells whether it holds the pinned bytes. an archive this machine has not unpacked is listed with `Would open`, and its members are not counted, since only unpacking lists them. with `--force`, files it would overwrite are listed under `Would renew`; without it, they are named in warnings, as a real sync names them. `-v` names each file.
 
 `--locked` still checks the lock first. a project still as a complete sync left it has nothing to do, as a real sync finds, even when the cache was emptied since. offline, a dry run that would need a download fails as the sync would, with exit 20. this includes an edited hardlink whose shared cache object must be downloaded again, even if its read-only flag was restored. the dry run checks those bytes without writing a cache change mark. a dry run takes no project hold, so a sync running at the same time can change what it reports. JSON adds `dry_run` and `changes` to the usual result, as [JSON output](../reference/json-output.md#dry-runs) describes.
 

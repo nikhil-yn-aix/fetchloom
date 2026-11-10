@@ -217,14 +217,27 @@ fn read_owner(path: &Path) -> io::Result<(Vec<u8>, SystemTime)> {
 }
 
 impl Project {
-    /// the nearest folder at or above `start` that holds a data.toml.
+    /// the nearest folder at or above `start` that holds a data.toml, inside the git repository
+    /// `start` is in: a data.toml above the repository belongs to another history, so `-C` must
+    /// name it. each folder's data.toml is looked for before its `.git`.
     pub(crate) fn find(start: &Path) -> Option<Project> {
-        start
-            .ancestors()
-            .find(|folder| folder.join(manifest::FILE).is_file())
-            .map(|root| Project {
-                root: root.to_path_buf(),
-            })
+        for folder in start.ancestors() {
+            if folder.join(manifest::FILE).is_file() {
+                return Some(Project {
+                    root: folder.to_path_buf(),
+                });
+            }
+            if is_repository(folder) {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// where the git repository `start` is in begins: the nearest folder at or above it holding
+    /// `.git`.
+    pub(crate) fn repository(start: &Path) -> Option<&Path> {
+        start.ancestors().find(|folder| is_repository(folder))
     }
 
     pub(crate) fn manifest_path(&self) -> PathBuf {
@@ -241,7 +254,8 @@ impl Project {
                 self.unreadable(manifest::FILE, &err)
             }
         })?;
-        let manifest = Manifest::parse(&text)?;
+        let manifest = Manifest::parse(&text)
+            .map_err(|error| unmerged(manifest::FILE, &text).unwrap_or(error))?;
         Ok((text, manifest))
     }
 
@@ -256,7 +270,9 @@ impl Project {
         match fs::read_to_string(self.root.join(lock::FILE)) {
             Ok(text) => {
                 span.record("bytes", text.len());
-                Ok(Some((Lock::read(&text, &self.root)?, text)))
+                let lock = Lock::read(&text, &self.root)
+                    .map_err(|error| unmerged(lock::FILE, &text).unwrap_or(error))?;
+                Ok(Some((lock, text)))
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) if err.kind() == io::ErrorKind::InvalidData => Err(Error::new(
@@ -621,11 +637,7 @@ impl Project {
 
     /// the .gitignore that [`Project::ignore_in_git`] would write, or none when it writes nothing.
     pub(crate) fn ignored_in_git(&self, data_dir: &str) -> Result<Option<String>, Error> {
-        if !self
-            .root
-            .ancestors()
-            .any(|folder| folder.join(".git").exists())
-        {
+        if Project::repository(&self.root).is_none() {
             return Ok(None);
         }
         let path = self.root.join(".gitignore");
@@ -712,6 +724,36 @@ impl Project {
             err,
         )
     }
+}
+
+/// whether `folder` is where a git repository begins: it holds `.git`, as a folder or as the file
+/// a submodule or worktree has.
+fn is_repository(folder: &Path) -> bool {
+    folder.join(".git").exists()
+}
+
+/// the error for project file `name` when git left a merge it could not finish in its `text`:
+/// both sides between conflict lines at the start of a line, `<<<<<<<`, `|||||||`, `=======`
+/// and `>>>>>>>`. none when no such line is there.
+fn unmerged(name: &str, text: &str) -> Option<Error> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let line = text.lines().position(|line| {
+        line == "======="
+            || ["<<<<<<<", "|||||||", ">>>>>>>"].iter().any(|marker| {
+                line.strip_prefix(marker)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+            })
+    })?;
+    Some(
+        Error::new(
+            Kind::ProjectInvalid,
+            format!("{name} has an unfinished git merge conflict"),
+        )
+        .detail(format!("{name}:{}", line + 1))
+        // "by hand, then run" keeps the lock command out of the json fix: only a person can
+        // choose what each side keeps
+        .help("keep the datasets from both sides and delete git's <<<<<<<, ======= and >>>>>>> lines by hand, then run `fetchloom lock`"),
+    )
 }
 
 /// whether `path` still names the file `file` has open.
@@ -928,6 +970,36 @@ mod tests {
         let found = Project::find(&dir.path().join("a").join("b")).unwrap();
         assert_eq!(found.root, dir.path());
         assert!(Project::find(&tempfile::tempdir().unwrap().path().join("x")).is_none());
+    }
+
+    /// data.toml belongs to the git repository that commits it, so the search ends at the first
+    /// folder holding `.git`, as a folder or as the file a submodule or worktree has, once that
+    /// folder's own data.toml is checked.
+    #[test]
+    fn a_git_repository_ends_the_search_for_data_toml() {
+        let (dir, _) = project(&[
+            ("data.toml", ""),
+            ("folder/.git/HEAD", ""),
+            ("folder/sub/x.txt", ""),
+            ("file/.git", "gitdir: ../.git/worktrees/file\n"),
+            ("file/sub/x.txt", ""),
+            ("own/.git/HEAD", ""),
+            ("own/data.toml", ""),
+            ("own/sub/x.txt", ""),
+        ]);
+        for repository in ["folder", "file"] {
+            let inner = dir.path().join(repository);
+            for start in [inner.clone(), inner.join("sub")] {
+                assert!(Project::find(&start).is_none(), "{}", start.display());
+            }
+            assert_eq!(
+                Project::repository(&inner.join("sub")),
+                Some(inner.as_path())
+            );
+        }
+        let own = dir.path().join("own");
+        assert_eq!(Project::find(&own.join("sub")).unwrap().root, own);
+        assert_eq!(Project::find(dir.path()).unwrap().root, dir.path());
     }
 
     #[test]
@@ -1563,6 +1635,41 @@ mod tests {
         assert_eq!(lock.help.as_deref(), Some(lock::BROKEN));
     }
 
+    /// git leaves both sides of a merge it could not finish in the file, between its conflict
+    /// lines. fetchloom names that, and how to finish it, rather than the TOML mistake those
+    /// lines make, in either of git's conflict styles and either line ending.
+    #[test]
+    fn an_unfinished_merge_in_data_toml_or_data_lock_says_how_to_finish_it() {
+        let both = "[datasets.core]\nref = \"zenodo:1\"\n<<<<<<< HEAD\n\n[datasets.alpha]\nref = \"zenodo:2\"\n=======\n\n[datasets.beta]\nref = \"zenodo:3\"\n>>>>>>> beta\n";
+        let base =
+            "version = 1\r\n\r\n<<<<<<< ours\r\n||||||| base\r\n=======\r\n>>>>>>> theirs\r\n";
+        let (_dir, project) = project(&[(manifest::FILE, both), (lock::FILE, base)]);
+        let help = "keep the datasets from both sides and delete git's <<<<<<<, ======= and >>>>>>> lines by hand, then run `fetchloom lock`";
+        let manifest = project.manifest().unwrap_err();
+        assert_eq!(manifest.kind, Kind::ProjectInvalid);
+        assert_eq!(
+            manifest.message,
+            "data.toml has an unfinished git merge conflict"
+        );
+        assert_eq!(manifest.details, ["data.toml:3"]);
+        assert_eq!(manifest.help.as_deref(), Some(help));
+        let lock = project.lock_and_text().unwrap_err();
+        assert_eq!(lock.kind, Kind::ProjectInvalid);
+        assert_eq!(
+            lock.message,
+            "data.lock has an unfinished git merge conflict"
+        );
+        assert_eq!(lock.details, ["data.lock:3"]);
+        assert_eq!(lock.help.as_deref(), Some(help));
+        fs::write(project.manifest_path(), "[datasets.x\n<<<<<<<<\n").unwrap();
+        let mistake = project.manifest().unwrap_err();
+        assert!(
+            mistake.message.starts_with("data.toml is not valid TOML"),
+            "{}",
+            mistake.message
+        );
+    }
+
     #[test]
     fn missing_and_unreadable_metadata_are_not_treated_as_parse_errors() {
         let (_dir, project) = project(&[]);
@@ -1596,6 +1703,7 @@ mod tests {
                 },
                 writable: true,
                 checked: 43,
+                adopted: false,
             },
         );
         state.synced = Some(Synced {

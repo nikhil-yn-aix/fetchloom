@@ -10,7 +10,7 @@ use tracing::Instrument as _;
 
 use super::args::Add;
 use super::project::{
-    Outcome, Report, committed, dry_run_done, hold, ignore_data, net, preview_all, preview_ignore,
+    Outcome, Report, committed, dry_run_done, hold, ignore_data, preview_all, preview_ignore,
     register,
 };
 use super::sync::disk::{self, Survey};
@@ -191,6 +191,7 @@ pub(super) async fn add(context: &Context, mut args: Add) -> Result<Report, Erro
     let dry_run = args.dry.dry_run;
     let here =
         std::env::current_dir().map_err(|err| Error::io("cannot read the current folder", &err))?;
+    super::search::refuse_local(&args.link)?;
     let found = Project::find(&here);
     let starting = found.is_none();
     let project = found.unwrap_or_else(|| Project { root: here.clone() });
@@ -350,7 +351,7 @@ async fn add_held(
         project.check_writable()?;
     }
     let manifest = &adding.manifest;
-    let net = Arc::new(net(context, manifest));
+    let net = Arc::new(context.net());
     let parsed = validate_add(context, manifest, &net, &args)?;
     let cache = if dry_run {
         peek_cache()?
@@ -1260,6 +1261,7 @@ mod tests {
                 lock::spec(&manifest.datasets["a"]),
                 vec![pinned_file("a", "https://example.org/a", b"a")],
             )],
+            ..Lock::default()
         };
         project.write(manifest::FILE, text.as_bytes()).unwrap();
         project.write(lock::FILE, old.render().as_bytes()).unwrap();

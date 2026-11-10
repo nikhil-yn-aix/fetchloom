@@ -668,10 +668,12 @@ mod tests {
                 name: "set".to_owned(),
                 reference: "https://example.org/set.zip".to_owned(),
                 spec: String::new(),
+                extract: true,
                 resolved: "https://example.org/set.zip".to_owned(),
                 title: None,
                 license: None,
                 doi: None,
+                access: crate::source::Access::Unknown,
                 timestamp: String::new(),
                 files: vec![LockedFile {
                     path: "set.zip".to_owned(),
@@ -682,6 +684,7 @@ mod tests {
                     unpacks_to: Some(tree),
                 }],
             }],
+            ..Lock::default()
         };
         let mut whole = Needed::default();
         add_with_stop(&mut whole, &cache, &lock, &Stop::default()).unwrap();

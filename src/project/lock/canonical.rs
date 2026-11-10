@@ -2,14 +2,19 @@
 //! other TOML returns none, so the general reader retains its validation and exact errors.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
-use super::{Lock, Locked, LockedFile, VERSION};
+use super::derived::{self, Code, Derived, Input};
+use super::lists::Listed;
+use super::{Locked, LockedFile, Parsed, VERSION, prefixed};
 use crate::digest::{Md5, Sha256};
 use crate::name;
+use crate::source::Access;
 
-/// the lock `text` holds, when it is in the exact form [`Lock::render`] writes, with either line
-/// ending. `comments` additionally accepts blank lines and valid TOML comments around it.
-pub(super) fn read(text: &str, comments: bool) -> Option<Lock> {
+/// the datasets `text` gives, when it is in the exact form [`super::Lock::render`] writes, with
+/// either line ending. `comments` additionally accepts blank lines and valid TOML comments around
+/// it.
+pub(super) fn read(text: &str, comments: bool) -> Option<Vec<Parsed>> {
     let mut lines = Lines {
         rest: text,
         comments,
@@ -17,7 +22,7 @@ pub(super) fn read(text: &str, comments: bool) -> Option<Lock> {
     if lines.next()? != format!("version = {VERSION}") {
         return None;
     }
-    let mut datasets: Vec<Locked> = Vec::new();
+    let mut datasets: Vec<Parsed> = Vec::new();
     loop {
         lines.skip_comments()?;
         if lines.rest.is_empty() {
@@ -32,13 +37,13 @@ pub(super) fn read(text: &str, comments: bool) -> Option<Lock> {
         let dataset = dataset(&mut lines)?;
         if datasets
             .last()
-            .is_some_and(|last| last.name >= dataset.name)
+            .is_some_and(|last| last.name() >= dataset.name())
         {
             return None;
         }
         datasets.push(dataset);
     }
-    Some(Lock { datasets })
+    Some(datasets)
 }
 
 /// the lines of a text that ends every line with `\n` or `\r\n`.
@@ -90,6 +95,15 @@ impl<'a> Lines<'a> {
         rest.is_empty().then(|| value.into_owned())
     }
 
+    /// the number of a line `key = 123`, when the next line is one.
+    fn number(&mut self, key: &str) -> Option<u64> {
+        let digits = self.next()?.strip_prefix(key)?.strip_prefix(" = ")?;
+        if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        integer(digits)
+    }
+
     /// whether the next line sets `key`, leaving it unread.
     fn sets(&mut self, key: &str) -> bool {
         if self.skip_comments().is_none() {
@@ -125,10 +139,18 @@ fn uncommented(line: &str) -> Option<&str> {
     Some(line.trim_end_matches([' ', '\t']))
 }
 
-fn dataset(lines: &mut Lines) -> Option<Locked> {
+fn dataset(lines: &mut Lines) -> Option<Parsed> {
     let name = lines.value("name")?;
+    if lines.sets("from") {
+        return recipe(name, lines);
+    }
     let reference = lines.value("ref")?;
     let spec = lines.value("spec")?;
+    // the writer records extract only when it is false
+    let extract = !lines.sets("extract");
+    if !extract && lines.next()? != "extract = false" {
+        return None;
+    }
     let resolved = lines.value("resolved")?;
     let mut optional = [None, None, None];
     for (key, value) in ["title", "license", "doi"].into_iter().zip(&mut optional) {
@@ -137,8 +159,16 @@ fn dataset(lines: &mut Lines) -> Option<Locked> {
         }
     }
     let [title, license, doi] = optional;
+    let mut access = Access::Unknown;
+    if lines.sets("access") {
+        let word = lines.value("access")?;
+        access = [Access::Public, Access::Login, Access::Terms]
+            .into_iter()
+            .find(|access| access.word() == word)?;
+    }
     let timestamp = lines.value("locked")?;
     let mut files: Vec<LockedFile> = Vec::new();
+    let mut listed = None;
     match lines.next()? {
         "files = []" => {}
         "files = [" => loop {
@@ -154,19 +184,140 @@ fn dataset(lines: &mut Lines) -> Option<Locked> {
             }
             files.push(file);
         },
-        _ => return None,
+        line => listed = Some(list(line, lines)?),
     }
-    Some(Locked {
+    let locked = Locked {
         name,
         reference,
         spec,
+        extract,
         resolved,
         title,
         license,
         doi,
+        access,
         timestamp,
         files,
+    };
+    Some(Parsed::Source(locked, listed))
+}
+
+/// a list kept beside data.lock: the line `files_in = ["…", "…"]`, then the lines of
+/// `file_count`, `file_bytes` and `files_sha256`.
+fn list(line: &str, lines: &mut Lines) -> Option<Listed> {
+    Some(Listed {
+        parts: strings(line.strip_prefix("files_in = ")?)?,
+        count: lines.number("file_count")?,
+        bytes: lines.number("file_bytes")?,
+        sha256: prefixed(&lines.value("files_sha256")?)?,
     })
+}
+
+/// a dataset a recipe made, after its name: `from` and `code` a line an entry, `run` on one line,
+/// `env` when it has variables, then `key`, `locked`, `tree` and the list of its files.
+fn recipe(name: String, lines: &mut Lines) -> Option<Parsed> {
+    if lines.next()? != "from = [" {
+        return None;
+    }
+    let mut from = Vec::new();
+    loop {
+        let line = lines.next()?;
+        if line == "]" {
+            break;
+        }
+        let (input, rest) = string(line.strip_prefix("  { name = ")?)?;
+        let (content, rest) = string(rest.strip_prefix(", content = ")?)?;
+        if rest != " }," {
+            return None;
+        }
+        from.push(Input {
+            name: input.into_owned(),
+            content: prefixed(&content)?,
+        });
+    }
+    let run = strings(lines.next()?.strip_prefix("run = ")?)?;
+    let mut code = Vec::new();
+    match lines.next()? {
+        "code = []" => {}
+        "code = [" => loop {
+            let line = lines.next()?;
+            if line == "]" {
+                break;
+            }
+            let (path, rest) = string(line.strip_prefix("  { path = ")?)?;
+            let (sha256, rest) = string(rest.strip_prefix(", sha256 = ")?)?;
+            if rest != " }," {
+                return None;
+            }
+            code.push(Code {
+                path: path.into_owned(),
+                sha256: Sha256::from_hex(&sha256)?,
+            });
+        },
+        _ => return None,
+    }
+    let mut env = BTreeMap::new();
+    if lines.sets("env") {
+        let mut rest = lines.next()?.strip_prefix("env = { ")?.strip_suffix(" }")?;
+        loop {
+            let (variable, after) = key(rest)?;
+            let (value, after) = string(after.strip_prefix(" = ")?)?;
+            if env
+                .last_key_value()
+                .is_some_and(|(last, _): (&String, _)| *last >= variable)
+            {
+                return None;
+            }
+            env.insert(variable, value.into_owned());
+            if after.is_empty() {
+                break;
+            }
+            rest = after.strip_prefix(", ")?;
+        }
+    }
+    let key = prefixed(&lines.value("key")?)?;
+    let timestamp = lines.value("locked")?;
+    let tree = prefixed(&lines.value("tree")?)?;
+    let listed = list(lines.next()?, lines)?;
+    let derived = Derived {
+        name,
+        from,
+        run,
+        code,
+        env,
+        key,
+        timestamp,
+        tree,
+        files: Vec::new(),
+    };
+    derived::check(&derived).ok()?;
+    Some(Parsed::Derived(derived, listed))
+}
+
+/// a one-line array of basic strings, `["…", "…"]`, holding at least one.
+fn strings(text: &str) -> Option<Vec<String>> {
+    let mut rest = text.strip_prefix('[')?.strip_suffix(']')?;
+    let mut values = Vec::new();
+    loop {
+        let (value, after) = string(rest)?;
+        values.push(value.into_owned());
+        if after.is_empty() {
+            return Some(values);
+        }
+        rest = after.strip_prefix(", ")?;
+    }
+}
+
+/// the key at the start of `text`, bare or a basic string, and the text after it.
+fn key(text: &str) -> Option<(String, &str)> {
+    if text.starts_with('"') {
+        let (key, rest) = string(text)?;
+        return Some((key.into_owned(), rest));
+    }
+    let end = text
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .unwrap_or(text.len());
+    (end > 0).then(|| (text[..end].to_owned(), &text[end..]))
 }
 
 /// one line of a `files` array: `  { path = "…", size = 1, sha256 = "…", url = "…" },`, with
@@ -257,7 +408,9 @@ fn refused(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Lock;
     use super::*;
+    use crate::cache::Member;
     use crate::digest;
 
     fn file(path: &str, index: usize) -> LockedFile {
@@ -291,10 +444,16 @@ mod tests {
             name: name.to_owned(),
             reference: format!("zenodo:{name}"),
             spec: format!("sha256:{}", digest::sha256(name.as_bytes())),
+            extract: !extra,
             resolved: format!("zenodo:{name}@1"),
             title: extra.then(|| "Iris \"classic\"\tset\nline\r\u{1f}\u{7}".to_owned()),
             license: extra.then(|| "CC-BY-4.0".to_owned()),
             doi: extra.then(|| "10.5281/zenodo.3608990".to_owned()),
+            access: if extra {
+                Access::Terms
+            } else {
+                Access::Unknown
+            },
             timestamp: "2026-10-27T17:30:00Z".to_owned(),
             files: files.to_vec(),
         };
@@ -302,6 +461,7 @@ mod tests {
             Lock::default(),
             Lock {
                 datasets: vec![dataset("only", &files, true)],
+                ..Lock::default()
             },
             Lock {
                 datasets: vec![
@@ -309,12 +469,66 @@ mod tests {
                     dataset("b", &files[..3], true),
                     dataset("c", &files[3..], false),
                 ],
+                derived: vec![recipe("b-small", 2), recipe("d", 0)],
             },
         ]
     }
 
-    fn full(text: &str) -> Lock {
-        Lock::parse_toml(text, None).unwrap()
+    /// a recipe's result of `count` files, with escapes and unicode in its command, code and
+    /// variables.
+    fn recipe(name: &str, count: usize) -> Derived {
+        let files: Vec<Member> = (0..count)
+            .map(|index| Member {
+                path: format!("out/\u{e9}t\u{e9} {index}.csv"),
+                size: index as u64,
+                sha256: digest::sha256(&[u8::try_from(index).unwrap()]),
+            })
+            .collect();
+        Derived {
+            name: name.to_owned(),
+            from: vec![
+                Input {
+                    name: "b".to_owned(),
+                    content: digest::sha256(b"b"),
+                },
+                Input {
+                    name: "a".to_owned(),
+                    content: digest::sha256(b"a"),
+                },
+            ],
+            run: vec![
+                "python3".to_owned(),
+                "say \"hi\"\t{b}".to_owned(),
+                "{out}".to_owned(),
+            ],
+            code: if count == 0 {
+                Vec::new()
+            } else {
+                vec![
+                    Code {
+                        path: "clean.py".to_owned(),
+                        sha256: digest::sha256(b"clean"),
+                    },
+                    Code {
+                        path: "lib/\u{540d}.py".to_owned(),
+                        sha256: digest::sha256(b"lib"),
+                    },
+                ]
+            },
+            env: [("SEED", "1"), ("two words", "a \"b\""), ("\u{e9}", "")]
+                .into_iter()
+                .take(count + 1)
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect(),
+            key: digest::sha256(name.as_bytes()),
+            timestamp: "2026-11-10T00:00:00Z".to_owned(),
+            tree: crate::cache::tree_hash(&files),
+            files,
+        }
+    }
+
+    fn full(text: &str) -> Vec<Parsed> {
+        super::super::parse_toml(text).unwrap()
     }
 
     #[test]
@@ -322,8 +536,11 @@ mod tests {
         for lock in samples() {
             let text = lock.render();
             assert_eq!(read(&text, false), Some(full(&text)), "{text}");
-            assert_eq!(read(&text, false), Some(lock.clone()));
-            assert_eq!(read(&text.replace('\n', "\r\n"), false), Some(lock));
+            assert_eq!(read(&text, false), Some(lock.parsed()));
+            assert_eq!(
+                read(&text.replace('\n', "\r\n"), false),
+                Some(lock.parsed())
+            );
         }
         let text = samples()[1].render().replacen("\\t", "\t", 1);
         assert_eq!(
@@ -331,6 +548,22 @@ mod tests {
             Some(full(&text)),
             "a tab as it is reads alike"
         );
+    }
+
+    #[test]
+    fn a_dataset_listed_beside_the_lock_reads_as_the_toml_reader_reads_it() {
+        let text = samples()[2].render_with(2);
+        assert!(text.contains("\nfiles_in = [\""), "{text}");
+        let fast = read(&text, false).unwrap();
+        assert_eq!(fast, full(&text));
+        assert!(matches!(&fast[1], Parsed::Source(_, Some(listed)) if listed.count == 3));
+        for broken in [
+            text.replacen("file_count = 3", "file_count = +3", 1),
+            text.replacen("files_in = [\"", "files_in = [ \"", 1),
+            text.replacen("files_sha256 = \"sha256:", "files_sha256 = \"", 1),
+        ] {
+            assert_eq!(read(&broken, false), None, "{broken}");
+        }
     }
 
     #[test]
@@ -371,10 +604,17 @@ mod tests {
             }
             commented.push_str("# trailing");
             assert_eq!(read(&commented, false), None);
-            assert_eq!(read(&commented, true), Some(lock.clone()));
-            assert_eq!(Lock::parse_toml(&commented, None).unwrap(), lock);
-            assert_eq!(Lock::parse(&commented).unwrap(), lock);
-            assert_eq!(Lock::parse(&commented.replace('\n', "\r\n")).unwrap(), lock);
+            assert_eq!(read(&commented, true), Some(lock.parsed()));
+            assert_eq!(full(&commented), lock.parsed());
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(root.path().join(super::super::lists::FOLDER)).unwrap();
+            for (part, text) in lock.lists() {
+                let bytes = super::super::lists::compress(&text).unwrap();
+                std::fs::write(root.path().join(part), bytes).unwrap();
+            }
+            let project = |text: &str| Lock::read(text, root.path()).unwrap();
+            assert_eq!(project(&commented), lock);
+            assert_eq!(project(&commented.replace('\n', "\r\n")), lock);
             for invalid in [
                 format!("{commented}\0"),
                 format!("{commented}\n#bad\u{7f}"),
@@ -424,7 +664,10 @@ mod tests {
             entry.size = 4096;
             sample.datasets[0].files = vec![entry];
             let read = read(&sample.render(), false).unwrap();
-            let got = &read.datasets[0].files[0].path;
+            let Parsed::Source(dataset, _) = &read[0] else {
+                panic!("a source comes first");
+            };
+            let got = &dataset.files[0].path;
             assert_eq!(got, &path);
             capacities.push((url_length, got.len(), got.capacity()));
         }
@@ -445,17 +688,15 @@ mod tests {
                 return;
             };
             for comments in [false, true] {
-                if let Some(lock) = read(text, comments) {
+                if let Some(parsed) = read(text, comments) {
                     assert_eq!(
-                        Lock::parse_toml(text, None).ok().as_ref(),
-                        Some(&lock),
+                        super::super::parse_toml(text).ok().as_ref(),
+                        Some(&parsed),
                         "{text:?}"
                     );
-                    assert_eq!(
-                        read(&lock.render(), false).as_ref(),
-                        Some(&lock),
-                        "{text:?}"
-                    );
+                    if let Ok(lock) = super::super::resolve(parsed, None) {
+                        assert_eq!(read(&lock.render(), false), Some(lock.parsed()), "{text:?}");
+                    }
                 }
             }
             if let Ok(lock) = Lock::parse(text) {

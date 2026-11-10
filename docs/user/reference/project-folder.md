@@ -1,6 +1,6 @@
 # project folder
 
-`.fetchloom/` holds a project's local lock, owner record and placement state.
+the project folder holds `data.toml`, and its `.fetchloom/` holds the project's local lock, owner record and placement state.
 
 `.fetchloom` must be a real directory. a symlink or junction is refused before fetchloom writes its lock, owner, state or ignore file.
 
@@ -19,9 +19,15 @@ a first `add` that adds nothing removes the `.fetchloom` it made, unless somethi
 
 on unix, metadata replacement flushes the new file before rename, then flushes the destination and staging directories. an error after rename says that the file was replaced but its directory changes could not be flushed. check the reported file before retrying; failure at this point does not mean the old contents remain.
 
-inside a git repository, `add` and `sync` add `/<data_dir>/` to the project's `.gitignore` if absent. `.fetchloom/` ignores itself separately.
+inside a git repository, every command that places files, `add`, `sync` and a `path` that syncs first, adds `/<data_dir>/` to the project's `.gitignore` if absent. `.fetchloom/` ignores itself separately.
 
 inside the data folder, a file being copied or cloned into place is first written to a hidden `.fetchloom-<16 hex digits>.copy` beside its destination and then renamed. a hard kill can leave one behind; `status` does not list it, and the next `sync` deletes it.
+
+## finding the project
+
+project commands use the nearest folder at or above the working directory that holds `data.toml`. the search never leaves the git repository it starts in: it checks each folder for `data.toml` first, then stops at the first folder holding `.git`, as a folder or as the file a submodule or worktree has. a `data.toml` above that folder belongs to another repository's history, where a command would pin data in the wrong one, and a stray `data.toml` in a home folder would otherwise take in every repository below it.
+
+in a git repository with no `data.toml` of its own, project commands fail with exit 50 and name the repository, and `add` starts a new project in the working directory. to use a project above the repository on purpose, name its folder with `-C`, as in `fetchloom -C .. sync`.
 
 ## owner record
 
@@ -58,11 +64,12 @@ a record from another os is never reclaimed by its age or pid. delete it only af
 | `files` | object keyed by project-relative path, using `/` |
 | `files[path].dataset` | dataset name |
 | `files[path].sha256` | locked member or file hash, 64 hex digits |
-| `files[path].method` | `reflink`, `hardlink` or `copy`. an adopted file is `hardlink` when it is the cached object's own file, else `copy` |
+| `files[path].method` | `reflink`, `hardlink` or `copy`. an adopted file is `hardlink` when it is, or sync linked it to, the cached object's own file, else `copy` |
 | `files[path].look.size` | byte count |
 | `files[path].look.modified` | modification time in nanoseconds since 1970; zero if unavailable, capped at the largest unsigned 64-bit integer |
 | `files[path].writable` | `true` when the file was placed or adopted writable |
 | `files[path].checked` | start of the scan used to place, adopt or vouch for the file, in nanoseconds since 1970; marks written during that run still put the file in doubt |
+| `files[path].adopted` | `true` when the file was already at its place with the pinned bytes before sync took it as placed, so a removal says so; absent otherwise |
 | `synced` | absent until a `sync` records it. `manifest` and `lock` hold the SHA-256 of `data.toml` and `data.lock` as that sync left them, in hex, and `complete` is `true` when every file they ask for ended up in place; [the settled-sync shortcut](../../dev/architecture/sync-loop.md#settled-sync-shortcut) uses it to skip planning |
 
 there is no inode or file-id field. missing, unreadable, malformed or unsupported-version state counts as empty. matching existing files can then be adopted into state and later removed as managed files. metadata comparisons do not prove content integrity.

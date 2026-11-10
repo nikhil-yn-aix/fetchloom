@@ -336,10 +336,12 @@ mod tests {
                     name: (*name).to_owned(),
                     reference: "https://example.org/x".to_owned(),
                     spec: String::new(),
+                    extract: true,
                     resolved: String::new(),
                     title: None,
                     license: None,
                     doi: None,
+                    access: crate::source::Access::Unknown,
                     timestamp: String::new(),
                     files: paths
                         .iter()
@@ -354,6 +356,7 @@ mod tests {
                         .collect(),
                 })
                 .collect(),
+            ..Lock::default()
         }
     }
 

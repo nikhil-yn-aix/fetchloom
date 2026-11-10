@@ -4,7 +4,7 @@
 
 ## ownership
 
-`Project` finds the nearest ancestor containing `data.toml` and reads the manifest, lock and local state. it also writes metadata and checks the data-folder chain; command handlers decide when those operations happen.
+`Project` finds the nearest ancestor containing `data.toml`, without crossing the top of the git repository the search starts in, and reads the manifest, lock and local state. it also writes metadata and checks the data-folder chain; command handlers decide when those operations happen.
 
 ## files
 
@@ -12,9 +12,10 @@
 |---|---|---|
 | [project.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project.rs) | discovery, locking and metadata writes | `Project`, `Held`, `Hold`, `Owner`, `find`, `hold`, `write`, `write_state`, `data_dir` |
 | [manifest.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project/manifest.rs) | manifest parsing and edits that preserve comments | `Manifest`, `Entry`, `Reader`, `parse`, `with_dataset`, `without_dataset` |
-| [lock.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project/lock.rs) | pin validation and deterministic serialization | `Lock`, `Locked`, `LockedFile`, `parse`, `render`, `spec`, `timestamp` |
+| [lock.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project/lock.rs) | pin validation and deterministic serialization | `Lock`, `Locked`, `LockedFile`, `Drift`, `parse`, `render`, `spec`, `timestamp` |
 | [lock/canonical.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project/lock/canonical.rs) | fast reader for fetchloom's own lock output | `read` |
-| [lock/lists.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project/lock/lists.rs) | the compressed file lists of datasets past 50,000 files in `data.lock.d` | `Listed`, `texts`, `listed`, `read`, `compress`, `is_part`, `inline` |
+| [lock/derived.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project/lock/derived.rs) | the entries of datasets a recipe made: inputs, command, code, variables, key and tree | `Derived`, `Input`, `Code`, `check`, `check_files`, `write` |
+| [lock/lists.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project/lock/lists.rs) | the compressed file lists in `data.lock.d`, of sources past 50,000 files and of every recipe result, typed by their header line | `Listed`, `Row`, `texts`, `listed`, `read`, `compress`, `is_part`, `inline` |
 | [state.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/project/state.rs) | local observations and settled-sync evidence | `State`, `Placed`, `Look`, `Synced`, `nanos` |
 
 ## how it works
@@ -24,10 +25,10 @@
 | record | establishes | failure behavior |
 |---|---|---|
 | `data.toml` | requested sources, filters, extraction and destinations | invalid input stops the command with a location and explanation |
-| `data.lock` | resolved references, SHA-256, size and optional archive tree hash | malformed, duplicate-name or unsupported locks fail; silently resolving anew could pin different bytes |
+| `data.lock` | resolved references, SHA-256, size and optional archive tree hash, or a recipe's inputs, command, code, key and result tree | malformed, duplicate-name or unsupported locks fail; silently resolving anew could pin different bytes |
 | `.fetchloom/state` | what this machine placed and how it looked | unreadable or unsupported state counts as empty; matching files must then be checked before adoption |
 
-`Manifest` uses `toml_edit` so add and remove can preserve human formatting. unknown keys fail. manifest citations omit a line's text when it overlaps a parsed reference span; invalid TOML has no trusted spans and cites positions only. this also protects inline tables and escaped keys without scanning every reference for every citation. the lock writer sorts datasets and files for stable diffs. `canonical::read` accepts the writer's narrow format quickly, then checks the same field grammar with comments; other valid TOML falls back to the general parser and the same path checks. escaped strings grow with the token being decoded; a long following URL does not reserve extra space for the path.
+`Manifest` uses `toml_edit` so add and remove can preserve human formatting. unknown keys fail. when either file fails to read and holds git's conflict lines at a line start, `Project` reports an unfinished merge naming the first such line instead of the parser's error; its help keeps `fetchloom lock` out of the JSON `fix`, since only a person can choose what each side keeps. manifest citations omit a line's text when it overlaps a parsed reference span; invalid TOML has no trusted spans and cites positions only. this also protects inline tables and escaped keys without scanning every reference for every citation. the lock writer sorts datasets and files for stable diffs. `canonical::read` accepts the writer's narrow format quickly, then checks the same field grammar with comments; other valid TOML falls back to the general parser and the same path checks. escaped strings grow with the token being decoded; a long following URL does not reserve extra space for the path.
 
 `Look` stores size and modification time, not the full filesystem metadata object. `Placed` also records the digest, dataset, method, writable mode and last checked time. `Synced` stores exact input hashes and completeness for the [settled shortcut](sync-loop.md#settled-sync-shortcut).
 
@@ -51,7 +52,7 @@ payload durability belongs to [placement](placing.md#copy-durability). writing s
 
 ## lock reading
 
-runs read a lock with `Lock::read`, which loads and checks the lists a format 2 lock names below the project; `Lock::parse` is for tests. a writer writes missing list parts before `data.lock`, and `Project::sweep_lists` removes parts no lock names once the new lock is final: right after `lock` and `sync` write it, and after `add` commits, since a failed add puts the old lock back. already canonical locks use the narrow reader first. the next pass skips blank lines and valid TOML comments around the writer’s fields and after values. hash signs inside escaped or plain strings stay data. field order, duplicate checks, sizes and safe paths retain the same validation; other hand-edited TOML falls back to the general parser.
+runs read a lock with `Lock::read`, which loads and checks the lists a lock names below the project; `Lock::parse` is for tests. data.lock has one format, `version = 1`; any other version is refused, a higher one with a request for a newer fetchloom. both readers give the same parsed datasets, each holding its files or the list that holds them, and one step then reads and checks the lists. a writer writes missing list parts before `data.lock`, and `Project::sweep_lists` removes parts no lock names once the new lock is final: right after `lock` and `sync` write it, and after `add` commits, since a failed add puts the old lock back. `Lock` keeps fetched datasets in `datasets` and the results of recipes in `derived`, one name in one list only. a result's files always come from a list whose header is the tree's, `path\tsize\tsha256`, and reading recomputes its tree hash; a source list's header names its six columns, so one kind of list never reads as the other. no command makes results yet: relocking moves them into the new lock unchanged, unless a fetched dataset now has the name, and the plan places nothing from them. already canonical locks use the narrow reader first. the next pass skips blank lines and valid TOML comments around the writer’s fields and after values. hash signs inside escaped or plain strings stay data. field order, duplicate checks, sizes and safe paths retain the same validation; other hand-edited TOML falls back to the general parser.
 
 ## ready path waiters
 
@@ -62,7 +63,7 @@ a waiting `path` notices a changed state file and runs the normal read-only read
 - commit the manifest and lock, not local observations. a copied state file is not proof of another machine's files.
 - do not treat a broken lock like missing state. recovery may require restoring the lock from git or explicitly resolving all entries again.
 - a tree hash pins archive contents without expanding the lock to one record per member.
-- root discovery uses the nearest manifest. nested projects are distinct roots.
+- root discovery uses the nearest manifest. nested projects are distinct roots. a folder holding `.git`, a folder or a file, ends the search once its own manifest is checked, so a manifest above a repository needs `-C`; `ignored_in_git` uses the same repository test.
 - path checks reject traversal and links in protected directory chains, but do not make a sandbox against another process swapping directories during a run.
 
 ## tests

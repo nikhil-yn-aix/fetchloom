@@ -10,7 +10,7 @@ version = 1
 [[dataset]]
 name = "iris"
 ref = "zenodo:3608990"
-spec = "sha256:add8bf89a369d1494b5c180d377362cbdcd2d1c064f8867eb934aab59c1adaf2"
+spec = "sha256:7e24dc80010999fe1ec2eaa0e602e1a3af375a2a5bd0e9d70173e62871f56744"
 resolved = "zenodo:3608990"
 locked = "2026-10-28T00:00:00Z"
 files = [
@@ -20,13 +20,15 @@ files = [
 
 | field | value |
 |---|---|
-| `version` | integer `1`, or `2` when a dataset keeps its files in [`data.lock.d`](#big-datasets) |
-| `dataset` | array of dataset tables; omitted for an empty lock |
+| `version` | integer `1`, the one format; a dataset may keep its files in [`data.lock.d`](#big-datasets) |
+| `dataset` | array of dataset tables; omitted for an empty lock. a dataset a recipe made has the keys under [recipe results](#recipe-results) instead of those below |
 | `dataset[].name` | name in `data.toml` |
 | `dataset[].ref` | the manifest reference |
 | `dataset[].spec` | `sha256:` followed by 64 hex digits, computed below |
+| `dataset[].extract` | `false` when `data.toml` keeps the dataset's archives packed; omitted when they unpack |
 | `dataset[].resolved` | the source reference used to list the files |
 | `dataset[].title`, `license`, `doi` | optional strings supplied by the source; omitted when absent |
+| `dataset[].access` | who may read the data, as the source said: `public`, `login` for an account, or `terms` for accepted terms; omitted when the source said nothing, which means unknown |
 | `dataset[].locked` | UTC timestamp, `YYYY-MM-DDTHH:MM:SSZ` |
 | `dataset[].files` | selected source files, including archives as single files |
 | `files[].path` | relative path inside the dataset, with `/` separators |
@@ -42,14 +44,18 @@ hashes are written in lowercase. datasets sort by name and files by path. the wr
 
 `lock` can record a file without downloading it when its SHA-256 and size are known. an archive needs a tree hash before the lock can mark it for extraction.
 
-a newer lock version asks you to update fetchloom. a broken or older lock must be restored from git, or deleted before `fetchloom lock` rebuilds it. rebuilding can pin newer data.
+fetchloom reads and writes format 1 only. a lock with a higher `version` comes from a newer fetchloom and asks you to update. any other version, or a lock that does not parse, is broken: restore it from git, or delete it before `fetchloom lock` rebuilds it. rebuilding can pin newer data.
+
+## a git merge conflict
+
+a git merge that could not combine two changes leaves both sides in the file between conflict lines, `<<<<<<<`, `=======` and `>>>>>>>`. every command then stops with `project.invalid`, exit 50, saying `data.lock has an unfinished git merge conflict` and naming the first such line; `data.toml` gets the same. keep the datasets from both sides, delete those lines, then run `fetchloom lock`, which pins any dataset data.lock still lacks. with git's `diff3` conflict style, delete the older lines between `|||||||` and `=======` as well. where both sides changed one dataset, keep one side's entry for it. the JSON error has no `fix`, since only a person can choose what each side keeps.
 
 ## big datasets
 
 a dataset of more than 50,000 files keeps them beside `data.lock`, in compressed parts in the folder `data.lock.d`, so `data.lock` stays small enough to read and review and git takes every part under its size limits. the rule is part of the format, not a setting, so every machine writes the same lock. commit `data.lock.d` with `data.lock`; a clone without it cannot read the lock.
 
 ```toml
-version = 2
+version = 1
 
 [[dataset]]
 name = "photos"
@@ -70,9 +76,46 @@ files_sha256 = "sha256:0123456789ab..."
 | `file_bytes` | the sum of their sizes |
 | `files_sha256` | `sha256:` and the SHA-256 of the parts' text, one part after another |
 
-a part is a zstandard frame of UTF-8 text: a header line `path\tsize\tsha256\tmd5\turl\tunpacks_to`, then one line per file with the fields of an inline file table, sorted by path, at most 250,000 files a part. `md5` and `unpacks_to` are empty when absent, and `unpacks_to` is the tree hash without its `sha256:`. a backslash, tab or line break inside a path or URL is written `\\`, `\t`, `\n` or `\r`. a part's name holds the dataset's name and the first 12 digits of `files_sha256`, so a new list never overwrites one the lock on disk still names; parts no lock names are removed once data.lock no longer needs them. `zstdcat data.lock.d/photos.*.1.tsv.zst | head` shows one.
+a part is a zstandard frame of UTF-8 text: a header line naming its columns, then one line per file, sorted by path, at most 250,000 files a part. a source's list has the header `path\tsize\tsha256\tmd5\turl\tunpacks_to` and the fields of an inline file table; a [recipe result](#recipe-results)'s list has the header `path\tsize\tsha256`. reading expects the header of the dataset's kind, so one kind of list never stands for the other. `md5` and `unpacks_to` are empty when absent, and `unpacks_to` is the tree hash without its `sha256:`. a backslash, tab or line break inside a path or URL is written `\\`, `\t`, `\n` or `\r`. a part's name holds the dataset's name and the first 12 digits of `files_sha256`, so a new list never overwrites one the lock on disk still names; parts no lock names are removed once data.lock no longer needs them. `zstdcat data.lock.d/photos.*.1.tsv.zst | head` shows one.
 
 reading checks every part's name, line, order and count against `data.lock`, and the SHA-256 of the whole. a missing, changed or foreign part fails with `project.invalid`, and `cache gc` then keeps the whole cache rather than guess what the project needs. a list of more files than [`FETCHLOOM_MOST_FILES`](environment.md) allows is refused before it is read. a million files take about 46 bytes each, 47 MB in four parts; listed inline they would take about 300 MB.
+
+## recipe results
+
+a table with `from` and `run` in place of `ref` pins a dataset a recipe made: the files a command wrote from other datasets. only `fetchloom build` writes these tables, and it is still on the [roadmap](../../dev/roadmap.md); every other command reads and checks them and keeps them as they are. a result always keeps its files in `data.lock.d`, since a rebuild replaces them all at once and `data.lock` then shows only what the recipe and its pins changed.
+
+```toml
+[[dataset]]
+name = "clean"
+from = [
+  { name = "iris", content = "sha256:..." },
+]
+run = ["python3", "clean.py", "{iris}", "{out}"]
+code = [
+  { path = "clean.py", sha256 = "..." },
+]
+env = { SOURCE_DATE_EPOCH = "315532800" }
+key = "sha256:..."
+locked = "2026-11-10T00:00:00Z"
+tree = "sha256:..."
+files_in = ["data.lock.d/clean.0123456789ab.tsv.zst"]
+file_count = 2
+file_bytes = 4
+files_sha256 = "sha256:0123456789ab..."
+```
+
+| field | value |
+|---|---|
+| `from` | the datasets it is made from, in `data.toml` order, each with its `name` and the `content` hash the key took, `sha256:` and 64 hex digits |
+| `run` | the command as `data.toml` writes it, with `{name}` and `{out}` not filled in |
+| `code` | the project files whose bytes entered the key, sorted by path, each with its SHA-256 as 64 hex digits without a prefix; `[]` when there are none |
+| `env` | the variables set for the command, by name; omitted when there are none |
+| `key` | `sha256:` and the hash of everything the result was made from |
+| `locked` | when the key or the tree last changed, in UTC |
+| `tree` | `sha256:` and the [tree hash](#the-tree-hash) of the files the result holds |
+| `files_in`, `file_count`, `file_bytes`, `files_sha256` | the result's list in `data.lock.d`, as for a [big dataset](#big-datasets) |
+
+a file's own hash has no prefix; a hash of something else, such as an input's content, a key, a tree or a list, starts with `sha256:`. a table that mixes these keys with those of a fetched dataset (`ref`, `spec`, `extract`, `resolved`, `title`, `license`, `doi`, `access` or `files`) is refused with `project.invalid`, as is one with no input, an input named twice or after the dataset itself, an empty program, a code path that leaves the project or comes twice, a variable whose name holds `=`, a NUL character in the command or a variable, or a list whose files do not hash to `tree`.
 
 ## the spec hash
 
@@ -80,14 +123,13 @@ for the unfiltered iris entry above, SHA-256 hashes these UTF-8 bytes, including
 
 ```text
 ref=zenodo:3608990
-extract=true
 ```
 
 the `ref=` line contains the manifest reference. when patterns are present, add all `select=` lines next, then all `exclude=` lines. keep each list in written order; empty lists add no lines.
 
-the final `extract=` value is `true` or `false`. `copy`, `path` and `project.data_dir` are excluded.
+`extract`, `copy`, `path` and `project.data_dir` are excluded, since they decide what happens to the downloaded files, not which files are downloaded.
 
-an unchanged spec keeps the existing lock entry unless an upgrade is requested. filter or extraction edits resolve the existing `resolved` reference. changing `ref`, deleting the lock or requesting `--upgrade` resolves the manifest reference instead. an explicitly versioned reference still names that version.
+an unchanged spec and `extract` keep the existing lock entry unless an upgrade is requested. when only `extract` changed, the entry keeps every pinned file and learns again only what its archives unpack to: from this machine's record of an earlier unpacking, or from the cached archive, so the source is not listed again and a `--offline` run works while the archives are cached. an archive the cache lacks is downloaded by its pinned link. filter edits resolve the existing `resolved` reference. changing `ref`, deleting the lock or requesting `--upgrade` resolves the manifest reference instead. an explicitly versioned reference still names that version.
 
 `resolved` is not always immutable. plain URLs, drive links, dropbox links, OSF nodes and bucket prefixes can change. in particular, changing filters on an OSF node can select newer file versions. the file hashes pin the bytes after resolution.
 
@@ -108,6 +150,8 @@ an unchanged spec keeps the existing lock entry unless an upgrade is requested. 
 | kaggle competition | `kaggle:competitions/<name>`, without a version | `https://api.kaggle.com/v1/competitions/data/download/<name>/<file>` |
 | S3 bucket | `s3://<bucket>/<prefix>` | the object's HTTPS URL on the endpoint that listed it |
 | cloud storage bucket | `gs://<bucket>/<prefix>` | `https://storage.googleapis.com/<bucket>/<key>?generation=<generation>` |
+
+`access` is a hint for sharing the files, never a licence check. hugging face records `terms` for a gated repository, `login` for a private one and `public` when the hub says it is neither. kaggle records `terms` for a competition, whose data comes under its rules, `login` for a private dataset and `public` for a public one. other sources leave it out.
 
 DOIs route to one of these sources. hugging face resolves a branch or tag to its full commit id before listing files. kaggle encodes each file path as one URL segment. a competition file kaggle sent as a zip of itself is recorded at its path plus `.zip`, with `unpacks_to`.
 
@@ -132,6 +176,8 @@ masking recognizes key names such as `token`, `signature` and `sig`; it cannot i
 ```
 
 `\t` and `\n` above mean a literal tab and LF. paths are NFC, with `/` separators and leading `./` removed. SHA-256 of these exact bytes is `unpacks_to`. there is no header or byte order mark. an empty tree hashes zero bytes.
+
+a [recipe result](#recipe-results)'s `tree` hashes its files the same way, so the cache can keep both kinds of tree alike.
 
 paths in this record retain their archive folders; placement may strip a shared top folder. directory entries, times and permissions are absent. empty directories are not placed.
 

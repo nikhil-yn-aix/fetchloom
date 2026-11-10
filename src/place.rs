@@ -598,11 +598,37 @@ impl Placer {
         self.location(path, false)?.create_file(readonly)
     }
 
-    /// renames between two checked parents below the pinned root.
+    /// renames between two checked parents below the pinned root. like the system's rename, it
+    /// replaces a file already at `to`, so it suits only a folder no one else writes, such as a
+    /// staging folder this run made; [`Placer::move_aside`] never replaces.
     pub(crate) fn rename_file(&self, from: &Path, to: &Path) -> io::Result<()> {
         check_stop(&self.stop)?;
         self.location(from, false)?
             .rename_to(&self.location(to, false)?)
+    }
+
+    /// moves the file at `path` to a new name beside it, `.fetchloom-<hex>.old`, never replacing
+    /// anything, so its bytes stay while a replacement takes its name, and returns that name. a
+    /// sync leaves such a file alone, so one a run cut off midway kept is there to find.
+    pub(crate) fn move_aside(&self, path: &Path) -> io::Result<PathBuf> {
+        check_stop(&self.stop)?;
+        let (path, parent) = self.within(path)?;
+        let from = self.location(&path, false)?;
+        loop {
+            let aside = parent.join(format!(".fetchloom-{:016x}.old", fastrand::u64(..)));
+            match from.rename_new_to(&self.location(&aside, false)?) {
+                Ok(()) => return Ok(aside),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// gives a file [`Placer::move_aside`] moved to `aside` its name, `path`, back, never
+    /// replacing a file there. a stop does not stop it, since it puts things back.
+    pub(crate) fn move_back(&self, aside: &Path, path: &Path) -> io::Result<()> {
+        self.location(aside, false)?
+            .rename_new_to(&self.location(path, false)?)
     }
 
     /// gives the file at `from` a second name, `to`, between two checked parents below the pinned
@@ -611,6 +637,51 @@ impl Placer {
         check_stop(&self.stop)?;
         self.location(from, false)?
             .link_to(&self.location(to, false)?)
+    }
+
+    /// gives `to` a file of its own holding the bytes of the plain file at `from`, both below the
+    /// pinned root: a reflink where the filesystem clones, else a copy flushed to disk, never a
+    /// hardlink, so a later write to either leaves the other as it is. a name already taken is
+    /// refused with `AlreadyExists`, so nothing is replaced.
+    pub(crate) fn copy_file(&self, from: &Path, to: &Path, writable: bool) -> io::Result<Method> {
+        check_stop(&self.stop)?;
+        self.check_parent(from)?;
+        let location = Arc::new(self.location(to, false)?);
+        if self.can_reflink.load(Ordering::Relaxed) {
+            match reflink(from, &location, writable) {
+                Ok(sealed) => return sealed.map(|_| Method::Reflink),
+                Err(error) => self.learn(Method::Reflink, error)?,
+            }
+        }
+        copy_at(from, &location, writable, self.threads, true, &self.stop)?;
+        Ok(Method::Copy)
+    }
+
+    /// replaces the plain file at `destination`, which holds the bytes of `object`, with a
+    /// hardlink to `object`, while `unchanged` says the file still looks as it did. the link is
+    /// made under a hidden name in the same folder first, so the file keeps its bytes until the
+    /// link takes its name in one rename. returns how the link looks; none when the filesystem,
+    /// or a sync client owning the folder, allows no hardlink here, or the file changed.
+    pub(crate) fn relink(
+        &self,
+        object: &Path,
+        destination: &Path,
+        unchanged: impl FnOnce(&Metadata) -> bool,
+    ) -> io::Result<Option<Metadata>> {
+        check_stop(&self.stop)?;
+        if self.synced.is_some() || !self.can_hardlink.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        check_object(object)?;
+        let location = Arc::new(self.location(destination, false)?);
+        let staged = match location.stage_link(object) {
+            Ok(staged) => staged,
+            Err(error) => {
+                self.learn(Method::Hardlink, error)?;
+                return Ok(None);
+            }
+        };
+        staged.replace(unchanged)
     }
 
     /// deletes a temporary file through its parent; it is not a recorded placement.

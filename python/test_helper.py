@@ -1,5 +1,6 @@
 """the python helper's command arguments and returned paths."""
 
+import itertools
 import json
 import pickle
 import subprocess
@@ -12,26 +13,29 @@ import fetchloom
 
 
 class HelperOptions(unittest.TestCase):
-    def test_path_and_sync_forward_approval_and_offline_flags(self):
+    def test_path_and_sync_forward_approval_offline_and_locked_flags(self):
         for command in ["path", "sync"]:
-            for yes, offline in [(False, False), (True, False), (False, True), (True, True)]:
-                with self.subTest(command=command, yes=yes, offline=offline):
-                    result = "resolved" if command == "path" else {"project": "resolved"}
+            for yes, offline, locked in itertools.product([False, True], repeat=3):
+                with self.subTest(command=command, yes=yes, offline=offline, locked=locked):
+                    result = {"path": "resolved"} if command == "path" else {"project": "resolved"}
                     response = subprocess.CompletedProcess(
                         [], 0, json.dumps({"status": "ok", "result": result, "warnings": []}), ""
                     )
+                    flags = {"yes": yes, "offline": offline, "locked": locked}
                     with patch.object(fetchloom, "_program", return_value="fetchloom"):
                         with patch.object(fetchloom.subprocess, "run", return_value=response) as run:
                             if command == "path":
-                                actual = fetchloom.path("iris/data.csv", Path("project"), yes=yes, offline=offline)
+                                actual = fetchloom.path("iris/data.csv", Path("project"), **flags)
                                 arguments = ["path", "iris/data.csv"]
                             else:
-                                actual = fetchloom.sync(Path("project"), yes=yes, offline=offline)
+                                actual = fetchloom.sync(Path("project"), **flags)
                                 arguments = ["sync"]
                     if yes:
                         arguments.append("--yes")
                     if offline:
                         arguments.append("--offline")
+                    if locked:
+                        arguments.append("--locked")
                     self.assertEqual(actual, Path("resolved"))
                     self.assertEqual(run.call_args.args[0], ["fetchloom", "--json", "-C", "project", *arguments])
                     self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
@@ -56,6 +60,19 @@ class HelperOptions(unittest.TestCase):
                     fetchloom.sync("p", strict=True)
         self.assertEqual(raised.exception.kind, "conflict.kept")
         self.assertEqual(raised.exception.details, ["data/iris/iris.csv"])
+        self.assertEqual(raised.exception.message, "1 file in the data folder differs from data.lock")
+
+    def test_strict_names_several_files_in_the_plural(self):
+        files = [{"path": f"data/iris/{name}", "reason": "changed"} for name in ["a.csv", "b.csv"]]
+        result = {"project": "p", "placement": {"kept": files}}
+        response = subprocess.CompletedProcess(
+            [], 0, json.dumps({"status": "ok", "result": result, "warnings": []}), ""
+        )
+        with patch.object(fetchloom, "_program", return_value="fetchloom"):
+            with patch.object(fetchloom.subprocess, "run", return_value=response):
+                with self.assertRaises(fetchloom.Error) as raised:
+                    fetchloom.sync("p", strict=True)
+        self.assertEqual(raised.exception.message, "2 files in the data folder differ from data.lock")
 
 
 class Errors(unittest.TestCase):
@@ -82,6 +99,30 @@ class Errors(unittest.TestCase):
             "  help: did you mean `fetchloom path iris/Iris.csv`?\n",
         )
         self.assertEqual(raised.exception.code, 2)
+
+    def test_hints_show_the_command_a_person_runs(self):
+        typed = "unset FETCHLOOM_OFFLINE, then run `fetchloom --json -C {project} path iris`"
+        for project, shown in [
+            (".", "unset FETCHLOOM_OFFLINE, then run `fetchloom path iris`"),
+            ("analysis", "unset FETCHLOOM_OFFLINE, then run `fetchloom -C analysis path iris`"),
+        ]:
+            answer = {
+                "status": "error",
+                "errors": [{
+                    "kind": "offline.missing",
+                    "message": "offline, and 1 file data.lock names is not in the cache",
+                    "details": ["iris/iris.csv"],
+                    "help": typed.format(project=project),
+                }],
+                "warnings": [],
+            }
+            response = subprocess.CompletedProcess([], 20, json.dumps(answer), "")
+            with self.subTest(project=project):
+                with patch.object(fetchloom, "_program", return_value="fetchloom"):
+                    with patch.object(fetchloom.subprocess, "run", return_value=response):
+                        with self.assertRaises(fetchloom.Error) as raised:
+                            fetchloom.path("iris", project)
+                self.assertEqual(raised.exception.help, shown)
 
     def test_an_error_without_details_or_help_is_one_line(self):
         self.assertEqual(str(fetchloom.Error("usage", "no data.toml here")), "usage: no data.toml here")
@@ -161,16 +202,19 @@ class ProgramDiscovery(unittest.TestCase):
     def test_path_fallback_remains_available(self):
         self.assertEqual(self.locate("source/fetchloom", [], "from-path"), "from-path")
 
-    def test_missing_program_names_the_reinstall_command(self):
-        with self.assertRaisesRegex(FileNotFoundError, "pip install fetchloom"):
+    def test_missing_program_points_at_the_install_steps(self):
+        with self.assertRaises(FileNotFoundError) as raised:
             self.locate("source/fetchloom", [])
+        self.assertEqual(
+            str(raised.exception),
+            "the fetchloom program is missing: install it as "
+            "https://github.com/nikhil-yn-aix/fetchloom#install says, or put it on PATH",
+        )
 
-    def test_user_scheme_follows_interpreter_policy(self):
-        with patch.object(fetchloom.sysconfig, "get_preferred_scheme", return_value="custom_user", create=True):
-            self.assertEqual(fetchloom._user_scheme(), "custom_user")
-
-    def test_python39_framework_user_scheme(self):
-        with patch.object(fetchloom.sysconfig, "get_preferred_scheme", None, create=True):
-            with patch.object(fetchloom.sys, "platform", "darwin"):
-                with patch.object(fetchloom.sys, "_framework", "Python", create=True):
-                    self.assertEqual(fetchloom._user_scheme(), "osx_framework_user")
+    def test_user_scripts_follow_the_interpreters_preferred_scheme(self):
+        with patch.object(fetchloom.sysconfig, "get_preferred_scheme", return_value="custom_user") as preferred:
+            with patch.object(fetchloom.sysconfig, "get_path", return_value="") as get_path:
+                with patch.object(fetchloom.shutil, "which", return_value="from-path"):
+                    self.assertEqual(fetchloom._program(), "from-path")
+        preferred.assert_called_once_with("user")
+        get_path.assert_any_call("scripts", "custom_user")

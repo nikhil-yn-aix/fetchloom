@@ -260,6 +260,7 @@ async fn one(
     args: &Get,
     mut link: String,
 ) -> Result<Report, Error> {
+    super::search::refuse_local(&link)?;
     if is_search(&link) {
         link = super::search::pick(context, net.as_ref(), &link, "get").await?;
     }
@@ -408,7 +409,10 @@ async fn resolve_all(
             }
         };
         engine::tell_raw(&context.output, link, &parsed.reference);
-        net.trust(parsed.reference.written_host());
+        // a list comes from a file anyone could have written, as data.toml does
+        if index < args.links.len() {
+            net.trust(parsed.reference.written_host());
+        }
         if !engine::resolves_locally(&parsed.reference) {
             asked.push(parsed.reference.shown());
         }
@@ -1214,6 +1218,7 @@ mod tests {
         let parsed = Reference::parse("s3://bucket/aux/").unwrap();
         let listing = Listing {
             within: Vec::new(),
+            access: crate::source::Access::Unknown,
             resolved: parsed.reference.clone(),
             title: Some("Aux".to_owned()),
             license: None,

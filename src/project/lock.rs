@@ -1,12 +1,15 @@
-//! `data.lock`: what each dataset resolved to and every file it downloaded. only fetchloom writes
-//! it, in a fixed order, so the same inputs always give the same bytes and a diff shows exactly
-//! what changed.
+//! `data.lock`: what each dataset resolved to and every file it downloaded, or, for a dataset a
+//! recipe made, what it was made from and the files it holds. only fetchloom writes it, in a
+//! fixed order, so the same inputs always give the same bytes and a diff shows exactly what
+//! changed.
 
 mod canonical;
+pub(crate) mod derived;
 pub(crate) mod lists;
 #[cfg(test)]
 mod model_tests;
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,46 +17,72 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 
+use self::derived::Derived;
 use super::manifest::Entry;
 use crate::digest::{self, Md5, Sha256};
 use crate::error::{Error, Kind};
 use crate::glob::Glob;
 use crate::name;
+use crate::source::Access;
 
 pub(crate) const FILE: &str = "data.lock";
-/// the format of a lock that lists every file in itself.
+/// the one format of data.lock. a dataset of more files than it lists in itself keeps them in
+/// [`lists::FOLDER`], in the same format.
 const VERSION: u32 = 1;
-/// the format of a lock that keeps a big dataset's file list in [`lists::FOLDER`], which a
-/// fetchloom reading only [`VERSION`] would take for a dataset of no files.
-const LISTED: u32 = 2;
 /// how to recover a data.lock this fetchloom cannot use. `fetchloom lock` alone reads the same
 /// file first and fails the same way.
 pub(crate) const BROKEN: &str = "restore data.lock from git, or delete it and run `fetchloom lock`, which resolves every dataset again and may pin newer data";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Lock {
-    /// sorted by name.
+    /// the datasets fetched from a source, sorted by name.
     pub(crate) datasets: Vec<Locked>,
+    /// the datasets a recipe made, sorted by name. no name is in both lists.
+    pub(crate) derived: Vec<Derived>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Locked {
     pub(crate) name: String,
-    #[serde(rename = "ref")]
     pub(crate) reference: String,
     /// the hash of the data.toml keys that decide what is downloaded. while it matches, the
     /// dataset is not resolved again.
     pub(crate) spec: String,
+    /// whether archives unpack, as data.toml asked when the dataset was pinned. it is compared
+    /// apart from `spec`, since a switch keeps the files and changes only what they unpack to.
+    pub(crate) extract: bool,
     pub(crate) resolved: String,
     pub(crate) title: Option<String>,
     pub(crate) license: Option<String>,
     pub(crate) doi: Option<String>,
+    /// who may read the data, as its source said when it was pinned: a hint for sharing it.
+    pub(crate) access: Access,
     /// when the pinned data last changed, in UTC.
-    #[serde(rename = "locked")]
     pub(crate) timestamp: String,
     /// sorted by path.
     pub(crate) files: Vec<LockedFile>,
+}
+
+/// what changed in a data.toml entry since its dataset was pinned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Drift {
+    /// only `extract`: the pinned files stand, and only what their archives unpack to changes.
+    Extract,
+    /// what is downloaded, so the dataset is resolved again.
+    Spec,
+}
+
+impl Locked {
+    /// what changed in `entry` since this pin was made, or nothing when it still answers it.
+    pub(crate) fn drift(&self, entry: &Entry) -> Option<Drift> {
+        if self.spec != spec(entry) {
+            Some(Drift::Spec)
+        } else if self.extract != entry.extract {
+            Some(Drift::Extract)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -69,6 +98,25 @@ pub(crate) struct LockedFile {
     pub(crate) unpacks_to: Option<Sha256>,
 }
 
+/// a dataset as the text of data.lock gives it, before a list it keeps beside data.lock is read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Parsed {
+    /// a dataset fetched from a source, with its files, or with none yet and the list that holds
+    /// them.
+    Source(Locked, Option<lists::Listed>),
+    /// a dataset a recipe made, with none of its files yet and the list that holds them.
+    Derived(Derived, lists::Listed),
+}
+
+impl Parsed {
+    fn name(&self) -> &str {
+        match self {
+            Parsed::Source(locked, _) => &locked.name,
+            Parsed::Derived(derived, _) => &derived.name,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stored {
@@ -77,20 +125,29 @@ struct Stored {
     dataset: Vec<StoredDataset>,
 }
 
-/// a dataset as data.lock holds it: its files, or where a list of them is kept.
+/// a dataset as data.lock holds it: a source's or a recipe's keys, with its files or where a
+/// list of them is kept.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredDataset {
     name: String,
     #[serde(rename = "ref")]
-    reference: String,
-    spec: String,
-    resolved: String,
+    reference: Option<String>,
+    spec: Option<String>,
+    extract: Option<bool>,
+    resolved: Option<String>,
     title: Option<String>,
     license: Option<String>,
     doi: Option<String>,
+    access: Option<Access>,
+    from: Option<Vec<StoredInput>>,
+    run: Option<Vec<String>>,
+    code: Option<Vec<StoredCode>>,
+    env: Option<BTreeMap<String, String>>,
+    key: Option<String>,
     #[serde(rename = "locked")]
     timestamp: String,
+    tree: Option<String>,
     files: Option<Vec<LockedFile>>,
     files_in: Option<Vec<String>>,
     file_count: Option<u64>,
@@ -98,61 +155,165 @@ struct StoredDataset {
     files_sha256: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredInput {
+    name: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredCode {
+    path: String,
+    sha256: Sha256,
+}
+
 impl StoredDataset {
-    /// the dataset, its files read from the list it names below `root` when it keeps one.
-    fn into_locked(self, version: u32, root: Option<&Path>) -> Result<Locked, Error> {
-        let invalid = |message: String| Error::new(Kind::ProjectInvalid, message).help(BROKEN);
+    /// the dataset, with its files or the list that holds them.
+    fn parsed(mut self) -> Result<Parsed, Error> {
+        let listed = self.listed()?;
+        let recipe = self.from.is_some()
+            || self.run.is_some()
+            || self.code.is_some()
+            || self.env.is_some()
+            || self.key.is_some()
+            || self.tree.is_some();
+        if recipe {
+            return self.derived(listed);
+        }
+        let name = self.name;
+        let (Some(reference), Some(spec), Some(resolved)) =
+            (self.reference, self.spec, self.resolved)
+        else {
+            return Err(broken(format!(
+                "data.lock gives {name} neither ref, spec and resolved, nor the from, run, key and tree of a recipe"
+            )));
+        };
+        let files = match (self.files, &listed) {
+            (Some(files), None) => files,
+            (None, Some(_)) => Vec::new(),
+            _ => {
+                return Err(broken(format!(
+                    "data.lock gives {name} neither its files nor all of files_in, file_count, file_bytes and files_sha256"
+                )));
+            }
+        };
+        let locked = Locked {
+            name,
+            reference,
+            spec,
+            extract: self.extract.unwrap_or(true),
+            resolved,
+            title: self.title,
+            license: self.license,
+            doi: self.doi,
+            access: self.access.unwrap_or_default(),
+            timestamp: self.timestamp,
+            files,
+        };
+        Ok(Parsed::Source(locked, listed))
+    }
+
+    /// the list the dataset names beside data.lock, when it names all of one.
+    fn listed(&mut self) -> Result<Option<lists::Listed>, Error> {
         let listing = (
-            self.files_in,
+            self.files_in.take(),
             self.file_count,
             self.file_bytes,
-            self.files_sha256,
+            self.files_sha256.take(),
         );
-        let files = match (self.files, listing) {
-            (Some(files), (None, None, None, None)) => files,
-            (None, (Some(parts), Some(count), Some(bytes), Some(sha256))) if version == LISTED => {
-                let sha256 = sha256
-                    .strip_prefix("sha256:")
-                    .and_then(Sha256::from_hex)
-                    .ok_or_else(|| {
-                        invalid(format!(
-                            "data.lock gives {} a files_sha256 that is not sha256: and 64 hex digits",
-                            self.name
-                        ))
-                    })?;
-                let listed = lists::Listed {
+        match listing {
+            (None, None, None, None) => Ok(None),
+            (Some(parts), Some(count), Some(bytes), Some(sha256)) => {
+                let sha256 = prefixed(&sha256).ok_or_else(|| {
+                    broken(format!(
+                        "data.lock gives {} a files_sha256 that is not sha256: and 64 hex digits",
+                        self.name
+                    ))
+                })?;
+                Ok(Some(lists::Listed {
                     parts,
                     count,
                     bytes,
                     sha256,
-                };
-                let Some(root) = root else {
-                    return Err(invalid(format!(
-                        "data.lock keeps the files of {} in {}, which only a project can read",
-                        self.name,
-                        lists::FOLDER
-                    )));
-                };
-                lists::read(root, &self.name, &listed)?
+                }))
             }
-            _ => {
-                return Err(invalid(format!(
-                    "data.lock gives {} neither its files nor all of files_in, file_count, file_bytes and files_sha256",
-                    self.name
-                )));
-            }
+            _ => Err(broken(format!(
+                "data.lock gives {} only some of files_in, file_count, file_bytes and files_sha256",
+                self.name
+            ))),
+        }
+    }
+
+    /// the dataset a recipe made. a key only a fetched dataset has, or files listed in data.lock
+    /// itself, make it no dataset fetchloom writes.
+    fn derived(self, listed: Option<lists::Listed>) -> Result<Parsed, Error> {
+        let name = self.name;
+        let fetched = [
+            ("ref", self.reference.is_some()),
+            ("spec", self.spec.is_some()),
+            ("extract", self.extract.is_some()),
+            ("resolved", self.resolved.is_some()),
+            ("title", self.title.is_some()),
+            ("license", self.license.is_some()),
+            ("doi", self.doi.is_some()),
+            ("access", self.access.is_some()),
+            ("files", self.files.is_some()),
+        ];
+        if let Some((key, _)) = fetched.iter().find(|(_, set)| *set) {
+            return Err(broken(format!(
+                "data.lock gives {name} the {key} of a fetched dataset beside the keys of a recipe"
+            )));
+        }
+        let missing = |key: &str| {
+            broken(format!(
+                "data.lock gives {name}, made by a recipe, no {key}"
+            ))
         };
-        Ok(Locked {
-            name: self.name,
-            reference: self.reference,
-            spec: self.spec,
-            resolved: self.resolved,
-            title: self.title,
-            license: self.license,
-            doi: self.doi,
+        let hash = |key: &str, text: &str| {
+            prefixed(text).ok_or_else(|| {
+                broken(format!(
+                    "data.lock gives {name} a {key} that is not sha256: and 64 hex digits"
+                ))
+            })
+        };
+        let from = self
+            .from
+            .ok_or_else(|| missing("from"))?
+            .into_iter()
+            .map(|input| {
+                Ok(derived::Input {
+                    content: hash("content", &input.content)?,
+                    name: input.name,
+                })
+            })
+            .collect::<Result<_, Error>>()?;
+        let run = self.run.ok_or_else(|| missing("run"))?;
+        let key = hash("key", &self.key.ok_or_else(|| missing("key"))?)?;
+        let tree = hash("tree", &self.tree.ok_or_else(|| missing("tree"))?)?;
+        let listed = listed.ok_or_else(|| missing("files_in"))?;
+        let code = self
+            .code
+            .unwrap_or_default()
+            .into_iter()
+            .map(|code| derived::Code {
+                path: code.path,
+                sha256: code.sha256,
+            })
+            .collect();
+        let derived = Derived {
+            name,
+            from,
+            run,
+            code,
+            env: self.env.unwrap_or_default(),
+            key,
             timestamp: self.timestamp,
-            files,
-        })
+            tree,
+            files: Vec::new(),
+        };
+        Ok(Parsed::Derived(derived, listed))
     }
 }
 
@@ -166,72 +327,13 @@ impl Lock {
     /// [`Lock::read`], which reads the lists a lock keeps beside it too.
     #[cfg(test)]
     pub(crate) fn parse(text: &str) -> Result<Lock, Error> {
-        Self::parse_in(text, None)
+        resolve(parse(text)?, None)
     }
 
     /// the lock `text` holds, with the file lists it keeps in [`lists::FOLDER`] below `root`
     /// read and checked.
     pub(crate) fn read(text: &str, root: &Path) -> Result<Lock, Error> {
-        Self::parse_in(text, Some(root))
-    }
-
-    fn parse_in(text: &str, root: Option<&Path>) -> Result<Lock, Error> {
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        if let Some(lock) = canonical::read(text, false).or_else(|| canonical::read(text, true)) {
-            return Ok(lock);
-        }
-        Self::parse_toml(text, root)
-    }
-
-    fn parse_toml(text: &str, root: Option<&Path>) -> Result<Lock, Error> {
-        match toml::from_str::<Stored>(text) {
-            Ok(stored) if stored.version == VERSION || stored.version == LISTED => {
-                let version = stored.version;
-                let mut datasets = stored
-                    .dataset
-                    .into_iter()
-                    .map(|dataset| dataset.into_locked(version, root))
-                    .collect::<Result<Vec<_>, _>>()?;
-                datasets.sort_by(|a, b| a.name.cmp(&b.name));
-                if let Some(pair) = datasets
-                    .windows(2)
-                    .find(|pair| pair[0].name == pair[1].name)
-                {
-                    return Err(Error::new(
-                        Kind::ProjectInvalid,
-                        format!("data.lock lists the dataset {} twice", pair[0].name),
-                    )
-                    .help(BROKEN));
-                }
-                for dataset in &mut datasets {
-                    dataset.files.sort_by(|a, b| a.path.cmp(&b.path));
-                    if let Some(pair) = dataset
-                        .files
-                        .windows(2)
-                        .find(|pair| pair[0].path == pair[1].path)
-                    {
-                        return Err(Error::new(
-                            Kind::ProjectInvalid,
-                            format!("data.lock lists {} twice in {}", pair[0].path, dataset.name),
-                        )
-                        .help(BROKEN));
-                    }
-                    check_paths(dataset)?;
-                }
-                Ok(Lock { datasets })
-            }
-            Ok(stored) => Err(other_version(stored.version)),
-            Err(err) => match toml::from_str::<VersionOnly>(text) {
-                Ok(VersionOnly {
-                    version: Some(version),
-                }) if version != VERSION && version != LISTED => Err(other_version(version)),
-                _ => Err(Error::new(
-                    Kind::ProjectInvalid,
-                    format!("data.lock cannot be read: {}", err.message()),
-                )
-                .help(BROKEN)),
-            },
-        }
+        resolve(parse(text)?, Some(root))
     }
 
     /// the dataset named `name`, found by halving, since every lock keeps its datasets sorted by
@@ -244,83 +346,119 @@ impl Lock {
         self.datasets.get(index)
     }
 
-    /// the lock's text, the same bytes for the same contents. a dataset of more than
-    /// [`lists::INLINE`] files names the list [`Lock::lists`] gives instead of its files.
+    /// the lock's text, the same bytes for the same contents. a source of more than
+    /// [`lists::INLINE`] files, and every recipe's result, names the list [`Lock::lists`] gives
+    /// instead of its files.
     pub(crate) fn render(&self) -> String {
-        let mut datasets: Vec<&Locked> = self.datasets.iter().collect();
-        datasets.sort_by(|a, b| a.name.cmp(&b.name));
-        let inline = lists::inline();
-        let version = if datasets.iter().any(|dataset| dataset.files.len() > inline) {
-            LISTED
-        } else {
-            VERSION
-        };
-        let mut out = format!("version = {version}\n");
-        for dataset in datasets {
-            out.push_str("\n[[dataset]]\n");
-            for (key, value) in [
-                ("name", Some(&dataset.name)),
-                ("ref", Some(&dataset.reference)),
-                ("spec", Some(&dataset.spec)),
-                ("resolved", Some(&dataset.resolved)),
-                ("title", dataset.title.as_ref()),
-                ("license", dataset.license.as_ref()),
-                ("doi", dataset.doi.as_ref()),
-                ("locked", Some(&dataset.timestamp)),
-            ] {
-                if let Some(value) = value {
-                    let _ = writeln!(out, "{key} = {}", quoted(value));
-                }
+        self.render_with(lists::inline())
+    }
+
+    /// [`Lock::render`], with a dataset of more than `inline` files kept in a list.
+    fn render_with(&self, inline: usize) -> String {
+        enum Table<'a> {
+            Source(&'a Locked),
+            Derived(&'a Derived),
+        }
+        let mut tables: Vec<(&str, Table)> = self
+            .datasets
+            .iter()
+            .map(|dataset| (dataset.name.as_str(), Table::Source(dataset)))
+            .chain(
+                self.derived
+                    .iter()
+                    .map(|derived| (derived.name.as_str(), Table::Derived(derived))),
+            )
+            .collect();
+        tables.sort_by(|a, b| a.0.cmp(b.0));
+        let mut out = format!("version = {VERSION}\n");
+        for (_, table) in tables {
+            match table {
+                Table::Source(dataset) => write_source(&mut out, dataset, inline),
+                Table::Derived(derived) => derived::write(&mut out, derived),
             }
-            if dataset.files.len() > inline {
-                let listed = lists::listed(
-                    &dataset.name,
-                    &dataset.files,
-                    &lists::texts(&sorted(&dataset.files)),
-                );
-                let parts: Vec<String> = listed.parts.iter().map(|part| quoted(part)).collect();
-                let _ = writeln!(out, "files_in = [{}]", parts.join(", "));
-                let _ = writeln!(out, "file_count = {}", listed.count);
-                let _ = writeln!(out, "file_bytes = {}", listed.bytes);
-                let _ = writeln!(out, "files_sha256 = \"sha256:{}\"", listed.sha256);
-                continue;
-            }
-            let mut files: Vec<&LockedFile> = dataset.files.iter().collect();
-            files.sort_by(|a, b| a.path.cmp(&b.path));
-            if files.is_empty() {
-                out.push_str("files = []\n");
-                continue;
-            }
-            out.push_str("files = [\n");
-            for file in files {
-                let _ = write!(
-                    out,
-                    "  {{ path = {}, size = {}, sha256 = \"{}\"",
-                    quoted(&file.path),
-                    file.size,
-                    file.sha256
-                );
-                if let Some(md5) = file.md5 {
-                    let _ = write!(out, ", md5 = \"{md5}\"");
-                }
-                let _ = write!(out, ", url = {}", quoted(&file.url));
-                if let Some(tree) = file.unpacks_to {
-                    let _ = write!(out, ", unpacks_to = \"sha256:{tree}\"");
-                }
-                out.push_str(" },\n");
-            }
-            out.push_str("]\n");
         }
         out
     }
+}
+
+/// a source's table in the order data.lock keeps its keys, optional ones only when set.
+fn write_source(out: &mut String, dataset: &Locked, inline: usize) {
+    out.push_str("\n[[dataset]]\n");
+    for (key, value) in [
+        ("name", &dataset.name),
+        ("ref", &dataset.reference),
+        ("spec", &dataset.spec),
+    ] {
+        let _ = writeln!(out, "{key} = {}", quoted(value));
+    }
+    if !dataset.extract {
+        out.push_str("extract = false\n");
+    }
+    let _ = writeln!(out, "resolved = {}", quoted(&dataset.resolved));
+    for (key, value) in [
+        ("title", &dataset.title),
+        ("license", &dataset.license),
+        ("doi", &dataset.doi),
+    ] {
+        if let Some(value) = value {
+            let _ = writeln!(out, "{key} = {}", quoted(value));
+        }
+    }
+    if dataset.access != Access::Unknown {
+        let _ = writeln!(out, "access = \"{}\"", dataset.access.word());
+    }
+    let _ = writeln!(out, "locked = {}", quoted(&dataset.timestamp));
+    if dataset.files.len() > inline {
+        let texts = lists::texts(&sorted(&dataset.files));
+        write_listed(out, &lists::listed(&dataset.name, &dataset.files, &texts));
+        return;
+    }
+    let mut files: Vec<&LockedFile> = dataset.files.iter().collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    if files.is_empty() {
+        out.push_str("files = []\n");
+        return;
+    }
+    out.push_str("files = [\n");
+    for file in files {
+        let _ = write!(
+            out,
+            "  {{ path = {}, size = {}, sha256 = \"{}\"",
+            quoted(&file.path),
+            file.size,
+            file.sha256
+        );
+        if let Some(md5) = file.md5 {
+            let _ = write!(out, ", md5 = \"{md5}\"");
+        }
+        let _ = write!(out, ", url = {}", quoted(&file.url));
+        if let Some(tree) = file.unpacks_to {
+            let _ = write!(out, ", unpacks_to = \"sha256:{tree}\"");
+        }
+        out.push_str(" },\n");
+    }
+    out.push_str("]\n");
+}
+
+/// the keys that name a list kept beside data.lock in place of `files`.
+fn write_listed(out: &mut String, listed: &lists::Listed) {
+    let parts: Vec<String> = listed.parts.iter().map(|part| quoted(part)).collect();
+    let _ = writeln!(out, "files_in = [{}]", parts.join(", "));
+    let _ = writeln!(out, "file_count = {}", listed.count);
+    let _ = writeln!(out, "file_bytes = {}", listed.bytes);
+    let _ = writeln!(out, "files_sha256 = \"sha256:{}\"", listed.sha256);
 }
 
 impl Lock {
     /// the parts of every file list the lock keeps beside it, each with its path below the
     /// project and its text, as [`Lock::render`] names them.
     pub(crate) fn lists(&self) -> Vec<(String, String)> {
+        self.lists_with(lists::inline())
+    }
+
+    /// [`Lock::lists`], as [`Lock::render_with`] names them for `inline`.
+    fn lists_with(&self, inline: usize) -> Vec<(String, String)> {
         let mut parts = Vec::new();
-        let inline = lists::inline();
         for dataset in &self.datasets {
             if dataset.files.len() <= inline {
                 continue;
@@ -328,6 +466,9 @@ impl Lock {
             let texts = lists::texts(&sorted(&dataset.files));
             let listed = lists::listed(&dataset.name, &dataset.files, &texts);
             parts.extend(listed.parts.into_iter().zip(texts));
+        }
+        for derived in &self.derived {
+            parts.extend(derived::parts(derived));
         }
         parts
     }
@@ -340,8 +481,107 @@ fn sorted(files: &[LockedFile]) -> Vec<LockedFile> {
     sorted
 }
 
+/// the datasets the text of a lock gives, in name order: through the narrow reader when the text
+/// is in the writer's form, otherwise through the general TOML reader.
+fn parse(text: &str) -> Result<Vec<Parsed>, Error> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    match canonical::read(text, false).or_else(|| canonical::read(text, true)) {
+        Some(parsed) => Ok(parsed),
+        None => parse_toml(text),
+    }
+}
+
+/// the datasets any valid TOML of the lock's format gives, sorted by name, each source's files
+/// sorted by path.
+fn parse_toml(text: &str) -> Result<Vec<Parsed>, Error> {
+    let stored = match toml::from_str::<Stored>(text) {
+        Ok(stored) if stored.version == VERSION => stored,
+        Ok(stored) => return Err(other_version(stored.version)),
+        Err(err) => {
+            return Err(match toml::from_str::<VersionOnly>(text) {
+                Ok(VersionOnly {
+                    version: Some(version),
+                }) if version != VERSION => other_version(version),
+                _ => broken(format!("data.lock cannot be read: {}", err.message())),
+            });
+        }
+    };
+    let mut parsed = stored
+        .dataset
+        .into_iter()
+        .map(StoredDataset::parsed)
+        .collect::<Result<Vec<_>, _>>()?;
+    parsed.sort_by(|a, b| a.name().cmp(b.name()));
+    if let Some(pair) = parsed
+        .windows(2)
+        .find(|pair| pair[0].name() == pair[1].name())
+    {
+        return Err(broken(format!(
+            "data.lock lists the dataset {} twice",
+            pair[0].name()
+        )));
+    }
+    for entry in &mut parsed {
+        match entry {
+            Parsed::Source(dataset, _) => {
+                dataset.files.sort_by(|a, b| a.path.cmp(&b.path));
+                if let Some(pair) = dataset
+                    .files
+                    .windows(2)
+                    .find(|pair| pair[0].path == pair[1].path)
+                {
+                    return Err(broken(format!(
+                        "data.lock lists {} twice in {}",
+                        pair[0].path, dataset.name
+                    )));
+                }
+                check_paths(dataset)?;
+            }
+            Parsed::Derived(derived, _) => {
+                derived.code.sort_by(|a, b| a.path.cmp(&b.path));
+                derived::check(derived)?;
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+/// the lock `parsed` gives, with each list it keeps below `root` read and checked.
+fn resolve(parsed: Vec<Parsed>, root: Option<&Path>) -> Result<Lock, Error> {
+    let mut lock = Lock::default();
+    for entry in parsed {
+        match entry {
+            Parsed::Source(mut dataset, listed) => {
+                if let Some(listed) = listed {
+                    let root = project(root, &dataset.name)?;
+                    dataset.files = lists::read(root, &dataset.name, &listed)?;
+                    check_paths(&dataset)?;
+                }
+                lock.datasets.push(dataset);
+            }
+            Parsed::Derived(mut derived, listed) => {
+                let root = project(root, &derived.name)?;
+                derived.files = lists::read(root, &derived.name, &listed)?;
+                derived::check_files(&derived)?;
+                lock.derived.push(derived);
+            }
+        }
+    }
+    Ok(lock)
+}
+
+/// the project folder whose [`lists::FOLDER`] holds the files of `name`.
+fn project<'a>(root: Option<&'a Path>, name: &str) -> Result<&'a Path, Error> {
+    root.ok_or_else(|| {
+        broken(format!(
+            "data.lock keeps the files of {name} in {}, which only a project can read",
+            lists::FOLDER
+        ))
+    })
+}
+
 /// the hash of everything in a data.toml entry that decides what is downloaded. `copy` and
-/// `path` only change where files go, so they are left out.
+/// `path` only change where files go, and `extract` what they unpack to, so they are left out.
 pub(crate) fn spec(entry: &Entry) -> String {
     let mut text = format!("ref={}\n", entry.reference);
     for (key, globs) in [("select", &entry.select), ("exclude", &entry.exclude)] {
@@ -349,7 +589,6 @@ pub(crate) fn spec(entry: &Entry) -> String {
             let _ = writeln!(text, "{key}={glob}");
         }
     }
-    let _ = writeln!(text, "extract={}", entry.extract);
     format!("sha256:{}", digest::sha256(text.as_bytes()))
 }
 
@@ -407,16 +646,23 @@ fn quoted(text: &str) -> String {
 fn other_version(version: u32) -> Error {
     let error = Error::new(
         Kind::ProjectInvalid,
-        format!(
-            "data.lock is in format {version}, and this fetchloom reads formats {VERSION} and {LISTED}"
-        ),
+        format!("data.lock is in format {version}, and this fetchloom reads format {VERSION}"),
     );
     // no fetchloom ever wrote an older format, so one is a broken file
-    if version > LISTED {
+    if version > VERSION {
         error.help("install a newer fetchloom, then run the same command again")
     } else {
         error.help(BROKEN)
     }
+}
+
+fn broken(message: String) -> Error {
+    Error::new(Kind::ProjectInvalid, message).help(BROKEN)
+}
+
+/// the hash in `sha256:` and 64 hex digits, as data.lock writes a hash of a list or a tree.
+fn prefixed(text: &str) -> Option<Sha256> {
+    text.strip_prefix("sha256:").and_then(Sha256::from_hex)
 }
 
 /// refuses a lock that would place a file outside its dataset's folder. fetchloom never writes
@@ -424,15 +670,11 @@ fn other_version(version: u32) -> Error {
 fn check_paths(dataset: &Locked) -> Result<(), Error> {
     for file in &dataset.files {
         if let Some(reason) = name::escapes(&file.path) {
-            return Err(Error::new(
-                Kind::ProjectInvalid,
-                format!(
-                    "data.lock lists {} in {}, which fetchloom refuses because {reason}",
-                    quoted(&file.path),
-                    dataset.name
-                ),
-            )
-            .help(BROKEN));
+            return Err(broken(format!(
+                "data.lock lists {} in {}, which fetchloom refuses because {reason}",
+                quoted(&file.path),
+                dataset.name
+            )));
         }
     }
     Ok(())
@@ -442,10 +684,36 @@ fn tree<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Sha256>, D:
     let Some(text) = Option::<String>::deserialize(deserializer)? else {
         return Ok(None);
     };
-    let digest = text.strip_prefix("sha256:").and_then(Sha256::from_hex);
-    digest
+    prefixed(&text)
         .map(Some)
         .ok_or_else(|| D::Error::custom("unpacks_to is sha256: and 64 hex digits"))
+}
+
+#[cfg(test)]
+impl Lock {
+    /// the datasets as a reader gives them, by name, when every source lists its files in
+    /// data.lock itself: each recipe's result without its files and with the list that holds
+    /// them.
+    fn parsed(&self) -> Vec<Parsed> {
+        let mut parsed: Vec<Parsed> = self
+            .datasets
+            .iter()
+            .map(|dataset| Parsed::Source(dataset.clone(), None))
+            .collect();
+        for derived in &self.derived {
+            let mut files = derived.files.clone();
+            files.sort_by(|a, b| a.path.cmp(&b.path));
+            let texts = lists::texts(&files);
+            let listed = lists::listed(&derived.name, &files, &texts);
+            let unread = Derived {
+                files: Vec::new(),
+                ..derived.clone()
+            };
+            parsed.push(Parsed::Derived(unread, listed));
+        }
+        parsed.sort_by(|a, b| a.name().cmp(b.name()));
+        parsed
+    }
 }
 
 #[cfg(test)]
@@ -453,6 +721,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::cache::Member;
     use crate::project::manifest::Manifest;
 
     fn sample() -> Lock {
@@ -470,10 +739,12 @@ mod tests {
                     name: "zeta".to_owned(),
                     reference: "https://example.org/z.csv".to_owned(),
                     spec: "sha256:00".to_owned(),
+                    extract: false,
                     resolved: "https://example.org/z.csv".to_owned(),
                     title: None,
                     license: None,
                     doi: None,
+                    access: Access::Unknown,
                     timestamp: "2026-10-27T17:30:00Z".to_owned(),
                     files: vec![file("z.csv", b"z")],
                 },
@@ -481,10 +752,12 @@ mod tests {
                     name: "iris".to_owned(),
                     reference: "zenodo:3608990".to_owned(),
                     spec: "sha256:11".to_owned(),
+                    extract: true,
                     resolved: "zenodo:3608990".to_owned(),
                     title: Some("Iris \"classic\"\tset".to_owned()),
                     license: Some("CC-BY-4.0".to_owned()),
                     doi: Some("10.5281/zenodo.3608990".to_owned()),
+                    access: Access::Public,
                     timestamp: "2026-10-27T17:30:00Z".to_owned(),
                     files: vec![
                         LockedFile {
@@ -496,7 +769,18 @@ mod tests {
                     ],
                 },
             ],
+            ..Lock::default()
         }
+    }
+
+    /// [`sample`] as a lock keeps it, its datasets sorted by name and their files by path.
+    fn sample_sorted() -> Lock {
+        let mut sorted = sample();
+        sorted.datasets.sort_by(|a, b| a.name.cmp(&b.name));
+        for dataset in &mut sorted.datasets {
+            dataset.files.sort_by(|a, b| a.path.cmp(&b.path));
+        }
+        sorted
     }
 
     #[test]
@@ -545,12 +829,7 @@ mod tests {
         );
         assert!(text.contains(", md5 = \"900150983cd24fb0d6963f7d28e17f72\", url = \"https://example.org/b/iris.zip\", unpacks_to = \"sha256:"), "{text}");
         let read = Lock::parse(&text).unwrap();
-        let mut sorted = sample();
-        sorted.datasets.sort_by(|a, b| a.name.cmp(&b.name));
-        for dataset in &mut sorted.datasets {
-            dataset.files.sort_by(|a, b| a.path.cmp(&b.path));
-        }
-        assert_eq!(read, sorted);
+        assert_eq!(read, sample_sorted());
         assert_eq!(
             read.render(),
             text,
@@ -559,16 +838,19 @@ mod tests {
     }
 
     #[test]
-    fn another_format_or_a_broken_file_is_refused_with_the_fix() {
-        let newer = Lock::parse("version = 3\n[[dataset]]\nwhatever = 1\n").unwrap_err();
-        assert_eq!(
-            newer.message,
-            "data.lock is in format 3, and this fetchloom reads formats 1 and 2"
-        );
-        assert_eq!(
-            newer.help.as_deref(),
-            Some("install a newer fetchloom, then run the same command again")
-        );
+    fn a_newer_format_asks_for_a_newer_fetchloom_and_zero_is_broken() {
+        for text in ["version = 2\n", "version = 2\n[[dataset]]\nwhatever = 1\n"] {
+            let newer = Lock::parse(text).unwrap_err();
+            assert_eq!(newer.kind, Kind::ProjectInvalid);
+            assert_eq!(
+                newer.message,
+                "data.lock is in format 2, and this fetchloom reads format 1"
+            );
+            assert_eq!(
+                newer.help.as_deref(),
+                Some("install a newer fetchloom, then run the same command again")
+            );
+        }
         for text in ["version = 0\n", "version = 1\n[[dataset]]\nname = 3\n"] {
             let broken = Lock::parse(text).unwrap_err();
             assert_eq!(broken.kind, Kind::ProjectInvalid);
@@ -578,6 +860,222 @@ mod tests {
             BROKEN.contains("delete it and run `fetchloom lock`, which resolves every dataset")
         );
         assert_eq!(Lock::parse("version = 1\n").unwrap(), Lock::default());
+    }
+
+    /// the result `clean` of a recipe made from `iris`, holding two files.
+    fn clean() -> Derived {
+        let files = vec![
+            Member {
+                path: "iris.csv".to_owned(),
+                size: 3,
+                sha256: digest::sha256(b"abc"),
+            },
+            Member {
+                path: "notes/read me.txt".to_owned(),
+                size: 1,
+                sha256: digest::sha256(b"x"),
+            },
+        ];
+        Derived {
+            name: "clean".to_owned(),
+            from: vec![derived::Input {
+                name: "iris".to_owned(),
+                content: digest::sha256(b"iris"),
+            }],
+            run: vec![
+                "python3".to_owned(),
+                "clean.py".to_owned(),
+                "{iris}".to_owned(),
+                "{out}".to_owned(),
+            ],
+            code: vec![derived::Code {
+                path: "clean.py".to_owned(),
+                sha256: digest::sha256(b"print()"),
+            }],
+            env: BTreeMap::from([("SOURCE_DATE_EPOCH".to_owned(), "315532800".to_owned())]),
+            key: digest::sha256(b"key"),
+            timestamp: "2026-11-10T00:00:00Z".to_owned(),
+            tree: crate::cache::tree_hash(&files),
+            files,
+        }
+    }
+
+    /// `lock` written into a new project folder, its lists beside it, and its text.
+    fn written(lock: &Lock) -> (tempfile::TempDir, String) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(lists::FOLDER)).unwrap();
+        for (part, text) in lock.lists() {
+            std::fs::write(root.path().join(part), lists::compress(&text).unwrap()).unwrap();
+        }
+        let text = lock.render();
+        (root, text)
+    }
+
+    #[test]
+    fn a_derived_entry_round_trips_through_both_readers() {
+        let lock = Lock {
+            derived: vec![clean()],
+            ..sample()
+        };
+        let (root, text) = written(&lock);
+        let parts = lock.lists();
+        assert_eq!(parts.len(), 1, "a result's files always live in a list");
+        assert!(
+            parts[0].1.starts_with("path\tsize\tsha256\n"),
+            "{}",
+            parts[0].1
+        );
+        let expected = format!(
+            "\n[[dataset]]\nname = \"clean\"\nfrom = [\n  {{ name = \"iris\", content = \"sha256:{}\" }},\n]\nrun = [\"python3\", \"clean.py\", \"{{iris}}\", \"{{out}}\"]\ncode = [\n  {{ path = \"clean.py\", sha256 = \"{}\" }},\n]\nenv = {{ SOURCE_DATE_EPOCH = \"315532800\" }}\nkey = \"sha256:{}\"\nlocked = \"2026-11-10T00:00:00Z\"\ntree = \"sha256:{}\"\nfiles_in = [\"{}\"]\nfile_count = 2\nfile_bytes = 4\nfiles_sha256 = \"sha256:",
+            digest::sha256(b"iris"),
+            digest::sha256(b"print()"),
+            digest::sha256(b"key"),
+            clean().tree,
+            parts[0].0
+        );
+        assert!(text.contains(&expected), "{text}");
+        assert!(
+            text.find("name = \"clean\"") < text.find("name = \"iris\""),
+            "tables of both kinds go by name"
+        );
+        let mut sorted = sample_sorted();
+        sorted.derived = vec![clean()];
+        assert_eq!(Lock::read(&text, root.path()).unwrap(), sorted);
+        assert_eq!(canonical::read(&text, false), Some(sorted.parsed()));
+        assert_eq!(parse_toml(&text).unwrap(), sorted.parsed());
+        let error = Lock::parse(&text).unwrap_err();
+        assert!(error.message.contains("which only a project can read"));
+    }
+
+    #[test]
+    fn a_derived_tree_must_match_its_listing() {
+        let mut lock = Lock {
+            derived: vec![clean()],
+            ..Lock::default()
+        };
+        let (root, _) = written(&lock);
+        lock.derived[0].tree = digest::sha256(b"another tree");
+        let error = Lock::read(&lock.render(), root.path()).unwrap_err();
+        assert_eq!(error.kind, Kind::ProjectInvalid);
+        assert_eq!(
+            error.message,
+            "the files of clean in data.lock.d are not the tree data.lock records"
+        );
+        assert!(error.help.unwrap().contains("data.lock.d from git"));
+    }
+
+    #[test]
+    fn a_malformed_derived_entry_is_refused() {
+        let lock = Lock {
+            derived: vec![clean()],
+            ..Lock::default()
+        };
+        let (root, text) = written(&lock);
+        let content = format!("content = \"sha256:{}\"", digest::sha256(b"iris"));
+        let code = format!("sha256 = \"{}\"", digest::sha256(b"print()"));
+        for (changed, says) in [
+            (
+                text.replacen("from = [", "ref = \"zenodo:1\"\nfrom = [", 1),
+                "the ref of a fetched dataset beside the keys of a recipe",
+            ),
+            (
+                text.replacen("files_in = [", "files = []\nfiles_in = [", 1),
+                "the files of a fetched dataset beside the keys of a recipe",
+            ),
+            (
+                text.replacen("key = \"sha256:", "key = \"", 1),
+                "a key that is not sha256: and 64 hex digits",
+            ),
+            (
+                text.replacen("content = \"sha256:", "content = \"", 1),
+                "a content that is not sha256: and 64 hex digits",
+            ),
+            (
+                text.replacen("\ntree = ", "\nwhatever = 1\ntree = ", 1),
+                "unknown field `whatever`",
+            ),
+            (text.replacen("tree = ", "branch = ", 1), "unknown field"),
+            (
+                text.replacen("\nkey = ", "\nkey_was = ", 1),
+                "unknown field",
+            ),
+            (
+                text.replacen(&format!("  {{ name = \"iris\", {content} }},\n"), "", 1),
+                "no dataset it is made from",
+            ),
+            (
+                text.replacen("name = \"iris\"", "name = \"clean\"", 1),
+                "the input \"clean\" twice, as itself or with no name",
+            ),
+            (
+                text.replacen("run = [\"python3\"", "run = [\"\"", 1),
+                "no program to run",
+            ),
+            (
+                text.replacen("path = \"clean.py\"", "path = \"../clean.py\"", 1),
+                "the code \"../clean.py\" of clean, which fetchloom refuses",
+            ),
+            (
+                text.replacen(
+                    &format!("  {{ path = \"clean.py\", {code} }},\n"),
+                    &format!("  {{ path = \"clean.py\", {code} }},\n  {{ path = \"clean.py\", {code} }},\n"),
+                    1,
+                ),
+                "the code \"clean.py\" of clean twice",
+            ),
+            (
+                text.replacen("SOURCE_DATE_EPOCH =", "\"A=B\" =", 1),
+                "the variable \"A=B\", which no program can be given",
+            ),
+            (
+                text.replacen("\nfiles_in = ", "\nfiles_listed = ", 1),
+                "unknown field",
+            ),
+        ] {
+            let error = Lock::read(&changed, root.path()).unwrap_err();
+            assert_eq!(error.kind, Kind::ProjectInvalid, "{changed}");
+            assert!(error.message.contains(says), "{says}: {}", error.message);
+            assert_eq!(canonical::read(&changed, false), None, "{changed}");
+        }
+        let unlisted = text
+            .lines()
+            .filter(|line| !line.starts_with("file"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let error = Lock::read(&unlisted, root.path()).unwrap_err();
+        assert!(
+            error.message.ends_with("made by a recipe, no files_in"),
+            "{}",
+            error.message
+        );
+    }
+
+    /// a dataset of more files than data.lock lists in itself keeps them in parts beside it, in
+    /// the same format 1 as every other lock.
+    #[test]
+    fn a_version_1_lock_reads_a_big_dataset_from_its_parts() {
+        let root = tempfile::tempdir().unwrap();
+        let files = sorted(&sample().datasets[1].files);
+        let texts = lists::texts(&files);
+        let listed = lists::listed("iris", &files, &texts);
+        std::fs::create_dir(root.path().join(lists::FOLDER)).unwrap();
+        for (part, text) in listed.parts.iter().zip(&texts) {
+            std::fs::write(root.path().join(part), lists::compress(text).unwrap()).unwrap();
+        }
+        let text = format!(
+            "version = 1\n\n[[dataset]]\nname = \"iris\"\nref = \"zenodo:3608990\"\nspec = \"sha256:11\"\nresolved = \"zenodo:3608990\"\nlocked = \"2026-10-27T17:30:00Z\"\nfiles_in = [\"{}\"]\nfile_count = 2\nfile_bytes = {}\nfiles_sha256 = \"sha256:{}\"\n",
+            listed.parts[0], listed.bytes, listed.sha256
+        );
+        let read = Lock::read(&text, root.path()).unwrap();
+        assert_eq!(read.datasets[0].files, files);
+        assert_eq!(read.render_with(1), text, "the writer keeps format 1");
+        let error = Lock::parse(&text).unwrap_err();
+        assert_eq!(error.kind, Kind::ProjectInvalid);
+        assert!(
+            error.message.contains("only a project can read"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]
@@ -592,6 +1090,7 @@ mod tests {
                     ..template.clone()
                 })
                 .collect(),
+            ..Lock::default()
         };
         for name in &names {
             assert_eq!(lock.get(name).map(|locked| &locked.name), Some(name));
@@ -636,8 +1135,73 @@ mod tests {
             "copy and path do not change what is downloaded"
         );
         assert_ne!(plain, spec(&entry("select = \"*.csv\"\n")));
-        assert_ne!(plain, spec(&entry("extract = false\n")));
+        assert_eq!(
+            plain,
+            spec(&entry("extract = false\n")),
+            "extract is compared on its own, so a switch keeps the files"
+        );
         assert!(plain.starts_with("sha256:") && plain.len() == 71);
+    }
+
+    #[test]
+    fn access_is_written_unless_unknown_and_refused_when_misspelled() {
+        let text = sample().render();
+        assert!(
+            text.contains("doi = \"10.5281/zenodo.3608990\"\naccess = \"public\"\nlocked = "),
+            "{text}"
+        );
+        assert_eq!(text.matches("access").count(), 1, "{text}");
+        assert_eq!(
+            canonical::read(&text, false),
+            Some(sample_sorted().parsed())
+        );
+        let unknown = text.replace("access = \"public\"", "access = \"unknown\"");
+        assert_eq!(canonical::read(&unknown, false), None);
+        let read = Lock::parse(&unknown).unwrap();
+        assert!(
+            read.datasets
+                .iter()
+                .all(|dataset| dataset.access == Access::Unknown)
+        );
+        assert!(!read.render().contains("access"));
+        let error = Lock::parse(&text.replace("\"public\"", "\"secret\"")).unwrap_err();
+        assert_eq!(error.kind, Kind::ProjectInvalid);
+        assert_eq!(error.help.as_deref(), Some(BROKEN));
+    }
+
+    #[test]
+    fn extract_is_written_only_when_false_and_drifts_apart_from_the_spec() {
+        let text = sample().render();
+        assert!(
+            text.contains("spec = \"sha256:00\"\nextract = false\nresolved = "),
+            "{text}"
+        );
+        assert_eq!(text.matches("extract").count(), 1, "{text}");
+        let written = Lock::parse(&text.replace("extract = false", "extract = true")).unwrap();
+        assert!(written.datasets.iter().all(|dataset| dataset.extract));
+        assert!(!written.render().contains("extract"));
+
+        let entry = |extra: &str| {
+            Manifest::parse(&format!("[datasets.x]\nref = \"zenodo:1\"\n{extra}"))
+                .unwrap()
+                .datasets["x"]
+                .clone()
+        };
+        let locked = Locked {
+            spec: spec(&entry("")),
+            extract: true,
+            ..sample().datasets[1].clone()
+        };
+        assert_eq!(locked.drift(&entry("")), None);
+        assert_eq!(locked.drift(&entry("copy = true\n")), None);
+        assert_eq!(
+            locked.drift(&entry("extract = false\n")),
+            Some(Drift::Extract)
+        );
+        assert_eq!(
+            locked.drift(&entry("extract = false\nselect = \"*.csv\"\n")),
+            Some(Drift::Spec)
+        );
     }
 
     #[test]

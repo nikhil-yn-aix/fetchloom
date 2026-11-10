@@ -26,7 +26,7 @@ use crate::net::{Expect, Fetch, Fetched, Net, Origin};
 use crate::output::Output;
 use crate::plan;
 use crate::project::Project;
-use crate::project::lock::{self, Lock, Locked, LockedFile};
+use crate::project::lock::{self, Drift, Lock, Locked, LockedFile};
 use crate::project::manifest::{Entry, Manifest};
 use crate::project::state::Synced;
 use crate::source::{self, Listing, Reference};
@@ -171,7 +171,7 @@ impl<'a> Loop<'a> {
         let Drafted {
             kept,
             mut drafts,
-            others,
+            mut others,
         } = self
             .draft(manifest, old.unwrap_or_default(), upgrade, given)
             .await?;
@@ -195,7 +195,7 @@ impl<'a> Loop<'a> {
             .into_iter()
             .map(|draft| draft.finish(&now))
             .collect::<Result<Vec<_>, _>>()?;
-        let (lock, kept) = settled(&others, kept, drafted);
+        let (lock, kept) = settled(&mut others, kept, drafted);
         Ok((
             lock,
             Before {
@@ -220,7 +220,7 @@ impl<'a> Loop<'a> {
         let Drafted {
             kept,
             mut drafts,
-            others,
+            mut others,
         } = self
             .draft(manifest, old.unwrap_or_default(), upgrade, given)
             .await?;
@@ -244,7 +244,7 @@ impl<'a> Loop<'a> {
             guessed.extend(stood_in);
             drafted.push(locked);
         }
-        let (lock, kept) = settled(&others, kept, drafted);
+        let (lock, kept) = settled(&mut others, kept, drafted);
         let before = Before {
             existed,
             others,
@@ -260,7 +260,8 @@ impl<'a> Loop<'a> {
     }
 
     /// datasets whose entry is unchanged, moved from data.lock as it has them, and drafts of the
-    /// others, resolved and with every hash known without a download.
+    /// others with every hash known without a download: from data.lock's files when only
+    /// `extract` changed, otherwise resolved again.
     async fn draft(
         &self,
         manifest: &Manifest,
@@ -270,23 +271,30 @@ impl<'a> Loop<'a> {
     ) -> Result<Drafted, Error> {
         let mut kept: Vec<Locked> = Vec::new();
         let mut others = Vec::new();
+        let mut drafts = Vec::new();
         for locked in old.datasets {
             match manifest.datasets.get(&locked.name) {
-                Some(entry)
-                    if locked.spec == lock::spec(entry) && !upgrade.includes(&locked.name) =>
-                {
-                    kept.push(locked);
-                }
+                Some(entry) if !upgrade.includes(&locked.name) => match locked.drift(entry) {
+                    None => kept.push(locked),
+                    Some(Drift::Extract) => {
+                        drafts.push((locked.name.clone(), Draft::switched(entry, &locked)?));
+                        others.push(locked);
+                    }
+                    Some(Drift::Spec) => others.push(locked),
+                },
                 _ => others.push(locked),
             }
         }
-        let others = Lock { datasets: others };
+        let others = Lock {
+            datasets: others,
+            derived: old.derived,
+        };
         let mut asks = Vec::new();
         for (name, entry) in &manifest.datasets {
             let is_kept = kept
                 .binary_search_by(|locked| locked.name.as_str().cmp(name))
                 .is_ok();
-            if !is_kept {
+            if !is_kept && !drafts.iter().any(|(drafted, _)| drafted == name) {
                 asks.push((
                     name.clone(),
                     pinned(entry, others.get(name), upgrade.includes(name)),
@@ -294,20 +302,21 @@ impl<'a> Loop<'a> {
             }
         }
         let listings = self.resolve_all(manifest, asks, given).await?;
-        let mut drafts = Vec::with_capacity(listings.len());
         for (name, listing) in listings {
-            drafts.push(Draft::new(
+            let draft = Draft::new(
                 &name,
                 &manifest.datasets[&name],
                 listing,
                 others.get(&name),
                 upgrade.includes(&name),
                 &self.cache,
-            )?);
+            )?;
+            drafts.push((name, draft));
         }
+        drafts.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(Drafted {
             kept,
-            drafts,
+            drafts: drafts.into_iter().map(|(_, draft)| draft).collect(),
             others,
         })
     }
@@ -345,7 +354,12 @@ impl<'a> Loop<'a> {
 
     /// what [`Loop::place`] would do, decided without downloading, unpacking or writing, given
     /// `jobs` relocking would download first. a download an offline run could not make stops the
-    /// preview as it would stop the run.
+    /// preview as it would stop the run. files `guessed` by the dry relock, as `<dataset>/<path>`,
+    /// that something already stands at are told as files to check.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one finding of the dry run that the preview builds on"
+    )]
     pub(super) fn preview(
         &self,
         manifest: &Manifest,
@@ -354,6 +368,7 @@ impl<'a> Loop<'a> {
         survey: Survey,
         mut jobs: Vec<Job>,
         damaged: &HashSet<Sha256>,
+        guessed: &HashSet<String>,
     ) -> Result<Preview, Error> {
         let placing = Placing::new(self.project, manifest, lock, &self.cache, force, survey)?;
         let mut unpack = Vec::new();
@@ -375,7 +390,7 @@ impl<'a> Loop<'a> {
             |job: &Job| in_cache_where(&self.cache, &job.fetch, |digest| !damaged.contains(digest));
         jobs.retain(|job| !available(job));
         self.refuse_offline_with(&jobs, available)?;
-        let mut preview = placing.preview();
+        let mut preview = placing.preview(guessed);
         preview.changes.download = jobs
             .into_iter()
             .map(|job| Download {
@@ -748,14 +763,15 @@ struct Drafted {
     /// entries whose data.toml entry did not change, moved from data.lock.
     kept: Vec<Locked>,
     drafts: Vec<Draft>,
-    /// the entries of data.lock not kept: those to replace or drop.
+    /// the entries of data.lock not kept: those to replace or drop, and the results of recipes,
+    /// which [`settled`] moves into the new lock.
     others: Lock,
 }
 
 /// the lock of `kept` and `drafted` entries, by name, and for each of its datasets whether it
-/// was kept. a pin dates from when its data last changed, so resolving the same data again
-/// leaves data.lock as it was.
-fn settled(others: &Lock, kept: Vec<Locked>, drafted: Vec<Locked>) -> (Lock, Vec<bool>) {
+/// was kept, with the results of recipes moved from `others`. a pin dates from when its data
+/// last changed, so resolving the same data again leaves data.lock as it was.
+fn settled(others: &mut Lock, kept: Vec<Locked>, drafted: Vec<Locked>) -> (Lock, Vec<bool>) {
     let mut datasets: Vec<(Locked, bool)> = kept.into_iter().map(|locked| (locked, true)).collect();
     datasets.extend(drafted.into_iter().map(|mut locked| {
         if let Some(before) = others.get(&locked.name)
@@ -767,8 +783,15 @@ fn settled(others: &Lock, kept: Vec<Locked>, drafted: Vec<Locked>) -> (Lock, Vec
         (locked, false)
     }));
     datasets.sort_by(|a, b| a.0.name.cmp(&b.0.name));
-    let (datasets, kept) = datasets.into_iter().unzip();
-    (Lock { datasets }, kept)
+    let (datasets, kept): (Vec<Locked>, _) = datasets.into_iter().unzip();
+    // only `fetchloom build` changes a recipe's result, so it stays unless a source took its name
+    let mut derived = std::mem::take(&mut others.derived);
+    derived.retain(|result| {
+        datasets
+            .binary_search_by(|dataset| dataset.name.cmp(&result.name))
+            .is_err()
+    });
+    (Lock { datasets, derived }, kept)
 }
 
 /// data.lock as it was before relocking, beside the new lock. entries relocking kept as they
@@ -1021,17 +1044,7 @@ fn pinned(entry: &Entry, previous: Option<&Locked>, upgrading: bool) -> String {
 /// the download of one locked file. when its recorded link is dead, the source is asked again
 /// at the version the lock pins.
 fn job(lock: &Lock, dataset: &str, file: &LockedFile) -> Result<Job, Error> {
-    let url = Url::parse(&file.url).map_err(|err| {
-        Error::new(
-            Kind::ProjectInvalid,
-            format!(
-                "data.lock has a broken link for {dataset}/{}: {err}",
-                file.path
-            ),
-        )
-        // `fetchloom lock` keeps a dataset whose entry did not change, link and all
-        .help(format!("restore data.lock from git, or run `fetchloom lock --upgrade {dataset}`, which resolves it again and may pin newer data"))
-    })?;
+    let url = draft::link(dataset, file)?;
     Ok(make_job(lock, dataset, file, &url))
 }
 
@@ -1281,10 +1294,12 @@ mod tests {
             name: name.to_owned(),
             reference: "zenodo:1".to_owned(),
             spec: String::new(),
+            extract: true,
             resolved: "zenodo:2".to_owned(),
             title: None,
             license: None,
             doi: None,
+            access: source::Access::Unknown,
             timestamp: "2026-01-01T00:00:00Z".to_owned(),
             files: vec![LockedFile {
                 path: "data.csv".to_owned(),
@@ -1320,6 +1335,7 @@ mod tests {
     fn jobs_pin_hashes_and_refresh_dead_links_at_the_locked_revision() {
         let lock = Lock {
             datasets: vec![locked("set")],
+            ..Lock::default()
         };
         let file = &lock.datasets[0].files[0];
         let download = job(&lock, "set", file).unwrap();
@@ -1412,6 +1428,7 @@ mod tests {
         let runner = Loop::new(&context, &project, Arc::new(context.net()), cache);
         let lock = Lock {
             datasets: vec![locked("set")],
+            ..Lock::default()
         };
         let jobs = (0..7)
             .map(|index| {
@@ -1489,6 +1506,7 @@ mod tests {
         let runner = Loop::new(&context, &project, Arc::new(context.net()), cache);
         let lock = Lock {
             datasets: vec![locked("set")],
+            ..Lock::default()
         };
         assert!(
             runner
@@ -1529,6 +1547,7 @@ mod tests {
         let context = context();
         let old = Lock {
             datasets: vec![locked("changed"), locked("metadata"), locked("revision")],
+            ..Lock::default()
         };
         let mut new = old.clone();
         new.datasets[0].files[0].sha256 = digest::sha256(b"changed");
@@ -1567,9 +1586,11 @@ mod tests {
         );
         let lock = Lock {
             datasets: vec![typo, locked("kept")],
+            ..Lock::default()
         };
         let before = Before::whole(Some(Lock {
             datasets: vec![locked("gone"), locked("kept")],
+            ..Lock::default()
         }));
         let sized = HashSet::new();
         assert_eq!(
@@ -1596,6 +1617,7 @@ mod tests {
         );
         let many = Lock {
             datasets: (0..25).map(|n| locked(&format!("set-{n:02}"))).collect(),
+            ..Lock::default()
         };
         let sizeless = HashSet::from(["set-00/data.csv".to_owned()]);
         let lines = lock_lines(
@@ -1623,6 +1645,7 @@ mod tests {
         let context = context();
         let old = Lock {
             datasets: vec![locked("guessed"), locked("moved")],
+            ..Lock::default()
         };
         let mut new = old.clone();
         new.datasets[0].files[0].sha256 = digest::sha256(b"a stand-in");
@@ -1648,6 +1671,7 @@ mod tests {
         let url = Url::parse("https://example.org/data.csv").unwrap();
         let listing = Listing {
             within: Vec::new(),
+            access: source::Access::Unknown,
             resolved: Reference::Url(url),
             title: None,
             license: None,
@@ -1666,12 +1690,14 @@ mod tests {
         changed.resolved = "zenodo:3".to_owned();
         let old = Lock {
             datasets: vec![locked("a"), locked("b"), locked("c")],
+            ..Lock::default()
         };
-        let others = Lock {
+        let mut others = Lock {
             datasets: vec![locked("b"), locked("c")],
+            ..Lock::default()
         };
         let (lock, kept) = settled(
-            &others,
+            &mut others,
             vec![locked("a")],
             vec![changed.clone(), locked("d")],
         );
@@ -1700,8 +1726,9 @@ mod tests {
         );
         assert!(!before.holds(&lock));
         let (same, kept) = settled(
-            &Lock {
+            &mut Lock {
                 datasets: vec![locked("b")],
+                ..Lock::default()
             },
             vec![locked("a")],
             vec![locked("b")],
@@ -1710,6 +1737,7 @@ mod tests {
             existed: true,
             others: Lock {
                 datasets: vec![locked("b")],
+                ..Lock::default()
             },
             kept,
         };

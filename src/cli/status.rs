@@ -10,11 +10,12 @@ use serde::Serialize;
 use super::Context;
 use super::sync::disk::{Blocker, Entry, Survey};
 use super::sync::place;
+use crate::digest;
 use crate::error::Error;
 use crate::output::Output;
 use crate::plan;
 use crate::project::Project;
-use crate::project::lock::{self, Lock};
+use crate::project::lock::Lock;
 use crate::project::manifest::Manifest;
 use crate::threads::Threads;
 use crate::units;
@@ -37,10 +38,6 @@ pub(super) struct Status {
     /// files fetchloom placed for an older lock, or read-only for a dataset that now asks for
     /// writable copies, which `sync` replaces.
     outdated: Vec<String>,
-    /// files placed as links that are still the cache's copy, or the very copy the cache found
-    /// changed, whose bytes an edit through a link changed, here or in another project. `sync`
-    /// puts them back.
-    edited_elsewhere: Vec<String>,
     /// files in the data folder that no dataset places.
     extra: Vec<String>,
     /// archives this machine has not unpacked yet, so the files they hold are missing.
@@ -50,12 +47,18 @@ pub(super) struct Status {
     /// way belongs. `sync --force` replaces them, except a folder that holds anything.
     #[serde(serialize_with = "blocker_paths")]
     blocked: Vec<Blocker>,
-    /// copies and reflinks fetchloom placed that still look as placed but hold other bytes,
-    /// which only hashing every file finds. `sync --verify` puts them back.
+    /// placed files that no longer hold the pinned bytes, though no edit of this project's shows:
+    /// links to the cache's copy, which an edit through a link changed, here or in another
+    /// project, and copies and reflinks that still look as placed, which only hashing finds.
+    /// `sync` puts them back, or `sync --verify` for those only hashing finds.
     damaged: Vec<String>,
     /// whether every placed file was hashed, so a match is a match of bytes.
     #[serde(skip)]
     verified: bool,
+    /// damaged files that are links to the cache's changed copy, for the reason the terminal
+    /// gives.
+    #[serde(skip)]
+    linked: HashSet<String>,
     /// edited files placed as hardlinks, whose change every project sharing the link sees.
     #[serde(skip)]
     shared: HashSet<String>,
@@ -105,14 +108,14 @@ pub(super) fn brief(context: &Context, project: &Project) -> Result<Status, Erro
 }
 
 /// the datasets data.lock no longer pins as data.toml asks: those data.toml lists that the lock
-/// lacks or pins for another spec, and those the lock pins that data.toml dropped.
+/// lacks or pins for another spec or extract, and those the lock pins that data.toml dropped.
 fn out_of_date(manifest: &Manifest, lock: &Lock) -> (Vec<String>, Vec<String>) {
     let unlocked = manifest
         .datasets
         .iter()
         .filter(|(name, entry)| {
             lock.get(name)
-                .is_none_or(|locked| locked.spec != lock::spec(entry))
+                .is_none_or(|locked| locked.drift(entry).is_some())
         })
         .map(|(name, _)| name.clone())
         .collect();
@@ -126,10 +129,19 @@ fn out_of_date(manifest: &Manifest, lock: &Lock) -> (Vec<String>, Vec<String>) {
 }
 
 /// compares the data folder with data.lock, reading only what the disk says about each file,
-/// or, with `verify`, hashing every placed file too.
+/// or, with `verify`, hashing every placed file too. a project still as a complete sync left it
+/// is settled as sync finds it, without a plan, so status agrees with sync even once the cache
+/// no longer records what an archive holds, as after a move and `cache gc --now`.
 fn check(project: &Project, threads: Threads, verify: bool) -> Result<Status, Error> {
-    let (_, manifest) = project.manifest()?;
-    let lock = project.lock()?.unwrap_or_default();
+    let (text, manifest) = project.manifest()?;
+    let read = project.lock_and_text()?;
+    let seen = place::Seen {
+        manifest: digest::sha256(text.as_bytes()),
+        lock: read
+            .as_ref()
+            .map(|(_, text)| digest::sha256(text.as_bytes())),
+    };
+    let lock = read.map(|(lock, _)| lock).unwrap_or_default();
     let (unlocked, removed) = out_of_date(&manifest, &lock);
     let mut status = Status {
         project: project.root.clone(),
@@ -139,21 +151,37 @@ fn check(project: &Project, threads: Threads, verify: bool) -> Result<Status, Er
         ..Status::default()
     };
     let cache = super::peek_cache()?;
+    let mut survey = Survey::read(project, &manifest.data_dir, threads);
+    // status writes no state, so files hashing found unchanged ask for nothing
+    survey.needs_writing = false;
+    survey.check_doubted(&project.root, &cache)?;
+    if verify {
+        status.hashed_only = survey.verify(&project.root)?;
+    }
+    if place::untouched(project, &manifest, &survey, &seen, false)?.is_some() {
+        let recorded: HashSet<&str> = survey.state.files.keys().map(String::as_str).collect();
+        status.extra = extra(&survey, &recorded);
+        return Ok(status);
+    }
     let planned = plan::from_cache(&manifest, &lock, &cache)?;
     status.not_unpacked = planned
         .unknown
         .iter()
         .map(|(dataset, file)| format!("{}/{}", plan::folder(&manifest, dataset), file.path))
         .collect();
-    let targets = planned.targets;
-    let mut survey = Survey::read(project, &manifest.data_dir, threads);
-    survey.retarget(&project.root, &targets);
-    survey.check_doubted(&project.root, &cache)?;
-    if verify {
-        status.hashed_only = survey.verify(&project.root)?;
-    }
+    survey.retarget(&project.root, &planned.targets);
+    compare(&mut status, project, &survey, &planned);
+    let listed: HashSet<&String> = status.damaged.iter().collect();
+    status.hashed_only.retain(|path| listed.contains(path));
+    Ok(status)
+}
+
+/// files each target of `planned` into the list of what differs, by how `survey` saw it, and
+/// lists as extra every other file in the data folder.
+fn compare(status: &mut Status, project: &Project, survey: &Survey, planned: &plan::Plan<'_>) {
+    let targets = &planned.targets;
     let mut going = None;
-    for target in &targets {
+    for target in targets {
         let seen = survey.disk.get(&target.path);
         let file = project.root.join(&target.path);
         let list = match (seen, survey.state.files.get(&target.path)) {
@@ -162,9 +190,8 @@ fn check(project: &Project, threads: Threads, verify: bool) -> Result<Status, Er
                 Some(blocker)
                     if !survey.frees(
                         &blocker,
-                        going.get_or_insert_with(|| {
-                            place::going(&survey, &targets, &planned.unknown)
-                        }),
+                        going
+                            .get_or_insert_with(|| place::going(survey, targets, &planned.unknown)),
                     ) =>
                 {
                     if !status
@@ -179,14 +206,15 @@ fn check(project: &Project, threads: Threads, verify: bool) -> Result<Status, Er
                 _ => &mut status.missing,
             },
             (Some(_), Some(_)) if survey.elsewhere.contains(&target.path) => {
-                &mut status.edited_elsewhere
+                status.linked.insert(target.path.clone());
+                &mut status.damaged
             }
             (Some(_), Some(_)) if survey.damaged.contains(&target.path) => &mut status.damaged,
             (Some(seen), Some(record))
                 if record.look == *seen && !survey.edited.contains(&target.path) =>
             {
                 if record.sha256 == target.sha256 {
-                    if place::fits(target, record, &survey) {
+                    if place::fits(target, record, survey) {
                         continue;
                     }
                     if !target.copy {
@@ -217,14 +245,7 @@ fn check(project: &Project, threads: Threads, verify: bool) -> Result<Status, Er
     let mut wanted: HashSet<&str> = targets.iter().map(|target| target.path.as_str()).collect();
     // a file in the way is listed as blocking, not also as extra
     wanted.extend(status.blocked.iter().map(|blocker| blocker.path.as_str()));
-    status.extra = extra(&survey, &wanted);
-    let listed: HashSet<&String> = status
-        .edited_elsewhere
-        .iter()
-        .chain(&status.damaged)
-        .collect();
-    status.hashed_only.retain(|path| listed.contains(path));
-    Ok(status)
+    status.extra = extra(survey, &wanted);
 }
 
 /// the files in the data folder that no dataset places, sorted. what an interrupted placement
@@ -282,9 +303,8 @@ impl Status {
             || !self.outdated.is_empty()
             || !self.untracked.is_empty()
             || self
-                .edited_elsewhere
+                .damaged
                 .iter()
-                .chain(&self.damaged)
                 .any(|path| !self.hashed_only.contains(path))
     }
 }
@@ -342,23 +362,15 @@ fn list(output: &Output, status: &Status) {
         output.mark("", &format!("and {more} more"));
     }
     for path in status.damaged.iter().take(SHOWN) {
-        output.mark(
-            "Damaged",
-            &format!("{path} · its bytes changed though its size and time did not"),
-        );
+        let cause = if status.linked.contains(path) {
+            "linked to the cache's copy, which was changed"
+        } else {
+            "its bytes changed though its size and time did not"
+        };
+        output.mark("Damaged", &format!("{path} · {cause}"));
     }
     if status.damaged.len() > SHOWN {
         let more = status.damaged.len() - SHOWN;
-        output.mark("", &format!("and {more} more"));
-    }
-    for path in status.edited_elsewhere.iter().take(SHOWN) {
-        output.mark(
-            "Damaged",
-            &format!("{path} · linked to the cache's copy, which was changed"),
-        );
-    }
-    if status.edited_elsewhere.len() > SHOWN {
-        let more = status.edited_elsewhere.len() - SHOWN;
         output.mark("", &format!("and {more} more"));
     }
 }
@@ -368,7 +380,6 @@ fn sum_up(output: &Output, status: &Status) -> bool {
     let differences = status.removed.len()
         + status.unlocked.len()
         + status.not_unpacked.len()
-        + status.edited_elsewhere.len()
         + status.blocked.len()
         + status.damaged.len()
         + status
@@ -419,7 +430,7 @@ mod tests {
         let clean = Status::default();
         assert!(!clean.needs_sync());
         assert!(!sum_up(&output, &clean));
-        for category in 0..9 {
+        for category in 0..8 {
             let mut status = Status::default();
             let paths = match category {
                 0 => &mut status.removed,
@@ -428,20 +439,25 @@ mod tests {
                 3 => &mut status.not_unpacked,
                 4 => &mut status.outdated,
                 5 => &mut status.untracked,
-                6 => &mut status.edited_elsewhere,
-                7 => &mut status.edited,
+                6 => &mut status.edited,
                 _ => &mut status.extra,
             };
             paths.push("data/set/file.csv".to_owned());
-            assert_eq!(status.needs_sync(), category < 7, "category {category}");
+            assert_eq!(status.needs_sync(), category < 6, "category {category}");
             assert!(sum_up(&output, &status), "category {category}");
         }
+        let mut damaged = Status::default();
+        damaged.damaged.push("data/set/file.csv".to_owned());
+        assert!(damaged.needs_sync());
+        damaged.hashed_only.insert("data/set/file.csv".to_owned());
+        assert!(!damaged.needs_sync(), "only sync --verify finds it");
+        assert!(sum_up(&output, &damaged));
     }
 
     #[test]
     fn json_status_keeps_every_path_including_link_edits_and_unknown_archives() {
         let status = Status {
-            edited_elsewhere: (0..25)
+            damaged: (0..25)
                 .map(|index| format!("data/set/{index}.csv"))
                 .collect(),
             not_unpacked: vec!["data/set/archive.zip".to_owned()],
@@ -449,8 +465,9 @@ mod tests {
             ..Status::default()
         };
         let value = serde_json::to_value(&status).unwrap();
-        assert_eq!(value["edited_elsewhere"].as_array().unwrap().len(), 25);
-        assert_eq!(value["edited_elsewhere"][24], "data/set/24.csv");
+        assert_eq!(value["damaged"].as_array().unwrap().len(), 25);
+        assert_eq!(value["damaged"][24], "data/set/24.csv");
+        assert!(value.get("edited_elsewhere").is_none());
         assert_eq!(
             value["not_unpacked"],
             serde_json::json!(["data/set/archive.zip"])

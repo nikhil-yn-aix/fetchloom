@@ -10,8 +10,10 @@ use crate::support::{Result, Sandbox, Server, delete, edit, file, json, reply, t
 pub(crate) const IRIS: &[u8] = b"sepal_length,species\n5.1,setosa\n";
 pub(crate) const PATH: &str = "/files/iris.csv";
 
-/// a project with iris added from `server`, whose first response serves it.
+/// a project with iris added from `server`, whose first response serves it. later commands may
+/// reach the server through data.toml and data.lock.
 pub(crate) fn added(sandbox: &Sandbox, server: &Server) -> Result {
+    sandbox.allow(&server.url);
     let output = sandbox.run(&["add", &server.url])?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
     Ok(())
@@ -46,6 +48,19 @@ fn list_shows_each_dataset_with_its_source_and_size() -> Result {
     assert_eq!(dataset["locked_files"][0]["path"], "iris.csv");
     assert_eq!(dataset["locked_files"][0]["size"], IRIS.len());
     assert!(dataset.get("title").is_some(), "{dataset}");
+    assert_eq!(
+        dataset["access"], "unknown",
+        "a plain link says nothing of it"
+    );
+    let lock = sandbox.work().join("data.lock");
+    let pinned = fs::read_to_string(&lock)?;
+    fs::write(
+        &lock,
+        pinned.replace("\nlocked = ", "\naccess = \"terms\"\nlocked = "),
+    )?;
+    let document = json(&sandbox.run(&["--json", "list"])?)?;
+    assert_eq!(document["result"]["datasets"][0]["access"], "terms");
+    fs::write(&lock, pinned)?;
     let one = sandbox.run(&["list", "iris"])?;
     assert_eq!(one.status.code(), Some(0), "{}", text(&one.stderr)?);
     assert_eq!(text(&one.stdout)?, "iris.csv  32 B\n");
@@ -236,6 +251,7 @@ fn hand_edits_survive_sync_until_forced() -> Result {
 fn an_edit_in_place_through_a_shared_link_is_put_back_and_kept_beside_it() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
+    sandbox.allow(&server.url);
     let added = json(&sandbox.run(&["--json", "add", &server.url])?)?;
     let placed = sandbox.work().join("data").join("iris").join("iris.csv");
     edit(&placed, b"changed in place\n")?;
@@ -292,6 +308,7 @@ fn an_edit_in_place_through_a_shared_link_is_put_back_and_kept_beside_it() -> Re
 fn a_kept_changed_copy_never_replaces_a_file_already_there() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
+    sandbox.allow(&server.url);
     let added = json(&sandbox.run(&["--json", "add", &server.url])?)?;
     if added["work"]["hardlinks"] != 1 {
         return Ok(());
@@ -552,47 +569,61 @@ fn inside_git_the_data_folder_is_ignored_once() -> Result {
     Ok(())
 }
 
+/// a project that became a git repository after its first add gets the ignore rule from the next
+/// command that places files, for the folder `data_dir` names: `add` again, `sync`, whose dry run
+/// only says it would, and `path`, which places the files it answers with first.
 #[test]
-fn adding_again_after_git_init_ignores_the_data_folder() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
-    assert!(sandbox.run(&["add", &server.url])?.status.success());
-    assert!(!sandbox.work().join(".gitignore").exists());
-    fs::create_dir(sandbox.work().join(".git"))?;
-    let output = sandbox.run(&["add", &server.url])?;
-    let stderr = text(&output.stderr)?;
-    assert!(output.status.success(), "{stderr}");
-    assert!(stderr.contains("Ignored data/ in .gitignore"), "{stderr}");
-    assert!(stderr.contains("iris is already in data.toml"), "{stderr}");
-    assert_eq!(
-        fs::read_to_string(sandbox.work().join(".gitignore"))?,
-        "/data/\n"
-    );
-    Ok(())
-}
-
-#[test]
-fn syncing_after_git_init_ignores_the_data_folder() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    assert!(sandbox.run(&["add", &server.url])?.status.success());
-    fs::create_dir(sandbox.work().join(".git"))?;
-
-    let previewed = text(&sandbox.run(&["sync", "--dry-run"])?.stderr)?;
-    assert!(
-        previewed.contains("Would add data/ to .gitignore"),
-        "{previewed}"
-    );
-    assert!(!sandbox.work().join(".gitignore").exists());
-    let output = sandbox.run(&["sync"])?;
-
-    let stderr = text(&output.stderr)?;
-    assert!(output.status.success(), "{stderr}");
-    assert!(stderr.contains("Ignored data/ in .gitignore"), "{stderr}");
-    assert_eq!(
-        fs::read_to_string(sandbox.work().join(".gitignore"))?,
-        "/data/\n"
-    );
+fn every_command_that_places_files_ignores_the_data_folder_in_git() -> Result {
+    for (command, data_dir) in [("add", "data"), ("sync", "data"), ("path", "inputs/raw")] {
+        let sandbox = Sandbox::new()?;
+        let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
+        let work = sandbox.work();
+        if data_dir != "data" {
+            fs::write(
+                work.join("data.toml"),
+                format!("[project]\ndata_dir = \"{data_dir}\"\n"),
+            )?;
+        }
+        added(&sandbox, &server)?;
+        assert!(!work.join(".gitignore").exists(), "{command}");
+        fs::create_dir(work.join(".git"))?;
+        let args = match command {
+            "add" => vec!["add", server.url.as_str()],
+            "sync" => {
+                let previewed = text(&sandbox.run(&["sync", "--dry-run"])?.stderr)?;
+                assert!(
+                    previewed.contains("Would add data/ to .gitignore"),
+                    "{previewed}"
+                );
+                assert!(!work.join(".gitignore").exists());
+                vec!["sync"]
+            }
+            _ => {
+                delete(&work.join(data_dir).join("iris").join("iris.csv"))?;
+                vec!["path", "iris"]
+            }
+        };
+        let output = sandbox.run(&args)?;
+        let stderr = text(&output.stderr)?;
+        assert!(output.status.success(), "{command}: {stderr}");
+        assert!(
+            stderr.contains(&format!("Ignored {data_dir}/ in .gitignore")),
+            "{command}: {stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(work.join(".gitignore"))?,
+            format!("/{data_dir}/\n"),
+            "{command}"
+        );
+        match command {
+            "add" => assert!(stderr.contains("iris is already in data.toml"), "{stderr}"),
+            "path" => assert_eq!(
+                text(&output.stdout)?,
+                format!("{}\n", work.join(data_dir).join("iris").display())
+            ),
+            _ => {}
+        }
+    }
     Ok(())
 }
 
@@ -665,6 +696,105 @@ fn project_commands_outside_a_project_say_how_to_start_one() -> Result {
         "{stderr}"
     );
     assert!(stderr.contains("`fetchloom add <link>`"), "{stderr}");
+    Ok(())
+}
+
+/// a git repository made inside a project is a project of its own, since data.toml belongs to
+/// the repository that commits it: `add` there starts one and leaves the outer data.toml alone.
+#[test]
+fn a_git_repository_inside_a_project_starts_its_own() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let outer = fs::read(sandbox.work().join("data.toml"))?;
+    let inner = sandbox.work().join("experiment");
+    fs::create_dir_all(inner.join(".git"))?;
+    let output = sandbox.command_in(&inner, &["add", &server.url]).output()?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(&format!("Started a project in {}", inner.display())),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("using the project in"), "{stderr}");
+    assert_eq!(
+        fs::read(inner.join("data").join("iris").join("iris.csv"))?,
+        IRIS
+    );
+    assert!(inner.join("data.toml").is_file());
+    assert_eq!(fs::read(sandbox.work().join("data.toml"))?, outer);
+    Ok(())
+}
+
+/// in a git repository without a data.toml, the search stops at the repository and says so; a
+/// project outside it is used only when -C names its folder.
+#[test]
+fn a_project_outside_the_git_repository_needs_its_folder_named() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let inner = sandbox.work().join("experiment");
+    fs::create_dir_all(inner.join(".git"))?;
+    fs::create_dir_all(inner.join("notebooks"))?;
+    let refused = sandbox
+        .command_in(&inner.join("notebooks"), &["--json", "path", "iris"])
+        .output()?;
+    assert_eq!(refused.status.code(), Some(50));
+    let error = &json(&refused)?["errors"][0];
+    assert_eq!(error["kind"], "project.invalid");
+    assert_eq!(
+        error["message"],
+        format!(
+            "there is no data.toml in this folder or any folder above it inside the git repository at {}",
+            inner.display()
+        )
+    );
+    assert_eq!(
+        error["help"],
+        "run `fetchloom add <link>` to start a project here, or give -C the folder of a project outside this repository, as in `fetchloom -C <folder> <command>`"
+    );
+    assert_eq!(error["fix"], serde_json::Value::Null);
+    let used = sandbox
+        .command_in(&inner, &["-C", "..", "path", "iris"])
+        .output()?;
+    assert_eq!(used.status.code(), Some(0), "{}", text(&used.stderr)?);
+    assert_eq!(
+        text(&used.stdout)?,
+        format!("{}\n", sandbox.work().join("data").join("iris").display())
+    );
+    Ok(())
+}
+
+/// a merge git could not finish in data.toml or data.lock stops a command before any request and
+/// says how to finish it, with no command offered to run for it, since only a person can choose
+/// what to keep.
+#[test]
+fn an_unfinished_merge_says_how_to_finish_it() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    for name in ["data.toml", "data.lock"] {
+        let path = sandbox.work().join(name);
+        let merged = fs::read_to_string(&path)?;
+        fs::write(
+            &path,
+            format!("<<<<<<< HEAD\n{merged}=======\n{merged}>>>>>>> theirs\n"),
+        )?;
+        let output = sandbox.run(&["--json", "sync"])?;
+        assert_eq!(output.status.code(), Some(50), "{name}");
+        let report = json(&output)?;
+        let error = &report["errors"][0];
+        assert_eq!(error["kind"], "project.invalid");
+        assert_eq!(
+            error["message"],
+            format!("{name} has an unfinished git merge conflict")
+        );
+        assert_eq!(error["details"], serde_json::json!([format!("{name}:1")]));
+        assert_eq!(error["fix"], serde_json::Value::Null, "{name}");
+        assert_eq!(report["work"]["requests"], 0);
+        fs::write(&path, merged)?;
+    }
+    assert_eq!(server.requests().len(), 1);
     Ok(())
 }
 
@@ -1007,6 +1137,7 @@ fn equal_untracked_read_only_files_get_the_requested_writable_copy() -> Result {
         return Ok(());
     }
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    sandbox.allow(&server.url);
     fs::write(
         sandbox.work().join("data.toml"),
         format!("[datasets.iris]\nref = {:?}\ncopy = true\n", server.url),
@@ -1309,6 +1440,7 @@ fn a_first_pin_by_lock_or_sync_gets_a_line_of_its_own() -> Result {
             &format!("/files/{name}.csv"),
             vec![file(b"cow\nbess\n", "\"c1\"")],
         )?;
+        sandbox.allow(&other.url);
         let updated = format!(
             "{}\n[datasets.{name}]\nref = \"{}\"\n",
             fs::read_to_string(&manifest)?,
@@ -1341,7 +1473,9 @@ fn json_names_the_datasets_whose_pins_changed() -> Result {
     let manifest = sandbox.work().join("data.toml");
     let first = fs::read_to_string(&manifest)?;
     let cows = Server::start("/files/cows.csv", vec![file(b"cow\n", "\"c\"")])?;
+    sandbox.allow(&cows.url);
     let hens = Server::start("/files/hens.csv", vec![file(b"hen\n", "\"h\"")])?;
+    sandbox.allow(&hens.url);
     let both = format!(
         "{first}\n[datasets.cows]\nref = \"{}\"\n\n[datasets.hens]\nref = \"{}\"\n",
         cows.url, hens.url
@@ -1507,6 +1641,7 @@ fn a_stopped_sync_says_so_in_a_plain_line() -> Result {
     let sandbox = Sandbox::new()?;
     let body: Vec<u8> = (0..1u32 << 20).map(|n| (n % 251) as u8).collect();
     let slow = Server::slow_file("/files/cows.csv", body)?;
+    sandbox.allow(&slow.url);
     fs::write(
         sandbox.work().join("data.toml"),
         format!("[datasets.cows]\nref = \"{}\"\n", slow.url),
@@ -1537,7 +1672,9 @@ fn a_stopped_download_of_several_files_says_what_they_all_keep() -> Result {
     // about six seconds at the pace of a slow file's first answer, so the stop comes first
     let body: Vec<u8> = (0..4u32 << 20).map(|n| (n % 251) as u8).collect();
     let cows = Server::slow_file("/files/cows.csv", body.clone())?;
+    sandbox.allow(&cows.url);
     let pigs = Server::slow_file("/files/pigs.csv", body)?;
+    sandbox.allow(&pigs.url);
     fs::write(
         sandbox.work().join("data.toml"),
         format!(
@@ -1593,9 +1730,11 @@ fn a_cancel_at_a_question_stops_the_other_downloads() -> Result {
     let sandbox = Sandbox::new()?;
     let huge = || reply("200 OK", &[("Content-Length", "2147483648")], b"");
     let large = Server::start("/huge.bin", vec![huge(), huge()])?;
+    sandbox.allow(&large.url);
     // about six seconds at the pace of a slow file's first answer
     let body: Vec<u8> = (0..4u32 << 20).map(|n| (n % 251) as u8).collect();
     let slow = Server::slow_file("/files/slow.csv", body)?;
+    sandbox.allow(&slow.url);
     fs::write(
         sandbox.work().join("data.toml"),
         format!(
@@ -1637,6 +1776,7 @@ fn a_sync_stopped_while_it_downloads_pinned_files_says_nothing_changed() -> Resu
     let sandbox = Sandbox::new()?;
     let body: Vec<u8> = (0..1u32 << 20).map(|n| (n % 251) as u8).collect();
     let site = crate::support::Ranged::start("/files/cows.csv", body, 0)?;
+    sandbox.allow(&site.url);
     let work = sandbox.work();
     fs::write(
         work.join("data.toml"),

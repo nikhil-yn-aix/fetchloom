@@ -5,8 +5,6 @@ with the kind and message of the JSON error. the kinds and their exit codes are 
 https://github.com/nikhil-yn-aix/fetchloom/blob/main/docs/user/scripting.md.
 """
 
-from __future__ import annotations
-
 import json
 import os
 import shutil
@@ -74,6 +72,7 @@ def path(
     *,
     yes: bool = False,
     offline: bool = False,
+    locked: bool = False,
 ) -> Path:
     """return the absolute path of a dataset, or of a file or folder inside one.
 
@@ -81,13 +80,10 @@ def path(
     ``iris/Iris.csv``. ``project`` is the project folder or any folder inside it. when the
     dataset is not in place yet, fetchloom syncs the project first and may download data.
     ``yes=True`` approves large downloads; ``offline=True`` prevents network requests.
+    ``locked=True`` never changes data.lock: when that sync would, it raises :class:`Error`
+    with kind ``lock.outdated``.
     """
-    arguments = ["path", name]
-    if yes:
-        arguments.append("--yes")
-    if offline:
-        arguments.append("--offline")
-    return Path(_run(arguments, project))
+    return Path(_run(_options(["path", name], yes, offline, locked), project)["path"])
 
 
 def sync(
@@ -96,6 +92,7 @@ def sync(
     yes: bool = False,
     offline: bool = False,
     strict: bool = False,
+    locked: bool = False,
 ) -> Path:
     """make the project's data folder match data.lock and return the project's path.
 
@@ -106,24 +103,29 @@ def sync(
     as one linked to the cache's copy that was edited in place, matches the lock again: its
     warning says so and names the file that keeps the changed copy, and nothing is raised. a
     download above 1 GiB raises :class:`Error` with kind ``unconfirmed`` unless ``yes=True``
-    approves it. ``offline=True`` prevents network requests.
+    approves it. ``offline=True`` prevents network requests. ``locked=True`` raises
+    :class:`Error` with kind ``lock.outdated`` instead of updating a data.lock that is
+    missing or out of date with data.toml.
     """
-    arguments = ["sync"]
-    if yes:
-        arguments.append("--yes")
-    if offline:
-        arguments.append("--offline")
-    result = _run(arguments, project)
+    result = _run(_options(["sync"], yes, offline, locked), project)
     placement = result.get("placement") or {}
     kept = [file["path"] for file in placement.get("kept", [])]
     if strict and kept:
+        files = "1 file in the data folder differs" if len(kept) == 1 else f"{len(kept)} files in the data folder differ"
         raise Error(
             "conflict.kept",
-            f"{len(kept)} file{'' if len(kept) == 1 else 's'} in the data folder differ from data.lock",
+            f"{files} from data.lock",
             kept,
             "save any changes you need, then run `fetchloom sync --force`",
         )
     return Path(result["project"])
+
+
+def _options(arguments: list[str], yes: bool, offline: bool, locked: bool) -> list[str]:
+    for flag, wanted in [("--yes", yes), ("--offline", offline), ("--locked", locked)]:
+        if wanted:
+            arguments.append(flag)
+    return arguments
 
 
 def _run(arguments: list[str], project: str | os.PathLike[str]) -> Any:
@@ -148,7 +150,13 @@ def _run(arguments: list[str], project: str | os.PathLike[str]) -> Any:
         warnings.warn(warning, stacklevel=3)
     if answer["status"] != "ok":
         error = answer["errors"][0]
-        raise Error(error["kind"], error["message"], error["details"], error["help"], finished.returncode)
+        help = error["help"]
+        if help:
+            # the program quotes its own command line, which holds the flags this helper adds
+            help = help.replace("`fetchloom --json ", "`fetchloom ")
+            if os.fspath(project) == ".":
+                help = help.replace("`fetchloom -C . ", "`fetchloom ")
+        raise Error(error["kind"], error["message"], error["details"], help, finished.returncode)
     return answer["result"]
 
 
@@ -175,7 +183,7 @@ def _program() -> str:
         sysconfig.get_path("scripts", vars={"base": sys.base_prefix}),
     ])
     try:
-        folders.append(sysconfig.get_path("scripts", _user_scheme()))
+        folders.append(sysconfig.get_path("scripts", sysconfig.get_preferred_scheme("user")))
     except KeyError:
         pass
     for folder in folders:
@@ -183,14 +191,8 @@ def _program() -> str:
             return str(Path(folder, name))
     found = shutil.which("fetchloom")
     if found is None:
-        raise FileNotFoundError("the fetchloom program is missing. reinstall it with `pip install fetchloom`")
+        raise FileNotFoundError(
+            "the fetchloom program is missing: install it as "
+            "https://github.com/nikhil-yn-aix/fetchloom#install says, or put it on PATH"
+        )
     return found
-
-
-def _user_scheme() -> str:
-    preferred = getattr(sysconfig, "get_preferred_scheme", None)
-    if preferred is not None:
-        return preferred("user")
-    if sys.platform == "darwin" and getattr(sys, "_framework", None):
-        return "osx_framework_user"
-    return f"{os.name}_user"

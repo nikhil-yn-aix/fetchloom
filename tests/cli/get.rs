@@ -639,14 +639,19 @@ fn two_runs_of_one_link_download_it_once() -> Result {
         "-o",
         "second",
     ]))?;
-    // redirected stderr reports the running batch; the per-file waiting bar is hidden.
-    let waiting = second.wait_for("Downloading");
+    // redirected stderr says the second run waits for the first, and never that it downloads
+    let waiting = second.wait_for("Waiting iris.csv · another fetchloom is downloading it");
     drop(release);
     waiting?;
     let second = second.finish()?;
     let first = first.finish()?;
     assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr)?);
     assert_eq!(second.status.code(), Some(0), "{}", text(&second.stderr)?);
+    assert!(
+        !text(&second.stderr)?.contains("Downloading"),
+        "{}",
+        text(&second.stderr)?
+    );
     let downloads = server
         .requests()
         .iter()
@@ -729,7 +734,6 @@ fn data_file_links_warn_when_the_server_returns_html() -> Result {
         ("/index.html", false),
         ("/index.HTM", false),
         ("/index.xhtml", false),
-        ("/download", false),
     ] {
         let sandbox = Sandbox::new()?;
         let body = b"<html>not the data</html>";
@@ -750,6 +754,44 @@ fn data_file_links_warn_when_the_server_returns_html() -> Result {
         );
         assert_eq!(stderr.contains(&message), warns, "{stderr}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_link_that_answers_with_a_web_page_is_refused_before_the_cache() -> Result {
+    let sandbox = Sandbox::new()?;
+    let listing = || {
+        reply(
+            "200 OK",
+            &[("Content-Type", "text/html; charset=utf-8")],
+            b"<html><a href=\"part-1.zip\">part-1.zip</a></html>",
+        )
+    };
+    let server = Server::start("/shards/", vec![listing(), listing()])?;
+    for command in ["get", "add"] {
+        let output = sandbox.run(&["--json", command, &server.url])?;
+        let document = json(&output)?;
+        assert_eq!(output.status.code(), Some(10), "{command}: {document}");
+        assert_eq!(document["errors"][0]["kind"], "source.invalid");
+        assert_eq!(
+            document["errors"][0]["message"],
+            format!(
+                "{} answered with a web page, such as a folder listing, not a file",
+                server.url
+            )
+        );
+        assert_eq!(document["work"]["objects_written"], 0);
+    }
+    assert_eq!(server.requests().len(), 2);
+    let stored = fs::read_dir(sandbox.cache().join("objects"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|fan| fs::read_dir(fan.path()).into_iter().flatten().flatten())
+        .count();
+    assert_eq!(stored, 0);
+    assert!(!sandbox.work().join("data.toml").exists());
+    assert!(!sandbox.work().join("shards").exists());
     Ok(())
 }
 
@@ -893,6 +935,9 @@ fn several_links_land_in_folders_of_their_own_inside_the_output() -> Result {
 fn an_input_file_lists_links_and_skips_blank_lines_and_comments() -> Result {
     let sandbox = Sandbox::new()?;
     let (iris, wine) = two_files()?;
+    // links in a list are not typed on the command line, so their servers must be allowed
+    sandbox.allow(&iris.url);
+    sandbox.allow(&wine.url);
     let list = format!(
         "# measurements to compare\r\n\r\n{}\n   {}   \n# done\n",
         iris.url, wine.url
@@ -924,6 +969,8 @@ fn an_input_file_lists_links_and_skips_blank_lines_and_comments() -> Result {
 fn a_dash_reads_the_links_from_stdin() -> Result {
     let sandbox = Sandbox::new()?;
     let (iris, wine) = two_files()?;
+    sandbox.allow(&iris.url);
+    sandbox.allow(&wine.url);
     let mut child = sandbox
         .command(&["get", "--input-file", "-"])
         .stdin(Stdio::piped())
@@ -1167,6 +1214,7 @@ fn duplicate_stems_reuse_their_folders_on_a_rerun() -> Result {
                 reply("304 Not Modified", &[("ETag", "\"v1\"")], b""),
             ],
         )?;
+        sandbox.allow(&first.url);
         let second = Server::start(
             "/data.tsv",
             vec![
@@ -1174,6 +1222,7 @@ fn duplicate_stems_reuse_their_folders_on_a_rerun() -> Result {
                 reply("304 Not Modified", &[("ETag", "\"w1\"")], b""),
             ],
         )?;
+        sandbox.allow(&second.url);
         fs::write(
             sandbox.work().join("links.txt"),
             format!("{}\n{}\n", first.url, second.url),

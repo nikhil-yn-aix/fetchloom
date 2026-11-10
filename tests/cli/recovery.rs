@@ -27,7 +27,7 @@ fn a_lock_from_a_newer_fetchloom_or_a_broken_one_gets_advice_that_works() -> Res
     fs::write(sandbox.work().join("data.toml"), "[datasets]\n")?;
     let path = sandbox.work().join("data.lock");
     for (contents, advice) in [
-        (&b"version = 3\n"[..], None),
+        (&b"version = 2\n"[..], None),
         (b"version = [", Some(BROKEN)),
         (b"version = 1\n\xff\xfe\n", Some(BROKEN)),
     ] {
@@ -52,7 +52,7 @@ fn gc_says_where_another_projects_lock_is_fixed() -> Result {
     assert_eq!(sandbox.run(&["add", &server.url])?.status.code(), Some(0));
     let elsewhere = sandbox.folder("elsewhere")?;
     for (contents, advice) in [
-        ("version = 3\n", newer("cache gc")),
+        ("version = 2\n", newer("cache gc")),
         ("version = [", format!("in that project, {BROKEN}")),
     ] {
         fs::write(sandbox.work().join("data.lock"), contents)?;
@@ -78,6 +78,7 @@ fn a_broken_link_in_the_lock_is_pinned_again_by_an_upgrade() -> Result {
         "/iris.csv",
         vec![file(b"iris", "\"v1\""), file(b"iris", "\"v1\"")],
     )?;
+    sandbox.allow(&server.url);
     assert_eq!(sandbox.run(&["add", &server.url])?.status.code(), Some(0));
     let clone = sandbox.folder("clone")?;
     fs::copy(sandbox.work().join("data.toml"), clone.join("data.toml"))?;
@@ -123,6 +124,7 @@ fn a_replacement_cut_off_before_the_state_was_written_is_taken_as_placed() -> Re
         "/iris.csv",
         vec![file(b"iris\n", "\"v1\""), file(b"iris, again\n", "\"v2\"")],
     )?;
+    sandbox.allow(&server.url);
     let added = sandbox.run(&["add", &server.url])?;
     assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
     let state = sandbox.work().join(".fetchloom").join("state");
@@ -169,6 +171,7 @@ fn a_replacement_cut_off_before_the_state_was_written_is_taken_as_placed() -> Re
 fn batch_errors_list_every_failure_in_json_but_only_ten_for_people() -> Result {
     let sandbox = Sandbox::new()?;
     let original = Server::start("/iris.csv", vec![file(b"iris", "\"v1\"")])?;
+    sandbox.allow(&original.url);
     assert!(sandbox.run(&["add", &original.url])?.status.success());
     let locked = fs::read_to_string(sandbox.work().join("data.lock"))?;
     let (_, dataset) = locked.split_once("[[dataset]]").ok_or("missing dataset")?;
@@ -190,6 +193,7 @@ fn batch_errors_list_every_failure_in_json_but_only_ten_for_people() -> Result {
             }
         };
         let server = Server::start("/iris.csv", vec![response(), response()])?;
+        sandbox.allow(&server.url);
         let name = format!("d{index:02}");
         write!(manifest, "[datasets.{name}]\nref = \"{}\"\n", original.url)?;
         let entry = dataset
@@ -238,5 +242,91 @@ fn batch_errors_list_every_failure_in_json_but_only_ten_for_people() -> Result {
     assert!(!stderr.contains("d11/iris.csv"), "{stderr}");
     assert!(stderr.contains("and 2 more"), "{stderr}");
     assert!(servers.iter().all(|server| server.requests().len() == 2));
+    Ok(())
+}
+
+/// the table and the one list part data.lock keeps for `name`, a recipe's result holding `files`
+/// made from iris, written as fetchloom writes them: the table's text, the part's path below the
+/// project and the part's text.
+fn result(name: &str, files: &[(&str, &[u8])]) -> (String, String, String) {
+    use sha2::{Digest as _, Sha256};
+    let hex = |bytes: &[u8]| {
+        Sha256::digest(bytes)
+            .iter()
+            .fold(String::new(), |mut text, byte| {
+                let _ = write!(text, "{byte:02x}");
+                text
+            })
+    };
+    let mut tree = String::new();
+    for (path, bytes) in files {
+        let _ = writeln!(tree, "{path}\t{}\t{}", bytes.len(), hex(bytes));
+    }
+    let part_text = format!("path\tsize\tsha256\n{tree}");
+    let listed = hex(part_text.as_bytes());
+    let part = format!("data.lock.d/{name}.{}.tsv.zst", &listed[..12]);
+    let bytes: usize = files.iter().map(|(_, bytes)| bytes.len()).sum();
+    let table = format!(
+        "\n[[dataset]]\nname = \"{name}\"\nfrom = [\n  {{ name = \"iris\", content = \"sha256:{}\" }},\n]\nrun = [\"python3\", \"clean.py\", \"{{iris}}\", \"{{out}}\"]\ncode = []\nkey = \"sha256:{}\"\nlocked = \"2026-11-10T00:00:00Z\"\ntree = \"sha256:{}\"\nfiles_in = [\"{part}\"]\nfile_count = {}\nfile_bytes = {bytes}\nfiles_sha256 = \"sha256:{listed}\"\n",
+        hex(b"iris"),
+        hex(b"key"),
+        hex(tree.as_bytes()),
+        files.len(),
+    );
+    (table, part, part_text)
+}
+
+/// a recipe's result pinned in data.lock, which only `fetchloom build` makes, stays as it is when
+/// another command writes data.lock, and a list that does not hold it is refused with advice that
+/// works.
+#[test]
+fn a_pinned_recipe_result_stays_and_a_damaged_list_is_refused() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(
+        "/iris.csv",
+        vec![file(b"iris", "\"v1\""), file(b"iris, again", "\"v2\"")],
+    )?;
+    sandbox.allow(&server.url);
+    assert_eq!(sandbox.run(&["add", &server.url])?.status.code(), Some(0));
+    let (table, part, part_text) = result("clean", &[("iris.csv", b"abc")]);
+    let lock = sandbox.work().join("data.lock");
+    fs::create_dir(sandbox.work().join("data.lock.d"))?;
+    fs::write(
+        sandbox.work().join(&part),
+        zstd::encode_all(part_text.as_bytes(), 9)?,
+    )?;
+    fs::write(&lock, format!("{}{table}", fs::read_to_string(&lock)?))?;
+
+    let upgraded = sandbox.run(&["lock", "--upgrade"])?;
+    assert_eq!(
+        upgraded.status.code(),
+        Some(0),
+        "{}",
+        text(&upgraded.stderr)?
+    );
+    let rewritten = fs::read_to_string(&lock)?;
+    assert!(
+        rewritten.contains("size = 11"),
+        "the upgrade wrote data.lock: {rewritten}"
+    );
+    assert!(
+        rewritten.starts_with(&format!("version = 1\n{table}")),
+        "{rewritten}"
+    );
+    assert!(sandbox.work().join(&part).exists());
+    let status = sandbox.run(&["--json", "status"])?;
+    assert_eq!(status.status.code(), Some(0), "{}", text(&status.stderr)?);
+
+    let (_, _, other) = result("clean", &[("iris.csv", b"abd")]);
+    fs::write(
+        sandbox.work().join(&part),
+        zstd::encode_all(other.as_bytes(), 9)?,
+    )?;
+    let damaged = sandbox.run(&["--json", "status"])?;
+    assert_eq!(damaged.status.code(), Some(50));
+    assert_eq!(
+        help(&damaged)?,
+        "restore data.lock and data.lock.d from git, or delete data.lock and run `fetchloom lock`, which resolves every dataset again and may pin newer data"
+    );
     Ok(())
 }

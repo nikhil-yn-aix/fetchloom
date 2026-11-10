@@ -62,8 +62,9 @@ on disk: nothing. it reads data.toml and data.lock";
   fetchloom path iris
   fetchloom path iris/Iris.csv
   fetchloom path iris -q
+  fetchloom path iris --locked
 
-on disk: nothing when the dataset is ready. otherwise it syncs first, as `fetchloom sync` does";
+on disk: nothing when the dataset is ready. otherwise it syncs first, as `fetchloom sync` does, or with --locked fails rather than change data.lock";
 
     pub(super) const SETTINGS: &str = "examples:
   fetchloom settings
@@ -514,9 +515,7 @@ impl Command {
             Command::Settings(_) => "settings",
             Command::Get(_) => "get",
             Command::Search(_) => "search",
-            Command::Auth(Auth {
-                action: None | Some(AuthAction::Status),
-            }) => "auth",
+            Command::Auth(Auth { action: None }) => "auth",
             Command::Auth(Auth {
                 action: Some(AuthAction::Login(_)),
             }) => "auth login",
@@ -575,10 +574,6 @@ pub(crate) enum AuthAction {
     /// remove a key fetchloom or the source's tools saved
     #[command(override_usage = "fetchloom auth logout [options] <account>", help_template = TEMPLATE, after_help = examples::LOGOUT)]
     Logout(Logout),
-
-    /// list each account, as plain `fetchloom auth` does
-    #[command(hide = true, override_usage = "fetchloom auth [options]", help_template = TEMPLATE)]
-    Status,
 }
 
 /// options of `auth login`.
@@ -751,6 +746,10 @@ pub(crate) struct Path {
     /// a dataset's name, or a file inside it as name/path
     #[arg(value_name = "name", help_heading = "arguments")]
     pub(crate) target: String,
+
+    /// fail instead of updating data.lock when it is out of date with data.toml, for CI
+    #[arg(long, help_heading = "options")]
+    pub(crate) locked: bool,
 }
 
 /// fetch something once, without a project
@@ -830,22 +829,24 @@ mod tests {
     }
 
     #[test]
-    fn cache_verify_has_one_name_and_auth_status_reports_auth() {
-        assert_eq!(
-            Args::try_parse_from(["fetchloom", "cache", "check"])
-                .unwrap_err()
-                .kind(),
-            clap::error::ErrorKind::InvalidSubcommand
-        );
+    fn cache_verify_and_auth_each_have_one_name() {
         for line in [
-            &["fetchloom", "auth"][..],
+            &["fetchloom", "cache", "check"][..],
             &["fetchloom", "auth", "status"][..],
         ] {
             assert_eq!(
-                Args::try_parse_from(line).unwrap().command.unwrap().name(),
-                "auth"
+                Args::try_parse_from(line).unwrap_err().kind(),
+                clap::error::ErrorKind::InvalidSubcommand
             );
         }
+        assert_eq!(
+            Args::try_parse_from(["fetchloom", "auth"])
+                .unwrap()
+                .command
+                .unwrap()
+                .name(),
+            "auth"
+        );
         assert_eq!(
             Args::try_parse_from(["fetchloom", "cache", "verify"])
                 .unwrap()

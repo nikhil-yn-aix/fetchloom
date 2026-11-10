@@ -173,6 +173,18 @@ impl Location {
         .map_err(Into::into)
     }
 
+    /// renames to `target`'s name without replacing anything there: a name already taken is
+    /// refused with `AlreadyExists`.
+    pub(super) fn rename_new_to(&self, target: &Location) -> io::Result<()> {
+        rename_new(
+            &self.parent.file,
+            &self.name,
+            &target.parent.file,
+            &target.name,
+            false,
+        )
+    }
+
     pub(super) fn link_to(&self, target: &Location) -> io::Result<()> {
         native::linkat(
             &self.parent.file,
@@ -259,6 +271,36 @@ impl Location {
         .map_err(Into::into)
     }
 
+    /// gives `object` a second name hidden in this location's folder, which goes again when the
+    /// result is dropped, unless it took this location's name.
+    pub(super) fn stage_link(&self, object: &Path) -> io::Result<Staged> {
+        let identity = self.parent.identity()?;
+        loop {
+            let hidden = format!(".fetchloom-{:016x}.copy", fastrand::u64(..));
+            match native::linkat(
+                native::CWD,
+                object,
+                &self.parent.file,
+                hidden.as_str(),
+                AtFlags::empty(),
+            ) {
+                Ok(()) => {
+                    return Ok(Staged {
+                        root: Arc::clone(&self.root),
+                        relative: self.relative.clone(),
+                        identity,
+                        retained: Some(self.parent.clone()),
+                        hidden,
+                        published: false,
+                        name: self.name.clone(),
+                    });
+                }
+                Err(Errno::EXIST) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
     pub(super) fn create(&self, mode: u32, retained: bool) -> io::Result<(Staged, File)> {
         #[cfg(target_os = "macos")]
         let mode = u16::try_from(mode).map_err(|_| invalid("a placement mode is out of range"))?;
@@ -324,6 +366,23 @@ impl Staged {
         metadata(&parent, &self.name)
     }
 
+    /// gives the staged file its name in place of the plain file there, while `unchanged` says
+    /// that file still looks as it did, and returns how the file now at the name looks. none, with
+    /// the staged file gone, when the file there changed or is no plain file.
+    pub(super) fn replace(
+        mut self,
+        unchanged: impl FnOnce(&Metadata) -> bool,
+    ) -> io::Result<Option<Metadata>> {
+        let parent = self.parent()?;
+        let found = metadata(&parent, &self.name)?;
+        if !found.file_type().is_file() || !unchanged(&found) {
+            return Ok(None);
+        }
+        native::renameat(&parent, self.hidden.as_str(), &parent, &self.name)?;
+        self.published = true;
+        metadata(&parent, &self.name).map(Some)
+    }
+
     fn name_in(&mut self, parent: &File) -> io::Result<()> {
         publish(parent, &self.hidden, &self.name, false)?;
         self.published = true;
@@ -356,18 +415,37 @@ fn metadata(parent: &File, name: &OsStr) -> io::Result<Metadata> {
 }
 
 fn publish(parent: &File, hidden: &str, name: &OsStr, fallback: bool) -> io::Result<()> {
+    rename_new(parent, OsStr::new(hidden), parent, name, fallback)
+}
+
+/// renames `from` in `from_parent` to `to` in `to_parent`, never replacing a file or link there:
+/// linux's rename that refuses an existing name, else, or with `fallback`, a link to the new name
+/// and the old name's removal, which refuses one too.
+fn rename_new(
+    from_parent: &File,
+    from: &OsStr,
+    to_parent: &File,
+    to: &OsStr,
+    fallback: bool,
+) -> io::Result<()> {
     #[cfg(not(target_os = "linux"))]
     let _ = fallback;
     #[cfg(target_os = "linux")]
     if !fallback {
-        match native::renameat_with(parent, hidden, parent, name, native::RenameFlags::NOREPLACE) {
+        match native::renameat_with(
+            from_parent,
+            from,
+            to_parent,
+            to,
+            native::RenameFlags::NOREPLACE,
+        ) {
             Ok(()) => return Ok(()),
             Err(Errno::NOSYS | Errno::NOTSUP | Errno::INVAL | Errno::NOTDIR) => {}
             Err(error) => return Err(error.into()),
         }
     }
-    native::linkat(parent, hidden, parent, name, AtFlags::empty())?;
-    native::unlinkat(parent, hidden, AtFlags::empty()).map_err(Into::into)
+    native::linkat(from_parent, from, to_parent, to, AtFlags::empty())?;
+    native::unlinkat(from_parent, from, AtFlags::empty()).map_err(Into::into)
 }
 
 fn flags() -> OFlags {

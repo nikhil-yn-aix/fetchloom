@@ -19,14 +19,13 @@ use super::{Context, open_cache, peek_cache};
 use crate::digest;
 use crate::error::{Error, Kind};
 use crate::name;
-use crate::net::Net;
 use crate::output::Output;
 use crate::plan;
-use crate::project::lock::{self, Lock};
+use crate::project::lock::{self, Drift, Lock};
 use crate::project::manifest::Manifest;
 use crate::project::state::Synced;
 use crate::project::{Held, Hold, Project};
-use crate::source::{Listing, Reference};
+use crate::source::Listing;
 use crate::units;
 
 /// what a project command did, or with `--dry-run` would do, as `--json` prints it.
@@ -117,13 +116,12 @@ pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, 
     let (text, manifest) = project.manifest()?;
     let read = project.lock_and_text()?;
     if args.locked {
-        let Some((lock, _)) = &read else {
-            return Err(Error::new(Kind::Outdated, "there is no data.lock yet")
-                .help("run `fetchloom lock` and commit data.lock, or sync without --locked"));
-        };
-        check(&project, &manifest, Some(lock)).map_err(|error| {
-            error.help("run `fetchloom lock` and commit data.lock, or sync without --locked")
-        })?;
+        locked(
+            &project,
+            &manifest,
+            read.as_ref().map(|(lock, _)| lock),
+            "sync without --locked",
+        )?;
     }
     let seen = Seen {
         manifest: digest::sha256(text.as_bytes()),
@@ -135,12 +133,7 @@ pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, 
         return preview_sync(context, &project, &manifest, read, &seen, &args).await;
     }
     let old = read.map(|(lock, _)| lock);
-    let work = Loop::new(
-        context,
-        &project,
-        Arc::new(net(context, &manifest)),
-        open_cache()?,
-    );
+    let work = Loop::new(context, &project, Arc::new(context.net()), open_cache()?);
     let Outcome {
         lock_changed,
         pins,
@@ -189,9 +182,7 @@ fn settled_unheld(
         return Ok(None);
     };
     if args.locked {
-        check(project, &manifest, Some(&lock)).map_err(|error| {
-            error.help("run `fetchloom lock` and commit data.lock, or sync without --locked")
-        })?;
+        locked(project, &manifest, Some(&lock), "sync without --locked")?;
     }
     let seen = Seen {
         manifest: digest::sha256(text.as_bytes()),
@@ -298,12 +289,7 @@ async fn preview_sync(
     args: &args::Sync,
 ) -> Result<Report, Error> {
     let old = read.map(|(lock, _)| lock);
-    let work = Loop::new(
-        context,
-        project,
-        Arc::new(net(context, manifest)),
-        peek_cache()?,
-    );
+    let work = Loop::new(context, project, Arc::new(context.net()), peek_cache()?);
     let outcome = preview_all(
         &work,
         manifest,
@@ -355,12 +341,7 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
     if args.dry.dry_run {
         return preview_lock(context, &project, &manifest, old, &upgrade).await;
     }
-    let work = Loop::new(
-        context,
-        &project,
-        Arc::new(net(context, &manifest)),
-        open_cache()?,
-    );
+    let work = Loop::new(context, &project, Arc::new(context.net()), open_cache()?);
     let (lock, before) = work.relock(&manifest, old, &upgrade, None).await?;
     // a stop asked while the datasets were resolved leaves data.lock as it was
     context.stop.check()?;
@@ -406,12 +387,7 @@ async fn preview_lock(
     old: Option<Lock>,
     upgrade: &Upgrade,
 ) -> Result<Report, Error> {
-    let work = Loop::new(
-        context,
-        project,
-        Arc::new(net(context, manifest)),
-        peek_cache()?,
-    );
+    let work = Loop::new(context, project, Arc::new(context.net()), peek_cache()?);
     let dry = work.relock_dry(manifest, old, upgrade, None).await?;
     let output = &context.output;
     let changed = !dry.before.holds(&dry.lock);
@@ -468,18 +444,37 @@ async fn preview_lock(
     })
 }
 
+/// what `--locked` asks: data.lock exists and is up to date with data.toml, or the command fails
+/// without writing it. `instead` is the other way out the help names, such as
+/// "sync without --locked".
+pub(super) fn locked(
+    project: &Project,
+    manifest: &Manifest,
+    lock: Option<&Lock>,
+    instead: &str,
+) -> Result<(), Error> {
+    let help = format!("run `fetchloom lock` and commit data.lock, or {instead}");
+    let Some(lock) = lock else {
+        return Err(Error::new(Kind::Outdated, "there is no data.lock yet").help(help));
+    };
+    check(project, manifest, Some(lock))
+        .map(drop)
+        .map_err(|error| error.help(help))
+}
+
 /// `lock --check`: compares without the network and without writing.
 fn check(project: &Project, manifest: &Manifest, old: Option<&Lock>) -> Result<Report, Error> {
     let empty = Lock::default();
     let old = old.unwrap_or(&empty);
     let mut stale: Vec<String> = Vec::new();
     for (name, entry) in &manifest.datasets {
-        match old.get(name) {
+        match old.get(name).map(|locked| locked.drift(entry)) {
             None => stale.push(format!("{name} is not in data.lock yet")),
-            Some(locked) if locked.spec != lock::spec(entry) => {
-                stale.push(format!("{name} changed in data.toml"));
-            }
-            Some(_) => {}
+            Some(Some(Drift::Spec)) => stale.push(format!("{name} changed in data.toml")),
+            Some(Some(Drift::Extract)) => stale.push(format!(
+                "{name} changed extract in data.toml; `fetchloom lock` needs no network for it while its archives are cached"
+            )),
+            Some(None) => {}
         }
     }
     for dataset in &old.datasets {
@@ -634,7 +629,11 @@ pub(super) async fn preview_all(
         });
     }
     let engine::DryRelock {
-        lock, before, jobs, ..
+        lock,
+        before,
+        jobs,
+        guessed,
+        ..
     } = work
         .relock_dry(manifest, old, &Upgrade::Nothing, given)
         .await?;
@@ -650,7 +649,7 @@ pub(super) async fn preview_all(
             &engine::sizeless(&jobs),
         );
     }
-    let preview = work.preview(manifest, &lock, force, survey, jobs, &damaged)?;
+    let preview = work.preview(manifest, &lock, force, survey, jobs, &damaged, &guessed)?;
     for download in &preview.changes.download {
         let size = download
             .size
@@ -700,12 +699,20 @@ pub(super) fn register(work: &Loop<'_>) {
 pub(super) fn find(output: &Output) -> Result<Project, Error> {
     let here =
         std::env::current_dir().map_err(|err| Error::io("cannot read the current folder", &err))?;
-    let project = Project::find(&here).ok_or_else(|| {
-        Error::new(
+    let project = Project::find(&here).ok_or_else(|| match Project::repository(&here) {
+        Some(repository) => Error::new(
+            Kind::ProjectInvalid,
+            format!(
+                "there is no data.toml in this folder or any folder above it inside the git repository at {}",
+                repository.display()
+            ),
+        )
+        .help("run `fetchloom add <link>` to start a project here, or give -C the folder of a project outside this repository, as in `fetchloom -C <folder> <command>`"),
+        None => Error::new(
             Kind::ProjectInvalid,
             "there is no data.toml in this folder or any folder above it",
         )
-        .help("run `fetchloom add <link>` to start a project here")
+        .help("run `fetchloom add <link>` to start a project here"),
     })?;
     tracing::debug!(root = %project.root.display(), "found data.toml");
     if project.root != here {
@@ -806,24 +813,13 @@ pub(super) fn known(manifest: &Manifest, name: &str, command: &str) -> Result<()
     )
 }
 
-/// the network, trusting every host data.toml names, since a person wrote them.
-pub(super) fn net(context: &Context, manifest: &Manifest) -> Net {
-    let net = context.net();
-    net.trust(manifest.datasets.values().filter_map(|entry| {
-        Reference::parse(&entry.reference)
-            .ok()?
-            .reference
-            .written_host()
-    }));
-    net
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::cache::Cache;
     use crate::output::{Level, Output, Style};
     use crate::project::manifest;
+    use crate::source::Reference;
     use crate::source::recorded::block_on;
 
     pub(crate) fn waiting_project() -> (tempfile::TempDir, Project, Context) {
@@ -938,6 +934,7 @@ pub(crate) mod tests {
     pub(crate) fn listed(url: &str, files: Vec<crate::source::Remote>) -> Listing {
         Listing {
             within: Vec::new(),
+            access: crate::source::Access::Unknown,
             resolved: Reference::Url(url::Url::parse(url).unwrap()),
             title: None,
             license: None,
@@ -953,10 +950,12 @@ pub(crate) mod tests {
             name: name.to_owned(),
             reference: format!("https://example.org/{name}"),
             spec,
+            extract: true,
             resolved: format!("https://example.org/{name}"),
             title: None,
             license: None,
             doi: None,
+            access: crate::source::Access::Unknown,
             timestamp: "2026-01-01T00:00:00Z".to_owned(),
             files,
         }
@@ -998,7 +997,10 @@ pub(crate) mod tests {
             lock::spec(&manifest.datasets["a"]),
             vec![pinned_file("a", "https://example.org/a", b"a")],
         );
-        let old = Lock { datasets: vec![a] };
+        let old = Lock {
+            datasets: vec![a],
+            ..Lock::default()
+        };
         std::fs::write(project.root.join(lock::FILE), old.render()).unwrap();
         let work = Loop::new(&context, &project, Arc::new(context.net()), cache);
         let given = (
@@ -1053,6 +1055,7 @@ pub(crate) mod tests {
                 "sha256:an older entry".to_owned(),
                 vec![pinned_file("train.csv.zip", &wrapped, b"wrapped")],
             )],
+            ..Lock::default()
         };
         std::fs::write(project.root.join(lock::FILE), old.render()).unwrap();
         let work = Loop::new(&context, &project, Arc::new(context.net()), cache);
