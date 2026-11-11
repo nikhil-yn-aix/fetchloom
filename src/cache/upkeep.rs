@@ -34,6 +34,18 @@ pub(crate) struct Object {
     pub(crate) names: Option<u64>,
 }
 
+impl Object {
+    /// whether a name outside the cache keeps the object's bytes too, as a project's hardlink
+    /// does, so removing it frees nothing. a windows listing does not count names, so there the
+    /// object is opened to count them.
+    pub(crate) fn has_other_names(&self) -> bool {
+        self.names.map_or_else(
+            || crate::place::has_other_names(&self.path),
+            |names| names > 1,
+        )
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Scan {
     pub(crate) objects: Vec<Object>,
@@ -249,6 +261,15 @@ impl Cache {
             folder = current.parent();
         }
         Ok(())
+    }
+
+    /// removes the object `digest`, which a project needs though only its builds read it, once
+    /// `cache gc --inputs` found a copy elsewhere, recording a refused removal in `not_removed`.
+    /// says whether it went. a folder swapped for a link since the cache opened stops the
+    /// removal, as it stops a sweep's.
+    pub(crate) fn free_input(&self, digest: &Sha256, not_removed: &mut Vec<Failure>) -> bool {
+        let path = self.object_path(digest);
+        removed(&path, self.remove_inside(&path), not_removed)
     }
 
     /// checks an archive member without letting a large writable object delay cancellation.

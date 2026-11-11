@@ -719,6 +719,30 @@ fn a_pinned_result_the_cache_lacks_comes_from_a_mirror() -> Result {
     Ok(())
 }
 
+/// a step a build runs again for a pin whose files the cache lost, which makes the same files,
+/// leaves data.lock as it is, and the build says the result matches it rather than that it
+/// pinned it.
+#[test]
+fn a_rebuild_that_makes_the_pinned_files_says_it_matches() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, &recipe(&["write", "clean.csv", "made"]))?;
+    assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
+    crate::support::delete(&object(&sandbox, b"made"))?;
+    let lock = fs::read(sandbox.work().join("data.lock"))?;
+    let output = build(&sandbox, &["build"])?;
+    let told = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{told}");
+    assert_eq!(runs(&sandbox.work())?, 2, "the step ran again");
+    assert_eq!(fs::read(sandbox.work().join("data.lock"))?, lock);
+    assert!(
+        told.contains("         Ok clean's result matches data.lock\n"),
+        "{told}"
+    );
+    assert!(!told.contains("pinned"), "{told}");
+    Ok(())
+}
+
 /// a step that fails stops the build with its exit code and last lines, and leaves data.lock,
 /// its list and the data folder byte for byte as they were.
 #[test]
@@ -1115,6 +1139,86 @@ fn the_log_is_private_and_bounded() -> Result {
     Ok(())
 }
 
+/// a build says how much room the steps it runs may take on the disk holding the cache, and asks
+/// first when that disk has less free above `build_floor`: with no one to ask it stops with
+/// `unconfirmed`, exit 1, before anything runs, and `--yes` goes on.
+#[test]
+fn a_build_short_of_room_asks_first() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, COPY_CODE)?;
+    fs::write(sandbox.work().join("clean.py"), "print(1)\n")?;
+    assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
+    fs::write(sandbox.work().join("clean.py"), "print(2)\n")?;
+    // the result data.lock pinned last is as big as iris, 32 B, so the rerun may take more than
+    // the 20 B free above a floor of 1 B, whether or not the disk clones files
+    let short = |args: &[&str]| -> Result<std::process::Output> {
+        Ok(building_in(&sandbox, &sandbox.work(), args)?
+            .env("FETCHLOOM_TEST_FREE", "20")
+            .env("FETCHLOOM_BUILD_FLOOR", "1")
+            .output()?)
+    };
+    let lock = fs::read(sandbox.work().join("data.lock"))?;
+    let output = short(&["--json", "build"])?;
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stdout)?);
+    let document = json(&output)?;
+    let (kind, message, _, _, _) = error(&document);
+    assert_eq!(kind, "unconfirmed");
+    assert!(
+        message.starts_with("this build needs at least "),
+        "{message}"
+    );
+    assert_eq!(runs(&sandbox.work())?, 1, "nothing ran");
+    assert_eq!(fs::read(sandbox.work().join("data.lock"))?, lock);
+    let output = short(&["--yes", "build"])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    let told = text(&output.stderr)?;
+    assert!(told.contains("      Needs up to "), "{told}");
+    assert!(
+        told.contains(" on the disk holding the cache, which has 20 B free\n"),
+        "{told}"
+    );
+    assert_eq!(runs(&sandbox.work())?, 2);
+    Ok(())
+}
+
+/// a step stops once the disk holding the cache has less free than `build_floor`, before it can
+/// fill the disk, and data.lock and the data folder stay as they were.
+#[test]
+fn the_floor_stops_the_step_and_keeps_pins() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let hold = sandbox.folder("hold")?;
+    let (marker, release) = (hold.join("started"), hold.join("release"));
+    with(
+        &sandbox,
+        &server,
+        &recipe(&[
+            "hold",
+            &marker.to_string_lossy().replace('\\', "\\\\"),
+            &release.to_string_lossy().replace('\\', "\\\\"),
+        ]),
+    )?;
+    let pinned = pins(&sandbox.work())?;
+    let data = files(&sandbox.work().join("data"))?;
+    let output = building_in(&sandbox, &sandbox.work(), &["--json", "--yes", "build"])?
+        .env("FETCHLOOM_TEST_FREE", "1000")
+        .env("FETCHLOOM_BUILD_FLOOR", "1M")
+        .output()?;
+    assert_eq!(output.status.code(), Some(50), "{}", text(&output.stdout)?);
+    let document = json(&output)?;
+    let (kind, message, _, help, _) = error(&document);
+    assert_eq!(kind, "local.io");
+    assert_eq!(
+        message,
+        "stopped clean: the disk holding the cache has less than 1.0 MiB free; the step had written 0 B"
+    );
+    assert!(help.contains("lower build_floor"), "{help}");
+    assert_eq!(pins(&sandbox.work())?, pinned);
+    assert_eq!(files(&sandbox.work().join("data"))?, data);
+    Ok(())
+}
+
 /// sends `signal`, such as `-TERM`, to the process `pid` with `kill`.
 #[cfg(unix)]
 fn signal(pid: u32, signal: &str) -> Result {
@@ -1128,45 +1232,161 @@ fn signal(pid: u32, signal: &str) -> Result {
     }
 }
 
-/// a stop, by ctrl-c or by the SIGTERM a scheduler sends a job it ends, ends the step and what
-/// it started, and leaves data.lock and the data folder as they were.
+/// the stops a test can send a build: ctrl-c, and on linux and macos the SIGTERM a scheduler
+/// sends a job it ends.
 #[cfg(unix)]
+const STOPS: [&str; 2] = ["-INT", "-TERM"];
+#[cfg(windows)]
+const STOPS: [&str; 1] = ["ctrl-c"];
+
+/// a project whose recipe runs the step program in `mode`, `leave-child` or `start-child`, with
+/// the server it adds iris from, and the lock and the marker of the process the step starts.
+fn leaving_a_child(mode: &str) -> Result<(Sandbox, Server, PathBuf, PathBuf)> {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let held = sandbox.folder("held")?;
+    let (lock, marker) = (held.join("lock"), held.join("locked"));
+    with(
+        &sandbox,
+        &server,
+        &recipe(&[mode, &word(&lock), &word(&marker)]),
+    )?;
+    Ok((sandbox, server, lock, marker))
+}
+
+/// a stop, by ctrl-c or by the SIGTERM a scheduler sends a job it ends, ends the step and what
+/// it started, on windows even a process that ignores ctrl-c, and leaves data.lock and the data
+/// folder as they were.
 #[test]
 fn a_stopped_step_leaves_no_process_behind() -> Result {
-    for stop in ["-INT", "-TERM"] {
-        let sandbox = Sandbox::new()?;
-        let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-        let held = sandbox.folder("held")?;
-        let (lock, marker) = (held.join("lock"), held.join("locked"));
-        with(
-            &sandbox,
-            &server,
-            &recipe(&[
-                "leave-child",
-                &lock.to_string_lossy(),
-                &marker.to_string_lossy(),
-            ]),
-        )?;
+    for stop in STOPS {
+        let (sandbox, _server, lock, marker) = leaving_a_child("leave-child")?;
         let pinned = pins(&sandbox.work())?;
         let data = files(&sandbox.work().join("data"))?;
-        let running =
-            crate::project::Background::start(building_in(&sandbox, &sandbox.work(), &["build"])?)?;
+        let command = building_in(&sandbox, &sandbox.work(), &["build"])?;
+        #[cfg(windows)]
+        let command = own_console(command);
+        let mut running = crate::project::Background::start(command)?;
         wait_until("the step's child to take its lock", || Ok(marker.exists()))?;
+        #[cfg(unix)]
         signal(running.child.id(), stop)?;
+        #[cfg(windows)]
+        ctrl_c(&sandbox, running.child.id())?;
+        running.child.wait()?;
+        lock_freed(&lock)?;
         let (code, stderr) = running.finish()?;
         assert_eq!(code, Some(130), "{stop}: {stderr}");
         assert_eq!(pins(&sandbox.work())?, pinned, "{stop}");
         assert_eq!(files(&sandbox.work().join("data"))?, data, "{stop}");
-        wait_until("the step's child to end and free its lock", || {
-            Ok(fs::OpenOptions::new()
-                .write(true)
-                .open(&lock)?
-                .try_lock()
-                .is_ok())
-        })?;
     }
     Ok(())
 }
+
+/// a step that ends ends what it started and left running too, so nothing writes while its
+/// result is taken in.
+#[test]
+fn a_finished_step_leaves_no_process_behind() -> Result {
+    let (sandbox, _server, lock, _) = leaving_a_child("start-child")?;
+    let mut running =
+        crate::project::Background::start(building_in(&sandbox, &sandbox.work(), &["build"])?)?;
+    running.child.wait()?;
+    lock_freed(&lock)?;
+    let (code, stderr) = running.finish()?;
+    assert_eq!(code, Some(0), "{stderr}");
+    Ok(())
+}
+
+/// on windows a build killed outright, as task manager or a cancelled CI job ends one, takes its
+/// step and all the step started along, since the step's job closes with fetchloom.
+#[cfg(windows)]
+#[test]
+fn a_killed_build_leaves_no_process_behind() -> Result {
+    let (sandbox, _server, lock, marker) = leaving_a_child("leave-child")?;
+    let mut running =
+        crate::project::Background::start(building_in(&sandbox, &sandbox.work(), &["build"])?)?;
+    wait_until("the step's child to take its lock", || Ok(marker.exists()))?;
+    running.child.kill()?;
+    running.child.wait()?;
+    lock_freed(&lock)?;
+    running.finish()?;
+    Ok(())
+}
+
+/// waits until the process the step program started in `lock` mode ends and frees `lock`. a
+/// test waits for this before it reads fetchloom's stderr to its end, since on windows that
+/// process inherits fetchloom's own handles, its stderr among them.
+fn lock_freed(lock: &Path) -> Result {
+    wait_until("the step's child to end and free its lock", || {
+        Ok(fs::OpenOptions::new()
+            .write(true)
+            .open(lock)?
+            .try_lock()
+            .is_ok())
+    })
+}
+
+/// `path` as a word of [`recipe`], which data.toml reads as a quoted string.
+fn word(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "\\\\")
+}
+
+/// the windows process creation flag that gives a console program a console of its own, without
+/// a window.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// `command` with a console of its own, so the ctrl-c [`ctrl_c`] presses there reaches no other
+/// process.
+#[cfg(windows)]
+fn own_console(mut command: Command) -> Command {
+    std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
+    command
+}
+
+/// presses ctrl-c in the console of the process `pid`, which needs a console of its own, as
+/// [`own_console`] gives it. windows has no command for this and the crate forbids unsafe code,
+/// so powershell calls the console functions.
+#[cfg(windows)]
+fn ctrl_c(sandbox: &Sandbox, pid: u32) -> Result {
+    let script = sandbox.folder("console")?.join("ctrl-c.ps1");
+    fs::write(&script, CTRL_C)?;
+    let mut powershell = Command::new("powershell");
+    powershell
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive"])
+        .args(["-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&script)
+        .arg(pid.to_string())
+        .stdin(std::process::Stdio::null());
+    let output = powershell.output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "powershell could not press ctrl-c ({}): {}",
+            output.status,
+            text(&output.stderr)?
+        )
+        .into())
+    }
+}
+
+/// a powershell script that presses ctrl-c in the console of the process its argument names: it
+/// leaves its own console for that one, ignores ctrl-c itself, and sends it to every process
+/// there.
+#[cfg(windows)]
+const CTRL_C: &str = r#"param([uint32] $Id)
+Add-Type -Name Console -Namespace FetchloomTests -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern bool FreeConsole();
+[DllImport("kernel32.dll")] public static extern bool AttachConsole(uint id);
+[DllImport("kernel32.dll")] public static extern bool SetConsoleCtrlHandler(System.IntPtr handler, bool add);
+[DllImport("kernel32.dll")] public static extern bool GenerateConsoleCtrlEvent(uint signal, uint group);
+'@
+[void] [FetchloomTests.Console]::FreeConsole()
+if (-not [FetchloomTests.Console]::AttachConsole($Id)) { exit 2 }
+[void] [FetchloomTests.Console]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)
+if (-not [FetchloomTests.Console]::GenerateConsoleCtrlEvent(0, 0)) { exit 3 }
+exit 0
+"#;
 
 /// a step that runs fetchloom on its own project fails at once, rather than waiting for the
 /// build that runs it.
@@ -1369,7 +1589,12 @@ fn checks_report_every_step() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
     let tidy = "\n[datasets.tidy]\nfrom = [\"clean\"]\nrun = [\"recipe-step\", \"copy\", \"{clean}\", \"{out}\"]\n";
-    with(&sandbox, &server, &format!("{}{tidy}", recipe(&["random"])))?;
+    let noise = "\n[datasets.noise]\nfrom = [\"iris\"]\nrun = [\"recipe-step\", \"random\", \"{iris}\", \"{out}\"]\n";
+    with(
+        &sandbox,
+        &server,
+        &format!("{}{tidy}{noise}", recipe(&["random"])),
+    )?;
     assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
     let output = build(&sandbox, &["--json", "build", "--check"])?;
     assert_eq!(output.status.code(), Some(60), "{}", text(&output.stdout)?);
@@ -1379,19 +1604,65 @@ fn checks_report_every_step() -> Result {
         .iter()
         .filter_map(|step| step["name"].as_str())
         .collect();
-    assert_eq!(names, ["clean", "tidy"]);
+    assert_eq!(names, ["clean", "noise", "tidy"]);
+    for differing in [&steps[0], &steps[1]] {
+        assert_eq!(
+            differing["check"]["changed"],
+            serde_json::json!(["random.bin"])
+        );
+    }
+    assert_eq!(steps[2]["check"]["matching"], 1);
+    assert_eq!(steps[2]["candidate"], Value::Null);
+    let (_, message, details, help, _) = error(&document);
+    assert_eq!(message, "clean and noise differ from data.lock");
     assert_eq!(
-        steps[0]["check"]["changed"],
-        serde_json::json!(["random.bin"])
+        details,
+        [
+            "clean: 0 of 1 files match data.lock",
+            "changed random.bin",
+            "noise: 0 of 1 files match data.lock",
+            "changed random.bin"
+        ]
     );
-    assert_eq!(steps[1]["check"]["matching"], 1);
-    assert_eq!(steps[1]["candidate"], Value::Null);
-    let (_, message, _, _, _) = error(&document);
-    assert_eq!(message, "clean differs from data.lock: 0 of 1 files match");
+    assert!(
+        help.contains("the rebuilds are kept: `fetchloom build --accept clean noise` pins them"),
+        "{help}"
+    );
+    let status = json(&sandbox.run(&["--json", "status"])?)?;
     assert_eq!(
-        fs::read_to_string(sandbox.work().join("runs"))?,
-        "random\ncopy\nrandom\ncopy\n"
+        status["result"]["candidates"],
+        serde_json::json!(["clean", "noise"])
     );
+    Ok(())
+}
+
+/// a check runs a step from the result data.lock pins for each recipe it reads, never from a
+/// rebuild: where that result is in no cache or mirror, as on a fresh machine after the check of
+/// the recipe made other files, the step is skipped, and the error says so.
+#[test]
+fn a_check_skips_a_step_whose_pinned_input_is_nowhere() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
+    let tidy = "\n[datasets.tidy]\nfrom = [\"clean\"]\nrun = [\"recipe-step\", \"copy\", \"{clean}\", \"{out}\"]\n";
+    with(&sandbox, &server, &format!("{}{tidy}", recipe(&["random"])))?;
+    assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
+    let elsewhere = sandbox.folder("another cache")?;
+    let output = building_in(&sandbox, &sandbox.work(), &["--json", "build", "--check"])?
+        .env("FETCHLOOM_CACHE", &elsewhere)
+        .output()?;
+    assert_eq!(output.status.code(), Some(60), "{}", text(&output.stdout)?);
+    let document = json(&output)?;
+    let steps = document["result"]["steps"].as_array().ok_or("no steps")?;
+    assert!(steps[0]["candidate"].is_string(), "{document}");
+    assert_eq!(steps[1]["action"], "skipped");
+    assert_eq!(steps[1]["check"], Value::Null);
+    let (kind, _, details, _, _) = error(&document);
+    assert_eq!(kind, "build.differs");
+    assert!(
+        details.contains(&"tidy was not checked: it reads a result data.lock pins that is not on this machine or a mirror"),
+        "{details:?}"
+    );
+    assert_eq!(runs(&sandbox.work())?, 3, "tidy did not run in the check");
     Ok(())
 }
 
@@ -1528,6 +1799,84 @@ fn prepare_fetches_inputs_so_an_offline_build_makes_no_requests() -> Result {
     Ok(())
 }
 
+/// a build of a step data.lock pins, whose result the cache holds, reads nothing, so `--prepare`
+/// fetches nothing for it, while a check runs every step, so `--prepare --check` fetches what it
+/// reads, and a check without the network then makes no request.
+#[test]
+fn prepare_check_fetches_what_a_check_reads() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, &recipe(&["write", "clean.csv", "made"]))?;
+    assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
+    crate::support::delete(&object(&sandbox, IRIS))?;
+    let prepared = build(&sandbox, &["--json", "build", "--prepare"])?;
+    assert_eq!(
+        prepared.status.code(),
+        Some(0),
+        "{}",
+        text(&prepared.stdout)?
+    );
+    assert_eq!(
+        json(&prepared)?["result"]["steps"][0]["action"],
+        "up_to_date"
+    );
+    assert_eq!(server.requests().len(), 1, "a build of clean reads nothing");
+    let prepared = build(&sandbox, &["--json", "build", "--prepare", "--check"])?;
+    assert_eq!(
+        prepared.status.code(),
+        Some(0),
+        "{}",
+        text(&prepared.stdout)?
+    );
+    assert_eq!(json(&prepared)?["result"]["steps"][0]["action"], "prepared");
+    assert_eq!(server.requests().len(), 2, "a check of clean reads iris");
+    let checked = build(&sandbox, &["--json", "--offline", "build", "--check"])?;
+    assert_eq!(checked.status.code(), Some(0), "{}", text(&checked.stdout)?);
+    assert_eq!(json(&checked)?["work"]["requests"], 0);
+    assert_eq!(
+        runs(&sandbox.work())?,
+        2,
+        "only the build and the check ran"
+    );
+    Ok(())
+}
+
+/// a build places the datasets it took once its steps are done, so `--prepare` fetches a placed
+/// dataset that no step reads, here since a mirror gives the result of the only step, and a
+/// build without the network then makes no request.
+#[test]
+fn prepare_fetches_what_the_build_places() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, &recipe(&["write", "clean.csv", "made"]))?;
+    assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
+    let mirror = sandbox.folder("mirror")?;
+    mirror_holding(&mirror, &[b"made"])?;
+    let clone = sandbox.folder("clone")?;
+    fs::create_dir(clone.join("data.lock.d"))?;
+    pin_again(&clone, &pins(&sandbox.work())?)?;
+    let elsewhere = sandbox.folder("another cache")?;
+    let there = |args: &[&str]| -> Result<std::process::Output> {
+        Ok(building_in(&sandbox, &clone, args)?
+            .env("FETCHLOOM_CACHE", &elsewhere)
+            .env("FETCHLOOM_MIRRORS", &mirror)
+            .output()?)
+    };
+    let prepared = there(&["--json", "build", "--prepare"])?;
+    assert_eq!(
+        prepared.status.code(),
+        Some(0),
+        "{}",
+        text(&prepared.stdout)?
+    );
+    assert_eq!(json(&prepared)?["result"]["steps"][0]["action"], "fetched");
+    let built = there(&["--json", "--offline", "build"])?;
+    assert_eq!(built.status.code(), Some(0), "{}", text(&built.stdout)?);
+    assert_eq!(json(&built)?["work"]["requests"], 0);
+    assert_eq!(server.requests().len(), 2, "iris came once into each cache");
+    Ok(())
+}
+
 /// a kept rebuild answers the recipe and the pin it was kept beside: after an edit of its code,
 /// `--accept` refuses it and changes nothing.
 #[test]
@@ -1554,6 +1903,45 @@ fn accept_refuses_after_the_recipe_changed() -> Result {
     assert_eq!(files(&sandbox.work().join("data"))?, data);
     let dry = build(&sandbox, &["build", "--accept", "--dry-run"])?;
     assert_eq!(dry.status.code(), Some(2), "{}", text(&dry.stderr)?);
+    Ok(())
+}
+
+/// a kept rebuild goes with its recipe: a sync after data.toml lost the recipe, or `remove` of
+/// it, drops the rebuild with the recipe's pin, so cache gc frees its files.
+#[test]
+fn a_kept_rebuild_goes_with_its_recipe() -> Result {
+    for (edited, args) in [(true, &["sync"][..]), (false, &["remove", "clean"])] {
+        let sandbox = Sandbox::new()?;
+        let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+        let random = recipe(&["random"]);
+        with(&sandbox, &server, &random)?;
+        assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
+        let built = objects(&sandbox.cache())?;
+        assert_eq!(
+            build(&sandbox, &["build", "--check"])?.status.code(),
+            Some(60)
+        );
+        let kept: Vec<String> = objects(&sandbox.cache())?
+            .difference(&built)
+            .cloned()
+            .collect();
+        assert_eq!(kept.len(), 1, "the check keeps the file it made");
+        if edited {
+            let manifest = sandbox.work().join("data.toml");
+            fs::write(
+                &manifest,
+                fs::read_to_string(&manifest)?.replace(&random, ""),
+            )?;
+        }
+        let output = sandbox.run(args)?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+        let gc = sandbox.run(&["cache", "gc", "--now"])?;
+        assert_eq!(gc.status.code(), Some(0), "{}", text(&gc.stderr)?);
+        assert!(
+            !objects(&sandbox.cache())?.contains(&kept[0]),
+            "gc frees the kept rebuild once {args:?} dropped its recipe"
+        );
+    }
     Ok(())
 }
 
@@ -1806,6 +2194,26 @@ fn a_missing_program_cannot_start() -> Result {
         ),
         "{stderr}"
     );
+    Ok(())
+}
+
+/// on windows a step's program is found through PATHEXT as a shell finds it, so a `.cmd` shim on
+/// PATH, as npm and many installers leave, runs, and gets its arguments as written.
+#[cfg(windows)]
+#[test]
+fn a_batch_shim_on_path_runs_with_its_arguments() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let shim = "\n[datasets.clean]\nfrom = [\"iris\"]\nrun = [\"recipe-shim\", \"write\", \"said.txt\", \"50% & \\\"more\\\"\", \"{iris}\", \"{out}\"]\n";
+    with(&sandbox, &server, shim)?;
+    fs::write(
+        sandbox.folder("bin")?.join("recipe-shim.cmd"),
+        "@\"%~dp0recipe-step.exe\" %*\r\n",
+    )?;
+    let output = build(&sandbox, &["build"])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    let said = sandbox.work().join("data").join("clean").join("said.txt");
+    assert_eq!(fs::read_to_string(said)?, "50% & \"more\"");
     Ok(())
 }
 

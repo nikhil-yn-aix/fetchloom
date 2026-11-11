@@ -140,6 +140,14 @@ warning: clean's pinned result is not on this machine or a mirror, so it is left
      Synced 1 dataset into data · 1 result left out until built
 ```
 
+when that leaves nothing to place, as in a clone whose only other dataset has `place = false`, the last line says so:
+
+```text
+warning: clean's pinned result is not on this machine or a mirror, so it is left out
+  help: run `fetchloom build clean` to make it here
+         Ok nothing to place in data until clean is built
+```
+
 `sync clean`, which names the recipe, and `sync --locked` stop instead with `build.needed`, exit 60, before anything is placed.
 
 a recipe data.lock pins no result of yet has nothing to place: a sync of every dataset warns `clean is not built yet` with the build as help and exits 0, while `sync clean` stops with `build.needed`, exit 60.
@@ -171,7 +179,7 @@ Would place data/cows · 1 file
          Ok dry run, nothing was changed
 ```
 
-each file it would download is listed with its size, or `size unknown` when only the download tells. a file whose hash only a download can learn counts as one to place; when a file already stands where it goes, it is listed under `Would check` instead, with no warning, since only the download tells whether it holds the pinned bytes. an archive this machine has not unpacked is listed with `Would open`, and its members are not counted, since only unpacking lists them. with `--force`, files it would overwrite are listed under `Would renew`; without it, they are named in warnings, as a real sync names them. `-v` names each file.
+each file it would download is listed with its size, or `size unknown` when only the download tells. a file whose hash only a download can learn counts as one to place; when a file already stands where it goes, it is listed under `Would check` instead, with no warning, since only the download tells whether it holds the pinned bytes. an archive this machine has not unpacked is listed with `Would open`, and its members are not counted, since only unpacking lists them. with `--force`, files it would overwrite are listed under `Would renew`; without it, they are named in warnings, as a real sync names them. files no dataset needs any more are counted under `Would remove`, and those of a dataset now set to `place = false` under `Would retire`. `-v` names each file.
 
 `--locked` still checks the lock first. a project still as a complete sync left it has nothing to do, as a real sync finds, even when the cache was emptied since. offline, a dry run that would need a download fails as the sync would, with exit 20. this includes an edited hardlink whose shared cache object must be downloaded again, even if its read-only flag was restored. the dry run checks those bytes without writing a cache change mark. a dry run takes no project hold, so a sync running at the same time can change what it reports. JSON adds `dry_run` and `changes` to the usual result, as [JSON output](../reference/json-output.md#dry-runs) describes.
 

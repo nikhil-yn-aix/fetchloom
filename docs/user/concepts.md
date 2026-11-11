@@ -32,7 +32,7 @@ source checksum support covers MD5 and SHA-256. a known SHA-256 and size can all
 
 a dataset can also be made from other datasets by a command of yours. a [recipe](recipes.md) in `data.toml` names the datasets it reads with `from`, the command with `run`, the files it depends on with `code` and its variables with `env`. fetchloom keys the result by the content of all of these, so `status`, `lock --check` and `sync --locked` say when data.lock's pin of it no longer matches. no command but `fetchloom build` runs a recipe: it runs the command on private copies of what it reads, pins what it wrote in `data.lock` and places it like any dataset. `fetchloom build --dry-run` shows the commands first.
 
-a dataset only recipes read can stay out of the data folder with `place = false`. it stays pinned in `data.lock`, and its files stay in the cache for the builds that read them, but no command places it, and the next sync removes what it placed of it before. [keep only the result](recipes.md#keep-only-the-result) shows it end to end.
+a dataset only recipes read can stay out of the data folder with `place = false`. it stays pinned in `data.lock`, and its files stay in the cache for the builds that read them, but no command places it, and the next sync removes what it placed of it before. once a folder mirror holds them, `fetchloom cache gc --inputs` frees the cache's copy too. [keep only the result](recipes.md#keep-only-the-result) shows it end to end.
 
 ## cache
 
@@ -89,6 +89,32 @@ a sole archive loses one shared top folder. beside other selected files, a share
 an archive with no regular files creates no dataset folder in a project. `get` still creates an empty output folder. members enter the cache before placement. packed bytes can then be removed unless a registered project needs them packed.
 
 [tree hashes](reference/data-lock.md#the-tree-hash) records archive member paths before placement strips a folder. empty directories are not placed.
+
+### split archives
+
+a big dataset may come as one archive cut into parts, such as `scans.zip.001` to `scans.zip.003` on zenodo, or `train.tar.gz.aa` and `.ab` in a hugging face repository. `split` and 7-Zip cut an archive's bytes, so its parts read one after another are the archive. when a dataset lists every part, fetchloom unpacks them as that one archive, reading part after part where the cache keeps them, and places the files as it would place the whole archive's; the parts themselves are not placed. a dataset that is one split archive gets the files straight in its folder, and one beside other files puts them under the name before the counter, `scans/` for `scans.zip.001`. data.lock pins each part as a file and gives the first part `unpacks_to`, as [split archives in data.lock](reference/data-lock.md#split-archives) describes, and the cache drops the parts once the files are in. a [members table](reference/data-toml.md#files-inside-archives) and `fetchloom drop` name the archive by its first part, as in `[datasets.scans.members."scans.zip.001"]`.
+
+parts belong together only inside one dataset and one folder, after the name of an archive fetchloom unpacks, so `weights.bin.001` stays a file. their counters run as `split` and 7-Zip write them, letters from `aa` or numbers from `00`, `000` or `001`, and `.part`, `.part-` or `.part_` may come before a counter. a counter after a bare `.` has at least two characters, so a copy named `data.tar.gz.1` stays a file. stderr from `fetchloom add ../zipped`, a folder holding `headers.zip.00` to `.02` that `split -b 256K -d` made of a zip of 300 files:
+
+```text
+   Imported zipped · 3 files · 748.6 KiB, copied into the cache; ../zipped is unchanged
+   Unpacked zipped/headers.zip.00 · 300 files · 2.2 MiB in 522 ms
+```
+
+what stays packed is told once, with what to do. stderr from `fetchloom add` of a folder missing `headers.zip.01`, of a folder of rar volumes and a zip spanned over `.z01` files, and of `add -i` with one link for each part:
+
+```text
+warning: gap/headers.zip.01 is missing, so the parts of headers.zip stay as they are
+  help: fetchloom joins a split archive only from every one of its parts: check that select and exclude keep them all, or ask the dataset's authors for the missing one
+warning: volumes/clips.part1.rar stays packed with 7 other volumes of its rar, since fetchloom does not unpack rar
+  help: unpack it with unrar from your package manager: `unrar x data/volumes/clips.part1.rar clips.part1-unpacked/`. extract = false stops this warning
+warning: volumes/maps.zip stays packed with 1 other file it spans, since fetchloom does not unpack a zip spanned over several files
+  help: join its parts with zip from your package manager, then unpack them: `zip -s 0 data/volumes/maps.zip --out maps-joined.zip`, then `unzip maps-joined.zip -d maps-unpacked`. extract = false stops this warning
+warning: headers-zip/headers.zip.00 stays packed, since it does not unpack on its own
+  help: it may be the first part of an archive split into several files, which fetchloom joins only inside one dataset, such as a folder or a record that lists every part
+```
+
+the parts of an archive missing one are placed as plain files. rar volumes and spanned zips are no cut of the bytes, so only their own tools join them: a rar's help is the one for a single rar, given its first volume, from which unrar and 7-Zip read the others, and a spanned zip's joins its parts with zip and unpacks them with unzip, or on windows runs 7-Zip, which reads them itself. a first part alone, as `add -i` makes each link a dataset of its own, is unpacked when its bytes are a whole archive, and otherwise stays packed with the last warning above. `extract = false` and `--no-extract` keep the parts packed, and switching `extract` back on unpacks them from the cache with no request.
 
 ### webdataset shards
 
@@ -160,3 +186,16 @@ a data-use agreement can require deleting a dataset's bytes from a machine. fetc
 a cached file stays while another project using the same cache pins the same bytes, under any dataset name, since projects share files by SHA-256. `fetchloom cache` lists the projects that use the cache.
 
 fetchloom cannot reach copies it did not make: backups, a mirror or shared drive you copied files to, a synced folder's trash or version history, and copies other programs made. it deletes a file the way `rm` does, without overwriting it, so snapshots, copy-on-write clones or the disk itself can keep the bytes, and fetchloom does not verify erasure. when an agreement requires that, follow your institution's procedure for the disk. the git history of `data.toml` and `data.lock` keeps the dataset's reference, file names, sizes and SHA-256, not its bytes.
+
+## what leaves your machine
+
+fetchloom sends nothing on its own: it has no telemetry, no account and no update check. a request goes out only for work a command does:
+
+| what | goes to |
+|---|---|
+| search words, given to `search`, or to `add` or `get` in place of a link | the search of hugging face, kaggle and zenodo, or of the sites `--source` names |
+| a reference | the site it names: a DOI to doi.org, which says where it points, an id such as `zenodo:3608990` to that site, a link to its host |
+| a download | the file's host, or a [mirror](mirrors.md#privacy) you named, which is asked by SHA-256 alone |
+| a key | its own host only, over https, as [auth](commands/auth.md) describes |
+
+each request names fetchloom and its version, as `fetchloom/0.1.0`, in its `User-Agent` header. a path on this machine never leaves it: `add` copies the files a path names into the cache with no request, `get` and `search` refuse a path before any request, and data.lock records no path for an import. what your repository shares is `data.toml` and `data.lock`: each dataset's reference, links, file names, sizes and SHA-256. a `-vv` log names local paths and every link fetchloom asked for, so read it before you share it.

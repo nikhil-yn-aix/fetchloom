@@ -114,9 +114,9 @@ on disk: `cache` reports usage. `cache gc` deletes unused cached files; `cache v
   fetchloom cache gc
   fetchloom cache gc --now
   fetchloom cache gc --now --dry-run
-  fetchloom cache gc --json
+  fetchloom cache gc --inputs --dry-run --mirror /mnt/lab/fetchloom
 
-on disk: deletes cached files no project needs once they are a day old, or at once with --now. data/ stays as it is. --dry-run deletes nothing";
+on disk: deletes cached files no project needs once they are a day old, or at once with --now. --inputs also deletes the cache's copy of raw data only built recipes read, once a folder mirror's copy of it hashes right, after a yes. data/ stays as it is. --dry-run deletes nothing";
 
     pub(super) const VERIFY: &str = "examples:
   fetchloom cache verify
@@ -609,6 +609,11 @@ pub(crate) struct Gc {
     #[arg(long, help_heading = "options")]
     pub(crate) now: bool,
 
+    /// also free raw data that only built recipes read, where a folder mirror
+    /// holds a copy that hashes right now; asks first
+    #[arg(long, help_heading = "options")]
+    pub(crate) inputs: bool,
+
     #[command(flatten)]
     pub(crate) dry: DryRun,
 }
@@ -858,8 +863,8 @@ pub(crate) struct Build {
     #[arg(long, conflicts_with = "accept", help_heading = "options")]
     pub(crate) locked: bool,
 
-    /// fetch everything the build, or with --check the check, would read, from a mirror
-    /// first, and run nothing, as on a login node before a job builds without the network
+    /// fetch everything the build, or with --check the check, needs, from a mirror first,
+    /// and run nothing, as on a login node before a job builds without the network
     #[arg(long, conflicts_with_all = ["dry_run", "accept"], help_heading = "options")]
     pub(crate) prepare: bool,
 

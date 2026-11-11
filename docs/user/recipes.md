@@ -87,9 +87,10 @@ no command but `build` runs a step. `sync` places a pinned result from the cache
 read the command before you build: a recipe in a repository you cloned runs as you, with your files and keys, and fetchloom has no sandbox. then `fetchloom build` runs each step that needs it, pins what it made and places it in `data/clean`:
 
 ```text
+      Needs up to 72 B, besides what clean writes, on the disk holding the cache, which has 341.4 GiB free
     Running clean · python3 clean.py <build>/in/iris <build>/out
             kept 2 of 3 rows
-      Built clean · 1 file, 46 B in 31 ms
+      Built clean · 1 file, 63 B in 32 ms
      Placed data/clean · 1 file linked to the cache
          Ok pinned clean's result in data.lock
 ```
@@ -99,6 +100,7 @@ the step reads a private copy of each dataset in `from`, made from the files `da
 `fetchloom build --check` runs every step again from the inputs `data.lock` pins and compares what each makes with `data.lock`, file by file, without changing it or the data folder:
 
 ```text
+      Needs up to 135 B on the disk holding the cache, which has 329.1 GiB free
     Running clean · python3 clean.py <build>/in/iris <build>/out
             kept 2 of 3 rows
     Checked clean · 1 of 1 files match data.lock
@@ -157,3 +159,12 @@ a teammate's sync of the same commit places clean from their cache or a mirror a
 ```
 
 their `fetchloom build clean` fetches raw into the cache, runs the step and places clean, still placing nothing of raw. a plain [`fetchloom push`](commands/push.md) sends clean and leaves raw off the mirror, as a sync would; `push --inputs clean` sends raw too, for a teammate who must rebuild. the examples are stderr from one run against a server on this machine.
+
+raw stays in the cache, since a build that runs clean again reads it. to free the disk it takes, put it on a folder [mirror](mirrors.md), then free the cache's copy, naming that mirror:
+
+```sh
+fetchloom push --inputs clean --to /mnt/lab/fetchloom
+fetchloom cache gc --inputs --mirror /mnt/lab/fetchloom
+```
+
+[`cache gc --inputs`](commands/cache.md#raw-input-a-mirror-holds) reads each copy on the mirror, says what it would free and what that costs, and asks first. clean's result stays, so the project still syncs and `fetchloom build` finds clean up to date; a build that runs clean again, as after a change to clean.py, takes raw from the mirror, or from its source.

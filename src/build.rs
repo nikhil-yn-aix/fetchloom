@@ -48,6 +48,34 @@ impl Staging {
     pub(crate) fn folder(&self) -> &Path {
         &self.folder
     }
+
+    /// whether the disk holding the cache clones files, as a probe in this folder finds: a step's
+    /// copies of what it reads then take no room of their own until it changes them.
+    pub(crate) fn clones(&self) -> bool {
+        let probe = self.folder.join("probe");
+        std::fs::write(&probe, b"probe").is_ok()
+            && crate::place::Placer::without_hardlinks(&self.folder)
+                .copy_file(&probe, &self.folder.join("clone"), false)
+                .is_ok_and(|method| method == crate::place::Method::Reflink)
+    }
+
+    /// the bytes of the files the step wrote into `out` so far, found without following a link.
+    pub(crate) fn written(&self) -> u64 {
+        let mut bytes = 0;
+        let mut folders = vec![self.out()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => folders.push(entry.path()),
+                    Ok(kind) if kind.is_file() => {
+                        bytes += entry.metadata().map_or(0, |metadata| metadata.len());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        bytes
+    }
 }
 
 impl Drop for Staging {

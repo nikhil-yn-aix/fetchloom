@@ -7,7 +7,7 @@ fetchloom adds, pins, restores and checks research data from one executable.
 | [`add`](add.md) | add a dataset, lock its files and sync the project | start using a dataset in a project |
 | [`sync`](sync.md) | place locked files, updating a stale lock first, for every dataset or only those named | restore data after cloning or changing the manifest |
 | [`lock`](lock.md) | update or check pins without placing files | review an input change before syncing |
-| [`build`](build.md) | run the recipes in data.toml, pin what they made and place it; `--dry-run` shows the commands first | make a dataset from others with a [recipe](../recipes.md) of yours |
+| [`build`](build.md) | run the recipes in data.toml, pin what they made and place it; `--dry-run` shows the commands first, `--check` runs them again to compare with data.lock, and `--prepare` fetches what they read | make a dataset from others with a [recipe](../recipes.md) of yours |
 | [`list`](list.md) | show dataset references, locked sizes and folders | inspect the project manifest and lock |
 | [`export`](export.md) | write the SHA-256 of placed files, or the links of downloaded ones | check files with `sha256sum`, or download them with another tool |
 | [`push`](push.md) | copy the pinned files from the cache into a folder mirror | share a project's data through a lab disk or a usb drive |
@@ -18,32 +18,32 @@ fetchloom adds, pins, restores and checks research data from one executable.
 | [`drop`](drop.md) | leave files out of their dataset for good, as patterns in data.toml, and delete them from data/ | take bad samples, or a part you do not use, out of a dataset |
 | [`get`](get.md) | fetch once without project files: one link, a list, or one file at a path you name | inspect a source before adding it, download a list of links, or put one file where a script reads it |
 | [`cache`](cache.md) | report cache location, sizes and projects | find where shared bytes live |
-| [`cache gc`](cache.md#gc) | remove unneeded cached bytes after a day, or with `--now` | clean up the cache |
+| [`cache gc`](cache.md#gc) | remove unneeded cached bytes after a day, or with `--now`; with `--inputs`, also raw data only builds read that a folder mirror holds | clean up the cache |
 | [`cache verify`](cache.md#verify) | check cached files, so a changed one is downloaded again | investigate suspected cache damage |
 | [`settings`](settings.md) | show each setting, its value and where it came from | check what a run will use, and why |
 | [`auth`](auth.md) | sign in once, with the key shared with each source's own tools | download private, restricted or gated data |
 | [`completions`](completions.md) | print a shell completion script | let your shell complete commands and options |
-| `help concepts` | explain data.toml, data.lock, the cache and sync, with an analogy | learn the [project model](../concepts.md) |
+| `help concepts` | explain data.toml, data.lock, the cache and sync, with an analogy, then recipes, `place = false`, mirrors and how to edit a dataset's files | learn the [project model](../concepts.md) |
 | `help environment`, `help exit-codes` | summarize settings, or explain what each exit code means | the [environment](../reference/environment.md) and [exit code](../reference/exit-codes.md) pages have the details |
 | `help <command>` | show a command's help | check syntax at the terminal |
 | bare `fetchloom` | show project status or the welcome | find your next command |
 
 ## global options
 
-every command takes `-q`, `-v`, `--json`, `--offline`, `--yes`, `--color`, `-C <dir>` and `--mirror <url>`. `add`, `remove`, `sync`, `lock`, `build`, `push` and `cache gc` also take `-n`, `--dry-run`. `add` and `get` also take `--select <glob>`, `--exclude <glob>` and `--no-extract`. `add` takes `--as <name>` to name the dataset, and `get` takes `-o <file>` to write one file, `--force` to replace one already there, `-d <folder>` to choose its folder, `-i <file>` to read links from a list, and `--sha256 <hex>` to check a single file. `push` takes `--to <folder>` to name its mirror, and `--inputs` to add what its recipes are made from.
+every command takes `-q`, `-v`, `--json`, `--offline`, `--yes`, `--color`, `-C <dir>` and `--mirror <url>`. `add`, `remove`, `drop`, `sync`, `lock`, `build`, `push` and `cache gc` also take `-n`, `--dry-run`. `add` and `get` also take `--select <glob>`, `--exclude <glob>` and `--no-extract`. `add` takes `--as <name>` to name the dataset, and `get` takes `-o <file>` to write one file, `--force` to replace one already there, `-d <folder>` to choose its folder, `-i <file>` to read links from a list, and `--sha256 <hex>` to check a single file. `push` takes `--to <folder>` to name its mirror, and `--inputs` to add what its recipes are made from; `cache gc` takes `--inputs` to free the raw data only builds read where a folder mirror holds it.
 
 | option | effect |
 |---|---|
 | `-q`, `--quiet` | keep stdout answers, warnings and errors; hide other normal output; questions still apply |
 | `-v`, `--verbose` | add details, error kinds and work counters |
-| `-vv` | also enable debug logs |
+| `-vv` | also enable debug logs, which name local paths, dataset references and the queries sent to sources; read them before you share them, as [what leaves your machine](../concepts.md#what-leaves-your-machine) says |
 | `--json` | print one result document on stdout, including failures; never prompt |
 | `--offline` | prevent HTTP and DNS requests by fetchloom |
 | `-y`, `--yes` | answer yes to questions, but never pick a dataset for you |
 | `--color <when>` | choose `auto` (default), `always` or `never` |
 | `-C <dir>` | change the working directory before running; help, version and completions ignore it |
 | `--mirror <url>` | ask the [mirror](../mirrors.md) at this web address or folder for pinned files before their sources; repeat it for more. these come before the mirrors the settings name |
-| `-n`, `--dry-run` | with `add`, `remove`, `sync`, `lock` and `cache gc`, plan project and cache changes without applying them; sources may still be asked what a link holds. with `build`, show what each step would run, and run nothing. with `push`, say what would be copied to the mirror, and copy nothing. explicit `FETCHLOOM_TRACE` output is still written |
+| `-n`, `--dry-run` | with `add`, `remove`, `drop`, `sync`, `lock` and `cache gc`, plan project and cache changes without applying them; sources may still be asked what a link holds. with `build`, show what each step would run, and run nothing. with `push`, say what would be copied to the mirror, and copy nothing. explicit `FETCHLOOM_TRACE` output is still written |
 | `-h`, `--help` | print help, including after a command |
 | `-V`, `--version` | print the version; root-level option |
 

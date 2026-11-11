@@ -9,6 +9,7 @@
 //! before it stay in the cache, so a build run again reuses them.
 
 mod accept;
+mod room;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -21,6 +22,7 @@ use serde::Serialize;
 
 use super::args;
 use super::project::{Run, committed, find, hold, ignore_data, known, locked, register, sync_all};
+use super::sync::disk::Survey;
 use super::sync::place::{Placement, Seen};
 use super::sync::{Before, Loop, Scope, Upgrade, repinned};
 use super::{Context, fetch, open_cache};
@@ -195,6 +197,7 @@ pub(super) async fn run(context: &Context, args: &args::Build) -> Result<Report,
         building.prepare(args.check).await?;
         return Ok(Report::Built(Box::new(building.report)));
     }
+    building.room(args.check)?;
     if args.check {
         building.check().await?;
         return Ok(Report::Built(Box::new(building.report)));
@@ -222,7 +225,6 @@ impl Terminate {
             if terminate.recv().await.is_none() {
                 return;
             }
-            // asked first, so the step's end reads as the stop it is
             stop.ask();
             output.stopping();
             step::end_running();
@@ -482,6 +484,8 @@ struct Building<'a> {
     before: Before,
     /// the recipes the build takes, in the order their steps run.
     recipes: Vec<String>,
+    /// the least free space a step may leave on the disk holding the cache.
+    floor: u64,
     report: Built,
 }
 
@@ -547,6 +551,10 @@ impl<'a> Building<'a> {
                 )));
             }
         }
+        let floor = crate::space::floor(
+            context.settings.build_floor.value,
+            crate::space::total(work.cache.root()),
+        );
         Ok(Building {
             context,
             work,
@@ -556,6 +564,7 @@ impl<'a> Building<'a> {
             lock,
             before,
             recipes,
+            floor,
             report: Built {
                 project: project.root.clone(),
                 selected,
@@ -625,14 +634,13 @@ impl<'a> Building<'a> {
                 format!("data.lock is out of date: {name} changed since it was built"),
             ));
         };
-        let (tree, files) = (pinned.tree, pinned.files.clone());
+        let (tree, files) = (pinned.tree, &pinned.files);
         for read in step.inputs.iter().filter(|read| read.made) {
             let made = self
                 .lock
                 .result(&read.name)
-                .map(|result| result.files.clone())
-                .unwrap_or_default();
-            if !self.fetched(&read.name, &made).await? {
+                .map_or(&[][..], |result| result.files.as_slice());
+            if !self.fetched(&read.name, made).await? {
                 output.mark(
                     "Skipped",
                     &format!(
@@ -640,7 +648,7 @@ impl<'a> Building<'a> {
                         read.name
                     ),
                 );
-                return Ok(done(Did::Skipped, name, key, tree, &files));
+                return Ok(done(Did::Skipped, name, key, tree, files));
             }
         }
         let sources: BTreeSet<&str> = step
@@ -654,8 +662,8 @@ impl<'a> Building<'a> {
             .await?;
         output.step("Running", &format!("{name} · {}", self.command(name)));
         let made = tokio::task::block_in_place(|| self.make(&step, key, Some(tree)))?;
-        let compared = compare(&files, &made.members);
-        let mut done = done(Did::Ran, name, key, tree, &files);
+        let compared = compare(files, &made.members);
+        let mut done = done(Did::Ran, name, key, tree, files);
         done.log = Some(log_shown(name));
         done.seconds = Some(made.ran.took.as_secs_f64());
         if made.tree == tree {
@@ -685,9 +693,10 @@ impl<'a> Building<'a> {
     }
 
     /// puts in the cache everything a build of the recipes, or with `check` a check of them,
-    /// reads, mirrors first, and runs nothing: the datasets each step that would run reads, and
-    /// the pinned results a build would take as they are. the sources the build pins anew are
-    /// written to data.lock, so a later build needs no network for them either.
+    /// needs, mirrors first, and runs nothing: the datasets each step that would run reads, the
+    /// pinned results a build would take as they are and, for a build, what placing its datasets
+    /// needs. the sources the build pins anew are written to data.lock, so a later build needs no
+    /// network for them either.
     async fn prepare(&mut self, check: bool) -> Result<(), Error> {
         let output = &self.context.output;
         let mut running: BTreeSet<String> = BTreeSet::new();
@@ -699,17 +708,17 @@ impl<'a> Building<'a> {
             let pinned = self
                 .lock
                 .result(&name)
-                .filter(|pinned| Some(pinned.key) == key)
-                .map(|pinned| (pinned.key, pinned.tree, pinned.files.clone()));
+                .filter(|pinned| Some(pinned.key) == key);
             if !check
                 && !after
-                && let Some((key, tree, files)) = &pinned
+                && let Some(pinned) = pinned
             {
+                let (key, tree, files) = (pinned.key, pinned.tree, &pinned.files);
                 if whole(&self.work.cache, files) {
                     output.step("Up to date", &name);
                     self.report
                         .steps
-                        .push(done(Did::UpToDate, &name, *key, *tree, files));
+                        .push(done(Did::UpToDate, &name, key, tree, files));
                     continue;
                 }
                 if self.fetched(&name, files).await? {
@@ -719,7 +728,7 @@ impl<'a> Building<'a> {
                     );
                     self.report
                         .steps
-                        .push(done(Did::Fetched, &name, *key, *tree, files));
+                        .push(done(Did::Fetched, &name, key, tree, files));
                     continue;
                 }
             }
@@ -727,8 +736,7 @@ impl<'a> Building<'a> {
                 if !running.contains(&read.name)
                     && let Some(result) = self.lock.result(&read.name)
                 {
-                    let files = result.files.clone();
-                    self.fetched(&read.name, &files).await?;
+                    self.fetched(&read.name, &result.files).await?;
                 }
             }
             let sources: BTreeSet<&str> = step
@@ -744,8 +752,8 @@ impl<'a> Building<'a> {
                 "Prepared",
                 &format!("{name} · what it reads is on this machine"),
             );
-            let (tree, files) = match &pinned {
-                Some((_, tree, files)) => (Some(*tree), files.as_slice()),
+            let (tree, files) = match pinned {
+                Some(pinned) => (Some(pinned.tree), pinned.files.as_slice()),
                 None => (None, &[][..]),
             };
             self.report.steps.push(Done {
@@ -762,6 +770,9 @@ impl<'a> Building<'a> {
             });
             running.insert(name);
         }
+        if !check {
+            self.ready_to_place().await?;
+        }
         let written = self.work.write_lock(&self.before, &self.lock)?;
         self.report.lock_changed = written.is_some();
         self.report.datasets = repinned(&self.before, &self.lock);
@@ -773,10 +784,36 @@ impl<'a> Building<'a> {
         } else {
             output.done(
                 "Ok",
-                "a build of these steps reads only what this machine holds now; nothing ran",
+                "a build of these steps needs only what this machine holds now; nothing ran",
             );
             output.next("run `fetchloom --offline build` where the steps should run");
         }
+        Ok(())
+    }
+
+    /// puts in the cache what placing the fetched datasets of the build needs that the data
+    /// folder lacks, as the build places them once its steps are done, such as a dataset only
+    /// steps that do not run read. results stay out: a step that runs makes its own, and
+    /// [`Building::prepare`] fetched the others.
+    async fn ready_to_place(&self) -> Result<(), Error> {
+        let fetched = Lock {
+            datasets: self
+                .lock
+                .datasets
+                .iter()
+                .filter(|locked| self.work.scope.includes(&locked.name))
+                .cloned()
+                .collect(),
+            derived: Vec::new(),
+        };
+        let project = self.work.project;
+        let cache = &self.work.cache;
+        let mut survey = Survey::read(project, &self.manifest.data_dir, self.context.threads);
+        survey.check_doubted(&project.root, cache)?;
+        let plan = plan::from_cache(&self.manifest, &fetched, cache)?;
+        self.work
+            .prepare(&self.manifest, &fetched, plan, false, survey)
+            .await?;
         Ok(())
     }
 
@@ -799,25 +836,21 @@ impl<'a> Building<'a> {
         let step = Step::read(&project.root, &self.manifest, &self.lock, name)?
             .ok_or_else(|| Error::new(Kind::ProjectInvalid, format!("{name} is no recipe")))?;
         let key = keyed(&step)?;
-        let pinned = self
-            .lock
-            .result(name)
-            .filter(|pinned| pinned.key == key)
-            .map(|pinned| (pinned.tree, pinned.files.clone()));
-        if let Some((tree, files)) = &pinned {
-            if whole(&self.work.cache, files) {
+        let pinned = self.lock.result(name).filter(|pinned| pinned.key == key);
+        if let Some(pinned) = pinned {
+            if whole(&self.work.cache, &pinned.files) {
                 output.step("Up to date", name);
-                return Ok(done(Did::UpToDate, name, key, *tree, files));
+                return Ok(done(Did::UpToDate, name, key, pinned.tree, &pinned.files));
             }
-            if self.fetched(name, files).await? {
+            if self.fetched(name, &pinned.files).await? {
                 output.step(
                     "Fetched",
-                    &format!("{name} · {} as data.lock pins it", sized(files)),
+                    &format!("{name} · {} as data.lock pins it", sized(&pinned.files)),
                 );
-                return Ok(done(Did::Fetched, name, key, *tree, files));
+                return Ok(done(Did::Fetched, name, key, pinned.tree, &pinned.files));
             }
         }
-        let expected = pinned.map(|(tree, _)| tree);
+        let expected = pinned.map(|pinned| pinned.tree);
         let _hold = tokio::task::block_in_place(|| {
             self.work.cache.hold_key(&key, &self.context.stop, || {
                 output.step("Waiting", &format!("for another fetchloom building {name}"));
@@ -1000,12 +1033,41 @@ impl<'a> Building<'a> {
         let output = &self.context.output;
         let forward = |line: &str| output.item(line);
         let forward: Option<&dyn Fn(&str)> = (!output.json()).then_some(&forward);
-        let ran = step::run(&command, &project.root, &log, forward, &self.context.stop)
-            .map_err(|err| cannot_start(name, program, &err))?;
+        let cache = self.work.cache.root();
+        let free = || crate::space::free(cache);
+        let floor = step::Floor {
+            bytes: self.floor,
+            free: &free,
+        };
+        let ran = step::run(
+            &command,
+            &project.root,
+            &log,
+            forward,
+            &self.context.stop,
+            &floor,
+        )
+        .map_err(|err| cannot_start(name, program, &err))?;
         let folder = plan::folder(&self.manifest, name);
         match ran.ended {
             Ended::Exited(0) => Ok(ran),
             Ended::Stopped => Err(stopped()),
+            Ended::Low { free } => Err(Error::new(
+                Kind::LocalIo,
+                format!(
+                    "stopped {name}: the disk holding the cache has less than {} free; the step had written {}",
+                    units::size(self.floor),
+                    units::size(staging.written())
+                ),
+            )
+            .detail(format!(
+                "{} is free on the disk holding {}",
+                units::size(free),
+                cache.display()
+            ))
+            .help(format!(
+                "free space on that disk, or lower build_floor in the settings file or FETCHLOOM_BUILD_FLOOR; data.lock and {folder} are as they were"
+            ))),
             ended @ Ended::Exited(_) => Err(failed(name, program, ended, &ran, &folder)),
             #[cfg(unix)]
             ended @ Ended::Signaled(_) => Err(failed(name, program, ended, &ran, &folder)),
@@ -1120,17 +1182,7 @@ impl<'a> Building<'a> {
             .filter(|step| !matches!(step.action, Did::UpToDate | Did::Fetched))
             .map(|step| step.name.as_str())
             .collect();
-        match built.as_slice() {
-            [] => output.done("Ok", "every recipe is built as data.lock pins it"),
-            [name] => output.done("Ok", &format!("pinned {name}'s result in data.lock")),
-            many => output.done(
-                "Ok",
-                &format!(
-                    "pinned the results of {} in data.lock",
-                    units::count(many.len() as u64, "recipe", "recipes")
-                ),
-            ),
-        }
+        output.done("Ok", &closing(&built, &rebuilt));
         if changed {
             output.next(&format!("commit {}", committed(self.work.project)));
         }
@@ -1138,6 +1190,34 @@ impl<'a> Building<'a> {
         self.report.lock_changed = changed;
         self.report.placement = Some(outcome.placed);
         Ok(self.report)
+    }
+}
+
+/// the last line of a build whose steps that did more than find their result are `built`, of
+/// which `repinned` holds those whose pin in data.lock changed. the others made exactly the files
+/// data.lock pinned, as a step run again for a pin the cache lost does.
+fn closing(built: &[&str], repinned: &[String]) -> String {
+    let (pinned, matched): (Vec<&str>, Vec<&str>) = built
+        .iter()
+        .partition(|name| repinned.iter().any(|repinned| repinned == *name));
+    let recipes = |names: &[&str]| units::count(names.len() as u64, "recipe", "recipes");
+    let pinned = match pinned.as_slice() {
+        [] => None,
+        [name] => Some(format!("pinned {name}'s result in data.lock")),
+        many => Some(format!(
+            "pinned the results of {} in data.lock",
+            recipes(many)
+        )),
+    };
+    let matched = match matched.as_slice() {
+        [] => None,
+        [name] => Some(format!("{name}'s result matches data.lock")),
+        many => Some(format!("the results of {} match data.lock", recipes(many))),
+    };
+    match (pinned, matched) {
+        (None, None) => "every recipe is built as data.lock pins it".to_owned(),
+        (Some(said), None) | (None, Some(said)) => said,
+        (Some(pinned), Some(matched)) => format!("{pinned}; {matched}"),
     }
 }
 
@@ -1307,7 +1387,7 @@ fn input_files(
         false,
         &locked.files,
         members,
-        &|file| cache.unpacked(&file.sha256, file.unpacks_to.as_ref()),
+        &|archive| archive.recorded(cache),
     )?;
     if let Some((_, archive)) = planned.unknown.first() {
         return Err(Error::new(
@@ -1392,7 +1472,7 @@ fn failed(name: &str, program: &str, ended: Ended, ran: &Ran, folder: &str) -> E
             format!("{name} failed: {program} exited with code {code} after {took}"),
             unchanged,
         ),
-        Ended::Stopped => return stopped(),
+        Ended::Stopped | Ended::Low { .. } => return stopped(),
     };
     ran.tail
         .iter()
@@ -1510,14 +1590,16 @@ fn differs(manifest: &Manifest, steps: &[Done]) -> Error {
             step.name
         ));
     }
-    let (folders, them) = match names.as_slice() {
-        [name] => (plan::folder(manifest, name), "it"),
-        _ => ("the data folder".to_owned(), "them"),
-    };
-    error.help(format!(
-        "the step is not reproducible, as one that uses the time or an unseeded random number is; data.lock and {folders} are as they were. the rebuild is kept: `fetchloom build --accept {}` pins {them}",
-        names.join(" ")
-    ))
+    let accept = format!("`fetchloom build --accept {}`", names.join(" "));
+    error.help(match names.as_slice() {
+        [name] => format!(
+            "the step is not reproducible, as one that uses the time or an unseeded random number is; data.lock and {} are as they were. the rebuild is kept: {accept} pins it",
+            plan::folder(manifest, name)
+        ),
+        _ => format!(
+            "the steps are not reproducible, as ones that use the time or an unseeded random number are; data.lock and the data folder are as they were. the rebuilds are kept: {accept} pins them"
+        ),
+    })
 }
 
 #[cfg(test)]
@@ -1572,5 +1654,31 @@ mod tests {
         assert_eq!(shown("two words"), "'two words'");
         assert_eq!(shown("it's"), "'it'\\''s'");
         assert_eq!(shown(""), "''");
+    }
+
+    /// a build's last line says which results it pinned anew and which made exactly what
+    /// data.lock already pinned, as a step run again for a pin the cache lost does.
+    #[test]
+    fn the_last_line_tells_new_pins_from_results_that_match() {
+        let repinned = ["clean".to_owned(), "tidy".to_owned()];
+        for (built, said) in [
+            (&[][..], "every recipe is built as data.lock pins it"),
+            (&["clean"], "pinned clean's result in data.lock"),
+            (&["raw"], "raw's result matches data.lock"),
+            (
+                &["clean", "tidy"],
+                "pinned the results of 2 recipes in data.lock",
+            ),
+            (
+                &["raw", "other"],
+                "the results of 2 recipes match data.lock",
+            ),
+            (
+                &["raw", "clean"],
+                "pinned clean's result in data.lock; raw's result matches data.lock",
+            ),
+        ] {
+            assert_eq!(closing(built, &repinned), said, "{built:?}");
+        }
     }
 }

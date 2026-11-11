@@ -204,6 +204,76 @@ fn measured(_: &Path) -> Option<u64> {
     None
 }
 
+/// the bytes the disk holding `path`, which must exist, holds in all, none when the system does
+/// not say.
+pub(crate) fn total(path: &Path) -> Option<u64> {
+    sized(path)
+}
+
+#[cfg(unix)]
+fn sized(path: &Path) -> Option<u64> {
+    let stat = rustix::fs::statvfs(path).ok()?;
+    stat.f_blocks.checked_mul(stat.f_frsize)
+}
+
+#[cfg(windows)]
+fn sized(path: &Path) -> Option<u64> {
+    let path = std::fs::canonicalize(path).ok()?;
+    let disks = sysinfo::Disks::new_with_refreshed_list_specifics(
+        sysinfo::DiskRefreshKind::nothing().with_storage(),
+    );
+    disks
+        .list()
+        .iter()
+        .filter_map(|disk| {
+            let mount = std::fs::canonicalize(disk.mount_point()).ok()?;
+            path.starts_with(&mount)
+                .then_some((mount.components().count(), disk.total_space()))
+        })
+        .max_by_key(|(length, _)| *length)
+        .map(|(_, total)| total)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn sized(_: &Path) -> Option<u64> {
+    None
+}
+
+/// the least free space a step may leave on a disk of `total` bytes: `set`, as the `build_floor`
+/// setting gives it, else the larger of 1 GiB and 1% of the disk.
+pub(crate) fn floor(set: Option<u64>, total: Option<u64>) -> u64 {
+    set.unwrap_or_else(|| (1 << 30).max(total.unwrap_or(0) / 100))
+}
+
+/// what one step of a build may take on the disk holding the cache, as far as fetchloom can tell
+/// before it runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Needs {
+    /// the files it reads that the cache lacks, as their downloads bring them, with what an
+    /// archive among them unpacks to, or its size again while that is not known.
+    pub(crate) downloads: u64,
+    /// the files it reads, which its private copies take where the disk does not clone files.
+    pub(crate) inputs: u64,
+    /// the result data.lock pinned for it last, none when it was never built.
+    pub(crate) result: Option<u64>,
+}
+
+/// the most a build of `steps` may take on the disk holding the cache: every download and result
+/// stays there, while a step's copies of what it reads go when it ends, so only the largest step's
+/// count, and only on a disk that does not `clone` files. a result never built counts as nothing.
+pub(crate) fn peak(steps: &[Needs], clones: bool) -> u64 {
+    let stays = steps
+        .iter()
+        .map(|step| step.downloads.saturating_add(step.result.unwrap_or(0)))
+        .fold(0, u64::saturating_add);
+    let copies = if clones {
+        0
+    } else {
+        steps.iter().map(|step| step.inputs).max().unwrap_or(0)
+    };
+    stays.saturating_add(copies)
+}
+
 /// how far `needed` bytes pass what a disk has `free`, none when they fit or the disk does not say.
 pub(crate) fn short(needed: u64, free: Option<u64>) -> Option<u64> {
     free.and_then(|free| needed.checked_sub(free))
@@ -248,6 +318,36 @@ mod tests {
         }
     }
 
+    /// downloads and results add up over the steps, while copies of what a step reads count once,
+    /// for the step that reads most, and not at all where the disk clones files.
+    #[test]
+    fn the_estimate_counts_copies_only_without_clones() {
+        let steps = [
+            Needs {
+                downloads: 50,
+                inputs: 100,
+                result: Some(20),
+            },
+            Needs {
+                downloads: 5,
+                inputs: 300,
+                result: None,
+            },
+        ];
+        assert_eq!(peak(&steps, true), 75);
+        assert_eq!(peak(&steps, false), 375);
+        assert_eq!(peak(&[], false), 0);
+    }
+
+    /// a floor set is kept as it is; otherwise it is 1% of the disk, never under 1 GiB.
+    #[test]
+    fn the_floor_is_the_setting_or_a_share_of_the_disk() {
+        assert_eq!(floor(Some(5), Some(1 << 40)), 5);
+        assert_eq!(floor(None, Some(1 << 40)), (1 << 40) / 100);
+        assert_eq!(floor(None, Some(10 << 30)), 1 << 30);
+        assert_eq!(floor(None, None), 1 << 30);
+    }
+
     #[test]
     fn only_bytes_past_what_is_free_fall_short() {
         assert_eq!(short(10, Some(4)), Some(6));
@@ -264,5 +364,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         assert!(measured(folder.path()).is_some_and(|free| free > 0));
         assert_eq!(measured(&folder.path().join("missing")), None);
+        let free = measured(folder.path()).unwrap_or_default();
+        assert!(sized(folder.path()).is_some_and(|total| total >= free));
     }
 }

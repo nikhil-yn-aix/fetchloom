@@ -34,7 +34,19 @@ same bytes. if a source changes a file, sync stops and says so.
 
 the cache keeps each file once, under its fingerprint. a file in data/ is a
 link to it where the disk allows, or a copy, so projects that use the same file
-store it once. files in data/ are read-only by default.
+store it once. files in data/ are read-only by default. to edit a dataset's
+files, set copy = true for it in data.toml.
+
+a recipe is a dataset made from others by a command of yours, written with
+from and run in data.toml. only `fetchloom build` runs it: it pins what the
+command wrote in data.lock and places it in data/ like any dataset.
+
+place = false keeps a dataset pinned in data.lock but out of data/, as for raw
+data that only a recipe reads. a build takes its files from the cache.
+
+a mirror is a folder or web server that keeps pinned files, such as a lab
+disk. fetchloom asks the mirrors you name before the sources, and
+`fetchloom push` copies a project's pinned files into a folder mirror.
 
 commit data.toml and data.lock with your code, with data.lock.d when a big
 dataset keeps its file list there, and leave data/ out. anyone who clones the
@@ -82,6 +94,9 @@ const ENVIRONMENT: &str = "fetchloom environment
                        true asks the mirrors alone, never a source
   FETCHLOOM_PUSH_TO    the folder fetchloom push copies files into, unless
                        --to names one
+  FETCHLOOM_BUILD_FLOOR
+                       the least free space a build's step may leave on the
+                       cache's disk, as 20G; 1G or 1% of that disk by default
   FETCHLOOM_LOG        a log filter such as fetchloom=debug, as -vv uses
   FETCHLOOM_TRACE      a file to write a timeline of the run to, for profiling
   FETCHLOOM_COLORS     other colors, as done=blue:accent=#d787ff
@@ -95,8 +110,8 @@ const ENVIRONMENT: &str = "fetchloom environment
 
 a settings file keeps cache, jobs, host_jobs, retries, timeout, ask_above,
 memory, most_files, the archive_ settings, allowed_origins, s3_buckets,
-mirrors, mirrors_only and push_to for every run, one per line, as jobs = 16. a
-variable wins over the file.
+mirrors, mirrors_only, push_to and build_floor for every run, one per line, as
+jobs = 16. a variable wins over the file.
 fetchloom settings shows each value and where it came from.
 
 keys are read where each source's own tools keep them: HF_TOKEN and the hugging

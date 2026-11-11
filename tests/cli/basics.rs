@@ -260,13 +260,14 @@ fn the_options_scope_names_are_the_ones_add_and_get_take() -> Result {
             &[
                 &["add"][..],
                 &["remove"],
+                &["drop"],
                 &["sync"],
                 &["lock"],
                 &["build"],
                 &["push"],
                 &["cache", "gc"],
             ][..],
-            "`add`, `remove`, `sync`, `lock`, `build`, `push` and `cache gc` also take ",
+            "`add`, `remove`, `drop`, `sync`, `lock`, `build`, `push` and `cache gc` also take ",
         ),
         (&[&["add"][..], &["get"]], "`add` and `get` also take "),
         (&[&["add"][..]], "`add` takes "),
@@ -386,7 +387,7 @@ fn help_concepts_explains_the_ideas_with_the_analogy() -> Result {
     let output = sandbox.run(&["help", "concepts"])?;
     assert!(output.status.success(), "{}", text(&output.stderr)?);
     let stdout = text(&output.stdout)?;
-    assert!(stdout.lines().count() < 30, "{stdout}");
+    assert!(stdout.lines().count() < 45, "{stdout}");
     for line in ANALOGY {
         assert!(stdout.contains(&format!("\n  {line}\n")), "{line}");
     }
