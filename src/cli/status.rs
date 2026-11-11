@@ -2,7 +2,7 @@
 //! downloads nothing and hashes only files whose size and time cannot vouch for them, so it
 //! answers at once even for large projects. asked to verify, it hashes every placed file.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use serde::Serialize;
@@ -10,7 +10,8 @@ use serde::Serialize;
 use super::Context;
 use super::sync::disk::{Blocker, Entry, Survey};
 use super::sync::{Scope, place};
-use crate::cache::Cache;
+use crate::build::compare;
+use crate::cache::{Cache, Member};
 use crate::digest::{self, Sha256};
 use crate::error::Error;
 use crate::mirror::{Location, Mirrors};
@@ -19,6 +20,7 @@ use crate::plan;
 use crate::project::Project;
 use crate::project::lock::{Lock, Locked};
 use crate::project::manifest::Manifest;
+use crate::project::state::Candidate;
 use crate::recipe;
 use crate::threads::Threads;
 use crate::units;
@@ -37,13 +39,21 @@ pub(super) struct Status {
     missing: Vec<String>,
     /// files fetchloom placed that changed since.
     edited: Vec<String>,
-    /// files where the lock places one, which fetchloom did not place.
+    /// files where the lock places one, which fetchloom did not place, with other bytes than it
+    /// pins there.
     untracked: Vec<String>,
+    /// files where the lock places one, which fetchloom did not place, that already hold the bytes
+    /// it pins there, which `sync` adopts without `--force`.
+    adoptable: Vec<String>,
     /// files fetchloom placed for an older lock, or read-only for a dataset that now asks for
     /// writable copies, which `sync` replaces.
     outdated: Vec<String>,
-    /// files in the data folder that no dataset places.
+    /// files in the data folder that no dataset places, and that fetchloom did not place or that
+    /// changed since, which `sync` keeps.
     extra: Vec<String>,
+    /// files fetchloom placed that no dataset needs now and that nobody changed, which the next
+    /// `sync` removes.
+    unneeded: Vec<String>,
     /// archives this machine has not unpacked yet, so the files they hold are missing.
     not_unpacked: Vec<String>,
     /// recipes whose pinned result the data folder lacks files of that neither the cache nor a
@@ -63,11 +73,14 @@ pub(super) struct Status {
     /// `sync` puts them back, or `sync --verify` for those only hashing finds.
     damaged: Vec<String>,
     /// recipes with a rebuild that differs from data.lock kept, which `fetchloom build --accept`
-    /// pins.
-    candidates: Vec<String>,
+    /// pins, each with where its files that differ are.
+    candidates: Vec<Kept>,
     /// whether every placed file was hashed, so a match is a match of bytes.
     #[serde(skip)]
     verified: bool,
+    /// whether the project has no data.lock, so nothing pins its files yet.
+    #[serde(skip)]
+    lockless: bool,
     /// damaged files that are links to the cache's changed copy, for the reason the terminal
     /// gives.
     #[serde(skip)]
@@ -92,10 +105,34 @@ pub(super) struct Status {
     /// building it reads first.
     #[serde(skip)]
     lacking: BTreeMap<String, Vec<String>>,
-    /// whether the data folder still holds files fetchloom placed of an `unplaced` dataset,
-    /// which `sync` removes.
+    /// the objects of the files in place with the bytes data.lock pins there, which a sync or a
+    /// build takes into the cache from the data folder when it lacks them.
     #[serde(skip)]
-    retiring: bool,
+    holding: HashSet<Sha256>,
+}
+
+/// the rebuild a build kept of a recipe, files that differ from what data.lock pins for the
+/// same key.
+#[derive(Serialize)]
+struct Kept {
+    name: String,
+    /// the tree of its files, `sha256:` and its hash.
+    tree: String,
+    /// each file that differs from data.lock: changed ones, then missing, then extra, each by
+    /// path.
+    files: Vec<Differing>,
+}
+
+/// a file of a kept rebuild that differs from data.lock, with the cache files to compare.
+#[derive(Serialize)]
+struct Differing {
+    path: String,
+    /// `changed`, `missing` from the rebuild, or `extra`, made by the rebuild alone.
+    difference: &'static str,
+    /// the cache file holding the rebuild's bytes, unless it is missing or the cache lost it.
+    file: Option<PathBuf>,
+    /// the cache file holding the bytes data.lock pins, unless it is extra or the cache lacks it.
+    pinned: Option<PathBuf>,
 }
 
 /// `status`, hashing every placed file when `verify` asks, as `status --verify` does.
@@ -109,7 +146,13 @@ pub(super) fn run(context: &Context, verify: bool) -> Result<Status, Error> {
     let output = &context.output;
     list(output, &status);
     if sum_up(output, &status) {
-        if status.needs_sync() {
+        // a sync would pin what the sources serve now, which a clone may not want
+        if status.lockless {
+            output.hint(&format!(
+                "nothing pins the files' bytes yet: {}",
+                super::project::UNPINNED
+            ));
+        } else if status.needs_sync() {
             output.hint(
                 "`fetchloom sync` places missing or updated files and reports any conflicts it keeps",
             );
@@ -135,6 +178,11 @@ pub(super) fn run(context: &Context, verify: bool) -> Result<Status, Error> {
                 names.join(" ")
             )),
         }
+    }
+    if !status.candidates.is_empty() && !output.shows_details() {
+        output.hint(
+            "`fetchloom status -v` lists where the files of each kept rebuild that differ from data.lock are",
+        );
     }
     for found in &status.unreached {
         let (said, help) = place::unreached_said(found);
@@ -216,6 +264,7 @@ fn check(
             .as_ref()
             .map(|(_, text)| digest::sha256(text.as_bytes())),
     };
+    let lockless = read.is_none();
     let lock = read.map(|(lock, _)| lock).unwrap_or_default();
     let (mut unlocked, removed) = out_of_date(&manifest, &lock);
     let building = unbuilt(project, &manifest, &lock)?;
@@ -224,6 +273,7 @@ fn check(
     let mut status = Status {
         project: project.root.clone(),
         verified: verify,
+        lockless,
         unlocked,
         removed,
         building,
@@ -240,14 +290,14 @@ fn check(
     status.candidates = survey
         .state
         .candidates
-        .keys()
-        .filter(|name| {
+        .iter()
+        .filter(|(name, _)| {
             manifest
                 .datasets
                 .get(*name)
                 .is_some_and(|entry| entry.recipe().is_some())
         })
-        .cloned()
+        .map(|(name, candidate)| kept(name, candidate, &lock, &cache))
         .collect();
     // status writes no state, so files hashing found unchanged ask for nothing
     survey.needs_writing = false;
@@ -269,13 +319,6 @@ fn check(
     survey.retarget(&project.root, &planned.targets);
     compare(&mut status, project, &survey, &planned);
     unbuilt_here(&mut status, &manifest, &lock, &planned, &cache, mirrors);
-    status.retiring = status.extra.iter().any(|path| {
-        survey
-            .state
-            .files
-            .get(path)
-            .is_some_and(|placed| status.unplaced.contains(&placed.dataset))
-    });
     status.unreached = plan::unreached(&manifest, &planned.targets);
     let listed: HashSet<&String> = status.damaged.iter().collect();
     status.hashed_only.retain(|path| listed.contains(path));
@@ -283,8 +326,9 @@ fn check(
 }
 
 /// moves to `unbuilt` each recipe whose result sync would leave out: one with a missing or
-/// outdated file whose bytes neither the cache, a folder mirror nor a download of the same sync
-/// gives. a web mirror may hold them, and only a sync asks it, so with one set nothing moves.
+/// outdated file whose bytes neither the cache, another file in place in the data folder, a
+/// folder mirror nor a download of the same sync gives. a web mirror may hold them, and only a
+/// sync asks it, so with one set nothing moves.
 fn unbuilt_here(
     status: &mut Status,
     manifest: &Manifest,
@@ -325,10 +369,11 @@ fn unbuilt_here(
         .filter(|target| {
             target.holder == plan::Holder::Result
                 && !fetched.contains(&target.sha256)
+                && !status.holding.contains(&target.sha256)
                 && cache.find(&target.sha256, Some(target.size)).is_none()
                 && !folders
                     .iter()
-                    .any(|root| mirrored(root, &target.sha256, target.size))
+                    .any(|root| crate::mirror::folder::has(root, &target.sha256, target.size))
         })
         .map(|target| target.dataset.to_owned())
         .collect();
@@ -358,7 +403,7 @@ fn unbuilt_here(
             .filter(|input| {
                 lock.get(input)
                     .filter(|_| manifest.datasets[*input].source().is_some())
-                    .is_some_and(|locked| !held(cache, locked))
+                    .is_some_and(|locked| !held(cache, &status.holding, locked))
             })
             .cloned()
             .collect();
@@ -369,19 +414,54 @@ fn unbuilt_here(
     status.unbuilt = unbuilt;
 }
 
-/// whether the folder mirror at `root` holds the object `sha256` of `size` bytes where a sync
-/// looks for it.
-fn mirrored(root: &std::path::Path, sha256: &Sha256, size: u64) -> bool {
-    let [kind, fan, rest] = crate::mirror::below("objects", sha256);
-    std::fs::metadata(root.join(kind).join(fan).join(rest))
-        .is_ok_and(|found| found.is_file() && found.len() == size)
+/// the kept rebuild `candidate` of the recipe `name`, beside the result `lock` pins for it.
+fn kept(name: &str, candidate: &Candidate, lock: &Lock, cache: &Cache) -> Kept {
+    let pinned = lock
+        .result(name)
+        .map_or(&[][..], |result| result.files.as_slice());
+    let compared = compare::compare(pinned, &candidate.files);
+    let made: HashMap<&str, &Member> = candidate
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), file))
+        .collect();
+    let was: HashMap<&str, &Member> = pinned
+        .iter()
+        .map(|file| (file.path.as_str(), file))
+        .collect();
+    let held = |files: &HashMap<&str, &Member>, path: &str| {
+        files
+            .get(path)
+            .and_then(|file| cache.find(&file.sha256, Some(file.size)))
+    };
+    let files = [
+        ("changed", &compared.changed),
+        ("missing", &compared.missing),
+        ("extra", &compared.extra),
+    ]
+    .into_iter()
+    .flat_map(|(difference, paths)| paths.iter().map(move |path| (difference, path)))
+    .map(|(difference, path)| Differing {
+        path: path.clone(),
+        difference,
+        file: held(&made, path),
+        pinned: held(&was, path),
+    })
+    .collect();
+    Kept {
+        name: name.to_owned(),
+        tree: format!("sha256:{}", candidate.tree),
+        files,
+    }
 }
 
-/// whether the cache holds every file a build reads of the fetched dataset `locked`: each file,
-/// an archive standing for the files it unpacked to.
-fn held(cache: &Cache, locked: &Locked) -> bool {
+/// whether this machine holds every file a build reads of the fetched dataset `locked`: each
+/// file in the cache or in place in the data folder, as `holding` says, an archive standing for
+/// the files the cache records it unpacked to.
+fn held(cache: &Cache, holding: &HashSet<Sha256>, locked: &Locked) -> bool {
     locked.files.iter().all(|file| {
         cache.find(&file.sha256, Some(file.size)).is_some()
+            || (file.unpacks_to.is_none() && holding.contains(&file.sha256))
             || file
                 .unpacks_to
                 .is_some_and(|tree| cache.holds_unpacked(&file.sha256, Some(&tree)))
@@ -428,6 +508,7 @@ fn compare(status: &mut Status, project: &Project, survey: &Survey, planned: &pl
             {
                 if record.sha256 == target.sha256 {
                     if place::fits(target, record, survey) {
+                        status.holding.insert(target.sha256);
                         continue;
                     }
                     if !target.copy {
@@ -439,6 +520,7 @@ fn compare(status: &mut Status, project: &Project, survey: &Survey, planned: &pl
             // sync takes a changed file that holds the locked bytes as placed
             (Some(seen), Some(_)) if place::holds_target(target, seen, &file) => {
                 if !target.copy || place::now_writable(&file) {
+                    status.holding.insert(target.sha256);
                     continue;
                 }
                 &mut status.outdated
@@ -451,6 +533,7 @@ fn compare(status: &mut Status, project: &Project, survey: &Survey, planned: &pl
                 }
                 &mut status.edited
             }
+            (Some(seen), None) if place::holds_target(target, seen, &file) => &mut status.adoptable,
             (Some(_), None) => &mut status.untracked,
         };
         list.push(target.path.clone());
@@ -458,7 +541,11 @@ fn compare(status: &mut Status, project: &Project, survey: &Survey, planned: &pl
     let mut wanted: HashSet<&str> = targets.iter().map(|target| target.path.as_str()).collect();
     // a file in the way is listed as blocking, not also as extra
     wanted.extend(status.blocked.iter().map(|blocker| blocker.path.as_str()));
-    status.extra = extra(survey, &wanted);
+    let going =
+        going.get_or_insert_with(|| place::going(survey, targets, &planned.unknown, &project.root));
+    (status.unneeded, status.extra) = extra(survey, &wanted)
+        .into_iter()
+        .partition(|path| going.contains(path));
 }
 
 /// the files in the data folder that no dataset places, sorted. what an interrupted placement
@@ -497,19 +584,32 @@ fn in_the_way(blocker: &Blocker) -> &'static str {
 }
 
 impl Status {
-    /// each kind of file difference, under the verb that marks it.
-    fn lists(&self) -> [(&'static str, &Vec<String>); 5] {
+    /// each kind of file difference, under the verb that marks it, with what follows each path
+    /// of it, if anything.
+    fn lists(&self) -> [(&'static str, &Vec<String>, Option<&'static str>); 7] {
         [
-            ("Missing", &self.missing),
-            ("Edited", &self.edited),
-            ("Untracked", &self.untracked),
-            ("Outdated", &self.outdated),
-            ("Extra", &self.extra),
+            ("Missing", &self.missing, None),
+            ("Edited", &self.edited, None),
+            ("Untracked", &self.untracked, None),
+            (
+                "Untracked",
+                &self.adoptable,
+                Some("it holds the pinned bytes, so `fetchloom sync` adopts it"),
+            ),
+            ("Outdated", &self.outdated, None),
+            ("Extra", &self.extra, None),
+            (
+                "Extra",
+                &self.unneeded,
+                Some(
+                    "fetchloom placed it and no dataset needs it now, so `fetchloom sync` removes it",
+                ),
+            ),
         ]
     }
 
     fn needs_sync(&self) -> bool {
-        self.retiring
+        !self.unneeded.is_empty()
             || !self.removed.is_empty()
             || self
                 .unlocked
@@ -519,6 +619,7 @@ impl Status {
             || !self.not_unpacked.is_empty()
             || !self.outdated.is_empty()
             || !self.untracked.is_empty()
+            || !self.adoptable.is_empty()
             || self
                 .damaged
                 .iter()
@@ -535,11 +636,13 @@ fn list(output: &Output, status: &Status) {
             &format!("{name} · place = false in data.toml"),
         );
     }
+    let unpinned = if status.lockless {
+        "data.lock does not exist"
+    } else {
+        "data.toml changed since data.lock was written"
+    };
     for name in &status.unlocked {
-        let reason = status.building.get(name).map_or(
-            "data.toml changed since data.lock was written",
-            String::as_str,
-        );
+        let reason = status.building.get(name).map_or(unpinned, String::as_str);
         output.mark("Unlocked", &format!("{name} · {reason}"));
     }
     for name in &status.removed {
@@ -548,15 +651,14 @@ fn list(output: &Output, status: &Status) {
             &format!("{name} from data.toml; `fetchloom sync` updates data.lock"),
         );
     }
-    for name in &status.candidates {
-        output.mark(
-            "Kept",
-            &format!("{name} · a rebuild that differs from data.lock; `fetchloom build --accept {name}` pins it"),
-        );
+    for kept in &status.candidates {
+        tell_kept(output, kept);
     }
-    for (verb, paths) in status.lists() {
+    for (verb, paths, said) in status.lists() {
         for path in paths.iter().take(SHOWN) {
-            if status.shared.contains(path) {
+            if let Some(said) = said {
+                output.mark(verb, &format!("{path} · {said}"));
+            } else if status.shared.contains(path) {
                 output.mark(
                     verb,
                     &format!("{path} · changed through a hardlink other projects may share"),
@@ -618,6 +720,31 @@ fn list(output: &Output, status: &Status) {
     }
 }
 
+/// the line of a kept rebuild, and with `-v` each of its files that differs from data.lock with
+/// the cache file that holds the rebuild's bytes.
+fn tell_kept(output: &Output, kept: &Kept) {
+    let name = &kept.name;
+    output.mark(
+        "Kept",
+        &format!("{name} · a rebuild that differs from data.lock; `fetchloom build --accept {name}` pins it"),
+    );
+    for file in kept.files.iter().take(SHOWN) {
+        let how = match file.difference {
+            "extra" => "new",
+            how => how,
+        };
+        let path = &file.path;
+        output.detail(&match (&file.file, file.difference) {
+            (Some(found), _) => format!("{how} {path}: {}", found.display()),
+            (None, "missing") => format!("{how} {path}"),
+            (None, _) => format!("{how} {path}, which the cache no longer holds"),
+        });
+    }
+    if kept.files.len() > SHOWN {
+        output.detail(&format!("and {} more", kept.files.len() - SHOWN));
+    }
+}
+
 /// the closing line, and whether anything differs.
 fn sum_up(output: &Output, status: &Status) -> bool {
     let differences = status.removed.len()
@@ -629,7 +756,7 @@ fn sum_up(output: &Output, status: &Status) -> bool {
         + status
             .lists()
             .iter()
-            .map(|(_, paths)| paths.len())
+            .map(|(_, paths, _)| paths.len())
             .sum::<usize>();
     if differences == 0 {
         output.done(
@@ -674,7 +801,7 @@ mod tests {
         let clean = Status::default();
         assert!(!clean.needs_sync());
         assert!(!sum_up(&output, &clean));
-        for category in 0..8 {
+        for category in 0..10 {
             let mut status = Status::default();
             let paths = match category {
                 0 => &mut status.removed,
@@ -683,11 +810,13 @@ mod tests {
                 3 => &mut status.not_unpacked,
                 4 => &mut status.outdated,
                 5 => &mut status.untracked,
-                6 => &mut status.edited,
+                6 => &mut status.adoptable,
+                7 => &mut status.unneeded,
+                8 => &mut status.edited,
                 _ => &mut status.extra,
             };
             paths.push("data/set/file.csv".to_owned());
-            assert_eq!(status.needs_sync(), category < 6, "category {category}");
+            assert_eq!(status.needs_sync(), category < 8, "category {category}");
             assert!(sum_up(&output, &status), "category {category}");
         }
         let mut damaged = Status::default();

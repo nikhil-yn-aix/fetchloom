@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 
 use serde_json::Value;
 
@@ -320,7 +319,7 @@ fn a_dry_run_shows_commands_and_runs_nothing() -> Result {
         "  Would run clean · not built yet\n",
         "            python3 clean.py <build>/in/iris <build>/out\n",
         "            reads iris and clean.py; writes data/clean\n",
-        "  Would run tidy · not built yet; clean is not built yet\n",
+        "    May run tidy · not built yet; clean is not built yet\n",
         "            python3 tidy.py <build>/in/clean --out=<build>/out\n",
         "            reads clean, with SEED=1; writes data/tidy\n",
         "         Ok dry run, nothing was run or changed\n",
@@ -357,6 +356,10 @@ fn a_dry_run_shows_commands_and_runs_nothing() -> Result {
         "{clean}"
     );
     let tidy = &steps[1];
+    assert_eq!(
+        tidy["action"], "may_run",
+        "what clean makes is known once it ran"
+    );
     assert_eq!(tidy["key"], Value::Null, "its input is not pinned yet");
     assert_eq!(tidy["env"], serde_json::json!({"SEED": "1"}));
     assert_eq!(fs::read(sandbox.work().join("data.lock"))?, lock);
@@ -364,14 +367,17 @@ fn a_dry_run_shows_commands_and_runs_nothing() -> Result {
     Ok(())
 }
 
-/// a step data.lock pins as built now does not run again, until something it is made from
-/// moves.
+/// a step data.lock pins as built now, whose result the cache holds, does not run again, until
+/// something it is made from moves.
 #[test]
 fn a_dry_run_tells_up_to_date_steps_from_changed_ones() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
     with_recipe(&sandbox, &server)?;
     pin_clean(&sandbox, CODE, &[])?;
+    let result = object(&sandbox, b"done");
+    fs::create_dir_all(result.parent().ok_or("no folder")?)?;
+    fs::write(&result, b"done")?;
     let output = sandbox.run(&["--json", "build", "--dry-run", "clean"])?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
     let document = json(&output)?;
@@ -466,46 +472,12 @@ fn no_other_command_runs_a_step() -> Result {
     Ok(())
 }
 
-/// the step program of these tests, built from `examples/recipe_step.rs` beside fetchloom: `cargo
-/// test` builds it, and a run of the cli tests alone builds it here once.
-fn step_program() -> Result<PathBuf> {
-    static BUILT: OnceLock<std::result::Result<PathBuf, String>> = OnceLock::new();
-    let built = BUILT.get_or_init(|| {
-        let fetchloom = Path::new(env!("CARGO_BIN_EXE_fetchloom"));
-        let program = fetchloom
-            .with_file_name("examples")
-            .join(format!("recipe_step{}", std::env::consts::EXE_SUFFIX));
-        if let Some(cargo) = std::env::var_os("CARGO") {
-            let mut build = Command::new(cargo);
-            build
-                .args(["build", "--locked", "--quiet", "--example", "recipe_step"])
-                .current_dir(env!("CARGO_MANIFEST_DIR"));
-            if fetchloom.parent().and_then(Path::file_name) == Some("release".as_ref()) {
-                build.arg("--release");
-            }
-            let output = build.output().map_err(|err| err.to_string())?;
-            if !output.status.success() {
-                return Err(String::from_utf8_lossy(&output.stderr).into_owned());
-            }
-        }
-        if program.is_file() {
-            Ok(program)
-        } else {
-            Err(format!(
-                "{} is missing: run `cargo build --example recipe_step`",
-                program.display()
-            ))
-        }
-    });
-    built.clone().map_err(Into::into)
-}
-
 /// `fetchloom` with `args` in `folder`, with the step program on PATH as `recipe-step`.
 pub(crate) fn building_in(sandbox: &Sandbox, folder: &Path, args: &[&str]) -> Result<Command> {
     let bin = sandbox.folder("bin")?;
     let program = bin.join(format!("recipe-step{}", std::env::consts::EXE_SUFFIX));
     if !program.is_file() {
-        fs::copy(step_program()?, &program)?;
+        fs::copy(crate::support::recipe_step()?, &program)?;
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     let paths = std::iter::once(bin).chain(std::env::split_paths(&path));
@@ -694,8 +666,14 @@ fn object(sandbox: &Sandbox, bytes: &[u8]) -> PathBuf {
         .join(&hex[2..])
 }
 
-/// a result data.lock pins for the key building it now would make, whose files the cache lost,
-/// comes from a mirror rather than from running its step again.
+/// where sync places `file` of `dataset` in the work folder's data folder, which a run takes a
+/// file's bytes from when the cache lacks them.
+fn placed(sandbox: &Sandbox, dataset: &str, file: &str) -> PathBuf {
+    sandbox.work().join("data").join(dataset).join(file)
+}
+
+/// a result data.lock pins for the key building it now would make, whose files the cache and
+/// the data folder lost, comes from a mirror rather than from running its step again.
 #[test]
 fn a_pinned_result_the_cache_lacks_comes_from_a_mirror() -> Result {
     let sandbox = Sandbox::new()?;
@@ -705,6 +683,7 @@ fn a_pinned_result_the_cache_lacks_comes_from_a_mirror() -> Result {
     let mirror = sandbox.folder("mirror")?;
     mirror_holding(&mirror, &[b"made"])?;
     crate::support::delete(&object(&sandbox, b"made"))?;
+    crate::support::delete(&placed(&sandbox, "clean", "clean.csv"))?;
     let lock = fs::read(sandbox.work().join("data.lock"))?;
     let output = building_in(&sandbox, &sandbox.work(), &["--json", "build"])?
         .env("FETCHLOOM_MIRRORS", &mirror)
@@ -719,9 +698,177 @@ fn a_pinned_result_the_cache_lacks_comes_from_a_mirror() -> Result {
     Ok(())
 }
 
-/// a step a build runs again for a pin whose files the cache lost, which makes the same files,
-/// leaves data.lock as it is, and the build says the result matches it rather than that it
-/// pinned it.
+/// each step's action in the `--json` of a dry run, then in that of the build after it, as
+/// `<name> <action>`, with `mirror` set as a mirror for both.
+fn foreseen_then_done(
+    sandbox: &Sandbox,
+    mirror: Option<&Path>,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let actions = |args: &[&str]| -> Result<Vec<String>> {
+        let mut command = building_in(sandbox, &sandbox.work(), args)?;
+        if let Some(mirror) = mirror {
+            command.env("FETCHLOOM_MIRRORS", mirror);
+        }
+        let output = command.output()?;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            text(&output.stdout)?
+        );
+        Ok(json(&output)?["result"]["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|step| format!("{} {}", step["name"], step["action"]).replace('"', ""))
+            .collect())
+    };
+    Ok((
+        actions(&["--json", "build", "--dry-run"])?,
+        actions(&["--json", "build"])?,
+    ))
+}
+
+/// a project whose `clean` writes the file `made` and whose `tidy` copies it, built, and a folder
+/// mirror that holds `made`.
+fn made_and_mirrored(sandbox: &Sandbox, server: &Server) -> Result<PathBuf> {
+    let tidy = "\n[datasets.tidy]\nfrom = [\"clean\"]\nrun = [\"recipe-step\", \"copy\", \"{clean}\", \"{out}\"]\n";
+    with(
+        sandbox,
+        server,
+        &format!("{}{tidy}", recipe(&["write", "clean.csv", "made"])),
+    )?;
+    assert_eq!(build(sandbox, &["build"])?.status.code(), Some(0));
+    let mirror = sandbox.folder("mirror")?;
+    mirror_holding(&mirror, &[b"made"])?;
+    Ok(mirror)
+}
+
+/// takes `made`, the one file of both results of [`made_and_mirrored`], out of the cache, and
+/// with `placed_too` out of the data folder, which holds it for each.
+fn lose_made(sandbox: &Sandbox, placed_too: bool) -> Result {
+    crate::support::delete(&object(sandbox, b"made"))?;
+    if placed_too {
+        for dataset in ["clean", "tidy"] {
+            crate::support::delete(&placed(sandbox, dataset, "clean.csv"))?;
+        }
+    }
+    Ok(())
+}
+
+/// a dry run takes each step as the build after it does: a pinned result the cache lacks comes
+/// from the data folder or a mirror that holds it, or its step runs, a result built before from
+/// the same inputs is reused, and a step that reads what a changed step makes may run. its action
+/// is the one the build then reports, as in a fresh clone, where every pinned result is missing.
+#[test]
+fn a_dry_run_says_what_the_build_then_does() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let mirror = made_and_mirrored(&sandbox, &server)?;
+    let manifest = sandbox.work().join("data.toml");
+    let written = fs::read_to_string(&manifest)?;
+    let (made, other) = ("made", "other");
+    for (case, lost, mirrored, writes, foreseen, done) in [
+        (
+            "the cache and the data folder lost both results",
+            Some(true),
+            false,
+            made,
+            "clean would_run, tidy up_to_date",
+            "clean ran, tidy up_to_date",
+        ),
+        (
+            "the data folder holds what the cache lost",
+            Some(false),
+            false,
+            made,
+            "clean would_fetch, tidy up_to_date",
+            "clean fetched, tidy up_to_date",
+        ),
+        (
+            "a mirror holds what the cache and the data folder lost",
+            Some(true),
+            true,
+            made,
+            "clean would_fetch, tidy up_to_date",
+            "clean fetched, tidy up_to_date",
+        ),
+        (
+            "the cache holds both results",
+            None,
+            false,
+            made,
+            "clean up_to_date, tidy up_to_date",
+            "clean up_to_date, tidy up_to_date",
+        ),
+        (
+            "clean's run changed",
+            None,
+            false,
+            other,
+            "clean would_run, tidy may_run",
+            "clean ran, tidy ran",
+        ),
+        (
+            "clean's run changed back",
+            None,
+            false,
+            made,
+            "clean would_reuse, tidy would_reuse",
+            "clean reused, tidy reused",
+        ),
+    ] {
+        fs::write(
+            &manifest,
+            written.replace("\"made\"", &format!("\"{writes}\"")),
+        )?;
+        if let Some(placed_too) = lost {
+            lose_made(&sandbox, placed_too)?;
+        }
+        let (said, did) = foreseen_then_done(&sandbox, mirrored.then_some(mirror.as_path()))?;
+        assert_eq!(
+            (said.join(", "), did.join(", ")),
+            (foreseen.into(), done.into()),
+            "{case}"
+        );
+    }
+    Ok(())
+}
+
+/// a dry run shows the command of a step whose pinned result is nowhere, and says where a result
+/// a mirror holds would come from, with no command, since nothing runs.
+#[test]
+fn a_dry_run_shows_what_runs_and_where_a_result_comes_from() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let mirror = made_and_mirrored(&sandbox, &server)?;
+    lose_made(&sandbox, true)?;
+    let told = text(&build(&sandbox, &["build", "--dry-run"])?.stderr)?;
+    for line in [
+        "  Would run clean · its pinned result is not on this machine or a mirror\n",
+        "            recipe-step write clean.csv made <build>/in/iris <build>/out\n",
+        " Up to date tidy\n",
+    ] {
+        assert!(told.contains(line), "{line:?} in\n{told}");
+    }
+    let told = text(
+        &building_in(&sandbox, &sandbox.work(), &["build", "--dry-run"])?
+            .env("FETCHLOOM_MIRRORS", &mirror)
+            .output()?
+            .stderr,
+    )?;
+    let fetch = format!(
+        "Would fetch clean · 1 file, 4 B as data.lock pins it, from {}\n",
+        mirror.display()
+    );
+    assert!(told.contains(&fetch), "{fetch:?} in\n{told}");
+    assert!(!told.contains("recipe-step write"), "{told}");
+    Ok(())
+}
+
+/// a step a build runs again for a pin whose files the cache and the data folder lost, which
+/// makes the same files, leaves data.lock as it is, and the build says the result matches it
+/// rather than that it pinned it.
 #[test]
 fn a_rebuild_that_makes_the_pinned_files_says_it_matches() -> Result {
     let sandbox = Sandbox::new()?;
@@ -729,6 +876,7 @@ fn a_rebuild_that_makes_the_pinned_files_says_it_matches() -> Result {
     with(&sandbox, &server, &recipe(&["write", "clean.csv", "made"]))?;
     assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
     crate::support::delete(&object(&sandbox, b"made"))?;
+    crate::support::delete(&placed(&sandbox, "clean", "clean.csv"))?;
     let lock = fs::read(sandbox.work().join("data.lock"))?;
     let output = build(&sandbox, &["build"])?;
     let told = text(&output.stderr)?;
@@ -740,6 +888,39 @@ fn a_rebuild_that_makes_the_pinned_files_says_it_matches() -> Result {
         "{told}"
     );
     assert!(!told.contains("pinned"), "{told}");
+    Ok(())
+}
+
+/// a step reads the bytes data.lock pins, never an edit in the data folder: a build that keeps an
+/// edit of a dataset a recipe reads says that the step reads the pinned bytes, naming the file
+/// and how to build from the fix, and never offers `sync --force`, which would undo the fix.
+#[test]
+fn a_build_says_its_steps_read_the_pins_not_an_edit() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, COPY)?;
+    let manifest = sandbox.work().join("data.toml");
+    let written = fs::read_to_string(&manifest)?;
+    fs::write(
+        &manifest,
+        written.replace("[datasets.iris]\n", "[datasets.iris]\ncopy = true\n"),
+    )?;
+    assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
+    let edited = sandbox.work().join("data").join("iris").join("iris.csv");
+    crate::support::edit(&edited, b"sepal_length,species\n5.2,setosa\n")?;
+    let output = build(&sandbox, &["build"])?;
+    let told = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{told}");
+    assert!(
+        told.contains(
+            "warning: data/iris/iris.csv has changed, so it stays, but clean reads the bytes data.lock pins for iris, not this edit\n  help: to build from the fix, make it in a step of clean, or copy the file out of data/ and add it as a dataset of its own with `fetchloom add <copy> --as <name>` for clean to read\n"
+        ),
+        "{told}"
+    );
+    assert!(!told.contains("--force"), "{told}");
+    assert_eq!(fs::read(&edited)?, b"sepal_length,species\n5.2,setosa\n");
+    let made = sandbox.work().join("data").join("clean").join("iris.csv");
+    assert_eq!(fs::read(made)?, IRIS);
     Ok(())
 }
 
@@ -921,8 +1102,8 @@ fn a_members_table_keeps_a_file_from_the_step() -> Result {
     Ok(())
 }
 
-/// a build on a machine whose cache lacks an imported input says how to import it there, since
-/// no link fetches it and the copy in the data folder is no input.
+/// a build on a machine whose cache lacks an imported input, and whose data folder lacks it
+/// too, says how to bring it there, since no link fetches it.
 #[test]
 fn an_import_the_cache_lacks_names_the_add_that_brings_it() -> Result {
     let sandbox = Sandbox::new()?;
@@ -938,6 +1119,7 @@ fn an_import_the_cache_lacks_names_the_add_that_brings_it() -> Result {
             "{plain}\n[datasets.clean]\nfrom = [\"set\"]\nrun = [\"recipe-step\", \"copy\", \"{{set}}\", \"{{out}}\"]\n"
         ),
     )?;
+    crate::support::delete(&sandbox.work().join("data").join("set").join("labels.csv"))?;
     let elsewhere = sandbox.folder("another cache")?;
     let output = building_in(&sandbox, &sandbox.work(), &["--json", "build"])?
         .env("FETCHLOOM_CACHE", &elsewhere)
@@ -952,7 +1134,7 @@ fn an_import_the_cache_lacks_names_the_add_that_brings_it() -> Result {
     );
     assert_eq!(
         help,
-        "run `fetchloom add <folder> --as set` where they are: a build takes its inputs from the cache, never from data/set"
+        "copy them to data/set and build again, or run `fetchloom add <folder> --as set` where they are"
     );
     assert_eq!(runs(&sandbox.work())?, 0);
     Ok(())
@@ -1394,7 +1576,9 @@ exit 0
 fn a_step_calling_fetchloom_on_its_project_fails_fast() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    let fetchloom = env!("CARGO_BIN_EXE_fetchloom").replace('\\', "\\\\");
+    let fetchloom = crate::support::executable()
+        .to_string_lossy()
+        .replace('\\', "\\\\");
     with(&sandbox, &server, &recipe(&["call", &fetchloom]))?;
     let output = build(&sandbox, &["--json", "build"])?;
     assert_eq!(output.status.code(), Some(60), "{}", text(&output.stdout)?);
@@ -1428,6 +1612,8 @@ fn a_rebuild_with_other_files_keeps_the_pin_and_the_rebuild() -> Result {
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
     with(&sandbox, &server, &recipe(&["random"]))?;
     assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
+    // a machine whose cache never held the result, nor its data folder
+    crate::support::delete(&placed(&sandbox, "clean", "random.bin"))?;
     let lock = fs::read(sandbox.work().join("data.lock"))?;
     let data = files(&sandbox.work().join("data"))?;
     let elsewhere = sandbox.folder("another cache")?;
@@ -1442,7 +1628,7 @@ fn a_rebuild_with_other_files_keeps_the_pin_and_the_rebuild() -> Result {
     assert_eq!(fs::read(sandbox.work().join("data.lock"))?, lock);
     assert_eq!(files(&sandbox.work().join("data"))?, data);
     let status = json(&there(&["--json", "status"])?)?;
-    assert_eq!(status["result"]["candidates"], serde_json::json!(["clean"]));
+    assert_eq!(kept_names(&status), ["clean"]);
     let told = text(&there(&["status"])?.stderr)?;
     assert!(
         told.contains("       Kept clean · a rebuild that differs from data.lock; `fetchloom build --accept clean` pins it\n"),
@@ -1470,6 +1656,16 @@ fn a_rebuild_with_other_files_keeps_the_pin_and_the_rebuild() -> Result {
     Ok(())
 }
 
+/// the recipes with a kept rebuild in the `--json` document of a status.
+fn kept_names(status: &Value) -> Vec<&str> {
+    status["result"]["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|kept| kept["name"].as_str())
+        .collect()
+}
+
 /// a project whose `clean` writes random bytes, built once, then checked, which keeps a rebuild
 /// that differs from data.lock.
 fn kept_rebuild(sandbox: &Sandbox, server: &Server, recipe: &str) -> Result {
@@ -1477,6 +1673,49 @@ fn kept_rebuild(sandbox: &Sandbox, server: &Server, recipe: &str) -> Result {
     assert_eq!(build(sandbox, &["build"])?.status.code(), Some(0));
     let output = build(sandbox, &["build", "--check"])?;
     assert_eq!(output.status.code(), Some(60), "{}", text(&output.stderr)?);
+    Ok(())
+}
+
+/// `status -v` names each file of a kept rebuild that differs from data.lock with the cache file
+/// that holds the rebuild's bytes, and `--json` gives the same with the file data.lock pins, so a
+/// person can compare them before `--accept`, which pins those very bytes.
+#[test]
+fn status_names_where_the_files_of_a_kept_rebuild_are() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    kept_rebuild(&sandbox, &server, &recipe(&["random"]))?;
+    let placed = sandbox.work().join("data").join("clean").join("random.bin");
+    let document = json(&sandbox.run(&["--json", "status"])?)?;
+    let kept = &document["result"]["candidates"][0];
+    assert_eq!(kept["name"], "clean");
+    let files = kept["files"].as_array().ok_or("no files")?;
+    assert_eq!(files.len(), 1, "{kept}");
+    assert_eq!(
+        (&files[0]["path"], &files[0]["difference"]),
+        (&Value::from("random.bin"), &Value::from("changed"))
+    );
+    let rebuilt = PathBuf::from(files[0]["file"].as_str().ok_or("no file")?);
+    let pinned = PathBuf::from(files[0]["pinned"].as_str().ok_or("no pinned file")?);
+    assert!(
+        rebuilt.starts_with(sandbox.cache()),
+        "{}",
+        rebuilt.display()
+    );
+    assert_eq!(fs::read(&pinned)?, fs::read(&placed)?);
+    assert_ne!(fs::read(&rebuilt)?, fs::read(&placed)?);
+    let told = text(&sandbox.run(&["-v", "status"])?.stderr)?;
+    let line = format!("            changed random.bin: {}\n", rebuilt.display());
+    assert!(told.contains(&line), "{line:?} in\n{told}");
+    let told = text(&sandbox.run(&["status"])?.stderr)?;
+    assert!(
+        told.contains("  hint: `fetchloom status -v` lists where the files of each kept rebuild that differ from data.lock are\n"),
+        "{told}"
+    );
+    assert_eq!(
+        build(&sandbox, &["build", "--accept"])?.status.code(),
+        Some(0)
+    );
+    assert_eq!(fs::read(&placed)?, fs::read(&rebuilt)?);
     Ok(())
 }
 
@@ -1547,7 +1786,7 @@ fn check_keeps_a_differing_rebuild_and_accept_pins_it() -> Result {
             .is_some_and(|tree| tree.starts_with("sha256:"))
     );
     let status = json(&sandbox.run(&["--json", "status"])?)?;
-    assert_eq!(status["result"]["candidates"], serde_json::json!(["clean"]));
+    assert_eq!(kept_names(&status), ["clean"]);
     let placed = sandbox.work().join("data/clean/random.bin");
     let before = fs::read(&placed)?;
     let output = build(&sandbox, &["--json", "build", "--accept", "clean"])?;
@@ -1629,16 +1868,13 @@ fn checks_report_every_step() -> Result {
         "{help}"
     );
     let status = json(&sandbox.run(&["--json", "status"])?)?;
-    assert_eq!(
-        status["result"]["candidates"],
-        serde_json::json!(["clean", "noise"])
-    );
+    assert_eq!(kept_names(&status), ["clean", "noise"]);
     Ok(())
 }
 
 /// a check runs a step from the result data.lock pins for each recipe it reads, never from a
-/// rebuild: where that result is in no cache or mirror, as on a fresh machine after the check of
-/// the recipe made other files, the step is skipped, and the error says so.
+/// rebuild: where that result is in no cache, data folder or mirror, as on a fresh machine after
+/// the check of the recipe made other files, the step is skipped, and the error says so.
 #[test]
 fn a_check_skips_a_step_whose_pinned_input_is_nowhere() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1646,6 +1882,10 @@ fn a_check_skips_a_step_whose_pinned_input_is_nowhere() -> Result {
     let tidy = "\n[datasets.tidy]\nfrom = [\"clean\"]\nrun = [\"recipe-step\", \"copy\", \"{clean}\", \"{out}\"]\n";
     with(&sandbox, &server, &format!("{}{tidy}", recipe(&["random"])))?;
     assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
+    // tidy copies clean, so the data folder holds clean's result twice
+    for dataset in ["clean", "tidy"] {
+        crate::support::delete(&placed(&sandbox, dataset, "random.bin"))?;
+    }
     let elsewhere = sandbox.folder("another cache")?;
     let output = building_in(&sandbox, &sandbox.work(), &["--json", "build", "--check"])?
         .env("FETCHLOOM_CACHE", &elsewhere)
@@ -1770,6 +2010,8 @@ fn prepare_fetches_inputs_so_an_offline_build_makes_no_requests() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
     with(&sandbox, &server, COPY)?;
+    // a machine whose cache never held iris, nor its data folder
+    crate::support::delete(&placed(&sandbox, "iris", "iris.csv"))?;
     let elsewhere = sandbox.folder("another cache")?;
     let there = |args: &[&str]| -> Result<std::process::Output> {
         Ok(building_in(&sandbox, &sandbox.work(), args)?
@@ -1809,6 +2051,8 @@ fn prepare_check_fetches_what_a_check_reads() -> Result {
     with(&sandbox, &server, &recipe(&["write", "clean.csv", "made"]))?;
     assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
     crate::support::delete(&object(&sandbox, IRIS))?;
+    // an edit sync keeps, so placing needs no bytes of iris and the data folder gives none
+    crate::support::edit(&placed(&sandbox, "iris", "iris.csv"), b"edited by hand\n")?;
     let prepared = build(&sandbox, &["--json", "build", "--prepare"])?;
     assert_eq!(
         prepared.status.code(),

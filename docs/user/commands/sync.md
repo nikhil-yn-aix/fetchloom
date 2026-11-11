@@ -32,7 +32,7 @@ name datasets, by their names in data.toml, to sync only those, as [named datase
 
 1. find the project and read its manifest and lock.
 2. fail if `--locked` finds a missing or stale lock; otherwise update it, retaining unchanged entries. a dataset pinned for the first time gets a `Pinned` line of its own, with what it resolved to, its title, file count and size, so an entry whose id has a typo and pins an unrelated record stands out.
-3. reuse unchanged local files and cached objects, copy what the cache lacks from the [mirrors](../mirrors.md) you named, and download the rest when online. in [mirror-only mode](../mirrors.md#mirror-only-mode) a file no mirror holds fails the run before any download. a file fetchloom did not place that already holds the pinned bytes is adopted, as [already in place](#already-in-place) describes.
+3. reuse unchanged local files and cached objects, copy what the cache lacks from another file in the data folder that holds its pinned bytes, as [already in place](#already-in-place) describes, then from the [mirrors](../mirrors.md) you named, and download the rest when online. in [mirror-only mode](../mirrors.md#mirror-only-mode) a file no mirror holds fails the run before any download. a file fetchloom did not place that already holds the pinned bytes is adopted, as [already in place](#already-in-place) describes.
 4. check downloads against locked sizes and hashes, then place files and remove unchanged managed files no longer needed.
 5. save project state and register the project with the cache.
 6. in a git repository, add the data folder to `.gitignore` if needed, as `add` does, so a repository started after the first `add` stops listing `data/`.
@@ -46,10 +46,10 @@ if a locked 32-byte file is replaced upstream by a 15-byte file, stderr reports:
 ```text
 error: iris/iris.csv is not the file data.lock records
   expected 32 bytes, got 15
-  help: if the new version is intended, run `fetchloom lock --upgrade iris`
+  help: to keep the pinned bytes, someone who has them runs `fetchloom push --to <folder>`, then you run `fetchloom sync --mirror <folder>`. if the new bytes are intended, run `fetchloom lock --upgrade iris`
 ```
 
-follow the upgrade hint only when you intend to change the input. [recovery](../concepts.md#recovery) covers expired download URLs and interrupted transfers.
+a [folder mirror](../mirrors.md) that holds the pinned bytes gives them back; follow the upgrade only when you intend to change the input, since it pins what the source serves now. with `--json` the error's `fix` is null. [recovery](../concepts.md#recovery) covers expired download URLs and interrupted transfers.
 
 ## named datasets
 
@@ -78,7 +78,17 @@ a file someone put at a pinned path before fetchloom placed it, such as one down
     Adopted data/iris · 1 file already held the pinned bytes, so it is now linked to the cache
 ```
 
-a file in a dataset with `copy = true`, a file with another name, and a file whose bytes the cache does not hold stay as they are, and the line says so: `so it stays as it is`. `remove` later deletes an adopted file as it deletes the files sync placed, and warns that it was already there. a dry run lists adoptions under `Would adopt`, and a file whose hash only its download can tell under `Would check`.
+datasets that share a folder share its line, so three datasets with `path = "raw"` whose files were already in `data/raw` give one line, `Adopted data/raw · 3 files already held the pinned bytes, so they are now linked to the cache`. `status` lists such files before the sync as untracked files that hold the pinned bytes, which sync adopts. a file in a dataset with `copy = true`, a file with another name, and a file whose bytes the cache does not hold stay as they are, and the line says so: `so it stays as it is`. `remove` later deletes an adopted file as it deletes the files sync placed, and warns that it was already there. a dry run lists adoptions under `Would adopt`, and a file whose hash only its download can tell under `Would check`.
+
+a file sync must place whose bytes the cache lacks comes from another file that holds them in place, kept or adopted, at a path data.lock places them at too, as when two datasets hold one file, or a recipe copies one, in a project [moved to another machine](cache.md#moving-a-project-to-another-machine). the cache gets a clone or a copy of that file, never a link, and keeps it only when it hashes to the pin, so nothing is downloaded and a recipe's result needs no build. stderr from a real run in such a project, after `data/squares/table.csv` was deleted:
+
+```text
+     Copied 1 file · 21 B from data into the cache
+     Placed data/squares · 1 file linked to the cache
+warning: put back data/squares/table.csv, which was deleted or moved, since data.lock pins it
+  help: to leave a file out for good, run `fetchloom drop data/squares/table.csv`; keep files of your own in a folder outside data/
+     Synced 2 datasets into data
+```
 
 ## folders left behind
 
@@ -132,7 +142,7 @@ if cache registration fails, sync still succeeds with a warning that gc may not 
 
 ## recipe results
 
-sync places a [recipe](../recipes.md)'s pinned result from the cache or a [mirror](../mirrors.md) like any dataset, and never runs its step. on a machine where neither holds it, as in a fresh clone, a sync of every dataset places the rest and leaves the result out with a warning naming the build that makes it, and so does any other command that syncs every dataset, such as `add`. what an older pin of the result placed retires as any file no dataset needs does, so no script reads a result data.lock no longer pins. JSON lists the recipes in `result.placement.unbuilt`, and the next sync looks again. stderr in a fresh clone, from a run on this machine:
+sync places a [recipe](../recipes.md)'s pinned result from the cache, another file in the data folder or a [mirror](../mirrors.md) like any dataset, and never runs its step. on a machine where none holds it, as in a fresh clone, a sync of every dataset places the rest and leaves the result out with a warning naming the build that makes it, and so does any other command that syncs every dataset, such as `add`. what an older pin of the result placed retires as any file no dataset needs does, so no script reads a result data.lock no longer pins. JSON lists the recipes in `result.placement.unbuilt`, and the next sync looks again. stderr in a fresh clone, from a run on this machine:
 
 ```text
 warning: clean's pinned result is not on this machine or a mirror, so it is left out
@@ -156,7 +166,7 @@ a recipe that changed since its build, as when its code, `run`, `env` or a datas
 
 ```text
 warning: clean changed since it was built: clean.py changed
-  help: data.lock still pins the result built before; `fetchloom build clean` builds it again
+  help: data.lock still pins the result built before; run `fetchloom build clean`, then commit data.lock and data.lock.d
          Ok all pinned files are in place by size and time, nothing to do
 ```
 
@@ -179,7 +189,7 @@ Would place data/cows · 1 file
          Ok dry run, nothing was changed
 ```
 
-each file it would download is listed with its size, or `size unknown` when only the download tells. a file whose hash only a download can learn counts as one to place; when a file already stands where it goes, it is listed under `Would check` instead, with no warning, since only the download tells whether it holds the pinned bytes. an archive this machine has not unpacked is listed with `Would open`, and its members are not counted, since only unpacking lists them. with `--force`, files it would overwrite are listed under `Would renew`; without it, they are named in warnings, as a real sync names them. files no dataset needs any more are counted under `Would remove`, and those of a dataset now set to `place = false` under `Would retire`. `-v` names each file.
+each file it would download is listed with its size, or `size unknown` when only the download tells. a file whose bytes the cache lacks and another file in the data folder holds, one sync keeps as the state records it or adopts once hashed, as [already in place](#already-in-place) describes, counts as one to place and is no download, though the dry run copies nothing. a file whose hash only a download can learn counts as one to place; when a file already stands where it goes, it is listed under `Would check` instead, with no warning, since only the download tells whether it holds the pinned bytes. an archive this machine has not unpacked is listed with `Would open`, and its members are not counted, since only unpacking lists them. with `--force`, files it would overwrite are listed under `Would renew`; without it, they are named in warnings, as a real sync names them. files no dataset needs any more are counted under `Would remove`, and those of a dataset now set to `place = false` under `Would retire`. `-v` names each file.
 
 `--locked` still checks the lock first. a project still as a complete sync left it has nothing to do, as a real sync finds, even when the cache was emptied since. offline, a dry run that would need a download fails as the sync would, with exit 20. this includes an edited hardlink whose shared cache object must be downloaded again, even if its read-only flag was restored. the dry run checks those bytes without writing a cache change mark. a dry run takes no project hold, so a sync running at the same time can change what it reports. JSON adds `dry_run` and `changes` to the usual result, as [JSON output](../reference/json-output.md#dry-runs) describes.
 
@@ -187,7 +197,7 @@ a checkout this user may not write, such as a read-only mount in a job or a cont
 
 ## exit codes
 
-0 includes success with preserved conflicts or a registration warning. a name data.toml does not have exits 2 with `usage`. offline missing data exits 20; changed downloaded bytes exit 30. approval failures exit 1. a missing or stale lock under `--locked` exits 1 with `lock.outdated` before downloads or changes to the manifest, lock or data folder, and a [recipe](../recipes.md) data.lock does not pin as built now exits 60 with `build.needed`. a recipe's pinned result neither the cache nor a mirror holds exits 60 with `build.needed` under `--locked` or when the sync names the recipe, as [recipe results](#recipe-results) says. a missing lock reports `there is no data.lock yet`. other failures use the [shared exit codes](../reference/exit-codes.md).
+0 includes success with preserved conflicts or a registration warning. a name data.toml does not have exits 2 with `usage`. offline missing data exits 20; changed downloaded bytes exit 30. approval failures exit 1. a missing or stale lock under `--locked` exits 1 with `lock.outdated` before downloads or changes to the manifest, lock or data folder, and a [recipe](../recipes.md) data.lock does not pin as built now exits 60 with `build.needed`. a recipe's pinned result neither the cache, the data folder nor a mirror holds exits 60 with `build.needed` under `--locked` or when the sync names the recipe, as [recipe results](#recipe-results) says. a missing lock reports `there is no data.lock, so nothing pins the files' bytes yet`, with help to ask whoever shares the project to commit data.lock, or to run `fetchloom lock` to pin what the sources serve today. other failures use the [shared exit codes](../reference/exit-codes.md).
 
 ## common mistakes
 

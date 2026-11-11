@@ -18,6 +18,7 @@ use self::disk::Survey;
 use self::draft::Draft;
 use self::place::{Download, Placement, Placing, Preview};
 use super::Context;
+use super::fetch::data_folder::DataFolder;
 use super::fetch::{self, Again, Job};
 use crate::cache::Cache;
 use crate::digest::Sha256;
@@ -206,7 +207,8 @@ impl<'a> Loop<'a> {
                 survey,
             )?;
         }
-        fetch::mirrors::fill(self.context, &self.net, &self.cache, || {
+        let folder = DataFolder::found(self.project, manifest, placing.holding());
+        fetch::mirrors::fill(self.context, &self.net, &self.cache, &folder, || {
             placing.wanted(&self.cache)
         })
         .await
@@ -267,21 +269,21 @@ impl<'a> Loop<'a> {
     }
 
     /// warns about each recipe in the run's scope whose result `lock` does not pin as building it
-    /// now would make, as [`tell_stale`] says.
-    pub(super) fn tell_stale(&self, manifest: &Manifest, lock: &Lock) {
+    /// now would make, as [`tell_stale`] says, and returns their names.
+    pub(super) fn tell_stale(&self, manifest: &Manifest, lock: &Lock) -> Vec<String> {
         tell_stale(
             &self.context.output,
             &self.project.root,
             manifest,
             lock,
             &self.scope,
-        );
+        )
     }
 
-    /// puts in the cache every file the fetched datasets `names` of `lock` hold, whatever the data
-    /// folder holds, as a build's private copy of them needs: from the mirrors first, else from
-    /// their sources, an archive unpacked again when a file it holds is missing. nothing in the
-    /// project changes.
+    /// puts in the cache every file the fetched datasets `names` of `lock` hold, as a build's
+    /// private copy of them needs: from the data folder where it holds a file's pinned bytes,
+    /// else from the mirrors, else from their sources, an archive unpacked again when a file it
+    /// holds is missing. nothing in the project changes.
     pub(super) async fn ready(
         &self,
         manifest: &Manifest,
@@ -318,8 +320,13 @@ impl<'a> Loop<'a> {
                 .filter(|target| self.cache.find(&target.sha256, Some(target.size)).is_none())
                 .collect()
         };
-        fetch::mirrors::fill(self.context, &self.net, &self.cache, || {
-            lacking()
+        let lacked = lacking();
+        if lacked.is_empty() {
+            return Ok(());
+        }
+        let folder = DataFolder::planned(self.project, manifest, lock, &self.cache);
+        fetch::mirrors::fill(self.context, &self.net, &self.cache, &folder, || {
+            lacked
                 .into_iter()
                 .map(|target| crate::mirror::Wanted {
                     digest: target.sha256,
@@ -337,7 +344,7 @@ impl<'a> Loop<'a> {
             .filter(|(_, file)| seen.insert(file.sha256))
             .partition(|(_, file)| file.unpacks_to.is_some());
         let unpacking = archives::of(&sources, unpacking);
-        // no link fetches an import, and its copy in data/ is no input
+        // no link fetches an import, and the data folder held none of its pinned bytes
         let imported = unpacking.iter().flat_map(|(dataset, archive)| {
             archive.files().into_iter().map(move |file| (dataset, file))
         });
@@ -349,7 +356,7 @@ impl<'a> Loop<'a> {
         {
             let folder = plan::folder(manifest, dataset);
             return Err(local::imported_elsewhere(dataset, &folder).help(format!(
-                "run `fetchloom add <folder> --as {dataset}` where they are: a build takes its inputs from the cache, never from {folder}"
+                "copy them to {folder} and build again, or run `fetchloom add <folder> --as {dataset}` where they are"
             )));
         }
         self.download_prepared(manifest, &sources, &files).await?;
@@ -712,17 +719,24 @@ impl<'a> Loop<'a> {
             &self.scope,
             survey,
         )?;
+        // what the data folder holds a sync takes from there; only that sync hashes it
+        let held: HashSet<Sha256> = placing
+            .holding()
+            .into_iter()
+            .map(|(digest, _)| digest)
+            .collect();
         // a dry run asks no mirror, so only with none could a result come from nowhere else
         if self.context.mirrors.mirrors.list.is_empty() {
             self.settle_unbuilt(&mut placing, |digest, size| {
-                !damaged.contains(digest) && self.cache.find(digest, Some(size)).is_some()
+                held.contains(digest)
+                    || (!damaged.contains(digest) && self.cache.find(digest, Some(size)).is_some())
             })?;
         }
         let mut unpack = Vec::new();
         let wanted = placing
             .unknown()
             .into_iter()
-            .chain(placing.missing_as_is(&self.cache, damaged)?)
+            .chain(placing.missing_as_is(&self.cache, damaged, &held)?)
             .collect();
         for (dataset, archive) in archives::of(lock, wanted) {
             if archive.file.unpacks_to.is_some() {
@@ -864,9 +878,13 @@ impl<'a> Loop<'a> {
         if jobs.is_empty() {
             return Ok(Vec::new());
         }
-        fetch::mirrors::fill(self.context, &self.net, &self.cache, || {
-            fetch::mirrors::pinned(&jobs, &self.cache)
-        })
+        fetch::mirrors::fill(
+            self.context,
+            &self.net,
+            &self.cache,
+            &DataFolder::default(),
+            || fetch::mirrors::pinned(&jobs, &self.cache),
+        )
         .await
         .map_err(|error| self.as_left(error))?;
         self.refuse_offline(&jobs)?;
@@ -940,7 +958,8 @@ impl<'a> Loop<'a> {
             return Ok(());
         }
         let lacks = |file: &LockedFile| self.cache.find(&file.sha256, Some(file.size)).is_none();
-        let missing = archives::of(lock, placing.missing_as_is(&self.cache, &HashSet::new())?);
+        let none = HashSet::new();
+        let missing = archives::of(lock, placing.missing_as_is(&self.cache, &none, &none)?);
         let unknown = archives::of(lock, placing.unknown());
         let files = |archives: &[(String, Archive<'_>)]| -> Vec<(String, LockedFile)> {
             archives
@@ -1158,14 +1177,15 @@ impl<'a> Loop<'a> {
 /// it was built, whose pinned result a run places as it is. a run of named datasets relocks none
 /// of the others, so an input data.toml changed since data.lock pinned it is told as changed
 /// too. this reads the code in the project at `root`, data.toml and data.lock, and fetches
-/// nothing.
+/// nothing. returns the names of the recipes it warned about.
 pub(super) fn tell_stale(
     output: &Output,
     root: &std::path::Path,
     manifest: &Manifest,
     lock: &Lock,
     scope: &Scope,
-) {
+) -> Vec<String> {
+    let mut stale = Vec::new();
     for (name, entry) in &manifest.datasets {
         let Some(recipe) = entry.recipe().filter(|_| scope.includes(name)) else {
             continue;
@@ -1177,14 +1197,18 @@ pub(super) fn tell_stale(
                     Some(help) => output.warn_with(&error.message, help),
                     None => output.warn(&error.message),
                 }
+                stale.push(name.clone());
                 continue;
             }
         };
         if changes.first() == Some(&crate::recipe::Change::Unbuilt) {
             output.warn_with(
                 &format!("{name} is not built yet"),
-                &format!("run `fetchloom build {name}` to make it"),
+                &format!(
+                    "run `fetchloom build {name}` to make it, then commit data.lock and data.lock.d"
+                ),
             );
+            stale.push(name.clone());
             continue;
         }
         let mut said: Vec<String> = changes.iter().map(ToString::to_string).collect();
@@ -1205,10 +1229,12 @@ pub(super) fn tell_stale(
         output.warn_with(
             &format!("{name} changed since it was built: {}", said.join("; ")),
             &format!(
-                "data.lock still pins the result built before; `fetchloom build {name}` builds it again"
+                "data.lock still pins the result built before; run `fetchloom build {name}`, then commit data.lock and data.lock.d"
             ),
         );
+        stale.push(name.clone());
     }
+    stale
 }
 
 /// the error for recipes whose results data.lock pins but neither the cache nor a mirror holds,

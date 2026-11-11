@@ -364,18 +364,20 @@ fn an_edit_to_a_placed_file_never_spreads_to_other_projects() -> Result {
     Ok(())
 }
 
+/// bytes that changed upstream stop a sync, which names both ways on: the pinned bytes from a
+/// folder mirror, or the new ones by an upgrade. only a person may choose the new bytes, so JSON
+/// gives no fix a script would run.
 #[test]
-fn changed_bytes_upstream_stop_sync_with_the_fix() -> Result {
+fn changed_bytes_upstream_stop_sync_with_both_ways_on() -> Result {
     let sandbox = Sandbox::new()?;
-    let server = Server::start(
-        PATH,
-        vec![file(IRIS, "\"v1\""), file(b"species\nsetosa\n", "\"v2\"")],
-    )?;
+    let changed = || file(b"species\nsetosa\n", "\"v2\"");
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), changed(), changed()])?;
     added(&sandbox, &server)?;
     let cold = clone(&sandbox, "cold")?;
+    let other_cache = sandbox.folder("other-cache")?;
     let output = sandbox
         .command_in(&cold, &["sync"])
-        .env("FETCHLOOM_CACHE", sandbox.folder("other-cache")?)
+        .env("FETCHLOOM_CACHE", &other_cache)
         .output()?;
     assert_eq!(output.status.code(), Some(30));
     assert!(
@@ -384,6 +386,23 @@ fn changed_bytes_upstream_stop_sync_with_the_fix() -> Result {
     );
     let stderr = text(&output.stderr)?;
     sandbox.filters().bind(|| insta::assert_snapshot!(stderr));
+
+    let output = sandbox
+        .command_in(&cold, &["--json", "sync", "--locked"])
+        .env("FETCHLOOM_CACHE", &other_cache)
+        .output()?;
+    assert_eq!(output.status.code(), Some(30));
+    let error = &json(&output)?["errors"][0];
+    assert_eq!(error["kind"], "integrity.mismatch");
+    assert_eq!(error["fix"], serde_json::Value::Null, "{error}");
+    let help = error["help"].as_str().unwrap_or_default();
+    for way in [
+        "`fetchloom push --to <folder>`",
+        "`fetchloom sync --mirror <folder>`",
+        "`fetchloom lock --upgrade iris`",
+    ] {
+        assert!(help.contains(way), "{help}");
+    }
     Ok(())
 }
 
@@ -492,6 +511,29 @@ fn lock_check_fails_until_the_lock_follows_data_toml() -> Result {
     assert!(
         !empty.join("data.lock").exists(),
         "--locked never writes data.lock"
+    );
+    Ok(())
+}
+
+/// a clone whose owner never committed data.lock: nothing pins the files' bytes yet, which sync
+/// and status both say, with the two ways on, rather than calling data.toml changed.
+#[test]
+fn a_clone_without_data_lock_says_nothing_pins_its_files() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let clone = sandbox.folder("clone")?;
+    fs::copy(sandbox.work().join("data.toml"), clone.join("data.toml"))?;
+
+    let locked = sandbox.command_in(&clone, &["sync", "--locked"]).output()?;
+    assert_eq!(locked.status.code(), Some(1));
+    let status = sandbox.command_in(&clone, &["status"]).output()?;
+    assert_eq!(status.status.code(), Some(0));
+    let stderr = format!("{}{}", text(&locked.stderr)?, text(&status.stderr)?);
+    sandbox.filters().bind(|| insta::assert_snapshot!(stderr));
+    assert!(
+        !clone.join("data.lock").exists(),
+        "neither writes data.lock"
     );
     Ok(())
 }
