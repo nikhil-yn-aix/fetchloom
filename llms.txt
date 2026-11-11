@@ -8,11 +8,13 @@ fetchloom is uv for research data on windows, linux and macos, on x86_64 and arm
 - [user guide](docs/user/README.md): every user page and when to read it
 - [getting started](docs/user/getting-started.md): install from source until the first release, first project, restoring and undoing it
 - [concepts](docs/user/concepts.md): manifest, lock, cache, placement, archives, webdataset shards and offline preparation
-- [recipes](docs/user/recipes.md): datasets a command makes from others, declared with from, run, code and env, keyed by content, and reported as `build.needed` when they change
+- [working with raw data](docs/user/raw-data.md): results outside the data folder, extras kept, put-back warnings and drop for bad samples, copy = true for edits, path and members for layout, remove and gc to free space
+- [other tools](docs/user/other-tools.md): the fetchloom command for each download step from curl, wget, gdown, zenodo_get, osfclient, kaggle, hf, aws s3, dvc import-url, pooch and kagglehub; sha256sums and registry lists; which tools to keep; leaving with export and aria2c
+- [recipes](docs/user/recipes.md): datasets a command makes from others, declared with from, run, code and env, keyed by content, built with `fetchloom build`, and reported as `build.needed` when they change
 - [commands](docs/user/commands/README.md): command table, global options and terminal output
 - [add](docs/user/commands/add.md): add and pin datasets, matching current references, a list of links with `-i`, or files on this machine pinned by their bytes with `ref = "local"`; recovery copies stay out of logs
 - [sync](docs/user/commands/sync.md): restore pins, preserve local edits, sync named datasets alone and preview required repairs
-- [build](docs/user/commands/build.md): `build --dry-run` shows each recipe step's command, what it reads and where its result goes, in order, and runs nothing; this version runs no step
+- [build](docs/user/commands/build.md): runs each recipe's step on private copies of what it reads, pins what it wrote in data.lock and places it; `build --dry-run` shows each command first and runs nothing
 - [lock](docs/user/commands/lock.md): check or upgrade pins without placement, and merge data.toml and data.lock offline after a git merge, with `--ours` and `--theirs` for datasets both sides changed
 - [list](docs/user/commands/list.md): dataset references, locked sizes and folders, or one dataset's files; ctrl-c stops reading
 - [export](docs/user/commands/export.md): SHA-256 lines for `sha256sum -c`, link lists and aria2c input files from the pins, complete or refused, with gaps named in JSON
@@ -22,7 +24,7 @@ fetchloom is uv for research data on windows, linux and macos, on x86_64 and arm
 - [remove](docs/user/commands/remove.md): remove entries and unchanged managed files
 - [drop](docs/user/commands/drop.md): leave files out of a dataset for good, such as bad samples, as patterns in data.toml, offline; files inside an archive by its members table, files a source lists by exclude with data.lock rewritten
 - [get](docs/user/commands/get.md): one-off downloads into a folder or, with `-o`, one checked file at a path that is never replaced without `--force`; batch folders, cancellable link lists with an optional SHA-256 a line and output-folder link rules
-- [cache](docs/user/commands/cache.md): inspection, exclusively locked garbage collection and verification; filesystem failures retain their causes
+- [cache](docs/user/commands/cache.md): where the cache's space goes and what gc frees, exclusively locked garbage collection and verification; filesystem failures retain their causes
 - [settings](docs/user/commands/settings.md): each setting's value and origin: variable, settings file, machine or default
 - [auth](docs/user/commands/auth.md): signing in once, with keys shared with each source's own tools
 - [completions](docs/user/commands/completions.md): shell completion scripts for bash, zsh, fish, powershell and elvish

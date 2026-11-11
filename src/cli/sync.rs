@@ -107,6 +107,9 @@ pub(super) struct Loop<'a> {
     /// whether a person said yes to going on though the cache's disk may lack room, which says
     /// yes to the size of every download in the run as well.
     roomy: AtomicBool,
+    /// whether a pinned result found nowhere stops a run of every dataset, as `sync --locked`
+    /// asks, rather than being left out with a warning.
+    stops_on_unbuilt: bool,
 }
 
 impl<'a> Loop<'a> {
@@ -126,7 +129,15 @@ impl<'a> Loop<'a> {
             scope: Scope::All,
             wrote_lock: AtomicBool::new(false),
             roomy: AtomicBool::new(false),
+            stops_on_unbuilt: false,
         }
+    }
+
+    /// a pinned result that neither the cache nor a mirror holds stops the run, when `stop` says
+    /// so, even where a run of every dataset would leave it out.
+    pub(super) fn stopping_on_unbuilt(mut self, stop: bool) -> Self {
+        self.stops_on_unbuilt = stop;
+        self
     }
 
     pub(super) fn telling(mut self, name: &str) -> Self {
@@ -199,6 +210,10 @@ impl<'a> Loop<'a> {
         })
         .await
         .map_err(|error| self.as_left(error))?;
+        self.settle_unbuilt(&mut placing, |digest, size| {
+            self.cache.find(digest, Some(size)).is_some()
+        })
+        .map_err(|error| self.as_left(error))?;
         let (archives, files): (Vec<_>, Vec<_>) = placing
             .missing(&self.cache)?
             .into_iter()
@@ -206,6 +221,119 @@ impl<'a> Loop<'a> {
         self.download_prepared(manifest, lock, &files).await?;
         self.unpack_locked(manifest, lock, &archives).await?;
         Ok(placing)
+    }
+
+    /// what becomes of the results `placing` needs bytes of that `holds` says the cache lacks:
+    /// a run of every dataset leaves them out with a warning and places the rest, while a run
+    /// that names them, or `sync --locked`, stops with the build that makes them.
+    fn settle_unbuilt(
+        &self,
+        placing: &mut Placing<'_>,
+        holds: impl Fn(&Sha256, u64) -> bool,
+    ) -> Result<(), Error> {
+        let unbuilt = placing.unbuilt(holds);
+        if unbuilt.is_empty() {
+            return Ok(());
+        }
+        if self.stops_on_unbuilt || self.scope != Scope::All {
+            return Err(unbuilt_here(&unbuilt));
+        }
+        let (said, them) = match unbuilt.as_slice() {
+            [name] => (
+                format!(
+                    "{name}'s pinned result is not on this machine or a mirror, so it is left out"
+                ),
+                "it",
+            ),
+            many => (
+                format!(
+                    "the pinned results of {} are not on this machine or a mirror, so they are left out",
+                    many.join(", ")
+                ),
+                "them",
+            ),
+        };
+        self.context.output.warn_with(
+            &said,
+            &format!(
+                "run `fetchloom build {}` to make {them} here",
+                unbuilt.join(" ")
+            ),
+        );
+        placing.leave_out(&unbuilt);
+        Ok(())
+    }
+
+    /// puts in the cache every file the fetched datasets `names` of `lock` hold, whatever the data
+    /// folder holds, as a build's private copy of them needs: from the mirrors first, else from
+    /// their sources, an archive unpacked again when a file it holds is missing. nothing in the
+    /// project changes.
+    pub(super) async fn ready(
+        &self,
+        manifest: &Manifest,
+        lock: &Lock,
+        names: &BTreeSet<&str>,
+    ) -> Result<(), Error> {
+        let sources = Lock {
+            datasets: lock
+                .datasets
+                .iter()
+                .filter(|locked| names.contains(locked.name.as_str()))
+                .cloned()
+                .collect(),
+            derived: Vec::new(),
+        };
+        let planned = plan::from_cache(manifest, &sources, &self.cache)?;
+        let unknown: Vec<(String, &LockedFile)> = planned
+            .unknown
+            .iter()
+            .map(|(dataset, file)| ((*dataset).to_owned(), *file))
+            .collect();
+        if !unknown.is_empty() {
+            let unknown = fetch::mirrors::trees(self.context, &self.net, &self.cache, unknown)
+                .await
+                .map_err(|error| self.as_left(error))?;
+            self.unpack_locked(manifest, &sources, &unknown).await?;
+        }
+        let planned = plan::from_cache(manifest, &sources, &self.cache)?;
+        let lacking = || -> Vec<&plan::Target> {
+            planned
+                .targets
+                .iter()
+                .filter(|target| self.cache.find(&target.sha256, Some(target.size)).is_none())
+                .collect()
+        };
+        fetch::mirrors::fill(self.context, &self.net, &self.cache, || {
+            lacking()
+                .into_iter()
+                .map(|target| crate::mirror::Wanted {
+                    digest: target.sha256,
+                    size: target.size,
+                    label: target.path.clone(),
+                })
+                .collect()
+        })
+        .await
+        .map_err(|error| self.as_left(error))?;
+        let mut seen = HashSet::new();
+        let (archives, files): (Vec<_>, Vec<_>) = lacking()
+            .into_iter()
+            .filter_map(|target| Some((target.dataset.to_owned(), target.file()?)))
+            .filter(|(_, file)| seen.insert(file.sha256))
+            .partition(|(_, file)| file.unpacks_to.is_some());
+        // no link fetches an import, and its copy in data/ is no input
+        if let Some((dataset, _)) = files
+            .iter()
+            .chain(&archives)
+            .find(|(_, file)| file.url.is_empty())
+        {
+            let folder = plan::folder(manifest, dataset);
+            return Err(local::imported_elsewhere(dataset, &folder).help(format!(
+                "run `fetchloom add <folder> --as {dataset}` where they are: a build takes its inputs from the cache, never from {folder}"
+            )));
+        }
+        self.download_prepared(manifest, &sources, &files).await?;
+        self.unpack_locked(manifest, &sources, &archives).await
     }
 
     /// places what [`Loop::prepare`] readied, and records `synced` in the state.
@@ -555,7 +683,7 @@ impl<'a> Loop<'a> {
         damaged: &HashSet<Sha256>,
         guessed: &HashSet<String>,
     ) -> Result<Preview, Error> {
-        let placing = Placing::new(
+        let mut placing = Placing::new(
             self.project,
             manifest,
             lock,
@@ -564,6 +692,12 @@ impl<'a> Loop<'a> {
             &self.scope,
             survey,
         )?;
+        // a dry run asks no mirror, so only with none could a result come from nowhere else
+        if self.context.mirrors.mirrors.list.is_empty() {
+            self.settle_unbuilt(&mut placing, |digest, size| {
+                !damaged.contains(digest) && self.cache.find(digest, Some(size)).is_some()
+            })?;
+        }
         let mut unpack = Vec::new();
         for (dataset, file) in placing
             .unknown()
@@ -984,6 +1118,28 @@ impl<'a> Loop<'a> {
         error = shown_five(error, missing);
         error.help(self.net.offline().missing_help("them"))
     }
+}
+
+/// the error for recipes whose results data.lock pins but neither the cache nor a mirror holds,
+/// which only a build makes again, since it runs the project's code.
+pub(super) fn unbuilt_here(names: &[String]) -> Error {
+    let (message, them) = match names {
+        [name] => (
+            format!("{name}'s pinned result is not on this machine or a mirror"),
+            "it",
+        ),
+        many => (
+            format!(
+                "the pinned results of {} are not on this machine or a mirror",
+                many.join(", ")
+            ),
+            "them",
+        ),
+    };
+    Error::new(Kind::BuildNeeded, message).help(format!(
+        "run `fetchloom build {}` to make {them} here",
+        names.join(" ")
+    ))
 }
 
 /// names the first five of `labels` in `error`, and how many more there are.

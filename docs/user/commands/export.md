@@ -21,7 +21,7 @@ fetchloom export [options] [name]...
 |---|---|
 | `--format sha256` | the default: one `<sha256>  <path>` line for each file in the data folder, archive members included, as `sha256sum -c` reads them |
 | `--format links` | one `<link> <sha256>` line for each file downloaded: a plain file, or an archive as one packed file |
-| `--format aria2` | each file downloaded as an `aria2c -i` input file, with `out=<dataset>/<path>` and `checksum=sha-256=` |
+| `--format aria2` | each file downloaded as an `aria2c -i` input file, with `out=` its place below the data folder and `checksum=sha-256=` |
 | `-o`, `--output <file>` | write to `<file>` instead of stdout. a file already there is kept, and the command fails with `local.not_empty` |
 | `--force` | with `-o`, replace a file already there. it is moved aside until the new one has its name |
 
@@ -29,7 +29,7 @@ fetchloom export [options] [name]...
 
 ## what it writes
 
-`export` reads `data.toml`, `data.lock` and what the cache recorded of each archive it unpacked. it asks no server anything, takes no project hold, makes no cache and reads no file in the data folder: the hashes are the pins in `data.lock`, so `sha256sum -c` finds a file someone edited.
+`export` reads `data.toml`, `data.lock` and what the cache recorded of each archive it unpacked. it asks no server anything, takes no project hold, makes no cache and reads no file in the data folder: the hashes are the pins in `data.lock`, so `sha256sum -c` finds a file someone edited. a [recipe](../recipes.md)'s result is in the `sha256` form like any placed dataset, from the list of its files `data.lock` keeps, and in no list of links, since nothing downloads it.
 
 the `sha256` paths start at the project's folder, so check them from there. from a real run with a zenodo dataset and a zip from UCI, which unpacks to four files:
 
@@ -67,6 +67,8 @@ $ aria2c -i sources.aria2 -d downloads
 
 aria2c put the files in `downloads/iris/iris.csv` and `downloads/uci/iris.zip`.
 
+`out=` puts each file in the folder its dataset is placed in, the one `path` in data.toml names, or the data folder itself for `path = "."`. so `aria2c -i sources.aria2 -d data`, run in the project's folder with `data` the folder `data_dir` names, puts each plain file where `fetchloom sync` places it. an archive arrives packed, beside where sync would unpack it.
+
 `-o` writes the whole file under a hidden name beside it, flushes it, then gives it its name without replacing anything; a filesystem that cannot do that refuses. the file is UTF-8 with LF line ends on every system; windows powershell 5.1's `>` would write UTF-16 instead.
 
 ## what it leaves out
@@ -76,7 +78,7 @@ a text form is complete or not written: `export` stops before writing anything w
 | what is missing | text forms | JSON field |
 |---|---|---|
 | a dataset `data.lock` does not pin as `data.toml` asks | all forms stop with `lock.outdated`, exit 1: run `fetchloom lock` first | `unlocked` |
-| a dataset a [recipe](../recipes.md) makes | left out of every form, since nothing places a result yet | none |
+| a [recipe](../recipes.md) `data.lock` pins no result of yet | all forms stop with `build.needed`, exit 60: run `fetchloom build` first | `unlocked` |
 | the files inside an archive this machine never unpacked, as in a fresh clone | `sha256` stops with `offline.missing`, exit 20: `fetchloom sync` unpacks it; `links` and `aria2` need no unpacking | `not_unpacked` |
 | a link that holds a login, a secret such as `token=`, a space or a control character | `links` and `aria2` stop with `project.invalid`, exit 50; fetchloom never pins such a link, so `data.lock` was changed by hand or by someone else | `no_link` |
 

@@ -83,8 +83,19 @@ a lab that would rather not share a cache can share a [mirror](mirrors.md): a fo
 
 a node without internet can still use the data the cache holds. prepare online, on the login node, then use `--offline` or `FETCHLOOM_OFFLINE=1` in jobs. an offline job still reads a folder [mirror](mirrors.md) on a shared disk. [CI](ci.md) shows the same idea for build machines.
 
+## recipes in jobs
+
+`fetchloom build` runs each [recipe](recipes.md)'s step on the machine it runs on, one step at a time, so run it inside a job when a step needs the cluster. a step reads its inputs from the cache, so a job on a node without internet builds offline once the login node has put them there:
+
+```sh
+fetchloom sync                  # on the login node
+fetchloom --offline build       # in the job
+```
+
+a job that ends before its build does leaves `data.lock` and the data folder as they were, and the next build clears what the step left in the cache's `tmp` folder. two of your jobs that build one recipe from the same inputs into one cache run its step once: the second waits for the first and takes its result. in [one cache for a whole lab](#one-cache-for-a-whole-lab), another person's build waits too, then runs the step itself, since a build reuses only results its own user recorded. a step that submits jobs of its own must wait for them to finish, since fetchloom takes in `{out}` as the step leaves it.
+
 ## backups and copies
 
 a file fetchloom placed by hardlink and its cached copy are one file with two names. `rsync -a` copies each name as a file of its own, so a backup of a project together with its cache stores every file twice. `rsync -aH`, and `cp -a` on linux, keep the links among the files they copy. in one test on linux, a project and its cache holding one 4.0 MiB file took 4.1 MiB after `rsync -aH` and 8.1 MiB after `rsync -a`.
 
-`status` and `sync` in such a copy report nothing wrong and leave both copies as they are. to link a copy's files to its cache again, delete its `data/` folder, if it holds no edits you need, and run `fetchloom sync` there with `FETCHLOOM_CACHE` naming that cache. to copy a project alone, leave `data/` out and run `fetchloom sync` in the copy.
+`status` and `sync` in such a copy report nothing wrong and leave both copies as they are. [`fetchloom cache`](commands/cache.md#copies-and-backups) counts them as copies that were linked when placed. to link a copy's files to its cache again, delete its `data/` folder, if it holds no edits you need, and run `fetchloom sync` there with `FETCHLOOM_CACHE` naming that cache. to copy a project alone, leave `data/` out and run `fetchloom sync` in the copy.

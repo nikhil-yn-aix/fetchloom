@@ -9,23 +9,22 @@ use std::time::SystemTime;
 use serde::Serialize;
 
 use super::{Context, open_cache};
-use crate::cache::{Access, Cache, Checked, Failure, Freed, Needed};
+use crate::cache::{Access, Cache, Checked, Failure, Freed, Needed, Usage};
 use crate::error::{Error, Kind};
 use crate::output::Output;
 use crate::project::Project;
 use crate::project::lock::{self, Lock};
 use crate::project::manifest::{Entry, Manifest};
 use crate::stop::Stop;
+use crate::threads::Threads;
 use crate::units;
 
 /// what `fetchloom cache` reports, as `--json` prints it.
 #[derive(Serialize)]
 pub(super) struct Info {
     path: PathBuf,
-    objects: u64,
-    bytes: u64,
-    /// bytes some registered project's data.lock needs.
-    needed: u64,
+    #[serde(flatten)]
+    usage: Usage,
     projects: Vec<PathBuf>,
     /// downloads a run stopped before they finished, kept so a later run can continue them.
     unfinished_downloads: u64,
@@ -42,21 +41,22 @@ pub(super) fn info(context: &Context) -> Result<Info, Error> {
     if let Some(failure) = scan.unreadable.first() {
         return Err(failure.error("cannot inspect"));
     }
-    let objects = scan.objects;
-    let bytes: u64 = objects.iter().map(|object| object.size).sum();
-    let kept: u64 = objects
-        .iter()
-        .filter(|object| needed.objects.contains(&object.digest))
-        .map(|object| object.size)
-        .sum();
+    let usage = Usage::measure(
+        &scan,
+        &needed,
+        &projects,
+        SystemTime::now(),
+        context.threads,
+        &context.stop,
+    )?;
     let output = &context.output;
     output.step(
         "Cache",
         &format!(
             "{} · {} · {}",
             cache.root().display(),
-            units::count(objects.len() as u64, "file", "files"),
-            units::size(bytes)
+            units::count(usage.objects, "file", "files"),
+            units::size(usage.bytes)
         ),
     );
     for project in &projects {
@@ -73,33 +73,139 @@ pub(super) fn info(context: &Context) -> Result<Info, Error> {
             ),
         );
     }
-    if objects.is_empty() {
-        output.done("Ok", "the cache has no data files");
-    } else if objects
-        .iter()
-        .all(|object| needed.objects.contains(&object.digest))
-    {
-        output.done("Ok", "every cached file is needed by a project");
-    } else {
-        output.done(
-            "Ok",
-            &format!("{} of it is needed by a project", units::size(kept)),
-        );
-        output.hint("`fetchloom cache gc` frees the rest once it is a day old; `fetchloom cache gc --now` frees it now");
-    }
+    tell_usage(output, &usage, projects.len());
     if unfinished.downloads > 0 {
         output.hint("`fetchloom cache gc --now` also frees unfinished downloads no fetchloom is running; those start over next time");
     }
     output.answer_untold(&cache.root().display().to_string());
     Ok(Info {
         path: cache.root().to_path_buf(),
-        objects: objects.len() as u64,
-        bytes,
-        needed: kept,
+        usage,
         projects,
         unfinished_downloads: unfinished.downloads,
         unfinished_bytes: unfinished.bytes,
     })
+}
+
+/// where the cache's space goes: what the `projects` registered need, what no project needs and
+/// what gc frees of it, and the copies of cached files projects hold.
+fn tell_usage(output: &Output, usage: &Usage, projects: usize) {
+    if usage.objects == 0 {
+        output.done("Ok", "the cache has no data files");
+        return;
+    }
+    if projects > 0 {
+        output.step("Needed", &needed_line(usage, projects));
+    }
+    let unneeded = unneeded_line(usage);
+    if let Some(line) = &unneeded {
+        output.step("Unneeded", line);
+    }
+    if let Some(line) = copies_line(usage) {
+        output.step("Copies", &line);
+    }
+    if unneeded.is_none() {
+        output.done("Ok", "every cached file is needed by a project");
+    } else if usage.unneeded == 0 || usage.freeable + usage.young > 0 {
+        // gc frees nothing of what folders outside the cache link
+        output.hint("`fetchloom cache gc` frees what no project needs once it is a day old; `fetchloom cache gc --now` frees it now");
+    }
+    if usage.unlinked_copies > 0 {
+        output.hint("to link those files to the cache again, delete their project's data folder, if it holds nothing else you need, and run `fetchloom sync` there");
+    }
+}
+
+/// what the projects need, and how much of it deleting would not free.
+fn needed_line(usage: &Usage, projects: usize) -> String {
+    let mut line = format!(
+        "{} by {}",
+        units::size(usage.needed),
+        units::count(projects as u64, "project", "projects")
+    );
+    if usage.linked > 0 {
+        line.push_str(" · ");
+        line.push_str(&linked_part(usage.linked, usage.needed));
+    }
+    line
+}
+
+/// what no project needs and when gc frees it, if any object is unneeded.
+fn unneeded_line(usage: &Usage) -> Option<String> {
+    if usage.unneeded_objects == 0 {
+        return None;
+    }
+    let (freeable, young) = (usage.freeable, usage.young);
+    let elsewhere = usage.unneeded.saturating_sub(freeable + young);
+    let size = units::size;
+    let mut parts = Vec::new();
+    match (freeable, young) {
+        (0, 0) => {}
+        (_, 0) if elsewhere == 0 => parts.push("gc frees it now".to_owned()),
+        (0, _) if elsewhere == 0 => parts.push("gc frees it once it is a day old".to_owned()),
+        (_, _) if elsewhere == 0 => parts.push(format!(
+            "gc frees {} now, the rest once it is a day old",
+            size(freeable)
+        )),
+        (_, 0) => parts.push(format!("gc frees {} now", size(freeable))),
+        (0, _) => parts.push(format!("gc frees {} once it is a day old", size(young))),
+        (_, _) => parts.push(format!(
+            "gc frees {} now and {} once it is a day old",
+            size(freeable),
+            size(young)
+        )),
+    }
+    if elsewhere > 0 {
+        parts.push(linked_part(elsewhere, usage.unneeded));
+    }
+    let mut line = size(usage.unneeded);
+    if !parts.is_empty() {
+        line.push_str(" · ");
+        line.push_str(&parts.join("; "));
+    }
+    Some(line)
+}
+
+/// says that `linked` bytes of `whole` have a name outside the cache too.
+fn linked_part(linked: u64, whole: u64) -> String {
+    format!(
+        "{} is linked outside the cache too, so deleting it would free nothing",
+        of_it(linked, whole)
+    )
+}
+
+/// `part` of `whole` in words: all of it, or how much of it.
+fn of_it(part: u64, whole: u64) -> String {
+    if part == whole {
+        "all of it".to_owned()
+    } else {
+        format!("{} of it", units::size(part))
+    }
+}
+
+/// the files projects hold that are copies of cached files, if any: those placed as copies or
+/// clones, and those whose link to the cache a copy of their project broke.
+fn copies_line(usage: &Usage) -> Option<String> {
+    if usage.copies == 0 {
+        return None;
+    }
+    let mut parts = vec![format!(
+        "{} in {} are separate copies of cached files",
+        units::size(usage.copies),
+        units::count(usage.copied_projects, "project", "projects")
+    )];
+    if usage.unlinked_copies > 0 {
+        parts.push(format!(
+            "{} was linked when placed, as `rsync -a` without -H or `cp -a` leaves it",
+            of_it(usage.unlinked_copies, usage.copies)
+        ));
+    }
+    if usage.cloned > 0 {
+        parts.push(format!(
+            "{} was placed as clones, which share their blocks with the cache's copy until either changes",
+            of_it(usage.cloned, usage.copies)
+        ));
+    }
+    Some(parts.join("; "))
 }
 
 /// what `cache gc` freed, or with `--dry-run` would free, as `--json` prints it.
@@ -474,20 +580,12 @@ fn remind_at(output: &Output, root: &Path, stop: &Stop) {
     let Ok(scan) = cache.scan_objects(stop) else {
         return;
     };
-    // only what gc would free and what frees disk space: past its day, and not also a file a
-    // folder made by `get` still links to
-    let freeable: u64 = scan
-        .objects
-        .iter()
-        .filter(|object| {
-            !needed.objects.contains(&object.digest)
-                && now
-                    .duration_since(object.changed)
-                    .is_ok_and(|age| age >= crate::cache::GRACE)
-                && !crate::place::has_other_names(&object.path)
-        })
-        .map(|object| object.size)
-        .sum();
+    // what `fetchloom cache` says gc frees now, so the two never disagree. the reminder tells
+    // nothing of copies, so it reads no project's files
+    let Ok(usage) = Usage::measure(&scan, &needed, &[], now, Threads::default(), stop) else {
+        return;
+    };
+    let freeable = usage.freeable;
     if freeable >= REMIND_FROM {
         output.hint(&format!(
             "the cache holds {} no project needs; `fetchloom cache gc` frees it",
@@ -595,7 +693,8 @@ fn needed_with(
 
 /// adds what one lock needs. an archive needs the files it unpacked to that `manifest`'s members
 /// tables keep, and its own bytes too while this machine never unpacked it or lost such a file,
-/// since unpacking again is the only way back. without `manifest`, every file is kept.
+/// since unpacking again is the only way back. without `manifest`, every file is kept. a
+/// recipe's pinned result needs its files, which only a build makes again.
 fn add_with_stop(
     needed: &mut Needed,
     cache: &Cache,
@@ -603,6 +702,10 @@ fn add_with_stop(
     manifest: Option<&Manifest>,
     stop: &Stop,
 ) -> Result<(), Error> {
+    for file in lock.derived.iter().flat_map(|result| &result.files) {
+        stop.check()?;
+        needed.objects.insert(file.sha256);
+    }
     for dataset in &lock.datasets {
         let filters = manifest
             .and_then(|manifest| manifest.datasets.get(&dataset.name))
@@ -755,5 +858,77 @@ mod tests {
         let mut unread = Needed::default();
         add_with_stop(&mut unread, &cache, &lock, None, &Stop::default()).unwrap();
         assert!(unread.objects.contains(&archive.digest));
+    }
+
+    /// what gc frees of what no project needs: now, once a day old, or nothing, for what a folder
+    /// outside the cache links too.
+    #[test]
+    fn the_unneeded_line_says_what_gc_frees_now_later_and_never() {
+        for ((freeable, young, linked), said) in [
+            ((1024, 0, 0), "1.0 KiB · gc frees it now"),
+            ((0, 1024, 0), "1.0 KiB · gc frees it once it is a day old"),
+            (
+                (1024, 2048, 0),
+                "3.0 KiB · gc frees 1.0 KiB now, the rest once it is a day old",
+            ),
+            (
+                (1024, 2048, 3072),
+                "6.0 KiB · gc frees 1.0 KiB now and 2.0 KiB once it is a day old; 3.0 KiB of it \
+                 is linked outside the cache too, so deleting it would free nothing",
+            ),
+            (
+                (0, 0, 1024),
+                "1.0 KiB · all of it is linked outside the cache too, so deleting it would free \
+                 nothing",
+            ),
+            ((0, 0, 0), "0 B"),
+        ] {
+            let usage = Usage {
+                unneeded: freeable + young + linked,
+                freeable,
+                young,
+                unneeded_objects: 1,
+                ..Usage::default()
+            };
+            assert_eq!(unneeded_line(&usage).as_deref(), Some(said));
+        }
+        assert_eq!(
+            unneeded_line(&Usage::default()),
+            None,
+            "all of it is needed"
+        );
+    }
+
+    /// copies say how much of them was linked when placed, and how much is clones.
+    #[test]
+    fn the_copies_line_names_what_was_linked_and_what_is_cloned() {
+        for ((copies, unlinked_copies, cloned), said) in [
+            (
+                (1024, 0, 0),
+                "1.0 KiB in 1 project are separate copies of cached files",
+            ),
+            (
+                (1024, 1024, 0),
+                "1.0 KiB in 1 project are separate copies of cached files; all of it was linked \
+                 when placed, as `rsync -a` without -H or `cp -a` leaves it",
+            ),
+            (
+                (3072, 1024, 2048),
+                "3.0 KiB in 1 project are separate copies of cached files; 1.0 KiB of it was \
+                 linked when placed, as `rsync -a` without -H or `cp -a` leaves it; 2.0 KiB of \
+                 it was placed as clones, which share their blocks with the cache's copy until \
+                 either changes",
+            ),
+        ] {
+            let usage = Usage {
+                copies,
+                unlinked_copies,
+                cloned,
+                copied_projects: 1,
+                ..Usage::default()
+            };
+            assert_eq!(copies_line(&usage).as_deref(), Some(said));
+        }
+        assert_eq!(copies_line(&Usage::default()), None);
     }
 }
