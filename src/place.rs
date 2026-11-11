@@ -22,6 +22,7 @@ use std::sync::{Arc, OnceLock};
 use serde::{Deserialize, Serialize};
 
 use crate::cache::read_unfollowed;
+use crate::space::Filesystem;
 use crate::stop::Stop;
 use crate::threads::Threads;
 #[cfg(windows)]
@@ -69,9 +70,12 @@ pub(crate) struct Placer {
     volume: Volume,
     parents: Parents,
     links: OnceLock<bool>,
-    serial: OnceLock<bool>,
+    filesystem: OnceLock<Filesystem>,
     #[cfg(test)]
     observed: Option<Box<Observation>>,
+    /// what every hardlink fails with instead, as a disk would refuse it.
+    #[cfg(test)]
+    link_refusal: Option<fn() -> io::Error>,
     /// on linux 5.8 and later, the root's filesystem, opened before the first copy so one syncfs
     /// flushes every copy and reports a write-back that failed since. a flush per copy cost 33
     /// times the placing of 10,000 small copies.
@@ -86,11 +90,13 @@ pub(crate) struct Placer {
 #[cfg(test)]
 type Observation = dyn Fn(&Metadata) + Send + Sync;
 
-/// one file to place: the object, where it goes, and whether it must be a writable copy.
+/// one file to place: the object, where it goes, whether it must be a writable copy, and how many
+/// bytes it holds.
 pub(crate) struct Order {
     pub(crate) object: PathBuf,
     pub(crate) destination: PathBuf,
     pub(crate) writable: bool,
+    pub(crate) size: u64,
 }
 
 /// what putting one file in place did.
@@ -114,7 +120,7 @@ impl<T> Put<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unlinked {
     /// the root sits inside a folder this sync client owns, which breaks links: "onedrive",
-    /// "dropbox" or "icloud drive".
+    /// "dropbox", "icloud drive" or "google drive".
     Synced(&'static str),
     /// hardlinks failed because the cache sits on another drive, which a cache on the same drive
     /// would fix.
@@ -171,7 +177,7 @@ impl Placer {
     /// sits inside a folder a sync client owns. capability probes use the opened root too.
     pub(crate) fn new(root: &Path) -> Placer {
         let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
-        let synced = synced::client(&root, &|name| std::env::var_os(name));
+        let synced = synced::client(&root, &|name| std::env::var_os(name), &synced::mounts);
         if let Some(client) = synced {
             tracing::debug!(root = %root.display(), client, "inside a synced folder, so no hardlinks");
         }
@@ -195,9 +201,11 @@ impl Placer {
             volume: Volume::new(root.clone()),
             parents: Parents::default(),
             links: OnceLock::new(),
-            serial: OnceLock::new(),
+            filesystem: OnceLock::new(),
             #[cfg(test)]
             observed: None,
+            #[cfg(test)]
+            link_refusal: None,
             threads: Threads::default(),
             stop: Arc::default(),
             root,
@@ -292,19 +300,19 @@ impl Placer {
             if first {
                 checked.push(false);
             }
-            if checked[group] {
-                return Some((index, group));
-            }
-            match self.check_folders(&order.destination, true) {
-                Ok(()) => {
-                    checked[group] = true;
-                    Some((index, group))
-                }
-                Err(err) => {
+            if !checked[group] {
+                if let Err(err) = self.check_folders(&order.destination, true) {
                     results.push((index, Err(err)));
-                    None
+                    return None;
                 }
+                checked[group] = true;
             }
+            // refused before any byte is copied, rather than failing at the disk's limit
+            if !self.filesystem().holds(order.size) {
+                results.push((index, Err(self.too_large(order.size))));
+                return None;
+            }
+            Some((index, group))
         }));
         let this = &*self;
         let observe = |metadata: &Metadata| {
@@ -314,11 +322,7 @@ impl Placer {
             }
             seen(metadata)
         };
-        let serial = !ready.is_empty()
-            && *this.serial.get_or_init(|| {
-                this.location(&this.root.join(".filesystem"), false)
-                    .is_ok_and(|location| location.serializes())
-            });
+        let serial = !ready.is_empty() && this.filesystem().serializes();
         let grouped = folders.finish(serial);
         let threads = grouped.threads(this.threads);
         // on linux a few copies flush one by one, since one flush of the filesystem also waits
@@ -387,7 +391,7 @@ impl Placer {
             && self.can_hardlink.load(Ordering::Relaxed);
         if early_hardlink {
             let checked = check_object(object)?;
-            match link_object(&location, object, checked) {
+            match self.link(&location, object, checked) {
                 Ok(metadata) => return Ok(Put::Placed(Method::Hardlink, metadata)),
                 Err(error) => self.learn(Method::Hardlink, error)?,
             }
@@ -406,7 +410,7 @@ impl Placer {
             && self.synced.is_none()
         {
             let checked = check_object(object)?;
-            match link_object(&location, object, checked) {
+            match self.link(&location, object, checked) {
                 Ok(metadata) => return Ok(Put::Placed(Method::Hardlink, metadata)),
                 Err(error) => self.learn(Method::Hardlink, error)?,
             }
@@ -702,6 +706,40 @@ impl Placer {
     pub(crate) fn delete_folder(&self, path: &Path) -> io::Result<()> {
         check_stop(&self.stop)?;
         self.location(path, false)?.remove_dir()
+    }
+
+    /// links `object` at `location` as [`link_object`] does.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "tests refuse links through the placer")
+    )]
+    fn link(&self, location: &Location, object: &Path, checked: Metadata) -> io::Result<Metadata> {
+        #[cfg(test)]
+        if let Some(refusal) = self.link_refusal {
+            return Err(refusal());
+        }
+        link_object(location, object, checked)
+    }
+
+    /// the filesystem under the root, read once the root exists.
+    fn filesystem(&self) -> Filesystem {
+        *self.filesystem.get_or_init(|| {
+            Filesystem::chosen().unwrap_or_else(|| {
+                self.location(&self.root.join(".filesystem"), false)
+                    .map_or(Filesystem::Other, |location| location.filesystem())
+            })
+        })
+    }
+
+    /// why a file of `size` bytes cannot be placed on the root's FAT disk.
+    fn too_large(&self, size: u64) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!(
+                "{}; use a folder on a disk formatted as exFAT, NTFS, APFS or ext4",
+                crate::space::too_large(self.root.display(), "this file", size)
+            ),
+        )
     }
 
     fn location(&self, destination: &Path, make: bool) -> io::Result<Location> {

@@ -16,13 +16,16 @@ fetchloom puts the exact files a project needs into `data/`, pinned by SHA-256 i
 | a project needs a dataset | `fetchloom add <ref> --json` |
 | a cloned project has data.toml but no data/ | `fetchloom sync --json` |
 | a script needs a dataset's path | `fetchloom path <name>`; stdout is the path, or `result.path` with `--json`, and it syncs first if needed. add `--locked` where data.lock must not change |
-| download once, no project files | `fetchloom get <ref> -o <dir> --json` |
+| download once, no project files | `fetchloom get <ref> --dir <folder> --json` |
+| one file at a path the user chose | `fetchloom get <url> -o <file> --json`; `result.file` is its absolute path. it needs one link to one file, else exit 2 naming `--dir` |
 | several links, or a list of them | `fetchloom get <ref> <ref> --json` or `fetchloom get -i links.txt --json` |
 | words, not a reference | `fetchloom search <words> --json`, then use a `reference` from `result.candidates`. `--source hf,kaggle,zenodo` and `--limit <n>` narrow or widen it |
 | check data/ against the lock | `fetchloom status --json` |
 | inspect signed-in accounts | `fetchloom auth --json` |
 | check cached bytes | `fetchloom cache verify --json` |
-| what the project uses | `fetchloom list --json`; `fetchloom list <name> --json` for one dataset, with `locked_files` paths and sizes and `access`, what its source said about who may read it (`public`, `login`, `terms` or `unknown`) |
+| git left `<<<<<<<` lines in data.toml or data.lock after a merge | `fetchloom lock --json`. it merges both files without downloading; when it exits 1 with `unconfirmed`, `result.merge.conflicts` names the datasets each side changed its own way: ask the user which side to keep, then run `fetchloom lock --ours <name>` or `--theirs <name>` |
+| what the project uses | `fetchloom list --json`; `fetchloom list <name> --json` for one dataset, with `locked_files` paths, sizes, `sha256` and `url`, and `access`, what its source said about who may read it (`public`, `login`, `terms` or `unknown`) |
+| checksums for an audit, or links for another downloader | `fetchloom export --json`: `result.placed` (files in data/, archive members included, with `sha256`) and `result.sources` (downloaded files with `url` and `sha256`). `fetchloom export -o data.sha256` writes `sha256sum -c` lines, `--format links` or `--format aria2` the links. a text form is complete or refused; JSON names what is unknown in `unlocked`, `not_unpacked` and `no_link` |
 
 `<ref>` is a link, a DOI or an id: `hf:datasets/org/name`, `kaggle:owner/name`, `kaggle:competitions/slug`, `zenodo:3608990`, `figshare:34744689`, `osf:3eunr`, `dataverse:host/doi:10.7910/DVN/X`, `s3://bucket/prefix/`, `gs://bucket/prefix/`, `doi:10.5281/zenodo.3608990` or an https URL. `--select "**/*.csv"` and `--exclude` keep only some files.
 
@@ -36,7 +39,9 @@ fetchloom puts the exact files a project needs into `data/`, pinned by SHA-256 i
 - a server on this machine or its local network that only data.toml, data.lock or a `get -i` list names is refused with `network.refused`, exit 20, naming `allowed_origins`. do not set `FETCHLOOM_ALLOWED_ORIGINS` or that setting yourself; ask the user whether they trust that server.
 - never put a token in data.toml, code or a command you show. fetchloom reads keys the source's own tools saved; if none exists, ask the user to run `fetchloom auth login <source>` in their terminal.
 - `get` checks every target in an output folder before removing earlier versions; a later conflict leaves earlier files in place.
+- `get -o` leaves a file already at the path as it is: holding the same bytes it exits 0, holding others it exits 50 with `local.not_empty`. `--force` replaces it; use it only with the user's agreement.
 - `sync` keeps files a person edited and says so. `sync --force` replaces them; use it only with the user's agreement.
+- `remove` and `sync` delete only unchanged files fetchloom placed, and only inside the data folder. a warning names each folder they leave holding other files, and the old data folder once `data_dir` changes; tell the user instead of deleting those yourself.
 - a file already at a pinned path that holds the pinned bytes is adopted: sync takes it as placed and, where the drive makes hardlinks, links it to the cache, which makes it read-only. `remove` later deletes it like any placed file and warns that it was already there.
 - to preview `add`, `remove`, `sync` or `cache gc`, add `--dry-run`. it does not apply project or cache changes; `result.changes` lists the paths. explicit `FETCHLOOM_TRACE` output is still written. a kaggle rules check can read its smallest file when its listed size is at most 4 MiB; wrappers can be larger, under the 64 MiB API-response limit, and none of those bytes is kept.
 - in a container or a hosted notebook, the default cache can be read-only or lost with the session; [notebooks and containers](https://github.com/nikhil-yn-aix/fetchloom/blob/main/docs/user/notebooks.md) says where to set `FETCHLOOM_CACHE`.
@@ -49,13 +54,13 @@ fetchloom puts the exact files a project needs into `data/`, pinned by SHA-256 i
 
 | exit | kinds | what to do |
 |---|---|---|
-| 1 | `unconfirmed`, `lock.outdated` | ask before `--yes`; for `lock.outdated`, the lock is missing or differs from the manifest, so review the inputs before running `fetchloom lock` |
+| 1 | `unconfirmed`, `lock.outdated` | ask before `--yes`; after a git merge, ask which side of each dataset in `result.merge.conflicts` to keep; for `lock.outdated`, the lock is missing or differs from the manifest, so review the inputs before running `fetchloom lock` |
 | 2 | `usage` | fix the command line as `fix` or `help` says |
 | 10 | `reference.*`, `source.invalid` | check the id or link; for `reference.ambiguous`, choose a candidate from `result.candidates` |
 | 20 | `network.*`, `offline.missing` | retry later; to go online, remove `--offline` and unset `FETCHLOOM_OFFLINE` if it is `1` |
 | 30 | `integrity.mismatch` | the bytes, size, archive tree or stated hash differ from the expected pin. check any supplied `--sha256` and the source; this does not prove upstream data changed. `cache verify` means cached bytes differ, possibly through a shared hardlink. preserve edits and ask before `sync --force` restores the pins |
 | 40 | `auth.required` | ask the user to sign in in their own terminal with the command in `help`, or to accept terms at the page in `help` |
-| 50 | `local.*`, `project.*` | a local I/O or resource failure, file conflict, or broken data.toml; report the cause. `project.changed` means data.toml or data.lock changed while an add downloaded, so it wrote neither: check the change, then run the add again. an unfinished git merge conflict in data.toml or data.lock needs the user to choose what each side keeps; never pick a side for them |
+| 50 | `local.*`, `project.*` | a local I/O or resource failure, file conflict, or broken data.toml; report the cause. `project.changed` means data.toml or data.lock changed while an add downloaded, so it wrote neither: check the change, then run the add again. an unfinished git merge conflict in data.toml or data.lock is for `fetchloom lock`, as `fix` says; it never picks a side, and neither may you: `--ours` and `--theirs` only with the user's choice |
 | 130 | `interrupted` | the run was stopped; completed placements stay, unfinished copies are discarded; run it again |
 
 `cache gc` failures retain successful counts and `result.not_removed`; `cache verify` uses `result.unreadable`. these entries contain `path`, `kind`, `os_code` and `message`. use the original cause before suggesting permission changes. unreadable cache change marks stop sync and get: repair storage or access, verify and retry; never delete the marks to bypass the refusal.
@@ -69,4 +74,5 @@ a reporting failure does not roll back command effects. JSON encoding failures a
 ```python
 import fetchloom
 path = fetchloom.path("iris")  # syncs if needed and returns the folder
+iris = fetchloom.get("https://example.org/iris.csv", "iris.csv")  # one file, no project
 ```

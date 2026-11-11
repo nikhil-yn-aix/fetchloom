@@ -3,6 +3,7 @@
 
 use std::fs;
 
+use crate::export::sha256;
 #[cfg(unix)]
 use crate::support::wait_until;
 use crate::support::{Result, Sandbox, Server, delete, edit, file, json, reply, text};
@@ -47,6 +48,8 @@ fn list_shows_each_dataset_with_its_source_and_size() -> Result {
     assert_eq!(dataset["folder"], "data/iris");
     assert_eq!(dataset["locked_files"][0]["path"], "iris.csv");
     assert_eq!(dataset["locked_files"][0]["size"], IRIS.len());
+    assert_eq!(dataset["locked_files"][0]["sha256"], sha256(IRIS));
+    assert_eq!(dataset["locked_files"][0]["url"], server.url.as_str());
     assert!(dataset.get("title").is_some(), "{dataset}");
     assert_eq!(
         dataset["access"], "unknown",
@@ -102,7 +105,7 @@ fn get_offers_to_pin_a_download_in_the_project_it_ran_in() -> Result {
     assert!(sandbox.run(&["add", &server.url])?.status.success());
 
     let inside = sandbox
-        .on_a_terminal(&["get", &server.url, "-o", "again"])?
+        .on_a_terminal(&["get", &server.url, "--dir", "again"])?
         .unwrap_or_default();
 
     assert!(
@@ -773,8 +776,7 @@ fn a_project_outside_the_git_repository_needs_its_folder_named() -> Result {
 }
 
 /// a merge git could not finish in data.toml or data.lock stops a command before any request and
-/// says how to finish it, with no command offered to run for it, since only a person can choose
-/// what to keep.
+/// names `fetchloom lock`, which merges both sides and never picks one for a person.
 #[test]
 fn an_unfinished_merge_says_how_to_finish_it() -> Result {
     let sandbox = Sandbox::new()?;
@@ -797,7 +799,7 @@ fn an_unfinished_merge_says_how_to_finish_it() -> Result {
             format!("{name} has an unfinished git merge conflict")
         );
         assert_eq!(error["details"], serde_json::json!([format!("{name}:1")]));
-        assert_eq!(error["fix"], serde_json::Value::Null, "{name}");
+        assert_eq!(error["fix"], "fetchloom lock", "{name}");
         assert_eq!(report["work"]["requests"], 0);
         fs::write(&path, merged)?;
     }
@@ -1987,5 +1989,50 @@ fn a_sync_the_cache_disk_cannot_hold_asks_once_before_downloading() -> Result {
     );
     assert_eq!(document["work"]["bytes_down"], 0);
     assert!(!fresh.join("data").join("one").exists());
+    Ok(())
+}
+
+/// FAT32 holds no file of 4 GiB or more, so a sync refuses a pinned file that large before it
+/// asks or downloads anything, even when the disk is short of room, since freeing space cannot
+/// help. a file one byte smaller, or exFAT, goes on to ask.
+#[test]
+fn a_pinned_file_fat32_cannot_hold_is_refused_before_anything_downloads() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let fresh = clone(&sandbox, "fresh")?;
+    let lock = fresh.join("data.lock");
+    let text = fs::read_to_string(&lock)?;
+    let pinned = format!("size = {}", IRIS.len());
+    assert!(text.contains(&pinned), "{text}");
+    let largest: u64 = (1 << 32) - 1;
+    for (size, filesystem, kind) in [
+        (largest + 1, "fat32", "local.io"),
+        (largest, "fat32", "unconfirmed"),
+        (largest + 1, "exfat", "unconfirmed"),
+    ] {
+        fs::write(&lock, text.replace(&pinned, &format!("size = {size}")))?;
+        let cache = sandbox.folder(&format!("cache-{size}-{filesystem}"))?;
+        let output = sandbox
+            .command_in(&fresh, &["--json", "sync"])
+            .env("FETCHLOOM_CACHE", &cache)
+            .env("FETCHLOOM_TEST_FILESYSTEM", filesystem)
+            .env("FETCHLOOM_TEST_FREE", "1024")
+            .output()?;
+        let document = json(&output)?;
+        let error = &document["errors"][0];
+        assert_eq!(error["kind"], kind, "{size} on {filesystem}: {error}");
+        assert_eq!(document["work"]["requests"], 0, "{size} on {filesystem}");
+        if kind == "local.io" {
+            assert_eq!(
+                error["message"],
+                format!(
+                    "the cache at {} is on a FAT32 disk, which holds no file of 4 GiB or more, and iris/iris.csv is 4.0 GiB",
+                    cache.display()
+                )
+            );
+        }
+    }
+    assert_eq!(server.requests().len(), 1, "the add alone downloaded");
     Ok(())
 }

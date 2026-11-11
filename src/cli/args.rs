@@ -40,9 +40,9 @@ on disk: updates the data folder from data.lock, writing data.lock first if need
   fetchloom lock
   fetchloom lock --check
   fetchloom lock --upgrade iris
-  fetchloom lock --upgrade --dry-run
+  fetchloom lock --theirs iris
 
-on disk: writes data.lock and may add files to the cache. --check and --dry-run write nothing";
+on disk: writes data.lock and may add files to the cache. after a git merge, it merges data.toml and data.lock without downloading. --check and --dry-run write nothing";
 
     pub(super) const STATUS: &str = "examples:
   fetchloom status
@@ -57,6 +57,13 @@ on disk: nothing. it reads data.toml, data.lock and data/";
   fetchloom list --json
 
 on disk: nothing. it reads data.toml and data.lock";
+
+    pub(super) const EXPORT: &str = "examples:
+  fetchloom export > data.sha256
+  fetchloom export --format links iris
+  fetchloom export --format aria2 -o sources.aria2
+
+on disk: nothing, or the one file -o names, which it never replaces without --force. it reads data.toml, data.lock and what the cache recorded of each archive";
 
     pub(super) const PATH: &str = "examples:
   fetchloom path iris
@@ -96,11 +103,11 @@ on disk: notes changed cached files, which are downloaded again when next needed
 
     pub(super) const GET: &str = "examples:
   fetchloom get iris
-  fetchloom get https://huggingface.co/datasets/scikit-learn/iris -o iris
-  fetchloom get zenodo:3608990 figshare:34744689@1 -o downloads
+  fetchloom get https://example.org/iris.csv -o iris.csv
+  fetchloom get zenodo:3608990 figshare:34744689@1 --dir downloads
   fetchloom get -i links.txt
 
-on disk: writes one folder for each link, through the cache. does not create data.toml or data.lock";
+on disk: writes one folder for each link, or with -o the one file it names, through the cache. does not create data.toml or data.lock";
 
     pub(super) const SEARCH: &str = "examples:
   fetchloom search iris
@@ -462,6 +469,10 @@ pub(crate) enum Command {
     #[command(override_usage = "fetchloom list [options] [name]", help_template = TEMPLATE, after_help = examples::LIST)]
     List(List),
 
+    /// write the SHA-256 or link of each file, for other tools
+    #[command(override_usage = "fetchloom export [options] [name]...", help_template = TEMPLATE, after_help = examples::EXPORT)]
+    Export(Export),
+
     /// print where a dataset or a file in it is, syncing first if needed
     #[command(override_usage = "fetchloom path [options] <name>[/file]", help_template = TEMPLATE, after_help = examples::PATH)]
     Path(Path),
@@ -504,6 +515,7 @@ impl Command {
             Command::Lock(_) => "lock",
             Command::Status(_) => "status",
             Command::List(_) => "list",
+            Command::Export(_) => "export",
             Command::Path(_) => "path",
             Command::Cache(Cache { action: None }) => "cache",
             Command::Cache(Cache {
@@ -724,6 +736,15 @@ pub(crate) struct Lock {
     #[arg(long, conflicts_with = "upgrade", help_heading = "options")]
     pub(crate) check: bool,
 
+    /// after a git merge, keep the checked-out branch's side of a dataset the two sides
+    /// changed each their own way. repeat it for more
+    #[arg(long, value_name = "name", conflicts_with_all = ["check", "upgrade"], help_heading = "options")]
+    pub(crate) ours: Vec<String>,
+
+    /// after a git merge, keep the merged branch's side of such a dataset. repeat it for more
+    #[arg(long, value_name = "name", conflicts_with_all = ["check", "upgrade"], help_heading = "options")]
+    pub(crate) theirs: Vec<String>,
+
     #[command(flatten)]
     pub(crate) dry: DryRun,
 }
@@ -738,6 +759,38 @@ pub(crate) struct List {
     /// a dataset's name, to list the files data.lock has for it
     #[arg(value_name = "name", help_heading = "arguments")]
     pub(crate) name: Option<String>,
+}
+
+/// write the SHA-256 or link of each file, for other tools
+#[derive(Clone, Debug, clap::Args)]
+pub(crate) struct Export {
+    /// the datasets to export, by their names in data.toml; all of them when none is named
+    #[arg(value_name = "name", help_heading = "arguments")]
+    pub(crate) names: Vec<String>,
+
+    /// sha256 for each file in the data folder, as `sha256sum -c` reads them; links for each
+    /// file downloaded, with its SHA-256; aria2 for an `aria2c -i` input file
+    #[arg(long, value_enum, value_name = "format", default_value_t = Format::Sha256, hide_default_value = true, hide_possible_values = true, help_heading = "options")]
+    pub(crate) format: Format,
+
+    /// write to <file> instead of stdout. a file already there is kept
+    #[arg(short, long, value_name = "file", help_heading = "options")]
+    pub(crate) output: Option<PathBuf>,
+
+    /// replace the file -o names when it exists
+    #[arg(long, requires = "output", help_heading = "options")]
+    pub(crate) force: bool,
+}
+
+/// what `export` writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Format {
+    /// `<sha256>  <path>` for each file in the data folder, archive members included.
+    Sha256,
+    /// `<link> <sha256>` for each file downloaded.
+    Links,
+    /// each file downloaded, as an aria2c input file with `out=` and `checksum=`.
+    Aria2,
 }
 
 /// print where a dataset or a file in it is
@@ -764,18 +817,39 @@ pub(crate) struct Get {
     )]
     pub(crate) links: Vec<String>,
 
-    /// put the download in <dir> instead of a new folder named after it. with several links,
-    /// each gets its own folder inside <dir>
-    #[arg(short, long, value_name = "dir", help_heading = "options")]
+    /// write the downloaded file to <file> as it came, never unpacked. needs one link to one
+    /// file
+    #[arg(
+        short,
+        long,
+        value_name = "file",
+        conflicts_with = "dir",
+        help_heading = "options"
+    )]
     pub(crate) output: Option<PathBuf>,
+
+    /// replace a file already at <file> that holds other bytes. it stays whole until the new
+    /// file takes its name
+    #[arg(
+        long,
+        requires = "output",
+        conflicts_with = "dir",
+        help_heading = "options"
+    )]
+    pub(crate) force: bool,
+
+    /// put the download in <folder> instead of a new folder named after it. with several
+    /// links, each gets its own folder inside <folder>
+    #[arg(short, long, value_name = "folder", help_heading = "options")]
+    pub(crate) dir: Option<PathBuf>,
 
     /// read links from <file>, one per line, or from stdin for -. blank lines and lines
     /// starting with # are skipped
     #[arg(short, long, value_name = "file", help_heading = "options")]
     pub(crate) input_file: Option<PathBuf>,
 
-    /// check that the file has this SHA-256 before putting it in the folder. needs one link to
-    /// one file
+    /// check that the file has this SHA-256 before it takes its name or goes in the folder.
+    /// needs one link to one file
     #[arg(long, value_name = "hex", value_parser = sha256, help_heading = "options")]
     pub(crate) sha256: Option<Sha256>,
 
@@ -866,11 +940,41 @@ mod tests {
             ("-qC", (false, true)),
             ("-qCcache", (false, false)),
             ("-qCh", (false, false)),
-            ("-oh", (false, false)),
-            ("--output=--help", (false, false)),
+            ("-dh", (false, false)),
+            ("--dir=--help", (false, false)),
         ] {
             assert_eq!(super::help_option(&root, get, word), expected, "{word}");
         }
+    }
+
+    /// -o writes one file and --dir fills a folder, so a get takes one of them, and --force
+    /// replaces only the file -o names.
+    #[test]
+    fn output_and_dir_exclude_each_other_and_force_needs_output() {
+        for (line, kind) in [
+            (
+                &["fetchloom", "get", "zenodo:1", "-o", "a.csv", "--dir", "a"][..],
+                clap::error::ErrorKind::ArgumentConflict,
+            ),
+            (
+                &["fetchloom", "get", "zenodo:1", "--force"],
+                clap::error::ErrorKind::MissingRequiredArgument,
+            ),
+            (
+                &["fetchloom", "get", "zenodo:1", "--dir", "a", "--force"],
+                clap::error::ErrorKind::ArgumentConflict,
+            ),
+        ] {
+            assert_eq!(
+                Args::try_parse_from(line).unwrap_err().kind(),
+                kind,
+                "{line:?}"
+            );
+        }
+        assert!(
+            Args::try_parse_from(["fetchloom", "get", "zenodo:1", "-o", "a.csv", "--force"])
+                .is_ok()
+        );
     }
 
     #[test]

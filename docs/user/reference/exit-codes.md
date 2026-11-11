@@ -22,7 +22,7 @@ a cancel you choose at a question keeps its exit code: q at the dataset list exi
 
 | kind | next step |
 |---|---|
-| `unconfirmed` | check the download size and pass `--yes` only if you approve |
+| `unconfirmed` | check the download size and pass `--yes` only if you approve; after a git merge, choose a side for each dataset named with `fetchloom lock --ours <name>` or `--theirs <name>`, which `--yes` never does |
 | `lock.outdated` | run `fetchloom lock` deliberately and commit the updated lock |
 | `usage` | check arguments and [environment settings](environment.md) |
 | `reference.invalid`, `reference.unresolved`, `source.invalid` | check the reference and the source's supported access rules |
@@ -33,7 +33,7 @@ a cancel you choose at a question keeps its exit code: q at the dataset list exi
 | `integrity.mismatch` | investigate changed bytes; upgrade pins only if intended |
 | `auth.required` | obtain access and set supported credentials |
 | `local.io` | check free space, permissions and files held open |
-| `local.not_empty` | preserve existing files and choose another `get -o` folder |
+| `local.not_empty` | preserve existing files and choose another `get --dir` folder or `get -o` name; `get -o --force` replaces a file you no longer need |
 | `project.invalid` | correct or restore the manifest, lock or project folders |
 | `project.changed` | check the change made to `data.toml` or `data.lock` while the command ran, then run it again |
 | `interrupted` | retry when ready; resumable downloads may be reused |

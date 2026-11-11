@@ -1872,7 +1872,7 @@ fn get_never_takes_a_marked_object() -> Result {
     mark(&sandbox, &iris_object(&sandbox, &other)?)?;
     let folder = sandbox.folder("got")?;
 
-    let got = sandbox.run(&["get", &server.url, "-o", &folder.display().to_string()])?;
+    let got = sandbox.run(&["get", &server.url, "--dir", &folder.display().to_string()])?;
 
     let stderr = text(&got.stderr)?;
     assert_eq!(got.status.code(), Some(0), "{stderr}");
@@ -1928,7 +1928,7 @@ fn a_later_get_conflict_preserves_earlier_files() -> Result {
     use std::io::Write as _;
     let sandbox = Sandbox::new()?;
     let original = Server::start("/a.csv", vec![crate::support::file(b"old-a", "\"old\"")])?;
-    let fetched = sandbox.run(&["get", &original.url, "-o", "out"])?;
+    let fetched = sandbox.run(&["get", &original.url, "--dir", "out"])?;
     assert!(fetched.status.success(), "{}", text(&fetched.stderr)?);
     fs::write(sandbox.work().join("out/b.csv"), b"foreign")?;
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -1938,7 +1938,7 @@ fn a_later_get_conflict_preserves_earlier_files() -> Result {
     }
     let bytes = zip.finish()?.into_inner();
     let archive = Server::start("/files.zip", vec![crate::support::file(&bytes, "\"new\"")])?;
-    let output = sandbox.run(&["get", &archive.url, "-o", "out", "--json"])?;
+    let output = sandbox.run(&["get", &archive.url, "--dir", "out", "--json"])?;
     assert_eq!(output.status.code(), Some(50), "{}", text(&output.stderr)?);
     let document = crate::support::json(&output)?;
     assert_eq!(document["errors"][0]["kind"], "local.not_empty");
@@ -2391,5 +2391,39 @@ fn verify_puts_back_a_link_whose_cached_copy_quietly_changed() -> Result {
         2,
         "the changed copy is fetched again"
     );
+    Ok(())
+}
+
+/// a sync never deletes outside the data folder, so a data folder `data_dir` moved away keeps the
+/// files fetchloom placed in it, and the sync that moves it, and its dry run, say where they are.
+#[test]
+fn a_changed_data_dir_leaves_the_old_folder_and_says_so() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    sandbox.allow(&server.url);
+    let added = sandbox.run(&["add", &server.url])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let manifest = sandbox.work().join("data.toml");
+    fs::write(
+        &manifest,
+        format!(
+            "[project]\ndata_dir = \"inputs/raw\"\n\n{}",
+            fs::read_to_string(&manifest)?
+        ),
+    )?;
+
+    let said = "data still holds data/iris/iris.csv, a file fetchloom placed before data_dir changed to inputs/raw. fetchloom leaves it there; delete data when you no longer need what it holds";
+    for args in [&["--json", "sync", "--dry-run"][..], &["--json", "sync"]] {
+        let output = sandbox.run(args)?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+        let warnings = json(&output)?["warnings"].to_string();
+        assert!(warnings.contains(said), "{warnings}");
+    }
+    let work = sandbox.work();
+    assert_eq!(
+        fs::read(work.join("data").join("iris").join("iris.csv"))?,
+        V1
+    );
+    assert_eq!(fs::read(work.join("inputs/raw/iris/iris.csv"))?, V1);
     Ok(())
 }

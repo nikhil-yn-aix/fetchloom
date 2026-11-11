@@ -2,8 +2,9 @@
 //! projects. archives unpack into the folder unless `--no-extract` keeps them packed. a second run
 //! asks the server whether anything changed and moves no bytes when nothing did. several links,
 //! given on the command line or listed in `--input-file`, download together, and one that fails
-//! leaves the others to finish.
+//! leaves the others to finish. `-o` writes the one file a link resolves to instead.
 
+mod file;
 mod folder;
 
 use std::borrow::Cow;
@@ -41,6 +42,8 @@ use crate::units;
 /// what `get` did, as `--json` prints it.
 #[derive(Serialize)]
 pub(super) struct Report {
+    /// the file `-o` names, or none when get filled folders.
+    file: Option<PathBuf>,
     /// the folder of the one link asked for, or none when several were.
     folder: Option<PathBuf>,
     files: Vec<Got>,
@@ -123,9 +126,9 @@ struct Wanted {
     listing: Listing,
     files: Vec<Remote>,
     jobs: Vec<Job>,
-    /// the folder `-o` names for the one link.
+    /// the folder `--dir` names for the one link.
     chosen: Option<PathBuf>,
-    /// the folder `-o` names for several links, each in a folder of its own inside it.
+    /// the folder `--dir` names for several links, each in a folder of its own inside it.
     parent: Option<PathBuf>,
     extract: bool,
     /// the hash `--sha256` asks the one file to have.
@@ -133,13 +136,8 @@ struct Wanted {
 }
 
 pub(super) async fn run(context: &Context, args: Get) -> Result<Report, Error> {
-    // `-` reads a list for -i, but a download is a folder of files, never one stream
-    if args.output.as_deref() == Some(std::path::Path::new("-")) {
-        return Err(Error::new(
-            Kind::Usage,
-            "get writes into a folder, so -o cannot be - for stdout",
-        )
-        .help("give -o a folder name, then read the files there; `fetchloom get` prints the folder's path"));
+    if let Some(path) = &args.output {
+        file::usage(path, args.links.len(), args.input_file.is_some())?;
     }
     let links = links(context, &args).await?;
     if args.sha256.is_some() && links.len() != 1 {
@@ -253,7 +251,8 @@ fn read_list_text(path: &Path) -> Result<(String, String), Error> {
     Ok((name, text))
 }
 
-/// a link or search words alone: into the folder `-o` names, or one named after the download.
+/// a link or search words alone: into the file `-o` names, the folder `--dir` names, or one named
+/// after the download.
 async fn one(
     context: &Context,
     net: &Arc<Net>,
@@ -272,7 +271,18 @@ async fn one(
     let listing =
         engine::resolve(&context.output, &parsed.reference, net, folders.as_deref()).await?;
     engine::tell_resolved(&context.output, &listing);
-    let mut wanted = prepare(&cache, args, args.output.as_deref(), None, parsed, listing)?;
+    if let Some(path) = &args.output {
+        let (file, done) = file::one(context, net, &cache, args, path, &parsed, &listing).await?;
+        context.output.answer(&file.display().to_string());
+        tell_next(context, args, &link);
+        return Ok(Report {
+            file: Some(file),
+            folder: Some(done.folder.clone()),
+            files: done.files.clone(),
+            items: vec![Item::done(&link, &done)],
+        });
+    }
+    let mut wanted = prepare(&cache, args, args.dir.as_deref(), None, parsed, listing)?;
     approve(context, &cache, &wanted.jobs)?;
     let started = Instant::now();
     let jobs = std::mem::take(&mut wanted.jobs);
@@ -293,6 +303,7 @@ async fn one(
     context.output.answer(&done.folder.display().to_string());
     tell_next(context, args, &link);
     Ok(Report {
+        file: None,
         folder: Some(done.folder.clone()),
         files: done.files.clone(),
         items: vec![Item::done(&link, &done)],
@@ -313,7 +324,7 @@ async fn many(
     let mut wanted = Vec::with_capacity(links.len());
     for (link, resolved) in links.iter().zip(resolved) {
         let prepared = resolved.and_then(|(parsed, listing)| {
-            prepare(&cache, args, None, args.output.as_deref(), parsed, listing)
+            prepare(&cache, args, None, args.dir.as_deref(), parsed, listing)
         });
         if let Err(error) = &prepared {
             tell_failed(context, link, error);
@@ -366,6 +377,7 @@ async fn many(
     }
     let placed: usize = items.iter().map(|item| item.files.len()).sum();
     let report = Report {
+        file: None,
         folder: None,
         files: Vec::new(),
         items,
@@ -671,19 +683,8 @@ fn vouch(
     sha256: Option<Sha256>,
     taken: &mut Taken,
 ) -> Result<(), Error> {
-    if let (Some(expected), [path], [found]) = (sha256, paths, fetched)
-        && found.digest != expected
-    {
-        return Err(Error::new(
-            Kind::IntegrityMismatch,
-            format!("{path} does not match --sha256"),
-        )
-        .detail(format!(
-            "expected sha256 {}, got {}",
-            expected.short(),
-            found.digest.short()
-        ))
-        .help(SHA256_HELP));
+    if let ([path], [found]) = (paths, fetched) {
+        matches_sha256(path, &found.digest, sha256)?;
     }
     // a folder another link filled could hold files of the same name, which its bytes in the
     // cache would let this link replace
@@ -695,9 +696,26 @@ fn vouch(
                 folder.display()
             ),
         )
-        .help("fetch these links in separate runs, each with its own -o folder"));
+        .help("fetch these links in separate runs, each with its own --dir folder"));
     }
     Ok(())
+}
+
+/// refuses the bytes of the file at `path` when `--sha256` asked for others.
+fn matches_sha256(path: &str, digest: &Sha256, expected: Option<Sha256>) -> Result<(), Error> {
+    match expected {
+        Some(expected) if expected != *digest => Err(Error::new(
+            Kind::IntegrityMismatch,
+            format!("{path} does not match --sha256"),
+        )
+        .detail(format!(
+            "expected sha256 {}, got {}",
+            expected.short(),
+            digest.short()
+        ))
+        .help(SHA256_HELP)),
+        _ => Ok(()),
+    }
 }
 
 /// the folders the links of one run filled. windows and macos see `Data` and `data` as one
@@ -831,6 +849,13 @@ fn approve(context: &Context, cache: &Cache, jobs: &[Job]) -> Result<(), Error> 
         .iter()
         .filter(|job| job.fetch.cached(cache).is_none())
         .collect();
+    crate::space::cache_holds(
+        cache.root(),
+        missing
+            .iter()
+            .filter_map(|job| Some((job.label.as_str(), job.fetch.expect.size?))),
+    )
+    .map_err(Error::unchanged)?;
     let size = missing
         .iter()
         .filter_map(|job| job.fetch.expect.size)
@@ -1333,7 +1358,9 @@ mod tests {
     fn the_pin_hint_keeps_filters_and_extraction_settings() {
         let args = Get {
             links: vec!["https://example.org/data.zip".to_owned()],
-            output: Some(PathBuf::from("chosen")),
+            output: None,
+            force: false,
+            dir: Some(PathBuf::from("chosen")),
             input_file: None,
             sha256: None,
             filter: Filter {
