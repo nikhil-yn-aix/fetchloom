@@ -68,7 +68,7 @@ error: data.toml has no dataset called smal
   help: did you mean `fetchloom sync small`?
 ```
 
-a named sync never records the project as fully synced, so the next plain `sync` looks at every dataset again: it places what the named sync left out, and removes the files of a dataset gone from data.toml. a file of another dataset that stands where a named dataset needs a folder stays, even with `--force`, and its warning says to sync that dataset first, or every dataset.
+with `--json`, `result.placement` counts small's files alone, `unchanged` too, even when the whole project was already in place. a named sync never records the project as fully synced, so the next plain `sync` looks at every dataset again: it places what the named sync left out, and removes the files of a dataset gone from data.toml. a file of another dataset that stands where a named dataset needs a folder stays, even with `--force`, and its warning says to sync that dataset first, or every dataset.
 
 ## already in place
 
@@ -165,7 +165,7 @@ warning: clean's pinned result is not on this machine or a mirror, so it is left
          Ok nothing to place in data until clean is built
 ```
 
-`sync clean`, which names the recipe, and `sync --locked` stop instead with `build.needed`, exit 60, before anything is placed.
+`sync clean`, which names the recipe, stops instead with `build.needed`, exit 60, before anything is placed. `sync --locked` places every other file first, from the cache, a mirror or its source, so a source that changed a pinned file still fails it with `integrity.mismatch`, exit 30. it then stops with `build.needed`, exit 60, without the warning, and its JSON `result` keeps what it placed, with the recipes in `result.placement.unbuilt`.
 
 a recipe data.lock pins no result of yet has nothing to place: a sync of every dataset warns `clean is not built yet` with the build as help and exits 0, while `sync clean` stops with `build.needed`, exit 60.
 
@@ -215,7 +215,8 @@ a checkout this user may not write, such as a read-only mount in a job or a cont
 | inputs reject writes | placement is read-only | set `copy = true` in the dataset and sync |
 | the lock changed unexpectedly | sync updates stale locks | use `sync --locked` in a job that requires committed pins |
 | status still lists another dataset after `sync <name>` | a named sync leaves the other datasets as they are | run `fetchloom sync` |
-| `warning: exclude "images/x.png" in datasets.pets names a file inside pets.zip, which exclude does not reach` | a dataset's `exclude` chooses among the files its source lists, and the archive is one of them | run the [`fetchloom drop`](drop.md) the help names, which writes the archive's [members table](../reference/data-toml.md#files-inside-archives); a dry run warns the same way |
+| `error: data.lock pins small/small.csv at 13 bytes, but its SHA-256 is that of 12 bytes on this machine`, exit 50 | someone edited a file's size in data.lock by hand, or data.lock was damaged. the file fetchloom placed, or the cache's copy, hashes to that SHA-256 at its real size, so no source or mirror can send what data.lock pins | restore data.lock from git, or set that size back by hand. `--force` does not help, and `fetchloom lock --upgrade` pins what the source serves now, which may be other bytes |
+| `warning: exclude "images/x.png" in datasets.pets names a file inside pets.zip, which exclude does not reach` | a dataset's `exclude` chooses among the files its source lists, and the archive is one of them. sync warns when it lists the source again and the pattern matches none of those files | run the [`fetchloom drop`](drop.md) the help names, which writes the archive's [members table](../reference/data-toml.md#files-inside-archives); a dry run warns the same way |
 
 ## stopping a sync
 

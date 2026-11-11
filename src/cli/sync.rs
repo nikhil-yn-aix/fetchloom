@@ -9,7 +9,7 @@ pub(super) mod unpack;
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Instant, SystemTime};
 
 use tokio::task::JoinSet;
@@ -103,6 +103,9 @@ pub(super) struct Loop<'a> {
     unpacked: Mutex<Vec<Sha256>>,
     /// the archives this run said stay packed, by dataset and path, so each is told once.
     told_packed: Mutex<HashSet<(String, String)>>,
+    /// the exclude patterns of each dataset this run listed that matched no file its source
+    /// listed, for placing's warning about those that name files inside an archive.
+    unlisted: Mutex<plan::Unlisted>,
     /// the dataset the command's last line tells about, so its lock and placement lines stay out.
     told: Option<String>,
     /// the datasets this run works on.
@@ -113,8 +116,9 @@ pub(super) struct Loop<'a> {
     /// whether a person said yes to going on though the cache's disk may lack room, which says
     /// yes to the size of every download in the run as well.
     roomy: AtomicBool,
-    /// whether a pinned result found nowhere stops a run of every dataset, as `sync --locked`
-    /// asks, rather than being left out with a warning.
+    /// whether a pinned result found nowhere ends a run of every dataset with `build.needed`, as
+    /// `sync --locked` asks, once the rest is in place, rather than being left out with a
+    /// warning.
     stops_on_unbuilt: bool,
 }
 
@@ -132,6 +136,7 @@ impl<'a> Loop<'a> {
             cache,
             unpacked: Mutex::default(),
             told_packed: Mutex::default(),
+            unlisted: Mutex::default(),
             told: None,
             scope: Scope::All,
             wrote_lock: AtomicBool::new(false),
@@ -140,8 +145,9 @@ impl<'a> Loop<'a> {
         }
     }
 
-    /// a pinned result that neither the cache nor a mirror holds stops the run, when `stop` says
-    /// so, even where a run of every dataset would leave it out.
+    /// a pinned result that neither the cache nor a mirror holds ends the run with
+    /// `build.needed`, when `stop` says so, even where a run of every dataset would leave it out
+    /// with a warning. the caller turns what the placement left out into that error.
     pub(super) fn stopping_on_unbuilt(mut self, stop: bool) -> Self {
         self.stops_on_unbuilt = stop;
         self
@@ -194,6 +200,7 @@ impl<'a> Loop<'a> {
         }
         let mut placing =
             Placing::from_plan(self.project, manifest, plan, force, &self.scope, survey)?;
+        placing.listed(self.unlisted());
         self.ask_room(lock, &placing)?;
         let unknown = archives::of(lock, placing.unknown());
         if !unknown.is_empty() {
@@ -211,6 +218,7 @@ impl<'a> Loop<'a> {
                 &self.scope,
                 survey,
             )?;
+            placing.listed(self.unlisted());
         }
         let folder = DataFolder::found(self.project, manifest, placing.holding());
         fetch::mirrors::fill(self.context, &self.net, &self.cache, &folder, || {
@@ -226,6 +234,14 @@ impl<'a> Loop<'a> {
             .missing(&self.cache)?
             .into_iter()
             .partition(|(_, file)| file.unpacks_to.is_some());
+        // no download can bring bytes of the size data.lock pins for a SHA-256 the cache holds
+        // at another
+        for (dataset, file) in &files {
+            if let Some(actual) = place::cached_other_size(&self.cache, &file.sha256, file.size) {
+                let label = format!("{dataset}/{}", file.path);
+                return Err(place::mispinned(&label, file.size, actual));
+            }
+        }
         self.download_prepared(manifest, lock, &files).await?;
         self.unpack_locked(manifest, lock, &archives::of(lock, unpacking))
             .await?;
@@ -233,8 +249,9 @@ impl<'a> Loop<'a> {
     }
 
     /// what becomes of the results `placing` needs bytes of that `holds` says the cache lacks:
-    /// a run of every dataset leaves them out with a warning and places the rest, while a run
-    /// that names them, or `sync --locked`, stops with the build that makes them.
+    /// a run of every dataset leaves them out and places the rest, with a warning, or for `sync
+    /// --locked` without one, since it ends with the build that makes them once the rest is in
+    /// place. a run that names them stops with that build before anything.
     fn settle_unbuilt(
         &self,
         placing: &mut Placing<'_>,
@@ -244,8 +261,12 @@ impl<'a> Loop<'a> {
         if unbuilt.is_empty() {
             return Ok(());
         }
-        if self.stops_on_unbuilt || self.scope != Scope::All {
+        if self.scope != Scope::All {
             return Err(unbuilt_here(&unbuilt));
+        }
+        if self.stops_on_unbuilt {
+            placing.leave_out(&unbuilt);
+            return Ok(());
         }
         let (said, them) = match unbuilt.as_slice() {
             [name] => (
@@ -271,6 +292,23 @@ impl<'a> Loop<'a> {
         );
         placing.leave_out(&unbuilt);
         Ok(())
+    }
+
+    /// keeps the exclude patterns of `name` that match no path `listing` names, for placing.
+    fn note_unlisted(&self, name: &str, source: &Source, listing: &Listing) {
+        self.unlisted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.to_owned(), draft::unlisted(source, listing));
+    }
+
+    /// the exclude patterns of each dataset this run listed that matched no file its source
+    /// listed.
+    fn unlisted(&self) -> plan::Unlisted {
+        self.unlisted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// warns about each recipe in the run's scope whose result `lock` does not pin as building it
@@ -609,6 +647,7 @@ impl<'a> Loop<'a> {
             let Some(source) = entry.source() else {
                 continue;
             };
+            self.note_unlisted(&name, source, &listing);
             let draft = Draft::new(
                 &name,
                 entry,
@@ -751,6 +790,7 @@ impl<'a> Loop<'a> {
             &self.scope,
             survey,
         )?;
+        placing.listed(self.unlisted());
         // what the data folder holds a sync takes from there; only that sync hashes it
         let held: HashSet<Sha256> = placing
             .holding()

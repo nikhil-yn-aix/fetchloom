@@ -1,12 +1,12 @@
 # CI
 
-CI checks native behavior and filesystem paths before merge; release packaging remains a separate workflow.
+CI checks native behavior, filesystem paths and installed release artifacts before merge.
 
 ## triggers and the required check
 
 [ci.yml](https://github.com/nikhil-yn-aix/fetchloom/blob/main/.github/workflows/ci.yml) runs on pushes to main, every pull request, merge groups and manual dispatch. every run is full: there are no path filters or docs-only skips. repository permission is read-only. newer PR commits cancel their predecessors; main and dispatched revisions have separate concurrency groups. matrices do not fail fast.
 
-the one required check is `ci`, with `if: always()` and `needs: [quality, docs, test, windows, windows-fs, snapshots, musl]`. every prerequisite must report `success`; a failure, cancellation or skip fails the gate. require `ci` in branch protection, not individual platform names. no step may turn a failed test into success to get this check green.
+the one required check is `ci`, with `if: always()` and `needs: [quality, docs, test, windows, windows-fs, snapshots, artifacts]`. every prerequisite must report `success`; a failure, cancellation or skip fails the gate. require `ci` in branch protection, not individual platform names. no step may turn a failed test into success to get this check green.
 
 ## native tests
 
@@ -18,13 +18,13 @@ the one required check is `ci`, with `if: always()` and `needs: [quality, docs, 
 | `windows-11-arm` | native arm64 windows |
 | `macos-15` | native arm64 macos on APFS, python tests and HFS+ |
 
-all five install the toolchain pinned in rust-toolchain.toml and run clippy with warnings denied. linux x86_64 also runs `cargo clippy --release --locked -- -D warnings` and `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps`. the mac still checks the intel release target with `cargo check --locked --release --target x86_64-apple-darwin` and deployment target 11.0: that is compilation, not intel execution. it also checks the debug executable's system-library linkage. these checks stay until artifact journeys replace them.
+all five install the toolchain pinned in rust-toolchain.toml and run clippy with warnings denied. linux x86_64 also runs `cargo clippy --release --locked -- -D warnings` and `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps`. the mac checks the debug executable's system-library linkage. the intel cross-check is replaced by a native `macos-15-intel` artifact journey; intel does not repeat the source test suite.
 
 nextest 0.9.151 runs the ordinary unit and CLI tests, including the short Bolero properties. [.config/nextest.toml](https://github.com/nikhil-yn-aix/fetchloom/blob/main/.config/nextest.toml) sets four concurrent tests, one retry and `flaky-result = "fail"`. a test that passes only on retry still fails CI. a slow test is reported after 30 seconds; six periods terminate a hung test as failure. this is a hang guard, not a wall-clock performance assertion. `cargo test --locked --doc` runs doctests separately on every native runner.
 
 `INSTA_UPDATE=no` forbids snapshot updates. insta 1.49.0 records the snapshot paths each run references through `INSTA_SNAPSHOT_REFERENCES_FILE`; the runner converts them to repository-relative reports. the `snapshots` job checks their union against every tracked `.snap` file and rejects unused, unknown or pending snapshots. it needs all native and filesystem jobs: a reflink-only snapshot is legitimately unused on ext4, but must be exercised on a cloning filesystem. this check adds no second test run. review snapshots locally as [building and testing](building-and-testing.md#update-snapshots) describes; CI never accepts them.
 
-`cargo test` still works locally. the recipe step is built before CI starts tests; a test reuses it without invoking cargo. a local cargo test still asks cargo to refresh it once, so edits to the example are not hidden by a stale executable. test executable and fixture paths prefer Cargo's runtime paths, so an archived build can run from a different checkout directory. no test changes the process environment.
+`cargo test` still works locally. the recipe step is built before CI starts tests; a test reuses it without invoking cargo. a local cargo test still asks cargo to refresh it once, so edits to the example are not hidden by a stale executable. test executable and fixture paths prefer Cargo's runtime paths, so an archived build can run from a different checkout directory. new fixture readers use `support::workspace()` rather than a compile-time manifest path, which still names the producer's checkout. no test changes the process environment.
 
 ## selected-test proof and reports
 
@@ -36,11 +36,11 @@ reports under `target/ci` contain the selections and each run's JUnit XML. failu
 
 every native runner executes the full ordinary suite on its default disk. extra filesystems repeat the existing disk-touching selection, excluding the same substrings the old `DISKLESS` list excluded. a new disk test must not accidentally match one of those exclusions; the selection report makes that decision inspectable.
 
-linux reruns the built tests on btrfs and xfs loop images. their mounted filesystem types are checked first. a separate root-mounted FAT image lets the runner write but refuses chmod; `FETCHLOOM_TEST_NOOP_CHMOD` names it for the one writable-copy regression. macos attaches an HFS+ image for decomposed-unicode and no-reflink behavior. cleanup traps detach the images. macos first tries a normal detach, then force-detaches only its owned test image if it remains busy.
+linux reruns the built tests on btrfs and xfs loop images. their mounted filesystem types are checked first. a separate root-mounted FAT image lets the runner write but refuses chmod; `FETCHLOOM_TEST_NOOP_CHMOD` names it for the one writable-copy regression. macos attaches an HFS+ image for decomposed-unicode and no-reflink behavior. cleanup traps detach the images. macos disables Spotlight indexing immediately after attachment, records the owned device from hdiutil's plist, and makes three normal detach attempts with two-second pauses before forcing that device. it uses the device rather than the mountpoint: a failed eject can already have removed the mountpoint. cleanup preserves a failed test's exit code and fails a passing run if the owned device still cannot be detached. btrfs/xfs and HFS+ each have a 12-minute step cap; the linux step logs provisioning, mount, test and detach phases.
 
 the windows x64 job archives its checked test build once, including `recipe_step` and the libtest selection record. three jobs independently create ReFS, exFAT and FAT32 volumes, verify `Get-Volume` reports the requested filesystem, and point `TMP` and `TEMP` at that volume. each runs the entire disk selection, not one third. they depend only on the windows producer, not the slower linux/mac matrix. they check out into `source/` and use nextest's workspace remapping, exercising relocation of both executable and fixture paths. no Rust build is needed in these consumers. `finally` restores the environment and detaches the VHDX. the transfer archive is retained for one day.
 
-[building and testing](building-and-testing.md#xfs-loop-mount) gives local filesystem reproduction commands. capability-sensitive assertions still follow the filesystem's available operations; this matrix is not a promise about every NAS or cloud-file-provider implementation.
+[building and testing](building-and-testing.md#xfs-loop-mount) gives local filesystem reproduction commands. warning assertions count their exact archive hint, and the name-collision check ignores only the known no-link copy warning; FAT/exFAT must still exercise the same cases. capability-sensitive assertions still follow the filesystem's available operations; this matrix is not a promise about every NAS or cloud-file-provider implementation.
 
 ## quality
 
@@ -52,18 +52,39 @@ one linux job has separately named checks. each check runs even after an earlier
 | advisories, licenses, duplicate crates and sources | cargo-deny 0.20.2 with deny.toml |
 | workflow security and malformed workflow input | zizmor 1.32.0, offline with strict collection |
 | unused dependencies | cargo-machete 0.9.2 with metadata, followed by a Cargo.lock cleanliness check |
-| spelling | typos 1.52.2, excluding raw fixtures, snapshots, generated benchmark results and lockfiles |
+| spelling | typos 1.52.0, excluding raw fixtures, snapshots, generated benchmark results and lockfiles |
 | shell installer | ShellCheck 0.11.0 with `-s dash` |
 | PowerShell installer | PSScriptAnalyzer 1.25.0, warnings/errors except Write-Host progress on supported PowerShell 5.1+ |
 | benchmark harness logic | `python3 -m unittest discover -s bench`, using only the standard library |
 
-the benchmark itself never runs here. cargo-deny's three migration notices remain ignored with their existing reasons; duplicate versions warn. machete findings require inspection before removing dependencies. zizmor's offline mode does not audit remote action history. actions remain pinned to full commits with checkout credentials disabled; their monthly Dependabot updates have a seven-day cooldown. the existing scoped crates.io publishing token has a narrow zizmor exception until trusted publishing is configured. rust-cache 2.9.3 keeps dependency builds; PR runs restore but do not save caches.
+the benchmark itself never runs here. cargo-deny's three migration notices remain ignored with their existing reasons; duplicate versions warn. machete findings require inspection before removing dependencies. zizmor's offline mode does not audit remote action history. actions remain pinned to full commits with checkout credentials disabled; their monthly Dependabot updates have a seven-day cooldown. cargo minor/patch updates form a separate monthly group with the same cooldown; major updates remain separate, with no auto-merge. the existing scoped crates.io publishing token has a narrow zizmor exception until trusted publishing is configured. rust-cache 2.9.3 keeps dependency builds; PR runs restore but do not save caches.
 
-## musl checks
+## installed artifacts
 
-two required jobs retain the release-mode musl builds on ubuntu-24.04 and ubuntu-24.04-arm, with musl-tools and mimalloc, then check `--version`. this checks startup, not a release journey. all six target artifacts, installed wheels and installer journeys belong to the next CI slice; this gate does not pretend they already ran. [releasing](releasing.md) owns the current tag workflow and package inventory.
+[artifacts.yml](https://github.com/nikhil-yn-aix/fetchloom/blob/main/.github/workflows/artifacts.yml) is the same read-only builder called by CI and release. manual dispatch is a rehearsal: it uploads run artifacts only, with no publishing secrets or write permissions. the old version-only musl jobs are replaced, not duplicated. release tags start without restored build output.
 
-every apt install in CI and release goes through `.github/scripts/apt-install.sh`, which retries and, when the runner's resolver cannot find Ubuntu's archive, asks public resolvers instead; apt verifies the signed package lists, so the resolver cannot change what installs. an outage of the archive itself still fails provisioning, and the required gate still does not waive that job.
+| runner | packaged target | wheel interpreters |
+|---|---|---|
+| `ubuntu-24.04` | `x86_64-unknown-linux-musl` | 3.15.2 and 3.10.22 |
+| `ubuntu-24.04-arm` | `aarch64-unknown-linux-musl` | 3.15.2 |
+| `windows-2025` | `x86_64-pc-windows-msvc` | 3.15.2 and 3.10.11 |
+| `windows-11-arm` | `aarch64-pc-windows-msvc` | native 3.15.2 |
+| `macos-15-intel` | `x86_64-apple-darwin` | 3.15.2 |
+| `macos-15` | `aarch64-apple-darwin` | 3.15.2 |
+
+all six release archives are unpacked, checked for architecture, expected files and the build's executable hash, then run against a stdlib loopback server. [python/ci_journey.py](https://github.com/nikhil-yn-aix/fetchloom/blob/main/python/ci_journey.py) checks downloaded bytes and SHA-256 pins, offline restoration from a shared cache, writable-copy edit preservation, checksum refusal without publication, and archive extraction. it checks the exact version and commit. macos also checks its default cache location, the no-hardlink decision for a recognized CloudStorage path, and loading bash/zsh completions. this folder-name test does not run a real cloud provider. static-musl, Windows CRT and macos system-library/deployment-target checks remain.
+
+unpacked candidates, wheel venvs, source-install trees and receipts live under `.release/`, outside the cached Rust `target/`. a restored build cache must never supply an old installation or a successful receipt. only source-package compilation output is reused, through its explicit target directory.
+
+each wheel is built once. its bundled executable must hash to the checked binary; fresh venvs install that wheel with `--no-index --no-deps` and run `fl --version` (`fl.exe` on Windows) and `python -m fetchloom --version`. the installed helper runs real successful `sync` and `path` calls and a structured failure outside the source checkout, with a decoy global executable on PATH. its selected executable, module path, typed marker and metadata are checked. the isolated unittest folder receives only `test_helper.py` and its `wheel_scripts.py` support module, never the source `fetchloom` package. Python 3.10 is exercised only on linux and Windows x64; there is no native Windows-arm 3.10 claim.
+
+installers consume the candidate archives and checksums from loopback through `FETCHLOOM_DOWNLOAD_URL`. linux and both macs run `install.sh`; Windows x64 runs `install.ps1` under both Windows PowerShell 5.1 and PowerShell 7. installations in paths with spaces run the same journey and the installed `fl --version`; Windows explicitly runs `fl.exe` to avoid PowerShell's built-in `fl` alias for Format-List. reinstall, bad checksum, missing checksum entry, non-runnable payload and idempotent PATH updates are checked. Windows restores the raw user PATH and marker, including their registry types, in `finally`. both debs are installed, exercised through `/usr/bin/fetchloom`, then removed.
+
+linux x64 runs the printed `unrar` command, mac arm runs `unar`, and Windows x64 runs the printed absolute 7-Zip command in PowerShell, against a licensed solid-RAR fixture. spaces and an apostrophe in the filename must survive the emitted quoting. independently recorded extracted hashes and the documented destination beside the archive in `data/sample/`, not a reconstruction of the expected command, decide success. reader versions are recorded in the job log.
+
+a separate linux job runs `cargo package --locked`, installs from the unpacked `.crate` and exercises that installed program. it uses the pinned toolchain, not an additional MSRV matrix. the final inventory requires all six named targets, all required check receipts, the source install, and exactly fourteen package files with matching hashes. release downloads only `packages-*`; reports cannot leak into published assets. [releasing](releasing.md) owns publication.
+
+every apt install in CI and release goes through `.github/scripts/apt-install.sh`, which retries and, when the runner's resolver cannot find Ubuntu's archive, asks public resolvers instead; apt verifies the signed package lists, so the resolver cannot change what installs. an outage of the archive itself still fails provisioning, and the required gate still does not waive that job. each resolver attempt, including update and install together, has a two-minute hard limit and a ten-second forced-stop grace period. both phases and timeout/failure outcomes are logged. a stalled runner-resolver attempt therefore reaches the existing public-resolver fallback without waiting for the whole job timeout; a failed fallback remains red. the CI helper tests use a one-second limit and a deliberately blocked child, without changing this machine's resolver.
 
 ## documentation site
 
@@ -73,8 +94,29 @@ the required docs job runs the existing python markdown file, heading and sideba
 
 pages remains the only deploying workflow. it builds the default branch and adds the signed apt repository from the latest published release before deploying the complete site. PR checks receive no apt key, pages-write or OIDC permission. [releasing](releasing.md#apt-repository) describes that publication boundary.
 
+## scheduled deep checks
+
+[deep.yml](https://github.com/nikhil-yn-aix/fetchloom/blob/main/.github/workflows/deep.yml) runs weekly on Tuesday and accepts manual dispatch. it has no publishing permissions or secrets. dispatch `check=coverage`, `fuzz` or `links` for one lane; `all` runs those three, not mutation testing. no deep job soft-fails, and none runs the benchmark lab.
+
+| check | bound and result |
+|---|---|
+| linux coverage | cargo-llvm-cov 0.9.1, the pinned Rust with llvm-tools-preview, and nextest 0.9.151; 45-minute job cap |
+| all eight [Bolero targets](fuzzing.md#targets) | cargo-bolero 0.13.5, nightly-2026-11-03, five minutes per target with one fuzz worker, 10-second input timeout and 64 KiB maximum input; each job has a 25-minute cap |
+| external documentation links | lychee 0.24.2, four concurrent requests, 20-second request timeout and one retry; 15-minute job cap |
+| manual mutation pilot | cargo-mutants 27.1.0; one existing `src/**/*.rs` file, at most ten explicitly listed mutants, two workers; 120-second test and 600-second build timeouts, 20-minute command and 30-minute job caps |
+
+coverage has a separate build cache and retains LCOV, JSON and JUnit for fourteen days. its step summary reports lines, functions and regions, with no percentage threshold. the check requires executed functions in this checkout's `src/main.rs`, so a report missing CLI subprocess profiles fails. compare reports only for the same configuration; there is no external uploader or automated historical comparison.
+
+nightly-2026-11-01 cannot compile zvariant_utils because of [Rust regression 165263](https://github.com/rust-lang/rust/issues/165263); the fuzz lane uses the fixed dated nightly above and explicitly selects the GNU target rather than cargo-bolero's build-host default. fuzzing has separate nightly build caches. each target's log and crashes are retained for fourteen days, including on failure. corpus input is not restored or uploaded; each weekly run starts fresh. dependencies are fetched with the lockfile first, then the fuzz run is offline and checks that Cargo.lock stayed unchanged. an outer timeout also bounds compilation plus fuzzing; timeout or a crash remains a failure, never a no-crash success.
+
+mutation testing is manual only: dispatch `check=mutants` and `file=src/cli/sync/place.rs`, or another one-file scope. JSON discovery selects a consecutive slice of at most ten mutants. the tool previews that slice before execution, and its planned and completed inventories must match the saved names. a name regex is not used: cargo-mutants 27.1.0 does not apply it to every struct-field mutation. the unmutated baseline is mandatory, using the ordinary Cargo test runner over all test targets. surviving mutants, baseline failures and timeouts stay red. scope, logs and outcomes upload for fourteen days. investigate a missed mutation before deciding whether it warrants a test; do not broaden to the whole crate to chase a score.
+
+external links stay outside PR correctness: an unavailable service can make the weekly check red without implying a product regression. its report is kept in the step summary and run artifacts. the required docs job still checks rendered local links offline.
+
 ## live-source checks
 
-[live.yml](https://github.com/nikhil-yn-aix/fetchloom/blob/main/.github/workflows/live.yml) still runs the ignored public-service tests weekly on linux and windows, outside the required result. [mac-e2e.yml](https://github.com/nikhil-yn-aix/fetchloom/blob/main/.github/workflows/mac-e2e.yml) remains manually dispatched until its unique checks are moved into deterministic artifact and weekly live journeys. neither is replaced by this slice.
+[live.yml](https://github.com/nikhil-yn-aix/fetchloom/blob/main/.github/workflows/live.yml) runs the ignored public-service tests weekly on linux, Windows and macos, outside the required result. `--nocapture` keeps credential-dependent skips visible; their lines also appear in the step summary. no credentials are supplied by the workflow. logs are retained for fourteen days, and all jobs have a 45-minute timeout.
+
+macos additionally runs the small public Zenodo add/restore/get and catalog-search journey in `python/mac_live.py`. the standalone mac workflow is removed. its deterministic cache-location, shared-cache, CloudStorage-path, offline-auth and completion checks now belong to the [artifact journey](#installed-artifacts), so they no longer depend on service uptime. live failures need classification as service, configuration or product failures; they are not retried until green.
 
 related: [engineering loop](README.md), [building and testing](building-and-testing.md), [releasing](releasing.md), [placing](../architecture/placing.md).

@@ -91,6 +91,54 @@ fn a_proxy_on_this_machine_carries_a_host_that_was_typed() -> Result {
     Ok(())
 }
 
+/// a link typed over http to a site that sends it on to https, as most sites do, is followed:
+/// the https origin is another origin, which nobody trusted, and so may reach any public
+/// address. a scripted proxy stands in for the site, which answers the tunnel with 502.
+#[test]
+fn a_typed_http_link_follows_its_site_to_https() -> Result {
+    let sandbox = Sandbox::new()?;
+    let link = "http://data.example.invalid/iris.csv";
+    let upgrade = reply(
+        "301 Moved Permanently",
+        &[
+            ("Location", "https://data.example.invalid/iris.csv"),
+            ("Content-Length", "0"),
+        ],
+        b"",
+    );
+    let site = Server::start(
+        "",
+        vec![
+            upgrade,
+            reply("502 Bad Gateway", &[("Content-Length", "0")], b""),
+        ],
+    )?;
+    let output = sandbox
+        .command(&["--json", "get", link])
+        .env("HTTP_PROXY", &site.url)
+        .env("HTTPS_PROXY", &site.url)
+        .env("NO_PROXY", "")
+        .env("no_proxy", "")
+        .env("FETCHLOOM_RETRIES", "0")
+        .output()?;
+    let asked: Vec<String> = site
+        .requests()
+        .iter()
+        .filter_map(|head| head.lines().next().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            format!("get {link} http/1.1"),
+            "connect data.example.invalid:443 http/1.1".to_owned()
+        ],
+        "{}",
+        text(&output.stdout)?
+    );
+    assert_ne!(json(&output)?["errors"][0]["kind"], "network.refused");
+    Ok(())
+}
+
 /// a proxy that wants a login answers 407, to a tunnel for https and to a plain http request
 /// alike. fetchloom names the proxy rather than the site, and stops there: another try gets no
 /// further, and the help says what each kind of login needs.
@@ -168,16 +216,21 @@ fn a_proxy_setting_that_names_no_proxy_stops_before_any_request() -> Result {
             .env("no_proxy", "")
             .output()?;
         assert_eq!(output.status.code(), Some(2), "{}", text(&output.stdout)?);
+        let displayed_variable = if cfg!(windows) {
+            variable.to_ascii_uppercase()
+        } else {
+            variable.to_owned()
+        };
         let error = &json(&output)?["errors"][0];
         assert_eq!(error["kind"], "usage", "{error}");
         assert_eq!(
             error["message"],
-            format!("{variable} is \"{shown}\", which is not a proxy address")
+            format!("{displayed_variable} is \"{shown}\", which is not a proxy address")
         );
         assert_eq!(
             error["help"],
             format!(
-                "set {variable} to a proxy, such as http://proxy.example.org:8080, or unset {variable} to connect without one. `fetchloom help environment` lists the proxy settings"
+                "set {displayed_variable} to a proxy, such as http://proxy.example.org:8080, or unset {displayed_variable} to connect without one. `fetchloom help environment` lists the proxy settings"
             )
         );
     }

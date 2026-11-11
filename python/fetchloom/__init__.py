@@ -28,7 +28,11 @@ _SWITCHES = {
     "--locked": "locked",
     "--verify": "verify",
 }
-_VALUES = {"-o": "path", "--output": "path", "--dir": "folder", "--sha256": "sha256"}
+_VALUES = {"-o": "path", "--output": "path", "--dir": "folder", "--sha256": "sha256", "-C": "project"}
+# an example or command in backticks, or input fetchloom quotes, as in `found no dataset matching "x"`
+_QUOTED = re.compile(r'`[^`]*`|"[^"]*"')
+# how fetchloom says that no folder from -C upward holds a project
+_NO_PROJECT = "there is no data.toml in this folder or any folder above it"
 
 
 def __dir__() -> list[str]:
@@ -97,8 +101,8 @@ def path(
     ``locked=True`` never changes data.lock: when that sync would, it raises :class:`Error`
     with kind ``lock.outdated``.
     """
-    arguments = _options(["path", name], yes, offline, locked)
-    return Path(_run(arguments, project, {"yes", "offline", "locked"})["path"])
+    arguments = _options(["path"], yes, offline, locked)
+    return Path(_run([*arguments, "--", name], project, {"project", "yes", "offline", "locked"})["path"])
 
 
 def sync(
@@ -136,12 +140,15 @@ def sync(
     named = [names] if isinstance(names, str) else list(names)
     if named:
         arguments += ["--", *named]
-    result = _run(arguments, project, {"yes", "offline", "locked", "verify"})
+    result = _run(arguments, project, {"project", "yes", "offline", "locked", "verify"})
     placement = result.get("placement") or {}
     kept = [file["path"] for file in placement.get("kept", [])]
     if strict and kept:
         files = "1 file in the data folder differs" if len(kept) == 1 else f"{len(kept)} files in the data folder differ"
-        force = " ".join(["fetchloom sync --force", *named])
+        # a person may run it from another folder, such as a notebook's own project
+        words = ["fetchloom"] if os.fspath(project) == "." else ["fetchloom", "-C", result["project"]]
+        words += ["sync", "--force", *(["--", *named] if named else [])]
+        force = " ".join(_shell_word(word) for word in words)
         raise Error(
             "conflict.kept",
             f"{files} from data.lock",
@@ -202,6 +209,16 @@ def _local(path: str | os.PathLike[str]) -> str:
     return os.path.expanduser(os.fspath(path))
 
 
+def _shell_word(word: str, windows: bool = sys.platform == "win32") -> str:
+    """``word`` quoted as fetchloom quotes the commands it suggests, so a shell reads it as typed."""
+    if word and all(c.isascii() and (c.isalnum() or c in "-_./:@%+=,~") for c in word):
+        return word
+    if any(c in word for c in "'\"$`\\"):
+        quoted = word.replace("'", "''") if windows else word.replace("'", "'\"'\"'")
+        return f"'{quoted}'"
+    return f'"{word}"'
+
+
 def _options(arguments: list[str], yes: bool, offline: bool, locked: bool) -> list[str]:
     for flag, wanted in [("--yes", yes), ("--offline", offline), ("--locked", locked)]:
         if wanted:
@@ -232,7 +249,10 @@ def _run(arguments: list[str], project: str | os.PathLike[str], keywords: set[st
     if answer["status"] != "ok":
         error = answer["errors"][0]
         help = error["help"]
-        if help:
+        if error["kind"] == "project.invalid" and error["message"].startswith(_NO_PROJECT):
+            # a script or notebook often runs in another folder than its project's
+            help = _no_project(project)
+        elif help:
             # the program quotes its own command line, which holds the flags this helper adds
             help = help.replace("`fetchloom --json ", "`fetchloom ")
             if os.fspath(project) == ".":
@@ -244,11 +264,22 @@ def _run(arguments: list[str], project: str | os.PathLike[str], keywords: set[st
     return answer["result"]
 
 
+def _no_project(project: str | os.PathLike[str]) -> str:
+    """the help for a ``project`` that holds no data.toml, and has none above it."""
+    folder = _local(project)
+    add = "fetchloom add <link>" if os.fspath(project) == "." else f"fetchloom -C {_shell_word(folder)} add <link>"
+    return (
+        "give project= the folder that holds data.toml, "
+        f"or run `{add}` to start a project in {os.path.abspath(folder)}"
+    )
+
+
 def _spoken(text: str, keywords: set[str]) -> str:
     """``text`` with each flag a helper sets for one of ``keywords`` named as a python caller
     sets it: ``add --force`` reads ``pass force=True``, ``-o`` reads ``the path argument``, and
-    an example in backticks, as `` `-o results/iris.csv` ``, reads `` `path='results/iris.csv'` ``.
-    a command in backticks stays as a person types it at a terminal.
+    an example in backticks, as `` `-o results/iris.csv` `` or `` `--output=results/iris.csv` ``,
+    reads `` `path='results/iris.csv'` ``. a command in backticks stays as a person types it at
+    a terminal, and input fetchloom quotes, as ``"--dir=zzz"``, stays as it was given.
     """
     switches = {flag: name for flag, name in _SWITCHES.items() if name in keywords}
     values = {flag: name for flag, name in _VALUES.items() if name in keywords}
@@ -263,14 +294,15 @@ def _spoken(text: str, keywords: set[str]) -> str:
             return f"{'pass ' if added else ''}{switches[flag]}=True"
         return f"{added or ''}the {values[flag]} argument"
 
-    # backticks alternate prose and code, so every second part is code
-    parts = text.split("`")
-    for index, part in enumerate(parts):
-        if index % 2:
-            parts[index] = _example(part, switches, values)
-        else:
-            parts[index] = found.sub(named, part)
-    return "`".join(parts)
+    spoken = []
+    prose = 0
+    for quoted in _QUOTED.finditer(text):
+        spoken.append(found.sub(named, text[prose:quoted.start()]))
+        part = quoted.group()
+        spoken.append(f"`{_example(part[1:-1], switches, values)}`" if part.startswith("`") else part)
+        prose = quoted.end()
+    spoken.append(found.sub(named, text[prose:]))
+    return "".join(spoken)
 
 
 def _example(code: str, switches: dict[str, str], values: dict[str, str]) -> str:
@@ -279,8 +311,11 @@ def _example(code: str, switches: dict[str, str], values: dict[str, str]) -> str
     spoken = []
     while words:
         word = words.pop(0)
+        flag, equals, value = word.partition("=")
         if word in switches:
             spoken.append(f"{switches[word]}=True")
+        elif equals and flag in values:
+            spoken.append(f"{values[flag]}={value!r}")
         elif word in values and words:
             spoken.append(f"{values[word]}={words.pop(0)!r}")
         else:

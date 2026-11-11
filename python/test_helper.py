@@ -29,16 +29,17 @@ class HelperOptions(unittest.TestCase):
                         with patch.object(fetchloom.subprocess, "run", return_value=response) as run:
                             if command == "path":
                                 actual = fetchloom.path("iris/data.csv", Path("project"), **flags)
-                                arguments = ["path", "iris/data.csv"]
                             else:
                                 actual = fetchloom.sync(Path("project"), **flags)
-                                arguments = ["sync"]
+                    arguments = [command]
                     if yes:
                         arguments.append("--yes")
                     if offline:
                         arguments.append("--offline")
                     if locked:
                         arguments.append("--locked")
+                    if command == "path":
+                        arguments += ["--", "iris/data.csv"]
                     self.assertEqual(actual, Path("resolved"))
                     self.assertEqual(run.call_args.args[0], ["fetchloom", "--json", "-C", "project", *arguments])
                     self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
@@ -50,6 +51,23 @@ class HelperOptions(unittest.TestCase):
             fetchloom.sync(".", True)
         with self.assertRaises(TypeError):
             fetchloom.sync(".", ["iris"])
+
+    def test_a_name_like_an_option_stays_a_name(self):
+        def program(argv, **_):
+            # as fetchloom does, it reads -h before any -- as a request for help, which has no path
+            options = argv[: argv.index("--")] if "--" in argv else argv
+            if "-h" in options:
+                document = {"status": "ok", "command": "help", "result": {"commands": [], "options": []}, "warnings": []}
+                return subprocess.CompletedProcess(argv, 0, json.dumps(document), "")
+            error = {"kind": "usage", "message": f"data.toml has no dataset called {argv[-1]}", "details": [], "help": None}
+            return subprocess.CompletedProcess(argv, 2, json.dumps({"status": "error", "errors": [error], "warnings": []}), "")
+
+        with patch.object(fetchloom, "_program", return_value="fetchloom"):
+            with patch.object(fetchloom.subprocess, "run", side_effect=program) as run:
+                with self.assertRaises(fetchloom.Error) as raised:
+                    fetchloom.path("-h", "p", yes=True)
+        self.assertEqual(raised.exception.message, "data.toml has no dataset called -h")
+        self.assertEqual(run.call_args.args[0], ["fetchloom", "--json", "-C", "p", "path", "--yes", "--", "-h"])
 
     def test_sync_verify_hashes_every_placed_file_as_the_cli_does(self):
         response = subprocess.CompletedProcess(
@@ -99,7 +117,7 @@ class HelperOptions(unittest.TestCase):
         self.assertEqual(raised.exception.kind, "conflict.kept")
         self.assertEqual(raised.exception.details, ["data/iris/iris.csv"])
         self.assertEqual(raised.exception.message, "1 file in the data folder differs from data.lock")
-        self.assertEqual(raised.exception.help, "save any changes you need, then run `fetchloom sync --force`")
+        self.assertEqual(raised.exception.help, "save any changes you need, then run `fetchloom -C p sync --force`")
 
     def test_strict_help_forces_only_the_named_datasets(self):
         kept = {"project": "p", "placement": {"kept": [{"path": "data/iris/iris.csv", "reason": "changed"}]}}
@@ -109,11 +127,47 @@ class HelperOptions(unittest.TestCase):
         with patch.object(fetchloom, "_program", return_value="fetchloom"):
             with patch.object(fetchloom.subprocess, "run", return_value=response):
                 with self.assertRaises(fetchloom.Error) as raised:
-                    fetchloom.sync("p", names=["iris", "flowers"], strict=True)
+                    fetchloom.sync(names=["iris", "flowers"], strict=True)
         self.assertEqual(
             raised.exception.help,
-            "save any changes you need, then run `fetchloom sync --force iris flowers`",
+            "save any changes you need, then run `fetchloom sync --force -- iris flowers`",
         )
+
+    @unittest.skipUnless(os.name == "posix", "runs the suggested command in a posix shell")
+    def test_strict_help_forces_the_project_it_synced(self):
+        # a notebook in project A syncs project B: the command it is told to run must change B
+        root = "/work/haz B's $data"
+        kept = {"project": root, "placement": {"kept": [{"path": "data/plain/plain.csv", "reason": "foreign"}]}}
+        response = subprocess.CompletedProcess(
+            [], 0, json.dumps({"status": "ok", "result": kept, "warnings": []}), ""
+        )
+        for project, words in [
+            ("../haz B's $data", ["-C", root, "sync", "--force", "--", "plain", "iris"]),
+            (".", ["sync", "--force", "--", "plain", "iris"]),
+        ]:
+            with self.subTest(project=project):
+                with patch.object(fetchloom, "_program", return_value="fetchloom"):
+                    with patch.object(fetchloom.subprocess, "run", return_value=response):
+                        with self.assertRaises(fetchloom.Error) as raised:
+                            fetchloom.sync(project, names=["plain", "iris"], strict=True)
+                command = raised.exception.help.split("`")[1]
+                # a stand-in fetchloom prints each word the shell hands it
+                shell = subprocess.run(
+                    ["sh", "-c", "fetchloom() { printf '%s\\0' \"$@\"; }; " + command],
+                    capture_output=True, check=True,
+                )
+                self.assertEqual(shell.stdout.decode().split("\0")[:-1], words)
+
+    def test_suggested_words_are_quoted_as_fetchloom_quotes_them(self):
+        for word, posix, windows in [
+            ("plain", "plain", "plain"),
+            ("my project", '"my project"', '"my project"'),
+            ("ada's project", "'ada'\"'\"'s project'", "'ada''s project'"),
+            ("", '""', '""'),
+        ]:
+            with self.subTest(word=word):
+                self.assertEqual(fetchloom._shell_word(word, windows=False), posix)
+                self.assertEqual(fetchloom._shell_word(word, windows=True), windows)
 
     def test_strict_names_several_files_in_the_plural(self):
         files = [{"path": f"data/iris/{name}", "reason": "changed"} for name in ["a.csv", "b.csv"]]
@@ -173,7 +227,7 @@ class GetOptions(unittest.TestCase):
         with patch.object(fetchloom, "_program", return_value="fetchloom"):
             with patch.object(fetchloom.subprocess, "run", return_value=response) as run:
                 fetchloom.path("~iris", "~/project")
-        self.assertEqual(run.call_args.args[0][3:], [f"{home}/project", "path", "~iris"])
+        self.assertEqual(run.call_args.args[0][3:], [f"{home}/project", "path", "--", "~iris"])
 
     def test_get_takes_a_path_or_a_folder_not_both(self):
         with patch.object(fetchloom.subprocess, "run") as run:
@@ -264,6 +318,46 @@ class Errors(unittest.TestCase):
                             fetchloom.path("iris", project)
                 self.assertEqual(raised.exception.help, shown)
 
+    def test_a_script_outside_its_project_is_told_to_pass_project(self):
+        missing = "there is no data.toml in this folder or any folder above it"
+        start = "run `fetchloom add <link>` to start a project here"
+        elsewhere = os.path.abspath("elsewhere")
+        for call, message, help, shown in [
+            (
+                lambda: fetchloom.path("processed"),
+                missing,
+                start,
+                "give project= the folder that holds data.toml, "
+                f"or run `fetchloom add <link>` to start a project in {os.getcwd()}",
+            ),
+            (
+                lambda: fetchloom.sync("elsewhere"),
+                f"{missing} inside the git repository at /work",
+                f"{start}, or give -C the folder of a project outside this repository, "
+                "as in `fetchloom -C <folder> <command>`",
+                "give project= the folder that holds data.toml, "
+                f"or run `fetchloom -C elsewhere add <link>` to start a project in {elsewhere}",
+            ),
+            (
+                lambda: fetchloom.path("processed", "elsewhere"),
+                "data.toml is not valid TOML: unclosed table, expected `]`",
+                "fix that line, then run `fetchloom --json -C elsewhere path -- processed` again",
+                "fix that line, then run `fetchloom -C elsewhere path -- processed` again",
+            ),
+        ]:
+            answer = {
+                "status": "error",
+                "errors": [{"kind": "project.invalid", "message": message, "details": [], "help": help}],
+                "warnings": [],
+            }
+            response = subprocess.CompletedProcess([], 50, json.dumps(answer), "")
+            with self.subTest(message=message):
+                with patch.object(fetchloom, "_program", return_value="fetchloom"):
+                    with patch.object(fetchloom.subprocess, "run", return_value=response):
+                        with self.assertRaises(fetchloom.Error) as raised:
+                            call()
+                self.assertEqual((raised.exception.message, raised.exception.help), (message, shown))
+
     def test_help_names_the_keywords_a_python_caller_sets(self):
         # help is written for a person at a terminal; a command in backticks stays one they type
         for helper, help, shown in [
@@ -289,6 +383,21 @@ class Errors(unittest.TestCase):
             ),
             (
                 "get",
+                "name the file inside it, as in `--output=results/iris.csv`",
+                "name the file inside it, as in `path='results/iris.csv'`",
+            ),
+            (
+                "get",
+                "unpack it into a folder with `--dir=flowers`",
+                "unpack it into a folder with `folder='flowers'`",
+            ),
+            (
+                "get",
+                "check the connection and run `fetchloom get --output=u.csv -- https://example.org/u.csv` again",
+                "check the connection and run `fetchloom get --output=u.csv -- https://example.org/u.csv` again",
+            ),
+            (
+                "get",
                 "run it again without --offline to download it once. "
                 "after that, `fetchloom get <link> --offline` reuses it",
                 "run it again without offline=True to download it once. "
@@ -298,6 +407,16 @@ class Errors(unittest.TestCase):
                 "sync",
                 "add --yes to download it without being asked, or --locked-ish words stay",
                 "pass yes=True to download it without being asked, or --locked-ish words stay",
+            ),
+            (
+                "sync",
+                "give -C a folder that exists and that you may open",
+                "give the project argument a folder that exists and that you may open",
+            ),
+            (
+                "path",
+                "give -C a folder that exists and that you may open",
+                "give the project argument a folder that exists and that you may open",
             ),
             ("path", "add --force to replace it", "add --force to replace it"),
         ]:
@@ -318,6 +437,34 @@ class Errors(unittest.TestCase):
                             else:
                                 fetchloom.path("iris")
                 self.assertEqual(raised.exception.help, shown)
+
+    def test_quoted_input_stays_as_typed(self):
+        # fetchloom quotes what it was given, which a keyword's name would misquote
+        for call, message, shown in [
+            (
+                lambda: fetchloom.get("--dir=zzz"),
+                'found no dataset matching "--dir=zzz"',
+                'found no dataset matching "--dir=zzz"',
+            ),
+            (
+                lambda: fetchloom.get("--yes", offline=True),
+                'searching for "--yes" needs the internet',
+                'searching for "--yes" needs the internet',
+            ),
+            (lambda: fetchloom.sync(""), "-C needs a value", "the project argument needs a value"),
+        ]:
+            answer = {
+                "status": "error",
+                "errors": [{"kind": "usage", "message": message, "details": [], "help": None}],
+                "warnings": [],
+            }
+            response = subprocess.CompletedProcess([], 2, json.dumps(answer), "")
+            with self.subTest(message=message):
+                with patch.object(fetchloom, "_program", return_value="fetchloom"):
+                    with patch.object(fetchloom.subprocess, "run", return_value=response):
+                        with self.assertRaises(fetchloom.Error) as raised:
+                            call()
+                self.assertEqual(raised.exception.message, shown)
 
     def test_messages_details_and_warnings_name_the_keywords_too(self):
         answer = {
@@ -437,7 +584,8 @@ class ProgramDiscovery(unittest.TestCase):
     def test_user_scripts_follow_the_interpreters_preferred_scheme(self):
         with patch.object(fetchloom.sysconfig, "get_preferred_scheme", return_value="custom_user") as preferred:
             with patch.object(fetchloom.sysconfig, "get_path", return_value="") as get_path:
-                with patch.object(fetchloom.shutil, "which", return_value="from-path"):
+                with patch.object(Path, "is_file", return_value=False), \
+                     patch.object(fetchloom.shutil, "which", return_value="from-path"):
                     self.assertEqual(fetchloom._program(), "from-path")
         preferred.assert_called_once_with("user")
         get_path.assert_any_call("scripts", "custom_user")

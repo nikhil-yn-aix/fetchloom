@@ -232,22 +232,47 @@ pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, 
     .await?;
     // a project that became a git repository after its add gets its ignore rule now
     ignore_data(&work, &manifest)?;
-    tell_synced(
-        context,
-        &project,
-        &manifest,
-        &work.scope,
-        lock_changed,
-        &placement,
-        args.verify,
-    );
-    Ok(Report {
-        selected: Some(work.scope.clone()),
-        project: project.root,
-        datasets: pins,
-        lock_changed,
-        placement: Some(placement),
-        ..Report::default()
+    // a locked run places what the sources serve before it stops for the results only a
+    // build makes, so a job still checks every source
+    let stops = args.locked && !placement.unbuilt.is_empty();
+    if !stops {
+        tell_synced(
+            context,
+            &project,
+            &manifest,
+            &work.scope,
+            lock_changed,
+            &placement,
+            args.verify,
+        );
+    }
+    unbuilt_locked(
+        stops,
+        Report {
+            selected: Some(work.scope.clone()),
+            project: project.root,
+            datasets: pins,
+            lock_changed,
+            placement: Some(placement),
+            ..Report::default()
+        },
+    )
+}
+
+/// `report`, or when the run `stops` for the recipes whose pinned results its placement left
+/// out, the `build.needed` error for them, which keeps it.
+fn unbuilt_locked(stops: bool, report: Report) -> Result<Report, Error> {
+    let unbuilt = report
+        .placement
+        .as_ref()
+        .map_or(&[][..], |placement| &placement.unbuilt);
+    if !stops || unbuilt.is_empty() {
+        return Ok(report);
+    }
+    let error = engine::unbuilt_here(unbuilt);
+    Err(match serde_json::to_value(&report) {
+        Ok(value) => error.with_result(value),
+        Err(_) => error,
     })
 }
 
@@ -309,7 +334,8 @@ fn settled_unheld(
     if args.verify {
         survey.verify(&project.root, &scope)?;
     }
-    let Some(placement) = place::untouched(project, &manifest, &survey, &seen, false)? else {
+    let Some(placement) = place::untouched(project, &manifest, &survey, &seen, false, &scope)?
+    else {
         return Ok(None);
     };
     if project.ignored_in_git(&manifest.data_dir)?.is_some() {
@@ -502,17 +528,23 @@ async fn preview_sync(
     .await?;
     preview_ignore(&work, manifest)?;
     let nothing = !outcome.lock_changed && outcome.placed.changes_nothing();
-    dry_run_done(
-        &context.output,
-        nothing
-            .then(|| in_place(&work.scope, args.verify))
-            .as_deref(),
-    );
+    let stops = args.locked && !outcome.placed.placement.unbuilt.is_empty();
+    if !stops {
+        dry_run_done(
+            &context.output,
+            nothing
+                .then(|| in_place(&work.scope, args.verify))
+                .as_deref(),
+        );
+    }
     let pins = outcome.pins.clone();
-    Ok(Report {
-        selected: Some(work.scope.clone()),
-        ..Report::dry(project.root.clone(), pins, outcome)
-    })
+    unbuilt_locked(
+        stops,
+        Report {
+            selected: Some(work.scope.clone()),
+            ..Report::dry(project.root.clone(), pins, outcome)
+        },
+    )
 }
 
 pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, Error> {
@@ -795,10 +827,43 @@ fn check(
     if let Some(error) = needs_building(&unbuilt) {
         return Err(error);
     }
+    if let Some(error) = mispinned(project, manifest, old, scope) {
+        return Err(error);
+    }
     Ok(Report {
         project: project.root.clone(),
         ..Report::default()
     })
+}
+
+/// a file data.lock pins in `scope` at another size than the bytes its SHA-256 names, as a file
+/// fetchloom placed shows them: one the state records with that SHA-256 that still looks as
+/// placed and hashes to it. only a file the state records at another size is read.
+fn mispinned(project: &Project, manifest: &Manifest, lock: &Lock, scope: &Scope) -> Option<Error> {
+    let (state, _) = project.state();
+    if state.files.is_empty() {
+        return None;
+    }
+    for locked in lock
+        .datasets
+        .iter()
+        .filter(|locked| scope.includes(&locked.name))
+    {
+        let folder = plan::folder(manifest, &locked.name);
+        for file in locked.files.iter().filter(|file| file.unpacks_to.is_none()) {
+            let path = format!("{folder}/{}", file.path);
+            let Some(placed) = state.files.get(&path) else {
+                continue;
+            };
+            if let Some(actual) =
+                place::placed_other_size(&project.root.join(&path), placed, &file.sha256, file.size)
+            {
+                let label = format!("{}/{}", locked.name, file.path);
+                return Some(place::mispinned(&label, file.size, actual));
+            }
+        }
+    }
+    None
 }
 
 /// the error for recipes whose result data.lock does not pin as building them now would make,
@@ -911,7 +976,8 @@ pub(super) async fn sync_all(
     disk::audit(work.project, &survey, &work.cache)?;
     let seen = match read {
         Read::Settled(seen) => {
-            if let Some(placement) = place::untouched(work.project, manifest, &survey, seen, true)?
+            if let Some(placement) =
+                place::untouched(work.project, manifest, &survey, seen, true, &work.scope)?
             {
                 work.tell_stale(manifest, old.as_ref().unwrap_or(&Lock::default()));
                 // files hashing found unchanged settle with a state written now; a project folder
@@ -1010,7 +1076,8 @@ pub(super) async fn preview_all(
     }
     let damaged = work.damaged_objects(&survey)?;
     if let Some(seen) = seen
-        && let Some(placement) = place::untouched(work.project, manifest, &survey, seen, false)?
+        && let Some(placement) =
+            place::untouched(work.project, manifest, &survey, seen, false, &work.scope)?
     {
         work.tell_stale(manifest, old.as_ref().unwrap_or(&Lock::default()));
         return Ok(Outcome {
@@ -1675,7 +1742,7 @@ pub(crate) mod tests {
         };
         let survey = Survey::read(&project, &manifest.data_dir, first.threads);
         assert!(
-            place::untouched(&project, &manifest, &survey, &seen, false)
+            place::untouched(&project, &manifest, &survey, &seen, false, &Scope::All)
                 .unwrap()
                 .is_some(),
             "the project is not settled"

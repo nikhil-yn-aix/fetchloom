@@ -2112,11 +2112,14 @@ fn a_cancelled_download_of_a_sync_says_nothing_changed_only_when_so() -> Result 
         let output = sandbox.run(&["add", &server.url, "--as", name])?;
         assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
     }
-    // data.lock now pins 2 GiB for the file, which the cache does not hold, so placing it again
-    // asks first
+    // data.lock now pins 2 GiB of other bytes for the file, which the cache does not hold, so
+    // placing it again asks first
     let pinned = fs::read_to_string(work.join("data.lock"))?;
-    let grown = pinned.replace("size = 11,", "size = 2147483648,");
-    assert_ne!(grown, pinned);
+    let grown = pinned
+        .replace("size = 11,", "size = 2147483648,")
+        .replace(&sha256(b"eleven byte"), &sha256(b"two gibibytes"));
+    assert_eq!(grown.matches("2147483648").count(), 1, "{grown}");
+    assert!(grown.contains(&sha256(b"two gibibytes")), "{grown}");
     fs::write(work.join("data.lock"), &grown)?;
     delete(&work.join("data/huge/huge.bin"))?;
     let sync = sandbox.command(&["sync"]);
@@ -2156,7 +2159,7 @@ fn a_cancelled_download_of_a_sync_says_nothing_changed_only_when_so() -> Result 
 /// sets every folder and file under `root` read-only, or writable again, as a checkout on a
 /// read-only mount or owned by another user is.
 #[cfg(unix)]
-fn writable(root: &std::path::Path, yes: bool) -> Result {
+pub(crate) fn writable(root: &std::path::Path, yes: bool) -> Result {
     use std::os::unix::fs::PermissionsExt;
     let mut paths = vec![root.to_path_buf()];
     let mut at = 0;
@@ -2319,5 +2322,169 @@ fn a_pinned_file_fat32_cannot_hold_is_refused_before_anything_downloads() -> Res
         }
     }
     assert_eq!(server.requests().len(), 1, "the add alone downloaded");
+    Ok(())
+}
+
+/// kaggle serves `train.csv` beside `train.csv.zip`, a zip of it. the exclude the clash's help
+/// gives leaves out the listed train.csv, so the zip's lands, and no later run calls that
+/// exclude one that missed or offers the drop, which would leave out the wanted file too.
+#[cfg(debug_assertions)]
+#[test]
+fn an_exclude_that_left_out_a_listed_file_is_never_called_one_that_missed() -> Result {
+    use crate::buckets::{md5, s3_listing, s3_page};
+    use crate::support::Routes;
+
+    let sandbox = Sandbox::new()?;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file("train.csv", zip::write::SimpleFileOptions::default())?;
+    std::io::Write::write_all(&mut zip, b"id,y\n1,0\n")?;
+    let zipped = zip.finish()?.into_inner();
+    let objects: [(&str, &[u8]); 3] = [
+        ("kag/test.csv", b"id\n3\n"),
+        ("kag/train.csv", b"id,y\n9,9\n"),
+        ("kag/train.csv.zip", &zipped),
+    ];
+    let base = "/kag-bucket.s3.amazonaws.com/";
+    let mut routes = vec![(s3_listing(base, "kag/", None), s3_page(&objects, None))];
+    for (key, body) in objects {
+        let etag = format!("\"{}\"", md5(body));
+        routes.push((format!("{base}{key}"), file(body, &etag)));
+    }
+    let routes = Routes::start(routes)?;
+    let run = |args: &[&str]| -> Result<(Option<i32>, String)> {
+        let output = sandbox
+            .command(args)
+            .env("FETCHLOOM_TEST_BUCKETS", &routes.url)
+            .output()?;
+        let said = format!("{}{}", text(&output.stdout)?, text(&output.stderr)?);
+        Ok((output.status.code(), said))
+    };
+    let (code, said) = run(&["add", "s3://kag-bucket/kag/"])?;
+    assert_eq!(code, Some(50), "{said}");
+    assert!(said.contains("--exclude \"train.csv\""), "{said}");
+    let train = sandbox.work().join("data/kag/train.csv");
+    let test = sandbox.work().join("data/kag/test.csv");
+    let (code, said) = run(&["add", "s3://kag-bucket/kag/", "--exclude", "train.csv"])?;
+    assert_eq!(code, Some(0), "{said}");
+    assert!(!said.contains("does not reach"), "{said}");
+    assert_eq!(fs::read(&train)?, b"id,y\n1,0\n", "the zip's train.csv");
+    // a missing file makes status and sync plan, rather than find the project settled
+    delete(&test)?;
+    for args in [&["status"][..], &["sync"], &["status"]] {
+        let (code, said) = run(args)?;
+        assert_eq!(code, Some(0), "{args:?}: {said}");
+        assert!(
+            !said.contains("does not reach") && !said.contains("drop data/kag/train.csv"),
+            "{args:?}: {said}"
+        );
+    }
+    assert_eq!(fs::read(&train)?, b"id,y\n1,0\n");
+    assert_eq!(fs::read(&test)?, b"id\n3\n", "sync put it back");
+    Ok(())
+}
+
+/// a size in data.lock edited by hand, its SHA-256 left as it was. the file fetchloom placed
+/// hashes to that SHA-256 at its real size, so no source or mirror can send bytes that have
+/// both: status, lock --check and sync say data.lock is wrong rather than find everything in
+/// place, and once it is restored, sync has nothing to do.
+#[test]
+fn a_size_the_pinned_bytes_do_not_have_stops_until_data_lock_is_restored() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let lock = sandbox.work().join("data.lock");
+    let pinned = fs::read_to_string(&lock)?;
+    let size = format!("size = {}", IRIS.len());
+    assert!(pinned.contains(&size), "{pinned}");
+    fs::write(
+        &lock,
+        pinned.replace(&size, &format!("size = {}", IRIS.len() + 1)),
+    )?;
+    let said = format!(
+        "data.lock pins iris/iris.csv at {} bytes, but its SHA-256 is that of {} bytes on this machine",
+        IRIS.len() + 1,
+        IRIS.len()
+    );
+    for args in [
+        &["--json", "status"][..],
+        &["--json", "lock", "--check"],
+        &["--json", "sync"],
+        &["--json", "sync", "--force"],
+    ] {
+        let output = sandbox.run(args)?;
+        let document = json(&output)?;
+        let error = &document["errors"][0];
+        assert_eq!(output.status.code(), Some(50), "{args:?}: {document}");
+        assert_eq!(error["kind"], "project.invalid", "{args:?}");
+        assert_eq!(error["message"], said.as_str(), "{args:?}");
+        assert!(error["fix"].is_null(), "{args:?}: {error}");
+    }
+    assert_eq!(fs::read(sandbox.work().join("data/iris/iris.csv"))?, IRIS);
+    fs::write(&lock, &pinned)?;
+    let synced = sandbox.run(&["sync"])?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("nothing to do"), "{stderr}");
+    assert_eq!(server.requests().len(), 1, "only the add downloaded");
+    Ok(())
+}
+
+/// a fresh clone of a project with a recipe, on an empty cache, as a CI runner has it, the files
+/// a clone has: data.toml, data.lock, data.lock.d and the recipe's code.
+fn fresh_with_recipe(sandbox: &Sandbox, name: &str) -> Result<std::path::PathBuf> {
+    let folder = clone(sandbox, name)?;
+    fs::copy(sandbox.work().join("clean.py"), folder.join("clean.py"))?;
+    fs::create_dir_all(folder.join("data.lock.d"))?;
+    for part in fs::read_dir(sandbox.work().join("data.lock.d"))? {
+        let part = part?;
+        fs::copy(
+            part.path(),
+            folder.join("data.lock.d").join(part.file_name()),
+        )?;
+    }
+    Ok(folder)
+}
+
+/// a locked sync on a fresh runner: data.lock pins clean's result, which only a build makes
+/// here, beside iris, which its source serves. the sync places iris before it stops with
+/// build.needed, and its JSON keeps what it placed, so a job that checks its sources still
+/// checks them: a source that changed iris fails with the mismatch instead.
+#[test]
+fn a_locked_sync_places_what_sources_serve_before_it_stops_for_a_build() -> Result {
+    let sandbox = Sandbox::new()?;
+    let changed: &[u8] = b"sepal_length,species\n9.9,changed\n";
+    let server = Server::start(
+        PATH,
+        vec![
+            file(IRIS, "\"v1\""),
+            file(IRIS, "\"v1\""),
+            file(changed, "\"v2\""),
+        ],
+    )?;
+    crate::build::with_recipe(&sandbox, &server)?;
+    crate::build::pin_clean(&sandbox, crate::build::CODE, &[])?;
+    let runner = fresh_with_recipe(&sandbox, "runner")?;
+    let output = sandbox
+        .command_in(&runner, &["--json", "sync", "--locked", "--yes"])
+        .env("FETCHLOOM_CACHE", sandbox.folder("runner-cache")?)
+        .output()?;
+    let document = json(&output)?;
+    assert_eq!(output.status.code(), Some(60), "{document}");
+    assert_eq!(document["errors"][0]["kind"], "build.needed", "{document}");
+    assert_eq!(document["result"]["placement"]["placed"], 1, "{document}");
+    assert_eq!(
+        document["result"]["placement"]["unbuilt"],
+        serde_json::json!(["clean"]),
+        "{document}"
+    );
+    assert_eq!(fs::read(runner.join("data/iris/iris.csv"))?, IRIS);
+    let drifted = fresh_with_recipe(&sandbox, "drifted")?;
+    let output = sandbox
+        .command_in(&drifted, &["--json", "sync", "--locked", "--yes"])
+        .env("FETCHLOOM_CACHE", sandbox.folder("drifted-cache")?)
+        .output()?;
+    let document = json(&output)?;
+    assert_eq!(output.status.code(), Some(30), "{document}");
+    assert_eq!(document["errors"][0]["kind"], "integrity.mismatch");
     Ok(())
 }

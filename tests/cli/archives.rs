@@ -842,7 +842,11 @@ fn rar_stays_packed_with_a_next_step_for_this_system() -> Result {
         )
     );
     assert!(stderr.contains(&warned), "{stderr}");
-    assert_eq!(stderr.matches("warning:").count(), 1, "told once: {stderr}");
+    assert_eq!(
+        stderr.matches(warned.as_str()).count(),
+        1,
+        "told once: {stderr}"
+    );
     assert_eq!(
         fs::read(sandbox.work().join("data/sample/sample.rar"))?,
         RAR
@@ -886,7 +890,7 @@ fn a_sync_that_places_a_rar_says_once_how_to_unpack_it() -> Result {
         )
     );
     assert!(stderr.contains(&warned), "{stderr}");
-    assert_eq!(stderr.matches("warning:").count(), 1, "{stderr}");
+    assert_eq!(stderr.matches(warned.as_str()).count(), 1, "{stderr}");
     assert_eq!(fs::read(clone.join("data/sample/sample.rar"))?, RAR);
     let again = sync()?;
     ok(&again)?;
@@ -917,7 +921,7 @@ fn a_rar_under_a_zip_name_says_how_to_unpack_it() -> Result {
     ok(&added)?;
     let stderr = text(&added.stderr)?;
     assert!(stderr.contains(&warned), "{stderr}");
-    assert_eq!(stderr.matches("warning:").count(), 1, "{stderr}");
+    assert_eq!(stderr.matches(warned.as_str()).count(), 1, "{stderr}");
     let clone = crate::project::clone(&sandbox, "clone")?;
     let synced = sandbox
         .command_in(&clone, &["sync"])
@@ -969,7 +973,7 @@ fn a_zip_inside_a_zip_says_once_how_to_unpack_it() -> Result {
         inner_step("data/nested/inner.zip", "data/nested/inner-unpacked")
     );
     assert!(stderr.contains(&warned), "{stderr}");
-    assert_eq!(stderr.matches("warning:").count(), 1, "{stderr}");
+    assert_eq!(stderr.matches(warned.as_str()).count(), 1, "{stderr}");
     // a sync that puts another file back leaves the zip where it was, and says nothing of it
     delete(&sandbox.work().join("data/nested/README.txt"))?;
     let again = sandbox.run(&["sync"])?;
@@ -1246,8 +1250,9 @@ fn gc_frees_a_file_a_members_table_leaves_out() -> Result {
 }
 
 /// the walkthrough: an exclude written against a file inside the zip, as the data folder shows
-/// it, matches no file the source lists, so the file stays. status hints and sync warns, each
-/// naming the drop that leaves it out.
+/// it, matches no file the source lists, so the file stays. the sync that lists the source again
+/// warns, naming the drop that leaves it out; status reads data.lock alone, which keeps no file
+/// an exclude left out, so it cannot tell and says nothing.
 #[test]
 fn an_exclude_naming_a_member_warns_and_points_at_drop() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1264,10 +1269,7 @@ fn an_exclude_naming_a_member_warns_and_points_at_drop() -> Result {
     let said = "exclude \"data/train.csv\" in datasets.dataset names a file inside dataset.zip, which exclude does not reach";
     let help = "run `fetchloom drop data/dataset/data/train.csv`";
     let status = text(&sandbox.run(&["status"])?.stderr)?;
-    assert!(
-        status.contains(&format!("  hint: {said}; {help}\n")),
-        "{status}"
-    );
+    assert!(!status.contains("does not reach"), "{status}");
     let synced = sandbox.run(&["sync"])?;
     ok(&synced)?;
     let stderr = text(&synced.stderr)?;
