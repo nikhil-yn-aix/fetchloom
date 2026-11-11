@@ -202,7 +202,7 @@ fn json_errors_carry_the_command_that_fixes_them() -> Result {
     // a guess is said in help, never handed to a script to run
     assert_eq!(
         document["errors"][0]["help"],
-        "did you mean `fetchloom sync`?"
+        "did you mean `fetchloom --json sync`?"
     );
     assert_eq!(document["errors"][0]["fix"], Value::Null);
     // an agent reads stdout as JSON whatever the terminal says, so no escape code may reach it
@@ -391,7 +391,7 @@ fn help_concepts_explains_the_ideas_with_the_analogy() -> Result {
     }
     // under --json a text topic is one document like every other answer, with no ANSI even when
     // color is forced
-    for topic in ["concepts", "environment", "exit-codes"] {
+    for topic in ["concepts", "environment", "exit-codes", "recipes"] {
         let json = sandbox
             .command(&["--json", "help", topic])
             .env("CLICOLOR_FORCE", "1")
@@ -424,7 +424,7 @@ fn help_shows_a_command_and_suggests_a_topic() -> Result {
     assert_eq!(document["errors"][0]["kind"], "usage");
     assert_eq!(
         document["errors"][0]["help"],
-        "did you mean `fetchloom help concepts`?"
+        "did you mean `fetchloom --json help concepts`?"
     );
     Ok(())
 }
@@ -491,7 +491,7 @@ fn color_marks_meaning_with_labels_and_stays_off_when_asked() -> Result {
         "an error has a red label: {colored}"
     );
     assert!(
-        colored.contains("\u{1b}[1m\u{1b}[36m`fetchloom sync`\u{1b}[0m"),
+        colored.contains("\u{1b}[1m\u{1b}[36m`fetchloom --color always sync`\u{1b}[0m"),
         "a command takes the accent: {colored}"
     );
     for (flag, variables) in [
@@ -552,12 +552,12 @@ fn json_gets_one_document_whatever_the_command_line() -> Result {
     );
     assert_eq!(
         document["errors"][0]["help"],
-        "did you mean `fetchloom sync`?"
+        "did you mean `fetchloom --json sync`?"
     );
     let nested: Value = serde_json::from_slice(&sandbox.run(&["--json", "verify"])?.stdout)?;
     assert_eq!(
         nested["errors"][0]["help"],
-        "did you mean `fetchloom cache verify`?"
+        "did you mean `fetchloom --json cache verify`?"
     );
     for (args, commands) in [
         (&["--json", "--help"][..], None),
@@ -581,6 +581,41 @@ fn json_gets_one_document_whatever_the_command_line() -> Result {
     Ok(())
 }
 
+/// a mistyped command or option keeps the other words typed, so the suggestion runs what the
+/// person meant.
+#[test]
+fn a_typo_keeps_the_other_words_typed() -> Result {
+    let sandbox = Sandbox::new()?;
+    for (typed, meant) in [
+        (
+            &["seach", "iris", "--limit", "5"][..],
+            "fetchloom search iris --limit 5",
+        ),
+        (
+            &["-q", "Search", "iris", "--source", "hf"],
+            "fetchloom -q search iris --source hf",
+        ),
+        (&["ad", "iris", "--dry-run"], "fetchloom add iris --dry-run"),
+        (
+            &["add", "--yse", "zenodo:3608990"],
+            "fetchloom add --yes zenodo:3608990",
+        ),
+        (
+            &["search", "iris", "--limt=5"],
+            "fetchloom search iris --limit=5",
+        ),
+    ] {
+        let output = sandbox.run(typed)?;
+        assert_eq!(output.status.code(), Some(2), "{typed:?}");
+        let said = text(&output.stderr)?;
+        assert!(
+            said.contains(&format!("help: did you mean `{meant}`?")),
+            "{typed:?}: {said}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn a_nested_command_typo_keeps_its_parent_in_the_suggestion() -> Result {
     let sandbox = Sandbox::new()?;
@@ -589,7 +624,7 @@ fn a_nested_command_typo_keeps_its_parent_in_the_suggestion() -> Result {
     let document: Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(
         document["errors"][0]["help"],
-        "did you mean `fetchloom cache verify`?"
+        "did you mean `fetchloom cache verify --json`?"
     );
     let corrected = sandbox.run(&["cache", "verify"])?;
     assert_eq!(

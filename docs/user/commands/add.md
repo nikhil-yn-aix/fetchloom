@@ -33,7 +33,7 @@ fetchloom add [options] -i <file>
 ## what happens
 
 1. find the nearest project manifest. without one, the current folder becomes a new project, and a `Started a project in <folder>` line says so at the end. in your home folder or at the root of a disk, where a project would take in every folder below it, `add` asks first; without a terminal it refuses unless `--yes` is given.
-2. resolve the reference, filter its listed files and choose a dataset name. when the files that would unpack include at least 8 numbered `.tar` shards in one folder, a hint suggests `--no-extract` before anything downloads; [webdataset shards](../concepts.md#webdataset-shards) explains why.
+2. resolve the reference, filter its listed files and choose a dataset name. a `Resolved` line on stderr names what the reference resolved to and counts the files kept, as `1 of 4 files` with their size, when a pasted file link, `--select` or `--exclude` keeps fewer files than the source lists. when the files that would unpack include at least 8 numbered `.tar` shards in one folder, a hint suggests `--no-extract` before anything downloads; [webdataset shards](../concepts.md#webdataset-shards) explains why.
 3. download every file the whole project lacks into the cache and learn each hash, with the project still as it was.
 4. write the entry in `data.toml`, pin selected files in `data.lock` and place the project's files from the cache. the entry goes before the dataset whose name follows its own, as `data.lock` keeps them in name order, so two people adding different datasets rarely change the same lines.
 5. in a git repository, add the data folder to `.gitignore` if needed.
@@ -77,12 +77,16 @@ no source can list an import again. `fetchloom lock --upgrade <name>` refuses it
 
 ### a clone without the files
 
-a teammate's clone has data.toml and data.lock but not the files, which only your cache holds. sync then stops before any download, exit 10:
+a teammate's clone has data.toml and data.lock but not the files, which only your cache holds. sync then stops before any download, exit 10, naming the files it lacks, up to ten. with `--json`, `fix` is null, since sync fails again until the files are there:
 
 ```text
 error: flowers was imported from files, and this machine's cache does not hold them
-  help: copy them to data/flowers and run `fetchloom sync`, or run `fetchloom add <folder> --as flowers` where they are
+  flowers/petals/red.csv
+  flowers/sepals.csv
+  help: copy them to data/flowers by hand, then run `fetchloom sync`, or run `fetchloom add <folder> --as flowers` where they are
 ```
+
+a [mirror](../mirrors.md) that holds them gives them instead, as `fetchloom push` fills one. a file no mirror holds is named with what each mirror said, as in [what goes wrong](../mirrors.md#what-goes-wrong).
 
 files copied to `data/flowers` by hand are adopted when they hold the pinned bytes, and a build or a push takes them into the cache from there. `add <folder> --as <name>`, naming an import data.toml has, supplies its files instead of adding a dataset: the paths and sizes are compared with data.lock first, then the bytes as they are copied, and other files stop it with `local.io`, exit 50, naming the first difference, with data.toml and data.lock as they were. matching files change neither file:
 
@@ -153,4 +157,5 @@ the [dataset naming rules](../reference/data-toml.md#dataset-names) choose a nam
 | `the project folder ... is read-only` | you may not write in the project folder | make the folder writable for you, then add again; on unix this is checked before anything downloads |
 | `"iris" is a folder here, so fetchloom did not search for it` | a plain word names a file or folder in the current folder | write it as a path, `fetchloom add ./iris`, to import it, or run `fetchloom search iris` |
 | `... was imported from files, and this machine's cache does not hold them` | a clone has the pins of an import but not its files | copy them to the dataset's folder and sync, or run `fetchloom add <folder> --as <name>` where they are |
+| `... was imported from files, and neither this machine's cache nor a mirror holds them` | the mirrors asked lack the files named, or hold damaged copies | ask whoever keeps the mirror to push them again, or copy them to the dataset's folder and sync |
 | `... does not hold the files data.lock pins for ...` | the folder supplied is not the one imported | supply the folder the files came from, or remove the dataset and import the new files |

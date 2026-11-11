@@ -95,8 +95,6 @@ pub(super) fn ignore_data(work: &Loop<'_>, manifest: &Manifest) -> Result<(), Er
     Ok(())
 }
 
-/// the project files a person commits: data.lock.d as well when a big dataset keeps its file
-/// list there, since a clone without it cannot read data.lock.
 /// ends a run that wrote lists anew into data.lock.d that git does not have, which `git commit
 /// -a` would leave out and a clone then misses: a `next:` line for a person at a terminal, else a
 /// warning, which scripts and `--json` read too. it says nothing when git has them, and with no
@@ -160,6 +158,8 @@ pub(super) fn untracked<'a>(root: &Path, parts: impl Iterator<Item = &'a str>) -
         .collect()
 }
 
+/// the project files a person commits: data.lock.d as well when a recipe's result or a big
+/// dataset keeps its file list there, since a clone without it cannot read data.lock.
 pub(super) fn committed(project: &Project) -> &'static str {
     if project.root.join(lock::lists::FOLDER).is_dir() {
         "data.toml, data.lock and data.lock.d"
@@ -1218,6 +1218,17 @@ fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
 /// that names it, such as `path` in `fetchloom path iris`. a link given where a name belongs is
 /// shown with its secrets masked.
 pub(super) fn known(manifest: &Manifest, name: &str, command: &str) -> Result<(), Error> {
+    known_with_rest(manifest, name, "", command)
+}
+
+/// [`known`] for a name typed with `rest` after it, such as `/iris.csv` in `irs/iris.csv`,
+/// which a guess at the name keeps.
+pub(super) fn known_with_rest(
+    manifest: &Manifest,
+    name: &str,
+    rest: &str,
+    command: &str,
+) -> Result<(), Error> {
     if manifest.datasets.contains_key(name) {
         return Ok(());
     }
@@ -1228,22 +1239,29 @@ pub(super) fn known(manifest: &Manifest, name: &str, command: &str) -> Result<()
             crate::net::mask_query(name)
         ),
     );
+    let typed = format!("{name}{rest}");
     Err(
         match name::closest(name, manifest.datasets.keys().map(String::as_str)) {
-            Some(best) => error.help(format!("did you mean `fetchloom {command} {best}`?")),
+            Some(best) => {
+                let shown = super::meant(
+                    &[&typed],
+                    &[&format!("{best}{rest}")],
+                    format!("fetchloom {command} {best}{}", crate::net::mask_query(rest)),
+                );
+                error.help(format!("did you mean `{shown}`?"))
+            }
             None if manifest.datasets.is_empty() => {
                 error.help("data.toml has no datasets yet. add one with `fetchloom add <link>`")
             }
-            None => error.help(format!(
-                "name one of {}, as in `fetchloom {command} {}`",
-                manifest
-                    .datasets
-                    .keys()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                manifest.datasets.keys().next().map_or("", String::as_str)
-            )),
+            None => {
+                let names: Vec<&str> = manifest.datasets.keys().map(String::as_str).collect();
+                let shown = super::meant(
+                    &[&typed],
+                    &names[..1],
+                    format!("fetchloom {command} {}", names[0]),
+                );
+                error.help(format!("name one of {}, as in `{shown}`", names.join(", ")))
+            }
         },
     )
 }

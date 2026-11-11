@@ -270,30 +270,37 @@ fn list_names_what_a_recipe_is_made_from() -> Result {
     Ok(())
 }
 
-/// a recipe cannot read a dataset data.toml no longer has, so the dataset stays until the
-/// recipe does.
+/// a recipe cannot read a dataset data.toml no longer has, so the dataset stays until every
+/// recipe that reads it goes, and the refusal names each of them.
 #[test]
 fn a_dataset_a_recipe_reads_is_not_removed() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
     with_recipe(&sandbox, &server)?;
-    let manifest = fs::read_to_string(sandbox.work().join("data.toml"))?;
-    let refused = sandbox.run(&["remove", "iris"])?;
-    assert_eq!(refused.status.code(), Some(2), "{}", text(&refused.stderr)?);
-    let stderr = text(&refused.stderr)?;
-    assert!(stderr.contains("clean is made from iris"), "{stderr}");
-    assert!(
-        stderr.contains("remove clean first, or take iris out of its from in data.toml"),
-        "{stderr}"
-    );
-    assert_eq!(
-        fs::read_to_string(sandbox.work().join("data.toml"))?,
-        manifest
-    );
+    let path = sandbox.work().join("data.toml");
+    let count = "\n[datasets.count]\nfrom = [\"iris\"]\nrun = [\"python3\", \"count.py\", \"{iris}\", \"{out}\"]\n";
+    fs::write(&path, format!("{}{count}", fs::read_to_string(&path)?))?;
+    let refused = |said: &str, help: &str| -> Result {
+        let manifest = fs::read_to_string(&path)?;
+        let refused = sandbox.run(&["remove", "iris"])?;
+        assert_eq!(refused.status.code(), Some(2), "{}", text(&refused.stderr)?);
+        let stderr = text(&refused.stderr)?;
+        assert!(stderr.contains(&format!("error: {said}\n")), "{stderr}");
+        assert!(stderr.contains(&format!("help: {help}\n")), "{stderr}");
+        assert_eq!(fs::read_to_string(&path)?, manifest);
+        Ok(())
+    };
+    refused(
+        "clean and count are made from iris",
+        "remove clean and count first, or take iris out of their from in data.toml",
+    )?;
     let removed = sandbox.run(&["remove", "clean"])?;
     assert_eq!(removed.status.code(), Some(0), "{}", text(&removed.stderr)?);
-    assert!(!fs::read_to_string(sandbox.work().join("data.toml"))?.contains("clean"));
-    Ok(())
+    assert!(!fs::read_to_string(&path)?.contains("clean"));
+    refused(
+        "count is made from iris",
+        "remove count first, or take iris out of its from in data.toml",
+    )
 }
 
 /// a recipe that makes `tidy` from clean, which [`CLEAN`] makes from iris.
@@ -924,6 +931,40 @@ fn a_build_says_its_steps_read_the_pins_not_an_edit() -> Result {
     Ok(())
 }
 
+/// a rebuild keeps an edit of the result it replaces, which `copy = true` allows, and says the
+/// file holds an earlier version than data.lock pins now. its help names only the recipe whose
+/// file stays, never iris, which has `place = false`.
+#[test]
+fn a_rebuild_that_keeps_an_edit_names_its_recipe_alone() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let made = |text: &str| {
+        recipe(&["write", "clean.csv", text])
+            .replace("[datasets.clean]\n", "[datasets.clean]\ncopy = true\n")
+    };
+    with(&sandbox, &server, &made("one"))?;
+    let manifest = sandbox.work().join("data.toml");
+    let written = fs::read_to_string(&manifest)?;
+    fs::write(
+        &manifest,
+        written.replace("[datasets.iris]\n", "[datasets.iris]\nplace = false\n"),
+    )?;
+    assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
+    let edited = sandbox.work().join("data").join("clean").join("clean.csv");
+    crate::support::edit(&edited, b"one, edited\n")?;
+    let written = fs::read_to_string(&manifest)?;
+    fs::write(&manifest, written.replace(&made("one"), &made("two")))?;
+    let output = build(&sandbox, &["build"])?;
+    let told = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{told}");
+    assert!(
+        told.contains("warning: data/clean/clean.csv has changed, so it stays, but it is an edit of an earlier version of clean, not what data.lock pins now\n  help: `fetchloom sync --force clean` replaces it\n"),
+        "{told}"
+    );
+    assert_eq!(fs::read(&edited)?, b"one, edited\n");
+    Ok(())
+}
+
 /// a step that fails stops the build with its exit code and last lines, and leaves data.lock,
 /// its list and the data folder byte for byte as they were.
 #[test]
@@ -963,6 +1004,31 @@ fn a_failed_step_keeps_lock_and_data() -> Result {
     let log = fs::read_to_string(sandbox.work().join(".fetchloom/builds/clean.log"))?;
     for line in ["working on part 1\n", "something went wrong in part 30\n"] {
         assert!(log.contains(line), "{log}");
+    }
+    Ok(())
+}
+
+/// a failed step's output reaches a person once: as the step runs, or, with `-q`, which hides it
+/// then, in the error.
+#[test]
+fn a_failed_step_shows_its_output_once() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, &recipe(&["fail", "3"]))?;
+    for args in [&["build"][..], &["-q", "build"]] {
+        let output = build(&sandbox, args)?;
+        assert_eq!(output.status.code(), Some(60), "{args:?}");
+        let told = text(&output.stderr)?;
+        assert!(
+            told.contains("error: clean failed: recipe-step exited with code 3 after "),
+            "{told}"
+        );
+        // stdout's last line is among the last 20 however the two outputs interleave
+        assert_eq!(
+            told.matches("working on part 30\n").count(),
+            1,
+            "{args:?}: {told}"
+        );
     }
     Ok(())
 }
@@ -2122,7 +2188,7 @@ fn prepare_fetches_what_the_build_places() -> Result {
 }
 
 /// a kept rebuild answers the recipe and the pin it was kept beside: after an edit of its code,
-/// `--accept` refuses it and changes nothing.
+/// status says it is stale and `--accept` refuses it and changes nothing.
 #[test]
 fn accept_refuses_after_the_recipe_changed() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2130,7 +2196,19 @@ fn accept_refuses_after_the_recipe_changed() -> Result {
     let random = "\n[datasets.clean]\nfrom = [\"iris\"]\nrun = [\"recipe-step\", \"random\", \"{iris}\", \"{out}\"]\ncode = [\"clean.py\"]\n";
     fs::write(sandbox.work().join("clean.py"), "print(1)\n")?;
     kept_rebuild(&sandbox, &server, random)?;
+    let stale = || -> Result<Value> {
+        Ok(json(&sandbox.run(&["--json", "status"])?)?["result"]["candidates"][0]["stale"].clone())
+    };
+    assert_eq!(stale()?, false);
     fs::write(sandbox.work().join("clean.py"), "print(2)\n")?;
+    assert_eq!(stale()?, true);
+    let told = text(&sandbox.run(&["status"])?.stderr)?;
+    for line in [
+        "       Kept clean · a rebuild from another recipe or pin than data.lock has now, so `fetchloom build --accept` refuses it\n",
+        "  hint: `fetchloom build --check clean` runs its step again as data.lock pins it now, and keeps its files when they differ\n",
+    ] {
+        assert!(told.contains(line), "{line:?} in\n{told}");
+    }
     let pinned = pins(&sandbox.work())?;
     let data = files(&sandbox.work().join("data"))?;
     let output = build(&sandbox, &["--json", "build", "--accept"])?;

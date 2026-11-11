@@ -1,6 +1,6 @@
 # build
 
-`build` runs the [recipes](../recipes.md) in `data.toml`: each step makes a dataset from other datasets, and `build` pins what it made in `data.lock` and places it in the data folder like any dataset. a step is your project's code, so no other command runs one; `--dry-run` says what the build would do with each step, shows the command of each that would run, and runs nothing.
+`build` runs the [recipes](../recipes.md) in `data.toml`: each step makes a dataset from other datasets, and `build` pins what it made in `data.lock` and places it in the data folder like any dataset. a step is your project's code, so no other command runs one; `--dry-run` says what the build would do with each step, shows the command of each that would run, and runs nothing. `fetchloom help recipes` shows how to write a recipe, and `build --help` points at it.
 
 ```sh
 fetchloom build --dry-run
@@ -44,7 +44,7 @@ error: iris is fetched, not built; `fetchloom sync` places it
    - `Reused` when an earlier build of the same key, here or in another project that shares the cache, made a result the cache holds whole;
    - otherwise put in the cache the files of the datasets it reads, from the data folder, a mirror or their source when it lacks them, then run its step, as [the step](#the-step) describes, and take in what it wrote. a dataset imported from a folder has no source to fetch from, so on a machine whose cache and data folder lack it the build stops with `reference.unresolved`, exit 10, naming `fetchloom add <folder> --as <name>`.
 5. write `data.lock` and `data.lock.d` once, after the last step, with each result's key and the list of its files.
-6. place the datasets the build took in the data folder, as `fetchloom sync` with their names would.
+6. place the datasets the build took in the data folder, as `fetchloom sync` with their names would. a file you edited stays, and when it is an edit of an earlier result than the one now pinned, as `copy = true` on the recipe allows, the warning says so and names `fetchloom sync --force` with that recipe alone, as [recipes](../recipes.md) shows.
 
 this output is from a project where `clean` is made from `iris` with `python3 clean.py`:
 
@@ -111,10 +111,21 @@ a step that changed a file of its own `code` while it ran fails too, since its r
 
 ## what a failure leaves
 
-a step that fails, is stopped or writes what a result cannot hold leaves `data.lock`, `data.lock.d` and the data folder byte for byte as they were. the error names the exit code and shows the last 20 lines of output:
+a step that fails, is stopped or writes what a result cannot hold leaves `data.lock`, `data.lock.d` and the data folder byte for byte as they were. the step's output shows as it runs, so the error names the exit code and where the whole output is (stderr):
 
 ```text
-error: clean failed: python3 exited with code 1 after 31 ms
+      Needs up to 27 B, besides what clean writes, on the disk holding the cache, which has 323.3 GiB free
+    Running clean · python3 clean.py <build>/in/raw <build>/out
+            kept 2 of 3 rows
+            stop
+error: clean failed: python3 exited with code 1 after 32 ms
+  help: the whole output is in .fetchloom/builds/clean.log, and data.lock and data/clean are as they were
+```
+
+with `-q`, which hides the output as it runs, the error shows its last 20 lines instead, and so does `errors[0].details` with `--json`:
+
+```text
+error: clean failed: python3 exited with code 1 after 32 ms
   kept 2 of 3 rows
   stop
   help: the whole output is in .fetchloom/builds/clean.log, and data.lock and data/clean are as they were
@@ -200,7 +211,7 @@ a cache file is read-only and others may share it, so copy one before you change
          Ok pinned emb's kept rebuild in data.lock
 ```
 
-without names, `--accept` pins every kept rebuild. it refuses with exit 2, and changes nothing, when a recipe has no kept rebuild, as after accepting it once; when the recipe or `data.lock` changed since it was kept, so it no longer answers them; or when the cache no longer holds its files. a recipe made from an accepted one needs building again, which a hint names. a later build that pins other files for the recipe drops its kept rebuild, and so does a sync or `fetchloom remove` once `data.toml` no longer has the recipe, as they drop its pin; `cache gc` then frees its files. `--accept` cannot be combined with `--dry-run` or `--locked`.
+without names, `--accept` pins every kept rebuild. it refuses with exit 2, and changes nothing, when a recipe has no kept rebuild, as after accepting it once; when the recipe or `data.lock` changed since it was kept, so it no longer answers them, as after a checkout of another commit, which `fetchloom status` says of it; or when the cache no longer holds its files. a recipe made from an accepted one needs building again, which a hint names. a later build that pins other files for the recipe drops its kept rebuild, and so does a sync or `fetchloom remove` once `data.toml` no longer has the recipe, as they drop its pin; `cache gc` then frees its files. `--accept` cannot be combined with `--dry-run` or `--locked`.
 
 ## dry run
 

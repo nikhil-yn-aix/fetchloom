@@ -11,7 +11,7 @@ command handlers order effects across modules. `Context` reads settings once and
 | file | what it holds | types and functions |
 |---|---|---|
 | [main.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/main.rs), [lib.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/lib.rs) | executable and public library entry | `main` |
-| [cli.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli.rs) | startup, settings, runtime and dispatch | `Context`, `run`, `jobs`, `splits`, `open_cache` |
+| [cli.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli.rs) | startup, settings, runtime and dispatch | `Context`, `run`, `jobs`, `splits`, `open_cache`, `meant` |
 | [args.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/args.rs) | clap declarations | `Args`, `Global`, `Command`, `Filter`, `read` |
 | [add.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/add.rs) | adding a dataset: its name, its own sync and putting the project back when it fails | `add`, `AddProject`, `BeforeAdd`, `sync_add`, `restore`, `again`, `choose_name` |
 | [remove.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/remove.rs) | removing a dataset from data.toml, data.lock and the data folder | `remove` |
@@ -22,7 +22,7 @@ command handlers order effects across modules. `Context` reads settings once and
 | [search.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/search.rs) | catalog search, candidate rows and explicit selection | `Report`, `run`, `pick`, `find` |
 | [picker.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/output/picker.rs) | terminal candidate selection and cancellation | `choose`, `selection_key`, `row` |
 | [list.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/list.rs) | manifest and lock listing without placement, and its tables | `Report`, `Listed`, `run`, `listed`, `table`, `columns` |
-| [export.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/export.rs) | the checksums of placed files and the links of downloaded ones, checked and written whole | `Report`, `run`, `inventory`, `link`, `complete`, `render`, `publish` |
+| [export.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/export.rs) | the checksums of placed files and the links of downloaded ones, checked and written whole | `Report`, `run`, `inventory`, `sources`, `link`, `complete`, `render`, `publish` |
 | [status.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/status.rs) | local comparison and summaries | `Status`, `run`, `brief` |
 | [cache.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/cache.rs) | cache command reports and retained-project discovery | `Info`, `Collected`, `info`, `gc`, `verify`, `needed_with` |
 | [fetch.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/fetch.rs), [fetch/again.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/fetch/again.rs) | bounded transfer scheduling and expired-link recovery | `Job`, `all`, `apart`, `listed_job`, `Again`, `Listings`, `recover` |
@@ -55,7 +55,7 @@ help routing reads short-option bundles from clap metadata. `-qh` still requests
 | `path` | read the lock and build its plan once per readiness check, sharing that plan with member validation and the answer; open the cache at most once; waiting readers recheck changed state before taking the mutation hold, rereading and syncing if still needed |
 | `get` | share download, archive and placement machinery without writing project metadata; a lone link prechecks its known folder, while batches check final names and collision suffixes after downloading. `-o` refuses what cannot be one file before resolving, decides about a file already at the path by its hash, publishes a writable clone or copy through the placer without replacing, or with `--force` through `Volume::replace`, and drops a download it wrote unless a registered project needs it |
 | `status` | inspect local state without taking the mutation lock |
-| `list` | read manifest and lock on a cancellable blocking task, without scanning placements or taking the mutation lock |
+| `list` | read manifest and lock on a cancellable blocking task, and the cache's records of what each archive unpacked to, which `plan::expand` turns into the files each dataset puts in its folder, without scanning placements or taking the mutation lock |
 | `export` | read manifest, lock and the cache's unpack records as `status` plans them, without a hold, a request or a new cache; check the inventory is complete for the text form before writing a byte, and publish `-o` under a hidden name without replacing, or with `--force` after moving the old file aside |
 | `search` | query public catalogs concurrently; return canonical references without downloading datasets |
 
@@ -78,6 +78,8 @@ plain-word `add` and `get` call `search::pick` before source resolution. an inte
 7. run the owning tests, [review snapshots](../engineering/building-and-testing.md#update-snapshots), then run the full gate.
 
 every command has one name. a name people bring from other tools, such as `install` or `auth status`, is a usage error whose help names the command meant; `habit` in [usage.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli/usage.rs) holds them.
+
+a guess at a mistyped command, option, dataset name, path or help topic goes through `meant` in [cli.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/cli.rs), which repeats the person's own command line with only the mistyped words changed, so a flag such as `--dry-run` stays in what they paste. a line holding a secret is never repeated, and the help then names the command alone. `command_meant` in usage.rs picks a mistyped command with `name::closest`, ignoring case, rather than taking clap's suggestion, which gave `cache` for `seach`.
 
 ### adding an option
 

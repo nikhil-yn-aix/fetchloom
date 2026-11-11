@@ -299,6 +299,11 @@ impl Output {
         self.tells(Level::Verbose)
     }
 
+    /// whether [`Output::item`] prints: not with `-q` or `--json`.
+    pub(crate) fn shows_items(&self) -> bool {
+        self.tells(Level::Normal)
+    }
+
     /// the step a person usually takes after a run that worked, such as committing data.lock.
     pub(crate) fn next(&self, text: &str) {
         if self.shows_next() {
@@ -470,6 +475,12 @@ impl Output {
         sizes: impl IntoIterator<Item = Option<u64>>,
     ) -> Ticker {
         if self.bars.is_some() || !self.tells(Level::Normal) {
+            return Ticker::quiet();
+        }
+        // tests turn off these lines, since how fast a machine runs decides when they come.
+        // release builds never read it
+        #[cfg(debug_assertions)]
+        if std::env::var_os("FETCHLOOM_TEST_TICKER").is_some_and(|value| value == "off") {
             return Ticker::quiet();
         }
         let known = sizes

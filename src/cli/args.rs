@@ -57,6 +57,8 @@ on disk: writes data.lock and may add files to the cache. after a git merge, it 
   fetchloom build --check --json
   fetchloom build --accept clean
 
+to write a recipe in data.toml, see `fetchloom help recipes`
+
 on disk: runs each step that needs it in a folder of its own in the cache, writes data.lock and data.lock.d and places the results in data/. --dry-run writes nothing";
 
     pub(super) const STATUS: &str = "examples:
@@ -71,7 +73,7 @@ on disk: nothing. it reads data.toml, data.lock and data/";
   fetchloom list iris
   fetchloom list --json
 
-on disk: nothing. it reads data.toml and data.lock";
+on disk: nothing. it reads data.toml, data.lock and what the cache recorded of each archive";
 
     pub(super) const EXPORT: &str = "examples:
   fetchloom export > data.sha256
@@ -163,8 +165,8 @@ on disk: removes the saved key. asks first when other tools read it too";
 
     pub(super) const HELP: &str = "examples:
   fetchloom help concepts
+  fetchloom help recipes
   fetchloom help exit-codes
-  fetchloom help add
   fetchloom help cache gc
 
 on disk: nothing";
@@ -709,7 +711,7 @@ pub(crate) struct Search {
     pub(crate) source: Vec<crate::source::search::Catalog>,
 
     /// keep up to this many matches from each site, 1 to 20
-    #[arg(long, value_name = "n", default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=20), help_heading = "options")]
+    #[arg(long, value_name = "n", default_value_t = 3, value_parser = limit, help_heading = "options")]
     pub(crate) limit: u8,
 }
 
@@ -1031,6 +1033,14 @@ pub(crate) struct Get {
     /// keep zip, 7z and tar archives packed instead of unpacking them
     #[arg(long, help_heading = "options")]
     pub(crate) no_extract: bool,
+}
+
+/// reads `search --limit`: how many matches to keep from each site.
+fn limit(text: &str) -> Result<u8, String> {
+    text.parse()
+        .ok()
+        .filter(|limit| (1..=20).contains(limit))
+        .ok_or_else(|| "use a whole number from 1 to 20".to_owned())
 }
 
 /// the shell a completion script is for.

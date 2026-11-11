@@ -1,10 +1,12 @@
 //! the lines a placement prints: what each dataset cost, what was removed, and every file left
 //! alone or put back, with the reason.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::put::Tally;
-use super::{Blocker, ChangedCopy, Entry, LeftBehind, Placement, Preview, Reason, Scope};
+use super::{
+    Blocker, ChangedCopy, Entry, LeftBehind, Placement, Preview, Reason, Scope, Undroppable,
+};
 use crate::output::Output;
 use crate::place::{Because, Placer, Unlinked};
 use crate::plan;
@@ -89,7 +91,7 @@ pub(super) fn tell(
     }
     warn_kept(output, manifest, scope, placement);
     warn_retired(output, placement);
-    warn_put_back(output, manifest, &placement.put_back, "put back");
+    warn_put_back(output, manifest, placement, "put back");
     warn_unreached(output, &placement.unreached);
     for path in &placement.restored {
         if placement.repaired.contains(path) {
@@ -168,7 +170,8 @@ const NAMED: usize = 5;
 /// a warning for the files fetchloom placed that someone deleted or moved, which a sync puts
 /// back, as `verb` says, since data.lock still pins them: how to leave a sample out for good,
 /// and where a person's own files stay out of the way.
-fn warn_put_back(output: &Output, manifest: &Manifest, paths: &[String], verb: &str) {
+fn warn_put_back(output: &Output, manifest: &Manifest, placement: &Placement, verb: &str) {
+    let paths = &placement.put_back;
     let Some(first) = paths.first() else {
         return;
     };
@@ -185,11 +188,25 @@ fn warn_put_back(output: &Output, manifest: &Manifest, paths: &[String], verb: &
             )
         }
     };
+    let droppable = paths
+        .iter()
+        .find(|path| !placement.undroppable.contains_key(*path));
+    let leave = match (droppable, placement.undroppable.get(first)) {
+        (None, Some(Undroppable::Made(recipe))) => format!(
+            "{recipe} makes {first}, so to leave it out for good, choose the files inside {recipe}'s step"
+        ),
+        (None, Some(Undroppable::Only(dataset))) => format!(
+            "{first} is the only file of {dataset}, so to leave it out for good, run `fetchloom remove {dataset}`"
+        ),
+        (droppable, _) => format!(
+            "to leave a file out for good, run `fetchloom drop {}`",
+            crate::cli::shell_word(droppable.unwrap_or(first))
+        ),
+    };
     output.warn_with(
         &said,
         &format!(
-            "to leave a file out for good, run `fetchloom drop {}`; keep files of your own in a folder outside {}/",
-            crate::cli::shell_word(first),
+            "{leave}; keep files of your own in a folder outside {}/",
             manifest.data_dir
         ),
     );
@@ -326,12 +343,7 @@ pub(crate) fn tell_preview(output: &Output, manifest: &Manifest, scope: &Scope, 
     left_behind(output, manifest, placement.left_behind.as_ref());
     warn_kept(output, manifest, scope, placement);
     warn_retired(output, placement);
-    warn_put_back(
-        output,
-        manifest,
-        &placement.put_back,
-        "a sync would put back",
-    );
+    warn_put_back(output, manifest, placement, "a sync would put back");
     warn_unreached(output, &placement.unreached);
     for path in &placement.restored {
         if placement.repaired.contains(path) {
@@ -531,15 +543,19 @@ fn warn_retired(output: &Output, placement: &Placement) {
 
 /// a warning for each file a sync of `scope` left alone, with the command that replaces it.
 fn warn_kept(output: &Output, manifest: &Manifest, scope: &Scope, placement: &Placement) {
-    let force = forcing(scope);
     // one warning for each entry in the way, however many files it keeps out
-    let mut blocking: BTreeMap<&str, (&Blocker, u64)> = BTreeMap::new();
+    let mut blocking: BTreeMap<&str, (&Blocker, u64, BTreeSet<&str>)> = BTreeMap::new();
     for kept in &placement.kept {
         if let Some(blocker) = &kept.blocker {
-            blocking.entry(&blocker.path).or_insert((blocker, 0)).1 += 1;
+            let entry = blocking
+                .entry(&blocker.path)
+                .or_insert((blocker, 0, BTreeSet::new()));
+            entry.1 += 1;
+            entry.2.extend(kept.dataset.as_deref());
         }
     }
-    for (blocker, files) in blocking.into_values() {
+    for (blocker, files, datasets) in blocking.into_values() {
+        let force = forcing(manifest, scope, &datasets);
         let (said, help) = in_the_way(blocker, files, &force);
         match &blocker.dataset {
             Some(dataset) => output.warn_with(&said, &left_alone(manifest, dataset)),
@@ -547,12 +563,24 @@ fn warn_kept(output: &Output, manifest: &Manifest, scope: &Scope, placement: &Pl
         }
     }
     for kept in &placement.kept {
+        let force = forcing(
+            manifest,
+            scope,
+            &kept.dataset.iter().map(String::as_str).collect(),
+        );
         let (message, help) = match kept.reason {
             Reason::Blocked => continue,
             Reason::Changed => match kept.dataset.as_deref() {
                 Some(dataset) if !readers(manifest, dataset).is_empty() => {
                     not_read(manifest, &kept.path, dataset)
                 }
+                Some(dataset) if kept.earlier => (
+                    format!(
+                        "{} has changed, so it stays, but it is an edit of an earlier version of {dataset}, not what data.lock pins now",
+                        kept.path
+                    ),
+                    format!("`{force}` replaces it"),
+                ),
                 _ => (
                     format!("{} has changed, so it stays", kept.path),
                     format!("`{force}` replaces it"),
@@ -622,16 +650,28 @@ fn not_read(manifest: &Manifest, path: &str, dataset: &str) -> (String, String) 
     )
 }
 
-/// the command that replaces what a sync of `scope` kept: with the names of a sync of named
-/// datasets, so it replaces nothing in the others.
-fn forcing(scope: &Scope) -> String {
-    match scope {
-        Scope::All => "fetchloom sync --force".to_owned(),
-        Scope::Only(names) => {
-            let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            format!("fetchloom sync --force {}", names.join(" "))
-        }
+/// the command that replaces what a sync of `scope` kept of `datasets`: after a sync of named
+/// datasets, or a build, with the names of those datasets alone, so it replaces nothing in the
+/// others, or with every name it placed when it does not know whose the files are.
+fn forcing(manifest: &Manifest, scope: &Scope, datasets: &BTreeSet<&str>) -> String {
+    let Scope::Only(names) = scope else {
+        return "fetchloom sync --force".to_owned();
+    };
+    let placed = |name: &&str| {
+        manifest
+            .datasets
+            .get(*name)
+            .is_some_and(|entry| entry.place)
+    };
+    let mut chosen: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| datasets.contains(name))
+        .collect();
+    if chosen.is_empty() {
+        chosen = names.iter().map(String::as_str).filter(placed).collect();
     }
+    format!("fetchloom sync --force {}", chosen.join(" "))
 }
 
 /// what clears an entry in the way that is a file of `dataset`, or a folder of its files, which
@@ -708,7 +748,9 @@ mod tests {
     use crate::output::{Level, Style};
 
     /// a sync that puts back many files names the first five and counts the rest, and points
-    /// at drop with the first, quoted for a shell.
+    /// at drop with the first drop leaves out, quoted for a shell. when drop leaves out none of
+    /// them, the help says what does for the first: the step of the recipe that makes it, or
+    /// removing the dataset it is the only file of.
     #[test]
     fn files_put_back_are_counted_and_the_first_five_named() {
         let output = Output::new(
@@ -724,17 +766,54 @@ mod tests {
             false,
         );
         let manifest = Manifest::parse("[datasets.pets]\nref = \"x\"\n").unwrap();
+        let put_back = |paths: &[&str], undroppable: Vec<(&str, Undroppable)>| Placement {
+            put_back: paths.iter().map(|path| (*path).to_owned()).collect(),
+            undroppable: undroppable
+                .into_iter()
+                .map(|(path, why)| (path.to_owned(), why))
+                .collect(),
+            ..Placement::default()
+        };
         let paths: Vec<String> = (1..=7)
             .map(|n| format!("data/pets/my images/{n}.png"))
             .collect();
-        warn_put_back(&output, &manifest, &paths, "put back");
-        warn_put_back(&output, &manifest, &paths[..1], "a sync would put back");
-        warn_put_back(&output, &manifest, &[], "put back");
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let made = || Undroppable::Made("thumbs".to_owned());
+        warn_put_back(&output, &manifest, &put_back(&paths, vec![]), "put back");
+        let first = put_back(&paths[..1], vec![]);
+        warn_put_back(&output, &manifest, &first, "a sync would put back");
+        warn_put_back(&output, &manifest, &put_back(&[], vec![]), "put back");
+        let mixed = put_back(
+            &["data/thumbs/a.png", "data/pets/b.png"],
+            vec![("data/thumbs/a.png", made())],
+        );
+        warn_put_back(&output, &manifest, &mixed, "put back");
+        let result = put_back(&["data/thumbs/a.png"], vec![("data/thumbs/a.png", made())]);
+        warn_put_back(&output, &manifest, &result, "put back");
+        let only = put_back(
+            &["data/m/m.csv"],
+            vec![("data/m/m.csv", Undroppable::Only("m".to_owned()))],
+        );
+        warn_put_back(&output, &manifest, &only, "put back");
+        let own = "keep files of your own in a folder outside data/";
         assert_eq!(
             output.warned(),
             [
-                "put back 7 files that were deleted or moved, since data.lock pins them: data/pets/my images/1.png, data/pets/my images/2.png, data/pets/my images/3.png, data/pets/my images/4.png, data/pets/my images/5.png and 2 more; to leave a file out for good, run `fetchloom drop \"data/pets/my images/1.png\"`; keep files of your own in a folder outside data/",
-                "a sync would put back data/pets/my images/1.png, which was deleted or moved, since data.lock pins it; to leave a file out for good, run `fetchloom drop \"data/pets/my images/1.png\"`; keep files of your own in a folder outside data/",
+                format!(
+                    "put back 7 files that were deleted or moved, since data.lock pins them: data/pets/my images/1.png, data/pets/my images/2.png, data/pets/my images/3.png, data/pets/my images/4.png, data/pets/my images/5.png and 2 more; to leave a file out for good, run `fetchloom drop \"data/pets/my images/1.png\"`; {own}"
+                ),
+                format!(
+                    "a sync would put back data/pets/my images/1.png, which was deleted or moved, since data.lock pins it; to leave a file out for good, run `fetchloom drop \"data/pets/my images/1.png\"`; {own}"
+                ),
+                format!(
+                    "put back 2 files that were deleted or moved, since data.lock pins them: data/thumbs/a.png, data/pets/b.png; to leave a file out for good, run `fetchloom drop data/pets/b.png`; {own}"
+                ),
+                format!(
+                    "put back data/thumbs/a.png, which was deleted or moved, since data.lock pins it; thumbs makes data/thumbs/a.png, so to leave it out for good, choose the files inside thumbs's step; {own}"
+                ),
+                format!(
+                    "put back data/m/m.csv, which was deleted or moved, since data.lock pins it; data/m/m.csv is the only file of m, so to leave it out for good, run `fetchloom remove m`; {own}"
+                ),
             ]
         );
     }

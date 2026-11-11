@@ -48,10 +48,11 @@ a mirror is a folder or web server that keeps pinned files, such as a lab
 disk. fetchloom asks the mirrors you name before the sources, and
 `fetchloom push` copies a project's pinned files into a folder mirror.
 
-commit data.toml and data.lock with your code, with data.lock.d when a big
-dataset keeps its file list there, and leave data/ out. anyone who clones the
-project runs `fetchloom sync` to place the pinned files. sync warns when it
-keeps edited or conflicting files. `fetchloom status` shows what differs.
+commit data.toml and data.lock with your code, and data.lock.d once it is
+there: each recipe's result and each big dataset keep their file lists in it.
+leave data/ out. anyone who clones the project runs `fetchloom sync` to place
+the pinned files. sync warns when it keeps edited or conflicting files.
+`fetchloom status` shows what differs.
 
 `fetchloom get` fetches a dataset once, with no list and no receipt, for a
 quick look.";
@@ -140,7 +141,8 @@ const EXIT_CODES: &str = "fetchloom exit codes
    40  auth.required: sign in, or accept the source's terms
    50  local.*, project.*: disk, permissions, a broken or changed project file
    60  build.needed: a recipe changed or is not built; it runs your code, so
-       build it yourself
+       build it yourself. build.failed: a step failed. build.differs: a step
+       built again made other files than data.lock pins
   130  interrupted
 
 with --json, errors[0].kind names the exact cause and errors[0].fix, when
@@ -148,11 +150,46 @@ present, the command to run next.
 
 more: https://nikhil-yn-aix.github.io/fetchloom/user/reference/exit-codes.html";
 
+/// `fetchloom help recipes`: how to write a recipe in data.toml, with an example to copy. the
+/// docs page has the details; a test reads the example as data.toml.
+const RECIPES: &str = "fetchloom recipes
+
+a recipe makes a dataset from others with a command of yours, such as a
+script that cleans a raw table. write it in data.toml with from and run in
+place of ref:
+
+  [datasets.iris]
+  ref = \"hf:datasets/scikit-learn/iris\"
+  select = \"Iris.csv\"
+
+  [datasets.clean]
+  from = [\"iris\"]
+  run = [\"python3\", \"clean.py\", \"{iris}\", \"{out}\"]
+  code = [\"clean.py\"]
+
+from names the datasets it reads. run is the program and its words, which no
+shell reads: {iris} stands for a folder holding a copy of iris's files, and
+{out} for the folder the step writes its result in. code lists the files of
+the project the result depends on, such as the script, and
+env = { NAME = \"value\" } sets variables for the step alone.
+
+only `fetchloom build` runs a step, as you, with your files and keys, so read
+the commands of a project you cloned with `fetchloom build --dry-run` first.
+the build records what the step wrote, each file with its SHA-256, in
+data.lock, keeps the file list in data.lock.d and places the files in
+data/clean like any dataset: commit both.
+`fetchloom status` says when a recipe changed since its build.
+
+place = false on iris keeps raw data that only recipes read out of data/.
+
+more: https://nikhil-yn-aix.github.io/fetchloom/user/recipes.html";
+
 /// help topics that are not commands, each with its text.
-const TOPICS: [(&str, &str); 3] = [
+const TOPICS: [(&str, &str); 4] = [
     ("concepts", CONCEPTS),
     ("environment", ENVIRONMENT),
     ("exit-codes", EXIT_CODES),
+    ("recipes", RECIPES),
 ];
 
 fn topic_text(topic: &[String]) -> Option<&'static str> {
@@ -356,8 +393,13 @@ fn unknown(topic: &[String]) -> Error {
         format!("there is no help topic called \"{shown}\""),
     );
     match name::closest(&asked, topics.iter().map(String::as_str)) {
-        Some(best) => error.help(format!("did you mean `fetchloom help {best}`?")),
-        None => error.help("`fetchloom help concepts` explains the ideas, `fetchloom help environment` and `fetchloom help exit-codes` list settings and codes, and `fetchloom --help` lists the commands"),
+        Some(best) => {
+            let typed: Vec<&str> = topic.iter().map(String::as_str).collect();
+            let meant: Vec<&str> = best.split(' ').collect();
+            let shown = super::meant(&typed, &meant, format!("fetchloom help {best}"));
+            error.help(format!("did you mean `{shown}`?"))
+        }
+        None => error.help("`fetchloom help concepts` explains the ideas and `fetchloom help recipes` how to write a recipe, `fetchloom help environment` and `fetchloom help exit-codes` list settings and codes, and `fetchloom --help` lists the commands"),
     }
 }
 
@@ -431,8 +473,10 @@ mod tests {
         }
     }
 
+    /// each code the reference lists, with each kind it gives the code, by its name or as one of
+    /// a family such as `network.*`.
     #[test]
-    fn the_exit_codes_topic_lists_every_documented_code() {
+    fn the_exit_codes_topic_lists_every_documented_code_and_kind() {
         let docs = include_str!("../../docs/user/reference/exit-codes.md");
         for line in docs.lines().filter(|line| line.starts_with("| ")) {
             let Some(code) = line[2..]
@@ -442,12 +486,23 @@ mod tests {
             else {
                 continue;
             };
-            assert!(
-                EXIT_CODES
-                    .lines()
-                    .any(|topic| topic.trim_start().starts_with(&format!("{code} "))),
-                "exit {code}"
-            );
+            let said: String = EXIT_CODES
+                .lines()
+                .skip_while(|topic| !topic.trim_start().starts_with(&format!("{code} ")))
+                .enumerate()
+                .take_while(|(at, topic)| *at == 0 || topic.starts_with("       "))
+                .map(|(_, topic)| topic)
+                .collect();
+            assert!(!said.is_empty(), "exit {code}");
+            for kind in line.split('`').skip(1).step_by(2) {
+                let family = kind
+                    .split_once('.')
+                    .map(|(family, _)| format!("{family}.*"));
+                assert!(
+                    said.contains(kind) || family.is_some_and(|family| said.contains(&family)),
+                    "exit {code} lacks {kind}: {said}"
+                );
+            }
         }
     }
 
@@ -478,5 +533,43 @@ mod tests {
                 assert!(line.chars().count() <= 80, "{name}: {line}");
             }
         }
+    }
+
+    /// a build keeps every recipe's file list in data.lock.d, even a result of one file, so the
+    /// concepts ask to commit it for recipes too, not only for a big dataset.
+    #[test]
+    fn the_concepts_say_recipes_keep_their_lists_in_data_lock_d() {
+        let flat = CONCEPTS.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("and data.lock.d once it is there: each recipe's result and each big dataset keep their file lists in it."),
+            "{CONCEPTS}"
+        );
+    }
+
+    /// `help recipes` shows a data.toml with a recipe, which fetchloom reads as written, and
+    /// `build --help` points at it.
+    #[test]
+    fn the_recipes_topic_shows_a_recipe_that_reads() {
+        let recipes = super::topic_text(&["recipes".to_owned()]).unwrap_or_default();
+        let example = recipes
+            .lines()
+            .skip_while(|line| !line.starts_with("  [datasets."))
+            .take_while(|line| line.is_empty() || line.starts_with("  "))
+            .map(str::trim_start)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let manifest = crate::project::manifest::Manifest::parse(&example).unwrap();
+        let recipe = manifest.datasets["clean"].recipe().unwrap();
+        assert_eq!(recipe.from, ["iris"]);
+        assert!(manifest.datasets["iris"].source().is_some(), "{example}");
+        let command = args::Args::command();
+        let build = command.find_subcommand("build").unwrap();
+        let after = build.get_after_help().map(ToString::to_string);
+        assert!(
+            after
+                .unwrap_or_default()
+                .contains("`fetchloom help recipes`"),
+            "build --help points at the topic"
+        );
     }
 }

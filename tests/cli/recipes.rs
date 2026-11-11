@@ -286,6 +286,136 @@ fn status_lists_a_result_no_cache_or_mirror_holds_as_unbuilt() -> Result {
     Ok(())
 }
 
+/// a project copied without `.fetchloom`, its data folder holding iris but not clean's result,
+/// to a machine whose cache is empty: status names clean's build alone, since the build copies
+/// iris from the data folder, as it does then with no request.
+#[test]
+fn status_counts_an_input_the_build_copies_from_the_data_folder() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, WRITE)?;
+    let built = build(&sandbox, &["build"])?;
+    assert_eq!(built.status.code(), Some(0), "{}", text(&built.stderr)?);
+    let (folder, cache) = cloned(&sandbox, "copied")?;
+    let iris = Path::new("data").join("iris").join("iris.csv");
+    fs::create_dir_all(folder.join("data").join("iris"))?;
+    fs::copy(sandbox.work().join(&iris), folder.join(&iris))?;
+    let told = text(
+        &sandbox
+            .command_in(&folder, &["status"])
+            .env("FETCHLOOM_CACHE", &cache)
+            .output()?
+            .stderr,
+    )?;
+    assert!(
+        told.contains("    Unbuilt clean · its pinned result is not on this machine or a mirror\n"),
+        "{told}"
+    );
+    let output = building_in(&sandbox, &folder, &["--offline", "--json", "build"])?
+        .env("FETCHLOOM_CACHE", &cache)
+        .output()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+    assert_eq!(json(&output)?["work"]["data_folder_objects"], 1);
+    assert_eq!(server.requests().len(), 1, "only the add asked the source");
+    Ok(())
+}
+
+/// a file sync puts back says how to leave it out for good as drop would: a file of a recipe's
+/// result in the recipe's step, and the only file of a dataset by removing the dataset.
+#[test]
+fn a_put_back_file_names_what_leaves_it_out() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, WRITE)?;
+    let built = build(&sandbox, &["build"])?;
+    assert_eq!(built.status.code(), Some(0), "{}", text(&built.stderr)?);
+    for (path, help) in [
+        (
+            "data/clean/clean.csv",
+            "clean makes data/clean/clean.csv, so to leave it out for good, choose the files inside clean's step",
+        ),
+        (
+            "data/iris/iris.csv",
+            "data/iris/iris.csv is the only file of iris, so to leave it out for good, run `fetchloom remove iris`",
+        ),
+    ] {
+        delete(&sandbox.work().join(path))?;
+        let synced = sandbox.run(&["sync"])?;
+        assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+        let told = text(&synced.stderr)?;
+        let warning = format!(
+            "warning: put back {path}, which was deleted or moved, since data.lock pins it\n  help: {help}; keep files of your own in a folder outside data/\n"
+        );
+        assert!(told.contains(&warning), "{warning:?} in\n{told}");
+    }
+    Ok(())
+}
+
+/// raw data kept out of the data folder, an archive with a file a members table leaves out, and
+/// a recipe that reads it. `cache gc --now` keeps the files the recipe reads and frees the
+/// archive and the file left out. with the result gone from the data folder and the cache too,
+/// as after a sync and a gc while another commit was checked out, status names only the build,
+/// since the cache holds all the build reads, and the build then needs no network.
+#[test]
+fn status_counts_an_archive_whose_kept_files_the_cache_holds() -> Result {
+    use std::io::Write as _;
+    let sandbox = Sandbox::new()?;
+    let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (path, bytes) in [
+        ("set/a.csv", &b"a,1\n"[..]),
+        ("set/b.csv", b"b,2\n"),
+        ("set/labels.csv", b"file,label\n"),
+    ] {
+        archive.start_file(path, zip::write::SimpleFileOptions::default())?;
+        archive.write_all(bytes)?;
+    }
+    let zipped = archive.finish()?.into_inner();
+    let server = Server::start("/files/set.zip", vec![file(&zipped, "\"z1\"")])?;
+    sandbox.allow(&server.url);
+    let added = sandbox.run(&["add", &server.url, "--as", "set"])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let work = sandbox.work();
+    unplace(&work, "set")?;
+    let manifest = work.join("data.toml");
+    fs::write(
+        &manifest,
+        format!(
+            "{}\n[datasets.set.members.\"set.zip\"]\nexclude = [\"set/b.csv\"]\n\n[datasets.made]\nfrom = [\"set\"]\nrun = [\"recipe-step\", \"write\", \"made.csv\", \"made\", \"{{set}}\", \"{{out}}\"]\n",
+            fs::read_to_string(&manifest)?
+        ),
+    )?;
+    let built = build(&sandbox, &["build"])?;
+    assert_eq!(built.status.code(), Some(0), "{}", text(&built.stderr)?);
+    let collected = sandbox.run(&["cache", "gc", "--now"])?;
+    assert_eq!(
+        collected.status.code(),
+        Some(0),
+        "{}",
+        text(&collected.stderr)?
+    );
+    let cache = sandbox.cache();
+    for (bytes, kept) in [
+        (&zipped[..], false),
+        (b"b,2\n", false),
+        (b"a,1\n", true),
+        (b"file,label\n", true),
+    ] {
+        assert_eq!(object(&cache, bytes).exists(), kept, "{bytes:?}");
+    }
+    // a sync on the other commit retired the result, which gc then freed
+    delete(&work.join("data").join("made").join("made.csv"))?;
+    delete(&object(&cache, b"made"))?;
+    let told = text(&sandbox.run(&["status"])?.stderr)?;
+    assert!(
+        told.contains("    Unbuilt made · its pinned result is not on this machine or a mirror\n"),
+        "{told}"
+    );
+    let offline = build(&sandbox, &["--offline", "build"])?;
+    assert_eq!(offline.status.code(), Some(0), "{}", text(&offline.stderr)?);
+    assert_eq!(server.requests().len(), 1, "only the add asked the source");
+    Ok(())
+}
+
 /// a clone whose cache lacks a pinned result gets it from a folder mirror that holds it, with
 /// no request to the source and no step run, and status calls its files missing until then.
 #[test]

@@ -24,6 +24,7 @@ fetchloom adds, pins, restores and checks research data from one executable.
 | [`auth`](auth.md) | sign in once, with the key shared with each source's own tools | download private, restricted or gated data |
 | [`completions`](completions.md) | print a shell completion script | let your shell complete commands and options |
 | `help concepts` | explain data.toml, data.lock, the cache and sync, with an analogy, then recipes, `place = false`, mirrors and how to edit a dataset's files | learn the [project model](../concepts.md) |
+| `help recipes` | show how to write a recipe in data.toml, with an example to copy | write your first [recipe](../recipes.md) at the terminal |
 | `help environment`, `help exit-codes` | summarize settings, or explain what each exit code means | the [environment](../reference/environment.md) and [exit code](../reference/exit-codes.md) pages have the details |
 | `help <command>` | show a command's help | check syntax at the terminal |
 | bare `fetchloom` | show project status or the welcome | find your next command |
@@ -47,10 +48,11 @@ every command takes `-q`, `-v`, `--json`, `--offline`, `--yes`, `--color`, `-C <
 | `-h`, `--help` | print help, including after a command |
 | `-V`, `--version` | print the version; root-level option |
 
-all except `--version` and `--dry-run` apply before or after a subcommand; `--dry-run` goes after its command, as in `fetchloom sync --dry-run`. quiet conflicts with verbosity. [environment](../reference/environment.md) lists persistent shell settings and color precedence. fetchloom has no config file.
+all except `--version` and `--dry-run` apply before or after a subcommand; `--dry-run` goes after its command, as in `fetchloom sync --dry-run`. quiet conflicts with verbosity. [environment](../reference/environment.md) lists persistent shell settings and color precedence. a [settings file](../reference/environment.md#settings-file), `settings.toml`, keeps settings for every run, and [`fetchloom settings`](settings.md) shows each setting and where it came from.
 
 ```sh
 fetchloom help concepts
+fetchloom help recipes
 fetchloom help add
 fetchloom help cache gc
 fetchloom help --json
@@ -61,6 +63,10 @@ fetchloom help --json
 ## project discovery
 
 project commands find the nearest `data.toml` at or above the working directory, inside the git repository the working directory is in. `-C` chooses where that search starts, and is how you use a project above the repository. `add` creates a manifest in the current folder when none is found. bare `fetchloom` shows status inside a project and a welcome outside one. [finding the project](../reference/project-folder.md#finding-the-project) has the exact rule.
+
+## typos
+
+a command, option, dataset name, path in a dataset or help topic that fetchloom does not know is a usage error, exit 2. when a known one is close to what you typed, the help suggests your whole command line with only that word changed, so `fetchloom remove --dry-run irs` suggests `fetchloom remove --dry-run iris`, still a dry run. close means at most one change for every three letters, and at least one: a letter added, dropped, changed or swapped with its neighbour. a command is matched in any case, so `fetchloom Serach iris` suggests `fetchloom search iris`. a line holding a secret, such as a link with a token, is never repeated, so then the suggestion names the command and the corrected word alone.
 
 ## output
 

@@ -1259,12 +1259,11 @@ fn two_runs_of_one_link_download_it_once() -> Result {
         "first",
     ]))?;
     server.wait_for_requests(1)?;
-    let second = crate::support::Running::start(&mut sandbox.command(&[
-        "get",
-        &server.url,
-        "--dir",
-        "second",
-    ]))?;
+    let second = crate::support::Running::start(
+        sandbox
+            .command(&["get", &server.url, "--dir", "second"])
+            .env("FETCHLOOM_TEST_TICKER", "on"),
+    )?;
     // redirected stderr says the second run waits for the first, and never that it downloads
     let waiting = second.wait_for("Waiting iris.csv · another fetchloom is downloading it");
     drop(release);
@@ -1785,7 +1784,7 @@ fn several_links_take_no_search_words_and_one_sha256_takes_one_link() -> Result 
         ),
         (
             &["get", "https://example.org/iris.csv", "--sha256", "abc"],
-            "a SHA-256 is 64 hex digits",
+            "error: --sha256 cannot be \"abc\"\n  help: a SHA-256 is 64 hex digits",
         ),
     ] {
         let output = sandbox.run(arguments)?;
@@ -2037,6 +2036,29 @@ fn a_download_of_unknown_size_stops_once_it_passes_the_free_space() -> Result {
         fs::read(sandbox.work().join("iris").join("iris.csv"))?,
         body
     );
+    Ok(())
+}
+
+/// at a terminal, the question about a download the cache's disk cannot hold says where the
+/// cache is, as the error without a terminal does.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_question_about_room_names_the_cache_folder() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(&[b'x'; 2048], "\"v1\"")])?;
+    let mut command = sandbox.command(&["get", &server.url]);
+    command.env("FETCHLOOM_TEST_FREE", "1000");
+    let Some((exit, screen)) =
+        crate::support::typed(&sandbox.work(), &command, "", "go on anyway?", "n\r")?
+    else {
+        return Ok(());
+    };
+    assert_eq!(exit, Some(1), "{screen}");
+    let asked = format!(
+        "downloading iris.csv needs at least 2.0 KiB on the disk holding the cache at {}, which has 1000 B free. go on anyway? [y/N]",
+        sandbox.cache().display()
+    );
+    assert!(screen.contains(&asked), "{screen}");
     Ok(())
 }
 
