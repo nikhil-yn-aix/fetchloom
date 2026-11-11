@@ -77,7 +77,7 @@ chmod 2770 /scratch/lab/fetchloom-cache
 
 then each member runs `umask 002`, so the files and folders they add stay writable for the group, and sets `FETCHLOOM_CACHE=/scratch/lab/fetchloom-cache`. fetchloom keeps a folder's permissions once it exists. linux usually refuses a hardlink to a file someone else owns, so fetchloom places files another member downloaded as reflinks or copies. [concepts](concepts.md#cache) has the rules for sharing a cache.
 
-a lab that would rather not share a cache can share a [mirror](mirrors.md): a folder of pinned files each person's own cache copies from and checks before use. each member sets `mirrors = ["/scratch/lab/fetchloom-mirror"]` in their settings file, and nobody needs to write to anyone else's cache.
+a lab that would rather not share a cache can share a [mirror](mirrors.md): a folder of pinned files each person's own cache copies from and checks before use. each member sets `mirrors = ["/scratch/lab/fetchloom-mirror"]` and `push_to = "/scratch/lab/fetchloom-mirror"` in their settings file; whoever synced a project fills the mirror with [`fetchloom push`](commands/push.md), and nobody needs to write to anyone else's cache.
 
 ## no internet on compute nodes
 
@@ -85,14 +85,16 @@ a node without internet can still use the data the cache holds. prepare online, 
 
 ## recipes in jobs
 
-`fetchloom build` runs each [recipe](recipes.md)'s step on the machine it runs on, one step at a time, so run it inside a job when a step needs the cluster. a step reads its inputs from the cache, so a job on a node without internet builds offline once the login node has put them there:
+`fetchloom build` runs each [recipe](recipes.md)'s step on the machine it runs on, one step at a time, so run it inside a job when a step needs the cluster. a step reads its inputs from the cache, so a job on a node without internet builds offline once the login node has put them there. `fetchloom build --prepare` fetches everything the build would read, from a [mirror](mirrors.md) first, and runs nothing:
 
 ```sh
-fetchloom sync                  # on the login node
+fetchloom build --prepare       # on the login node
 fetchloom --offline build       # in the job
 ```
 
-a job that ends before its build does leaves `data.lock` and the data folder as they were, and the next build clears what the step left in the cache's `tmp` folder. two of your jobs that build one recipe from the same inputs into one cache run its step once: the second waits for the first and takes its result. in [one cache for a whole lab](#one-cache-for-a-whole-lab), another person's build waits too, then runs the step itself, since a build reuses only results its own user recorded. a step that submits jobs of its own must wait for them to finish, since fetchloom takes in `{out}` as the step leaves it.
+with the cache on a shared disk both see, the job's build makes no request. a name, as in `fetchloom build --prepare clean`, prepares that recipe and the ones it is made from.
+
+a job that ends before its build does leaves `data.lock` and the data folder as they were, and the next build clears what the step left in the cache's `tmp` folder. `scancel` and a job's time limit send SIGTERM first, which ends the step and everything it started at once, so nothing it left running writes into the cache after the job. two of your jobs that build one recipe from the same inputs into one cache run its step once: the second waits for the first and takes its result. in [one cache for a whole lab](#one-cache-for-a-whole-lab), another person's build waits too, then runs the step itself, since a build reuses only results its own user recorded. a step that submits jobs of its own must wait for them to finish, since fetchloom takes in `{out}` as the step leaves it.
 
 ## backups and copies
 

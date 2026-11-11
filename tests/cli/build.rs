@@ -18,7 +18,7 @@ use crate::support::{Result, Running, Sandbox, Server, file, json, text, wait_un
 const CLEAN: &str = "\n[datasets.clean]\nfrom = [\"iris\"]\nrun = [\"python3\", \"clean.py\", \"{iris}\", \"{out}\"]\ncode = [\"clean.py\"]\n";
 
 /// a project with iris added from `server` and the recipe [`CLEAN`] beside it, with its code.
-fn with_recipe(sandbox: &Sandbox, server: &Server) -> Result {
+pub(crate) fn with_recipe(sandbox: &Sandbox, server: &Server) -> Result {
     added(sandbox, server)?;
     let manifest = sandbox.work().join("data.toml");
     let text = fs::read_to_string(&manifest)?;
@@ -31,13 +31,13 @@ fn with_recipe(sandbox: &Sandbox, server: &Server) -> Result {
 }
 
 /// the bytes of clean.py that [`pin_clean`] pins by default.
-const CODE: &[u8] = b"import sys\nprint(sys.argv)\n";
+pub(crate) const CODE: &[u8] = b"import sys\nprint(sys.argv)\n";
 
 /// pins `clean` in data.lock as built from iris with clean.py holding `code` and the variables
 /// `env`, one file in its result. the key is made here as the recipe key scheme defines it, apart
 /// from fetchloom's own code: the JSON of the scheme, each input's content, the run, each code
 /// file's hash and the variables.
-fn pin_clean(sandbox: &Sandbox, code: &[u8], env: &[(&str, &str)]) -> Result {
+pub(crate) fn pin_clean(sandbox: &Sandbox, code: &[u8], env: &[(&str, &str)]) -> Result {
     let content = sha256(format!("iris.csv\t{}\t{}\n", IRIS.len(), sha256(IRIS)).as_bytes());
     let pairs: Vec<String> = env
         .iter()
@@ -501,7 +501,7 @@ fn step_program() -> Result<PathBuf> {
 }
 
 /// `fetchloom` with `args` in `folder`, with the step program on PATH as `recipe-step`.
-fn building_in(sandbox: &Sandbox, folder: &Path, args: &[&str]) -> Result<Command> {
+pub(crate) fn building_in(sandbox: &Sandbox, folder: &Path, args: &[&str]) -> Result<Command> {
     let bin = sandbox.folder("bin")?;
     let program = bin.join(format!("recipe-step{}", std::env::consts::EXE_SUFFIX));
     if !program.is_file() {
@@ -515,12 +515,12 @@ fn building_in(sandbox: &Sandbox, folder: &Path, args: &[&str]) -> Result<Comman
 }
 
 /// [`building_in`] the work folder, run to its end.
-fn build(sandbox: &Sandbox, args: &[&str]) -> Result<std::process::Output> {
+pub(crate) fn build(sandbox: &Sandbox, args: &[&str]) -> Result<std::process::Output> {
     Ok(building_in(sandbox, &sandbox.work(), args)?.output()?)
 }
 
 /// a project with iris added from `server` and the recipes `recipes`, as data.toml tables.
-fn with(sandbox: &Sandbox, server: &Server, recipes: &str) -> Result {
+pub(crate) fn with(sandbox: &Sandbox, server: &Server, recipes: &str) -> Result {
     added(sandbox, server)?;
     let manifest = sandbox.work().join("data.toml");
     let text = fs::read_to_string(&manifest)?;
@@ -544,7 +544,7 @@ fn recipe(mode: &[&str]) -> String {
 }
 
 /// how many times a step ran in `folder`, the folder steps run in.
-fn runs(folder: &Path) -> Result<usize> {
+pub(crate) fn runs(folder: &Path) -> Result<usize> {
     match fs::read_to_string(folder.join("runs")) {
         Ok(runs) => Ok(runs.lines().count()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
@@ -628,6 +628,28 @@ fn build_pins_and_places_a_result() -> Result {
     Ok(())
 }
 
+/// a file a step writes enters the cache as one the build wrote, unless the cache held its
+/// bytes already, as it holds iris's for a step that copies iris.
+#[test]
+fn a_build_counts_what_its_steps_add_to_the_cache() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, &recipe(&["write", "clean.csv", "made"]))?;
+    let output = build(&sandbox, &["--json", "build"])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+    assert_eq!(json(&output)?["work"]["objects_written"], 1);
+    let manifest = sandbox.work().join("data.toml");
+    let written = fs::read_to_string(&manifest)?;
+    fs::write(
+        &manifest,
+        written.replace("\"write\", \"clean.csv\", \"made\"", "\"copy\""),
+    )?;
+    let output = build(&sandbox, &["--json", "build"])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+    assert_eq!(json(&output)?["work"]["objects_written"], 0);
+    Ok(())
+}
+
 /// a build of what data.lock pins as built now, with its files in the cache, runs nothing and
 /// leaves data.lock as it is.
 #[test]
@@ -646,6 +668,54 @@ fn a_second_build_runs_nothing() -> Result {
     assert_eq!(fs::read(sandbox.work().join("data.lock"))?, lock);
     let told = text(&build(&sandbox, &["build"])?.stderr)?;
     assert!(told.contains(" Up to date clean\n"), "{told}");
+    Ok(())
+}
+
+/// a folder mirror at `root` holding the objects of `bytes`, as pushing fills one.
+fn mirror_holding(root: &Path, bytes: &[&[u8]]) -> Result {
+    fs::create_dir_all(root)?;
+    fs::write(root.join("fetchloom-mirror"), "fetchloom mirror 1\n")?;
+    for bytes in bytes {
+        let hex = sha256(bytes);
+        let fan = root.join("objects").join(&hex[..2]);
+        fs::create_dir_all(&fan)?;
+        fs::write(fan.join(&hex[2..]), bytes)?;
+    }
+    Ok(())
+}
+
+/// the object of `bytes` in the sandbox's cache.
+fn object(sandbox: &Sandbox, bytes: &[u8]) -> PathBuf {
+    let hex = sha256(bytes);
+    sandbox
+        .cache()
+        .join("objects")
+        .join(&hex[..2])
+        .join(&hex[2..])
+}
+
+/// a result data.lock pins for the key building it now would make, whose files the cache lost,
+/// comes from a mirror rather than from running its step again.
+#[test]
+fn a_pinned_result_the_cache_lacks_comes_from_a_mirror() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, &recipe(&["write", "clean.csv", "made"]))?;
+    assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
+    let mirror = sandbox.folder("mirror")?;
+    mirror_holding(&mirror, &[b"made"])?;
+    crate::support::delete(&object(&sandbox, b"made"))?;
+    let lock = fs::read(sandbox.work().join("data.lock"))?;
+    let output = building_in(&sandbox, &sandbox.work(), &["--json", "build"])?
+        .env("FETCHLOOM_MIRRORS", &mirror)
+        .output()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+    let document = json(&output)?;
+    assert_eq!(document["result"]["steps"][0]["action"], "fetched");
+    assert_eq!(document["work"]["mirror_objects"], 1);
+    assert_eq!(runs(&sandbox.work())?, 1, "the step did not run again");
+    assert!(object(&sandbox, b"made").is_file());
+    assert_eq!(fs::read(sandbox.work().join("data.lock"))?, lock);
     Ok(())
 }
 
@@ -1045,6 +1115,59 @@ fn the_log_is_private_and_bounded() -> Result {
     Ok(())
 }
 
+/// sends `signal`, such as `-TERM`, to the process `pid` with `kill`.
+#[cfg(unix)]
+fn signal(pid: u32, signal: &str) -> Result {
+    let sent = Command::new("kill")
+        .args([signal, &pid.to_string()])
+        .status()?;
+    if sent.success() {
+        Ok(())
+    } else {
+        Err(format!("kill {signal} failed").into())
+    }
+}
+
+/// a stop, by ctrl-c or by the SIGTERM a scheduler sends a job it ends, ends the step and what
+/// it started, and leaves data.lock and the data folder as they were.
+#[cfg(unix)]
+#[test]
+fn a_stopped_step_leaves_no_process_behind() -> Result {
+    for stop in ["-INT", "-TERM"] {
+        let sandbox = Sandbox::new()?;
+        let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+        let held = sandbox.folder("held")?;
+        let (lock, marker) = (held.join("lock"), held.join("locked"));
+        with(
+            &sandbox,
+            &server,
+            &recipe(&[
+                "leave-child",
+                &lock.to_string_lossy(),
+                &marker.to_string_lossy(),
+            ]),
+        )?;
+        let pinned = pins(&sandbox.work())?;
+        let data = files(&sandbox.work().join("data"))?;
+        let running =
+            crate::project::Background::start(building_in(&sandbox, &sandbox.work(), &["build"])?)?;
+        wait_until("the step's child to take its lock", || Ok(marker.exists()))?;
+        signal(running.child.id(), stop)?;
+        let (code, stderr) = running.finish()?;
+        assert_eq!(code, Some(130), "{stop}: {stderr}");
+        assert_eq!(pins(&sandbox.work())?, pinned, "{stop}");
+        assert_eq!(files(&sandbox.work().join("data"))?, data, "{stop}");
+        wait_until("the step's child to end and free its lock", || {
+            Ok(fs::OpenOptions::new()
+                .write(true)
+                .open(&lock)?
+                .try_lock()
+                .is_ok())
+        })?;
+    }
+    Ok(())
+}
+
 /// a step that runs fetchloom on its own project fails at once, rather than waiting for the
 /// build that runs it.
 #[test]
@@ -1068,33 +1191,369 @@ fn a_step_calling_fetchloom_on_its_project_fails_fast() -> Result {
     Ok(())
 }
 
+/// the objects a cache at `root` holds, by their SHA-256.
+fn objects(root: &Path) -> Result<std::collections::BTreeSet<String>> {
+    Ok(files(&root.join("objects"))?
+        .into_keys()
+        .map(|path| path.replace('/', ""))
+        .collect())
+}
+
 /// a rebuild of an unchanged recipe that makes other files is refused: data.lock keeps the pin
-/// it has, since only a person may choose the new files.
+/// it has, since only a person may choose the new files. the rebuild is kept for them: status
+/// lists it and cache gc keeps its files.
 #[test]
-fn a_rebuild_with_other_files_keeps_the_pin() -> Result {
+fn a_rebuild_with_other_files_keeps_the_pin_and_the_rebuild() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
     with(&sandbox, &server, &recipe(&["random"]))?;
     assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
     let lock = fs::read(sandbox.work().join("data.lock"))?;
+    let data = files(&sandbox.work().join("data"))?;
     let elsewhere = sandbox.folder("another cache")?;
-    let output = building_in(&sandbox, &sandbox.work(), &["--json", "build"])?
-        .env("FETCHLOOM_CACHE", &elsewhere)
-        .output()?;
+    let there = |args: &[&str]| -> Result<std::process::Output> {
+        Ok(building_in(&sandbox, &sandbox.work(), args)?
+            .env("FETCHLOOM_CACHE", &elsewhere)
+            .output()?)
+    };
+    let output = there(&["--json", "build"])?;
     assert_eq!(output.status.code(), Some(60), "{}", text(&output.stdout)?);
-    let document = json(&output)?;
-    let (kind, message, _, help, _) = error(&document);
-    assert_eq!(kind, "build.differs");
-    assert_eq!(
-        message,
-        "clean made other files than data.lock pins for the same inputs, command and code"
+    assert_eq!(runs(&sandbox.work())?, 2);
+    assert_eq!(fs::read(sandbox.work().join("data.lock"))?, lock);
+    assert_eq!(files(&sandbox.work().join("data"))?, data);
+    let status = json(&there(&["--json", "status"])?)?;
+    assert_eq!(status["result"]["candidates"], serde_json::json!(["clean"]));
+    let told = text(&there(&["status"])?.stderr)?;
+    assert!(
+        told.contains("       Kept clean · a rebuild that differs from data.lock; `fetchloom build --accept clean` pins it\n"),
+        "{told}"
     );
+    let document = json(&output)?;
+    let (kind, message, details, help, fix) = error(&document);
+    assert_eq!(kind, "build.differs");
+    assert_eq!(message, "clean differs from data.lock: 0 of 1 files match");
+    assert_eq!(details, ["changed random.bin"]);
     assert!(
         help.contains("data.lock and data/clean are as they were"),
         "{help}"
     );
-    assert_eq!(runs(&sandbox.work())?, 2);
+    assert!(help.contains("`fetchloom build --accept clean`"), "{help}");
+    assert_eq!(fix, &Value::Null, "only a person accepts a rebuild");
+    let step = &document["result"]["steps"][0];
+    assert_eq!(step["action"], "ran");
+    assert_eq!(step["check"]["changed"], serde_json::json!(["random.bin"]));
+    assert_ne!(step["candidate"], step["tree"]);
+    let kept = objects(&elsewhere)?;
+    let gc = there(&["cache", "gc", "--now"])?;
+    assert_eq!(gc.status.code(), Some(0), "{}", text(&gc.stderr)?);
+    assert_eq!(objects(&elsewhere)?, kept, "gc keeps the rebuild's files");
+    Ok(())
+}
+
+/// a project whose `clean` writes random bytes, built once, then checked, which keeps a rebuild
+/// that differs from data.lock.
+fn kept_rebuild(sandbox: &Sandbox, server: &Server, recipe: &str) -> Result {
+    with(sandbox, server, recipe)?;
+    assert_eq!(build(sandbox, &["build"])?.status.code(), Some(0));
+    let output = build(sandbox, &["build", "--check"])?;
+    assert_eq!(output.status.code(), Some(60), "{}", text(&output.stderr)?);
+    Ok(())
+}
+
+/// a check runs a step again from the inputs data.lock pins and compares what it makes, file by
+/// file, with the result data.lock pins, which a step that copies its input matches. data.lock
+/// and the data folder stay as they were.
+#[test]
+fn check_reproduces_a_deterministic_step() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, COPY)?;
+    assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
+    let pinned = pins(&sandbox.work())?;
+    let data = files(&sandbox.work().join("data"))?;
+    let output = build(&sandbox, &["--json", "build", "--check"])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+    let document = json(&output)?;
+    let result = &document["result"];
+    assert_eq!(result["lock_changed"], false);
+    assert_eq!(result["placement"], Value::Null);
+    let step = &result["steps"][0];
+    assert_eq!(step["action"], "ran");
+    assert_eq!(
+        step["check"],
+        serde_json::json!({"matching": 1, "changed": [], "missing": [], "extra": []})
+    );
+    assert_eq!(step["candidate"], Value::Null);
+    let told = text(&build(&sandbox, &["build", "--check"])?.stderr)?;
+    assert!(
+        told.contains("    Checked clean · 1 of 1 files match data.lock\n"),
+        "{told}"
+    );
+    assert_eq!(runs(&sandbox.work())?, 3, "each check runs the step");
+    assert_eq!(pins(&sandbox.work())?, pinned);
+    assert_eq!(files(&sandbox.work().join("data"))?, data);
+    Ok(())
+}
+
+/// a check of a step that is not reproducible fails with what differs and keeps the rebuild,
+/// leaving data.lock and the data folder as they were, and `--accept` then pins those files,
+/// without running anything, places them, and has nothing left to accept after.
+#[test]
+fn check_keeps_a_differing_rebuild_and_accept_pins_it() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, &recipe(&["random"]))?;
+    assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
+    let pinned = pins(&sandbox.work())?;
+    let data = files(&sandbox.work().join("data"))?;
+    let checked = build(&sandbox, &["--json", "build", "--check"])?;
+    assert_eq!(
+        checked.status.code(),
+        Some(60),
+        "{}",
+        text(&checked.stdout)?
+    );
+    assert_eq!(pins(&sandbox.work())?, pinned);
+    assert_eq!(files(&sandbox.work().join("data"))?, data);
+    let document = json(&checked)?;
+    let (kind, message, details, _, fix) = error(&document);
+    assert_eq!(kind, "build.differs");
+    assert_eq!(message, "clean differs from data.lock: 0 of 1 files match");
+    assert_eq!(details, ["changed random.bin"]);
+    assert_eq!(fix, &Value::Null);
+    let kept = document["result"]["steps"][0]["candidate"].clone();
+    assert!(
+        kept.as_str()
+            .is_some_and(|tree| tree.starts_with("sha256:"))
+    );
+    let status = json(&sandbox.run(&["--json", "status"])?)?;
+    assert_eq!(status["result"]["candidates"], serde_json::json!(["clean"]));
+    let placed = sandbox.work().join("data/clean/random.bin");
+    let before = fs::read(&placed)?;
+    let output = build(&sandbox, &["--json", "build", "--accept", "clean"])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+    assert_eq!(runs(&sandbox.work())?, 2, "accepting runs nothing");
+    let document = json(&output)?;
+    let step = &document["result"]["steps"][0];
+    assert_eq!(step["action"], "accepted");
+    assert_eq!(step["tree"], kept);
+    assert_eq!(document["result"]["lock_changed"], true);
+    assert_ne!(
+        fs::read(&placed)?,
+        before,
+        "the data folder holds the accepted files"
+    );
+    let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
+    assert!(lock.contains(&format!("tree = {kept}")), "{lock}");
+    let status = json(&sandbox.run(&["--json", "status"])?)?;
+    assert_eq!(status["result"]["candidates"], serde_json::json!([]));
+    let again = build(&sandbox, &["--json", "build", "--accept", "clean"])?;
+    assert_eq!(again.status.code(), Some(2), "{}", text(&again.stdout)?);
+    let refused = json(&again)?;
+    let (kind, message, _, _, _) = error(&refused);
+    assert_eq!(kind, "usage");
+    assert_eq!(message, "there is no kept rebuild of clean to accept");
+    let rebuilt = build(&sandbox, &["--json", "build"])?;
+    assert_eq!(
+        json(&rebuilt)?["result"]["steps"][0]["action"],
+        "up_to_date"
+    );
+    Ok(())
+}
+
+/// a check runs every step from the inputs data.lock pins, so a step after one that differs is
+/// checked against the result data.lock pins for what it reads, not the rebuild, and every step
+/// is reported.
+#[test]
+fn checks_report_every_step() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let tidy = "\n[datasets.tidy]\nfrom = [\"clean\"]\nrun = [\"recipe-step\", \"copy\", \"{clean}\", \"{out}\"]\n";
+    with(&sandbox, &server, &format!("{}{tidy}", recipe(&["random"])))?;
+    assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
+    let output = build(&sandbox, &["--json", "build", "--check"])?;
+    assert_eq!(output.status.code(), Some(60), "{}", text(&output.stdout)?);
+    let document = json(&output)?;
+    let steps = document["result"]["steps"].as_array().ok_or("no steps")?;
+    let names: Vec<&str> = steps
+        .iter()
+        .filter_map(|step| step["name"].as_str())
+        .collect();
+    assert_eq!(names, ["clean", "tidy"]);
+    assert_eq!(
+        steps[0]["check"]["changed"],
+        serde_json::json!(["random.bin"])
+    );
+    assert_eq!(steps[1]["check"]["matching"], 1);
+    assert_eq!(steps[1]["candidate"], Value::Null);
+    let (_, message, _, _, _) = error(&document);
+    assert_eq!(message, "clean differs from data.lock: 0 of 1 files match");
+    assert_eq!(
+        fs::read_to_string(sandbox.work().join("runs"))?,
+        "random\ncopy\nrandom\ncopy\n"
+    );
+    Ok(())
+}
+
+/// a check compares with what data.lock pins, so a recipe never built, or changed since it was,
+/// is `lock.outdated`, exit 1, before any step runs.
+#[test]
+fn a_check_refuses_drift_before_running() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, COPY_CODE)?;
+    fs::write(sandbox.work().join("clean.py"), "print(1)\n")?;
+    let output = build(&sandbox, &["--json", "build", "--check"])?;
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stdout)?);
+    let document = json(&output)?;
+    let (kind, message, _, _, _) = error(&document);
+    assert_eq!(kind, "lock.outdated");
+    assert_eq!(message, "data.lock is out of date: clean is not built yet");
+    assert_eq!(runs(&sandbox.work())?, 0);
+    assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
+    fs::write(sandbox.work().join("clean.py"), "print(2)\n")?;
+    let output = build(&sandbox, &["--json", "build", "--check"])?;
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stdout)?);
+    let document = json(&output)?;
+    let (kind, message, details, _, _) = error(&document);
+    assert_eq!(kind, "lock.outdated");
+    assert_eq!(
+        message,
+        "data.lock is out of date: clean changed since it was built"
+    );
+    assert_eq!(details, ["clean: clean.py changed"]);
+    assert_eq!(runs(&sandbox.work())?, 1);
+    Ok(())
+}
+
+/// `--locked` never writes data.lock: a recipe never built or changed since, or a fetched
+/// dataset data.toml changed, is `lock.outdated` before anything is fetched or run, and so is a
+/// build that would change a pin anyway, as by dropping one of a recipe data.toml no longer has.
+#[test]
+fn locked_build_never_writes_data_lock() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let extra = "\n[datasets.extra]\nfrom = [\"iris\"]\nrun = [\"recipe-step\", \"copy\", \"{iris}\", \"{out}\"]\n";
+    with(&sandbox, &server, &format!("{COPY_CODE}{extra}"))?;
+    fs::write(sandbox.work().join("clean.py"), "print(1)\n")?;
+    let refused = |args: &[&str], said: &str| -> Result {
+        let lock = fs::read(sandbox.work().join("data.lock"))?;
+        let runs_before = runs(&sandbox.work())?;
+        let output = build(&sandbox, args)?;
+        assert_eq!(output.status.code(), Some(1), "{}", text(&output.stdout)?);
+        let document = json(&output)?;
+        let (kind, message, _, _, _) = error(&document);
+        assert_eq!(kind, "lock.outdated");
+        assert_eq!(message, said);
+        assert_eq!(fs::read(sandbox.work().join("data.lock"))?, lock);
+        assert_eq!(runs(&sandbox.work())?, runs_before, "{args:?} ran a step");
+        Ok(())
+    };
+    let locked = ["--json", "build", "--locked", "clean"];
+    refused(&locked, "data.lock is out of date: clean is not built yet")?;
+    refused(
+        &["--json", "build", "--locked", "--dry-run"],
+        "data.lock is out of date: clean and extra need building",
+    )?;
+    assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
+    fs::write(sandbox.work().join("clean.py"), "print(2)\n")?;
+    refused(
+        &locked,
+        "data.lock is out of date: clean changed since it was built",
+    )?;
+    fs::write(sandbox.work().join("clean.py"), "print(1)\n")?;
+    let manifest = sandbox.work().join("data.toml");
+    let text_now = fs::read_to_string(&manifest)?;
+    fs::write(&manifest, text_now.replace(extra, ""))?;
+    refused(
+        &locked,
+        "data.lock is out of date: building would change what it pins of extra",
+    )?;
+    fs::write(&manifest, &text_now)?;
+    let requests = server.requests().len();
+    fs::write(
+        &manifest,
+        text_now.replacen(
+            "[datasets.iris]\n",
+            "[datasets.iris]\nselect = \"*.csv\"\n",
+            1,
+        ),
+    )?;
+    refused(&locked, "data.lock is out of date with data.toml")?;
+    assert_eq!(server.requests().len(), requests, "nothing was fetched");
+    fs::write(&manifest, &text_now)?;
+    let lock = fs::read(sandbox.work().join("data.lock"))?;
+    let output = build(&sandbox, &locked)?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+    assert_eq!(json(&output)?["result"]["steps"][0]["action"], "up_to_date");
     assert_eq!(fs::read(sandbox.work().join("data.lock"))?, lock);
+    let accept = build(&sandbox, &["build", "--locked", "--accept"])?;
+    assert_eq!(accept.status.code(), Some(2), "{}", text(&accept.stderr)?);
+    Ok(())
+}
+
+/// `--prepare` puts in the cache everything a build of the recipes reads and runs nothing, as on
+/// a login node, so a build without the network afterwards, as in a job, makes no request.
+#[test]
+fn prepare_fetches_inputs_so_an_offline_build_makes_no_requests() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, COPY)?;
+    let elsewhere = sandbox.folder("another cache")?;
+    let there = |args: &[&str]| -> Result<std::process::Output> {
+        Ok(building_in(&sandbox, &sandbox.work(), args)?
+            .env("FETCHLOOM_CACHE", &elsewhere)
+            .output()?)
+    };
+    let pinned = pins(&sandbox.work())?;
+    let prepared = there(&["--json", "build", "--prepare"])?;
+    assert_eq!(
+        prepared.status.code(),
+        Some(0),
+        "{}",
+        text(&prepared.stdout)?
+    );
+    let document = json(&prepared)?;
+    assert_eq!(document["result"]["steps"][0]["action"], "prepared");
+    assert_eq!(runs(&sandbox.work())?, 0, "preparing runs nothing");
+    assert_eq!(server.requests().len(), 2, "iris came into the new cache");
+    assert_eq!(pins(&sandbox.work())?, pinned);
+    assert!(!sandbox.work().join("data").join("clean").exists());
+    let built = there(&["--json", "--offline", "build"])?;
+    assert_eq!(built.status.code(), Some(0), "{}", text(&built.stdout)?);
+    let document = json(&built)?;
+    assert_eq!(document["result"]["steps"][0]["action"], "ran");
+    assert_eq!(document["work"]["requests"], 0);
+    assert_eq!(server.requests().len(), 2);
+    Ok(())
+}
+
+/// a kept rebuild answers the recipe and the pin it was kept beside: after an edit of its code,
+/// `--accept` refuses it and changes nothing.
+#[test]
+fn accept_refuses_after_the_recipe_changed() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let random = "\n[datasets.clean]\nfrom = [\"iris\"]\nrun = [\"recipe-step\", \"random\", \"{iris}\", \"{out}\"]\ncode = [\"clean.py\"]\n";
+    fs::write(sandbox.work().join("clean.py"), "print(1)\n")?;
+    kept_rebuild(&sandbox, &server, random)?;
+    fs::write(sandbox.work().join("clean.py"), "print(2)\n")?;
+    let pinned = pins(&sandbox.work())?;
+    let data = files(&sandbox.work().join("data"))?;
+    let output = build(&sandbox, &["--json", "build", "--accept"])?;
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output.stdout)?);
+    let refused = json(&output)?;
+    let (kind, message, _, help, _) = error(&refused);
+    assert_eq!(kind, "usage");
+    assert_eq!(
+        message,
+        "the kept rebuild of clean came from another recipe or pin than data.lock has now"
+    );
+    assert!(help.contains("`fetchloom build --check clean`"), "{help}");
+    assert_eq!(pins(&sandbox.work())?, pinned);
+    assert_eq!(files(&sandbox.work().join("data"))?, data);
+    let dry = build(&sandbox, &["build", "--accept", "--dry-run"])?;
+    assert_eq!(dry.status.code(), Some(2), "{}", text(&dry.stderr)?);
     Ok(())
 }
 

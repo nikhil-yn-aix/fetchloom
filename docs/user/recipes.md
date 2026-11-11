@@ -58,7 +58,7 @@ the key holds nothing of the machine: no path, user, system, time or fetchloom v
   hint: `fetchloom build --dry-run` shows the commands that would build them
 ```
 
-`fetchloom lock --check` and `fetchloom sync --locked` fail with `build.needed`, exit 60, naming what moved:
+`fetchloom lock --check`, `fetchloom sync --locked` and a [`fetchloom push`](commands/push.md) of the recipe fail with `build.needed`, exit 60, naming what moved:
 
 ```text
 error: data.lock is out of date: clean changed since it was built
@@ -68,7 +68,9 @@ error: data.lock is out of date: clean changed since it was built
 
 a fetched dataset that is out of date fails first with `lock.outdated`, exit 1, since `fetchloom lock` must pin it before a build can read it. the JSON `fix` of `build.needed` is always null: building runs the project's code, so a script or an agent asks a person first.
 
-no command but `build` runs a step. `sync` places a pinned result from the cache like any dataset, also after its recipe changed, and never builds it. a pinned result neither the cache nor a [mirror](mirrors.md) holds, as in a fresh clone, is left out of a sync of every dataset with a warning naming `fetchloom build` with the recipe, while `sync <recipe>` and `sync --locked` fail with `build.needed`, exit 60, as [sync](commands/sync.md#recipe-results) shows. `lock` keeps a recipe's pin while `data.toml` has the recipe, and `sync` and `lock` drop it with the recipe, as they drop a removed dataset. a dataset a recipe is made from cannot be removed while the recipe reads it. `fetchloom path` answers a built recipe's folder, and fails with `build.needed` for one never built. `fetchloom export` lists a result's files with their SHA-256, and `cache gc` keeps the files of every result a project's `data.lock` pins.
+`fetchloom push --inputs <recipe>` copies a recipe's pinned result and every dataset it is made from into a folder [mirror](mirrors.md), so a reviewer whose sources are gone can rebuild it from there.
+
+no command but `build` runs a step. `sync` places a pinned result from the cache like any dataset, also after its recipe changed, and never builds it; `sync` and `path` then warn what changed, naming the build that makes it again. a recipe not built yet gets the same warning from a sync of every dataset. a pinned result neither the cache nor a [mirror](mirrors.md) holds, as in a fresh clone, is left out of a sync of every dataset with a warning naming `fetchloom build` with the recipe, `status` lists it under `unbuilt` with that build as its hint, and `sync <recipe>` and `sync --locked` fail with `build.needed`, exit 60, as [sync](commands/sync.md#recipe-results) shows. `sync <recipe>` and `path <recipe>` work on that recipe alone: they read the pins of what it is made from to tell that one changed, and fetch nothing of them. `lock` keeps a recipe's pin while `data.toml` has the recipe, and `sync` and `lock` drop it with the recipe, as they drop a removed dataset. a dataset a recipe is made from cannot be removed while the recipe reads it. `fetchloom path` answers a built recipe's folder, and fails with `build.needed` for one never built. `fetchloom export` lists a result's files with their SHA-256, and `cache gc` keeps the files of every result a project's `data.lock` pins, and the record of them under `builds/`, while it frees the record of a result no project pins once it is a day old.
 
 ## build
 
@@ -94,4 +96,64 @@ read the command before you build: a recipe in a repository you cloned runs as y
 
 the step reads a private copy of each dataset in `from`, made from the files `data.lock` pins, and writes its result into `{out}`, plain files whose names every system can store. the copy comes from the cache, fetched first when it lacks a file, and never from the data folder, so a dataset imported from a folder needs `fetchloom add <folder> --as <name>` on a machine whose cache lacks it. a step that fails leaves `data.lock` and the data folder as they were, and its output is in `.fetchloom/builds/clean.log`. commit `data.lock` and `data.lock.d` with your code, so a teammate's build of the same commit finds the result pinned. [build](commands/build.md) has the details, the errors and the JSON.
 
-a step should make the same files from the same inputs. one that does not, as one using the time or an unseeded random number, fails with `build.differs` when it runs again for a pin whose files are not on the machine, and `data.lock` keeps the files it pins.
+`fetchloom build --check` runs every step again from the inputs `data.lock` pins and compares what each makes with `data.lock`, file by file, without changing it or the data folder:
+
+```text
+    Running clean · python3 clean.py <build>/in/iris <build>/out
+            kept 2 of 3 rows
+    Checked clean · 1 of 1 files match data.lock
+         Ok every step made the files data.lock pins
+```
+
+a step should make the same files from the same inputs. one that does not, as one using the time or an unseeded random number, fails with `build.differs` when a check runs it, or when a build runs it again for a pin whose files are not on the machine, and `data.lock` keeps the files it pins. the files the rerun made are kept, and `fetchloom status` lists them, here for a recipe `emb` whose step writes random bytes:
+
+```text
+       Kept emb · a rebuild that differs from data.lock; `fetchloom build --accept emb` pins it
+         Ok everything matches data.lock by size and time
+```
+
+look at them before you choose them: `fetchloom build --accept emb` pins and places them without running anything, and the commit of `data.lock` and `data.lock.d` records your choice. [a rebuild that differs](commands/build.md#a-rebuild-that-differs) has the details.
+
+## keep only the result
+
+raw data a recipe reads need not sit in the data folder too. `place = false` on it keeps it pinned in `data.lock` and its files in the cache for builds, and places nothing of it. it is the first-time researcher's setup: the raw table from a source, a cleaned one the project uses. data.toml after `fetchloom add <link> --as raw`:
+
+```toml
+[datasets.raw]
+place = false
+ref = "https://example.org/Iris.csv"
+
+[datasets.clean]
+from = ["raw"]
+run = ["python3", "clean.py", "{raw}", "{out}"]
+code = ["clean.py"]
+```
+
+the build places the result and retires what the add placed of raw, unchanged files only, an edited one staying with a warning:
+
+```text
+    Running clean · python3 clean.py <build>/in/raw <build>/out
+            kept 4 of 6 rows
+      Built clean · 1 file, 200 B in 32 ms
+     Placed data/clean · 1 file linked to the cache
+    Retired data/raw · 1 file, since raw has place = false
+         Ok pinned clean's result in data.lock
+```
+
+`status` and `list` say raw is not placed, `fetchloom path raw` refuses it with exit 2, and `fetchloom cache` counts its bytes as read only by builds; `cache gc` keeps them, since the next build reads them:
+
+```text
+ Not placed raw · place = false in data.toml
+         Ok everything matches data.lock by size and time
+```
+
+a teammate's sync of the same commit places clean from their cache or a mirror and fetches nothing of raw. with neither holding clean, as in a fresh clone, the sync leaves it out, and `status` names the build, and raw, which it reads and the cache lacks too:
+
+```text
+ Not placed raw · place = false in data.toml
+    Unbuilt clean · its pinned result is not on this machine or a mirror, nor is raw, which it is made from
+      Found 1 difference from data.lock
+  hint: `fetchloom build clean` makes it on this machine
+```
+
+their `fetchloom build clean` fetches raw into the cache, runs the step and places clean, still placing nothing of raw. a plain [`fetchloom push`](commands/push.md) sends clean and leaves raw off the mirror, as a sync would; `push --inputs clean` sends raw too, for a teammate who must rebuild. the examples are stderr from one run against a server on this machine.

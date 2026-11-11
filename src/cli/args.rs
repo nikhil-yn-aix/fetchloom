@@ -53,10 +53,11 @@ on disk: writes data.lock and may add files to the cache. after a git merge, it 
 
     pub(super) const BUILD: &str = "examples:
   fetchloom build --dry-run
-  fetchloom build --dry-run clean
-  fetchloom build -n --json
+  fetchloom build
+  fetchloom build --check --json
+  fetchloom build --accept clean
 
-on disk: nothing. this fetchloom only shows what building would run: --dry-run reads data.toml, data.lock and each recipe's code";
+on disk: runs each step that needs it in a folder of its own in the cache, writes data.lock and data.lock.d and places the results in data/. --dry-run writes nothing";
 
     pub(super) const STATUS: &str = "examples:
   fetchloom status
@@ -78,6 +79,14 @@ on disk: nothing. it reads data.toml and data.lock";
   fetchloom export --format aria2 -o sources.aria2
 
 on disk: nothing, or the one file -o names, which it never replaces without --force. it reads data.toml, data.lock and what the cache recorded of each archive";
+
+    pub(super) const PUSH: &str = "examples:
+  fetchloom push --to /mnt/lab/fetchloom
+  fetchloom push iris --dry-run
+  fetchloom push --inputs clean
+  fetchloom push --to /media/usb/fetchloom --json
+
+on disk: copies the files data.lock lists from the cache into the mirror folder, which it starts when the folder is new or empty. it never changes the project or the cache. --dry-run writes nothing";
 
     pub(super) const PATH: &str = "examples:
   fetchloom path iris
@@ -484,7 +493,7 @@ pub(crate) enum Command {
     #[command(override_usage = "fetchloom lock [options]", help_template = TEMPLATE, after_help = examples::LOCK)]
     Lock(Lock),
 
-    /// show what the recipes in data.toml would run
+    /// run the recipes and record their results in data.lock
     #[command(override_usage = "fetchloom build [options] [name]...", help_template = TEMPLATE, mut_arg("dry_run", |arg| arg.help(BUILD_DRY_RUN)), after_help = examples::BUILD)]
     Build(Build),
 
@@ -499,6 +508,10 @@ pub(crate) enum Command {
     /// write the SHA-256 or link of each file, for other tools
     #[command(override_usage = "fetchloom export [options] [name]...", help_template = TEMPLATE, after_help = examples::EXPORT)]
     Export(Export),
+
+    /// copy the files data.lock lists into a folder mirror
+    #[command(override_usage = "fetchloom push [options] [name]...", help_template = TEMPLATE, mut_arg("dry_run", |arg| arg.help(PUSH_DRY_RUN)), after_help = examples::PUSH)]
+    Push(Push),
 
     /// print where a dataset or a file in it is, syncing it if needed
     #[command(override_usage = "fetchloom path [options] <name>[/file]", help_template = TEMPLATE, after_help = examples::PATH)]
@@ -545,6 +558,7 @@ impl Command {
             Command::Status(_) => "status",
             Command::List(_) => "list",
             Command::Export(_) => "export",
+            Command::Push(_) => "push",
             Command::Path(_) => "path",
             Command::Cache(Cache { action: None }) => "cache",
             Command::Cache(Cache {
@@ -686,6 +700,10 @@ const LOCAL_DRY_RUN: &str = "show what would change on disk without changing it"
 const BUILD_DRY_RUN: &str =
     "say what each step would run, what it reads and where its result goes; run nothing";
 
+/// `--dry-run` help for `push`, which writes only the mirror.
+const PUSH_DRY_RUN: &str =
+    "say what would be copied to the mirror and what is there already; copy nothing";
+
 /// `--dry-run`, for the commands that change files.
 #[derive(Clone, Copy, Debug, clap::Args)]
 pub(crate) struct DryRun {
@@ -812,13 +830,38 @@ pub(crate) struct Lock {
     pub(crate) dry: DryRun,
 }
 
-/// show what the recipes in data.toml would run
+/// run the recipes and record their results in data.lock
 #[derive(Clone, Debug, clap::Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is a yes or no on the command line"
+)]
 pub(crate) struct Build {
     /// the recipes to build, by their names in data.toml, with the recipes they are made from;
     /// all of them when none is named
     #[arg(value_name = "name", help_heading = "arguments")]
     pub(crate) names: Vec<String>,
+
+    /// run every step again from the inputs data.lock has, and compare what each makes with
+    /// data.lock file by file. data.lock and the data folder stay as they are, and the files
+    /// of a step that makes others are kept for --accept
+    #[arg(long, conflicts_with_all = ["dry_run", "accept"], help_heading = "options")]
+    pub(crate) check: bool,
+
+    /// record in data.lock the files a build kept because they differ from the ones
+    /// data.lock has for the same inputs, command and code. it runs nothing
+    #[arg(long, conflicts_with = "dry_run", help_heading = "options")]
+    pub(crate) accept: bool,
+
+    /// fail instead of changing data.lock when it is out of date with data.toml or a recipe,
+    /// for CI
+    #[arg(long, conflicts_with = "accept", help_heading = "options")]
+    pub(crate) locked: bool,
+
+    /// fetch everything the build, or with --check the check, would read, from a mirror
+    /// first, and run nothing, as on a login node before a job builds without the network
+    #[arg(long, conflicts_with_all = ["dry_run", "accept"], help_heading = "options")]
+    pub(crate) prepare: bool,
 
     #[command(flatten)]
     pub(crate) dry: DryRun,
@@ -855,6 +898,28 @@ pub(crate) struct Export {
     /// replace the file -o names when it exists
     #[arg(long, requires = "output", help_heading = "options")]
     pub(crate) force: bool,
+}
+
+/// copy the files data.lock lists into a folder mirror
+#[derive(Clone, Debug, clap::Args)]
+pub(crate) struct Push {
+    /// the datasets to push, by their names in data.toml; every dataset sync places when none
+    /// is named
+    #[arg(value_name = "name", help_heading = "arguments")]
+    pub(crate) names: Vec<String>,
+
+    /// the mirror folder to copy the files into; the `push_to` setting names it otherwise. a new
+    /// or empty folder becomes a mirror
+    #[arg(long, value_name = "folder", help_heading = "options")]
+    pub(crate) to: Option<PathBuf>,
+
+    /// also push the datasets the named recipes are made from, and what those are made from,
+    /// so a rebuild on another machine finds them on the mirror
+    #[arg(long, help_heading = "options")]
+    pub(crate) inputs: bool,
+
+    #[command(flatten)]
+    pub(crate) dry: DryRun,
 }
 
 /// what `export` writes.

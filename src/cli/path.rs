@@ -12,7 +12,7 @@ use super::args;
 use super::project::{Run, Waited, find, hold_until, ignore_data, known, locked, sync_all};
 use super::sync::disk::Survey;
 use super::sync::place::Seen;
-use super::sync::{Loop, Scope};
+use super::sync::{self, Loop, Scope};
 use super::{Context, open_cache};
 use crate::cache::Cache;
 use crate::digest;
@@ -39,10 +39,16 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<Report, 
         Some((name, file)) => (name, Some(file.trim_matches('/'))),
         None => (args.target.as_str(), None),
     };
-    known(&manifest, name, "path")?;
+    answerable(&manifest, name)?;
     let lock = project.lock()?;
     unbuilt(&manifest, lock.as_ref(), name)?;
     let mut cache = None;
+    let scope = Scope::Only(BTreeSet::from([name.to_owned()]));
+    let tell_stale = |manifest: &Manifest, lock: Option<&Lock>| {
+        if let Some(lock) = lock {
+            sync::tell_stale(&context.output, &project.root, manifest, lock, &scope);
+        }
+    };
     let path = if let Some(path) = ready_path(
         context,
         &project,
@@ -52,15 +58,19 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<Report, 
         name,
         file,
     )? {
+        tell_stale(&manifest, lock.as_ref());
         path
     } else {
         drop(lock);
         drop(manifest);
         match hold_path(context, &project, &mut cache, name, file, before).await? {
-            Waited::Ready(path) => path,
+            Waited::Ready(path) => {
+                tell_stale_again(context, &project, name, &scope)?;
+                path
+            }
             Waited::Held(held) => {
                 let (text, manifest) = project.manifest()?;
-                known(&manifest, name, "path")?;
+                answerable(&manifest, name)?;
                 let read = project.lock_and_text()?;
                 unbuilt(&manifest, read.as_ref().map(|(lock, _)| lock), name)?;
                 if let Some(path) = ready_path(
@@ -72,9 +82,9 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<Report, 
                     name,
                     file,
                 )? {
+                    tell_stale(&manifest, read.as_ref().map(|(lock, _)| lock));
                     path
                 } else {
-                    let scope = Scope::Only(BTreeSet::from([name.to_owned()]));
                     if args.locked {
                         locked(
                             &project,
@@ -88,8 +98,8 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<Report, 
                         Some(cache) => cache,
                         None => open_cache()?,
                     };
-                    let work =
-                        Loop::new(context, &project, Arc::new(context.net()), cache).within(scope);
+                    let work = Loop::new(context, &project, Arc::new(context.net()), cache)
+                        .within(scope.clone());
                     let seen = Seen {
                         manifest: digest::sha256(text.as_bytes()),
                         lock: read
@@ -118,6 +128,50 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<Report, 
         "a placed file is a link to its file in the cache folder, or a copy of it; `fetchloom cache` shows the cache",
     );
     Ok(Report { path })
+}
+
+/// refuses a dataset data.toml does not have, as [`known`] does, and one it keeps out of the
+/// data folder with `place = false`, which has no folder there.
+fn answerable(manifest: &Manifest, name: &str) -> Result<(), Error> {
+    known(manifest, name, "path")?;
+    let entry = &manifest.datasets[name];
+    if entry.place {
+        return Ok(());
+    }
+    let error = Error::new(
+        Kind::Usage,
+        format!(
+            "{name} has place = false, so it has no folder in {}/",
+            manifest.data_dir
+        ),
+    );
+    let error = match entry.lines.get("place") {
+        Some(line) => error.detail(line.clone()),
+        None => error,
+    };
+    Err(error.help(format!(
+        "set place = true on datasets.{name} in data.toml, then run `fetchloom sync {name}`"
+    )))
+}
+
+/// warns about the recipe `name` as [`sync::tell_stale`] does, once another run made it ready,
+/// from data.toml and data.lock as that run left them.
+fn tell_stale_again(
+    context: &Context,
+    project: &Project,
+    name: &str,
+    scope: &Scope,
+) -> Result<(), Error> {
+    let (_, manifest) = project.manifest()?;
+    if manifest
+        .datasets
+        .get(name)
+        .is_some_and(|entry| entry.recipe().is_some())
+    {
+        let lock = project.lock()?.unwrap_or_default();
+        sync::tell_stale(&context.output, &project.root, &manifest, &lock, scope);
+    }
+    Ok(())
 }
 
 /// refuses a recipe data.lock pins no result of: only `fetchloom build` makes one, so it has no
@@ -292,7 +346,7 @@ async fn hold_path(
         }
         before = current;
         let (_, manifest) = project.manifest()?;
-        known(&manifest, name, "path")?;
+        answerable(&manifest, name)?;
         let lock = project.lock()?;
         ready_path(
             context,

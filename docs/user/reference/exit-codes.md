@@ -24,7 +24,7 @@ a cancel you choose at a question keeps its exit code: q at the dataset list exi
 | kind | next step |
 |---|---|
 | `unconfirmed` | check the download size and pass `--yes` only if you approve; after a git merge, choose a side for each dataset named with `fetchloom lock --ours <name>` or `--theirs <name>`, which `--yes` never does |
-| `lock.outdated` | run `fetchloom lock` deliberately and commit the updated lock |
+| `lock.outdated` | run `fetchloom lock` deliberately and commit the updated lock. from `fetchloom build --check` or `--locked`, a recipe data.lock does not pin as building it now would make is outdated too: build it deliberately, then commit data.lock and data.lock.d |
 | `usage` | check arguments and [environment settings](environment.md) |
 | `reference.invalid`, `reference.unresolved`, `source.invalid` | check the reference and the source's supported access rules |
 | `reference.ambiguous` | choose a returned canonical reference and rerun; `--yes` never chooses |
@@ -33,13 +33,13 @@ a cancel you choose at a question keeps its exit code: q at the dataset list exi
 | `offline.missing` | prepare the missing data online |
 | `integrity.mismatch` | investigate changed bytes; upgrade pins only if intended |
 | `auth.required` | obtain access and set supported credentials |
-| `local.io` | check free space, permissions and files held open; after `add <folder> --as <name>`, check that the folder holds the files data.lock pins |
-| `local.not_empty` | preserve existing files and choose another `get --dir` folder or `get -o` name; `get -o --force` replaces a file you no longer need |
+| `local.io` | check free space, permissions and files held open; after `add <folder> --as <name>`, check that the folder holds the files data.lock pins. when `push` says something replaced a file it wrote, stop whatever else writes into the mirror's folder, such as a sync client, a backup tool or antivirus, then push again |
+| `local.not_empty` | preserve existing files and choose another `get --dir` folder or `get -o` name; `get -o --force` replaces a file you no longer need. for `push`, name an empty folder or a mirror's top folder, and check that its disk is mounted |
 | `project.invalid` | correct or restore the manifest, lock or project folders |
 | `project.changed` | check the change made to `data.toml` or `data.lock` while the command ran, then run it again |
 | `build.needed` | a recipe changed, or was never built, since data.lock pinned it: read what moved in `errors[0].details`, then build it deliberately, since building runs the project's code; `errors[0].fix` is always null for it |
 | `build.failed` | a recipe's step could not start, failed or wrote what a result cannot hold: read the last lines of its output in `errors[0].details` and the whole of it in `.fetchloom/builds/<name>.log`; data.lock and the data folder are as they were |
-| `build.differs` | a step built again from the same inputs, command and code made other files than data.lock pins: the step is not reproducible, as one that uses the time or an unseeded random number is; data.lock and the data folder are as they were |
+| `build.differs` | a step built again from the same inputs, command and code made other files than data.lock pins: the step is not reproducible, as one that uses the time or an unseeded random number is; data.lock and the data folder are as they were. `errors[0].details` names the files that differ, and the rebuild is kept: once a person has looked at it, `fetchloom build --accept <name>` pins it. `errors[0].fix` is always null for it |
 | `interrupted` | retry when ready; resumable downloads may be reused |
 
 a cached archive that cannot be read because the filesystem failed uses `local.io`, exit 50. archive bytes that are malformed use `source.invalid`, exit 10.
