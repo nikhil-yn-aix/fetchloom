@@ -2,14 +2,17 @@
 
 import itertools
 import json
+import os
 import pickle
 import subprocess
+import sys
 import traceback
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import fetchloom
+import wheel_scripts
 
 
 class HelperOptions(unittest.TestCase):
@@ -47,6 +50,20 @@ class HelperOptions(unittest.TestCase):
             fetchloom.sync(".", True)
         with self.assertRaises(TypeError):
             fetchloom.sync(".", ["iris"])
+
+    def test_sync_verify_hashes_every_placed_file_as_the_cli_does(self):
+        response = subprocess.CompletedProcess(
+            [], 0, json.dumps({"status": "ok", "result": {"project": "p"}, "warnings": []}), ""
+        )
+        for verify, flags in [(False, ["--locked"]), (True, ["--locked", "--verify"])]:
+            with self.subTest(verify=verify):
+                with patch.object(fetchloom, "_program", return_value="fetchloom"):
+                    with patch.object(fetchloom.subprocess, "run", return_value=response) as run:
+                        fetchloom.sync("p", names="iris", locked=True, verify=verify)
+                self.assertEqual(
+                    run.call_args.args[0],
+                    ["fetchloom", "--json", "-C", "p", "sync", *flags, "--", "iris"],
+                )
 
     def test_sync_names_the_datasets_it_asks_for_after_its_flags(self):
         response = subprocess.CompletedProcess(
@@ -142,6 +159,22 @@ class GetOptions(unittest.TestCase):
                 self.assertEqual(actual, Path("/work/flowers"))
                 self.assertEqual(argv, ["fetchloom", "--json", "-C", ".", "get", *flags, "--", "zenodo:3608990"])
 
+    def test_a_home_folder_in_a_path_is_expanded_as_pandas_does(self):
+        home = str(Path.home())
+        result = {"file": "/f", "folder": "/d", "files": [], "items": []}
+        _, argv = self.run_get(result, "https://example.org/~iris.csv", "~/data/iris.csv")
+        self.assertEqual(argv[5], f"--output={home}/data/iris.csv")
+        self.assertEqual(argv[-1], "https://example.org/~iris.csv")
+        _, argv = self.run_get(result, "zenodo:3608990", folder=Path("~", "flowers"))
+        self.assertEqual(argv[5], f"--dir={Path(home, 'flowers')}")
+        response = subprocess.CompletedProcess(
+            [], 0, json.dumps({"status": "ok", "result": {"path": "p"}, "warnings": []}), ""
+        )
+        with patch.object(fetchloom, "_program", return_value="fetchloom"):
+            with patch.object(fetchloom.subprocess, "run", return_value=response) as run:
+                fetchloom.path("~iris", "~/project")
+        self.assertEqual(run.call_args.args[0][3:], [f"{home}/project", "path", "~iris"])
+
     def test_get_takes_a_path_or_a_folder_not_both(self):
         with patch.object(fetchloom.subprocess, "run") as run:
             with self.assertRaises(fetchloom.Error) as raised:
@@ -150,6 +183,18 @@ class GetOptions(unittest.TestCase):
         self.assertEqual(raised.exception.kind, "usage")
         with self.assertRaises(TypeError):
             fetchloom.get("zenodo:3608990", "iris.csv", "iris")
+
+    def test_force_needs_a_path_to_replace(self):
+        with patch.object(fetchloom.subprocess, "run") as run:
+            for folder in [None, "iris"]:
+                with self.subTest(folder=folder):
+                    with self.assertRaises(fetchloom.Error) as raised:
+                        fetchloom.get("zenodo:3608990", folder=folder, force=True)
+                    self.assertEqual(
+                        str(raised.exception),
+                        "usage: force=True replaces only the file at path, so it needs path",
+                    )
+        run.assert_not_called()
 
     def test_a_refused_file_raises_the_kind_fetchloom_gave(self):
         answer = {
@@ -218,6 +263,89 @@ class Errors(unittest.TestCase):
                         with self.assertRaises(fetchloom.Error) as raised:
                             fetchloom.path("iris", project)
                 self.assertEqual(raised.exception.help, shown)
+
+    def test_help_names_the_keywords_a_python_caller_sets(self):
+        # help is written for a person at a terminal; a command in backticks stays one they type
+        for helper, help, shown in [
+            (
+                "get",
+                "add --force to replace it, or choose another name with -o",
+                "pass force=True to replace it, or choose another name with the path argument",
+            ),
+            (
+                "get",
+                "choose another folder with --dir, or empty this one",
+                "choose another folder with the folder argument, or empty this one",
+            ),
+            (
+                "get",
+                "check the hash given to --sha256, or ask the file's owner which bytes are right",
+                "check the hash given to the sha256 argument, or ask the file's owner which bytes are right",
+            ),
+            (
+                "get",
+                "name the file inside it, as in `-o results/iris.csv`",
+                "name the file inside it, as in `path='results/iris.csv'`",
+            ),
+            (
+                "get",
+                "run it again without --offline to download it once. "
+                "after that, `fetchloom get <link> --offline` reuses it",
+                "run it again without offline=True to download it once. "
+                "after that, `fetchloom get <link> --offline` reuses it",
+            ),
+            (
+                "sync",
+                "add --yes to download it without being asked, or --locked-ish words stay",
+                "pass yes=True to download it without being asked, or --locked-ish words stay",
+            ),
+            ("path", "add --force to replace it", "add --force to replace it"),
+        ]:
+            answer = {
+                "status": "error",
+                "errors": [{"kind": "usage", "message": "refused", "details": [], "help": help}],
+                "warnings": [],
+            }
+            response = subprocess.CompletedProcess([], 2, json.dumps(answer), "")
+            with self.subTest(helper=helper, help=help):
+                with patch.object(fetchloom, "_program", return_value="fetchloom"):
+                    with patch.object(fetchloom.subprocess, "run", return_value=response):
+                        with self.assertRaises(fetchloom.Error) as raised:
+                            if helper == "get":
+                                fetchloom.get("https://example.org/iris.csv", "data.csv")
+                            elif helper == "sync":
+                                fetchloom.sync()
+                            else:
+                                fetchloom.path("iris")
+                self.assertEqual(raised.exception.help, shown)
+
+    def test_messages_details_and_warnings_name_the_keywords_too(self):
+        answer = {
+            "status": "error",
+            "errors": [{
+                "kind": "local.not_empty",
+                "message": "data.csv already exists, and its bytes are not the ones --sha256 names",
+                "details": ["--sha256 names 000000000000, data.csv holds d144ff83495e"],
+                "help": "check the hash first, or add --force to replace the file",
+            }],
+            "warnings": ["x.csv holds the archive x.zip; use `--dir x` to unpack it into a folder"],
+        }
+        response = subprocess.CompletedProcess([], 50, json.dumps(answer), "")
+        with patch.object(fetchloom, "_program", return_value="fetchloom"):
+            with patch.object(fetchloom.subprocess, "run", return_value=response):
+                with self.assertWarns(UserWarning) as warned:
+                    with self.assertRaises(fetchloom.Error) as raised:
+                        fetchloom.get("https://example.org/x.zip", "x.csv", sha256="0" * 64)
+        self.assertEqual(
+            str(warned.warning),
+            "x.csv holds the archive x.zip; use `folder='x'` to unpack it into a folder",
+        )
+        self.assertEqual(
+            str(raised.exception),
+            "local.not_empty: data.csv already exists, and its bytes are not the ones the sha256 argument names\n"
+            "  the sha256 argument names 000000000000, data.csv holds d144ff83495e\n"
+            "  help: check the hash first, or pass force=True to replace the file",
+        )
 
     def test_an_error_without_details_or_help_is_one_line(self):
         self.assertEqual(str(fetchloom.Error("usage", "no data.toml here")), "usage: no data.toml here")
@@ -313,3 +441,61 @@ class ProgramDiscovery(unittest.TestCase):
                     self.assertEqual(fetchloom._program(), "from-path")
         preferred.assert_called_once_with("user")
         get_path.assert_any_call("scripts", "custom_user")
+
+
+class Launcher(unittest.TestCase):
+    """``fl`` and ``python -m fetchloom`` hand everything to the program and return its exit code."""
+
+    # stands in for fetchloom: it reports what it was given, writes to stderr and exits 3
+    PROGRAM = (
+        "import json, os, sys\n"
+        "given = sys.stdin.read()\n"
+        "print(json.dumps({'arguments': sys.argv[1:], 'stdin': given, 'process': os.getpid()}))\n"
+        "print('said on stderr', file=sys.stderr)\n"
+        "sys.exit(3)\n"
+    )
+
+    def starters(self):
+        module, function = wheel_scripts.SCRIPTS["fl"].split(":")
+        # the program found is this python, so no fetchloom build is needed
+        found = "import runpy, sys, fetchloom\nfetchloom._program = lambda: sys.executable\n"
+        return {
+            "fl": f"{found}from {module} import {function}\nsys.exit({function}())\n",
+            "python -m fetchloom": f"{found}runpy.run_module('fetchloom', run_name='__main__', alter_sys=True)\n",
+        }
+
+    def launch(self, starter, *arguments, stdin=b""):
+        environment = dict(os.environ, PYTHONPATH=str(Path(fetchloom.__file__).resolve().parents[1]))
+        process = subprocess.Popen(
+            [sys.executable, "-c", starter, *arguments],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment,
+        )
+        stdout, stderr = process.communicate(stdin, timeout=60)
+        return process, stdout, stderr.decode("utf-8")
+
+    def test_arguments_stdin_and_exit_code_pass_through(self):
+        arguments = ["two words", "", "--json", "\u00fc", "-"]
+        for name, starter in self.starters().items():
+            with self.subTest(name):
+                process, stdout, stderr = self.launch(
+                    starter, "-c", self.PROGRAM, *arguments, stdin=b"piped input\n"
+                )
+                self.assertEqual(process.returncode, 3, stderr)
+                report = json.loads(stdout)
+                self.assertEqual(report["arguments"], arguments)
+                self.assertEqual(report["stdin"], "piped input\n")
+                self.assertEqual(stderr.splitlines(), ["said on stderr"])
+                if os.name == "posix":
+                    # the program took over the launcher's process rather than running under it
+                    self.assertEqual(report["process"], process.pid)
+
+    def test_a_missing_program_exits_127_with_the_install_hint(self):
+        starter = self.starters()["fl"].replace(
+            "fetchloom._program = lambda: sys.executable",
+            "def missing():\n    raise FileNotFoundError('the fetchloom program is missing')\n"
+            "fetchloom._program = missing",
+        )
+        process, stdout, stderr = self.launch(starter)
+        self.assertEqual(process.returncode, 127)
+        self.assertEqual(stdout, b"")
+        self.assertEqual(stderr.splitlines(), ["error: the fetchloom program is missing"])

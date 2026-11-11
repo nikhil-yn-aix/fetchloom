@@ -336,6 +336,45 @@ fn output_with_a_known_sha256_decides_about_a_file_there_before_any_request() ->
     Ok(())
 }
 
+/// a hash that names other bytes than the file already there says the two disagree, since
+/// either may be wrong, and leads with checking the hash rather than with `--force`.
+#[test]
+fn output_with_another_sha256_than_its_file_says_either_may_be_wrong() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    fs::write(sandbox.work().join("data.csv"), IRIS)?;
+    let wrong = "0".repeat(64);
+    let output = sandbox.run(&[
+        "--json",
+        "get",
+        &server.url,
+        "-o",
+        "data.csv",
+        "--sha256",
+        &wrong,
+    ])?;
+    assert_eq!(output.status.code(), Some(50), "{}", text(&output.stdout)?);
+    let error = &json(&output)?["errors"][0];
+    assert_eq!(error["kind"], "local.not_empty");
+    assert_eq!(
+        error["message"],
+        "data.csv already exists, and its bytes are not the ones --sha256 names: the hash or the file may be wrong"
+    );
+    assert_eq!(
+        error["details"][0],
+        format!("--sha256 names {wrong}, data.csv holds {IRIS_SHA256}")
+    );
+    assert!(
+        error["help"]
+            .as_str()
+            .is_some_and(|help| help.starts_with("check the hash")),
+        "{error}"
+    );
+    assert_eq!(fs::read(sandbox.work().join("data.csv"))?, IRIS);
+    assert_eq!(server.requests(), Vec::<String>::new());
+    Ok(())
+}
+
 /// a rerun in a notebook finds its file where the last run put it, holding what the link serves,
 /// and leaves it as it is.
 #[test]
@@ -368,6 +407,149 @@ fn output_leaves_a_file_holding_the_same_bytes_as_it_is() -> Result {
     Ok(())
 }
 
+/// the bytes left the cache for the file, yet a rerun whose file still holds them asks whether
+/// they changed, and a 304 leaves the file as it is: no download, and no question about a size
+/// that asks first.
+#[test]
+fn output_asks_whether_the_bytes_its_file_holds_changed() -> Result {
+    let sandbox = Sandbox::new()?;
+    let unchanged = reply("304 Not Modified", &[("ETag", "\"v1\"")], b"");
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), unchanged])?;
+    // every download of more than a byte asks first
+    let get = |extra: &[&str]| {
+        sandbox
+            .command(&[&["--json", "get", &server.url, "-o", "data.csv"], extra].concat())
+            .env("FETCHLOOM_ASK_ABOVE", "1")
+            .output()
+    };
+    let first = get(&["--yes"])?;
+    assert_eq!(first.status.code(), Some(0), "{}", text(&first.stdout)?);
+    assert_eq!(objects(&sandbox), 0, "the bytes left the cache");
+    let output = get(&[])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+    let asked = &server.requests()[1];
+    assert!(asked.contains("if-none-match: \"v1\""), "{asked}");
+    let document = json(&output)?;
+    assert_eq!(document["work"]["bytes_down"], 0, "{document}");
+    assert_eq!(document["result"]["files"][0]["origin"], "not_modified");
+    assert_eq!(fs::read(sandbox.work().join("data.csv"))?, IRIS);
+    Ok(())
+}
+
+/// a folder whose file holds what the link served last asks whether that changed, though those
+/// bytes left the cache for a file `-o` wrote.
+#[test]
+fn a_folder_asks_whether_the_bytes_its_file_holds_changed() -> Result {
+    let sandbox = Sandbox::new()?;
+    let unchanged = reply("304 Not Modified", &[("ETag", "\"v1\"")], b"");
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), unchanged])?;
+    let first = sandbox.run(&["get", &server.url, "-o", "data/iris.csv"])?;
+    assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr)?);
+    let output = sandbox.run(&["get", &server.url, "--dir", "data"])?;
+    let stderr = text(&output.stderr)?.replace('\\', "/");
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let asked = &server.requests()[1];
+    assert!(asked.contains("if-none-match: \"v1\""), "{asked}");
+    assert!(
+        stderr.contains("Ok data/iris.csv is already up to date"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// an archive saved with `-o` under a name that does not say so, as a zip saved as `.csv`, stays
+/// packed as every `-o` file does, and one warning says what it holds and how to unpack it. a
+/// name that says zip needs none.
+#[test]
+fn an_archive_saved_under_another_kind_of_name_gets_a_warning() -> Result {
+    let sandbox = Sandbox::new()?;
+    let zipped = b"PK\x03\x04 a zip as the server sent it";
+    let server = Server::start(
+        "/static/public/53/iris.zip",
+        vec![file(zipped, "\"z1\""), file(zipped, "\"z1\"")],
+    )?;
+    let output = sandbox.run(&["--json", "get", &server.url, "-o", "iris_uci.csv"])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+    assert_eq!(fs::read(sandbox.work().join("iris_uci.csv"))?, zipped);
+    assert_eq!(
+        json(&output)?["warnings"],
+        serde_json::json!([
+            "iris_uci.csv holds the archive iris.zip, kept packed as it came; use `--dir iris` to unpack it into a folder"
+        ])
+    );
+    let named = sandbox.run(&["get", &server.url, "-o", "iris.zip"])?;
+    let stderr = text(&named.stderr)?;
+    assert_eq!(named.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("warning:"), "{stderr}");
+    Ok(())
+}
+
+/// a server that compresses a file on its way, as `Content-Encoding: gzip` says, leaves gzip
+/// bytes under the file's own name: they are kept as sent, which a published hash matches, and a
+/// warning says so once. a name that says gzip already needs no warning.
+#[test]
+fn bytes_a_server_compressed_on_their_way_are_kept_with_a_warning() -> Result {
+    let sandbox = Sandbox::new()?;
+    let sent = b"\x1f\x8b\x08\x00 gzip as the server sent it";
+    let compressed = || {
+        reply(
+            "200 OK",
+            &[
+                ("Content-Length", &sent.len().to_string()),
+                ("Content-Encoding", "gzip"),
+            ],
+            sent,
+        )
+    };
+    for (path, warned) in [("/iris.csv", true), ("/iris.csv.gz", false)] {
+        let server = Server::start(path, vec![compressed()])?;
+        let output = sandbox.run(&["get", &server.url, "-o", "kept"])?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert_eq!(fs::read(sandbox.work().join("kept"))?, sent, "{path}");
+        assert_eq!(
+            stderr.matches("warning:").count(),
+            usize::from(warned),
+            "{stderr}"
+        );
+        if warned {
+            assert!(
+                stderr.contains(
+                    "warning: iris.csv came compressed with gzip, as the server sent it with Content-Encoding: gzip, and fetchloom keeps the bytes as sent\n  help: decompress it with `gzip -dc`, or read it as gzip, as pandas does with compression=\"gzip\""
+                ),
+                "{stderr}"
+            );
+        }
+        fs::remove_file(sandbox.work().join("kept"))?;
+    }
+    Ok(())
+}
+
+/// a quoted `~` reaches fetchloom as a folder named ~, which no shell turned into the home
+/// folder: get writes where it was asked and warns once, while `./~` says that folder is meant.
+#[test]
+fn a_path_starting_with_a_folder_named_tilde_gets_a_warning() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
+    let output = sandbox.run(&["get", &server.url, "-o", "~/data.csv"])?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(fs::read(sandbox.work().join("~").join("data.csv"))?, IRIS);
+    let home = sandbox.folder("home")?.join("data.csv");
+    assert!(
+        stderr.replace('\\', "/").contains(&format!(
+            "warning: ~/data.csv starts with a folder named ~ here, not your home folder, since a shell turns ~ into it only outside quotes\n  help: write {}, or ./~/data.csv to keep a folder named ~",
+            home.display().to_string().replace('\\', "/")
+        )),
+        "{stderr}"
+    );
+    let meant = sandbox.run(&["get", &server.url, "-o", "./~/other.csv"])?;
+    let stderr = text(&meant.stderr)?;
+    assert_eq!(meant.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("warning:"), "{stderr}");
+    Ok(())
+}
+
 /// offline, the bytes a link served last time stand for what it serves, so a notebook run again
 /// without a network keeps its file.
 #[test]
@@ -384,6 +566,67 @@ fn offline_output_keeps_a_file_holding_what_the_link_served_last() -> Result {
         "{stderr}"
     );
     assert_eq!(server.requests().len(), 1);
+    Ok(())
+}
+
+/// a rerun whose file still holds what the link served last time, while the link serves other
+/// bytes now, says that the source changed, not that the file holds something else.
+#[test]
+fn output_refusing_a_file_the_source_changed_says_so() -> Result {
+    let sandbox = Sandbox::new()?;
+    let newer = b"sepal_length,species\n5.1,setosa\n";
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(newer, "\"v2\"")])?;
+    let first = sandbox.run(&["get", &server.url, "-o", "data.csv"])?;
+    assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr)?);
+    let output = sandbox.run(&["--json", "get", &server.url, "-o", "data.csv"])?;
+    assert_eq!(output.status.code(), Some(50), "{}", text(&output.stdout)?);
+    let error = &json(&output)?["errors"][0];
+    assert_eq!(error["kind"], "local.not_empty");
+    assert_eq!(
+        error["message"],
+        "data.csv already exists and holds what the link served last time, and its source changed it since"
+    );
+    assert_eq!(
+        error["help"],
+        "add --force to replace it with what the link serves now, or choose another name with -o to keep both"
+    );
+    assert_eq!(fs::read(sandbox.work().join("data.csv"))?, IRIS);
+    Ok(())
+}
+
+/// a link to nothing at the `-o` path is named as what it is, and stays until `--force` replaces
+/// the link itself.
+#[cfg(unix)]
+#[test]
+fn output_names_a_link_to_nothing_in_its_way() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
+    let placed = sandbox.work().join("data.csv");
+    std::os::unix::fs::symlink("nowhere.csv", &placed)?;
+    let refused = sandbox.run(&["--json", "get", &server.url, "-o", "data.csv"])?;
+    assert_eq!(
+        refused.status.code(),
+        Some(50),
+        "{}",
+        text(&refused.stdout)?
+    );
+    let error = &json(&refused)?["errors"][0];
+    assert_eq!(error["kind"], "local.not_empty");
+    assert_eq!(
+        error["message"],
+        "data.csv already exists and is a link to nowhere.csv, which does not exist"
+    );
+    assert_eq!(
+        error["help"],
+        "add --force to replace the link, or choose another name with -o"
+    );
+    let forced = sandbox.run(&["get", &server.url, "-o", "data.csv", "--force"])?;
+    assert_eq!(forced.status.code(), Some(0), "{}", text(&forced.stderr)?);
+    assert_eq!(fs::read(&placed)?, IRIS);
+    assert!(
+        !sandbox.work().join("nowhere.csv").exists(),
+        "the link was replaced, not followed"
+    );
     Ok(())
 }
 
@@ -657,6 +900,61 @@ fn a_missing_file_fails_with_the_reference_code() -> Result {
     Ok(())
 }
 
+/// get keeps no project, so its errors name neither data.toml nor a pin: a link that moved or an
+/// id nobody has is given to get again, a pattern is fixed on the command line, a new link
+/// offline is downloaded once, and a folder named like the search words leaves a search.
+#[test]
+fn get_errors_speak_of_no_project() -> Result {
+    let sandbox = Sandbox::new()?;
+    let gone = Server::start(
+        "/gone.csv",
+        vec![reply("404 Not Found", &[("Content-Length", "0")], b"")],
+    )?;
+    let fresh = Server::start(PATH, Vec::new())?;
+    fs::create_dir(sandbox.work().join("iris"))?;
+    let cases = [
+        (
+            vec!["get", gone.url.as_str(), "-o", "x.csv"],
+            "check the link in a browser. if it moved, run get with the new link",
+        ),
+        (
+            vec!["--offline", "get", fresh.url.as_str(), "-o", "x.csv"],
+            "run it again without --offline to download it once. after that, `fetchloom get <link> --offline` reuses it",
+        ),
+        (
+            vec!["get", fresh.url.as_str(), "--select", "*.data"],
+            "compare the pattern with the paths above, then fix --select",
+        ),
+        (vec!["get", "iris"], "run `fetchloom search iris` to search"),
+    ];
+    for (args, help) in cases {
+        let document = json(&sandbox.run(&[&["--json"][..], &args].concat())?)?;
+        let error = &document["errors"][0];
+        assert_eq!(error["help"], help, "{args:?}: {document}");
+        for failure in error["failures"].as_array().into_iter().flatten() {
+            assert_eq!(failure["help"], help, "{args:?}: {document}");
+        }
+    }
+    // a catalog on this machine stands in for zenodo, which debug builds alone allow
+    #[cfg(debug_assertions)]
+    {
+        let nobody = Server::start(
+            "/",
+            vec![reply("404 Not Found", &[("Content-Length", "0")], b"")],
+        )?;
+        let output = sandbox
+            .command(&["--json", "get", "zenodo:1"])
+            .env("FETCHLOOM_TEST_ZENODO_API", &nobody.url)
+            .output()?;
+        assert_eq!(
+            json(&output)?["errors"][0]["help"],
+            "check the id in a browser, then run get with the right one. a dataset that was removed cannot be fetched"
+        );
+    }
+    assert_eq!(fresh.requests(), Vec::<String>::new());
+    Ok(())
+}
+
 #[test]
 fn offline_uses_only_what_the_cache_holds() -> Result {
     let sandbox = Sandbox::new()?;
@@ -763,12 +1061,18 @@ fn a_large_download_needs_a_yes_when_nobody_can_answer() -> Result {
     assert_eq!(output.status.code(), Some(1));
     let stderr = text(&output.stderr)?;
     sandbox.filters().bind(|| insta::assert_snapshot!(stderr));
-    // the question comes before the body is read, so nothing was downloaded or kept
-    let document = json(&sandbox.run(&["--json", "get", &server.url])?)?;
+    // the question comes before the body is read, so nothing was downloaded or kept, not even
+    // an empty unfinished download that `fetchloom cache` would count
+    let document = json(&sandbox.run(&["--json", "get", &server.url, "-o", "huge.bin"])?)?;
     assert_eq!(document["errors"][0]["kind"], "unconfirmed");
     assert_eq!(document["work"]["bytes_down"], 0);
     assert_eq!(document["work"]["objects_written"], 0);
     assert!(!sandbox.work().join("huge").exists());
+    assert!(!sandbox.work().join("huge.bin").exists());
+    assert_eq!(
+        partial_files(&sandbox.cache()),
+        Vec::<std::path::PathBuf>::new()
+    );
     Ok(())
 }
 
@@ -802,6 +1106,11 @@ fn a_large_download_cancelled_at_its_question_is_no_error() -> Result {
         );
         assert!(!screen.contains("error:"), "{keys:?}: {screen}");
         assert!(!sandbox.work().join("huge").exists(), "{screen}");
+        assert_eq!(
+            partial_files(&sandbox.cache()),
+            Vec::<std::path::PathBuf>::new(),
+            "{keys:?}"
+        );
     }
     Ok(())
 }
@@ -1122,14 +1431,12 @@ fn offline_identifiers_explain_why_lookup_needs_the_internet() -> Result {
         );
         assert!(
             stderr.contains(
-                "in a project prepared online, fetchloom sync --offline works without it"
+                "help: run it again without --offline. after that, a link that keeps one file works offline too"
             ),
             "{stderr}"
         );
-        assert!(
-            !stderr.contains("run it again without --offline"),
-            "{stderr}"
-        );
+        assert!(!stderr.contains("project"), "{stderr}");
+        assert!(!stderr.contains("to pin it"), "{stderr}");
     }
     Ok(())
 }
@@ -1327,6 +1634,18 @@ fn a_matching_sha256_lets_the_file_in() -> Result {
         fs::read(sandbox.work().join("iris").join("iris.csv"))?,
         IRIS
     );
+    Ok(())
+}
+
+/// `--sha256` takes a hash as `-i` lists and sites write it, after `sha256:`.
+#[test]
+fn sha256_takes_the_form_sites_write() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let prefixed = format!("sha256:{IRIS_SHA256}");
+    let output = sandbox.run(&["get", &server.url, "-o", "data.csv", "--sha256", &prefixed])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    assert_eq!(fs::read(sandbox.work().join("data.csv"))?, IRIS);
     Ok(())
 }
 

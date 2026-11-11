@@ -13,15 +13,15 @@ use super::super::Context;
 use super::super::args::Get;
 use super::super::fetch;
 use super::{
-    Done, Expected, Got, Written, approve, folder_for, matches_sha256, one_file, selected,
-    tell_fetched, vet,
+    Done, Expected, Got, Written, approve, folder_for, matches_sha256, one_file, tell_fetched, vet,
 };
-use crate::cache::Cache;
+use crate::archive::{self, Packed};
+use crate::cache::{Cache, UrlRecord};
 use crate::digest::Sha256;
 use crate::error::{Error, Kind};
 use crate::net::{Fetched, Net, Origin};
 use crate::place::{Method, Order, Placer};
-use crate::source::{Listing, Parsed, Remote};
+use crate::source::{Listing, Parsed, Reference, Remote};
 use crate::stop::Stop;
 use crate::threads::Threads;
 use crate::volume::Volume;
@@ -30,7 +30,7 @@ use crate::work::Work;
 /// refuses an `-o` that cannot name the one file to write, before anything is asked of a source:
 /// stdout, several links or a list of them, a folder, or a name this machine's disks cannot
 /// store.
-pub(super) fn usage(path: &Path, links: usize, listed: bool) -> Result<(), Error> {
+pub(super) fn usage(path: &Path, links: &[String], listed: bool) -> Result<(), Error> {
     if path == Path::new("-") {
         return Err(Error::new(
             Kind::Usage,
@@ -38,11 +38,11 @@ pub(super) fn usage(path: &Path, links: usize, listed: bool) -> Result<(), Error
         )
         .help("give -o a file name, then read that file; get prints its path"));
     }
-    if listed || links > 1 {
+    if listed || links.len() > 1 {
         let several = if listed {
             "reads its links from a list".to_owned()
         } else {
-            format!("has {links} links")
+            format!("has {} links", links.len())
         };
         return Err(Error::new(
             Kind::Usage,
@@ -60,12 +60,18 @@ pub(super) fn usage(path: &Path, links: usize, listed: bool) -> Result<(), Error
         || !matches!(path.components().next_back(), Some(Component::Normal(_)))
         || fs::metadata(path).is_ok_and(|metadata| metadata.is_dir());
     if folder {
+        // --dir would refuse a folder that holds files of its own, as most do
+        let name = links
+            .first()
+            .and_then(|link| named_in(link))
+            .unwrap_or_else(|| "<file>".to_owned());
         return Err(Error::new(
             Kind::Usage,
             format!("-o needs a file name, and {shown} names a folder"),
         )
         .help(format!(
-            "use --dir {shown} to put the download in that folder"
+            "name the file inside it, as in `-o {}`",
+            path.join(name).display()
         )));
     }
     if let Some(reason) = path
@@ -81,13 +87,26 @@ pub(super) fn usage(path: &Path, links: usize, listed: bool) -> Result<(), Error
     Ok(())
 }
 
+/// the name of the file a link points at, as its path ends, when that shows before any source
+/// lists it: `iris.csv` for a link to `.../iris.csv`, none for an id such as a DOI.
+fn named_in(link: &str) -> Option<String> {
+    let parsed = Reference::parse(link).ok()?;
+    match (&parsed.file, &parsed.reference) {
+        (Some(file), _) => file.rsplit('/').next().and_then(crate::name::sanitize),
+        (None, Reference::Url(url)) => crate::name::from_url(url),
+        _ => None,
+    }
+}
+
 /// what is at the path `-o` names.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Existing {
     Missing,
     /// a file, or a link to one, by the hash of its bytes.
     Holds(Sha256),
-    /// a link that leads nowhere, or a special file such as a pipe.
+    /// a link that leads nowhere, by where it points.
+    Dangling(PathBuf),
+    /// a special file such as a pipe.
     Other,
 }
 
@@ -153,7 +172,7 @@ fn existing(path: &Path) -> Result<Existing, Error> {
             .map_err(|err| unreadable(&err)),
         Ok(_) => Ok(Existing::Other),
         Err(err) if err.kind() == io::ErrorKind::NotFound => match fs::symlink_metadata(path) {
-            Ok(_) => Ok(Existing::Other),
+            Ok(_) => Ok(Existing::Dangling(fs::read_link(path).unwrap_or_default())),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Existing::Missing),
             Err(err) => Err(unreadable(&err)),
         },
@@ -167,21 +186,82 @@ struct Destination {
     path: PathBuf,
 }
 
-/// fetches the one file `listing` keeps and writes it at `path`, unless a file there holds its
-/// bytes already. returns the file's absolute path and what it holds.
+/// fetches the one file of `files`, what the link keeps of `listing`, and writes it at `path`,
+/// unless a file there holds its bytes already. returns the file's absolute path and what it
+/// holds. `key` remembers what the link kept, for a link only its source can list.
 pub(super) async fn one(
     context: &Context,
     net: &Arc<Net>,
     cache: &Cache,
     args: &Get,
     path: &Path,
-    parsed: &Parsed,
-    listing: &Listing,
+    (parsed, listing, files): (&Parsed, &Listing, Vec<Remote>),
+    key: Option<&str>,
 ) -> Result<(PathBuf, Done), Error> {
-    let remote = only(selected(args, parsed, listing)?, parsed, listing)?;
+    let remote = only(files, parsed, listing)?;
+    put(context, net, cache, args, path, parsed, &remote, None, key).await
+}
+
+/// `-o` offline for a link only its source can list: the file the link kept the last time this
+/// machine fetched it, `kept`, stands in for the listing, as do the bytes `--sha256` names. none
+/// when neither says what the file holds.
+pub(super) async fn again_offline(
+    context: &Context,
+    net: &Arc<Net>,
+    cache: &Cache,
+    args: &Get,
+    path: &Path,
+    parsed: &Parsed,
+    key: &str,
+) -> Result<Option<(PathBuf, Done)>, Error> {
+    let kept = cache.url_record(key);
+    let name = kept
+        .as_ref()
+        .and_then(|kept| kept.name.clone())
+        .or_else(|| parsed.file.clone())
+        .or_else(|| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+    let Some(remote) = super::remembered::file(parsed, name, kept.as_ref(), args.sha256) else {
+        return Ok(None);
+    };
+    put(
+        context,
+        net,
+        cache,
+        args,
+        path,
+        parsed,
+        &remote,
+        kept.as_ref(),
+        Some(key),
+    )
+    .await
+    .map(Some)
+}
+
+/// writes `remote` at `path` as [`one`] does. `last` is what the link kept last time, which
+/// decides offline where its listing cannot.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the run's context and the file, as get resolved it"
+)]
+async fn put(
+    context: &Context,
+    net: &Arc<Net>,
+    cache: &Cache,
+    args: &Get,
+    path: &Path,
+    parsed: &Parsed,
+    remote: &Remote,
+    last: Option<&UrlRecord>,
+    key: Option<&str>,
+) -> Result<(PathBuf, Done), Error> {
     let expected = args.sha256.map(Expected::flag);
     if let Some(expected) = &expected {
-        one_file(std::slice::from_ref(&remote), expected, parsed)?;
+        one_file(std::slice::from_ref(remote), expected, parsed)?;
     }
     let shown = path.display().to_string();
     let destination = Destination {
@@ -189,41 +269,74 @@ pub(super) async fn one(
             .map_err(|err| Error::io(format_args!("could not find where {shown} is"), &err))?,
         shown,
     };
-    if let Some(kept) = decided_early(context, cache, &remote, args, &destination)? {
-        return Ok(kept);
+    let done = match decided_early(context, cache, remote, args, &destination, last)? {
+        Early::Kept(kept) => kept,
+        Early::Download(known) => {
+            let fetched = download(context, net, cache, remote, known.held).await?;
+            if let Some(expected) = &expected {
+                matches_sha256(&remote.path, &fetched.digest, expected)?;
+            }
+            refuse_zipped(cache, remote, &fetched.digest)?;
+            settle(
+                context,
+                cache,
+                remote,
+                &fetched,
+                args.force,
+                &destination,
+                &known,
+            )?
+        }
+    };
+    if let (Some(key), [got]) = (key, done.1.files.as_slice()) {
+        super::remembered::keep(cache, key, &remote.path, got.sha256, got.size);
     }
-    let fetched = download(context, net, cache, &remote).await?;
-    if let Some(expected) = &expected {
-        matches_sha256(&remote.path, &fetched.digest, expected)?;
-    }
-    refuse_zipped(cache, &remote, &fetched.digest)?;
-    settle(context, cache, &remote, &fetched, args.force, &destination)
+    Ok(done)
+}
+
+/// what a run decided before downloading: the file there kept, or what it learned for the
+/// download.
+enum Early {
+    Kept((PathBuf, Done)),
+    Download(Known),
+}
+
+/// what a run learned before downloading.
+#[derive(Default)]
+struct Known {
+    /// what is at the path, when it was looked at.
+    found: Option<Existing>,
+    /// the bytes the link served last time, when the cache or the file at the path still holds
+    /// them, so the server is asked whether they changed.
+    held: Option<Sha256>,
 }
 
 /// what a hash known before downloading decides about a file already at the path, with no
-/// request: none when it decides nothing, as when the path is free or the file must go.
+/// request, or what the run learned for the download, as when the path is free or the file must
+/// go. `last`, what the link kept last time, decides offline in place of its listing. a link
+/// whose source states no hash stands for the bytes it served last time: offline they decide,
+/// and online the server is asked whether they changed.
 fn decided_early(
     context: &Context,
     cache: &Cache,
     remote: &Remote,
     args: &Get,
     destination: &Destination,
-) -> Result<Option<(PathBuf, Done)>, Error> {
-    let recorded = || {
-        context
-            .offline
-            .enabled()
-            .then(|| cache.url_record(remote.url.as_str()))
-            .flatten()
-            .map(|record| (record.sha256, Wanted::Recorded))
-    };
-    let known = match (args.sha256, remote.sha256) {
-        (Some(named), _) => Some((named, Wanted::Named)),
-        (None, Some(stated)) => Some((stated, Wanted::Stated)),
-        (None, None) => recorded(),
-    };
-    let Some((digest, wanted)) = known else {
-        return Ok(None);
+    last: Option<&UrlRecord>,
+) -> Result<Early, Error> {
+    let (digest, wanted) = match (args.sha256, last, stated(cache, remote)) {
+        (Some(named), _, _) => (named, Wanted::Named),
+        (None, Some(last), _) => (last.sha256, Wanted::Recorded),
+        (None, None, Some(stated)) => (stated, Wanted::Stated),
+        (None, None, None) => {
+            let Some(record) = recorded(cache, remote) else {
+                return Ok(Early::Download(Known::default()));
+            };
+            if !context.offline.enabled() {
+                return held(cache, &record, destination).map(Early::Download);
+            }
+            (record.sha256, Wanted::Recorded)
+        }
     };
     let found = existing(&destination.path)?;
     match decide(&found, &digest, args.force) {
@@ -234,11 +347,52 @@ fn decided_early(
                 })?
                 .len();
             let got = got(destination, remote, digest, size, Origin::Cache, None);
-            Ok(Some(kept(context, wanted, destination, got)))
+            Ok(Early::Kept(kept(context, wanted, destination, got)))
         }
-        Step::Refuse => Err(refused(&destination.shown, &found, wanted)),
-        Step::Write | Step::Replace => Ok(None),
+        Step::Refuse => Err(refused(&destination.shown, &found, wanted, &digest)),
+        Step::Write | Step::Replace => Ok(Early::Download(Known {
+            found: Some(found),
+            held: None,
+        })),
     }
+}
+
+/// what the link served the last time it was downloaded here, for a link whose source states
+/// no hash.
+fn recorded(cache: &Cache, remote: &Remote) -> Option<UrlRecord> {
+    if remote.sha256.is_some() || remote.md5.is_some() {
+        return None;
+    }
+    cache.url_record(remote.url.as_str())
+}
+
+/// what the run learned of the bytes the link served last time, `record`, which the server is
+/// asked about while the cache or the file at the path still holds them.
+fn held(cache: &Cache, record: &UrlRecord, destination: &Destination) -> Result<Known, Error> {
+    if cache.find(&record.sha256, Some(record.size)).is_some() {
+        return Ok(Known {
+            found: None,
+            held: Some(record.sha256),
+        });
+    }
+    let found = existing(&destination.path)?;
+    let held = matches!(found, Existing::Holds(digest) if digest == record.sha256)
+        .then_some(record.sha256);
+    Ok(Known {
+        found: Some(found),
+        held,
+    })
+}
+
+/// the SHA-256 the link's source states for its file: itself, or through the MD5 it states, the
+/// hash of the bytes an earlier download found to match it.
+fn stated(cache: &Cache, remote: &Remote) -> Option<Sha256> {
+    remote.sha256.or_else(|| {
+        let md5 = remote.md5?;
+        cache
+            .stated_md5(&md5, remote.url.as_str())
+            .map(|(digest, _)| digest)
+    })
 }
 
 /// downloads the one file into the cache, or finds it there, and says so.
@@ -247,8 +401,10 @@ async fn download(
     net: &Arc<Net>,
     cache: &Cache,
     remote: &Remote,
+    held: Option<Sha256>,
 ) -> Result<Fetched, Error> {
-    let job = fetch::listed_job(remote, &remote.path, false);
+    let mut job = fetch::listed_job(remote, &remote.path, false);
+    job.fetch.held = held;
     vet(
         cache,
         std::slice::from_ref(remote),
@@ -270,12 +426,14 @@ async fn download(
         std::slice::from_ref(&remote.path),
         std::slice::from_ref(&fetched),
         std::slice::from_ref(remote),
-        started.elapsed(),
+        started,
     );
     Ok(fetched)
 }
 
-/// keeps, refuses or writes the file once the bytes the link serves are in the cache.
+/// keeps, refuses or writes the file once the bytes the link serves are in the cache, or the
+/// server said those the file holds are unchanged. a file looked at before a download that took
+/// its time is looked at again.
 fn settle(
     context: &Context,
     cache: &Cache,
@@ -283,8 +441,12 @@ fn settle(
     fetched: &Fetched,
     force: bool,
     destination: &Destination,
+    known: &Known,
 ) -> Result<(PathBuf, Done), Error> {
-    let found = existing(&destination.path)?;
+    let found = match &known.found {
+        Some(found) if fetched.origin != Origin::Network => found.clone(),
+        _ => existing(&destination.path)?,
+    };
     let step = decide(&found, &fetched.digest, force);
     let record = |method| {
         got(
@@ -297,7 +459,22 @@ fn settle(
         )
     };
     if step == Step::Refuse {
-        return Err(refused(&destination.shown, &found, Wanted::Served));
+        if matches!(found, Existing::Holds(digest) if Some(digest) == known.held) {
+            return Err(Error::new(
+                Kind::LocalNotEmpty,
+                format!(
+                    "{} already exists and holds what the link served last time, and its source changed it since",
+                    destination.shown
+                ),
+            )
+            .help("add --force to replace it with what the link serves now, or choose another name with -o to keep both"));
+        }
+        return Err(refused(
+            &destination.shown,
+            &found,
+            Wanted::Served,
+            &fetched.digest,
+        ));
     }
     if step == Step::Keep {
         if one_off(context, cache, &fetched.digest) {
@@ -348,7 +525,33 @@ fn settle(
         if replace { "Replaced" } else { "Saved" },
         &destination.shown,
     );
+    warn_packed(context, remote, fetched, destination);
     Ok(written(destination, record(Some(how))))
+}
+
+/// warns of an archive saved under a name that does not say so, as a zip saved as `data.csv`:
+/// `-o` keeps it packed, which a reader of that name would not expect.
+fn warn_packed(context: &Context, remote: &Remote, fetched: &Fetched, destination: &Destination) {
+    let came = fetched.name.as_deref().unwrap_or(&remote.path);
+    let saved = destination
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if archive::by_name(came) != Some(Packed::Archive) || archive::by_name(&saved).is_some() {
+        return;
+    }
+    let file = came.rsplit('/').next().unwrap_or(came);
+    context.output.warn_with(
+        &format!(
+            "{} holds the archive {file}, kept packed as it came",
+            destination.shown
+        ),
+        &format!(
+            "use `--dir {}` to unpack it into a folder",
+            crate::name::folder_for(file)
+        ),
+    );
 }
 
 /// refuses a file its source sent inside a zip, as kaggle may send a competition's file: `-o`
@@ -365,7 +568,7 @@ fn refuse_zipped(cache: &Cache, remote: &Remote, digest: &Sha256) -> Result<(), 
         ),
     )
     .help(format!(
-        "use --dir {} to unpack it into a folder",
+        "use `--dir {}` to unpack it into a folder",
         crate::name::folder_for(&remote.path)
     )))
 }
@@ -388,7 +591,7 @@ fn only(mut files: Vec<Remote>, parsed: &Parsed, listing: &Listing) -> Result<Re
         ),
     )
     .help(format!(
-        "keep one with --select, or use --dir {} for all of them",
+        "keep one with --select, or use `--dir {}` for all of them",
         folder.display()
     )))
 }
@@ -441,18 +644,41 @@ fn kept(context: &Context, wanted: Wanted, destination: &Destination, got: Got) 
     written(destination, got)
 }
 
-fn refused(shown: &str, existing: &Existing, wanted: Wanted) -> Error {
-    let what = match existing {
-        Existing::Other => "is no file fetchloom can read".to_owned(),
+/// refuses the file at the path, which holds other bytes than `wanted` says, `digest`, or no
+/// file fetchloom can read.
+fn refused(shown: &str, existing: &Existing, wanted: Wanted, digest: &Sha256) -> Error {
+    if let (Wanted::Named, Existing::Holds(found)) = (wanted, existing) {
+        // a person typed the hash, so it is as likely to be wrong as the file
+        return Error::new(
+            Kind::LocalNotEmpty,
+            format!(
+                "{shown} already exists, and its bytes are not the ones --sha256 names: the hash or the file may be wrong"
+            ),
+        )
+        .detail(format!(
+            "--sha256 names {}, {shown} holds {}",
+            digest.hex(),
+            found.hex()
+        ))
+        .help("check the hash first. if it is right, choose another name with -o, or add --force to replace the file");
+    }
+    let (what, it) = match existing {
+        Existing::Dangling(target) => (
+            format!("is a link to {}, which does not exist", target.display()),
+            "the link",
+        ),
+        Existing::Other => ("is a special file, such as a pipe".to_owned(), "it"),
         Existing::Missing | Existing::Holds(_) => {
-            format!("holds other bytes than {}", wanted.said())
+            (format!("holds other bytes than {}", wanted.said()), "it")
         }
     };
     Error::new(
         Kind::LocalNotEmpty,
         format!("{shown} already exists and {what}"),
     )
-    .help("add --force to replace it, or choose another name with -o")
+    .help(format!(
+        "add --force to replace {it}, or choose another name with -o"
+    ))
 }
 
 fn unwritten(shown: &str, err: &io::Error) -> Error {
@@ -604,61 +830,95 @@ fn take(_object: &Path, _path: &Path, _replace: bool) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::Reference;
 
     #[test]
     fn output_takes_one_link_and_a_file_name() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("downloads");
         fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("notes.txt"), "mine").unwrap();
         let folder = folder.display().to_string();
-        let ending = format!("downloads{}", std::path::MAIN_SEPARATOR);
+        let separator = std::path::MAIN_SEPARATOR;
+        let ending = format!("downloads{separator}");
+        let iris = "https://example.org/data/iris.csv";
+        let hugging = "https://huggingface.co/datasets/scikit-learn/iris/blob/main/Iris.csv";
         for (path, links, listed, message, help) in [
             (
                 "-",
-                1,
+                &[iris][..],
                 false,
-                "get checks a file before it appears, so -o cannot be - for stdout",
-                "give -o a file name",
+                "get checks a file before it appears, so -o cannot be - for stdout".to_owned(),
+                "give -o a file name".to_owned(),
             ),
             (
                 "a.csv",
-                2,
+                &[iris, iris],
                 false,
-                "-o writes one file, and this get has 2 links",
-                "use --dir <folder> instead",
+                "-o writes one file, and this get has 2 links".to_owned(),
+                "use --dir <folder> instead".to_owned(),
             ),
             (
                 "a.csv",
-                0,
+                &[],
                 true,
-                "-o writes one file, and this get reads its links from a list",
-                "use --dir <folder> instead",
+                "-o writes one file, and this get reads its links from a list".to_owned(),
+                "use --dir <folder> instead".to_owned(),
             ),
-            (&ending, 1, false, "names a folder", "use --dir downloads"),
-            (".", 1, false, "names a folder", "use --dir ."),
-            ("..", 1, false, "names a folder", "use --dir .."),
-            (&folder, 1, false, "names a folder", "use --dir "),
+            // a folder holding files of its own would refuse --dir, so the file is named in it
+            (
+                &ending,
+                &[iris],
+                false,
+                format!("-o needs a file name, and {ending} names a folder"),
+                format!("name the file inside it, as in `-o downloads{separator}iris.csv`"),
+            ),
+            (
+                ".",
+                &[iris],
+                false,
+                "names a folder".to_owned(),
+                format!("as in `-o .{separator}iris.csv`"),
+            ),
+            (
+                "..",
+                &["zenodo:3608990"],
+                false,
+                "names a folder".to_owned(),
+                format!("as in `-o ..{separator}<file>`"),
+            ),
+            (
+                &folder,
+                &[hugging],
+                false,
+                "names a folder".to_owned(),
+                format!("as in `-o {folder}{separator}Iris.csv`"),
+            ),
         ] {
-            let error = usage(Path::new(path), links, listed).unwrap_err();
+            let links: Vec<String> = links.iter().map(|&link| link.to_owned()).collect();
+            let error = usage(Path::new(path), &links, listed).unwrap_err();
             assert_eq!(error.kind, Kind::Usage, "{path}");
-            assert!(error.message.contains(message), "{path}: {}", error.message);
+            assert!(
+                error.message.contains(&message),
+                "{path}: {}",
+                error.message
+            );
             assert!(
                 error
                     .help
                     .as_deref()
-                    .is_some_and(|said| said.contains(help)),
+                    .is_some_and(|said| said.contains(&help)),
                 "{path}: {:?}",
                 error.help
             );
         }
+        let one = [iris.to_owned()];
         let long = "x".repeat(300);
         assert_eq!(
-            usage(Path::new(&long), 1, false).unwrap_err().kind,
+            usage(Path::new(&long), &one, false).unwrap_err().kind,
             Kind::Usage
         );
         for path in ["a.csv", "new/a.csv", ".hidden"] {
-            usage(Path::new(path), 1, false).unwrap();
+            usage(Path::new(path), &one, false).unwrap();
         }
     }
 
@@ -673,6 +933,16 @@ mod tests {
             (Existing::Holds(wanted), true, Step::Keep),
             (Existing::Holds(other), false, Step::Refuse),
             (Existing::Holds(other), true, Step::Replace),
+            (
+                Existing::Dangling(PathBuf::from("nowhere")),
+                false,
+                Step::Refuse,
+            ),
+            (
+                Existing::Dangling(PathBuf::from("nowhere")),
+                true,
+                Step::Replace,
+            ),
             (Existing::Other, false, Step::Refuse),
             (Existing::Other, true, Step::Replace),
         ] {
@@ -714,7 +984,7 @@ mod tests {
         );
         assert_eq!(
             error.help.as_deref(),
-            Some("keep one with --select, or use --dir iris for all of them")
+            Some("keep one with --select, or use `--dir iris` for all of them")
         );
         assert_eq!(
             only(vec![remote("a.csv")], &parsed, &listing).unwrap().path,
@@ -880,7 +1150,7 @@ mod tests {
         assert_eq!(error.kind, Kind::Usage);
         assert_eq!(
             error.help.as_deref(),
-            Some("use --dir train to unpack it into a folder")
+            Some("use `--dir train` to unpack it into a folder")
         );
         refuse_zipped(&cache, &remote, &plain.digest).unwrap();
     }

@@ -581,6 +581,33 @@ impl Command {
             Command::Help(_) => "help",
         }
     }
+
+    /// whether the command was asked to leave data.lock as it is, as `--locked` asks.
+    pub(crate) fn locked(&self) -> bool {
+        match self {
+            Command::Sync(sync) => sync.locked,
+            Command::Path(path) => path.locked,
+            Command::Build(build) => build.locked,
+            _ => false,
+        }
+    }
+
+    /// whether the command may write data.lock: a lock, an add, a remove, a drop, a build that
+    /// pins, or a sync or path that may relock, none of them a dry run, a check or locked.
+    pub(crate) fn writes_lock(&self) -> bool {
+        match self {
+            Command::Lock(lock) => !lock.check && !lock.dry.dry_run,
+            Command::Sync(sync) => !sync.locked && !sync.dry.dry_run,
+            Command::Path(path) => !path.locked,
+            Command::Build(build) => {
+                !build.locked && !build.check && !build.prepare && !build.dry.dry_run
+            }
+            Command::Add(add) => !add.dry.dry_run,
+            Command::Remove(remove) => !remove.dry.dry_run,
+            Command::Drop(drop) => !drop.dry.dry_run,
+            _ => false,
+        }
+    }
 }
 
 /// show the cache, free what no project needs, or verify it
@@ -995,7 +1022,7 @@ pub(crate) struct Get {
 
     /// check that the file has this SHA-256 before it takes its name or goes in the folder.
     /// needs one link to one file
-    #[arg(long, value_name = "hex", value_parser = sha256, help_heading = "options")]
+    #[arg(long, value_name = "hex", value_parser = super::links::sha256, help_heading = "options")]
     pub(crate) sha256: Option<Sha256>,
 
     #[command(flatten)]
@@ -1004,11 +1031,6 @@ pub(crate) struct Get {
     /// keep zip, 7z and tar archives packed instead of unpacking them
     #[arg(long, help_heading = "options")]
     pub(crate) no_extract: bool,
-}
-
-/// reads `--sha256`: 64 hex digits, in either case.
-fn sha256(text: &str) -> Result<Sha256, String> {
-    Sha256::from_hex(text.trim()).ok_or_else(|| "a SHA-256 is 64 hex digits".to_owned())
 }
 
 /// the shell a completion script is for.

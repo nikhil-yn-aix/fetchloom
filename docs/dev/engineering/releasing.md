@@ -10,7 +10,7 @@ no release has been published yet. use [source installation](../../user/getting-
 
 | job | permissions | work |
 |---|---|---|
-| `build`, six matrix entries | contents read | build with `--locked --release`, check version and linkage, package an archive, on linux a `.deb` installed and run once, build and install a wheel, exercise its executable and python module |
+| `build`, six matrix entries | contents read | build with `--locked --release`, check version and linkage, package an archive, on linux a `.deb` checked to hold `/usr/bin/fl` as a link, installed, run as `fetchloom` and `fl` and removed, build a wheel and add `fl` to it, install it, exercise its executable, `fl` and python module |
 | `attest`, after all builds | contents read, id-token write, attestations write | gather archives and wheels, add installers, write `SHA256SUMS`, attest build provenance and upload the combined artifact |
 | `release`, after attestation | contents write | create a draft GitHub release with every file |
 
@@ -27,7 +27,7 @@ no release has been published yet. use [source installation](../../user/getting-
 
 rustc writes the paths of the files it compiles into the binary, for panic messages among other uses. before building, each job adds `--remap-path-prefix` flags to its target's `CARGO_TARGET_<triple>_RUSTFLAGS`, naming the cargo home `/cargo` and the checkout `/src`, so registry sources and generated files no longer carry the runner's paths. the step fails if either path holds whitespace, since cargo splits these flags at whitespace. the workflow must never set `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS`: cargo uses the first of those that is set in place of every per-target variable, so the windows binaries would lose `+crt-static` and every binary its remapping. a comment beside the windows flags in release.yml says so.
 
-build jobs have a 60-minute timeout. attestation and release each have 15 minutes. maturin 1.16.0 is installed from pinned wheel hashes and reuses the checked binary. wheel smoke tests run `fetchloom --version` and verify that the python helper reports `project.invalid` outside a project.
+build jobs have a 60-minute timeout. attestation and release each have 15 minutes. maturin 1.16.0 is installed from pinned wheel hashes and reuses the checked binary. wheel smoke tests run `fetchloom --version`, `fl --version` and `python -m fetchloom --version`, and verify that the python helper reports `project.invalid` outside a project.
 
 [publish.yml](https://github.com/nikhil-yn-aix/fetchloom/blob/main/.github/workflows/publish.yml) runs when a draft is published. nothing reaches a package index before someone has looked at the draft.
 
@@ -60,7 +60,7 @@ the archives are packed so the same files give the same bytes. the build job exp
 | `fetchloom-0.1.0-aarch64-unknown-linux-musl.tar.gz` | same layout for arm64 linux |
 | `fetchloom-0.1.0-x86_64-apple-darwin.tar.gz` | same layout for x86_64 macos |
 | `fetchloom-0.1.0-aarch64-apple-darwin.tar.gz` | same layout for arm64 macos |
-| `fetchloom_0.1.0_amd64.deb`, `fetchloom_0.1.0_arm64.deb` | the static linux executable in `/usr/bin`, license and notice in `/usr/share/doc/fetchloom` |
+| `fetchloom_0.1.0_amd64.deb`, `fetchloom_0.1.0_arm64.deb` | the static linux executable in `/usr/bin`, with `/usr/bin/fl` a link to it, license and notice in `/usr/share/doc/fetchloom` |
 | `fetchloom-0.1.0-py3-none-win_amd64.whl` | windows executable and typed python module |
 | `fetchloom-0.1.0-py3-none-win_arm64.whl` | same for arm64 windows |
 | `fetchloom-0.1.0-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.musllinux_1_2_x86_64.whl` | static linux executable and python module, tagged for glibc and musl |
@@ -69,6 +69,8 @@ the archives are packed so the same files give the same bytes. the build job exp
 | `fetchloom-0.1.0-py3-none-macosx_11_0_arm64.whl` | same for arm64 macos |
 | `install.sh`, `install.ps1` | release installers |
 | `SHA256SUMS` | SHA-256 of every archive, package, wheel and installer |
+
+every wheel the release builds also has `fl`, a console script. maturin refuses console scripts in a wheel that carries an executable, so the build job adds it after `maturin build` with `python/wheel_scripts.py`: an `entry_points.txt` naming the launcher, which pip and uv turn into a command, `fl.exe` on windows, and its line in RECORD, with every other file left as maturin wrote it. the launcher, `python/fetchloom/__main__.py`, finds the executable the wheel installed beside it, as the helper does, and hands it the command line. on unix it replaces itself with the executable through `os.execv`; windows has no exec, so there it runs the executable, leaves ctrl-c to it and exits with its code. `python -m fetchloom` runs the same launcher. wheels have no links, and a second copy of the executable would double the wheel, so `fl` costs a python start instead. a wheel maturin builds from source, as `pip install` from git does, has no `fl`; `python -m fetchloom` works there too.
 
 ## publish a version
 
@@ -83,7 +85,7 @@ the archives are packed so the same files give the same bytes. the build job exp
    ```
 
 5. edit release notes and publish the draft. installer `latest` URLs begin serving it then, and `publish.yml` and `pages.yml` start. watch them with `gh run watch`.
-6. in a new virtual environment, verify `pip install fetchloom==0.1.0`, `fetchloom --version` and the python helper. check `cargo install fetchloom` and both installers on a clean machine or container.
+6. in a new virtual environment, verify `pip install fetchloom==0.1.0`, `fetchloom --version`, `fl --version` and the python helper. check `cargo install fetchloom` and both installers on a clean machine or container.
 7. after the first release, rewrite the install text that still says no release exists: the [README](https://github.com/nikhil-yn-aix/fetchloom/blob/main/README.md#install), [getting started](../../user/getting-started.md#install), [macos](../../user/macos.md#install) and the [python helper](../../user/scripting.md#python-helper).
 8. update winget. the first version is submitted by hand from windows with `wingetcreate new` and the x86_64 and arm64 zip URLs, as a portable package `KairosLab.fetchloom` with the command `fetchloom`. later versions use `wingetcreate update KairosLab.fetchloom --version 0.1.1 --urls <x86_64 zip> <arm64 zip> --submit`. microsoft reviews each pull request.
 
@@ -95,13 +97,17 @@ the planned release will include [install.sh](https://github.com/nikhil-yn-aix/f
 
 the shell installer refuses an existing directory or directory symlink at `$HOME/.local/bin/fetchloom` before staging, and checks again before the final move. it leaves the directory and its contents alone. move the conflicting directory aside before installing.
 
+`install.sh` also makes `fl` in that folder, a link to `fetchloom` beside it, so an upgrade carries the short name along with nothing more to download. it never hides or replaces another `fl`: it leaves alone an `fl` already there that is not such a link, and makes none when `command -v fl` finds another program, earlier or later on PATH. either way it prints one line saying so and how to make the short name by hand. a reinstall keeps the link and puts back a missing one.
+
+`install.ps1` makes `fl.exe` in its `bin` folder as a hardlink to `fetchloom.exe`, or a copy where the drive makes no hardlinks. a hardlink keeps the old bytes once `fetchloom.exe` is replaced, so every install deletes `fl.exe` and makes it again. when `Get-Command fl -CommandType Application -All` finds another `fl` on PATH, it makes none and says how to get the short name in powershell instead. powershell runs an alias before any program, and `fl` is the alias of `Format-List` in windows powershell 5.1 and powershell 7, so `fl` there keeps meaning `Format-List`; the installer says to type `fl.exe`. a failure to make `fl.exe` is a warning, since `fetchloom.exe` is in place by then.
+
 both read `SHA256SUMS`, select the architecture's archive, verify its digest and stage it beside the destination. they run the staged executable's `--version` before moving it into place; when it cannot run, `install.sh` prints an `error:` line, `install.ps1` throws, and the installed executable stays as it was. an explicit version takes precedence over `FETCHLOOM_VERSION`; otherwise the installer requests the latest release. `FETCHLOOM_NO_MODIFY_PATH=1` leaves shell profiles and the user PATH alone. `FETCHLOOM_DOWNLOAD_URL` replaces the release directory for local tests.
 
 `install.sh` downloads with curl when it can, held to https and TLS 1.2 or later by `--proto =https --tlsv1.2`. otherwise it uses wget with `--https-only --secure-protocol=TLSv1_2`, the options rustup's installer passes; `--secure-protocol=TLSv1_2` makes wget speak TLS 1.2 only, and gnu wget applies `--https-only` to recursive downloads alone, so wget does not refuse a redirect to http the way curl does. busybox wget takes neither option, so the installer warns and downloads without them. a `FETCHLOOM_DOWNLOAD_URL` test folder may be served over http, so neither downloader insists on https for it.
 
 ## local fake-release test
 
-`python3 -m unittest discover -s python -p test_install.py` runs the shell installer against a loopback HTTP server on linux. it uses a fake executable and a private home to check matching and mismatched digests, failed version checks, and idempotent profile changes. it contacts no release service and leaves the real home and installed program alone. the digest regression also checks that a mismatched archive is never executed.
+`python3 -m unittest discover -s python -p test_install.py` runs the shell installer against a loopback HTTP server on linux. it uses a fake executable and a private home to check matching and mismatched digests, failed version checks, idempotent profile changes, the `fl` link, its reinstall and the skip beside another `fl`. its PATH holds only the folders of the programs the installer runs, so an `fl` elsewhere on the machine cannot change the result. it contacts no release service and leaves the real home and installed program alone. the digest regression also checks that a mismatched archive is never executed.
 
 use a folder named `release` holding a locally packaged archive with the layout above and its matching `SHA256SUMS`. an archive from a successful build-job artifact also works; no published release is needed. on linux, from the folder holding those archives, write the checksum file with `sha256sum -- *.tar.gz > SHA256SUMS`. on windows, from the repository root:
 
@@ -118,6 +124,7 @@ serve the same folder on linux with `python3 -m http.server 8000 --bind 127.0.0.
 mkdir -p .release-test/home
 HOME="$PWD/.release-test/home" FETCHLOOM_DOWNLOAD_URL=http://127.0.0.1:8000 sh install.sh
 .release-test/home/.local/bin/fetchloom --version
+.release-test/home/.local/bin/fl --version
 ```
 
 on windows, changing `LOCALAPPDATA` alone does not isolate the persistent user PATH. save and restore both the user PATH and process settings:

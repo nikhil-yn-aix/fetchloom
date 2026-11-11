@@ -281,9 +281,13 @@ fn tell_placed(
             output.done("Ok", &format!("{shown} is already up to date"));
             return;
         }
+        // get replaces only a file whose bytes the cache holds, an earlier download's
         ([only], [Outcome::Replaced(_)]) => output.step(
             "Replaced",
-            &within(folder, &only.path).display().to_string(),
+            &format!(
+                "{} · the source changed it since this folder got it",
+                within(folder, &only.path).display()
+            ),
         ),
         _ => {}
     }
@@ -402,7 +406,7 @@ fn local(path: &Path, err: &io::Error) -> Error {
 
 /// `path`, a dataset path with `/` between its parts, inside `folder` with the system's own
 /// separators, as people see paths on windows.
-fn within(folder: &Path, path: &str) -> std::path::PathBuf {
+pub(super) fn within(folder: &Path, path: &str) -> std::path::PathBuf {
     path.split('/')
         .fold(folder.to_path_buf(), |inside, part| inside.join(part))
 }

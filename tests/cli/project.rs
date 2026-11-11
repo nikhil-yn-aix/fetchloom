@@ -538,6 +538,251 @@ fn a_clone_without_data_lock_says_nothing_pins_its_files() -> Result {
     Ok(())
 }
 
+/// the parts of the lists in the work folder's data.lock.d, by path from the work folder.
+fn parts(sandbox: &Sandbox) -> Result<Vec<String>> {
+    let mut parts: Vec<String> = fs::read_dir(sandbox.work().join("data.lock.d"))?
+        .map(|entry| {
+            Ok(format!(
+                "data.lock.d/{}",
+                entry?.file_name().to_string_lossy()
+            ))
+        })
+        .collect::<Result<_>>()?;
+    parts.sort();
+    Ok(parts)
+}
+
+/// the warnings of the json document `value` about lists git does not have, without those a
+/// disk adds, such as fat's copies.
+fn git_warnings(value: &serde_json::Value) -> Vec<String> {
+    value["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|warning| warning.contains("git does not have"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// a commit of changed files alone, as `git commit -a` makes, leaves a new list in data.lock.d
+/// out, and a clone of it cannot read data.lock: status names each list git does not have, with
+/// the git command that adds it, and says nothing once git has it.
+#[test]
+fn status_names_lists_git_does_not_have() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    sandbox.allow(&server.url);
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    let listed = |args: &[&str]| {
+        sandbox
+            .command(args)
+            .env("FETCHLOOM_TEST_INLINE", "0")
+            .output()
+    };
+    let added = listed(&["add", &server.url])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    crate::merge::ok(&sandbox, &["add", "data.toml", "data.lock", ".gitignore"])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "iris"])?;
+    let [part] = parts(&sandbox)?.try_into().map_err(|_| "one list")?;
+
+    let status = json(&sandbox.run(&["--json", "status"])?)?;
+    assert_eq!(
+        git_warnings(&status),
+        [format!(
+            "data.lock names {part}, which git does not have; run `git add data.lock.d`, then commit it with data.lock, since a clone without it cannot read data.lock"
+        )]
+    );
+    crate::merge::ok(&sandbox, &["add", "data.lock.d"])?;
+    let status = json(&sandbox.run(&["--json", "status"])?)?;
+    assert_eq!(git_warnings(&status), Vec::<String>::new());
+    Ok(())
+}
+
+/// a command that writes a list git does not have ends by saying so, as a warning for a script
+/// and as a `next:` line for a person at a terminal. outside a git repository, or once git has
+/// the list, it says nothing.
+#[test]
+fn a_new_list_git_does_not_have_is_named_at_the_end() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, (0..3).map(|_| file(IRIS, "\"v1\"")).collect())?;
+    sandbox.allow(&server.url);
+    let listed = |args: &[&str]| {
+        let mut command = sandbox.command(args);
+        command.env("FETCHLOOM_TEST_INLINE", "0");
+        command
+    };
+    let ran = |args: &[&str]| -> Result<serde_json::Value> {
+        let output = listed(args).output()?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+        json(&output)
+    };
+    let outside = ran(&["--json", "add", &server.url, "--as", "first"])?;
+    assert_eq!(
+        git_warnings(&outside),
+        Vec::<String>::new(),
+        "no repository"
+    );
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    crate::merge::ok(&sandbox, &["add", "."])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "first"])?;
+    let before = parts(&sandbox)?;
+
+    let second = ran(&["--json", "add", &server.url, "--as", "second"])?;
+    let part = parts(&sandbox)?
+        .into_iter()
+        .find(|part| !before.contains(part))
+        .ok_or("no new list")?;
+    assert_eq!(
+        git_warnings(&second),
+        [format!(
+            "git does not have {part}, which data.lock names now; run `git add data.lock.d` before you commit, since `git commit -a` leaves new files out"
+        )]
+    );
+    let again = ran(&["--json", "sync"])?;
+    assert_eq!(
+        git_warnings(&again),
+        Vec::<String>::new(),
+        "nothing new written"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        crate::merge::ok(&sandbox, &["add", "."])?;
+        crate::merge::ok(&sandbox, &["commit", "-qm", "second"])?;
+        let Some(told) =
+            sandbox.on_a_terminal_running(&listed(&["add", &server.url, "--as", "third"]))?
+        else {
+            return Ok(());
+        };
+        let next = told.lines().last().unwrap_or_default();
+        assert!(
+            next.starts_with("  next: run `git add data.lock.d` before you commit: git does not have data.lock.d/third."),
+            "{told}"
+        );
+    }
+    Ok(())
+}
+
+/// renaming a dataset's table in data.toml keeps its pin: relocking carries the entry over to the
+/// new name without asking the source, which here serves other bytes now, and says so. a sync of
+/// the new name alone, as `path` makes, copies it, since it changes no other entry, and the next
+/// lock of every dataset removes the old one.
+#[test]
+fn a_renamed_dataset_keeps_its_pin_without_asking_the_source() -> Result {
+    let sandbox = Sandbox::new()?;
+    let changed = || file(b"species\nsetosa\n", "\"v2\"");
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), changed(), changed()])?;
+    added(&sandbox, &server)?;
+    let manifest = sandbox.work().join("data.toml");
+    let rename = |from: &str, to: &str| -> Result {
+        let text = fs::read_to_string(&manifest)?;
+        let table = format!("[datasets.{from}]\n");
+        assert!(text.contains(&table), "{text}");
+        fs::write(
+            &manifest,
+            text.replace(&table, &format!("[datasets.{to}]\n")),
+        )?;
+        Ok(())
+    };
+    let pinned = |name: &str| -> Result<bool> {
+        let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
+        Ok(lock.contains(&format!("name = \"{name}\"")) && lock.contains(&sha256(IRIS)))
+    };
+
+    rename("iris", "flowers")?;
+    let synced = sandbox.run(&["sync"])?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("Renamed iris to flowers in data.lock · its pin stays\n"),
+        "{stderr}"
+    );
+    assert!(pinned("flowers")? && !pinned("iris")?);
+    assert_eq!(
+        fs::read(sandbox.work().join("data/flowers/iris.csv"))?,
+        IRIS
+    );
+    assert_eq!(sandbox.run(&["lock", "--check"])?.status.code(), Some(0));
+
+    rename("flowers", "petals")?;
+    let found = sandbox.run(&["path", "petals"])?;
+    assert_eq!(found.status.code(), Some(0), "{}", text(&found.stderr)?);
+    assert!(pinned("petals")? && pinned("flowers")?);
+    let locked = sandbox.run(&["lock"])?;
+    assert!(
+        text(&locked.stderr)?.contains("Removed flowers from data.lock\n"),
+        "{}",
+        text(&locked.stderr)?
+    );
+    assert!(pinned("petals")? && !pinned("flowers")?);
+    assert_eq!(server.requests().len(), 1, "only the add asked the source");
+    Ok(())
+}
+
+/// a run asked to leave data.lock as it is, with `--locked`, never ends with a JSON `fix` that
+/// would change it, whatever stops it: a script that runs `fix` would undo `--locked`. each state
+/// stops `sync`, `path` or `build` with `--locked` and the kind named, and the help still names
+/// the ways on for a person.
+#[test]
+fn a_locked_run_never_offers_a_fix_that_changes_data_lock() -> Result {
+    let sandbox = Sandbox::new()?;
+    let changed = || file(b"species\nsetosa\n", "\"v2\"");
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), changed()])?;
+    crate::build::with(&sandbox, &server, crate::recipes::WRITE)?;
+    let work = sandbox.work();
+    let (manifest, pins) = (work.join("data.toml"), work.join("data.lock"));
+    let (asked, pinned) = (fs::read_to_string(&manifest)?, fs::read_to_string(&pins)?);
+    let stops = |args: &[&str], kind: &str| -> Result {
+        let output = crate::build::build(&sandbox, args)?;
+        let error = &json(&output)?["errors"][0];
+        assert_eq!(error["kind"], kind, "{args:?}: {error}");
+        assert_eq!(error["fix"], serde_json::Value::Null, "{args:?}: {error}");
+        assert!(error["help"].is_string(), "{args:?}: {error}");
+        Ok(())
+    };
+
+    stops(&["--json", "sync", "--locked"], "build.needed")?;
+    stops(&["--json", "path", "--locked", "clean"], "build.needed")?;
+    fs::write(
+        &manifest,
+        asked.replacen(
+            "[datasets.iris]\n",
+            "[datasets.iris]\nselect = \"*.csv\"\n",
+            1,
+        ),
+    )?;
+    for args in [
+        &["--json", "sync", "--locked"][..],
+        &["--json", "path", "--locked", "iris"],
+        &["--json", "build", "--locked"],
+    ] {
+        stops(args, "lock.outdated")?;
+    }
+    fs::write(
+        &manifest,
+        format!("<<<<<<< HEAD\n{asked}=======\n{asked}>>>>>>> theirs\n"),
+    )?;
+    stops(&["--json", "sync", "--locked"], "project.invalid")?;
+    fs::write(&manifest, &asked)?;
+    delete(&pins)?;
+    stops(&["--json", "sync", "--locked"], "lock.outdated")?;
+    stops(&["--json", "path", "--locked", "iris"], "lock.outdated")?;
+    fs::write(&pins, &pinned)?;
+    let cold = clone(&sandbox, "cold")?;
+    let output = sandbox
+        .command_in(&cold, &["--json", "sync", "--locked", "iris"])
+        .env("FETCHLOOM_CACHE", sandbox.folder("other-cache")?)
+        .output()?;
+    let error = &json(&output)?["errors"][0];
+    assert_eq!(error["kind"], "integrity.mismatch", "{error}");
+    assert_eq!(error["fix"], serde_json::Value::Null, "{error}");
+    Ok(())
+}
+
 #[test]
 fn upgrading_to_the_same_data_leaves_the_lock_alone() -> Result {
     let sandbox = Sandbox::new()?;

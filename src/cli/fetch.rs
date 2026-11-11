@@ -234,6 +234,8 @@ struct Watch<'a> {
     counted: AtomicU64,
     /// plain lines while another fetchloom downloads the file, where no bar says so.
     waiting: std::sync::Mutex<Option<Ticker>>,
+    /// whether the warning about bytes the server compressed on their way was told.
+    encoded: AtomicBool,
 }
 
 impl<'a> Watch<'a> {
@@ -258,6 +260,7 @@ impl<'a> Watch<'a> {
             position,
             counted: AtomicU64::new(0),
             waiting: std::sync::Mutex::new(None),
+            encoded: AtomicBool::new(false),
         }
     }
 
@@ -315,7 +318,9 @@ impl<'a> Watch<'a> {
                 }
                 self.overall.begin(self.output);
                 let left = total.map_or(0, |total| total.saturating_sub(resumed));
-                if self.job.fetch.expect.size.is_none() {
+                let unknown = self.job.fetch.expect.size.is_none();
+                // a download that may have found its bytes unchanged was not asked about before
+                if unknown || self.job.fetch.held.is_some() {
                     // a disk without room asks instead, and its question names the size too
                     let free = self.approval.cache.as_deref().map(crate::space::free);
                     if let (Some(cache), Some(free)) = (self.approval.cache.as_deref(), free)
@@ -329,6 +334,8 @@ impl<'a> Watch<'a> {
                         let size = units::size(left);
                         self.approve(|| super::ask(self.output, self.yes, &self.job.label, &size))?;
                     }
+                }
+                if unknown {
                     if let Some(total) = total
                         && !self.sized.swap(true, Ordering::Relaxed)
                     {
@@ -374,6 +381,14 @@ impl<'a> Watch<'a> {
                     self.output.warn_with(&format!("{name} came back as a web page, not a data file. the link may open a page instead of downloading"), "look for a download or raw link");
                 }
             }
+            Event::Encoded(ref encoding) => {
+                if !compressed_by_name(label, encoding)
+                    && !self.encoded.swap(true, Ordering::Relaxed)
+                {
+                    let (said, help) = encoded(label, encoding);
+                    self.output.warn_with(&said, &help);
+                }
+            }
             Event::Bytes(bytes) => {
                 self.bar().advance(bytes);
                 self.count(self.position.fetch_add(bytes, Ordering::Relaxed) + bytes);
@@ -387,6 +402,36 @@ impl<'a> Watch<'a> {
         }
         Ok(())
     }
+}
+
+/// whether the name of the file at `path` already says its bytes are compressed with
+/// `encoding`, as `data.csv.gz` does for gzip, so the server's label changes nothing a reader
+/// expects.
+fn compressed_by_name(path: &str, encoding: &str) -> bool {
+    let name = path.to_ascii_lowercase();
+    let endings: &[&str] = match encoding {
+        "gzip" | "x-gzip" => &[".gz", ".tgz"],
+        "br" => &[".br"],
+        "zstd" => &[".zst", ".tzst"],
+        "compress" | "x-compress" => &[".z"],
+        "deflate" => &[".zz"],
+        _ => &[],
+    };
+    endings.iter().any(|ending| name.ends_with(ending))
+}
+
+/// the warning for the file at `path`, whose bytes the server compressed with `encoding` on
+/// their way, and what to do about it.
+fn encoded(path: &str, encoding: &str) -> (String, String) {
+    let said = format!(
+        "{path} came compressed with {encoding}, as the server sent it with Content-Encoding: {encoding}, and fetchloom keeps the bytes as sent"
+    );
+    let help = if matches!(encoding, "gzip" | "x-gzip") {
+        "decompress it with `gzip -dc`, or read it as gzip, as pandas does with compression=\"gzip\"".to_owned()
+    } else {
+        format!("decompress it with a tool for {encoding} before reading it")
+    };
+    (said, help)
 }
 
 /// downloads every job within the network's limits and returns what each fetched, in the jobs'
@@ -1109,6 +1154,46 @@ mod tests {
         assert_eq!(first.on(&event).unwrap_err().kind, Kind::Unconfirmed);
         let second = Watch::new(&second, &output, &overall, &approval, false, &position);
         assert_eq!(second.on(&event).unwrap_err().kind, Kind::Unconfirmed);
+    }
+
+    /// a download whose bytes may turn out unchanged is not asked about before it starts, so a
+    /// large one asks once the server sends it, though its size was known before.
+    #[test]
+    fn a_download_that_may_be_unchanged_asks_once_the_server_sends_it() {
+        let output = Output::new(
+            Style {
+                color: false,
+                unicode: false,
+                interactive: false,
+                watched: false,
+                links: false,
+            },
+            Level::Quiet,
+            false,
+            false,
+        );
+        let mut job = Job {
+            fetch: Fetch::new(Url::parse("https://example.org/big.bin").unwrap()),
+            label: "big.bin".to_owned(),
+            dataset: None,
+            again: None,
+        };
+        job.fetch.expect.size = Some(crate::settings::ASK_ABOVE + 1);
+        let started = Event::Started {
+            total: Some(crate::settings::ASK_ABOVE + 1),
+            resumed: 0,
+        };
+        let overall = overall();
+        let position = AtomicU64::new(0);
+        let approval = Approval::new(crate::settings::ASK_ABOVE);
+        // a known size was asked about before the download started
+        Watch::new(&job, &output, &overall, &approval, false, &position)
+            .on(&started)
+            .unwrap();
+        job.fetch.held = Some(crate::digest::sha256(b"the bytes fetched before"));
+        let approval = Approval::new(crate::settings::ASK_ABOVE);
+        let watch = Watch::new(&job, &output, &overall, &approval, false, &position);
+        assert_eq!(watch.on(&started).unwrap_err().kind, Kind::Unconfirmed);
     }
 
     #[test]

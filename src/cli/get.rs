@@ -6,12 +6,13 @@
 
 mod file;
 mod folder;
+mod remembered;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde::Serialize;
 use tokio::task::JoinSet;
@@ -152,11 +153,22 @@ struct Wanted {
     extract: bool,
     /// the hash `--sha256` or the link's line asks the one file to have.
     expected: Option<Expected>,
+    /// what the link is remembered by, when only its source can list it.
+    key: Option<String>,
 }
 
 pub(super) async fn run(context: &Context, args: Get) -> Result<Report, Error> {
+    run_links(context, args)
+        .await
+        .map_err(|error| unprojected(context.offline, error))
+}
+
+async fn run_links(context: &Context, args: Get) -> Result<Report, Error> {
     if let Some(path) = &args.output {
-        file::usage(path, args.links.len(), args.input_file.is_some())?;
+        file::usage(path, &args.links, args.input_file.is_some())?;
+    }
+    for path in args.output.iter().chain(&args.dir) {
+        warn_tilde(context, path);
     }
     if context.mirrors.mirrors.only {
         return Err(super::fetch::mirrors::refused(
@@ -194,6 +206,35 @@ pub(super) async fn run(context: &Context, args: Get) -> Result<Report, Error> {
         return one_link(context, &net, &args, one.clone()).await;
     }
     many(context, &net, &args, &asked).await
+}
+
+/// `error` in the words of a run that keeps no project: get was given its link on the command
+/// line or in a list and pins nothing, so no help names data.toml or a pin. `offline` says what
+/// turned offline mode on.
+fn unprojected(offline: net::Offline, mut error: Error) -> Error {
+    let reworded = |help: &str| -> Option<String> {
+        if help == net::MOVED_HELP {
+            Some("check the link in a browser. if it moved, run get with the new link".to_owned())
+        } else if help == crate::source::UNKNOWN_HELP {
+            Some("check the id in a browser, then run get with the right one. a dataset that was removed cannot be fetched".to_owned())
+        } else if help == offline.unlearned_help() {
+            Some(format!(
+                "{} to download it once. after that, `fetchloom get <link> --offline` reuses it",
+                offline.retry()
+            ))
+        } else {
+            None
+        }
+    };
+    if let Some(help) = error.help.as_deref().and_then(reworded) {
+        error = error.help(help);
+    }
+    for failure in &mut error.failures {
+        if let Some(help) = failure.help.as_deref().and_then(reworded) {
+            failure.help = Some(help);
+        }
+    }
+    error
 }
 
 /// a link to fetch, and the SHA-256 its one file must have when one was given.
@@ -284,6 +325,26 @@ async fn links(context: &Context, args: &Get) -> Result<Vec<Asked>, Error> {
     Ok(asked)
 }
 
+/// warns of a path that starts with a folder named `~`, as a quoted `~` reaches fetchloom: it
+/// reads as the home folder, and get makes a folder of that name here.
+fn warn_tilde(context: &Context, path: &Path) {
+    let mut parts = path.components();
+    if parts.next() != Some(std::path::Component::Normal(std::ffi::OsStr::new("~"))) {
+        return;
+    }
+    let shown = path.display();
+    let home = std::env::home_dir().map_or_else(
+        || "the whole path of your home folder".to_owned(),
+        |home| home.join(parts.as_path()).display().to_string(),
+    );
+    context.output.warn_with(
+        &format!(
+            "{shown} starts with a folder named ~ here, not your home folder, since a shell turns ~ into it only outside quotes"
+        ),
+        &format!("write {home}, or ./{shown} to keep a folder named ~"),
+    );
+}
+
 /// a link or search words alone: into the file `-o` names, the folder `--dir` names, or one named
 /// after the download.
 async fn one_link(
@@ -293,34 +354,57 @@ async fn one_link(
     asked: Asked,
 ) -> Result<Report, Error> {
     let mut link = asked.link;
-    super::search::refuse_local(&link)?;
+    super::search::refuse_local(&link, false)?;
     if is_search(&link) {
         link = super::search::pick(context, net.as_ref(), &link, "get").await?;
     }
     let parsed = Reference::parse(&link)?;
     engine::tell_raw(&context.output, &link, &parsed.reference);
     let cache = open_cache()?;
-    net.trust(parsed.reference.written_host());
-    let folders = crate::glob::folders_of(&wanted_patterns(args, &parsed));
-    let listing =
-        engine::resolve(&context.output, &parsed.reference, net, folders.as_deref()).await?;
-    engine::tell_resolved(&context.output, &listing);
-    if let Some(path) = &args.output {
-        let (file, done) = file::one(context, net, &cache, args, path, &parsed, &listing).await?;
-        context.output.answer(&file.display().to_string());
-        tell_next(context, args, &link);
-        return Ok(Report {
-            file: Some(file),
-            folder: Some(done.folder.clone()),
-            files: done.files.clone(),
-            items: vec![Item::done(&link, &done)],
+    let key = remembered::key(args, &parsed);
+    // offline, what the link kept last time stands in for a listing only its source can give
+    let offline = key.as_deref().filter(|_| context.offline.enabled());
+    if let (Some(path), Some(key)) = (&args.output, offline)
+        && let Some((file, done)) =
+            file::again_offline(context, net, &cache, args, path, &parsed, key).await?
+    {
+        return Ok(wrote(context, args, &link, file, &done));
+    }
+    let remembered = offline
+        .and_then(|key| cache.url_record(key))
+        .and_then(|kept| {
+            remembered::listing(&parsed, &kept, asked.expected.as_ref().map(|e| e.sha256))
         });
+    let (listing, files) = if let Some(listing) = remembered {
+        let files = selected(args, &parsed, &listing)?;
+        (listing, files)
+    } else {
+        net.trust(parsed.reference.written_host());
+        let folders = crate::glob::folders_of(&wanted_patterns(args, &parsed));
+        let listing = engine::resolve(&context.output, &parsed.reference, net, folders.as_deref())
+            .await
+            .map_err(|error| unlisted_offline(context.offline, error))?;
+        let files = told(context, args, &parsed, &listing)?;
+        (listing, files)
+    };
+    if let Some(path) = &args.output {
+        let (file, done) = file::one(
+            context,
+            net,
+            &cache,
+            args,
+            path,
+            (&parsed, &listing, files),
+            key.as_deref(),
+        )
+        .await?;
+        return Ok(wrote(context, args, &link, file, &done));
     }
     let mut wanted = prepare(
         &cache,
         args,
         (args.dir.as_deref(), None),
-        (parsed, listing),
+        (parsed, listing, files),
         asked.expected,
     )?;
     hint_shards(context, &wanted);
@@ -332,13 +416,12 @@ async fn one_link(
     let fetched = fetch::all(context, net, &cache, jobs)
         .await
         .map_err(Error::unchanged)?;
-    let elapsed = Fetched::transfer(&fetched, started);
     let done = finish(
         context,
         &cache,
         wanted,
         fetched,
-        elapsed,
+        started,
         &mut Taken::default(),
     )
     .await?;
@@ -350,6 +433,30 @@ async fn one_link(
         files: done.files.clone(),
         items: vec![Item::done(&link, &done)],
     })
+}
+
+/// tells the file `-o` wrote and what to do next, and reports it.
+fn wrote(context: &Context, args: &Get, link: &str, file: PathBuf, done: &Done) -> Report {
+    context.output.answer(&file.display().to_string());
+    tell_next(context, args, link);
+    Report {
+        file: Some(file),
+        folder: Some(done.folder.clone()),
+        files: done.files.clone(),
+        items: vec![Item::done(link, done)],
+    }
+}
+
+/// a source's refusal to list a link offline, with what works offline for get, which keeps no
+/// project. `offline` says what turned offline mode on, so the help says how to turn it off.
+fn unlisted_offline(offline: net::Offline, error: Error) -> Error {
+    if error.kind != Kind::OfflineMissing {
+        return error;
+    }
+    error.help(format!(
+        "{}. after that, a link that keeps one file works offline too",
+        offline.retry()
+    ))
 }
 
 /// several links in one run: resolved together, their files downloaded together within the
@@ -364,7 +471,7 @@ async fn many(
     let cache = open_cache()?;
     let links: Vec<String> = asked.iter().map(|asked| asked.link.clone()).collect();
     let links = links.as_slice();
-    let resolved = resolve_all(context, net, args, links).await?;
+    let resolved = resolve_all(context, net, &cache, args, links).await?;
     let mut wanted = Vec::with_capacity(links.len());
     for ((link, asked), resolved) in links.iter().zip(asked).zip(resolved) {
         let prepared = resolved.and_then(|found| {
@@ -401,7 +508,6 @@ async fn many(
             fetched[owner].push(result);
         }
     }
-    let elapsed = Fetched::transfer(fetched.iter().flatten().flatten(), started);
     let mut items = Vec::with_capacity(links.len());
     let mut failed = Vec::new();
     let mut taken = Taken::default();
@@ -409,17 +515,19 @@ async fn many(
         let wanted = match wanted {
             Ok(wanted) => wanted,
             Err(error) => {
+                let error = unprojected(context.offline, error);
                 items.push(Item::failed(link, &error));
                 failed.push((index, error));
                 continue;
             }
         };
-        match settle(context, &cache, wanted, fetched, elapsed, &mut taken).await {
+        match settle(context, &cache, wanted, fetched, started, &mut taken).await {
             Ok(done) => {
                 context.output.answer(&done.folder.display().to_string());
                 items.push(Item::done(link, &done));
             }
             Err(error) => {
+                let error = unprojected(context.offline, error);
                 tell_failed(context, link, &error);
                 items.push(Item::failed(link, &error));
                 failed.push((index, error));
@@ -456,11 +564,11 @@ async fn many(
 async fn resolve_all(
     context: &Context,
     net: &Arc<Net>,
+    cache: &Cache,
     args: &Get,
     links: &[String],
-) -> Result<Vec<Result<(Parsed, Listing), Error>>, Error> {
-    let mut results: Vec<Option<Result<(Parsed, Listing), Error>>> =
-        links.iter().map(|_| None).collect();
+) -> Result<Vec<Result<Resolved, Error>>, Error> {
+    let mut results: Vec<Option<Result<Resolved, Error>>> = links.iter().map(|_| None).collect();
     let mut tasks = JoinSet::new();
     let mut asked = Vec::new();
     for (index, link) in links.iter().enumerate() {
@@ -472,6 +580,16 @@ async fn resolve_all(
             }
         };
         engine::tell_raw(&context.output, link, &parsed.reference);
+        // offline, what the link kept last time stands in for a listing only its source can give
+        if let Some(listing) = remembered::key(args, &parsed)
+            .filter(|_| context.offline.enabled())
+            .and_then(|key| cache.url_record(&key))
+            .and_then(|kept| remembered::listing(&parsed, &kept, None))
+        {
+            let files = selected(args, &parsed, &listing);
+            results[index] = Some(files.map(|files| (parsed, listing, files)));
+            continue;
+        }
         // a list comes from a file anyone could have written, as data.toml does
         if index < args.links.len() {
             net.trust(parsed.reference.written_host());
@@ -481,8 +599,13 @@ async fn resolve_all(
         }
         let net = net.clone();
         let folders = crate::glob::folders_of(&wanted_patterns(args, &parsed));
+        let offline = context.offline;
         tasks.spawn(async move {
-            let listing = parsed.reference.resolve_in(&*net, folders.as_deref()).await;
+            let listing = parsed
+                .reference
+                .resolve_in(&*net, folders.as_deref())
+                .await
+                .map_err(|error| unlisted_offline(offline, error));
             (index, listing.map(|listing| (parsed, listing)))
         });
     }
@@ -501,14 +624,16 @@ async fn resolve_all(
                 format!("resolving stopped unexpectedly: {err}"),
             )
         })?;
-        match &resolved {
+        let resolved = match resolved {
             Err(error) if error.kind == Kind::Interrupted => {
                 tasks.abort_all();
-                return Err(error.clone());
+                return Err(error);
             }
-            Err(_) => {}
-            Ok((_, listing)) => engine::tell_resolved(&context.output, listing),
-        }
+            Err(error) => Err(error),
+            Ok((parsed, listing)) => {
+                told(context, args, &parsed, &listing).map(|files| (parsed, listing, files))
+            }
+        };
         results[index] = Some(resolved);
     }
     Ok(results
@@ -526,35 +651,43 @@ fn prepare(
     cache: &Cache,
     args: &Get,
     (chosen, parent): (Option<&Path>, Option<&Path>),
-    (parsed, listing): (Parsed, Listing),
+    (parsed, listing, files): Resolved,
     expected: Option<Expected>,
 ) -> Result<Wanted, Error> {
-    let files = selected(args, &parsed, &listing)?;
     if let Some(expected) = &expected {
         one_file(&files, expected, &parsed)?;
     }
     let extract = !args.no_extract;
     let (names, foreseen) = foresee(cache, &files, extract);
     // a batch's final folder can gain a suffix or a server-provided name after downloading.
-    if args.input_file.is_none() && args.links.len() == 1 {
-        check(
-            &folder_for(
-                chosen,
-                parent,
-                &listing,
-                &parsed,
-                &unwrapped(&files, &names),
-            ),
-            foreseen.as_deref(),
-        )?;
+    let lone = (args.input_file.is_none() && args.links.len() == 1).then(|| {
+        folder_for(
+            chosen,
+            parent,
+            &listing,
+            &parsed,
+            &unwrapped(&files, &names),
+        )
+    });
+    if let Some(lone) = &lone {
+        check(lone, foreseen.as_deref())?;
     }
     let jobs: Vec<Job> = files
         .iter()
         .zip(&names)
-        .map(|(remote, name)| fetch::listed_job(remote, name, extract))
+        .map(|(remote, name)| {
+            let mut job = fetch::listed_job(remote, name, extract);
+            let placed = lone
+                .as_deref()
+                .filter(|_| !job.fetch.unpack)
+                .map(|lone| folder::within(lone, name));
+            job.fetch.held = held(cache, &job, placed.as_deref());
+            job
+        })
         .collect();
     vet(cache, &files, &names, extract)?;
     Ok(Wanted {
+        key: remembered::key(args, &parsed),
         parsed,
         listing,
         files,
@@ -564,6 +697,23 @@ fn prepare(
         extract,
         expected,
     })
+}
+
+/// the bytes a download that asks whether its link changed may find unchanged: what the link
+/// served last time, while the cache holds them, or the file at `placed`, where the download
+/// would go.
+fn held(cache: &Cache, job: &Job, placed: Option<&Path>) -> Option<Sha256> {
+    if !job.fetch.revalidate {
+        return None;
+    }
+    let record = cache.url_record(job.fetch.url.as_str())?;
+    let there = || {
+        placed.is_some_and(|path| {
+            std::fs::metadata(path).is_ok_and(|found| found.is_file() && found.len() == record.size)
+                && Sha256::of_file(path).is_ok_and(|digest| digest == record.sha256)
+        })
+    };
+    (job.fetch.remembered(cache).is_some() || there()).then_some(record.sha256)
 }
 
 /// hints `--no-extract` before anything downloads when the files a link keeps are numbered tar
@@ -619,7 +769,7 @@ async fn settle(
     cache: &Cache,
     wanted: Wanted,
     fetched: Vec<Result<Fetched, Error>>,
-    elapsed: Duration,
+    started: Instant,
     taken: &mut Taken,
 ) -> Result<Done, Error> {
     let labels: Vec<String> = wanted.files.iter().map(|file| file.path.clone()).collect();
@@ -634,7 +784,7 @@ async fn settle(
     if let Some(error) = fetch::together(&labels, failed) {
         return Err(error);
     }
-    finish(context, cache, wanted, found, elapsed, taken).await
+    finish(context, cache, wanted, found, started, taken).await
 }
 
 /// checks what arrived, unpacks archives and puts every file in the link's folder, unless an
@@ -644,7 +794,7 @@ async fn finish(
     cache: &Cache,
     wanted: Wanted,
     fetched: Vec<Fetched>,
-    elapsed: Duration,
+    started: Instant,
     taken: &mut Taken,
 ) -> Result<Done, Error> {
     let Wanted {
@@ -655,6 +805,7 @@ async fn finish(
         parent,
         extract,
         expected,
+        key,
         ..
     } = wanted;
     let paths: Vec<String> = files
@@ -684,7 +835,7 @@ async fn finish(
     if chosen.is_none() {
         folder::check_generated_root(&folder)?;
     }
-    tell_fetched(context, &paths, &fetched, &files, elapsed);
+    tell_fetched(context, &paths, &fetched, &files, started);
     vouch(&folder, &paths, &fetched, expected.as_ref(), taken)?;
     let mut locked: Vec<LockedFile> = files
         .iter()
@@ -710,6 +861,9 @@ async fn finish(
     check(&folder, Some(&placed))?;
     let outcomes = put_all(context, cache, &folder, &planned.targets, chosen.is_some())?;
     unpacking::drop_archives(cache, &unpacked.archives, None);
+    if let (Some(key), [remote], [fetched]) = (&key, files.as_slice(), fetched.as_slice()) {
+        remembered::keep(cache, key, &remote.path, fetched.digest, fetched.size);
+    }
     let folder = std::path::absolute(&folder).unwrap_or(folder);
     let origins: HashMap<&str, Origin> = locked
         .iter()
@@ -911,14 +1065,15 @@ fn some_failed(links: &[String], failed: &[(usize, Error)]) -> Error {
 }
 
 /// asks before the run's downloads when they are large. nothing is placed yet, so a cancel there
-/// changed nothing.
+/// changed nothing. a download that may find its bytes unchanged asks only once its server sends
+/// them, so an unchanged rerun asks nothing.
 fn approve(context: &Context, cache: &Cache, jobs: &[Job]) -> Result<(), Error> {
     if context.offline.enabled() {
         return Ok(());
     }
     let missing: Vec<&Job> = jobs
         .iter()
-        .filter(|job| job.fetch.cached(cache).is_none())
+        .filter(|job| job.fetch.held.is_none() && job.fetch.cached(cache).is_none())
         .collect();
     crate::space::cache_holds(
         cache.root(),
@@ -1181,8 +1336,31 @@ fn wanted_patterns(args: &Get, parsed: &Parsed) -> Vec<String> {
     }
 }
 
+/// a link resolved to its listing, and the files of it this get keeps.
+type Resolved = (Parsed, Listing, Vec<Remote>);
+
+/// the files a link its source listed keeps, told on the Resolved line, which counts them among
+/// all the listing holds: one file of a repository's four reads as one of four.
+fn told(
+    context: &Context,
+    args: &Get,
+    parsed: &Parsed,
+    listing: &Listing,
+) -> Result<Vec<Remote>, Error> {
+    let files = selected(args, parsed, listing);
+    let kept = files.as_deref().unwrap_or(listing.files.as_slice());
+    engine::tell_kept(&context.output, listing, kept);
+    files
+}
+
 /// the files `--select` and `--exclude` keep, or the one file or folder a pasted link names.
 fn selected(args: &Get, parsed: &Parsed, listing: &Listing) -> Result<Vec<Remote>, Error> {
+    if let Some(file) = &parsed.file
+        && args.filter.select.is_empty()
+        && !listing.paths().any(|path| path == file)
+    {
+        return Err(missing_file(parsed, listing, file));
+    }
     let select = wanted_patterns(args, parsed);
     if select.is_empty() && args.filter.exclude.is_empty() && listing.unavailable.is_empty() {
         return Ok(listing.files.clone());
@@ -1201,6 +1379,31 @@ fn selected(args: &Get, parsed: &Parsed, listing: &Listing) -> Result<Vec<Remote
         Some(source) => engine::filter(&parsed.reference.shown(), &entry, source, listing),
         None => Ok(listing.files.clone()),
     }
+}
+
+/// the error for a pasted link to `file`, which its listing lacks. it names the file the link
+/// most likely meant: one whose name differs only in case, as hugging face's `Iris.csv` from a
+/// typed `iris.csv`, else a near typo.
+fn missing_file(parsed: &Parsed, listing: &Listing, file: &str) -> Error {
+    let error = Error::new(
+        Kind::Usage,
+        format!("{} has no file {file}", parsed.reference.shown()),
+    );
+    let folded = name::fold(file);
+    if let Some(meant) = listing.paths().find(|path| name::fold(path) == folded) {
+        return error.help(format!("its name is {meant}: write that in the link"));
+    }
+    if let Some(meant) = name::closest(file, listing.paths()) {
+        return error.help(format!("did you mean {meant}? write that in the link"));
+    }
+    let error = match name::nearest(file, listing.paths(), 1).first() {
+        Some(nearest) => error.detail(format!(
+            "{} considered, the nearest {nearest}",
+            units::count(listing.paths().count() as u64, "file was", "files were")
+        )),
+        None => error,
+    };
+    error.help("check the file's name in the link")
 }
 
 /// the names to call a folder after: a file its source wrapped in a zip by its listed name, so
@@ -1248,57 +1451,74 @@ fn folder_for(
     parent.map_or_else(|| PathBuf::from(&name), |parent| parent.join(&name))
 }
 
+/// tells what one link's downloads brought, as [`fetched_step`] words it, with each file's full
+/// hash for `-v`.
 fn tell_fetched(
     context: &Context,
     paths: &[String],
     fetched: &[Fetched],
     files: &[Remote],
-    elapsed: Duration,
+    started: Instant,
 ) {
-    let output = &context.output;
+    let (verb, text) = fetched_step(paths, fetched, files, started);
+    context.output.step(verb, &text);
+    if let [fetched] = fetched {
+        context.output.detail(&format!("sha256 {}", fetched.digest));
+    }
+}
+
+/// the step that tells what one link's downloads brought: downloaded, checked unchanged or found
+/// in the cache, with the time since `started` their bytes took to arrive. the time a slow disk
+/// takes to keep them comes after, so it does not count against the link.
+fn fetched_step(
+    paths: &[String],
+    fetched: &[Fetched],
+    files: &[Remote],
+    started: Instant,
+) -> (&'static str, String) {
+    let took = Fetched::transfer(fetched, started);
     if let ([path], [fetched], [remote]) = (paths, fetched, files) {
-        match fetched.origin {
-            Origin::Network => {
-                let text = format!(
+        return match fetched.origin {
+            Origin::Network => (
+                "Downloaded",
+                format!(
                     "{path} · {}",
-                    units::downloaded([(fetched.size, fetched.moved)], elapsed)
-                );
-                output.step("Downloaded", &text);
-            }
-            Origin::NotModified => output.step(
-                "Checked",
-                &format!("{path} · unchanged on {}", net::host(&remote.url)),
+                    units::downloaded([(fetched.size, fetched.moved)], took)
+                ),
             ),
-            Origin::Cache => output.step("Found", &format!("{path} in the cache")),
-        }
-        output.detail(&format!("sha256 {}", fetched.digest));
-        return;
+            Origin::NotModified => (
+                "Checked",
+                format!("{path} · unchanged on {}", net::host(&remote.url)),
+            ),
+            Origin::Cache => ("Found", format!("{path} in the cache")),
+        };
     }
     let downloaded: Vec<&Fetched> = fetched
         .iter()
         .filter(|fetched| fetched.origin == Origin::Network)
         .collect();
     if downloaded.is_empty() {
-        output.step(
+        return (
             "Found",
-            &format!(
+            format!(
                 "{} · in the cache or unchanged",
                 units::count(fetched.len() as u64, "file", "files")
             ),
         );
-        return;
     }
-    let text = format!(
-        "{} · {}",
-        units::count(downloaded.len() as u64, "file", "files"),
-        units::downloaded(
-            downloaded
-                .iter()
-                .map(|fetched| (fetched.size, fetched.moved)),
-            elapsed
-        )
-    );
-    output.step("Downloaded", &text);
+    (
+        "Downloaded",
+        format!(
+            "{} · {}",
+            units::count(downloaded.len() as u64, "file", "files"),
+            units::downloaded(
+                downloaded
+                    .iter()
+                    .map(|fetched| (fetched.size, fetched.moved)),
+                took
+            )
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -1355,6 +1575,37 @@ mod tests {
             "https://***@example.org/a.csv?token=***&v=1"
         );
         assert_eq!(shown("zenodo:1"), "zenodo:1");
+    }
+
+    /// a download is told by when its last byte arrived, so the time a slow disk takes to keep
+    /// the file, as `-o` waits for, does not count against the link.
+    #[test]
+    fn a_download_is_told_by_when_its_last_byte_arrived() {
+        let started = Instant::now();
+        let fetched = Fetched {
+            digest: crate::digest::sha256(b"iris"),
+            size: 3072,
+            moved: 3072,
+            name: None,
+            origin: Origin::Network,
+            version: None,
+            arrived: Some(started + std::time::Duration::from_secs(3)),
+        };
+        let remote = Remote {
+            path: "iris.csv".to_owned(),
+            size: None,
+            sha256: None,
+            md5: None,
+            url: url::Url::parse("https://example.org/iris.csv").unwrap(),
+            named_by_server: false,
+        };
+        assert_eq!(
+            fetched_step(&["iris.csv".to_owned()], &[fetched], &[remote], started),
+            (
+                "Downloaded",
+                "iris.csv · 3.0 KiB in 3.0 s · 1.0 KiB/s".to_owned()
+            )
+        );
     }
 
     /// links that a stop kept from their folders end the run as that stop, which says first that
@@ -1441,6 +1692,107 @@ mod tests {
             approve(&context, &cache, &jobs).unwrap_err().kind,
             Kind::Unconfirmed
         );
+    }
+
+    /// a large file whose bytes may turn out unchanged is asked about only once its server sends
+    /// it, so a rerun answered 304 asks nothing.
+    #[test]
+    fn get_approval_leaves_a_file_that_may_be_unchanged_to_its_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("cache")).unwrap();
+        let remote = Remote {
+            path: "large.bin".to_owned(),
+            size: Some(crate::settings::ASK_ABOVE + 1),
+            sha256: None,
+            md5: None,
+            url: url::Url::parse("https://example.org/large.bin").unwrap(),
+            named_by_server: false,
+        };
+        let mut jobs = vec![fetch::listed_job(&remote, &remote.path, false)];
+        let context = approval_context();
+        assert_eq!(
+            approve(&context, &cache, &jobs).unwrap_err().kind,
+            Kind::Unconfirmed
+        );
+        jobs[0].fetch.held = Some(crate::digest::sha256(b"the bytes fetched before"));
+        approve(&context, &cache, &jobs).unwrap();
+    }
+
+    /// a link to a file the listing lacks names the file it most likely meant, such as hugging
+    /// face's `Iris.csv` for a typed `iris.csv`, rather than a pattern nobody typed.
+    #[test]
+    fn a_link_to_a_missing_file_names_the_one_meant() {
+        let listing = |paths: &[&str]| Listing {
+            resolved: Reference::parse("hf:datasets/scikit-learn/iris@main")
+                .unwrap()
+                .reference,
+            title: None,
+            license: None,
+            doi: None,
+            access: crate::source::Access::Unknown,
+            files: paths
+                .iter()
+                .map(|path| Remote {
+                    path: (*path).to_owned(),
+                    size: Some(1),
+                    sha256: None,
+                    md5: None,
+                    url: url::Url::parse(&format!("https://example.org/{path}")).unwrap(),
+                    named_by_server: false,
+                })
+                .collect(),
+            unavailable: Vec::new(),
+            warnings: Vec::new(),
+            within: Vec::new(),
+        };
+        let args = Get {
+            links: Vec::new(),
+            output: None,
+            force: false,
+            dir: None,
+            input_file: None,
+            sha256: None,
+            filter: Filter {
+                select: Vec::new(),
+                exclude: Vec::new(),
+            },
+            no_extract: false,
+        };
+        let pasted = |file: &str| {
+            Reference::parse(&format!(
+                "https://huggingface.co/datasets/scikit-learn/iris/resolve/main/{file}"
+            ))
+            .unwrap()
+        };
+        let files = [".gitattributes", "Iris.csv", "README.md", "database.sqlite"];
+        for (typed, details, help) in [
+            (
+                "iris.csv",
+                &[][..],
+                "its name is Iris.csv: write that in the link",
+            ),
+            (
+                "Iris.cvs",
+                &[],
+                "did you mean Iris.csv? write that in the link",
+            ),
+            (
+                "flowers.csv",
+                &["4 files were considered, the nearest Iris.csv"],
+                "check the file's name in the link",
+            ),
+        ] {
+            let error = selected(&args, &pasted(typed), &listing(&files)).unwrap_err();
+            assert_eq!(error.kind, Kind::Usage);
+            assert_eq!(
+                error.message,
+                format!("hf:datasets/scikit-learn/iris@main has no file {typed}")
+            );
+            assert_eq!(error.details, details, "{typed}");
+            assert_eq!(error.help.as_deref(), Some(help), "{typed}");
+        }
+        let kept = selected(&args, &pasted("Iris.csv"), &listing(&files)).unwrap();
+        assert_eq!(kept.len(), 1);
     }
 
     #[test]

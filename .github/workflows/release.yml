@@ -238,6 +238,8 @@ jobs:
           esac
           root=.release/deb
           install -Dm755 "target/${{ matrix.target }}/release/fetchloom" "$root/usr/bin/fetchloom"
+          # fl is a short name for fetchloom, a link so that it follows every upgrade
+          ln -s fetchloom "$root/usr/bin/fl"
           install -Dm644 LICENSE "$root/usr/share/doc/fetchloom/copyright"
           install -Dm644 NOTICE "$root/usr/share/doc/fetchloom/NOTICE"
           mkdir -p "$root/DEBIAN"
@@ -256,11 +258,26 @@ jobs:
           EOF
           deb="dist/fetchloom_${VERSION}_$arch.deb"
           dpkg-deb --build --root-owner-group "$root" "$deb"
+          contents=$(dpkg-deb --contents "$deb")
+          echo "$contents"
+          case "$contents" in
+            *' ./usr/bin/fl -> fetchloom'*) ;;
+            *) echo "::error::the debian package lacks /usr/bin/fl as a link to fetchloom"; exit 1 ;;
+          esac
           sudo dpkg -i "$deb"
           said=$(/usr/bin/fetchloom --version)
+          short=$(/usr/bin/fl --version)
           sudo dpkg -r fetchloom
           if [ "$said" != "fetchloom $VERSION" ]; then
             echo "::error::the debian package's fetchloom --version printed $said"
+            exit 1
+          fi
+          if [ "$short" != "fetchloom $VERSION" ]; then
+            echo "::error::the debian package's fl --version printed $short"
+            exit 1
+          fi
+          if [ -e /usr/bin/fl ] || [ -L /usr/bin/fl ]; then
+            echo "::error::removing the debian package left /usr/bin/fl behind"
             exit 1
           fi
       - name: build the wheel
@@ -281,16 +298,26 @@ jobs:
           # reuses the binary built and checked above
           .release/maturin/${{ matrix.scripts }}/maturin build --release --locked \
             --target ${{ matrix.target }} --out dist ${{ matrix.wheel-tags }}
+          # maturin refuses console scripts beside an executable, so fl joins the built wheel here
+          .release/maturin/${{ matrix.scripts }}/python python/wheel_scripts.py dist/*.whl
       - name: check the wheel
         run: |
           "${{ matrix.python }}" -m venv .release/check
           check=.release/check/${{ matrix.scripts }}
           "$check/python" -m pip install --quiet --disable-pip-version-check --no-index dist/*.whl
-          name=fetchloom
-          said=$("$check/$name" --version)
-          echo "wheel $name --version: $said"
+          # fl and python -m fetchloom run the executable the wheel installs beside them
+          for name in fetchloom fl; do
+            said=$("$check/$name" --version)
+            echo "wheel $name --version: $said"
+            if [ "$said" != "fetchloom $VERSION" ]; then
+              echo "::error::the wheel's $name --version printed $said"
+              exit 1
+            fi
+          done
+          said=$("$check/python" -m fetchloom --version)
+          echo "wheel python -m fetchloom --version: $said"
           if [ "$said" != "fetchloom $VERSION" ]; then
-            echo "::error::the wheel's $name --version printed $said"
+            echo "::error::the wheel's python -m fetchloom --version printed $said"
             exit 1
           fi
           mkdir -p .release/empty
