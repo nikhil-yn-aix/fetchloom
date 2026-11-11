@@ -26,6 +26,8 @@ use std::path::PathBuf;
 use tracing::Instrument as _;
 use url::Url;
 
+pub(crate) use bucket::{Bucket, Keyed, Signing, unversioned, with_version};
+
 use crate::digest::{Md5, Sha256};
 use crate::error::{Error, Kind};
 use crate::name;
@@ -267,8 +269,15 @@ impl Reference {
         match self {
             Reference::Url(url) => url.host_str().map(str::to_owned),
             Reference::Dataverse(dataset) => Some(dataset.host_name().to_owned()),
+            Reference::Bucket(prefix) => prefix.written_host(),
             _ => None,
         }
+    }
+
+    /// whether the links of this dataset's files may pin the object version their bytes were,
+    /// as S3's may.
+    pub(crate) fn keeps_versions(&self) -> bool {
+        matches!(self, Reference::Bucket(prefix) if prefix.keeps_versions())
     }
 
     /// the reference as messages and logs show it, a secret in a link masked.
@@ -1066,6 +1075,7 @@ mod tests {
                 url: url.clone(),
                 next: None,
                 region: None,
+                keyed: None,
                 body: b"not json".to_vec(),
             };
             let error = json::<serde_json::Value>(&reference, &response).unwrap_err();

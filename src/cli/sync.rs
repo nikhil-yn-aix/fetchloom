@@ -124,6 +124,9 @@ impl<'a> Loop<'a> {
         force: bool,
         survey: Survey,
     ) -> Result<Placing<'p>, Error> {
+        for (said, help) in plan::file_shaped_paths(manifest, &plan) {
+            self.context.output.warn_with(&said, &help);
+        }
         let mut placing = Placing::from_plan(self.project, manifest, plan, force, survey)?;
         self.ask_room(&placing)?;
         let unknown = placing.unknown();
@@ -182,6 +185,14 @@ impl<'a> Loop<'a> {
                 slots.push((index, file));
                 jobs.push(job);
             }
+        }
+        if !jobs.is_empty() {
+            // a clash the listings already show stops the run before it downloads anything
+            let foreseen: Vec<Locked> = drafts
+                .iter()
+                .map(|draft| draft.foreseen(&self.cache))
+                .collect();
+            plan::foresee(manifest, kept.iter().chain(&foreseen), &self.cache)?;
         }
         let fetched = self.download(jobs).await?;
         for ((draft, file), fetched) in slots.into_iter().zip(fetched) {
@@ -1421,7 +1432,15 @@ mod tests {
         });
         assert!(!in_cache(&cache, &md5_only));
         cache
-            .save_stated_md5(&md5, url.as_str(), &stored.digest, 4)
+            .save_stated_md5(
+                &md5,
+                url.as_str(),
+                &crate::cache::Stated {
+                    digest: stored.digest,
+                    size: 4,
+                    version: None,
+                },
+            )
             .unwrap();
         assert!(in_cache(&cache, &md5_only));
         assert!(!in_cache_where(&cache, &md5_only, |digest| *digest != stored.digest));
