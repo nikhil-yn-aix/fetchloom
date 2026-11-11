@@ -41,6 +41,9 @@ struct Moved {
     at: AtomicU64,
     /// set once for every bar of the run, at the first ctrl-c.
     stopping: Arc<AtomicBool>,
+    /// bytes an earlier run or attempt kept, which count toward how far the bar got but never
+    /// toward its speed or time left: indicatif counts only the rest.
+    kept: AtomicU64,
 }
 
 impl Moved {
@@ -49,7 +52,17 @@ impl Moved {
             born: Instant::now(),
             at: AtomicU64::new(0),
             stopping,
+            kept: AtomicU64::new(0),
         }
+    }
+
+    /// how far the bar got and what it fills to, from indicatif's count of the bytes moved.
+    fn shown(&self, moved: u64, length: Option<u64>) -> (u64, Option<u64>) {
+        let kept = self.kept.load(Ordering::Relaxed);
+        (
+            moved.saturating_add(kept),
+            length.map(|length| length.saturating_add(kept)),
+        )
     }
 
     fn now(&self) {
@@ -108,14 +121,28 @@ impl Bar {
         }
     }
 
+    /// a transfer of `total` bytes that goes on from `resumed`, which it does not rate.
     pub(crate) fn start(&self, total: Option<u64>, resumed: u64) {
         if let Some(bar) = &self.drawn {
+            self.moved.kept.store(resumed, Ordering::Relaxed);
             if let Some(total) = total {
-                bar.set_length(total);
+                bar.set_length(total.saturating_sub(resumed));
             }
-            bar.set_position(resumed);
+            // back to 0, which indicatif reads as a fresh start of its estimate
+            bar.set_position(0);
             bar.reset_eta();
             self.moved.now();
+        }
+    }
+
+    /// `bytes` that count toward how far the bar got but were not moved now, as the part an
+    /// earlier run kept of one file among several.
+    pub(crate) fn kept(&self, bytes: u64) {
+        if let Some(bar) = &self.drawn {
+            self.moved.kept.fetch_add(bytes, Ordering::Relaxed);
+            if let Some(length) = bar.length() {
+                bar.set_length(length.saturating_sub(bytes));
+            }
         }
     }
 
@@ -126,10 +153,23 @@ impl Bar {
         }
     }
 
+    /// the text beside the bar's verb, for tests.
+    #[cfg(test)]
+    pub(crate) fn told(&self) -> Option<String> {
+        self.drawn.as_ref().map(ProgressBar::message)
+    }
+
+    /// what the bar fills to as it draws it, none while it has no length, for tests.
+    #[cfg(test)]
+    pub(crate) fn total(&self) -> Option<u64> {
+        let drawn = self.drawn.as_ref()?;
+        self.moved.shown(drawn.position(), drawn.length()).1
+    }
+
     /// what the bar fills to, as a size learned during the downloads changes it.
     pub(crate) fn length(&self, total: u64) {
         if let Some(bar) = &self.drawn {
-            bar.set_length(total);
+            bar.set_length(total.saturating_sub(self.moved.kept.load(Ordering::Relaxed)));
         }
     }
 }
@@ -157,19 +197,17 @@ fn style(
         .with_key(
             "line",
             move |state: &ProgressState, out: &mut dyn fmt::Write| {
+                let (done, total) = moved.shown(state.pos(), state.len());
                 let bar = if matches!(verb, "Downloading" | "Unpacking" | "Checking") {
-                    state.len().map_or_else(
-                        || meter(0, 1, color),
-                        |total| meter(state.pos(), total, color),
-                    )
+                    total.map_or_else(|| meter(0, 1, color), |total| meter(done, total, color))
                 } else {
                     String::new()
                 };
                 // unpacking and checking read local files, whose pauses mean nothing
                 let quiet = (verb == "Downloading").then(|| moved.quiet());
                 let amount = measure(
-                    state.pos(),
-                    state.len(),
+                    done,
+                    total,
                     state.per_sec(),
                     state.elapsed(),
                     state.eta(),
@@ -199,29 +237,49 @@ fn meter(done: u64, total: u64, color: bool) -> String {
     )
 }
 
-/// counters and bar space give way before the name, including the verb when only the name fits.
+/// the fewest columns a name keeps beside its counters before the counters give way.
+const NAME_LEAST: usize = 16;
+
+/// facts before decoration: as the terminal narrows, the bar gives way first, then the verb, then
+/// the name shortens in the middle down to [`NAME_LEAST`] columns, and only then do the counters
+/// drop from the end. a name with no room for any counter is shortened to fit alone.
 fn render(name: &str, verb: &str, bar: &str, amount: &str, width: usize, color: bool) -> String {
     let dim = super::paint(color, anstyle::Style::new().dimmed());
-    let line = |bar: &str, amount: &str| {
+    let line = |parts: &[&str], amount: &str| {
         let amount = if amount.is_empty() {
             String::new()
         } else {
             format!("{dim}{amount}{dim:#}")
         };
-        [verb, name, bar, &amount]
-            .into_iter()
+        parts
+            .iter()
+            .copied()
+            .chain([amount.as_str()])
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
             .join(" ")
     };
+    let fits = |shown: &str| console::measure_text_width(shown) <= width;
+    for shown in [
+        line(&[verb, name, bar], amount),
+        line(&[verb, name], amount),
+    ] {
+        if fits(&shown) {
+            return shown;
+        }
+    }
     let mut kept = std::borrow::Cow::Borrowed(amount);
     loop {
-        let shown = line(bar, &kept);
-        if console::measure_text_width(&shown) <= width {
+        let shown = line(&[name], &kept);
+        if fits(&shown) {
             return shown;
         }
         if kept.is_empty() {
             break;
+        }
+        let room = width.saturating_sub(console::measure_text_width(&kept) + 1);
+        if room >= NAME_LEAST {
+            return line(&[&middle(name, room)], &kept);
         }
         let shorter = match kept.rsplit_once(" · ") {
             Some((head, _)) => head.to_owned(),
@@ -234,10 +292,6 @@ fn render(name: &str, verb: &str, bar: &str, amount: &str, width: usize, color: 
                 }),
         };
         kept = shorter.into();
-    }
-    let shown = line("", "");
-    if console::measure_text_width(&shown) <= width {
-        return shown;
     }
     middle(name, width)
 }
@@ -537,6 +591,38 @@ mod tests {
         (heard, reported, say)
     }
 
+    /// a download that goes on from 900 bytes an earlier run kept, then moves 100, rates and
+    /// times only those 100: the estimate behind its speed and time left counts this run's bytes.
+    #[test]
+    fn a_resumed_bar_rates_only_the_bytes_this_run_moved() {
+        let bars = MultiProgress::with_draw_target(indicatif::ProgressDrawTarget::hidden());
+        let bar = Bar::add(
+            &bars,
+            "Downloading",
+            "big.bin".to_owned(),
+            (false, false),
+            Arc::default(),
+        );
+        bar.start(Some(1000), 900);
+        bar.advance(100);
+        let counted = bar
+            .drawn
+            .as_ref()
+            .map(|drawn| (drawn.position(), drawn.length()));
+        assert_eq!(counted, Some((100, Some(100))));
+        assert_eq!(bar.moved.shown(100, Some(100)), (1000, Some(1000)));
+        bar.start(Some(1000), 0);
+        let restarted = bar
+            .drawn
+            .as_ref()
+            .map(|drawn| (drawn.position(), drawn.length()));
+        assert_eq!(
+            restarted,
+            Some((0, Some(1000))),
+            "a fresh start keeps nothing"
+        );
+    }
+
     #[test]
     fn bars_show_zero_partial_full_and_clamped_fractions() {
         for (done, total, expected) in [
@@ -620,13 +706,33 @@ mod tests {
             );
         }
         assert_eq!(
-            render("iris.csv", "Downloading", "", amount, 28, false),
-            "Downloading iris.csv 1.0 MiB"
+            render("iris.csv", "Downloading", "", amount, 16, false),
+            "iris.csv 1.0 MiB"
         );
         assert_eq!(
-            render("iris.csv", "Downloading", "", "512 KiB/4.0 MiB", 28, false),
-            "Downloading iris.csv 512 KiB"
+            render("iris.csv", "Downloading", "", "512 KiB/4.0 MiB", 16, false),
+            "iris.csv 512 KiB"
         );
+    }
+
+    /// a narrow terminal drops decoration before facts: the bar first, then the verb, then the
+    /// name shortens in the middle, while the size, the speed and the time left keep their room.
+    #[test]
+    fn narrow_progress_drops_decoration_before_facts() {
+        let name = "train-00000-of-00004.parquet";
+        let bar = "#####---------------";
+        let amount = "113.9/190.7 MiB · 47.7 MiB/s · 2 s left";
+        let at = |width| render(name, "Downloading", bar, amount, width, false);
+        assert_eq!(at(101), format!("Downloading {name} {bar} {amount}"));
+        assert_eq!(at(80), format!("Downloading {name} {amount}"));
+        assert_eq!(at(68), format!("{name} {amount}"));
+        let narrow = at(60);
+        assert!(narrow.ends_with(&format!(" {amount}")), "{narrow}");
+        assert!(
+            narrow.starts_with("train-") && narrow.contains('~'),
+            "{narrow}"
+        );
+        assert_eq!(console::measure_text_width(&narrow), 60, "{narrow}");
     }
 
     #[test]
@@ -672,8 +778,12 @@ mod tests {
                         "{width}: {line}"
                     );
                     assert!(!line.contains('\n'), "{width}: {line}");
-                    if width >= console::measure_text_width(name) {
+                    let beside =
+                        console::measure_text_width(name) + 1 + console::measure_text_width(amount);
+                    if width >= beside {
                         assert!(line.contains(name), "{width}: {line}");
+                    } else if width > 0 {
+                        assert!(line.contains(name) || line.contains('~'), "{width}: {line}");
                     }
                 }
             }

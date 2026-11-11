@@ -21,6 +21,7 @@ use crate::plan::{self, Plan, Target};
 use crate::project::lock::archives::{self, Archive, Pinned};
 use crate::project::lock::{self, Lock, Locked, LockedFile};
 use crate::project::manifest::{self, Manifest};
+use crate::recipe;
 use crate::units;
 
 /// what `drop` did, or with `--dry-run` would do, as `--json` prints it.
@@ -74,6 +75,36 @@ struct Edit<'a> {
     left: Vec<Left>,
 }
 
+/// how much work planning did, a step for each planned file it took and each listed path it
+/// compared with a pattern, and where it looks for a stop: every [`CHUNK`] steps, and between
+/// its parts.
+struct Pace<'p> {
+    steps: usize,
+    poll: &'p dyn Fn() -> Result<(), Error>,
+}
+
+/// the steps planning takes between two looks for a stop, a few milliseconds of work.
+const CHUNK: usize = 4096;
+
+impl<'p> Pace<'p> {
+    fn new(poll: &'p dyn Fn() -> Result<(), Error>) -> Pace<'p> {
+        Pace { steps: 0, poll }
+    }
+
+    fn step(&mut self) -> Result<(), Error> {
+        self.steps += 1;
+        if self.steps.is_multiple_of(CHUNK) {
+            (self.poll)()
+        } else {
+            Ok(())
+        }
+    }
+
+    fn look(&self) -> Result<(), Error> {
+        (self.poll)()
+    }
+}
+
 pub(super) async fn run(context: &Context, args: Drop) -> Result<Report, Error> {
     let project = find(&context.output)?;
     let dry_run = args.dry.dry_run;
@@ -96,18 +127,32 @@ pub(super) async fn run(context: &Context, args: Drop) -> Result<Report, Error> 
         .iter()
         .map(|path| in_data_folder(&project.root, &here, &manifest.data_dir, path))
         .collect::<Result<Vec<_>, _>>()?;
+    let poll = || unchanged_by_a_stop(&context.stop);
+    let mut pace = Pace::new(&poll);
+    let progress = context.output.wait("Planning", planning(&paths));
+    pace.look()?;
     // a dataset with `place = false` is planned where its files would land, so they drop too
     let planned = plan::inputs(&manifest, &lock, &cache)?;
-    let asked = asked(&manifest, &lock, &cache, &planned, &paths)?;
-    let edits = edits(&manifest, &lock, &cache, &asked)?;
-    refuse_what_breaks(&manifest, &lock, &planned, &cache, &edits)?;
-    let (updated, new_lock) = written(&text, &lock, &edits)?;
+    let asked = asked(
+        &manifest,
+        &lock,
+        &cache,
+        &planned,
+        &paths,
+        &args.paths,
+        &pace,
+    )?;
+    let edits = edits(&manifest, &lock, &cache, &asked, &mut pace)?;
+    refuse_what_breaks(&manifest, &lock, &planned, &cache, &edits, &pace)?;
+    let (updated, new_lock) = written(&text, &manifest, &lock, &edits, &pace)?;
     let new_manifest = Manifest::parse(&updated)?;
     let lock_changed = edits.values().any(|edit| !edit.leaving.is_empty());
     let mut dropped: Vec<Left> = edits.values().flat_map(|edit| edit.left.clone()).collect();
     dropped.sort_by(|a, b| a.path.cmp(&b.path));
     let scope = Scope::Only(edits.keys().map(|name| (*name).to_owned()).collect());
+    pace.look()?;
     let survey = Survey::read(&project, &new_manifest.data_dir, context.threads);
+    pace.look()?;
     let placing = place::Placing::new(
         &project,
         &new_manifest,
@@ -117,8 +162,7 @@ pub(super) async fn run(context: &Context, args: Drop) -> Result<Report, Error> 
         &scope,
         survey,
     )?;
-    let verb = if dry_run { "Would exclude" } else { "Excluded" };
-    tell(&context.output, &edits, verb);
+    pace.look()?;
     let report = |placement, changes| Report {
         project: project.root.clone(),
         dropped: dropped.clone(),
@@ -129,20 +173,25 @@ pub(super) async fn run(context: &Context, args: Drop) -> Result<Report, Error> 
     };
     if dry_run {
         let preview = placing.preview_removal();
+        pace.look()?;
+        context.stop.finish();
+        drop(progress);
+        tell(&context.output, &edits, "Would exclude");
         place::tell_preview(&context.output, &new_manifest, &scope, &preview);
         dry_run_done(&context.output, None);
         return Ok(report(preview.placement, Some(preview.changes)));
     }
-    // a stop asked while the data folder was read leaves the project as it was; once the files
-    // change, the drop runs to its end
-    context.stop.check()?;
+    // the last look for a stop: once the files change, the drop runs to its end
+    pace.look()?;
     context.stop.finish();
-    project.write(manifest::FILE, updated.as_bytes())?;
-    if lock_changed {
-        context.wrote_lists(&project.root, project.write_lists(&new_lock)?);
-        project.write(lock::FILE, new_lock.render().as_bytes())?;
-        project.sweep_lists(&new_lock);
-    }
+    drop(progress);
+    write(
+        context,
+        &project,
+        &updated,
+        lock_changed.then_some(&new_lock),
+    )?;
+    tell(&context.output, &edits, "Excluded");
     let placement = placing.remove_only(&context.output).map_err(|error| {
         let written = if lock_changed {
             "data.toml and data.lock were"
@@ -151,15 +200,95 @@ pub(super) async fn run(context: &Context, args: Drop) -> Result<Report, Error> 
         };
         error.detail(format!("{written} updated; after fixing the error, `fetchloom sync` removes the files they leave out"))
     })?;
-    let changed = if lock_changed {
-        committed(&project)
-    } else {
-        "data.toml"
-    };
-    context.output.next(&format!(
-        "commit {changed}; other clones drop them at their next `fetchloom sync`"
-    ));
+    tell_next(context, &project, &new_manifest, &edits, lock_changed);
     Ok(report(placement, None))
+}
+
+/// a stop asked while drop plans, which writes nothing, so the stop says that nothing changed.
+fn unchanged_by_a_stop(stop: &crate::stop::Stop) -> Result<(), Error> {
+    stop.check().map_err(|mut error| {
+        error.message = format!("{}, so nothing changed", error.message);
+        error
+    })
+}
+
+/// writes `updated` as data.toml, then `lock`, when the drop changed it, with its lists.
+fn write(
+    context: &Context,
+    project: &crate::project::Project,
+    updated: &str,
+    lock: Option<&Lock>,
+) -> Result<(), Error> {
+    project.write(manifest::FILE, updated.as_bytes())?;
+    if let Some(lock) = lock {
+        context.wrote_lists(&project.root, project.write_lists(lock)?);
+        project.write(lock::FILE, lock.render().as_bytes())?;
+        project.sweep_lists(lock);
+    }
+    Ok(())
+}
+
+/// the closing `next:` line of a drop that changed the datasets of `edits`: the build of the
+/// recipes made from them, which data.lock pins as made from the files before, or the commit.
+fn tell_next(
+    context: &Context,
+    project: &crate::project::Project,
+    manifest: &Manifest,
+    edits: &BTreeMap<&str, Edit>,
+    lock_changed: bool,
+) {
+    let datasets: Vec<&str> = edits.keys().copied().collect();
+    context
+        .output
+        .next(&match built_again(manifest, &datasets).as_slice() {
+            [] => {
+                let changed = if lock_changed {
+                    committed(project)
+                } else {
+                    "data.toml"
+                };
+                format!("commit {changed}; other clones drop them at their next `fetchloom sync`")
+            }
+            recipes => format!(
+                "run `fetchloom build {}`, then commit data.toml, data.lock and data.lock.d",
+                recipes.join(" ")
+            ),
+        });
+}
+
+/// the recipes to build once `changed` datasets hold other files: each made from one of them,
+/// directly or not, apart from those another of these is made from, which its build makes too.
+fn built_again<'m>(manifest: &'m Manifest, changed: &[&str]) -> Vec<&'m str> {
+    let made_from: BTreeMap<&str, Vec<&str>> = manifest
+        .datasets
+        .iter()
+        .filter(|(name, entry)| entry.recipe().is_some() && !changed.contains(&name.as_str()))
+        .map(|(name, _)| {
+            let needs = recipe::closure(&manifest.datasets, &[name.as_str()]);
+            (name.as_str(), needs)
+        })
+        .filter(|(_, needs)| needs.iter().any(|need| changed.contains(need)))
+        .collect();
+    made_from
+        .keys()
+        .copied()
+        .filter(|name| {
+            !made_from
+                .iter()
+                .any(|(other, needs)| other != name && needs.contains(name))
+        })
+        .collect()
+}
+
+/// what the line that shows planning at work names: the path asked for, or how many.
+fn planning(paths: &[String]) -> String {
+    match paths {
+        [one] => format!("the drop of {one}"),
+        many => format!(
+            "the drop of {}",
+            units::count(many.len() as u64, "path", "paths")
+        ),
+    }
 }
 
 /// `arg`, a path relative to `here` that may name a file already deleted, as a path in the
@@ -217,6 +346,8 @@ fn asked<'p, 'a>(
     cache: &Cache,
     planned: &'p Plan<'a>,
     paths: &[String],
+    typed: &[PathBuf],
+    pace: &Pace,
 ) -> Result<Vec<Asked<'p, 'a>>, Error> {
     let mut sorted: Vec<(String, &'p Target<'a>)> = planned
         .targets
@@ -225,10 +356,13 @@ fn asked<'p, 'a>(
         .collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     let mut asked = Vec::with_capacity(paths.len());
-    for path in paths {
+    for (path, typed) in paths.iter().zip(typed) {
+        pace.look()?;
         let found = named(&sorted, path);
         if found.targets.is_empty() {
-            return Err(unplanned(manifest, lock, cache, planned, path));
+            return Err(unplanned(
+                manifest, lock, cache, planned, &sorted, path, typed,
+            ));
         }
         if let Some(made) = found.targets.iter().find(|target| {
             manifest
@@ -278,8 +412,19 @@ fn made_by_recipe(path: &str, dataset: &str) -> Error {
     .help("choose its files inside the recipe's step instead")
 }
 
-/// why `path`, in the data folder, names no planned file.
-fn unplanned(manifest: &Manifest, lock: &Lock, cache: &Cache, planned: &Plan, path: &str) -> Error {
+/// why `path`, in the data folder and `typed` as given, names no planned file of `sorted`, the
+/// planned files by their folded paths: a file a recipe makes, one an archive this machine never
+/// unpacked may hold, one a pattern leaves out already, a pattern, which drop does not take, or
+/// a path one name off the one meant.
+fn unplanned(
+    manifest: &Manifest,
+    lock: &Lock,
+    cache: &Cache,
+    planned: &Plan,
+    sorted: &[(String, &Target)],
+    path: &str,
+    typed: &Path,
+) -> Error {
     let within = |dataset: &str| {
         let folder = name::fold(&plan::folder(manifest, dataset));
         let path = name::fold(path);
@@ -318,8 +463,157 @@ fn unplanned(manifest: &Manifest, lock: &Lock, cache: &Cache, planned: &Plan, pa
         Some((last, [])) => (*last).to_owned(),
         Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
     };
-    Error::new(Kind::Usage, format!("{path} names no file of {owners}")).help(
+    let error = Error::new(Kind::Usage, format!("{path} names no file of {owners}"));
+    if let Some(wild) = path.chars().find(|c| matches!(c, '*' | '?' | '[')) {
+        return error
+            .detail(format!(
+                "drop takes paths, not patterns, so {wild} is part of the name it looks for"
+            ))
+            .help(exclude_help(manifest, lock, cache, sorted, path));
+    }
+    if let Some(meant) = near(sorted, path) {
+        // a path in the project is a command only from the project's folder
+        let help = match (typed.to_str(), retyped(typed, path, &meant)) {
+            (Some(typed), Some(retyped)) => format!(
+                "did you mean `{}`?",
+                super::meant(
+                    &[typed],
+                    &[&retyped],
+                    format!("fetchloom drop {}", super::shell_word(&retyped)),
+                )
+            ),
+            _ => format!("did you mean {meant}?"),
+        };
+        return error.help(help);
+    }
+    error.help(
         "check the path; a file of your own needs no drop: delete it yourself if you do not need it",
+    )
+}
+
+/// the planned file or folder `path` likely meant: `path` with one name changed to the closest
+/// name planned there, below the deepest folder of `path` that holds planned files, among
+/// `sorted`, the planned files by their folded paths, as planning spells it.
+fn near(sorted: &[(String, &Target)], path: &str) -> Option<String> {
+    let key = name::fold(path);
+    let names: Vec<&str> = key.split('/').collect();
+    let under = |folder: &str| {
+        let below = format!("{folder}/");
+        let start = sorted.partition_point(|(key, _)| *key < below);
+        sorted[start..]
+            .iter()
+            .take_while(move |(key, _)| key.starts_with(&below))
+    };
+    let depth = (1..names.len())
+        .rev()
+        .find(|depth| under(&names[..*depth].join("/")).next().is_some())?;
+    let folder = names[..depth].join("/");
+    let mut there: Vec<&str> = under(&folder)
+        .filter_map(|(key, _)| key[folder.len() + 1..].split('/').next())
+        .collect();
+    there.dedup();
+    let mut meant = names.clone();
+    meant[depth] = name::closest(names[depth], there)?;
+    let found = named(sorted, &meant.join("/"));
+    let target = found.targets.first()?;
+    Some(
+        target
+            .path
+            .split('/')
+            .take(names.len())
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
+}
+
+/// `typed`, given for `path` in the project, with the names from the first that `meant` changes
+/// written as `meant` has them, so the suggestion keeps the folder it was typed from. none when
+/// those names are not at the end of `typed` as they are in `path`, as after a `..`.
+fn retyped(typed: &Path, path: &str, meant: &str) -> Option<String> {
+    let typed = typed.to_str()?;
+    let names: Vec<&str> = path.split('/').collect();
+    let changed: Vec<&str> = meant.split('/').collect();
+    let first = names
+        .iter()
+        .zip(&changed)
+        .position(|(name, change)| name != change)?;
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    let mut start = typed.trim_end_matches(separators).len();
+    for (at, name) in names.iter().enumerate().skip(first).rev() {
+        let rest = typed[..start].strip_suffix(name)?;
+        if !(rest.is_empty() || rest.ends_with(separators)) {
+            return None;
+        }
+        start = rest.len();
+        if at > first {
+            start = typed[..start].strip_suffix(separators)?.len();
+        }
+    }
+    Some(format!("{}{}", &typed[..start], changed[first..].join("/")))
+}
+
+/// the help for `path`, a pattern given where drop takes a path: the pattern that leaves out
+/// what it matches and where it goes in data.toml, when the folder before its last name holds
+/// planned files of one dataset that its source lists or that one archive holds.
+fn exclude_help(
+    manifest: &Manifest,
+    lock: &Lock,
+    cache: &Cache,
+    sorted: &[(String, &Target)],
+    path: &str,
+) -> String {
+    let anywhere = "to leave out every file a pattern matches, add it to exclude in data.toml, or to the archive's members table for files inside an archive, by hand, then run `fetchloom sync`".to_owned();
+    let Some((folder, last)) = path.rsplit_once('/') else {
+        return anywhere;
+    };
+    let found = named(sorted, folder);
+    let Some((dataset, first)) = found
+        .targets
+        .first()
+        .and_then(|target| Some((target.dataset, target.file()?)))
+        .filter(|_| found.folder)
+    else {
+        return anywhere;
+    };
+    let alike = |file: &LockedFile| match first.unpacks_to {
+        Some(_) => file.path == first.path,
+        None => file.unpacks_to.is_none(),
+    };
+    let one_origin = found
+        .targets
+        .iter()
+        .all(|target| target.dataset == dataset && target.file().is_some_and(alike));
+    let Some(locked) = lock.get(dataset).filter(|_| one_origin) else {
+        return anywhere;
+    };
+    let inside = match first.unpacks_to {
+        Some(_) => match unpacked(manifest, locked, first, cache) {
+            Ok(inside) => Some(inside),
+            Err(_) => return anywhere,
+        },
+        None => None,
+    };
+    let chosen: Vec<(&str, &str)> = found
+        .targets
+        .iter()
+        .filter_map(|target| {
+            let origin = match &inside {
+                Some(inside) => inside.get(&target.path)?.as_str(),
+                None => target.file()?.path.as_str(),
+            };
+            Some((target.path.as_str(), origin))
+        })
+        .collect();
+    let pattern = match shared_prefix(folder, &chosen) {
+        Some(prefix) => format!("{}/{last}", glob::escape(&prefix)),
+        None => last.to_owned(),
+    };
+    let table = match inside {
+        Some(_) => format!("members.\"{}\" of datasets.{dataset}", first.path),
+        None => format!("datasets.{dataset}"),
+    };
+    format!(
+        "to leave out every file a pattern matches, add \"{pattern}\" to exclude in {table} in data.toml by hand, then run `fetchloom sync`"
     )
 }
 
@@ -387,41 +681,58 @@ fn edits<'a>(
     lock: &'a Lock,
     cache: &Cache,
     asked: &[Asked<'_, 'a>],
+    pace: &mut Pace,
 ) -> Result<BTreeMap<&'a str, Edit<'a>>, Error> {
     let mut archives: HashMap<(&str, &str), Inside> = HashMap::new();
     let mut edits: BTreeMap<&'a str, Edit<'a>> = BTreeMap::new();
     let mut seen: HashSet<&str> = HashSet::new();
-    for request in asked {
-        let mut by_origin: BTreeMap<(&'a str, &'a str), Vec<(&Target<'a>, &'a LockedFile)>> =
+    // a folder claims its files before a path inside it does, so overlapping paths still fold
+    let mut ordered: Vec<&Asked<'_, 'a>> = asked.iter().collect();
+    ordered.sort_by_key(|request| request.path.matches('/').count());
+    for request in ordered {
+        // the files a dataset's source lists are matched against its whole list once for each
+        // path, and the files inside an archive against what that archive keeps
+        let mut listed: BTreeMap<&'a str, Vec<(&Target<'a>, &'a LockedFile)>> = BTreeMap::new();
+        let mut packed: BTreeMap<(&'a str, &'a str), Vec<(&Target<'a>, &'a LockedFile)>> =
             BTreeMap::new();
         // `asked` refuses a recipe's files, so each target comes from a file a source lists
-        let listed = request
+        for (target, file) in request
             .targets
             .iter()
-            .filter_map(|target| Some((*target, target.file()?)));
-        for (target, file) in listed {
-            if seen.insert(target.path.as_str()) {
-                by_origin
+            .filter_map(|target| Some((*target, target.file()?)))
+        {
+            pace.step()?;
+            if !seen.insert(target.path.as_str()) {
+                continue;
+            }
+            if file.unpacks_to.is_none() {
+                listed
+                    .entry(target.dataset)
+                    .or_default()
+                    .push((target, file));
+            } else {
+                packed
                     .entry((target.dataset, file.path.as_str()))
                     .or_default()
                     .push((target, file));
             }
         }
-        for ((dataset, origin), targets) in by_origin {
+        for (dataset, targets) in listed {
             let locked = lock.get(dataset).ok_or_else(|| missing_pin(dataset))?;
             let edit = edits.entry(dataset).or_default();
-            if targets[0].1.unpacks_to.is_none() {
-                let chosen: Vec<(&str, &str)> = targets
-                    .iter()
-                    .map(|(target, file)| (target.path.as_str(), file.path.as_str()))
-                    .collect();
-                let listed = locked.files.iter().map(|file| file.path.as_str());
-                let patterns = written_for(request, &chosen, listed);
-                record(edit, dataset, None, &chosen, &patterns);
-                edit.leaving
-                    .extend(targets.iter().map(|(_, file)| file.path.as_str()));
-                continue;
-            }
+            let chosen: Vec<(&str, &str)> = targets
+                .iter()
+                .map(|(target, file)| (target.path.as_str(), file.path.as_str()))
+                .collect();
+            let all = locked.files.iter().map(|file| file.path.as_str());
+            let patterns = written_for(request, &chosen, all, pace)?;
+            record(edit, dataset, None, &chosen, &patterns);
+            edit.leaving
+                .extend(targets.iter().map(|(_, file)| file.path.as_str()));
+        }
+        for ((dataset, origin), targets) in packed {
+            let locked = lock.get(dataset).ok_or_else(|| missing_pin(dataset))?;
+            let edit = edits.entry(dataset).or_default();
             let inside: &Inside = match archives.entry((dataset, origin)) {
                 std::collections::hash_map::Entry::Occupied(found) => found.into_mut(),
                 std::collections::hash_map::Entry::Vacant(slot) => {
@@ -436,7 +747,7 @@ fn edits<'a>(
                 })
                 .collect();
             let kept = inside.values().map(String::as_str);
-            let patterns = written_for(request, &chosen, kept);
+            let patterns = written_for(request, &chosen, kept, pace)?;
             record(edit, dataset, Some(origin), &chosen, &patterns);
             edit.members
                 .entry(origin)
@@ -499,23 +810,34 @@ fn written_for<'c>(
     request: &Asked,
     chosen: &[(&'c str, &'c str)],
     all: impl Iterator<Item = &'c str>,
-) -> Vec<(Vec<&'c str>, String)> {
+    pace: &mut Pace,
+) -> Result<Vec<(Vec<&'c str>, String)>, Error> {
     if request.folder
         && let Some(prefix) = shared_prefix(&request.path, chosen)
     {
         let pattern = format!("{}/**", glob::escape(&prefix));
         let wanted: HashSet<&str> = chosen.iter().map(|(_, origin)| *origin).collect();
         if let Ok(glob) = Glob::new(&pattern) {
-            let matched: HashSet<&str> = all.filter(|path| glob.matches(path)).collect();
+            let mut matched: HashSet<&str> = HashSet::new();
+            for path in all {
+                pace.step()?;
+                // every path the pattern matches starts with its folder, so the rest skip the match
+                if path.starts_with(prefix.as_str()) && glob.matches(path) {
+                    matched.insert(path);
+                }
+            }
             if matched == wanted {
-                return vec![(chosen.iter().map(|(placed, _)| *placed).collect(), pattern)];
+                return Ok(vec![(
+                    chosen.iter().map(|(placed, _)| *placed).collect(),
+                    pattern,
+                )]);
             }
         }
     }
-    chosen
+    Ok(chosen
         .iter()
         .map(|(placed, origin)| (vec![*placed], glob::escape(origin)))
-        .collect()
+        .collect())
 }
 
 /// the folder in the origin's own paths that `folder`, in the project, stands for: what is left
@@ -576,20 +898,26 @@ fn whole_archives<'a>(
     archives: &HashMap<(&str, &str), Inside>,
 ) {
     let dataset = locked.name.as_str();
+    let mut left_of: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for left in &edit.left {
+        if let Some(archive) = left.archive.as_deref() {
+            left_of
+                .entry(archive)
+                .or_default()
+                .insert(left.path.as_str());
+        }
+    }
     let whole: Vec<&str> = edit
         .members
         .keys()
         .copied()
         .filter(|archive| {
-            let left: HashSet<&str> = edit
-                .left
-                .iter()
-                .filter(|left| left.archive.as_deref() == Some(*archive))
-                .map(|left| left.path.as_str())
-                .collect();
-            archives
-                .get(&(dataset, *archive))
-                .is_some_and(|inside| inside.keys().all(|placed| left.contains(placed.as_str())))
+            let left = left_of.get(archive);
+            archives.get(&(dataset, *archive)).is_some_and(|inside| {
+                inside
+                    .keys()
+                    .all(|placed| left.is_some_and(|left| left.contains(placed.as_str())))
+            })
         })
         .collect();
     for archive in whole {
@@ -621,8 +949,10 @@ fn refuse_what_breaks(
     planned: &Plan,
     cache: &Cache,
     edits: &BTreeMap<&str, Edit>,
+    pace: &Pace,
 ) -> Result<(), Error> {
     for (dataset, edit) in edits {
+        pace.look()?;
         let kept = planned
             .targets
             .iter()
@@ -690,30 +1020,45 @@ fn moves_alone(archive: &Archive<'_>, cache: &Cache) -> bool {
     })
 }
 
-/// data.toml's and data.lock's new content once `edits` are written.
-fn written(text: &str, lock: &Lock, edits: &BTreeMap<&str, Edit>) -> Result<(String, Lock), Error> {
+/// data.toml's and data.lock's new content once `edits` are written. `manifest` is data.toml as
+/// `text` holds it.
+fn written(
+    text: &str,
+    manifest: &Manifest,
+    lock: &Lock,
+    edits: &BTreeMap<&str, Edit>,
+    pace: &Pace,
+) -> Result<(String, Lock), Error> {
     let mut updated = text.to_owned();
     for (dataset, edit) in edits {
+        pace.look()?;
         for (archive, patterns) in &edit.members {
             let patterns: Vec<String> = patterns.iter().cloned().collect();
             updated = manifest::with_exclusions(&updated, dataset, Some(archive), &patterns)?;
         }
+        let tables = manifest
+            .datasets
+            .get(*dataset)
+            .and_then(|entry| entry.source())
+            .map(|source| &source.members);
         for archive in &edit.leaving {
-            updated = manifest::without_members(&updated, dataset, archive)?;
+            if tables.is_some_and(|tables| tables.contains_key(*archive)) {
+                updated = manifest::without_members(&updated, dataset, archive)?;
+            }
         }
         if !edit.exclude.is_empty() {
             let patterns: Vec<String> = edit.exclude.iter().cloned().collect();
             updated = manifest::with_exclusions(&updated, dataset, None, &patterns)?;
         }
     }
-    let manifest = Manifest::parse(&updated)?;
+    let new_manifest = Manifest::parse(&updated)?;
     let now = lock::timestamp(std::time::SystemTime::now());
     let mut new_lock = lock.clone();
     for locked in &mut new_lock.datasets {
         let Some(edit) = edits.get(locked.name.as_str()) else {
             continue;
         };
-        let Some(source) = manifest
+        let Some(source) = new_manifest
             .datasets
             .get(&locked.name)
             .and_then(|entry| entry.source())
@@ -765,6 +1110,185 @@ fn tell(output: &crate::output::Output, edits: &BTreeMap<&str, Edit>, verb: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// data.toml and data.lock of the import tiny, `folders` folders of `each` files, with an
+    /// empty cache in a folder of its own.
+    fn tiny(folders: usize, each: usize) -> (Manifest, Lock, tempfile::TempDir, Cache) {
+        let manifest = Manifest::parse("[datasets.tiny]\nref = \"local\"\n").unwrap();
+        let source = manifest.datasets["tiny"].source().unwrap();
+        let files = (0..folders * each)
+            .map(|n| {
+                let path = format!("d{:03}/f{n:05}.txt", n / each);
+                LockedFile {
+                    sha256: crate::digest::sha256(path.as_bytes()),
+                    path,
+                    size: 1,
+                    md5: None,
+                    url: String::new(),
+                    unpacks_to: None,
+                }
+            })
+            .collect();
+        let lock = Lock {
+            datasets: vec![Locked {
+                name: "tiny".to_owned(),
+                reference: "local".to_owned(),
+                spec: lock::spec(source),
+                extract: source.extract,
+                resolved: "local".to_owned(),
+                title: None,
+                license: None,
+                doi: None,
+                access: crate::source::Access::Unknown,
+                timestamp: "2026-01-01T00:00:00Z".to_owned(),
+                files,
+            }],
+            derived: Vec::new(),
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache::open(folder.path().join("cache")).unwrap();
+        (manifest, lock, folder, cache)
+    }
+
+    /// `paths` as a person types them from the project's folder.
+    fn typed(paths: &[String]) -> Vec<PathBuf> {
+        paths.iter().map(PathBuf::from).collect()
+    }
+
+    /// a folder of listed files is one pattern, found by reading the dataset's list once for
+    /// the folder, not once for each of its files.
+    #[test]
+    fn a_folder_reads_its_dataset_list_once() {
+        let (manifest, lock, _folder, cache) = tiny(10, 100);
+        let planned = plan::inputs(&manifest, &lock, &cache).unwrap();
+        let paths = ["data/tiny/d003".to_owned(), "data/tiny/d007".to_owned()];
+        let go_on = || Ok(());
+        let mut pace = Pace::new(&go_on);
+        let asked = asked(
+            &manifest,
+            &lock,
+            &cache,
+            &planned,
+            &paths,
+            &typed(&paths),
+            &pace,
+        )
+        .unwrap();
+        let edits = edits(&manifest, &lock, &cache, &asked, &mut pace).unwrap();
+        assert_eq!(
+            edits["tiny"].exclude,
+            BTreeSet::from(["d003/**".to_owned(), "d007/**".to_owned()])
+        );
+        assert_eq!(edits["tiny"].left.len(), 200);
+        assert!(pace.steps <= 2 * (1_000 + 100), "{}", pace.steps);
+    }
+
+    /// the build a drop names makes every result made from what it changed again: a recipe
+    /// another of them is made from builds with that one, and recipes made from other datasets
+    /// stay out.
+    #[test]
+    fn a_drop_names_the_builds_that_make_every_result_again() {
+        let manifest = Manifest::parse(concat!(
+            "[datasets.lab]\nref = \"local\"\n\n",
+            "[datasets.mnist]\nref = \"local\"\n\n",
+            "[datasets.processed]\nfrom = [\"lab\", \"mnist\"]\nrun = [\"prep\", \"{lab}\", \"{mnist}\", \"{out}\"]\n\n",
+            "[datasets.features]\nfrom = [\"processed\"]\nrun = [\"feat\", \"{processed}\", \"{out}\"]\n\n",
+            "[datasets.thumbs]\nfrom = [\"lab\"]\nrun = [\"thumb\", \"{lab}\", \"{out}\"]\n\n",
+            "[datasets.digits]\nfrom = [\"mnist\"]\nrun = [\"digit\", \"{mnist}\", \"{out}\"]\n",
+        ))
+        .unwrap();
+        assert_eq!(built_again(&manifest, &["lab"]), ["features", "thumbs"]);
+        assert_eq!(built_again(&manifest, &["mnist"]), ["digits", "features"]);
+        assert_eq!(
+            built_again(&manifest, &["lab", "mnist"]),
+            ["digits", "features", "thumbs"]
+        );
+        let alone = Manifest::parse("[datasets.lab]\nref = \"local\"\n").unwrap();
+        assert_eq!(built_again(&alone, &["lab"]), Vec::<&str>::new());
+    }
+
+    /// a path one name away from a planned file or folder finds it, whichever name is off, and
+    /// the suggestion keeps the path as it was typed up to that name.
+    #[test]
+    fn a_typo_is_found_one_name_away_and_kept_as_typed() {
+        let (manifest, lock, _folder, cache) = tiny(3, 2);
+        let planned = plan::inputs(&manifest, &lock, &cache).unwrap();
+        let mut sorted: Vec<(String, &Target)> = planned
+            .targets
+            .iter()
+            .map(|target| (name::fold(&target.path), target))
+            .collect();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        for (typed, meant) in [
+            (
+                "data/tiny/d001/f0003.txt",
+                Some("data/tiny/d001/f00003.txt"),
+            ),
+            ("data/tiyn/d002", Some("data/tiny/d002")),
+            (
+                "data/tiny/D001/F0003.TXT",
+                Some("data/tiny/d001/f00003.txt"),
+            ),
+            ("data/tiny/d001/f00003.txt/x", None),
+            ("data/tiny/zzz", None),
+        ] {
+            assert_eq!(near(&sorted, typed).as_deref(), meant, "{typed}");
+        }
+        let path = "data/pest/images/x.png";
+        let meant = "data/pets/images/x.png";
+        for (typed, retyped_as) in [
+            ("data/pest/images/x.png", Some("data/pets/images/x.png")),
+            (
+                "../data/pest/images/x.png/",
+                Some("../data/pets/images/x.png"),
+            ),
+            ("pest/images/x.png", Some("pets/images/x.png")),
+            ("pest/images/../images/x.png", None),
+        ] {
+            let retyped_as = retyped_as.map(str::to_owned);
+            assert_eq!(
+                retyped(Path::new(typed), path, meant),
+                retyped_as,
+                "{typed}"
+            );
+        }
+    }
+
+    /// planning looks for a stop every chunk of its work, and a stop it finds there ends it at
+    /// once, however much is left: the look that finds it is the last.
+    #[test]
+    fn planning_ends_at_the_first_look_after_a_stop() {
+        let (manifest, lock, _folder, cache) = tiny(4, 1_000);
+        let planned = plan::inputs(&manifest, &lock, &cache).unwrap();
+        let paths = ["data/tiny/d001", "data/tiny/d002", "data/tiny/d003"].map(str::to_owned);
+        let stop = crate::stop::Stop::default();
+        let looks = std::cell::Cell::new(0);
+        let poll = || {
+            looks.set(looks.get() + 1);
+            // a look for each path, then the first inside the work on the first folder
+            if looks.get() == 4 {
+                stop.ask();
+            }
+            stop.check()
+        };
+        let mut pace = Pace::new(&poll);
+        let asked = asked(
+            &manifest,
+            &lock,
+            &cache,
+            &planned,
+            &paths,
+            &typed(&paths),
+            &pace,
+        )
+        .unwrap();
+        assert_eq!(looks.get(), 3);
+        let Err(stopped) = edits(&manifest, &lock, &cache, &asked, &mut pace) else {
+            panic!("planning went on after the stop");
+        };
+        assert_eq!(stopped.kind, Kind::Interrupted);
+        assert_eq!((looks.get(), pace.steps), (4, CHUNK));
+    }
 
     #[test]
     fn a_path_is_read_from_the_current_folder_inside_the_data_folder() {

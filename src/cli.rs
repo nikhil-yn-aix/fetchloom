@@ -266,6 +266,25 @@ fn rate_wait(host: &str, quota: Option<u64>, window: Option<Duration>, wait: Dur
     )
 }
 
+/// whether `FETCHLOOM_OFFLINE`, as `value` holds it, asks for offline mode: `true` or `1`, and
+/// `false`, `0`, unset or empty for no, as the settings read a switch. any other value fails
+/// rather than letting a run meant to be offline go online.
+fn offline(value: Option<std::ffi::OsString>) -> Result<bool, Error> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(false);
+    };
+    let text = value.to_string_lossy();
+    match text.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(Error::new(
+            Kind::Usage,
+            format!("FETCHLOOM_OFFLINE is \"{text}\", which is not true or false"),
+        )
+        .help("set FETCHLOOM_OFFLINE to true to work offline, or unset it to work online")),
+    }
+}
+
 /// when large downloads split, by `FETCHLOOM_SPLIT`: `0` never, `1` from the first answer, and
 /// otherwise once one stream proves slow. splitting from the start lost in the lab on lan and
 /// home, while it won on far, where one stream is slow.
@@ -458,10 +477,6 @@ pub(crate) fn run() -> ExitCode {
     if let Some(refused) = &logs.refused {
         context.output.warn(refused);
     }
-    context.offline = net::Offline::from_settings(
-        global.offline,
-        var("FETCHLOOM_OFFLINE").is_some_and(|value| value == "1"),
-    );
     context.yes = global.yes;
     context.split = splits(var("FETCHLOOM_SPLIT"));
     context.building = var("FETCHLOOM_BUILDING")
@@ -512,6 +527,12 @@ pub(crate) fn run() -> ExitCode {
     let Some(command) = args.command else {
         return execute(context, None, started);
     };
+    match offline(var("FETCHLOOM_OFFLINE")) {
+        Ok(environment) => {
+            context.offline = net::Offline::from_settings(global.offline, environment);
+        }
+        Err(error) => return finish::<()>(&context, name, Err(error), started),
+    }
     let file = match File::read(&var) {
         Ok(file) => file,
         Err(error) => return finish::<()>(&context, name, Err(error), started),
@@ -1067,20 +1088,57 @@ fn moved_command(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<S
 }
 
 /// the command line as typed, ready to copy, for help that says to run it again. none when an
-/// argument holds a secret no message may repeat, such as a token in a link, or is not unicode.
+/// argument holds a link with a query, a fragment or a login, or is not unicode.
 fn command_line(args: impl Iterator<Item = std::ffi::OsString>) -> Option<String> {
     let mut line = String::from("fetchloom");
     for arg in args {
         let arg = arg.into_string().ok()?;
-        let login = url::Url::parse(&arg)
-            .is_ok_and(|url| !url.username().is_empty() || url.password().is_some());
-        if login || matches!(net::mask_query(&arg), Cow::Owned(_)) {
+        if may_hold_secret(&arg) {
             return None;
         }
         line.push(' ');
         line.push_str(&shell_word(&arg));
     }
     Some(line)
+}
+
+/// whether `arg` holds a link with a query, a fragment or a login, which may carry a secret under
+/// a name no list knows, such as dropbox's `rlkey`: the whole word, an option's value after `=`,
+/// a link attached to a short option, or a link pasted wholly percent-encoded.
+fn may_hold_secret(arg: &str) -> bool {
+    if matches!(net::mask_query(arg), Cow::Owned(_)) {
+        return true;
+    }
+    let decoded;
+    let arg = if !arg.contains(':') && arg.contains('%') {
+        decoded = percent_encoding::percent_decode_str(arg).decode_utf8_lossy();
+        decoded.as_ref()
+    } else {
+        arg
+    };
+    let value = arg
+        .starts_with('-')
+        .then(|| arg.find('=').map(|at| at + 1))
+        .flatten();
+    let schemes = arg.match_indices("://").map(|(at, _)| {
+        let run = arg[..at]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_ascii_alphanumeric() || "+-.".contains(*c)))
+            .map_or(0, |(before, c)| before + c.len_utf8());
+        // a scheme starts with a letter, so `-ihttps://` holds the link `ihttps://`
+        arg[run..at]
+            .find(|c: char| c.is_ascii_alphabetic())
+            .map_or(at, |letter| run + letter)
+    });
+    std::iter::once(0).chain(value).chain(schemes).any(|start| {
+        url::Url::parse(&arg[start..]).is_ok_and(|url| {
+            url.query().is_some()
+                || url.fragment().is_some()
+                || !url.username().is_empty()
+                || url.password().is_some()
+        })
+    })
 }
 
 /// the command a person likely meant: the command line they typed with the words `typed`
@@ -1401,6 +1459,35 @@ mod tests {
             line(&["get", "https://user:secret@example.org/a.csv"]),
             None
         );
+        // a name no list knows may hold a secret too, as dropbox's rlkey does, so any query,
+        // fragment or login in a link keeps the line from being repeated
+        for link in [
+            "https://example.org/a.csv?rlkey=abc",
+            "https://example.org/a.csv?download=1",
+            "https://example.org/a.csv#abc",
+            "s3://key:abc@bucket/a.csv",
+            "https%3A%2F%2Fexample.org%2Fa.csv%3Fsv%3Dabc",
+        ] {
+            assert_eq!(line(&["get", link]), None, "{link}");
+        }
+        assert_eq!(
+            line(&["--mirror=https://lab.example.org/m?code=abc", "sync"]),
+            None,
+            "a link given as an option's value"
+        );
+        assert_eq!(
+            line(&["-ihttps://example.org/list.txt#abc", "get"]),
+            None,
+            "a link attached to a short option"
+        );
+        assert_eq!(
+            line(&["get", "https://example.org/a.csv", "-o", "a#1.csv"]).as_deref(),
+            Some("fetchloom get https://example.org/a.csv -o \"a#1.csv\"")
+        );
+        assert_eq!(
+            line(&["add", "hf:org/name@main"]).as_deref(),
+            Some("fetchloom add hf:org/name@main")
+        );
     }
 
     #[test]
@@ -1427,6 +1514,33 @@ mod tests {
                 "'a'\"'\"'b'"
             }
         );
+    }
+
+    /// `FETCHLOOM_OFFLINE` reads true and false as `FETCHLOOM_MIRRORS_ONLY` does, and a value it
+    /// cannot read is a usage error naming it, never a run that goes online.
+    #[test]
+    fn the_offline_variable_takes_true_or_false_and_refuses_the_rest() {
+        let read = |value: Option<&str>| offline(value.map(std::ffi::OsString::from));
+        for (value, expected) in [
+            (None, false),
+            (Some(""), false),
+            (Some("1"), true),
+            (Some("true"), true),
+            (Some(" TRUE "), true),
+            (Some("0"), false),
+            (Some("false"), false),
+            (Some("False"), false),
+        ] {
+            assert_eq!(read(value).ok(), Some(expected), "{value:?}");
+        }
+        for value in ["yes", "2", "on", "1.0"] {
+            let error = read(Some(value)).unwrap_err();
+            assert_eq!(error.kind, Kind::Usage, "{value}");
+            assert_eq!(
+                error.to_string(),
+                format!("FETCHLOOM_OFFLINE is \"{value}\", which is not true or false")
+            );
+        }
     }
 
     #[test]

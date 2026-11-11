@@ -51,6 +51,12 @@ pub(crate) struct Output {
     locked: AtomicBool,
     /// set at the first ctrl-c, so every bar says the run is stopping.
     stopping: Arc<AtomicBool>,
+    /// whether report rows on stdout take color, which stdout decides apart from stderr.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no command prints report rows yet")
+    )]
+    report_color: bool,
 }
 
 /// the document `--json` prints, described in docs/user/reference/json-output.md.
@@ -88,13 +94,13 @@ struct Problem<'a> {
 /// the first `fetchloom` command quoted in `help`, without its backticks. an example ("as in"),
 /// a guess ("did you mean") or a command meant for a person's own terminal is no fix: an agent
 /// running it would act on a dataset nobody named or ask the same question again. a command
-/// that first needs a broken file deleted, or a file edited by hand, is not ready to run either,
-/// and a build runs the project's code, which only a person may agree to. neither is taking other
-/// bytes than data.lock pins, which a help offers only "if the new bytes are intended". in a run
-/// that is `locked`, a command that may write data.lock is no fix either, since a script running
-/// it would undo `--locked`.
+/// that first needs a broken file deleted, a file edited by hand or the errors listed above fixed
+/// is not ready to run either, and a build runs the project's code, which only a person may agree
+/// to. neither is taking other bytes than data.lock pins, which a help offers only "if the new
+/// bytes are intended". in a run that is `locked`, a command that may write data.lock is no fix
+/// either, since a script running it would undo `--locked`.
 fn fix(help: &str, locked: bool) -> Option<&str> {
-    const NOT_A_FIX: [&str; 9] = [
+    const NOT_A_FIX: [&str; 10] = [
         "as in",
         "such as",
         "for example",
@@ -103,6 +109,7 @@ fn fix(help: &str, locked: bool) -> Option<&str> {
         "own terminal, run",
         "delete it and run",
         "by hand, then run",
+        "errors above, then run",
         "intended, run",
     ];
     let mut before = String::new();
@@ -160,6 +167,7 @@ impl Output {
             hints: true,
             locked: AtomicBool::new(false),
             stopping: Arc::default(),
+            report_color: Style::stdout_colored(),
         };
         if !unread.is_empty() {
             output.warn_with(
@@ -346,16 +354,23 @@ impl Output {
     }
 
     /// one numbered choice: what to type, padded to `pad`, then its title and dim facts, both
-    /// already padded into columns. what is cut on a narrow terminal is the end, never what to type.
+    /// already padded into columns, the facts on a line of their own under what to type when
+    /// `below` says so. what is cut on a narrow terminal is the end, never what to type.
     pub(crate) fn candidate(
         &self,
         number: usize,
         typed: &str,
         pad: usize,
         title: &str,
-        facts: &str,
+        (facts, below): (&str, bool),
     ) {
         if !self.tells(Level::Normal) {
+            return;
+        }
+        if below {
+            self.candidate(number, typed, pad, title, ("", false));
+            let dim = paint(self.style.color, Paint::new().dimmed());
+            self.line(&format!("{:>11} {dim}{}{dim:#}", "", plain(facts)));
             return;
         }
         let color = self.style.color;
@@ -648,55 +663,7 @@ impl Output {
 
     /// the counters at the end of a run, for `-v`.
     pub(crate) fn summary(&self, counts: Counts, elapsed: Duration) {
-        let parts = [
-            (counts.requests, "request", "requests"),
-            (counts.retries, "retry", "retries"),
-            (counts.resumes, "resume", "resumes"),
-            (
-                counts.objects_written,
-                "new file in the cache",
-                "new files in the cache",
-            ),
-            (
-                counts.downloads_skipped,
-                "download skipped",
-                "downloads skipped",
-            ),
-            (
-                counts.mirror_objects,
-                "file from a mirror",
-                "files from mirrors",
-            ),
-            (
-                counts.data_folder_objects,
-                "file from the data folder",
-                "files from the data folder",
-            ),
-            (counts.reflinks, "reflink", "reflinks"),
-            (counts.hardlinks, "hardlink", "hardlinks"),
-            (counts.copies, "copy", "copies"),
-        ];
-        let mut text: Vec<String> = parts
-            .iter()
-            .filter(|(n, _, _)| *n > 0)
-            .map(|(n, one, many)| units::count(*n, one, many))
-            .collect();
-        if counts.placed_from_cache > 0 {
-            let placed = counts.reflinks + counts.hardlinks + counts.copies;
-            text.push(format!(
-                "{} from the cache, {} downloaded",
-                counts.placed_from_cache,
-                placed.saturating_sub(counts.placed_from_cache)
-            ));
-        }
-        if counts.bytes_down > 0 {
-            text.insert(
-                1.min(text.len()),
-                format!("{} down", units::size(counts.bytes_down)),
-            );
-        }
-        text.push(format!("{} in all", units::duration(elapsed)));
-        self.detail(&text.join(" · "));
+        self.detail(&work_line(counts, elapsed));
     }
 
     /// prints the `--json` document for a run, whatever its outcome.
@@ -841,6 +808,87 @@ impl Output {
             None => write(),
         }
     }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no command prints report rows yet")
+)]
+impl Output {
+    /// one row of a report on stdout, as `mark` draws it on stderr: a verb in its column, such
+    /// as `Missing`, then its subject, so a pipe or a file gets the rows while the story stays on
+    /// stderr. quiet and `--json` print none.
+    pub(crate) fn report(&self, verb: &str, text: &str) {
+        let Some(line) = self.report_text(verb, text) else {
+            return;
+        };
+        let write = || self.answer(&line);
+        match &self.bars {
+            Some(bars) => bars.suspend(write),
+            None => write(),
+        }
+    }
+
+    fn report_text(&self, verb: &str, text: &str) -> Option<String> {
+        self.tells(Level::Normal).then(|| {
+            shown(
+                &verb_line(verb, text, verb_color(verb), self.report_color),
+                self.style.unicode,
+            )
+            .into_owned()
+        })
+    }
+}
+
+/// the counters of a run in words, as `-v` ends with them.
+fn work_line(counts: Counts, elapsed: Duration) -> String {
+    let parts = [
+        (counts.requests, "request", "requests"),
+        (counts.retries, "retry", "retries"),
+        (counts.resumes, "resume", "resumes"),
+        (
+            counts.objects_written,
+            "file written to the cache",
+            "files written to the cache",
+        ),
+        (
+            counts.downloads_skipped,
+            "download skipped",
+            "downloads skipped",
+        ),
+        (
+            counts.mirror_objects,
+            "file from a mirror",
+            "files from mirrors",
+        ),
+        (
+            counts.data_folder_objects,
+            "file from the data folder",
+            "files from the data folder",
+        ),
+        (counts.reflinks, "reflink", "reflinks"),
+        (counts.hardlinks, "hardlink", "hardlinks"),
+        (counts.copies, "copy", "copies"),
+    ];
+    let mut text: Vec<String> = parts
+        .iter()
+        .filter(|(n, _, _)| *n > 0)
+        .map(|(n, one, many)| units::count(*n, one, many))
+        .collect();
+    if counts.placed_from_cache > 0 {
+        text.push(format!(
+            "{} placed from the cache",
+            counts.placed_from_cache
+        ));
+    }
+    if counts.bytes_down > 0 {
+        text.insert(
+            1.min(text.len()),
+            format!("{} down", units::size(counts.bytes_down)),
+        );
+    }
+    text.push(format!("{} in all", units::duration(elapsed)));
+    text.join(" · ")
 }
 
 /// `text` as the terminal can draw it: the few symbols fetchloom uses become ascii where the
@@ -1371,10 +1419,12 @@ fn plain(text: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::time::Duration;
 
     use anstyle::Style as Paint;
 
     use super::{Level, Output, Style, accented, masked, plain, subject, write_answer};
+    use crate::work::Counts;
 
     #[test]
     fn answer_writes_and_flushes_propagate_failures_except_broken_pipes() {
@@ -1649,6 +1699,14 @@ mod tests {
         );
         assert_eq!(
             super::fix(
+                "downloaded files stay in the cache. fix the errors above, then run `fetchloom sync` again",
+                false
+            ),
+            None,
+            "files that failed on their own fail again until someone fixes them"
+        );
+        assert_eq!(
+            super::fix(
                 "run `fetchloom build clean`, then commit data.lock and data.lock.d",
                 false
             ),
@@ -1686,6 +1744,72 @@ mod tests {
         assert_eq!(
             super::fix("run `fetchloom lock` and commit data.lock", false),
             Some("fetchloom lock")
+        );
+    }
+
+    /// a report row is a verb line for stdout, colored as stdout decides apart from stderr, and
+    /// quiet or `--json` print none.
+    #[test]
+    fn report_rows_follow_stdout_alone() {
+        let style = |color| Style {
+            color,
+            unicode: true,
+            interactive: false,
+            watched: false,
+            links: false,
+        };
+        let mut colored_story = Output::new(style(true), Level::Normal, false, false);
+        colored_story.report_color = false;
+        assert_eq!(
+            colored_story
+                .report_text("Missing", "data/iris/iris.csv")
+                .as_deref(),
+            Some("    Missing data/iris/iris.csv")
+        );
+        let mut plain_story = Output::new(style(false), Level::Normal, false, false);
+        plain_story.report_color = true;
+        let row = plain_story
+            .report_text("Missing", "data/iris/iris.csv")
+            .unwrap_or_default();
+        assert!(row.contains("\u{1b}["), "{row:?}");
+        assert_eq!(
+            console::strip_ansi_codes(&row),
+            "    Missing data/iris/iris.csv"
+        );
+        for (level, json) in [(Level::Quiet, false), (Level::Normal, true)] {
+            let silent = Output::new(style(false), level, json, false);
+            assert_eq!(silent.report_text("Missing", "data/iris/iris.csv"), None);
+            silent.report("Missing", "data/iris/iris.csv");
+        }
+    }
+
+    /// the `-v` counters say what each counts: a placement from bytes the cache held before is
+    /// not a download that did not happen, and a file the run wrote to the cache, as a one-off
+    /// `get -o` does before moving it out, is not said to be in it still.
+    #[test]
+    fn work_counters_say_what_happened_in_the_run() {
+        let second = Duration::from_secs(2);
+        let reused = Counts {
+            requests: 1,
+            bytes_down: 50_000_000,
+            hardlinks: 1,
+            placed_from_cache: 1,
+            ..Counts::default()
+        };
+        assert_eq!(
+            super::work_line(reused, second),
+            "1 request · 47.7 MiB down · 1 hardlink · 1 placed from the cache · 2.0 s in all"
+        );
+        let one_off = Counts {
+            requests: 1,
+            bytes_down: 4551,
+            objects_written: 1,
+            copies: 1,
+            ..Counts::default()
+        };
+        assert_eq!(
+            super::work_line(one_off, second),
+            "1 request · 4.4 KiB down · 1 file written to the cache · 1 copy · 2.0 s in all"
         );
     }
 

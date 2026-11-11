@@ -38,6 +38,26 @@ fn pets(sandbox: &Sandbox) -> Result<Server> {
     Ok(server)
 }
 
+/// a folder of plain files imported as the dataset tree: keep.txt, three files in sub and two
+/// recordings in flac.
+fn tree(sandbox: &Sandbox) -> Result<PathBuf> {
+    let folder = sandbox.folder("tree")?;
+    for (path, bytes) in [
+        ("keep.txt", &b"keep\n"[..]),
+        ("sub/s1.txt", b"s1\n"),
+        ("sub/s2.txt", b"s2\n"),
+        ("sub/s3.txt", b"s3\n"),
+        ("flac/a.flac", b"a\n"),
+        ("flac/b.flac", b"b\n"),
+    ] {
+        let file = folder.join(path);
+        fs::create_dir_all(file.parent().ok_or("no parent")?)?;
+        fs::write(file, bytes)?;
+    }
+    ok(&sandbox.run(&["add", "../tree"])?)?;
+    Ok(sandbox.work().join("data").join("tree"))
+}
+
 /// a folder imported as the dataset set: notes beside train.zip and test.zip, which both hold
 /// images/x.png.
 fn set(sandbox: &Sandbox) -> Result<PathBuf> {
@@ -458,5 +478,343 @@ fn a_sync_says_it_puts_back_files_someone_deleted() -> Result {
         document["warnings"]
     );
     assert_eq!(fs::read(folder.join("mine/cat_001.png"))?, b"cat");
+    Ok(())
+}
+
+/// a folder of files the source lists leaves as one pattern, which stays the same however the
+/// paths overlap, and each file keeps its own record. files named one by one, as a shell expands
+/// `flac/*.flac`, stay one pattern each, so files added to the folder later are not left out.
+#[test]
+fn a_folder_of_listed_files_leaves_as_one_pattern() -> Result {
+    let sandbox = Sandbox::new()?;
+    let folder = tree(&sandbox)?;
+    let work = sandbox.work();
+    for arguments in [
+        ["data/tree/sub/s2.txt", "data/tree/sub"],
+        ["data/tree/sub", "data/tree/sub/s2.txt"],
+    ] {
+        let output = sandbox.run(&[&["--json", "drop", "--dry-run"][..], &arguments].concat())?;
+        ok(&output)?;
+        let record = |name: &str| json!({"path": format!("data/tree/sub/{name}"), "dataset": "tree", "archive": null, "pattern": "sub/**"});
+        assert_eq!(
+            json(&output)?["result"]["dropped"],
+            json!([record("s1.txt"), record("s2.txt"), record("s3.txt")]),
+            "{arguments:?}"
+        );
+    }
+    ok(&sandbox.run(&["drop", "data/tree/sub"])?)?;
+    assert_eq!(
+        fs::read_to_string(work.join("data.toml"))?,
+        "[datasets.tree]\nref = \"local\"\nexclude = [\"sub/**\"]\n"
+    );
+    assert!(!folder.join("sub/s1.txt").exists());
+    assert_eq!(fs::read(folder.join("keep.txt"))?, b"keep\n");
+    assert!(!fs::read_to_string(work.join("data.lock"))?.contains("sub/"));
+    ok(&sandbox.run(&["sync", "--locked"])?)?;
+
+    ok(&sandbox.run(&["drop", "data/tree/flac/a.flac", "data/tree/flac/b.flac"])?)?;
+    assert_eq!(
+        fs::read_to_string(work.join("data.toml"))?,
+        "[datasets.tree]\nref = \"local\"\nexclude = [\n  \"sub/**\",\n  \"flac/a.flac\",\n  \"flac/b.flac\",\n]\n"
+    );
+    Ok(())
+}
+
+/// a dataset downloaded from a listing, here a bucket, leaves a folder as one pattern too, and
+/// neither the drop nor a locked sync after it asks the server anything.
+#[cfg(debug_assertions)]
+#[test]
+fn a_folder_of_a_downloaded_dataset_leaves_as_one_pattern() -> Result {
+    use crate::buckets::{md5, s3_listing, s3_page};
+    let sandbox = Sandbox::new()?;
+    let base = "/s3.amazonaws.com/openneuro.org/";
+    let objects: [(&str, &[u8]); 4] = [
+        ("ds000001/README", b"a tiny dataset\n"),
+        ("ds000001/sub-01/anat.tsv", b"anat\n"),
+        ("ds000001/sub-01/func.tsv", b"func\n"),
+        ("ds000001/sub-02/anat.tsv", b"other anat\n"),
+    ];
+    let mut routes = vec![(s3_listing(base, "ds000001/", None), s3_page(&objects, None))];
+    for (key, body) in objects {
+        routes.push((
+            format!("{base}{key}"),
+            file(body, &format!("\"{}\"", md5(body))),
+        ));
+    }
+    let routes = crate::support::Routes::start(routes)?;
+    let run = |arguments: &[&str]| {
+        sandbox
+            .command(arguments)
+            .env("FETCHLOOM_TEST_BUCKETS", &routes.url)
+            .output()
+    };
+    ok(&run(&["add", "s3://openneuro.org/ds000001/"])?)?;
+    let asked = routes.requests().len();
+    let work = sandbox.work();
+    let output = run(&["drop", "data/ds000001/sub-01"])?;
+    ok(&output)?;
+    assert_eq!(
+        text(&output.stderr)?,
+        "   Excluded 2 files of ds000001 in data.toml and data.lock\n    Removed 2 files no dataset needs\n"
+    );
+    let manifest = fs::read_to_string(work.join("data.toml"))?;
+    assert!(
+        manifest.ends_with("\nexclude = [\"sub-01/**\"]\n"),
+        "{manifest}"
+    );
+    let folder = work.join("data").join("ds000001");
+    assert!(!folder.join("sub-01").join("anat.tsv").exists());
+    assert_eq!(
+        fs::read(folder.join("sub-02").join("anat.tsv"))?,
+        b"other anat\n"
+    );
+    let locked = run(&["--json", "sync", "--locked"])?;
+    ok(&locked)?;
+    assert_eq!(json(&locked)?["work"]["requests"], 0);
+    assert_eq!(routes.requests().len(), asked);
+    Ok(())
+}
+
+/// a command running in the background, with its pid for signals and its stderr read line by
+/// line as it comes.
+#[cfg(unix)]
+struct Signalled {
+    child: std::process::Child,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+#[cfg(unix)]
+impl Signalled {
+    fn start(mut command: std::process::Command) -> Result<Signalled> {
+        let mut child = command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let stderr = child.stderr.take().ok_or("no stderr")?;
+        let (sender, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufRead::lines(std::io::BufReader::new(stderr)) {
+                let Ok(line) = line else { break };
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Signalled { child, lines })
+    }
+
+    /// sends SIGINT, as ctrl-c at a terminal does, and returns once the command says it heard it.
+    fn interrupt(&self) -> Result {
+        let sent = std::process::Command::new("kill")
+            .args(["-INT", &self.child.id().to_string()])
+            .status()?;
+        if !sent.success() {
+            return Err("kill -INT failed".into());
+        }
+        let line = self
+            .lines
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .map_err(|error| format!("no line after the ctrl-c: {error}"))?;
+        assert_eq!(line, "   Stopping (press ctrl-c again to quit at once)");
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(Option<i32>, String)> {
+        let status = self.child.wait()?;
+        let rest: Vec<String> = self.lines.iter().collect();
+        Ok((status.code(), rest.join("\n")))
+    }
+}
+
+/// a ctrl-c while drop plans its patterns ends it there, before it writes or claims anything.
+/// data.lock is a fifo the test fills only once the drop heard the ctrl-c, so the stop always
+/// comes after the drop began and before it plans.
+#[cfg(unix)]
+#[test]
+fn a_stop_while_drop_plans_changes_nothing_and_claims_nothing() -> Result {
+    use std::os::unix::fs::FileTypeExt as _;
+    let sandbox = Sandbox::new()?;
+    let folder = tree(&sandbox)?;
+    let work = sandbox.work();
+    let files = |folder: &std::path::Path| -> Result<Vec<(PathBuf, Vec<u8>)>> {
+        let mut found = Vec::new();
+        for name in ["keep.txt", "sub/s1.txt", "sub/s2.txt", "sub/s3.txt"] {
+            found.push((folder.join(name), fs::read(folder.join(name))?));
+        }
+        Ok(found)
+    };
+    let placed = files(&folder)?;
+    let manifest = fs::read(work.join("data.toml"))?;
+    let lock_path = work.join("data.lock");
+    let lock = fs::read(&lock_path)?;
+    fs::remove_file(&lock_path)?;
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&lock_path)
+            .status()?
+            .success()
+    );
+    let running = Signalled::start(sandbox.command(&["drop", "data/tree/sub"]))?;
+    // opening the fifo waits for the drop to open it, long after it listens for ctrl-c
+    let (opened, open) = std::sync::mpsc::channel();
+    let fifo = lock_path.clone();
+    std::thread::spawn(move || {
+        let _ = opened.send(fs::OpenOptions::new().write(true).open(fifo));
+    });
+    let mut writer = open.recv_timeout(std::time::Duration::from_secs(30))??;
+    running.interrupt()?;
+    writer.write_all(&lock)?;
+    drop(writer);
+    let (code, stderr) = running.finish()?;
+    assert_eq!(code, Some(130), "{stderr}");
+    assert_eq!(stderr, "    Stopped at your request, so nothing changed");
+    assert!(fs::symlink_metadata(&lock_path)?.file_type().is_fifo());
+    assert_eq!(fs::read(work.join("data.toml"))?, manifest);
+    assert_eq!(files(&folder)?, placed);
+    fs::remove_file(&lock_path)?;
+    fs::write(&lock_path, &lock)?;
+    ok(&sandbox.run(&["drop", "data/tree/sub"])?)?;
+    assert!(!folder.join("sub/s1.txt").exists());
+    assert_eq!(fs::read(folder.join("keep.txt"))?, b"keep\n");
+    Ok(())
+}
+
+/// a recipe made from a dataset a drop changed has a result data.lock pinned from the files the
+/// drop left out, so the next step a person sees is that build, also for raw data only recipes
+/// read. a drop no recipe depends on says to commit.
+#[cfg(target_os = "linux")]
+#[test]
+fn drop_names_the_build_that_reads_what_it_left_out() -> Result {
+    let sandbox = Sandbox::new()?;
+    pets(&sandbox)?;
+    set(&sandbox)?;
+    let work = sandbox.work();
+    crate::recipes::unplace(&work, "pets")?;
+    ok(&sandbox.run(&["sync"])?)?;
+    let Some(screen) = sandbox.on_a_terminal(&["drop", "data/set/notes [v1].md"])? else {
+        return Ok(());
+    };
+    assert!(
+        screen.contains(
+            "\n  next: commit data.toml and data.lock; other clones drop them at their next `fetchloom sync`\n"
+        ),
+        "{screen}"
+    );
+    let manifest = work.join("data.toml");
+    fs::write(
+        &manifest,
+        format!(
+            "{}\n[datasets.clean]\nfrom = [\"pets\"]\nrun = [\"python3\", \"clean.py\", \"{{pets}}\", \"{{out}}\"]\n\n[datasets.small]\nfrom = [\"clean\"]\nrun = [\"python3\", \"small.py\", \"{{clean}}\", \"{{out}}\"]\n",
+            fs::read_to_string(&manifest)?
+        ),
+    )?;
+    let screen = sandbox
+        .on_a_terminal(&["drop", "data/pets/images/dog_010_corrupt.png"])?
+        .unwrap_or_default();
+    assert!(
+        screen.contains(
+            "   Excluded 1 file of pets.zip in data.toml\n  next: run `fetchloom build small`, then commit data.toml, data.lock and data.lock.d\n"
+        ),
+        "{screen}"
+    );
+    Ok(())
+}
+
+/// a path one typo away from a file or folder drop knows gets the command that names it, with
+/// the rest of the line as typed and the path as typed from the folder it was typed in.
+#[test]
+fn a_path_one_typo_away_names_the_drop_that_was_meant() -> Result {
+    let sandbox = Sandbox::new()?;
+    pets(&sandbox)?;
+    let work = sandbox.work();
+    for (arguments, message, meant) in [
+        (
+            &["drop", "data/pets/lables.csv"][..],
+            "data/pets/lables.csv names no file of pets",
+            "fetchloom drop data/pets/labels.csv",
+        ),
+        (
+            &["drop", "data/pest/images/cat_001.png", "--dry-run"],
+            "data/pest/images/cat_001.png names no file of any dataset",
+            "fetchloom drop data/pets/images/cat_001.png --dry-run",
+        ),
+        (
+            &["drop", "data/pets/imagse"],
+            "data/pets/imagse names no file of pets",
+            "fetchloom drop data/pets/images",
+        ),
+    ] {
+        let output = sandbox.run(arguments)?;
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+        assert_eq!(
+            text(&output.stderr)?,
+            format!("error: {message}\n  help: did you mean `{meant}`?\n")
+        );
+    }
+    let inside = sandbox
+        .command_in(
+            &work.join("data/pets/images"),
+            &["drop", "dog_01_corrupt.png"],
+        )
+        .output()?;
+    assert_eq!(inside.status.code(), Some(2));
+    assert!(
+        text(&inside.stderr)?
+            .ends_with("  help: did you mean `fetchloom drop dog_010_corrupt.png`?\n"),
+        "{}",
+        text(&inside.stderr)?
+    );
+    Ok(())
+}
+
+/// drop takes paths, so a quoted pattern names no file: the error says so and gives the
+/// pattern in the members table that does leave those files out, which works as given.
+#[test]
+fn a_quoted_pattern_is_explained_with_the_exclude_that_does_it() -> Result {
+    let sandbox = Sandbox::new()?;
+    pets(&sandbox)?;
+    let work = sandbox.work();
+    let output = sandbox.run(&["drop", "data/pets/images/*.png"])?;
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        text(&output.stderr)?,
+        "error: data/pets/images/*.png names no file of pets\n  drop takes paths, not patterns, so * is part of the name it looks for\n  help: to leave out every file a pattern matches, add \"pets-v1/images/*.png\" to exclude in members.\"pets.zip\" of datasets.pets in data.toml by hand, then run `fetchloom sync`\n"
+    );
+    let manifest = work.join("data.toml");
+    let agent = sandbox.run(&["--json", "drop", "data/pets/images/*.png"])?;
+    assert_eq!(
+        json(&agent)?["errors"][0]["fix"],
+        serde_json::Value::Null,
+        "a sync alone leaves the files in"
+    );
+    fs::write(
+        &manifest,
+        format!(
+            "{}\n[datasets.pets.members.\"pets.zip\"]\nexclude = [\"pets-v1/images/*.png\"]\n",
+            fs::read_to_string(&manifest)?
+        ),
+    )?;
+    ok(&sandbox.run(&["sync"])?)?;
+    let folder = work.join("data").join("pets");
+    assert!(!folder.join("images/cat_001.png").exists());
+    assert_eq!(fs::read(folder.join("labels.csv"))?, b"file,label\n");
+    Ok(())
+}
+
+/// a file whose name holds a `*` is a path like any other.
+#[cfg(unix)]
+#[test]
+fn a_file_named_with_a_star_drops_by_its_name() -> Result {
+    let sandbox = Sandbox::new()?;
+    let folder = sandbox.folder("odd")?;
+    fs::write(folder.join("a*b.txt"), b"star\n")?;
+    fs::write(folder.join("keep.txt"), b"keep\n")?;
+    ok(&sandbox.run(&["add", "../odd"])?)?;
+    ok(&sandbox.run(&["drop", "data/odd/a*b.txt"])?)?;
+    assert_eq!(
+        fs::read_to_string(sandbox.work().join("data.toml"))?,
+        "[datasets.odd]\nref = \"local\"\nexclude = [\"a[*]b.txt\"]\n"
+    );
     Ok(())
 }

@@ -96,9 +96,11 @@ struct Overall {
     what: String,
     /// the sizes the batch knows before it starts, added up, and how many files it does not.
     sizes: (u64, usize),
-    /// what the bar fills to so far. downloads run on several threads and learn sizes at once,
-    /// so each addition reads and writes it under one lock.
-    length: std::sync::Mutex<u64>,
+    /// the sizes known so far, added up, and how many files have yet to tell theirs: the bar
+    /// fills to that sum only once none is left, so it promises no time left before. downloads
+    /// run on several threads and learn sizes at once, so each addition reads and writes it under
+    /// one lock.
+    length: std::sync::Mutex<(u64, usize)>,
 }
 
 impl Overall {
@@ -132,18 +134,12 @@ impl Overall {
             let bar = context
                 .output
                 .bar("Downloading", units::count(count as u64, "file", "files"));
-            let known: Vec<u64> = sizes().flatten().collect();
-            bar.start(
-                (!known.is_empty()).then(|| known.iter().copied().fold(0, u64::saturating_add)),
-                0,
-            );
+            let (total, unknown) = sized(sizes());
+            bar.start((unknown == 0).then_some(total), 0);
             bar
         });
-        let length = std::sync::Mutex::new(sizes().flatten().fold(0, u64::saturating_add));
-        let sizes = sizes().fold((0, 0), |(total, unknown), size| match size {
-            Some(size) => (u64::saturating_add(total, size), unknown),
-            None => (total, unknown + 1),
-        });
+        let sizes = sized(sizes());
+        let length = std::sync::Mutex::new(sizes);
         Overall {
             bar,
             ticker: OnceLock::new(),
@@ -171,19 +167,64 @@ impl Overall {
         }
     }
 
+    fn kept(&self, bytes: u64) {
+        if let Some(bar) = &self.bar {
+            bar.kept(bytes);
+        }
+        if let Some(ticker) = self.ticker.get() {
+            ticker.advance(bytes);
+        }
+    }
+
     fn sized(&self, bytes: u64) {
         if let Some(bar) = &self.bar {
             let mut length = self
                 .length
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *length = length.saturating_add(bytes);
-            bar.length(*length);
+            let (total, unknown) = &mut *length;
+            *total = total.saturating_add(bytes);
+            *unknown = unknown.saturating_sub(1);
+            if *unknown == 0 {
+                bar.length(*total);
+            }
         }
         if let Some(ticker) = self.ticker.get() {
             ticker.sized(bytes);
         }
     }
+}
+
+/// the bytes a download whose server told `total` needs room for on the disk holding the cache:
+/// what is left to transfer from `resumed`, and when it `unpacks` an archive whose members nobody
+/// listed, the whole archive once more, the least its files can take. a lower bound: an archive
+/// may unpack to much more.
+fn room_needed(total: Option<u64>, resumed: u64, unpacks: bool) -> u64 {
+    total.map_or(0, |total| {
+        let left = total.saturating_sub(resumed);
+        if unpacks {
+            left.saturating_add(total)
+        } else {
+            left
+        }
+    })
+}
+
+/// `sizes` added up, and how many of them are not known.
+fn sized(sizes: impl Iterator<Item = Option<u64>>) -> (u64, usize) {
+    sizes.fold((0, 0), |(total, unknown), size| match size {
+        Some(size) => (u64::saturating_add(total, size), unknown),
+        None => (total, unknown + 1),
+    })
+}
+
+/// what the bar for a batch of `count` files says once `done` of them finished, while others
+/// may still be under way.
+fn batch(done: usize, count: usize) -> String {
+    format!(
+        "{} · {done} done",
+        units::count(count as u64, "file", "files")
+    )
 }
 
 /// the one answer a run's downloads share once a large download asks, the size above which a
@@ -338,11 +379,28 @@ impl<'a> Watch<'a> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// tells the batch the size of a download that ended without its size ever told, as one
+    /// sent in chunks does, from the bytes it received, so the batch can learn its total.
+    fn ended(&self) {
+        if self.job.fetch.expect.size.is_none() && !self.sized.swap(true, Ordering::Relaxed) {
+            self.overall.sized(self.received.load(Ordering::Relaxed));
+        }
+    }
+
     /// moves the overall progress up to `position`, never back and never twice over a byte.
     fn count(&self, position: u64) {
         let before = self.counted.fetch_max(position, Ordering::Relaxed);
         if position > before {
             self.overall.advance(position - before);
+        }
+    }
+
+    /// moves the overall progress up to `position` with bytes kept from before, which count
+    /// toward how far the batch got but not toward its speed.
+    fn count_kept(&self, position: u64) {
+        let before = self.counted.fetch_max(position, Ordering::Relaxed);
+        if position > before {
+            self.overall.kept(position - before);
         }
     }
 
@@ -360,14 +418,19 @@ impl<'a> Watch<'a> {
         let free = self.approval.cache.as_deref().map(crate::space::free);
         // a download that may have found its bytes unchanged was not asked about before
         if unknown || self.job.fetch.held.is_some() {
+            let needed = room_needed(total, resumed, unknown && self.job.fetch.unpack);
             // a disk without room asks instead, and its question names the size too
             if let (Some(cache), Some(free)) = (self.approval.cache.as_deref(), free)
                 && !self.yes
-                && crate::space::short(left, free).is_some()
+                && crate::space::short(needed, free).is_some()
             {
-                let doing = format!("downloading {}", self.job.label);
+                let doing = if needed > left {
+                    format!("downloading and unpacking {}", self.job.label)
+                } else {
+                    format!("downloading {}", self.job.label)
+                };
                 let free = free.unwrap_or_default();
-                self.approve(|| super::ask_room(self.output, &doing, left, free, cache))?;
+                self.approve(|| super::ask_room(self.output, &doing, needed, free, cache))?;
             } else if left > self.approval.above {
                 let size = units::size(left);
                 self.approve(|| super::ask(self.output, self.yes, &self.job.label, &size))?;
@@ -391,7 +454,7 @@ impl<'a> Watch<'a> {
         bar.message("Downloading", self.job.label.clone());
         bar.start(total, resumed);
         self.held.keep(resumed, resumable);
-        self.count(resumed);
+        self.count_kept(resumed);
         Ok(())
     }
 
@@ -403,10 +466,19 @@ impl<'a> Watch<'a> {
                 self.bar().message("Waiting", what.clone());
                 *self.waited() = Some(self.output.ticker("Waiting", what, [None]));
             }
-            // no bar yet: the download may still wait for a free slot
+            // no new bar: the download may still wait for a free slot. a lone download's bar,
+            // already showing, says what it goes on from
             Event::Kept { bytes, resumable } => {
                 self.held.keep(bytes, resumable);
                 self.earlier.store(bytes, Ordering::Relaxed);
+                if let Some(bar) = self.bar.get()
+                    && bytes > 0
+                {
+                    bar.message(
+                        "Checking",
+                        format!("{label} · {} kept from an earlier run", units::size(bytes)),
+                    );
+                }
             }
             Event::Started {
                 total,
@@ -701,6 +773,7 @@ async fn run_each(
                     }
                     fetched => fetched,
                 };
+                watch.ended();
                 if let Ok(found) = &fetched
                     && found
                         .name
@@ -730,7 +803,7 @@ async fn run_each(
                 results[index] = Some(Ok(fetched));
                 done += 1;
                 if let Some(bar) = &overall.bar {
-                    bar.message("Downloading", format!("{done} of {count} files"));
+                    bar.message("Downloading", batch(done, count));
                 }
             }
             // a file that failed on its own leaves nothing the next run goes on from
@@ -1358,6 +1431,104 @@ mod tests {
             })
             .unwrap();
         assert!(overall.ticker.get().is_some());
+    }
+
+    /// a batch whose sizes are not all known has no total to fill to, so its bar promises no
+    /// time left, until the last size is told; each size counts once.
+    #[test]
+    fn a_batch_has_a_total_only_once_every_size_is_known() {
+        let context = Context::new(Output::new(
+            Style {
+                color: false,
+                unicode: false,
+                interactive: true,
+                watched: false,
+                links: false,
+            },
+            Level::Normal,
+            false,
+            false,
+        ));
+        let job = |size| {
+            let mut fetch = Fetch::new(Url::parse("https://example.org/a.bin").unwrap());
+            fetch.expect.size = size;
+            Job {
+                fetch,
+                label: "a/a.bin".to_owned(),
+                dataset: None,
+                again: None,
+            }
+        };
+        let jobs = [job(Some(100)), job(None), job(Some(50)), job(None)];
+        let overall = Overall::new(&context, &jobs);
+        let total = || overall.bar.as_ref().and_then(Bar::total);
+        assert_eq!(total(), None, "150 B is not what the batch fills to");
+        overall.sized(10);
+        assert_eq!(total(), None);
+        overall.sized(20);
+        assert_eq!(total(), Some(180));
+        assert_eq!(
+            batch(1, 12),
+            "12 files · 1 done",
+            "four more may be under way"
+        );
+    }
+
+    /// an archive whose size only its server told, and which is unpacked once it is in, needs
+    /// room for what is left to transfer and for its files once more, at least the archive's
+    /// size, when nobody listed them; a file kept as it came, or not an archive, needs only the
+    /// transfer.
+    #[test]
+    fn an_archive_whose_server_told_its_size_needs_room_to_unpack_it() {
+        const MB: u64 = 1_000_000;
+        assert_eq!(room_needed(Some(MB), 0, true), 2 * MB);
+        assert_eq!(room_needed(Some(MB), 400_000, true), 1_600_000);
+        assert_eq!(room_needed(Some(MB), 0, false), MB);
+        assert_eq!(
+            room_needed(None, 5, true),
+            0,
+            "received bytes tell the rest"
+        );
+        assert_eq!(room_needed(Some(u64::MAX), 0, true), u64::MAX);
+    }
+
+    /// a lone download that finds bytes an earlier run kept says so on its bar while it gets
+    /// ready to go on from them, before the server answers, rather than an empty bar.
+    #[test]
+    fn a_kept_part_is_told_before_the_download_starts() {
+        let context = Context::new(Output::new(
+            Style {
+                color: false,
+                unicode: false,
+                interactive: true,
+                watched: false,
+                links: false,
+            },
+            Level::Normal,
+            false,
+            false,
+        ));
+        let job = Job {
+            fetch: Fetch::new(Url::parse("https://example.org/big.bin").unwrap()),
+            label: "big/big.bin".to_owned(),
+            dataset: None,
+            again: None,
+        };
+        let overall = Overall::new(&context, std::slice::from_ref(&job));
+        let approval = Approval::new(crate::settings::ASK_ABOVE);
+        let held = Held::default();
+        let watch = Watch::new(&job, &context.output, &overall, &approval, false, &held);
+        watch.bar();
+        watch
+            .on(&Event::Kept {
+                bytes: 900,
+                resumable: Resumable::Yes,
+            })
+            .unwrap();
+        assert_eq!(
+            watch.bar().told().as_deref(),
+            Some("big/big.bin · 900 B kept from an earlier run")
+        );
     }
 
     #[test]
