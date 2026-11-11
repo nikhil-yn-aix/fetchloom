@@ -26,6 +26,18 @@ some speedups depend on the system and fall back without failing:
 | reflinks, which share bytes until a file changes | btrfs, xfs, apfs, refs and dev drive | hardlinks |
 | hardlinks | ntfs, ext4, hfs+ and other filesystems that support them | copies when links are unavailable or disabled, including fat, exfat and recognized synced folders |
 
+## archives
+
+fetchloom unpacks zip, 7z and tar archives itself on every system. it leaves a `.rar` packed, and the warning's help names a program for the system it runs on and a command that unpacks the archive outside the data folder. for `data/sample/sample.rar`, run from the project's folder:
+
+| system | program | the help |
+|---|---|---|
+| linux | unrar, rarlab's free reader, from the distribution's packages: `unrar` in ubuntu's multiverse, debian's non-free, rpm fusion and arch | `unrar x data/sample/sample.rar sample-unpacked/` |
+| macos | unar, from homebrew | `brew install unar`, then `unar -D -o sample-unpacked data/sample/sample.rar` |
+| windows | 7-Zip, from winget | `winget install 7zip.7zip`, then, in powershell, `& "C:\Program Files\7-Zip\7z.exe" x data\sample\sample.rar -osample-unpacked` |
+
+macos's own `tar` and windows' own `tar.exe` are libarchive builds, and libarchive 3.7.2 refused solid rar4 and rar2 archives, rar5 files with filters and rar5 volumes that unrar read, so the help names programs that read them. unrar makes `sample-unpacked/` when the trailing `/` names a folder; unar's `-D` puts the files straight into it, as 7-Zip's `-o` does. [decisions](../../dev/decisions.md#storage-and-requests) links the sources.
+
 ## terminals
 
 any terminal works. colors, symbols and clickable links adapt to what the terminal says about itself:

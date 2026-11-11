@@ -4,7 +4,7 @@ fetchloom fetches and pins published inputs; it leaves analysis, publication and
 
 | outside fetchloom | what to use or expect |
 |---|---|
-| preprocessing and workflow execution | call fetchloom from make, snakemake, nextflow or your script |
+| running preprocessing steps and workflows | this version declares [recipes](recipes.md) and shows what a build would run; to run steps now, call fetchloom from make, snakemake, nextflow or your script |
 | publishing and uploads | use the data repository's upload interface |
 | data branches and merges | manage produced data separately from fetched inputs |
 | cloud copying, and writing mirrors | use a transfer application such as rclone; fetchloom reads [mirrors](mirrors.md) but does not fill them |
@@ -13,7 +13,7 @@ fetchloom fetches and pins published inputs; it leaves analysis, publication and
 | plugins | source adapters live in the fetchloom crate |
 | fetchloom accounts, hosting and telemetry | fetchloom is a local command |
 | controlled-data access approval | request access from the institution or owner |
-| rar extraction | keep the packed file and use another decoder |
+| rar extraction | the `.rar` stays packed, and its warning names a command that unpacks it outside the data folder: unrar on linux, unar on macos, 7-Zip on windows |
 | recursive archive extraction | nested archives remain files |
 | cross-user cache administration | cache writers are trusted; no group-permission management is provided. [one cache for a whole lab](hpc.md#one-cache-for-a-whole-lab) shows how to share one by hand |
 | verified erasure of deleted data | fetchloom deletes files without overwriting them; [deleting a dataset from a machine](concepts.md#deleting-a-dataset-from-a-machine) lists the copies to remove |

@@ -516,6 +516,7 @@ async fn import_held(
     let source = import_entry(manifest, supplied.as_deref(), args)?;
     let walked = import::walk(&start, shown, &source, &context.stop)?;
     tell_skipped(&context.output, shown, &walked.skipped);
+    tell_system(&context.output, shown, &walked.system);
     let pinned = supplied
         .as_ref()
         .and_then(|name| current(old.as_ref(), name, &manifest.datasets[name.as_str()]));
@@ -878,6 +879,24 @@ fn tell_skipped(output: &Output, shown: &str, skipped: &[String]) {
             "left out {} in {shown}, such as {first}, which fetchloom never follows or imports",
             units::count(skipped.len() as u64, "link or special file", "links and special files")
         )),
+    }
+}
+
+/// says what an import left out as the system's own, such as finder's `.DS_Store`.
+fn tell_system(output: &Output, shown: &str, system: &[String]) {
+    match system {
+        [] => {}
+        [one] => output.step(
+            "Skipped",
+            &format!("{one} in {shown}, which the system makes"),
+        ),
+        [first, rest @ ..] => output.step(
+            "Skipped",
+            &format!(
+                "{first} and {} more the system makes in {shown}",
+                rest.len()
+            ),
+        ),
     }
 }
 
@@ -1710,10 +1729,7 @@ fn tell_added(work: &Loop<'_>, manifest: &Manifest, name: &str, here: &Path) -> 
 
 /// `path`, relative to the project's folder, as it reads from `here`, a folder inside it.
 fn from_here(project: &Project, here: &Path, path: &str) -> String {
-    let depth = here
-        .strip_prefix(&project.root)
-        .map_or(0, |inside| inside.components().count());
-    format!("{}{path}", "../".repeat(depth))
+    format!("{}{path}", super::up_to(&project.root, here))
 }
 
 fn has_files(work: &Loop<'_>, manifest: &Manifest, name: &str) -> Result<bool, Error> {

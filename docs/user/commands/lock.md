@@ -19,7 +19,7 @@ fetchloom lock [options]
 
 | option | effect |
 |---|---|
-| `--check` | check manifest membership, spec hashes and `extract` without changing anything |
+| `--check` | check manifest membership, spec hashes and `extract`, and that each recipe is built as data.lock pins it, without changing anything |
 | `--upgrade [name ...]` | resolve named datasets again; with no names, consider every dataset |
 | `-n`, `--dry-run` | list what locking would change without writing `data.lock` or downloading |
 | `--ours <name>` | after a git merge, keep the checked-out branch's side of a dataset the two sides changed each their own way; repeat it for more |
@@ -42,6 +42,8 @@ already pinned ordinary files need not be cached. a source that supplies SHA-256
 
 `lock --check` is silent on success at normal verbosity. it checks the manifest against the lock, not local file contents. an empty manifest passes even without a lock; `sync --locked` instead requires `data.lock` to exist.
 
+a [recipe](../recipes.md) is pinned only by `fetchloom build`, so `lock` keeps a recipe's pin as it is while `data.toml` has the recipe, and drops it with the recipe. `lock --check` reads each recipe's code and fails with `build.needed`, exit 60, when data.lock pins no result for it or something it is made from moved since, after any `lock.outdated` finding.
+
 ## upgrading
 
 `--upgrade` revalidates unchecksummed URLs and files whose source now states an MD5 that `data.lock` lacks. a specifically versioned reference still names that version. edit `ref` if you want another explicit version.
@@ -60,7 +62,7 @@ a git merge that could not combine two changes leaves both sides in `data.toml` 
 - a dataset both sides have alike stays. two pins of the same files made at different times are alike.
 - a dataset each side changed its own way stops the merge with `unconfirmed`, exit 1, naming each one, and nothing is written. `--ours <name>` keeps the checked-out branch's side and `--theirs <name>` the merged branch's, its entry in `data.toml` and its pin alike. `--yes` never picks a side.
 
-a dataset's pin follows its merged entry: one side's pin is kept only when it answers that entry, so a dataset whose entry no pin answers is left for the next `fetchloom sync` or `fetchloom lock` to pin, with a warning. the merge writes `data.toml`, the lists in `data.lock.d` the kept pins name, and `data.lock`, then removes the lists no pin names. `--dry-run` shows the merge without writing, and `--check` and `--upgrade` stop as other commands do until the merge is written. a dataset with the same values but other comments on each side keeps one side's text, with a warning naming it; `[project]` and comments outside the datasets must agree, or the merge stops and asks for that part by hand.
+a dataset's pin follows its merged entry: one side's pin is kept only when it answers that entry, so a dataset whose entry no pin answers is left for the next `fetchloom sync` or `fetchloom lock` to pin, with a warning. a [recipe](../recipes.md)'s result merges as a pin does: taken from the side that built it anew, with a choice needed when both sides built it their own way, and dropped with the recipe; a merged data.toml whose recipes would not read, such as one side's recipe reading a dataset the other side removed, stops the merge and names why. the merge writes `data.toml`, the lists in `data.lock.d` the kept pins name, and `data.lock`, then removes the lists no pin names. `--dry-run` shows the merge without writing, and `--check` and `--upgrade` stop as other commands do until the merge is written. a dataset with the same values but other comments on each side keeps one side's text, with a warning naming it; `[project]` and comments outside the datasets must agree, or the merge stops and asks for that part by hand.
 
 telling an addition on one side from a removal on the other needs the merge base, what both branches started from. `lock` reads it from the `|||||||` section of git's `diff3` and `zdiff3` conflict styles, or else asks git for it from its index. that git must be 2.45 or later, found on `PATH` outside the project; it runs with no shell and no input, under a time and size limit, and with `--no-lazy-fetch`, so it never reaches the network. without a base, every dataset the sides disagree on needs a choice. `git config merge.conflictStyle zdiff3` before merging lets an older git show the base too.
 
@@ -87,7 +89,7 @@ with `--json`, `result.merge` has the arrays `from_ours`, `from_theirs`, `same`,
 
 ## exit codes
 
-0 means pins were updated, a merge was written or a check passed. a stale lock under `--check` exits 1 with `lock.outdated`, and a merge that needs a choice exits 1 with `unconfirmed`. incompatible options exit 2, as do `--ours` and `--theirs` without conflict lines, or naming a dataset that needs no choice. conflict lines out of git's order, or a side that does not read, exit 50 with `project.invalid`. resolution, download and local failures use the [shared exit codes](../reference/exit-codes.md).
+0 means pins were updated, a merge was written or a check passed. a stale lock under `--check` exits 1 with `lock.outdated`, a recipe data.lock does not pin as built now exits 60 with `build.needed`, and a merge that needs a choice exits 1 with `unconfirmed`. incompatible options exit 2, as do `--ours` and `--theirs` without conflict lines, or naming a dataset that needs no choice. conflict lines out of git's order, or a side that does not read, exit 50 with `project.invalid`. resolution, download and local failures use the [shared exit codes](../reference/exit-codes.md).
 
 ## common mistakes
 

@@ -7,7 +7,7 @@ fetchloom is uv for research data on windows, linux and macos, on x86_64 and arm
 - [front page](README.md): install and quick start
 - [user guide](docs/user/README.md): every user page and when to read it
 - [getting started](docs/user/getting-started.md): install from source until the first release, first project, restoring and undoing it
-- [concepts](docs/user/concepts.md): manifest, lock, cache, placement, archives and offline preparation
+- [concepts](docs/user/concepts.md): manifest, lock, cache, placement, archives, webdataset shards and offline preparation
 - [recipes](docs/user/recipes.md): datasets a command makes from others, declared with from, run, code and env, keyed by content, and reported as `build.needed` when they change
 - [commands](docs/user/commands/README.md): command table, global options and terminal output
 - [add](docs/user/commands/add.md): add and pin datasets, matching current references, a list of links with `-i`, or files on this machine pinned by their bytes with `ref = "local"`; recovery copies stay out of logs
@@ -20,6 +20,7 @@ fetchloom is uv for research data on windows, linux and macos, on x86_64 and arm
 - [status](docs/user/commands/status.md): local differences and success-with-differences behavior
 - [path](docs/user/commands/path.md): absolute paths, an implicit sync of that dataset alone, `--locked` and the `result.path` JSON answer
 - [remove](docs/user/commands/remove.md): remove entries and unchanged managed files
+- [drop](docs/user/commands/drop.md): leave files out of a dataset for good, such as bad samples, as patterns in data.toml, offline; files inside an archive by its members table, files a source lists by exclude with data.lock rewritten
 - [get](docs/user/commands/get.md): one-off downloads into a folder or, with `-o`, one checked file at a path that is never replaced without `--force`; batch folders, cancellable link lists with an optional SHA-256 a line and output-folder link rules
 - [cache](docs/user/commands/cache.md): inspection, exclusively locked garbage collection and verification; filesystem failures retain their causes
 - [settings](docs/user/commands/settings.md): each setting's value and origin: variable, settings file, machine or default
@@ -41,13 +42,13 @@ fetchloom is uv for research data on windows, linux and macos, on x86_64 and arm
 - [JSON output](docs/user/reference/json-output.md): schema, command results, serialization and stdout failures, partial cache failures and work counters
 - [exit codes](docs/user/reference/exit-codes.md): stable error kinds and recovery decisions
 - [environment](docs/user/reference/environment.md): runtime settings, credentials and color behavior
-- [compatibility](docs/user/reference/compatibility.md): configured platform targets, terminals and build requirements
+- [compatibility](docs/user/reference/compatibility.md): configured platform targets, the program each system uses for a `.rar` fetchloom leaves packed, terminals and build requirements
 - [cache folder](docs/user/reference/cache-folder.md): shared cache layout, durable records, URL fingerprints and unreadable change-mark errors
 - [project folder](docs/user/reference/project-folder.md): finding the project inside its git repository, owner records, placement state and metadata publication
 - [scripting](docs/user/scripting.md): JSON recipes, conflict checks and the python helper
 - [mirrors](docs/user/mirrors.md): folders and web servers that hold pinned files by SHA-256, asked before sources and checked before use; folders are read offline
 - [CI](docs/user/ci.md): a cache kept between jobs and keyed on data.lock, recipes for github actions and gitlab, keys from CI secrets and exact-input checks
-- [clusters](docs/user/hpc.md): home and scratch disks, many jobs, offline compute nodes, shared-disk locks, one cache for a lab and backups that keep hardlinks
+- [clusters](docs/user/hpc.md): home and scratch disks, many jobs, inode quotas and webdataset shards, offline compute nodes, shared-disk locks, one cache for a lab and backups that keep hardlinks
 - [notebooks and containers](docs/user/notebooks.md): where the cache lasts on hosted notebooks, dev containers and codespaces, read-only roots, a kubernetes job and small disks
 - [AI agents](docs/user/ai-agents.md): the agent skill, JSON contract and why there is no MCP server
 - [agent skill](skills/fetchloom/SKILL.md): which command fits which task, safe flags and reading failures

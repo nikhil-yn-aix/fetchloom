@@ -14,7 +14,7 @@ use super::super::Context;
 use super::super::cache::needed_by_all;
 use super::draft::Draft;
 use super::{Loop, job};
-use crate::archive::{self, Packed, Unpacked};
+use crate::archive::{self, Packed, System, Unpacked};
 use crate::cache::Cache;
 use crate::digest::Sha256;
 use crate::error::{Error, Kind};
@@ -178,15 +178,43 @@ pub(in crate::cli) fn drop_archives(cache: &Cache, archives: &[Sha256], current:
 }
 
 impl Loop<'_> {
-    /// learns what every new archive in `drafts` unpacks to, and says which archives stay packed.
-    pub(super) async fn unpack_drafts(&self, drafts: &mut [Draft]) -> Result<(), Error> {
+    /// hints, before anything downloads, that dataset `name` holds numbered tar shards its
+    /// `draft` would unpack. `added` says it came from `add`'s command line, where --no-extract
+    /// keeps them packed as well.
+    pub(super) fn hint_shards(&self, name: &str, draft: &Draft, added: bool) {
+        if !self.context.output.shows_hints() {
+            return;
+        }
+        if let Some(shards) = draft.shards() {
+            let keep = if added {
+                "--no-extract, or extract = false in data.toml"
+            } else {
+                "extract = false in data.toml"
+            };
+            self.context.output.hint(&shards.hint(name, keep));
+        }
+    }
+
+    /// learns what every new archive in `drafts` unpacks to, and says which archives stay packed
+    /// and how a person can unpack them, outside the data folder `manifest` sets.
+    pub(super) async fn unpack_drafts(
+        &self,
+        manifest: &Manifest,
+        drafts: &mut [Draft],
+    ) -> Result<(), Error> {
         let mut slots = Vec::new();
         let mut unpacks = Vec::new();
+        let here = std::env::current_dir().unwrap_or_else(|_| self.project.root.clone());
+        let up = crate::cli::up_to(&self.project.root, &here);
         for (index, draft) in drafts.iter_mut().enumerate() {
-            for (label, format) in draft.left_packed() {
-                self.context.output.warn(&format!(
-                    "{label} stays packed, since fetchloom does not unpack {format}"
-                ));
+            for (dataset, path, format) in draft.left_packed() {
+                let placed = format!("{up}{}/{path}", plan::folder(manifest, dataset));
+                self.context.output.warn_with(
+                    &format!(
+                        "{dataset}/{path} stays packed, since fetchloom does not unpack {format}"
+                    ),
+                    &archive::unpack_elsewhere(System::RUNNING, &placed, &up, "extract = false"),
+                );
             }
             for todo in draft.unknown_archives(&self.cache) {
                 slots.push((index, todo.file));

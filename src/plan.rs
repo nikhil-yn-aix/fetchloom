@@ -8,9 +8,10 @@ use crate::archive;
 use crate::cache::{Cache, Member};
 use crate::digest::Sha256;
 use crate::error::{Error, Kind};
+use crate::glob::{self, Glob};
 use crate::name;
 use crate::project::lock::{Lock, Locked, LockedFile};
-use crate::project::manifest::{self, Manifest};
+use crate::project::manifest::{self, Manifest, MemberFilter, Members, Source};
 
 /// one file a lock places.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,33 +98,103 @@ fn planned<'a>(
     let span = tracing::debug_span!("plan", files = tracing::field::Empty).entered();
     let mut plan = Plan::default();
     for dataset in datasets {
-        let Some(entry) = manifest.datasets.get(&dataset.name) else {
+        // a recipe's files come only from a build, never from a source pin left under its name
+        let Some((entry, source)) = manifest
+            .datasets
+            .get(&dataset.name)
+            .and_then(|entry| Some((entry, entry.source()?)))
+        else {
             continue;
         };
-        expand(
+        let folder = folder(manifest, &dataset.name);
+        // a pin data.toml has moved past is planned as it stands until sync pins again, so its
+        // member filters may not fit it yet
+        let current = dataset.drift(entry).is_none();
+        if current {
+            archives_named(&dataset.name, source, dataset)?;
+        }
+        let (targets, unknown) = (plan.targets.len(), plan.unknown.len());
+        let expanded = expand(
             &mut plan,
             &dataset.name,
-            &folder(manifest, &dataset.name),
+            &folder,
             entry.copy,
             &dataset.files,
+            &source.members,
             members,
         );
+        if let Err(error) = expanded {
+            if current {
+                return Err(error);
+            }
+            plan.targets.truncate(targets);
+            plan.unknown.truncate(unknown);
+            let unfiltered = Members::new();
+            expand(
+                &mut plan,
+                &dataset.name,
+                &folder,
+                entry.copy,
+                &dataset.files,
+                &unfiltered,
+                members,
+            )?;
+        }
     }
     check(&plan.targets, Patterns::InDataToml)?;
     span.record("files", plan.targets.len());
     Ok(plan)
 }
 
+/// refuses a members table that names no archive the dataset's pin unpacks, as when an upgrade
+/// renamed it: the files it left out would come back without a word.
+fn archives_named(name: &str, source: &Source, locked: &Locked) -> Result<(), Error> {
+    let archives: Vec<&str> = locked
+        .files
+        .iter()
+        .filter(|file| file.unpacks_to.is_some())
+        .map(|file| file.path.as_str())
+        .collect();
+    let Some((archive, filter)) = source
+        .members
+        .iter()
+        .find(|(archive, _)| !archives.contains(&archive.as_str()))
+    else {
+        return Ok(());
+    };
+    let error = Error::new(
+        Kind::ProjectInvalid,
+        format!("members.\"{archive}\" in datasets.{name} names no archive data.lock pins for it"),
+    );
+    let error = match filter.lines.get("members") {
+        Some(line) => error.detail(line.clone()),
+        None => error,
+    };
+    Err(error.help(match archives.first() {
+        Some(first) => format!("name an archive by its path in data.lock, such as \"{first}\""),
+        None => format!(
+            "datasets.{name} has no archive fetchloom unpacks, so remove its members tables"
+        ),
+    }))
+}
+
 /// adds where one dataset's files land in `folder`, an archive standing for the files `members`
-/// says it unpacked to.
+/// says it unpacked to that its table in `filters` keeps. where each kept file lands is decided
+/// from every file the archive holds, so a filter never moves another file.
+///
+/// # Errors
+///
+/// `project.invalid` for a table whose select matches no file of its archive, or that leaves the
+/// archive no file.
 pub(crate) fn expand<'a>(
     plan: &mut Plan<'a>,
     dataset: &'a str,
     folder: &str,
     copy: bool,
     files: &'a [LockedFile],
+    filters: &Members,
     members: &dyn Fn(&LockedFile) -> Option<Vec<Member>>,
-) {
+) -> Result<(), Error> {
     let alone = files.len() == 1;
     for file in files {
         let target = |path: &str, sha256, size| Target {
@@ -143,13 +214,155 @@ pub(crate) fn expand<'a>(
             plan.unknown.push((dataset, file));
             continue;
         };
+        let filter = filters.get(&file.path);
+        if let Some(filter) = filter {
+            selected(dataset, &file.path, filter, &members)?;
+        }
+        let before = plan.targets.len();
         for (member, path) in members
             .iter()
             .zip(unpacked_paths(&file.path, alone, &members))
         {
-            plan.targets.push(target(&path, member.sha256, member.size));
+            if filter.is_none_or(|filter| filter.keeps(&member.path)) {
+                plan.targets.push(target(&path, member.sha256, member.size));
+            }
+        }
+        if let Some(filter) = filter
+            && plan.targets.len() == before
+            && !members.is_empty()
+        {
+            let error = Error::new(
+                Kind::ProjectInvalid,
+                format!(
+                    "select and exclude in members.\"{}\" of datasets.{dataset} leave no file of {}",
+                    file.path,
+                    archive_name(&file.path)
+                ),
+            );
+            let line = ["exclude", "select", "members"]
+                .iter()
+                .find_map(|key| filter.lines.get(key));
+            return Err(match line {
+                Some(line) => error.detail(line.clone()),
+                None => error,
+            }
+            .help(format!(
+                "loosen the patterns, or exclude \"{}\" in datasets.{dataset} to leave the whole archive out",
+                crate::glob::escape(&file.path)
+            )));
         }
     }
+    Ok(())
+}
+
+/// refuses a select pattern of `filter` that matches no file the archive at `archive` holds,
+/// showing one, or the pattern that would match once the archive's top folder leads it.
+fn selected(
+    dataset: &str,
+    archive: &str,
+    filter: &MemberFilter,
+    members: &[Member],
+) -> Result<(), Error> {
+    if filter.select.is_empty() {
+        return Ok(());
+    }
+    let paths: HashSet<&str> = members.iter().map(|member| member.path.as_str()).collect();
+    let found = |glob: &Glob| match glob.literal() {
+        Some(path) => paths.contains(path.as_str()),
+        None => members.iter().any(|member| glob.matches(&member.path)),
+    };
+    let Some(unmatched) = filter.select.globs().iter().find(|glob| !found(glob)) else {
+        return Ok(());
+    };
+    let name = archive_name(archive);
+    let error = Error::new(
+        Kind::ProjectInvalid,
+        format!(
+            "the select pattern \"{}\" in members.\"{archive}\" of datasets.{dataset} matches no file inside {name}",
+            unmatched.as_str()
+        ),
+    );
+    let error = match filter.lines.get("select") {
+        Some(line) => error.detail(line.clone()),
+        None => error,
+    };
+    let topped = common_top(members)
+        .map(|top| format!("{top}/{}", unmatched.as_str().trim_start_matches('/')))
+        .filter(|topped| Glob::new(topped).is_ok_and(|glob| found(&glob)));
+    Err(error.help(match (topped, members.first()) {
+        (Some(topped), _) => {
+            format!("try \"{topped}\": paths inside an archive start with its top folder")
+        }
+        (None, Some(example)) => format!("paths inside {name} look like \"{}\"", example.path),
+        (None, None) => format!("{name} holds no files"),
+    }))
+}
+
+/// the last part of an archive's path, its file name.
+fn archive_name(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
+/// a dataset exclude pattern that matches files inside an archive. a dataset's own patterns
+/// choose among the files its source lists, so it leaves those files where they are, though a
+/// person who wrote it most likely meant to leave them out.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Unreached {
+    pub(crate) dataset: String,
+    pub(crate) pattern: String,
+    /// the archives the files are inside, by their paths in data.lock, each once.
+    pub(crate) archives: Vec<String>,
+    /// the files, by their paths in the project.
+    pub(crate) paths: Vec<String>,
+}
+
+/// each exclude pattern of a dataset that matches a planned file inside an archive by the
+/// file's path below the dataset's folder, the path a person sees.
+pub(crate) fn unreached(manifest: &Manifest, targets: &[Target]) -> Vec<Unreached> {
+    let mut found: Vec<Unreached> = Vec::new();
+    let mut by_dataset: HashMap<&str, Option<(String, glob::Set)>> = HashMap::new();
+    for target in targets
+        .iter()
+        .filter(|target| target.locked.unpacks_to.is_some())
+    {
+        let Some((inside, excluded)) = by_dataset
+            .entry(target.dataset)
+            .or_insert_with(|| {
+                let source = manifest.datasets.get(target.dataset)?.source()?;
+                let inside = format!("{}/", folder(manifest, target.dataset));
+                (!source.exclude.is_empty())
+                    .then(|| (inside, glob::Set::new(source.exclude.clone())))
+            })
+            .as_ref()
+        else {
+            continue;
+        };
+        let Some(glob) = target
+            .path
+            .strip_prefix(inside.as_str())
+            .and_then(|path| excluded.matching(path))
+        else {
+            continue;
+        };
+        let at = found
+            .iter()
+            .position(|seen| seen.dataset == target.dataset && seen.pattern == glob.as_str())
+            .unwrap_or_else(|| {
+                found.push(Unreached {
+                    dataset: target.dataset.to_owned(),
+                    pattern: glob.as_str().to_owned(),
+                    archives: Vec::new(),
+                    paths: Vec::new(),
+                });
+                found.len() - 1
+            });
+        let unreached = &mut found[at];
+        if !unreached.archives.contains(&target.locked.path) {
+            unreached.archives.push(target.locked.path.clone());
+        }
+        unreached.paths.push(target.path.clone());
+    }
+    found
 }
 
 /// where the patterns that decide a dataset's files are set, so a clash says where to change
@@ -450,6 +663,225 @@ mod tests {
         paths
     }
 
+    /// data.toml `text` with `datasets` pinned as it asks, each archive among them one that
+    /// unpacks.
+    fn pinned(text: &str, datasets: &[(&str, &[&str])]) -> (Manifest, Lock) {
+        let manifest = manifest(text);
+        let mut locked = lock(datasets);
+        for dataset in &mut locked.datasets {
+            if let Some(source) = manifest.datasets[&dataset.name].source() {
+                dataset.spec = crate::project::lock::spec(source);
+            }
+            for file in &mut dataset.files {
+                if archive::by_name(&file.path) == Some(archive::Packed::Archive) {
+                    file.unpacks_to = Some(digest::sha256(file.path.as_bytes()));
+                }
+            }
+        }
+        (manifest, locked)
+    }
+
+    /// where `lock` places its files when each archive unpacks to the members `archives` names
+    /// for its path, in the order planned.
+    fn placed_from(
+        manifest: &Manifest,
+        lock: &Lock,
+        archives: &[(&str, &[&str])],
+    ) -> Result<Vec<String>, Error> {
+        let members = |file: &LockedFile| {
+            archives
+                .iter()
+                .find(|(archive, _)| *archive == file.path)
+                .map(|(_, paths)| paths.iter().map(|path| member(path)).collect())
+        };
+        Ok(plan(manifest, lock, &members)?
+            .targets
+            .into_iter()
+            .map(|target| target.path)
+            .collect())
+    }
+
+    /// a filter decides which members are placed, never where: a kept file lands where it would
+    /// without the filter, though the files left show no folder they all share.
+    #[test]
+    fn member_filters_leave_other_members_where_they_were() {
+        let members: &[&str] = &["top/a.csv", "top/b.csv", "other.txt"];
+        let (plain, locked) = pinned(ONE, &[("a", &["x.zip"])]);
+        let everything = placed_from(&plain, &locked, &[("x.zip", members)]).unwrap();
+        assert_eq!(
+            everything,
+            ["data/a/top/a.csv", "data/a/top/b.csv", "data/a/other.txt"]
+        );
+        let (filtered, locked) = pinned(
+            &format!("{ONE}[datasets.a.members.\"x.zip\"]\nexclude = \"other.txt\"\n"),
+            &[("a", &["x.zip"])],
+        );
+        assert_eq!(
+            placed_from(&filtered, &locked, &[("x.zip", members)]).unwrap(),
+            ["data/a/top/a.csv", "data/a/top/b.csv"]
+        );
+        let (selected, locked) = pinned(
+            &format!(
+                "{ONE}[datasets.a.members.\"x.zip\"]\nselect = \"top/*.csv\"\nexclude = \"top/a.csv\"\n"
+            ),
+            &[("a", &["x.zip"])],
+        );
+        assert_eq!(
+            placed_from(&selected, &locked, &[("x.zip", members)]).unwrap(),
+            ["data/a/top/b.csv"]
+        );
+    }
+
+    /// two archives of one dataset may hold the same path; a table names one archive.
+    #[test]
+    fn a_member_exclude_reaches_only_its_own_archive() {
+        let both: &[&str] = &["images/x.png", "labels.csv"];
+        let (manifest, locked) = pinned(
+            &format!("{ONE}[datasets.a.members.\"train.zip\"]\nexclude = [\"images/x.png\"]\n"),
+            &[("a", &["test.zip", "train.zip"])],
+        );
+        assert_eq!(
+            placed_from(
+                &manifest,
+                &locked,
+                &[("train.zip", both), ("test.zip", both)]
+            )
+            .unwrap(),
+            [
+                "data/a/test/images/x.png",
+                "data/a/test/labels.csv",
+                "data/a/train/labels.csv"
+            ]
+        );
+    }
+
+    /// once an upgrade renames the archive, a table under its old name must follow it rather
+    /// than let the files it left out return. a pin data.toml has moved past is planned as it
+    /// stands until sync pins again.
+    #[test]
+    fn a_members_table_for_an_archive_the_lock_does_not_pin_is_refused() {
+        let text = format!("{ONE}\n[datasets.a.members.\"pets.zip\"]\nexclude = \"x\"\n");
+        let (manifest, locked) = pinned(&text, &[("a", &["README", "pets-v2.zip"])]);
+        let error = placed_from(&manifest, &locked, &[("pets-v2.zip", &["x", "y"])]).unwrap_err();
+        assert_eq!(error.kind, Kind::ProjectInvalid);
+        assert_eq!(
+            error.message,
+            "members.\"pets.zip\" in datasets.a names no archive data.lock pins for it"
+        );
+        assert_eq!(
+            error.details,
+            ["data.toml:4   [datasets.a.members.\"pets.zip\"]"]
+        );
+        assert_eq!(
+            error.help.as_deref(),
+            Some("name an archive by its path in data.lock, such as \"pets-v2.zip\"")
+        );
+        let (manifest, mut stale) = pinned(&text, &[("a", &["README", "pets-v2.zip"])]);
+        stale.datasets[0].spec = "sha256:older".to_owned();
+        assert_eq!(
+            placed_from(&manifest, &stale, &[("pets-v2.zip", &["x", "y"])]).unwrap(),
+            ["data/a/README", "data/a/pets-v2/x", "data/a/pets-v2/y"]
+        );
+    }
+
+    #[test]
+    fn an_unmatched_member_select_suggests_the_top_folder() {
+        let members: &[&str] = &["pets-v1/images/cat.png", "pets-v1/labels.csv"];
+        for (select, help) in [
+            (
+                "images/cat.png",
+                "try \"pets-v1/images/cat.png\": paths inside an archive start with its top folder",
+            ),
+            (
+                "pictures/*.png",
+                "paths inside pets.zip look like \"pets-v1/images/cat.png\"",
+            ),
+        ] {
+            let (manifest, locked) = pinned(
+                &format!("{ONE}[datasets.a.members.\"pets.zip\"]\nselect = [\"{select}\"]\n"),
+                &[("a", &["pets.zip"])],
+            );
+            let error = placed_from(&manifest, &locked, &[("pets.zip", members)]).unwrap_err();
+            assert_eq!(error.kind, Kind::ProjectInvalid);
+            assert_eq!(
+                error.message,
+                format!(
+                    "the select pattern \"{select}\" in members.\"pets.zip\" of datasets.a matches no file inside pets.zip"
+                )
+            );
+            assert_eq!(
+                error.details,
+                [format!("data.toml:4   select = [\"{select}\"]")]
+            );
+            assert_eq!(error.help.as_deref(), Some(help));
+        }
+    }
+
+    #[test]
+    fn member_filters_that_leave_an_archive_no_file_are_refused() {
+        let (manifest, locked) = pinned(
+            &format!("{ONE}[datasets.a.members.\"pets.zip\"]\nexclude = [\"**\"]\n"),
+            &[("a", &["README", "pets.zip"])],
+        );
+        let error = placed_from(&manifest, &locked, &[("pets.zip", &["a/x", "a/y"])]).unwrap_err();
+        assert_eq!(error.kind, Kind::ProjectInvalid);
+        assert_eq!(
+            error.message,
+            "select and exclude in members.\"pets.zip\" of datasets.a leave no file of pets.zip"
+        );
+        assert_eq!(error.details, ["data.toml:4   exclude = [\"**\"]"]);
+        assert_eq!(
+            error.help.as_deref(),
+            Some(
+                "loosen the patterns, or exclude \"pets.zip\" in datasets.a to leave the whole archive out"
+            )
+        );
+    }
+
+    /// a dataset exclude chooses among the files its source lists, so one written against a
+    /// file inside an archive leaves it where it is; it is found by the path the file lands at
+    /// below the dataset's folder, which is what a person writes.
+    #[test]
+    fn an_exclude_naming_files_inside_an_archive_is_found() {
+        let (manifest, locked) = pinned(
+            &format!("{ONE}exclude = [\"images/x.png\", \"labels.txt\", \"images/*.jpg\"]\n"),
+            &[("a", &["pets.zip"])],
+        );
+        let members: &[&str] = &[
+            "pets-v1/images/x.png",
+            "pets-v1/images/y.jpg",
+            "pets-v1/images/z.jpg",
+            "pets-v1/labels.csv",
+        ];
+        let paths = |archive: &str| -> Option<Vec<Member>> {
+            (archive == "pets.zip").then(|| members.iter().map(|path| member(path)).collect())
+        };
+        let planned = plan(&manifest, &locked, &|file| paths(&file.path)).unwrap();
+        assert_eq!(
+            unreached(&manifest, &planned.targets),
+            [
+                Unreached {
+                    dataset: "a".to_owned(),
+                    pattern: "images/x.png".to_owned(),
+                    archives: vec!["pets.zip".to_owned()],
+                    paths: vec!["data/a/images/x.png".to_owned()],
+                },
+                Unreached {
+                    dataset: "a".to_owned(),
+                    pattern: "images/*.jpg".to_owned(),
+                    archives: vec!["pets.zip".to_owned()],
+                    paths: vec![
+                        "data/a/images/y.jpg".to_owned(),
+                        "data/a/images/z.jpg".to_owned()
+                    ],
+                },
+            ]
+        );
+        let (plain, locked) = pinned(ONE, &[("a", &["pets.zip"])]);
+        let planned = plan(&plain, &locked, &|file| paths(&file.path)).unwrap();
+        assert_eq!(unreached(&plain, &planned.targets), []);
+    }
+
     #[test]
     fn files_land_in_their_dataset_folder() {
         let locked = lock(&[("a", &["x.csv", "sub/y.csv"]), ("b", &["z.csv"])]);
@@ -600,6 +1032,22 @@ mod tests {
         assert!(err.help.unwrap_or_default().contains("extract = false"));
     }
 
+    /// a dataset data.toml makes with a recipe places nothing from a source pin data.lock still
+    /// has under its name, since only a build makes its files.
+    #[test]
+    fn a_recipe_places_nothing_from_an_old_source_pin() {
+        let made = manifest(
+            "[datasets.a]\nref = \"x\"\n\n[datasets.b]\nfrom = [\"a\"]\nrun = [\"t\", \"{a}\", \"{out}\"]\n",
+        );
+        let locked = lock(&[("a", &["x.csv"]), ("b", &["y.csv"])]);
+        let paths: Vec<String> = targets(&made, &locked)
+            .unwrap()
+            .into_iter()
+            .map(|target| target.path)
+            .collect();
+        assert_eq!(paths, ["data/a/x.csv"]);
+    }
+
     #[test]
     fn a_locked_dataset_missing_from_data_toml_places_nothing() {
         let only_a = manifest(ONE);
@@ -623,8 +1071,10 @@ mod tests {
             "",
             false,
             &locked.datasets[0].files,
+            &Members::new(),
             &|_| Some(members.clone()),
-        );
+        )
+        .unwrap();
         for (patterns, expected) in [
             (Patterns::InDataToml, "extract = false"),
             (Patterns::OnCommandLine, "--no-extract"),
@@ -654,8 +1104,10 @@ mod tests {
                 "",
                 false,
                 &locked.datasets[0].files,
+                &Members::new(),
                 &|_| None,
-            );
+            )
+            .unwrap();
             for patterns in [Patterns::InDataToml, Patterns::OnCommandLine] {
                 let result = check(&planned.targets, patterns);
                 assert!(result.is_err(), "accepted metadata target: {path}");

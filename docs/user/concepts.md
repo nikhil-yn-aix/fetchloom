@@ -28,6 +28,10 @@ source checksum support covers MD5 and SHA-256. a known SHA-256 and size can all
 
 `sync` updates missing or stale locks first unless `--locked` requires an up-to-date lock. unchanged entries retain their pins. `lock --check` checks manifest membership and specs without changing files, while `lock --upgrade` deliberately asks sources again.
 
+## recipes
+
+a dataset can also be made from other datasets by a command of yours. a [recipe](recipes.md) in `data.toml` names the datasets it reads with `from`, the command with `run`, the files it depends on with `code` and its variables with `env`. fetchloom keys the result by the content of all of these, so `status`, `lock --check` and `sync --locked` say when data.lock's pin of it no longer matches. no command but `fetchloom build` will ever run a recipe, and this version only shows what a build would run, with `fetchloom build --dry-run`.
+
 ## cache
 
 the cache is local and content-addressed: objects are named by SHA-256. projects reuse the same bytes rather than downloading a separate copy for each project.
@@ -56,7 +60,7 @@ copy = true
 
 then run `fetchloom sync`. it replaces unchanged read-only files with writable reflinks or copies, never hardlinks. edited files stay. turning `copy` off leaves existing writable files as they are.
 
-keep results outside managed input paths. do not make a shared hardlink writable to edit it: every project using that link shares the change. sync treats such an edit as damage to the cache's copy: it downloads the file again and puts the pinned file back in each project still linked to the changed copy, keeping the changed copy beside it as `<path>.changed`. set `copy = true` on a dataset whose files you edit. [shared edits](commands/sync.md#local-changes) explains detection and repair, including how windows, whose folder listings can hide such a change, is checked.
+keep results of your own outside the data folder, or declare the step that makes them as a [recipe](recipes.md). a file you delete from the data folder comes back at the next sync, since data.lock still pins it. to leave a bad sample out for good, run [`fetchloom drop <path>`](commands/drop.md): it writes a pattern into data.toml that leaves the file out, so every clone leaves it out too. do not make a shared hardlink writable to edit it: every project using that link shares the change. sync treats such an edit as damage to the cache's copy: it downloads the file again and puts the pinned file back in each project still linked to the changed copy, keeping the changed copy beside it as `<path>.changed`. set `copy = true` on a dataset whose files you edit. [shared edits](commands/sync.md#local-changes) explains detection and repair, including how windows, whose folder listings can hide such a change, is checked.
 
 sync preserves local conflicts unless forced. status differences and kept conflicts still exit 0. [scripting](scripting.md) shows how to inspect them.
 
@@ -64,9 +68,9 @@ sync preserves local conflicts unless forced. status differences and kept confli
 
 extraction is enabled for `.zip`, `.7z`, `.tar`, `.tar.gz`, `.tar.xz`, `.tar.zst`, `.tar.bz2`, `.tgz`, `.txz`, `.tzst`, `.tbz` and `.tbz2`, ignoring case. the bytes choose the decoder.
 
-other names stay intact, including `.fastq.gz`, `.xlsx`, `.npz`, `.pt` and extensionless downloads. `.rar` and recognized names containing unsupported bytes stay packed with a warning. unsafe, damaged or encrypted supported archives fail extraction, as does a 7z compressed with a method fetchloom does not read, such as ppmd. nested archives are not unpacked recursively. zip directories are checked before their entries are collected: at most 1,000,000 entries, 4,096-byte paths and 256 MiB of directory metadata work. a refused archive can still be kept packed.
+other names stay intact, including `.fastq.gz`, `.xlsx`, `.npz`, `.pt` and extensionless downloads. `.rar` and recognized names containing unsupported bytes stay packed with a warning. a `.rar`'s warning names a command for your system that unpacks it into `<name>-unpacked`, outside the data folder, so `status` lists none of its files: unrar on linux, unar on macos, 7-Zip on windows. [compatibility](reference/compatibility.md#archives) shows each one. unsafe, damaged or encrypted supported archives fail extraction, as does a 7z compressed with a method fetchloom does not read, such as ppmd. nested archives are not unpacked recursively. zip directories are checked before their entries are collected: at most 1,000,000 entries, 4,096-byte paths and 256 MiB of directory metadata work. a refused archive can still be kept packed.
 
-use `--no-extract` with `add` or `get`, or `extract = false` in an existing manifest entry, to keep packed bytes. select and exclude patterns match the listed archive, not its members.
+use `--no-extract` with `add` or `get`, or `extract = false` in an existing manifest entry, to keep packed bytes. select and exclude patterns match the listed archive, not the files inside it; a [members table](reference/data-toml.md#files-inside-archives) keeps or leaves out those, matching each by its path inside the archive.
 
 paths below are relative to the dataset or `get` folder:
 
@@ -83,6 +87,18 @@ a sole archive loses one shared top folder. beside other selected files, a share
 an archive with no regular files creates no dataset folder in a project. `get` still creates an empty output folder. members enter the cache before placement. packed bytes can then be removed unless a registered project needs them packed.
 
 [tree hashes](reference/data-lock.md#the-tree-hash) records archive member paths before placement strips a folder. empty directories are not placed.
+
+### webdataset shards
+
+webdataset splits a large dataset into numbered tar files, shards such as `train-000000.tar` to `train-001023.tar`, and its loaders read them packed. unpacked, each shard becomes its many small files: while a sync runs, the cache holds both the shard and its files, and afterwards every file takes an inode, which a cluster's quota counts. so before anything downloads, `add`, `get` and a `sync` that adds or changes a dataset hint when the files that would unpack include at least 8 tars in one folder named `<prefix><digits>.tar`, `.tar.gz` or `.tgz`, with one prefix and one digit width. stderr from `fetchloom add s3://wds/shards/` with a local stand-in for the bucket:
+
+```text
+   Resolved s3://wds/shards/ · 1,024 files · 10.0 MiB
+  hint: shards holds 1,024 numbered .tar shards, which webdataset loaders read packed. keep them packed with --no-extract, or extract = false in data.toml
+ Downloaded 1,024 files · 10.0 MiB in 1.6 s · 6.2 MiB/s
+```
+
+`sync` names only `extract = false in data.toml`, and `get` only `--no-extract`, the way each keeps archives packed. the hint shows when the dataset is new or a change to its entry lists the source again; a later sync, an upgrade and a switch of `extract` show none, and neither do `-q`, `--json` or `FETCHLOOM_NO_HINTS=1`. turning `extract` off later needs no new listing, but the shards come down again, since sync drops an archive's own bytes once its files are in; [data.lock](reference/data-lock.md#the-spec-hash) explains the switch.
 
 ## offline
 

@@ -694,3 +694,329 @@ fn an_archive_past_a_limit_names_the_setting_that_lifts_it() -> Result {
     );
     Ok(())
 }
+
+/// the start of a rar5 archive. fetchloom unpacks no rar, so the name alone keeps it packed and
+/// nothing reads further.
+const RAR: &[u8] = b"Rar!\x1a\x07\x01\x00no decoder reads this";
+
+/// the help a warning about a rar left packed gives on this system: a command that unpacks the
+/// rar at `path` into sample-unpacked, then what stops the warning.
+fn next_step(path: &str, stop: &str) -> String {
+    if cfg!(windows) {
+        format!(
+            r#"unpack it with 7-Zip: `winget install 7zip.7zip`, then `& "C:\Program Files\7-Zip\7z.exe" x {} -osample-unpacked`. {stop} stops this warning"#,
+            path.replace('/', "\\")
+        )
+    } else if cfg!(target_os = "macos") {
+        format!(
+            "unpack it with unar: `brew install unar`, then `unar -D -o sample-unpacked {path}`. {stop} stops this warning"
+        )
+    } else {
+        format!(
+            "unpack it with unrar from your package manager: `unrar x {path} sample-unpacked/`. {stop} stops this warning"
+        )
+    }
+}
+
+/// a rar stays packed, and its warning names a command for this system that unpacks it into a
+/// folder outside the data folder, which status leaves alone.
+#[test]
+fn rar_stays_packed_with_a_next_step_for_this_system() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/sample.rar", vec![file(RAR, "\"r1\"")])?;
+    let added = sandbox.run(&["add", &server.url])?;
+    ok(&added)?;
+    let stderr = text(&added.stderr)?;
+    let warned = format!(
+        "warning: sample/sample.rar stays packed, since fetchloom does not unpack rar\n  help: {}\n",
+        next_step("data/sample/sample.rar", "extract = false")
+    );
+    assert!(stderr.contains(&warned), "{stderr}");
+    assert_eq!(
+        fs::read(sandbox.work().join("data/sample/sample.rar"))?,
+        RAR
+    );
+    // what the command leaves behind
+    let unpacked = sandbox.folder("work/sample-unpacked")?;
+    fs::write(unpacked.join("clip.avi"), b"frames")?;
+    let status = sandbox.run(&["status"])?;
+    assert_eq!(
+        text(&status.stderr)?,
+        "         Ok everything matches data.lock by size and time\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn get_says_how_to_unpack_a_rar_it_keeps_packed() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/sample.rar", vec![file(RAR, "\"r1\"")])?;
+    let got = sandbox.run(&["--json", "get", &server.url])?;
+    ok(&got)?;
+    let warning = format!(
+        "sample.rar stays packed, since fetchloom does not unpack rar; {}",
+        next_step("sample/sample.rar", "--no-extract")
+    );
+    assert_eq!(json(&got)?["warnings"], serde_json::json!([warning]));
+    assert_eq!(fs::read(sandbox.work().join("sample/sample.rar"))?, RAR);
+    Ok(())
+}
+
+/// webdataset shards: many numbered tars, which loaders read packed. a server stands in for S3,
+/// which only debug builds can be pointed at.
+#[cfg(debug_assertions)]
+mod shards {
+    use super::{Output, Result, Sandbox, file, fs, ok, text};
+    use crate::buckets::{md5, s3_listing, s3_page};
+    use crate::support::Routes;
+
+    const LINK: &str = "s3://shard-bucket/shards/";
+
+    /// the hint's start for the 8 shards of [`bucket`] in a dataset named shards.
+    const HINT: &str = "shards holds 8 numbered .tar shards, which webdataset loaders read packed. keep them packed with";
+
+    /// a tar holding one file, `name`.
+    fn tar_of(name: &str, body: &[u8]) -> Result<Vec<u8>> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, name, body)?;
+        Ok(builder.into_inner()?)
+    }
+
+    /// a bucket whose `shards/` prefix holds 8 numbered tar shards of one file each.
+    fn bucket() -> Result<Routes> {
+        let base = "/shard-bucket.s3.amazonaws.com/";
+        let mut objects = Vec::new();
+        for number in 0..8 {
+            let body = tar_of(&format!("sample-{number}.txt"), b"x")?;
+            objects.push((format!("shards/train-{number:06}.tar"), body));
+        }
+        let listed: Vec<(&str, &[u8])> = objects
+            .iter()
+            .map(|(key, body)| (key.as_str(), body.as_slice()))
+            .collect();
+        let mut routes = vec![(s3_listing(base, "shards/", None), s3_page(&listed, None))];
+        for (key, body) in &objects {
+            routes.push((
+                format!("{base}{key}"),
+                file(body, &format!("\"{}\"", md5(body))),
+            ));
+        }
+        Routes::start(routes)
+    }
+
+    fn run(sandbox: &Sandbox, routes: &Routes, args: &[&str]) -> Result<Output> {
+        Ok(sandbox
+            .command(args)
+            .env("FETCHLOOM_TEST_BUCKETS", &routes.url)
+            .output()?)
+    }
+
+    /// the hint comes after the listing and before anything downloads, while the choice is free.
+    fn hinted_before_downloading(stderr: &str, hint: &str) {
+        let hinted = stderr.find(hint);
+        let downloaded = stderr.find("Downloaded");
+        assert!(
+            hinted.is_some() && hinted < downloaded,
+            "{hint:?} before any download in:\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn adding_shards_hints_no_extract_before_anything_downloads() -> Result {
+        let sandbox = Sandbox::new()?;
+        let routes = bucket()?;
+        let added = run(&sandbox, &routes, &["add", LINK, "--as", "shards"])?;
+        ok(&added)?;
+        hinted_before_downloading(
+            &text(&added.stderr)?,
+            &format!("  hint: {HINT} --no-extract, or extract = false in data.toml\n"),
+        );
+        assert_eq!(
+            fs::read(sandbox.work().join("data/shards/sample-7.txt"))?,
+            b"x"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_sync_hints_only_for_a_new_entry_of_shards() -> Result {
+        let sandbox = Sandbox::new()?;
+        let routes = bucket()?;
+        let manifest = sandbox.work().join("data.toml");
+        let entry = format!("[datasets.shards]\nref = \"{LINK}\"\n");
+        fs::write(&manifest, &entry)?;
+        let first = run(&sandbox, &routes, &["sync"])?;
+        ok(&first)?;
+        hinted_before_downloading(
+            &text(&first.stderr)?,
+            &format!("  hint: {HINT} extract = false in data.toml\n"),
+        );
+        let unhinted = |args: &[&str]| -> Result {
+            let output = run(&sandbox, &routes, args)?;
+            ok(&output)?;
+            let stderr = text(&output.stderr)?;
+            assert!(!stderr.contains("webdataset"), "{args:?}: {stderr}");
+            Ok(())
+        };
+        // a later sync keeps the entry, an upgrade lists the entry already hinted, and a switch
+        // of extract is a choice the person just made
+        unhinted(&["sync"])?;
+        unhinted(&["lock", "--upgrade"])?;
+        fs::write(&manifest, format!("{entry}extract = false\n"))?;
+        unhinted(&["sync"])?;
+        fs::write(&manifest, &entry)?;
+        unhinted(&["sync"])
+    }
+
+    #[test]
+    fn get_hints_no_extract_for_shards() -> Result {
+        let sandbox = Sandbox::new()?;
+        let routes = bucket()?;
+        let got = run(&sandbox, &routes, &["get", LINK])?;
+        ok(&got)?;
+        hinted_before_downloading(
+            &text(&got.stderr)?,
+            &format!(
+                "  hint: {LINK} holds 8 numbered .tar shards, which webdataset loaders read packed. keep them packed with --no-extract\n"
+            ),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn no_hint_when_shards_stay_packed_or_the_run_is_quiet() -> Result {
+        let routes = bucket()?;
+        for args in [
+            &["add", "--no-extract", LINK][..],
+            &["get", "--no-extract", LINK],
+            &["--json", "add", LINK],
+            &["-q", "get", LINK],
+        ] {
+            let sandbox = Sandbox::new()?;
+            let output = run(&sandbox, &routes, args)?;
+            ok(&output)?;
+            for told in [&output.stdout, &output.stderr] {
+                let told = text(told)?;
+                assert!(!told.contains("webdataset"), "{args:?}: {told}");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// a members table changes which files of an archive land, not what data.lock pins: editing it
+/// asks no server, `sync --locked` takes it, and taking it out brings the file back from the
+/// cache.
+#[test]
+fn a_member_filter_edit_makes_no_request() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(&fixture("python.zip")?, "\"z1\"")])?;
+    ok(&sandbox.run(&["add", &server.url])?)?;
+    let manifest = sandbox.work().join("data.toml");
+    let plain = fs::read_to_string(&manifest)?;
+    let lock = fs::read(sandbox.work().join("data.lock"))?;
+    fs::write(
+        &manifest,
+        format!(
+            "{plain}\n[datasets.dataset.members.\"dataset.zip\"]\nexclude = [\"dataset/data/train.csv\"]\n"
+        ),
+    )?;
+    let filtered = sandbox.run(&["--json", "sync", "--locked"])?;
+    ok(&filtered)?;
+    let document = json(&filtered)?;
+    assert_eq!(document["work"]["requests"], 0);
+    assert_eq!(document["result"]["lock_changed"], false);
+    assert_eq!(document["result"]["placement"]["removed"], 1);
+    let folder = sandbox.work().join("data").join("dataset");
+    assert!(!folder.join("data/train.csv").exists());
+    assert_eq!(fs::read(folder.join("README.md"))?, FILES[0].1);
+    assert_eq!(fs::read(sandbox.work().join("data.lock"))?, lock);
+    let status = sandbox.run(&["status"])?;
+    assert_eq!(
+        text(&status.stderr)?,
+        "         Ok everything matches data.lock by size and time\n"
+    );
+
+    fs::write(&manifest, plain)?;
+    let undone = sandbox.run(&["--json", "sync", "--locked"])?;
+    ok(&undone)?;
+    assert_eq!(json(&undone)?["work"]["requests"], 0);
+    holds_the_archive(&folder)?;
+    assert_eq!(server.requests().len(), 1);
+    Ok(())
+}
+
+/// gc frees a file inside an archive that only a members table leaves out, and keeps every file
+/// the project places.
+#[test]
+fn gc_frees_a_file_a_members_table_leaves_out() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(&fixture("python.zip")?, "\"z1\"")])?;
+    ok(&sandbox.run(&["add", &server.url])?)?;
+    let manifest = sandbox.work().join("data.toml");
+    let plain = fs::read_to_string(&manifest)?;
+    fs::write(
+        &manifest,
+        format!(
+            "{plain}\n[datasets.dataset.members.\"dataset.zip\"]\nexclude = [\"dataset/data/train.csv\"]\n"
+        ),
+    )?;
+    ok(&sandbox.run(&["sync"])?)?;
+    let object = |bytes: &[u8]| {
+        let hex = crate::add::sha256_hex(bytes);
+        sandbox
+            .cache()
+            .join("objects")
+            .join(&hex[..2])
+            .join(&hex[2..])
+    };
+    let (readme, train) = (FILES[0].1, FILES[3].1);
+    assert!(object(train).exists());
+    ok(&sandbox.run(&["cache", "gc", "--now"])?)?;
+    assert!(!object(train).exists(), "no project places train.csv");
+    assert!(object(readme).exists(), "the project places README.md");
+    Ok(())
+}
+
+/// the walkthrough: an exclude written against a file inside the zip, as the data folder shows
+/// it, matches no file the source lists, so the file stays. status hints and sync warns, each
+/// naming the drop that leaves it out.
+#[test]
+fn an_exclude_naming_a_member_warns_and_points_at_drop() -> Result {
+    let sandbox = Sandbox::new()?;
+    let zip = fixture("python.zip")?;
+    let server = Server::start(PATH, vec![file(&zip, "\"z1\""), file(&zip, "\"z1\"")])?;
+    sandbox.allow(&server.url);
+    ok(&sandbox.run(&["add", &server.url])?)?;
+    let manifest = sandbox.work().join("data.toml");
+    let plain = fs::read_to_string(&manifest)?;
+    fs::write(
+        &manifest,
+        format!("{plain}exclude = [\"data/train.csv\"]\n"),
+    )?;
+    let said = "exclude \"data/train.csv\" in datasets.dataset names a file inside dataset.zip, which exclude does not reach";
+    let help = "run `fetchloom drop data/dataset/data/train.csv`";
+    let status = text(&sandbox.run(&["status"])?.stderr)?;
+    assert!(
+        status.contains(&format!("  hint: {said}; {help}\n")),
+        "{status}"
+    );
+    let synced = sandbox.run(&["sync"])?;
+    ok(&synced)?;
+    let stderr = text(&synced.stderr)?;
+    assert!(
+        stderr.contains(&format!("warning: {said}\n  help: {help}\n")),
+        "{stderr}"
+    );
+    let train = sandbox.work().join("data/dataset/data/train.csv");
+    assert!(train.exists(), "exclude does not reach it");
+    ok(&sandbox.run(&["drop", "data/dataset/data/train.csv"])?)?;
+    assert!(!train.exists());
+    let stderr = text(&sandbox.run(&["sync"])?.stderr)?;
+    assert!(!stderr.contains("warning"), "{stderr}");
+    Ok(())
+}

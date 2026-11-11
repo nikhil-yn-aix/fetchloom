@@ -23,7 +23,7 @@ use super::sync as engine;
 use super::sync::place::doubtful;
 use super::sync::unpack::{self as unpacking, Unpack};
 use super::{Context, links, open_cache};
-use crate::archive::{self, Packed};
+use crate::archive::{self, Packed, System};
 use crate::cache::{Cache, UrlRecord};
 use crate::digest::Sha256;
 use crate::error::{Error, FileFailure, Kind};
@@ -323,6 +323,7 @@ async fn one_link(
         (parsed, listing),
         asked.expected,
     )?;
+    hint_shards(context, &wanted);
     approve(context, &cache, &wanted.jobs)?;
     let started = Instant::now();
     let jobs = std::mem::take(&mut wanted.jobs);
@@ -374,8 +375,9 @@ async fn many(
                 asked.expected.clone(),
             )
         });
-        if let Err(error) = &prepared {
-            tell_failed(context, link, error);
+        match &prepared {
+            Ok(wanted) => hint_shards(context, wanted),
+            Err(error) => tell_failed(context, link, error),
         }
         wanted.push(prepared);
     }
@@ -563,6 +565,19 @@ fn prepare(
     })
 }
 
+/// hints `--no-extract` before anything downloads when the files a link keeps are numbered tar
+/// shards that would unpack.
+fn hint_shards(context: &Context, wanted: &Wanted) {
+    if wanted.extract
+        && context.output.shows_hints()
+        && let Some(shards) = archive::shards(wanted.files.iter().map(|file| file.path.as_str()))
+    {
+        context
+            .output
+            .hint(&shards.hint(&wanted.parsed.reference.shown(), "--no-extract"));
+    }
+}
+
 /// refuses a hash for anything but one file, and a file whose source states another hash,
 /// before it downloads.
 fn one_file(files: &[Remote], expected: &Expected, parsed: &Parsed) -> Result<(), Error> {
@@ -684,7 +699,7 @@ async fn finish(
             unpacks_to: None,
         })
         .collect();
-    let unpacked = unpack(context, cache, &mut locked, extract).await?;
+    let unpacked = unpack(context, cache, &mut locked, &folder, extract).await?;
     let planned = planned(cache, &locked, unpacked.trees)?;
     let placed: Vec<String> = planned
         .targets
@@ -1016,11 +1031,13 @@ struct UnpackedFiles {
 }
 
 /// unpacks each archive among the fetched files that this machine has not unpacked before, and
-/// returns every archive whose files are now in the cache, so its own bytes can go.
+/// returns every archive whose files are now in the cache, so its own bytes can go. an archive
+/// fetchloom leaves packed is told with how to unpack it from `folder`, where it lands.
 async fn unpack(
     context: &Context,
     cache: &Cache,
     files: &mut [LockedFile],
+    folder: &Path,
     extract: bool,
 ) -> Result<UnpackedFiles, Error> {
     let mut done = UnpackedFiles::default();
@@ -1030,10 +1047,14 @@ async fn unpack(
         match archive::by_name(&file.path) {
             Some(Packed::Archive) if extract => {}
             Some(Packed::Unsupported(format)) if extract => {
-                context.output.warn(&format!(
-                    "{} stays packed, since fetchloom does not unpack {format}",
-                    file.path
-                ));
+                let placed = format!("{}/{}", folder.display(), file.path);
+                context.output.warn_with(
+                    &format!(
+                        "{} stays packed, since fetchloom does not unpack {format}",
+                        file.path
+                    ),
+                    &archive::unpack_elsewhere(System::RUNNING, &placed, "", "--no-extract"),
+                );
                 continue;
             }
             _ => continue,
@@ -1082,7 +1103,15 @@ fn planned<'a>(cache: &Cache, files: &'a [LockedFile], trees: Trees) -> Result<P
             .remove(&(file.path.clone(), file.sha256, tree))
             .or_else(|| cache.unpacked(&file.sha256, Some(&tree)))
     };
-    plan::expand(&mut planned, "", "", false, files, &members);
+    plan::expand(
+        &mut planned,
+        "",
+        "",
+        false,
+        files,
+        &crate::project::manifest::Members::new(),
+        &members,
+    )?;
     if let Some((_, file)) = planned.unknown.first() {
         return Err(Error::new(
             Kind::LocalIo,
@@ -1465,8 +1494,14 @@ mod tests {
             false,
             false,
         ));
-        let known =
-            crate::source::recorded::block_on(unpack(&context, &cache, &mut files, true)).unwrap();
+        let known = crate::source::recorded::block_on(unpack(
+            &context,
+            &cache,
+            &mut files,
+            Path::new("files"),
+            true,
+        ))
+        .unwrap();
         assert_eq!(files[0].unpacks_to, Some(tree));
         std::fs::remove_file(cache.root().join("unpacked").join(archive.digest.hex())).unwrap();
         let plan = planned(&cache, &files, known.trees).unwrap();
