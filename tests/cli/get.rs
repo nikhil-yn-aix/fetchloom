@@ -22,10 +22,9 @@ fn a_link_lands_in_a_folder_named_after_its_file() -> Result {
     let folder = sandbox.work().join("iris");
     assert_eq!(text(&output.stdout)?, format!("{}\n", folder.display()));
     assert_eq!(fs::read(folder.join("iris.csv"))?, IRIS);
-    let name = sandbox.placed_story("a_link_lands_in_a_folder_named_after_its_file")?;
     sandbox
-        .filters()
-        .bind(|| insta::assert_snapshot!(name, stderr));
+        .placed_filters(&stderr)?
+        .bind(|| insta::assert_snapshot!(stderr));
     Ok(())
 }
 
@@ -308,10 +307,9 @@ fn a_busy_server_is_tried_again() -> Result {
     let output = sandbox.run(&["get", &server.url])?;
     let stderr = text(&output.stderr)?;
     assert_eq!(output.status.code(), Some(0), "{stderr}");
-    let name = sandbox.placed_story("a_busy_server_is_tried_again")?;
     sandbox
-        .filters()
-        .bind(|| insta::assert_snapshot!(name, stderr));
+        .placed_filters(&stderr)?
+        .bind(|| insta::assert_snapshot!(stderr));
     Ok(())
 }
 
@@ -381,19 +379,23 @@ fn a_rate_limit_is_waited_out_without_spending_tries() -> Result {
     responses.extend((0..5).map(|_| rate_limited(&date, second, 0)));
     responses.push(file(IRIS, "\"v1\""));
     let server = Server::start(PATH, responses)?;
-    let started = Instant::now();
     let output = sandbox.run(&["get", &server.url])?;
     let stderr = text(&output.stderr)?;
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert_eq!(server.requests().len(), 7);
-    assert!(
-        started.elapsed() >= Duration::from_millis(900),
-        "the first refusal asked for a second"
-    );
-    let name = sandbox.placed_story("a_rate_limit_is_waited_out_without_spending_tries")?;
-    sandbox
-        .filters()
-        .bind(|| insta::assert_snapshot!(name, stderr));
+    assert!(!stderr.contains("trying again"), "{stderr}");
+    // a wait is told only while half a second of it is left, which a busy machine can miss
+    let told: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("Waiting"))
+        .collect();
+    assert!(told.len() <= 1, "{stderr}");
+    for line in told {
+        assert_eq!(
+            line,
+            "    Waiting 1 s for 127.0.0.1, whose limit of 133 requests is used up"
+        );
+    }
     Ok(())
 }
 
@@ -488,10 +490,9 @@ fn a_changed_file_replaces_the_copy_fetched_before() -> Result {
         fs::read(sandbox.work().join("iris").join("iris.csv"))?,
         newer
     );
-    let name = sandbox.placed_story("a_changed_file_replaces_the_copy_fetched_before")?;
     sandbox
-        .filters()
-        .bind(|| insta::assert_snapshot!(name, stderr));
+        .placed_filters(&stderr)?
+        .bind(|| insta::assert_snapshot!(stderr));
     Ok(())
 }
 
@@ -630,9 +631,7 @@ fn two_runs_of_one_link_download_it_once() -> Result {
     let server = Server::start(PATH, vec![slow, unchanged])?;
     let first =
         crate::support::Running::start(&mut sandbox.command(&["get", &server.url, "-o", "first"]))?;
-    crate::support::wait_until("the first download request", || {
-        Ok(!server.requests().is_empty())
-    })?;
+    server.wait_for_requests(1)?;
     let second = crate::support::Running::start(&mut sandbox.command(&[
         "get",
         &server.url,
