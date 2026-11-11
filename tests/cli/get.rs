@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::process::{Child, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::support::{
     Part, Result, Sandbox, Server, file, json, link_folder, partial_files, reply, text,
@@ -282,6 +282,28 @@ fn output_copies_bytes_a_project_needs_and_keeps_them_cached() -> Result {
     assert_ne!(json(&output)?["result"]["files"][0]["method"], "move");
     assert_eq!(fs::read(sandbox.work().join("data.csv"))?, IRIS);
     assert_eq!(objects(&sandbox), 1, "the project's bytes stay cached");
+    Ok(())
+}
+
+/// a registered project whose data.toml is gone needs nothing, as gc forgets it, so a one-off
+/// still moves out of the cache rather than being copied beside it.
+#[test]
+fn output_moves_a_one_off_though_a_registered_project_is_gone() -> Result {
+    let sandbox = Sandbox::new()?;
+    let pinned = Server::start(PATH, vec![file(b"a,b\n", "\"p1\"")])?;
+    let gone = sandbox.folder("gone")?;
+    let added = sandbox.command_in(&gone, &["add", &pinned.url]).output()?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    fs::remove_file(gone.join("data.toml"))?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let output = sandbox.run(&["--json", "get", &server.url, "-o", "data.csv"])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    let document = json(&output)?;
+    if cfg!(unix) {
+        assert_eq!(document["result"]["files"][0]["method"], "move");
+        assert_eq!(document["work"]["copies"], 0);
+    }
+    assert_eq!(fs::read(sandbox.work().join("data.csv"))?, IRIS);
     Ok(())
 }
 
@@ -755,6 +777,64 @@ fn a_stopped_get_says_so_in_a_plain_line() -> Result {
     Ok(())
 }
 
+/// a server that names no version of a file and sends all of it to every request cannot
+/// continue a download, as python's http.server cannot. a stop says the next run starts over
+/// rather than promising it continues, and the next run, which does start over, says so once,
+/// though a broken connection makes it start over again.
+#[cfg(unix)]
+#[test]
+fn a_stop_promises_only_what_the_server_allows() -> Result {
+    // more than the writer gathers before it writes, so the bytes reach the disk
+    let body: Vec<u8> = (0..4u32 << 20).map(|n| (n % 251) as u8).collect();
+    let length = body.len().to_string();
+    let head = [("Content-Length", length.as_str())];
+    let (release, wait) = std::sync::mpsc::channel();
+    let mut stopped = reply("200 OK", &head, &body[..2 << 20]);
+    stopped.push(Part::Wait(wait));
+    let broken = reply("200 OK", &head, &body[..1 << 20]);
+    let server = Server::start(
+        "/big.bin",
+        vec![stopped, broken, reply("200 OK", &head, &body)],
+    )?;
+    let sandbox = Sandbox::new()?;
+    let mut child = sandbox
+        .command(&["get", &server.url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let arrived = part_reaches(&sandbox, 1, &mut child)?;
+    let sent = std::process::Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()?;
+    let output = child.wait_with_output()?;
+    drop(release);
+    let stderr = text(&output.stderr)?;
+    assert!(arrived > 0 && sent.success(), "{stderr}");
+    assert_eq!(output.status.code(), Some(130), "{stderr}");
+    let kept = stderr.lines().last().unwrap_or_default();
+    assert!(
+        kept.starts_with("            the server cannot continue from the ")
+            && kept.ends_with(" downloaded so far, so the next run starts over"),
+        "{stderr}"
+    );
+    let rerun = sandbox.run(&["get", &server.url])?;
+    let stderr = text(&rerun.stderr)?;
+    assert_eq!(rerun.status.code(), Some(0), "{stderr}");
+    let restarts: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("Restarting"))
+        .collect();
+    assert!(
+        matches!(restarts.as_slice(), [line] if line.starts_with(" Restarting big.bin · the ")
+            && line.ends_with(" an earlier run kept cannot be continued")),
+        "{stderr}"
+    );
+    assert_eq!(server.requests().len(), 3, "{stderr}");
+    assert_eq!(fs::read(sandbox.work().join("big").join("big.bin"))?, body);
+    Ok(())
+}
+
 /// waits until an unfinished download in the cache holds `size` bytes, or the run ends, and says
 /// how many it holds.
 fn part_reaches(sandbox: &Sandbox, size: u64, run: &mut Child) -> Result<u64> {
@@ -835,13 +915,14 @@ fn fetchloom_retries_sets_how_often_a_request_is_tried_again() -> Result {
     Ok(())
 }
 
-/// zenodo's answer once its limit is used up: a 429 that says when the limit resets.
-fn rate_limited(date: &str, reset: u64, retry_after: u64) -> Vec<Part> {
+/// zenodo's answer once its limit is used up: a 429 that says when the limit resets, by the
+/// host's clock in `Date`, which is fixed here so the machine's own clock decides nothing.
+fn rate_limited(reset: u64, retry_after: u64) -> Vec<Part> {
     reply(
         "429 Too Many Requests",
         &[
             ("Content-Length", "0"),
-            ("Date", date),
+            ("Date", "Fri, 30 Oct 2026 08:55:06 GMT"),
             ("X-RateLimit-Limit", "133"),
             ("X-RateLimit-Remaining", "0"),
             ("X-RateLimit-Reset", &reset.to_string()),
@@ -851,15 +932,16 @@ fn rate_limited(date: &str, reset: u64, retry_after: u64) -> Vec<Part> {
     )
 }
 
+/// more refusals than a request has tries, all but the first with a limit that reset when it
+/// was sent, still end in the file: waits for a limit spend no tries. whether a wait gets a line
+/// depends on how busy the machine is, so `pace::tests` checks that with fixed times.
 #[test]
 fn a_rate_limit_is_waited_out_without_spending_tries() -> Result {
     let sandbox = Sandbox::new()?;
-    let now = SystemTime::now();
-    let date = httpdate::fmt_http_date(now);
-    let second = now.duration_since(UNIX_EPOCH)?.as_secs();
-    // more refusals than a request has tries, all but the first with a limit that resets at once
-    let mut responses = vec![rate_limited(&date, second + 1, 1)];
-    responses.extend((0..5).map(|_| rate_limited(&date, second, 0)));
+    // the second of the date above
+    let second = 1_793_350_506;
+    let mut responses = vec![rate_limited(second + 1, 1)];
+    responses.extend((0..5).map(|_| rate_limited(second, 0)));
     responses.push(file(IRIS, "\"v1\""));
     let server = Server::start(PATH, responses)?;
     let output = sandbox.run(&["get", &server.url])?;
@@ -867,18 +949,10 @@ fn a_rate_limit_is_waited_out_without_spending_tries() -> Result {
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert_eq!(server.requests().len(), 7);
     assert!(!stderr.contains("trying again"), "{stderr}");
-    // a wait is told only while half a second of it is left, which a busy machine can miss
-    let told: Vec<&str> = stderr
-        .lines()
-        .filter(|line| line.contains("Waiting"))
-        .collect();
-    assert!(told.len() <= 1, "{stderr}");
-    for line in told {
-        assert_eq!(
-            line,
-            "    Waiting 1 s for 127.0.0.1, whose limit of 133 requests is used up"
-        );
-    }
+    assert_eq!(
+        fs::read(sandbox.work().join("iris").join("iris.csv"))?,
+        IRIS
+    );
     Ok(())
 }
 
@@ -1911,6 +1985,58 @@ fn a_download_the_cache_disk_cannot_hold_asks_first() -> Result {
         .env("FETCHLOOM_TEST_FREE", "1000")
         .output()?;
     assert!(output.status.success(), "{}", text(&output.stderr)?);
+    Ok(())
+}
+
+/// a download whose size neither its source nor its server states is checked as its bytes
+/// arrive: once more has arrived than the cache's disk had free, it stops before the disk fills,
+/// as one of known size stops before it starts, and `--yes` goes on anyway.
+#[test]
+fn a_download_of_unknown_size_stops_once_it_passes_the_free_space() -> Result {
+    let sandbox = Sandbox::new()?;
+    let body = vec![b'x'; 4096];
+    // without a length, the body ends when the server hangs up
+    let server = Server::start(
+        PATH,
+        vec![reply("200 OK", &[], &body), reply("200 OK", &[], &body)],
+    )?;
+    let output = sandbox
+        .command(&["--json", "get", &server.url])
+        .env("FETCHLOOM_TEST_FREE", "1000")
+        .output()?;
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr)?);
+    let document = json(&output)?;
+    let error = &document["errors"][0];
+    assert_eq!(error["kind"], "unconfirmed", "{error}");
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with("downloading iris.csv needs at least ")
+            && message.ends_with(&format!(
+                " on the disk holding the cache at {}, which has 1000 B free",
+                sandbox.cache().display()
+            )),
+        "{message}"
+    );
+    assert!(!sandbox.work().join("iris").exists());
+    let kept: u64 = partial_files(&sandbox.cache())
+        .iter()
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "part")
+        })
+        .filter_map(|path| fs::metadata(path).ok())
+        .map(|metadata| metadata.len())
+        .sum();
+    assert!(kept <= 1000, "{kept} bytes went to a disk with 1000 B free");
+    let output = sandbox
+        .command(&["get", "--yes", &server.url])
+        .env("FETCHLOOM_TEST_FREE", "1000")
+        .output()?;
+    assert!(output.status.success(), "{}", text(&output.stderr)?);
+    assert_eq!(
+        fs::read(sandbox.work().join("iris").join("iris.csv"))?,
+        body
+    );
     Ok(())
 }
 

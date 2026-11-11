@@ -13,6 +13,7 @@ use tokio::task::JoinSet;
 use super::super::Context;
 use super::super::cache::needed_by_all;
 use super::draft::{self, Draft, Unit, Why};
+use super::place::Placing;
 use super::{Loop, job};
 use crate::archive::{self, System, Unpacked, parts};
 use crate::cache::{Cache, parts_key};
@@ -180,11 +181,13 @@ pub(in crate::cli) async fn unpack_all(
                 tell_unpacked(&context.output, &unpack.label, &unpacked, elapsed);
                 results[index] = Some(unpacked);
             }
-            Ok(None) if !unpack.lone => context.output.warn(&format!(
+            Ok(None) if unpack.lone => tell_lone(&context.output, &unpack.label),
+            // the run says how a person unpacks it where it places the file
+            Ok(None) if archive::unsupported(cache, &unpack.archive, unpack.size).is_some() => {}
+            Ok(None) => context.output.warn(&format!(
                 "{} is no archive fetchloom can read, so it stays as it is",
                 unpack.label
             )),
-            Ok(None) => tell_lone(&context.output, &unpack.label),
             Err(err) if unpack.lone && err.kind == Kind::SourceInvalid => {
                 tell_lone(&context.output, &unpack.label);
             }
@@ -212,22 +215,19 @@ fn recorded(cache: &Cache, unpack: &Unpack) -> Option<Unpacked> {
             members,
             tree,
             added: Vec::new(),
+            skipped: archive::Skipped::default(),
         })
 }
 
 /// drops each archive's own bytes from the cache, now that its files are in, unless a project on
-/// this machine, or `current`, still needs them. when a project is out of reach or a lock cannot
-/// be read, nothing is dropped.
+/// this machine, or `current`, still needs them. a registered project whose data.toml is gone
+/// needs none, as gc forgets it; when a data.toml or lock cannot be read, nothing is dropped.
 pub(in crate::cli) fn drop_archives(cache: &Cache, archives: &[Sha256], current: Option<&Lock>) {
     if archives.is_empty() {
         return;
     }
     let needed = match needed_by_all(cache, current, &crate::stop::Stop::default()) {
-        Ok(Some(needed)) => needed,
-        Ok(None) => {
-            tracing::debug!("kept unpacked archives, since a registered project is out of reach");
-            return;
-        }
+        Ok(needed) => needed,
         Err(err) => {
             tracing::debug!(err = %err.message, "kept unpacked archives, since a lock could not be read");
             return;
@@ -263,7 +263,7 @@ impl Loop<'_> {
     }
 
     /// learns what every new archive in `drafts` unpacks to, and says which archives stay packed
-    /// and how a person can unpack them, outside the data folder `manifest` sets.
+    /// and how a person can unpack them.
     pub(super) async fn unpack_drafts(
         &self,
         manifest: &Manifest,
@@ -287,17 +287,113 @@ impl Loop<'_> {
         Ok(())
     }
 
+    /// the archives of `lock`'s datasets in the run that stay packed and that `placing` puts in
+    /// the data folder, each with its dataset and why: those their names keep packed, and those
+    /// named as archives that unpacked to nothing whose bytes are a format fetchloom does not
+    /// unpack.
+    pub(super) fn packed_in<'l>(
+        &self,
+        manifest: &Manifest,
+        lock: &'l Lock,
+        placing: &Placing<'_>,
+    ) -> Vec<(&'l str, &'l str, Why)> {
+        let mut found = Vec::new();
+        for locked in lock
+            .datasets
+            .iter()
+            .filter(|locked| self.scope.includes(&locked.name))
+        {
+            let paths = locked.files.iter().map(|file| file.path.as_str());
+            let archives = draft::archives(paths, locked.extract);
+            for (at, why) in archives.packed {
+                found.push((locked.name.as_str(), &locked.files[at], Some(why)));
+            }
+            for unit in archives.unpack {
+                if let Unit::Whole(at) = unit
+                    && locked.files[at].unpacks_to.is_none()
+                {
+                    found.push((locked.name.as_str(), &locked.files[at], None));
+                }
+            }
+        }
+        if found.is_empty() {
+            return Vec::new();
+        }
+        let places: Vec<String> = found
+            .iter()
+            .map(|(dataset, file, _)| format!("{}/{}", plan::folder(manifest, dataset), file.path))
+            .collect();
+        let put = placing.puts(&places.iter().map(String::as_str).collect());
+        found
+            .into_iter()
+            .zip(&places)
+            .filter(|(_, place)| put.contains(place.as_str()))
+            .filter_map(|((dataset, file, why), _)| {
+                let why = why.or_else(|| {
+                    archive::unsupported(&self.cache, &file.sha256, file.size).map(Why::Bytes)
+                })?;
+                Some((dataset, file.path.as_str(), why))
+            })
+            .collect()
+    }
+
+    /// says that the archive at `path` in the project, a file of `dataset` that came inside its
+    /// archive `outer`, stays packed, with how a person unpacks it beside itself. a run tells
+    /// each once.
+    pub(super) fn tell_nested(&self, manifest: &Manifest, dataset: &str, path: &str, outer: &str) {
+        let folder = format!("{}/", plan::folder(manifest, dataset));
+        let inside = path.strip_prefix(&folder).unwrap_or(path);
+        let first = self
+            .told_packed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((dataset.to_owned(), inside.to_owned()));
+        if !first {
+            return;
+        }
+        let here = std::env::current_dir().unwrap_or_else(|_| self.project.root.clone());
+        let placed = format!("{}{path}", crate::cli::up_to(&self.project.root, &here));
+        let beside = placed
+            .rsplit_once('/')
+            .map_or_else(String::new, |(folder, _)| format!("{folder}/"));
+        self.context.output.warn_with(
+            &format!(
+                "{dataset}/{inside} stays packed: it came inside {outer}, and fetchloom unpacks no archive inside another"
+            ),
+            &archive::unpack_inner(System::RUNNING, &placed, &beside),
+        );
+    }
+
     /// says that the archive at `path` in `dataset` stays packed and why, with how a person
-    /// unpacks it outside the data folder `manifest` sets, as typed where fetchloom runs.
-    fn tell_packed(&self, manifest: &Manifest, dataset: &str, path: &str, why: &Why) {
+    /// unpacks it beside the archive, inside the data folder `manifest` sets, as typed where
+    /// fetchloom runs. git ignores the data folder, so what they unpack stays out of git. a run
+    /// tells each archive once.
+    pub(super) fn tell_packed(&self, manifest: &Manifest, dataset: &str, path: &str, why: &Why) {
+        let first = self
+            .told_packed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((dataset.to_owned(), path.to_owned()));
+        if !first {
+            return;
+        }
         let here = std::env::current_dir().unwrap_or_else(|_| self.project.root.clone());
         let up = crate::cli::up_to(&self.project.root, &here);
         let placed = format!("{up}{}/{path}", plan::folder(manifest, dataset));
+        let beside = placed
+            .rsplit_once('/')
+            .map_or_else(String::new, |(folder, _)| format!("{folder}/"));
         let stop = "extract = false";
         let (said, help) = match why {
             Why::Format(format) => (
                 format!("{dataset}/{path} stays packed, since fetchloom does not unpack {format}"),
-                archive::unpack_elsewhere(System::RUNNING, &placed, &up, stop),
+                archive::unpack_elsewhere(System::RUNNING, &placed, &beside, stop),
+            ),
+            Why::Bytes(format) => (
+                format!(
+                    "{dataset}/{path} stays packed: its bytes are a {format}, which fetchloom does not unpack"
+                ),
+                archive::unpack_elsewhere(System::RUNNING, &placed, &beside, stop),
             ),
             Why::Volumes {
                 format: "rar",
@@ -307,14 +403,14 @@ impl Loop<'_> {
                     "{dataset}/{path} stays packed with {} of its rar, since fetchloom does not unpack rar",
                     units::count(*count as u64 - 1, "other volume", "other volumes")
                 ),
-                archive::unpack_elsewhere(System::RUNNING, &placed, &up, stop),
+                archive::unpack_elsewhere(System::RUNNING, &placed, &beside, stop),
             ),
             Why::Volumes { count, .. } => (
                 format!(
                     "{dataset}/{path} stays packed with {} it spans, since fetchloom does not unpack a zip spanned over several files",
                     units::count(*count as u64 - 1, "other file", "other files")
                 ),
-                archive::join_elsewhere(System::RUNNING, &placed, &up, stop),
+                archive::join_elsewhere(System::RUNNING, &placed, &beside, stop),
             ),
             Why::Missing(missing) => (
                 format!(
@@ -559,6 +655,8 @@ fn tell_lone(output: &Output, label: &str) {
     );
 }
 
+/// says what `label` unpacked to, and what it held that a system writes by itself, which was
+/// left out as a folder import leaves it out.
 fn tell_unpacked(output: &Output, label: &str, unpacked: &Unpacked, elapsed: Duration) {
     let bytes: u64 = unpacked.members.iter().map(|member| member.size).sum();
     output.step(
@@ -570,6 +668,14 @@ fn tell_unpacked(output: &Output, label: &str, unpacked: &Unpacked, elapsed: Dur
             units::duration(elapsed)
         ),
     );
+    let skipped = &unpacked.skipped;
+    if let Some(first) = &skipped.first {
+        let said = match skipped.files {
+            1 => format!("{first} in {label}, which the system makes"),
+            files => format!("{first} and {} more the system makes in {label}", files - 1),
+        };
+        output.step("Skipped", &said);
+    }
 }
 
 #[cfg(test)]
@@ -807,19 +913,26 @@ mod tests {
             std::fs::read(cache.object_path(&archive.digest)).unwrap(),
             b"keep me until the lock can be read"
         );
-    }
-
-    #[test]
-    fn a_project_out_of_reach_keeps_all_unpacked_archives_and_its_registration() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = Cache::open(dir.path().join("cache")).unwrap();
-        // registered, but its data.toml is gone, as on a drive not plugged in
-        let root = dir.path().join("unplugged");
-        std::fs::create_dir(&root).unwrap();
-        cache.register(&root).unwrap();
-        let archive = store(&cache, b"the unplugged project may need me");
+        // a data.toml that is there but cannot be read is no missing one
+        std::fs::remove_file(root.join("data.lock")).unwrap();
+        std::fs::remove_file(root.join("data.toml")).unwrap();
+        std::fs::create_dir(root.join("data.toml")).unwrap();
         drop_archives(&cache, &[archive.digest], None);
         assert!(cache.find(&archive.digest, None).is_some());
+    }
+
+    /// gc forgets a registered project whose data.toml is gone and frees what it alone needed,
+    /// so an unpack keeps nothing for it either. only gc forgets the project itself.
+    #[test]
+    fn a_project_whose_data_toml_is_gone_keeps_no_unpacked_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("cache")).unwrap();
+        let root = dir.path().join("deleted");
+        std::fs::create_dir(&root).unwrap();
+        cache.register(&root).unwrap();
+        let archive = store(&cache, b"nobody needs me packed");
+        drop_archives(&cache, &[archive.digest], None);
+        assert!(cache.find(&archive.digest, None).is_none());
         let registered = cache.registered_projects(&crate::stop::Stop::default());
         assert_eq!(registered.unwrap().len(), 1);
     }
@@ -849,7 +962,7 @@ mod tests {
         ))
         .unwrap_err();
         assert_eq!(error.kind, Kind::SourceInvalid);
-        assert!(error.message.contains("damaged"), "{}", error.message);
+        assert!(error.message.contains("cut short"), "{}", error.message);
         assert!(runner.cache.changed().is_empty());
         assert_eq!(context.work.counts().requests, 0);
     }

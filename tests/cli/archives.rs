@@ -137,6 +137,87 @@ fn extract_false_keeps_the_zip_as_it_is() -> Result {
     Ok(())
 }
 
+/// a zip macos finder made carries `__MACOSX` twins and `.DS_Store`, which are no data: they
+/// are left out, told once, and the one real top folder goes, as for the zip made elsewhere.
+#[test]
+fn a_zip_finder_made_lands_as_one_made_elsewhere() -> Result {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (path, bytes) in [
+        ("recordings/a.wav", &b"RIFF"[..]),
+        ("recordings/.DS_Store", b"finder"),
+        ("__MACOSX/recordings/._a.wav", b"appledouble"),
+    ] {
+        zip.start_file(path, zip::write::SimpleFileOptions::default())?;
+        std::io::Write::write_all(&mut zip, bytes)?;
+    }
+    let bytes = zip.finish()?.into_inner();
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/finder.zip", vec![file(&bytes, "\"f1\"")])?;
+    let added = sandbox.run(&["add", &server.url])?;
+    ok(&added)?;
+    let stderr = text(&added.stderr)?;
+    assert!(
+        stderr.contains(
+            "    Skipped recordings/.DS_Store and 1 more the system makes in finder/finder.zip\n"
+        ),
+        "{stderr}"
+    );
+    let folder = sandbox.work().join("data").join("finder");
+    assert_eq!(fs::read(folder.join("a.wav"))?, b"RIFF");
+    assert_eq!(fs::read_dir(&folder)?.count(), 1, "only a.wav");
+    Ok(())
+}
+
+/// select chooses among the files a link lists, so a pattern meant for the files inside a zip
+/// matches nothing; the help points at the members table and drop, which reach inside.
+#[test]
+fn a_select_meant_for_inside_an_archive_points_at_its_members_table() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(&fixture("python.zip")?, "\"z1\"")])?;
+    let refused = sandbox.run(&["add", &server.url, "--select", "**/*.csv"])?;
+    let stderr = text(&refused.stderr)?;
+    assert_eq!(refused.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            "  help: --select chooses among the files the link lists, and dataset.zip is one of them, unpacked whole. to keep only some files inside it, add the link without --select, then name them in a members table, as select = [\"**/*.csv\"] under [datasets.<name>.members.\"dataset.zip\"] in data.toml, or leave files out with `fetchloom drop <path>`\n"
+        ),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// a file beside a zip that holds one of the same name cannot land with it. the add is undone,
+/// so the help names the add's own options rather than a table of a dataset data.toml lacks.
+#[test]
+fn a_clash_beside_a_zip_names_the_options_of_the_add() -> Result {
+    let sandbox = Sandbox::new()?;
+    let folder = sandbox.folder("clash")?;
+    fs::write(folder.join("notes.txt"), b"mine")?;
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("notes.txt", zip::write::SimpleFileOptions::default())?;
+    std::io::Write::write_all(&mut zip, b"theirs")?;
+    fs::write(folder.join("bundle.zip"), zip.finish()?.into_inner())?;
+    let refused = sandbox.run(&["add", "../clash"])?;
+    let stderr = text(&refused.stderr)?;
+    assert_eq!(refused.status.code(), Some(50), "{stderr}");
+    assert!(
+        stderr.contains(
+            "error: two files would land on data/clash/notes.txt\n  help: leave out the notes.txt beside bundle.zip with --exclude \"notes.txt\", or keep bundle.zip packed with --no-extract\n"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        !sandbox.work().join("data.toml").exists(),
+        "the add is undone"
+    );
+    ok(&sandbox.run(&["add", "../clash", "--exclude", "notes.txt"])?)?;
+    assert_eq!(
+        fs::read(sandbox.work().join("data/clash/notes.txt"))?,
+        b"theirs"
+    );
+    Ok(())
+}
+
 #[test]
 fn an_unsafe_archive_is_refused_whole() -> Result {
     let sandbox = Sandbox::new()?;
@@ -371,6 +452,25 @@ fn an_archive_another_project_places_as_a_file_stays_in_the_cache() -> Result {
     assert_eq!(
         fs::read(clone.join("data").join("nested").join("python.zip"))?,
         fixture("python.zip")?
+    );
+    Ok(())
+}
+
+/// gc forgets a registered project whose data.toml is gone, as when its folder was deleted, so
+/// an unpack elsewhere keeps no packed bytes for it either.
+#[test]
+fn an_unpack_drops_the_archive_though_a_registered_project_is_gone() -> Result {
+    let sandbox = Sandbox::new()?;
+    let notes = Server::start("/files/notes.csv", vec![file(b"a,b\n", "\"n1\"")])?;
+    let gone = sandbox.folder("gone")?;
+    ok(&sandbox.command_in(&gone, &["add", &notes.url]).output()?)?;
+    fs::remove_file(gone.join("data.toml"))?;
+    let zip = Server::start(PATH, vec![file(&fixture("python.zip")?, "\"z1\"")])?;
+    ok(&sandbox.run(&["add", &zip.url])?)?;
+    holds_the_archive(&sandbox.work().join("data").join("dataset"))?;
+    assert!(
+        !zip_object(&sandbox.cache()).exists(),
+        "the zip's own bytes leave the cache once its files are in"
     );
     Ok(())
 }
@@ -709,8 +809,9 @@ fn next_step(path: &str, stop: &str) -> String {
 fn next_step_into(path: &str, folder: &str, stop: &str) -> String {
     if cfg!(windows) {
         format!(
-            r#"unpack it with 7-Zip: `winget install 7zip.7zip`, then `& "C:\Program Files\7-Zip\7z.exe" x {} -o{folder}`. {stop} stops this warning"#,
-            path.replace('/', "\\")
+            r#"unpack it with 7-Zip: `winget install 7zip.7zip`, then `& "C:\Program Files\7-Zip\7z.exe" x {} -o{}`. {stop} stops this warning"#,
+            path.replace('/', "\\"),
+            folder.replace('/', "\\")
         )
     } else if cfg!(target_os = "macos") {
         format!(
@@ -723,8 +824,8 @@ fn next_step_into(path: &str, folder: &str, stop: &str) -> String {
     }
 }
 
-/// a rar stays packed, and its warning names a command for this system that unpacks it into a
-/// folder outside the data folder, which status leaves alone.
+/// a rar stays packed, and its warning names a command for this system that unpacks it beside
+/// the archive, inside the data folder git ignores, where sync keeps what it unpacked.
 #[test]
 fn rar_stays_packed_with_a_next_step_for_this_system() -> Result {
     let sandbox = Sandbox::new()?;
@@ -734,21 +835,148 @@ fn rar_stays_packed_with_a_next_step_for_this_system() -> Result {
     let stderr = text(&added.stderr)?;
     let warned = format!(
         "warning: sample/sample.rar stays packed, since fetchloom does not unpack rar\n  help: {}\n",
-        next_step("data/sample/sample.rar", "extract = false")
+        next_step_into(
+            "data/sample/sample.rar",
+            "data/sample/sample-unpacked",
+            "extract = false"
+        )
     );
     assert!(stderr.contains(&warned), "{stderr}");
+    assert_eq!(stderr.matches("warning:").count(), 1, "told once: {stderr}");
     assert_eq!(
         fs::read(sandbox.work().join("data/sample/sample.rar"))?,
         RAR
     );
     // what the command leaves behind
-    let unpacked = sandbox.folder("work/sample-unpacked")?;
+    let unpacked = sandbox.folder("work/data/sample/sample-unpacked")?;
     fs::write(unpacked.join("clip.avi"), b"frames")?;
-    let status = sandbox.run(&["status"])?;
-    assert_eq!(
-        text(&status.stderr)?,
-        "         Ok everything matches data.lock by size and time\n"
+    ok(&sandbox.run(&["sync"])?)?;
+    assert_eq!(fs::read(unpacked.join("clip.avi"))?, b"frames");
+    Ok(())
+}
+
+/// a teammate's clone gets the rar packed too, so its first sync says how to unpack it, and a
+/// later sync, with the rar in place, says nothing more.
+#[test]
+fn a_sync_that_places_a_rar_says_once_how_to_unpack_it() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(
+        "/files/sample.rar",
+        vec![file(RAR, "\"r1\""), file(RAR, "\"r1\"")],
+    )?;
+    sandbox.allow(&server.url);
+    ok(&sandbox.run(&["add", &server.url])?)?;
+    let clone = crate::project::clone(&sandbox, "clone")?;
+    let cold = sandbox.folder("cold")?;
+    let sync = || {
+        sandbox
+            .command_in(&clone, &["sync"])
+            .env("FETCHLOOM_CACHE", &cold)
+            .output()
+    };
+    let first = sync()?;
+    ok(&first)?;
+    let stderr = text(&first.stderr)?;
+    let warned = format!(
+        "warning: sample/sample.rar stays packed, since fetchloom does not unpack rar\n  help: {}\n",
+        next_step_into(
+            "data/sample/sample.rar",
+            "data/sample/sample-unpacked",
+            "extract = false"
+        )
     );
+    assert!(stderr.contains(&warned), "{stderr}");
+    assert_eq!(stderr.matches("warning:").count(), 1, "{stderr}");
+    assert_eq!(fs::read(clone.join("data/sample/sample.rar"))?, RAR);
+    let again = sync()?;
+    ok(&again)?;
+    let stderr = text(&again.stderr)?;
+    assert!(!stderr.contains("warning:"), "{stderr}");
+    Ok(())
+}
+
+/// the bytes choose the decoder, so a rar under a `.zip` name stays packed as a rar does, with
+/// the same next step, from the add and from a clone's first sync.
+#[test]
+fn a_rar_under_a_zip_name_says_how_to_unpack_it() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(
+        "/files/sample.zip",
+        vec![file(RAR, "\"r1\""), file(RAR, "\"r1\"")],
+    )?;
+    sandbox.allow(&server.url);
+    let warned = format!(
+        "warning: sample/sample.zip stays packed: its bytes are a rar, which fetchloom does not unpack\n  help: {}\n",
+        next_step_into(
+            "data/sample/sample.zip",
+            "data/sample/sample-unpacked",
+            "extract = false"
+        )
+    );
+    let added = sandbox.run(&["add", &server.url])?;
+    ok(&added)?;
+    let stderr = text(&added.stderr)?;
+    assert!(stderr.contains(&warned), "{stderr}");
+    assert_eq!(stderr.matches("warning:").count(), 1, "{stderr}");
+    let clone = crate::project::clone(&sandbox, "clone")?;
+    let synced = sandbox
+        .command_in(&clone, &["sync"])
+        .env("FETCHLOOM_CACHE", sandbox.folder("cold")?)
+        .output()?;
+    ok(&synced)?;
+    let stderr = text(&synced.stderr)?;
+    assert!(stderr.contains(&warned), "{stderr}");
+    assert_eq!(fs::read(clone.join("data/sample/sample.zip"))?, RAR);
+    Ok(())
+}
+
+/// the help for a zip that came inside another archive, on this system: a command that unpacks
+/// the zip at `path` into `folder`.
+fn inner_step(path: &str, folder: &str) -> String {
+    if cfg!(windows) {
+        format!(
+            "unpack it with powershell's Expand-Archive: `Expand-Archive {} -DestinationPath {}`",
+            path.replace('/', "\\"),
+            folder.replace('/', "\\")
+        )
+    } else if cfg!(target_os = "macos") {
+        format!("unpack it with the unzip macos has: `unzip {path} -d {folder}`")
+    } else {
+        format!("unpack it with unzip from your package manager: `unzip {path} -d {folder}`")
+    }
+}
+
+/// fetchloom unpacks no archive inside another, so a zip in a zip lands packed, told once with
+/// how to unpack it beside itself.
+#[test]
+fn a_zip_inside_a_zip_says_once_how_to_unpack_it() -> Result {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (path, bytes) in [
+        ("bundle/inner.zip", &b"PK\x05\x06"[..]),
+        ("bundle/README.txt", b"hi"),
+    ] {
+        zip.start_file(path, zip::write::SimpleFileOptions::default())?;
+        std::io::Write::write_all(&mut zip, bytes)?;
+    }
+    let bytes = zip.finish()?.into_inner();
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/nested.zip", vec![file(&bytes, "\"n1\"")])?;
+    let added = sandbox.run(&["add", &server.url])?;
+    ok(&added)?;
+    let stderr = text(&added.stderr)?;
+    let warned = format!(
+        "warning: nested/inner.zip stays packed: it came inside nested.zip, and fetchloom unpacks no archive inside another\n  help: {}\n",
+        inner_step("data/nested/inner.zip", "data/nested/inner-unpacked")
+    );
+    assert!(stderr.contains(&warned), "{stderr}");
+    assert_eq!(stderr.matches("warning:").count(), 1, "{stderr}");
+    // a sync that puts another file back leaves the zip where it was, and says nothing of it
+    delete(&sandbox.work().join("data/nested/README.txt"))?;
+    let again = sandbox.run(&["sync"])?;
+    ok(&again)?;
+    let stderr = text(&again.stderr)?;
+    assert!(stderr.contains("Placed data/nested · 1 file"), "{stderr}");
+    assert!(!stderr.contains("stays packed"), "{stderr}");
     Ok(())
 }
 
@@ -764,6 +992,36 @@ fn get_says_how_to_unpack_a_rar_it_keeps_packed() -> Result {
     );
     assert_eq!(json(&got)?["warnings"], serde_json::json!([warning]));
     assert_eq!(fs::read(sandbox.work().join("sample/sample.rar"))?, RAR);
+    Ok(())
+}
+
+/// shards in a folder on a lab disk are the likely inode-quota case, so a folder import hints as
+/// a bucket does, before anything is copied into the cache.
+#[test]
+fn a_folder_of_shards_hints_keeping_them_packed() -> Result {
+    let sandbox = Sandbox::new()?;
+    let folder = sandbox.folder("shards")?;
+    for number in 0..8 {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        header.set_mode(0o644);
+        builder.append_data(&mut header, format!("sample-{number}.txt"), &b"x"[..])?;
+        fs::write(
+            folder.join(format!("part-{number:03}.tar")),
+            builder.into_inner()?,
+        )?;
+    }
+    let added = sandbox.run(&["add", "../shards"])?;
+    ok(&added)?;
+    let stderr = text(&added.stderr)?;
+    let hinted = stderr.find(
+        "  hint: ../shards holds 8 numbered .tar shards, which webdataset loaders read packed. keep them packed with --no-extract, or extract = false in data.toml\n",
+    );
+    assert!(
+        hinted.is_some() && hinted < stderr.find("Imported"),
+        "{stderr}"
+    );
     Ok(())
 }
 
@@ -1161,12 +1419,14 @@ mod split {
         Ok(())
     }
 
-    /// the help for a zip spanned over `.z01` files, on this system.
+    /// the help for a zip spanned over `.z01` files, on this system, whose joined zip and
+    /// unpacked folder start with `name`.
     fn join_step(path: &str, name: &str) -> String {
         if cfg!(windows) {
             format!(
-                r#"unpack it with 7-Zip, which reads its parts: `winget install 7zip.7zip`, then `& "C:\Program Files\7-Zip\7z.exe" x {} -o{name}-unpacked`. extract = false stops this warning"#,
-                path.replace('/', "\\")
+                r#"unpack it with 7-Zip, which reads its parts: `winget install 7zip.7zip`, then `& "C:\Program Files\7-Zip\7z.exe" x {} -o{}-unpacked`. extract = false stops this warning"#,
+                path.replace('/', "\\"),
+                name.replace('/', "\\")
             )
         } else {
             let zip = if cfg!(target_os = "macos") {
@@ -1201,13 +1461,13 @@ mod split {
             "warning: shots/clips.part1.rar stays packed with 1 other volume of its rar, since fetchloom does not unpack rar\n  help: {}\n",
             next_step_into(
                 "data/shots/clips.part1.rar",
-                "clips.part1-unpacked",
+                "data/shots/clips.part1-unpacked",
                 "extract = false"
             )
         );
         let zip = format!(
             "warning: shots/maps.zip stays packed with 1 other file it spans, since fetchloom does not unpack a zip spanned over several files\n  help: {}\n",
-            join_step("data/shots/maps.zip", "maps")
+            join_step("data/shots/maps.zip", "data/shots/maps")
         );
         assert!(stderr.contains(&rar), "{stderr}");
         assert!(stderr.contains(&zip), "{stderr}");

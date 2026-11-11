@@ -20,6 +20,7 @@ use super::sync::disk::{self, Survey};
 use super::sync::place::{Changes, Placement};
 use super::sync::{self as engine, Given, Loop, Upgrade};
 use super::{Context, fetch, open_cache, peek_cache};
+use crate::archive;
 use crate::digest::{self, Sha256};
 use crate::error::{Error, Kind};
 use crate::name;
@@ -436,7 +437,7 @@ async fn add_held(
     }
     let name = match args.name.take() {
         Some(asked) => asked,
-        None => choose_name(&context.output, &addition.listing, &parsed, manifest)?,
+        None => choose_name(&context.output, &addition.listing, &parsed, manifest, AS)?,
     };
     let text = adding.text.as_deref().unwrap_or_default();
     let (updated, new_manifest) = added(text, &name, &args, &addition)?;
@@ -503,20 +504,7 @@ async fn import_held(
         &project.root.join(&manifest.data_dir),
         cache.root(),
     )?;
-    let supplied = args
-        .name
-        .as_deref()
-        .filter(|name| {
-            manifest
-                .datasets
-                .get(*name)
-                .is_some_and(manifest::Entry::is_import)
-        })
-        .map(str::to_owned);
-    let source = import_entry(manifest, supplied.as_deref(), args)?;
-    let walked = import::walk(&start, shown, &source, &context.stop)?;
-    tell_skipped(&context.output, shown, &walked.skipped);
-    tell_system(&context.output, shown, &walked.system);
+    let (supplied, source, walked) = walk_import(context, manifest, args, &start, shown)?;
     let pinned = supplied
         .as_ref()
         .and_then(|name| current(old.as_ref(), name, &manifest.datasets[name.as_str()]));
@@ -538,7 +526,7 @@ async fn import_held(
         let name = if supplying || args.name.is_some() {
             own
         } else {
-            free_name(&context.output, own, manifest)?
+            free_name(&context.output, own, manifest, AS)?
         };
         let work = Loop::new(context, project, net, cache).telling(&name);
         let found = (&walked, shown, supplying);
@@ -570,7 +558,7 @@ async fn import_held(
     let name = if args.name.is_some() {
         own
     } else {
-        free_name(&context.output, own, manifest)?
+        free_name(&context.output, own, manifest, AS)?
     };
     context.output.step("Imported", &format!("{name} · {told}"));
     let work = Loop::new(context, project, net, cache).telling(&name);
@@ -868,6 +856,42 @@ fn preview_import(
     }
 }
 
+/// what an import of the folder at `start`, typed as `shown`, takes: the dataset it supplies
+/// files for, when `--as` names an import data.toml has, the entry it makes, and the files a walk
+/// of the folder found. it says what the walk left out, and for a new dataset that unpacks, hints
+/// keeping numbered tar shards packed, as a bucket of them hints, before anything is copied.
+fn walk_import(
+    context: &Context,
+    manifest: &Manifest,
+    args: &Add,
+    start: &Path,
+    shown: &str,
+) -> Result<(Option<String>, Source, Walked), Error> {
+    let supplied = args
+        .name
+        .as_deref()
+        .filter(|name| {
+            manifest
+                .datasets
+                .get(*name)
+                .is_some_and(manifest::Entry::is_import)
+        })
+        .map(str::to_owned);
+    let source = import_entry(manifest, supplied.as_deref(), args)?;
+    let walked = import::walk(start, shown, &source, &context.stop)?;
+    let output = &context.output;
+    tell_skipped(output, shown, &walked.skipped);
+    tell_system(output, shown, &walked.system);
+    if supplied.is_none()
+        && source.extract
+        && output.shows_hints()
+        && let Some(shards) = archive::shards(walked.files.iter().map(|file| file.path.as_str()))
+    {
+        output.hint(&shards.hint(shown, "--no-extract, or extract = false in data.toml"));
+    }
+    Ok((supplied, source, walked))
+}
+
 /// warns about the links and special files below `shown` that an import left out.
 fn tell_skipped(output: &Output, shown: &str, skipped: &[String]) {
     match skipped {
@@ -953,7 +977,7 @@ async fn add_list_held(
             already.push(name);
             continue;
         }
-        let name = choose_name(&context.output, &listing, parsed, &manifest)?;
+        let name = choose_name(&context.output, &listing, parsed, &manifest, RENAME)?;
         text = manifest::with_dataset(
             &text,
             &name,
@@ -1387,7 +1411,7 @@ async fn sync_add(
     }
     // a lock whose files cannot all land is refused before anything is written, so data.lock
     // never pins what no sync can place
-    let plan = plan::from_cache(manifest, &lock, &work.cache)?;
+    let plan = plan::from_cache_adding(manifest, &lock, &work.cache, names)?;
     let placing = work.prepare(manifest, &lock, plan, false, survey).await?;
     // every byte is in the cache now, and a stop asked meanwhile ends the add before anything in
     // the project changed
@@ -1445,7 +1469,7 @@ async fn sync_add(
         // a stop while files are placed fails the placement, which takes back the files it
         // placed for the new dataset, so the add is undone whole. once every file is in, the
         // add is complete, and a later stop finds it so
-        let placement = work.apply(placing, synced)?;
+        let placement = work.apply(manifest, &lock, placing, synced)?;
         work.context.stop.finish();
         Ok(Outcome {
             lock_changed: written.is_some(),
@@ -1841,12 +1865,20 @@ fn unreserved(name: String) -> String {
     }
 }
 
-/// the name a new dataset gets without `--as`: one made from its file or its title.
+/// how to name a dataset of one add yourself.
+const AS: &str = "choose a name with --as <name>";
+
+/// how to name a dataset of a list yourself, which takes no `--as`.
+const RENAME: &str = "to name it yourself, rename its table in data.toml, and the next sync moves its pin to the new name";
+
+/// the name a new dataset gets without `--as`: one made from its file or its title. `rename` is
+/// how a person names it otherwise, should that name be taken.
 fn choose_name(
     output: &Output,
     listing: &Listing,
     parsed: &Parsed,
     manifest: &Manifest,
+    rename: &str,
 ) -> Result<String, Error> {
     let single = match (listing.files.as_slice(), &parsed.file) {
         ([only], _) => Some(
@@ -1864,12 +1896,17 @@ fn choose_name(
         .or_else(|| listing.naming_title().and_then(name::title_name))
         .or_else(|| name::reference_name(&parsed.reference.to_string()))
         .unwrap_or_else(|| "dataset".to_owned());
-    free_name(output, name, manifest)
+    free_name(output, name, manifest, rename)
 }
 
 /// `name`, a name fetchloom chose, made usable: with `-data` added where windows keeps it for a
-/// device, and the next number when data.toml has it already.
-fn free_name(output: &Output, name: String, manifest: &Manifest) -> Result<String, Error> {
+/// device, and the next number when data.toml has it already, told with `rename`.
+fn free_name(
+    output: &Output,
+    name: String,
+    manifest: &Manifest,
+    rename: &str,
+) -> Result<String, Error> {
     // data.toml travels to windows machines, where a folder named con or aux cannot exist
     let name = unreserved(name);
     // a clash with --as is refused, but a name fetchloom chose can simply take the next number
@@ -1884,7 +1921,7 @@ fn free_name(output: &Output, name: String, manifest: &Manifest) -> Result<Strin
     };
     output.warn_with(
         &format!("{name} was taken, so this one is {numbered}"),
-        "choose a name with --as <name>",
+        rename,
     );
     Ok(numbered)
 }

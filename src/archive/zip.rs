@@ -62,8 +62,10 @@ fn checked(
         if let Some(reason) = refusal(&entry, is_folder) {
             return Err(refused_member(&raw, &reason));
         }
-        if let Named::File(path) = guard.name(&raw, is_folder)? {
-            files.push((index, path));
+        match guard.name(&raw, is_folder)? {
+            Named::File(path) => files.push((index, path)),
+            Named::System(path) => guard.leave_out(path),
+            Named::Folder => {}
         }
     }
     Ok(files)
@@ -382,6 +384,20 @@ pub(super) mod tests {
             "{}",
             err.message
         );
+    }
+
+    /// a zip lists its files at its end, so one cut short is told in those words rather than in
+    /// the decoder's.
+    #[test]
+    fn a_zip_cut_short_says_so() {
+        let zip = zip_of(FILES);
+        let err = Scratch::new().refuse(Format::Zip, &zip[..zip.len() / 2]);
+        assert_eq!(err.kind, Kind::SourceInvalid);
+        assert_eq!(
+            err.message,
+            "the archive is cut short: a zip lists its files at its end, and that list is missing"
+        );
+        assert!(err.help.unwrap().contains("fixed copy"));
     }
 
     #[test]

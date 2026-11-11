@@ -12,6 +12,7 @@ mod store;
 mod tar;
 mod zip;
 
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -81,6 +82,16 @@ pub(crate) fn wraps(cache: &Cache, digest: &Sha256, path: &str) -> bool {
     ) && zip::sole_member(&object).is_some_and(|member| nfc(&member) == name)
 }
 
+/// the format of an archive fetchloom does not unpack, such as rar, when that is what the cache
+/// holds under `digest`, whatever the file's name says.
+pub(crate) fn unsupported(cache: &Cache, digest: &Sha256, size: u64) -> Option<&'static str> {
+    let object = cache.find(digest, Some(size))?;
+    match detect(&Input::File(object)) {
+        Ok(Detected::Unsupported(format)) => Some(format),
+        _ => None,
+    }
+}
+
 /// an archive's file name without its archive ending: `train` for `train.tar.gz`.
 pub(crate) fn stem(name: &str) -> &str {
     let lower = name.to_ascii_lowercase();
@@ -140,9 +151,15 @@ impl System {
 
 /// how a person on `system` unpacks the archive at `path`, which fetchloom leaves packed: a
 /// command that unpacks it into a folder named after it in `parent`, both as they read from
-/// where fetchloom runs, then `stop`, what keeps the archive packed without this warning.
-/// `parent` is outside the data folder, so status lists none of the unpacked files.
+/// where fetchloom runs, then `stop`, what keeps the archive packed without this warning. a
+/// project's `parent` is the archive's own folder, inside the data folder git ignores; `get`'s
+/// is outside the folder it fills, which a later `get` would otherwise refuse to fill again.
 pub(crate) fn unpack_elsewhere(system: System, path: &str, parent: &str, stop: &str) -> String {
+    format!("{}. {stop} stops this warning", unrar(system, path, parent))
+}
+
+/// the command [`unpack_elsewhere`] gives for a rar.
+fn unrar(system: System, path: &str, parent: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or(path);
     let named = name
         .rsplit_once('.')
@@ -154,16 +171,52 @@ pub(crate) fn unpack_elsewhere(system: System, path: &str, parent: &str, stop: &
     match system {
         // rarlab's own reader: bsdtar and some distributions' unar fail solid rar4 or rar5
         System::Linux => format!(
-            "unpack it with unrar from your package manager: `unrar x {archive} {}`. {stop} stops this warning",
+            "unpack it with unrar from your package manager: `unrar x {archive} {}`",
             system.word(&format!("{folder}/"))
         ),
         System::Macos => format!(
-            "unpack it with unar: `brew install unar`, then `unar -D -o {} {archive}`. {stop} stops this warning",
+            "unpack it with unar: `brew install unar`, then `unar -D -o {} {archive}`",
             system.word(&folder)
         ),
         System::Windows => format!(
-            r#"unpack it with 7-Zip: `winget install 7zip.7zip`, then `& "C:\Program Files\7-Zip\7z.exe" x {archive} {}`. {stop} stops this warning"#,
+            r#"unpack it with 7-Zip: `winget install 7zip.7zip`, then `& "C:\Program Files\7-Zip\7z.exe" x {archive} {}`"#,
             system.word(&format!("-o{folder}"))
+        ),
+    }
+}
+
+/// how a person on `system` unpacks the archive at `path`, which came inside another archive and
+/// so stays packed, into a folder named after it in `parent`, both as they read from where
+/// fetchloom runs: with a program the system has, or for a 7z on linux bsdtar, which reads every
+/// format fetchloom unpacks, and for a rar as [`unpack_elsewhere`] says.
+pub(crate) fn unpack_inner(system: System, path: &str, parent: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if by_name(name) == Some(Packed::Unsupported("rar")) {
+        return unrar(system, path, parent);
+    }
+    let ending = name.rsplit_once('.').map(|(_, ending)| ending);
+    let is = |format: &str| ending.is_some_and(|ending| ending.eq_ignore_ascii_case(format));
+    let folder = system.word(&format!("{parent}{}-unpacked", stem(name)));
+    let archive = system.word(path);
+    let untar = |tar: &str| format!("`mkdir -p {folder} && {tar} -xf {archive} -C {folder}`");
+    match system {
+        System::Linux if is("zip") => {
+            format!("unpack it with unzip from your package manager: `unzip {archive} -d {folder}`")
+        }
+        System::Linux if is("7z") => format!(
+            "unpack it with bsdtar from your package manager: {}",
+            untar("bsdtar")
+        ),
+        System::Linux => format!("unpack it with tar: {}", untar("tar")),
+        System::Macos if is("zip") => {
+            format!("unpack it with the unzip macos has: `unzip {archive} -d {folder}`")
+        }
+        System::Macos => format!("unpack it with the tar macos has: {}", untar("tar")),
+        System::Windows if is("zip") => format!(
+            "unpack it with powershell's Expand-Archive: `Expand-Archive {archive} -DestinationPath {folder}`"
+        ),
+        System::Windows => format!(
+            "unpack it with the tar windows has: `mkdir {folder}; tar -xf {archive} -C {folder}`"
         ),
     }
 }
@@ -244,6 +297,16 @@ pub(crate) struct Unpacked {
     pub(crate) tree: Sha256,
     /// the files new to the cache, by digest.
     pub(crate) added: Vec<Sha256>,
+    /// the files a system writes by itself that it held, left out of `members` and the tree.
+    pub(crate) skipped: Skipped,
+}
+
+/// the files a system writes by itself that an archive held, such as finder's `.DS_Store` and
+/// the `._` twins under `__MACOSX`: how many, and the first, by its path in the archive.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Skipped {
+    pub(crate) files: u64,
+    pub(crate) first: Option<String>,
 }
 
 /// stores one file the guard let through, reading it from the archive.
@@ -283,11 +346,32 @@ pub(crate) fn unpack(
         guard.check_stopped()
     })?;
     members.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    let links = guard.links();
+    if !links.is_empty() {
+        let mut linked: HashMap<String, (Sha256, u64)> = HashMap::new();
+        for (path, target) in links {
+            // each target is a file stored before it, or a link to one
+            let held = members
+                .binary_search_by(|member| member.path.as_str().cmp(&target))
+                .ok()
+                .map(|at| (members[at].sha256, members[at].size))
+                .or_else(|| linked.get(&target).copied());
+            if let Some(held) = held {
+                linked.insert(path, held);
+            }
+        }
+        let linked = linked
+            .into_iter()
+            .map(|(path, (sha256, size))| Member { path, size, sha256 });
+        members.extend(linked);
+        members.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    }
     let tree = tree_hash(&members);
     Ok(Unpacked {
         members,
         tree,
         added,
+        skipped: guard.left_out(),
     })
 }
 
@@ -416,8 +500,18 @@ fn damaged(at: Option<&str>, err: &(dyn std::error::Error + 'static)) -> Error {
         Some(path) => format!("the archive is damaged at \"{path}\": {err}"),
         None => format!("the archive is damaged: {err}"),
     };
-    Error::new(Kind::SourceInvalid, message)
-        .help("ask the dataset's authors for a fixed copy, or keep it packed with extract = false in data.toml or --no-extract")
+    Error::new(Kind::SourceInvalid, message).help(DAMAGED_HELP)
+}
+
+const DAMAGED_HELP: &str = "ask the dataset's authors for a fixed copy, or keep it packed with extract = false in data.toml or --no-extract";
+
+/// a zip whose end, which lists its files, is missing, as a download cut short leaves one.
+fn cut_short() -> Error {
+    Error::new(
+        Kind::SourceInvalid,
+        "the archive is cut short: a zip lists its files at its end, and that list is missing",
+    )
+    .help(DAMAGED_HELP)
 }
 
 fn not_written(path: &str, err: &io::Error) -> Error {

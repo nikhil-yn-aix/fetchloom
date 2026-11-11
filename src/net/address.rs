@@ -4,7 +4,9 @@
 //! or link-local addresses, so a cloned project, a hostile server or a tampered lock cannot reach
 //! into a local network.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -13,6 +15,7 @@ use hyper_util::client::proxy::matcher::Matcher;
 use url::{Host, Url};
 
 use super::Shown;
+use crate::error::Error;
 
 /// the hosts a person typed, the origins a person allowed, and the proxies this machine sends
 /// requests through.
@@ -199,10 +202,86 @@ fn is_unknown(err: &std::io::Error) -> bool {
 /// what looking up the hosts sent through them found.
 pub(crate) struct Proxies {
     matcher: Matcher,
+    /// each variable that names a proxy, with the proxy it names, as the matcher reads them.
+    named: Vec<(&'static str, http::Uri)>,
     /// for each host looked up, why it was refused, if it was.
     looked_up: Mutex<HashMap<String, Option<String>>>,
+    /// what this run decided about each proxy it checked, by host and port.
+    checked: Mutex<HashMap<(String, u16), reach::Verdict>>,
     #[cfg(test)]
     test_lookup: Option<TestLookup>,
+    #[cfg(test)]
+    test_probe: Option<TestProbe>,
+}
+
+/// the proxy variables, each pair in the order the proxy matcher reads it: the lowercase name
+/// counts only when the uppercase one is unset.
+const VARIABLES: [[&str; 2]; 3] = [
+    ["HTTPS_PROXY", "https_proxy"],
+    ["HTTP_PROXY", "http_proxy"],
+    ["ALL_PROXY", "all_proxy"],
+];
+
+/// the proxy each set variable names. a value the matcher cannot read, which it would pass over
+/// as if the variable were unset, is refused, since a person who set it relies on the proxy and
+/// requests would go around it. an empty value names no proxy.
+///
+/// # Errors
+///
+/// `usage`, naming the first variable whose value is no proxy address.
+fn named(var: &dyn Fn(&str) -> Option<OsString>) -> Result<Vec<(&'static str, http::Uri)>, Error> {
+    let mut named = Vec::new();
+    for pair in VARIABLES {
+        let Some((name, value)) = pair
+            .into_iter()
+            .find_map(|name| var(name).map(|value| (name, value)))
+        else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        match value.to_str().and_then(proxy_address) {
+            Some(uri) => named.push((name, uri)),
+            None => return Err(not_proxy(name, &value.to_string_lossy())),
+        }
+    }
+    Ok(named)
+}
+
+/// the proxy `value` names, as the matcher reads a proxy variable: an http, https or socks
+/// address, or a host and port alone. none when the matcher cannot read it.
+fn proxy_address(value: &str) -> Option<http::Uri> {
+    let matcher = Matcher::builder().all(value.to_owned()).build();
+    let intercept = matcher.intercept(&http::Uri::from_static("http://example.org/"))?;
+    Some(intercept.uri().clone())
+}
+
+/// the refusal of `value`, the setting of `name` that is no proxy address.
+fn not_proxy(name: &str, value: &str) -> Error {
+    Error::new(
+        crate::error::Kind::Usage,
+        format!(
+            "{name} is \"{}\", which is not a proxy address",
+            without_login(value).escape_debug()
+        ),
+    )
+    .help(format!(
+        "set {name} to a proxy, such as http://proxy.example.org:8080, or unset {name} to connect without one. `fetchloom help environment` lists the proxy settings"
+    ))
+}
+
+/// a proxy setting as messages show it: whatever comes before an `@` is a login, which `***`
+/// stands for, whether or not the rest is an address.
+fn without_login(value: &str) -> Cow<'_, str> {
+    let Some(at) = value.rfind('@') else {
+        return Cow::Borrowed(value);
+    };
+    let start = value.find("://").map_or(0, |scheme| scheme + 3);
+    if start > at {
+        return Cow::Borrowed(value);
+    }
+    Cow::Owned(format!("{}***{}", &value[..start], &value[at..]))
 }
 
 #[cfg(test)]
@@ -210,6 +289,10 @@ pub(super) type LookupFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>;
 #[cfg(test)]
 type TestLookup = Arc<dyn Fn(String, u16) -> LookupFuture + Send + Sync>;
+#[cfg(test)]
+type ProbeFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Probe> + Send>>;
+#[cfg(test)]
+type TestProbe = Arc<dyn Fn(String, u16) -> ProbeFuture + Send + Sync>;
 
 /// the proxy this machine sends `url` through, as its scheme, host and port, without any login
 /// its address holds. none when the request goes straight to the host.
@@ -220,8 +303,11 @@ pub(crate) fn proxy_of(url: &Url) -> Option<String> {
 /// the proxy `matcher` picks for `url`, as [`proxy_of`] shows it.
 fn shown_proxy(matcher: &Matcher, url: &Url) -> Option<String> {
     let uri = url.as_str().parse::<http::Uri>().ok()?;
-    let intercept = matcher.intercept(&uri)?;
-    let proxy = intercept.uri();
+    shown(matcher.intercept(&uri)?.uri())
+}
+
+/// a proxy's address as messages show it: its scheme, host and port, without a login.
+fn shown(proxy: &http::Uri) -> Option<String> {
     let scheme = proxy.scheme_str().unwrap_or("http");
     let host = proxy.host()?;
     Some(match proxy.port_u16() {
@@ -232,16 +318,30 @@ fn shown_proxy(matcher: &Matcher, url: &Url) -> Option<String> {
 
 #[cfg(test)]
 mod proxy_tests;
+mod reach;
+
+pub(crate) use reach::Carrier;
+#[cfg(test)]
+use reach::Probe;
 
 impl Proxies {
-    /// the proxies in the environment and, where reqwest reads them, the system settings.
-    pub(crate) fn from_system() -> Proxies {
-        Proxies {
+    /// the proxies in the environment `var` reads and, where reqwest reads them, the system
+    /// settings.
+    ///
+    /// # Errors
+    ///
+    /// `usage` for a proxy variable whose value is no proxy address.
+    pub(crate) fn read(var: &dyn Fn(&str) -> Option<OsString>) -> Result<Proxies, Error> {
+        Ok(Proxies {
             matcher: Matcher::from_system(),
+            named: named(var)?,
             looked_up: Mutex::default(),
+            checked: Mutex::default(),
             #[cfg(test)]
             test_lookup: None,
-        }
+            #[cfg(test)]
+            test_probe: None,
+        })
     }
 
     /// checks `url` before it is sent, when a proxy will carry it. the proxy resolves the name
@@ -287,8 +387,30 @@ impl Proxies {
     ) -> Proxies {
         Proxies {
             matcher: Matcher::builder().all(proxy.to_owned()).build(),
+            named: Vec::new(),
             looked_up: Mutex::default(),
+            checked: Mutex::default(),
             test_lookup: Some(Arc::new(lookup)),
+            test_probe: None,
+        }
+    }
+
+    /// the proxy at `proxy`, named by `variable`, whose checks `probe` answers.
+    #[cfg(test)]
+    fn with_probe(
+        variable: &'static str,
+        proxy: &str,
+        probe: impl Fn(String, u16) -> ProbeFuture + Send + Sync + 'static,
+    ) -> Proxies {
+        Proxies {
+            matcher: Matcher::builder().all(proxy.to_owned()).build(),
+            named: proxy_address(proxy)
+                .map(|uri| vec![(variable, uri)])
+                .unwrap_or_default(),
+            looked_up: Mutex::default(),
+            checked: Mutex::default(),
+            test_lookup: None,
+            test_probe: Some(Arc::new(probe)),
         }
     }
 

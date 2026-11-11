@@ -115,6 +115,41 @@ fn archive(format: Format, files: &[(&str, &[u8])]) -> Vec<u8> {
 
 const FILES: &[(&str, &[u8])] = &[("a.csv", b"1"), ("b.csv", b"2"), ("c/d.csv", b"3")];
 
+/// what a system writes by itself is no data, so every format leaves it out as a folder import
+/// does: finder's `__MACOSX` twins and `.DS_Store`, and the `._` files a mac's own tar adds.
+/// none of it is stored or recorded, so the tree and a members table see only the data.
+#[test]
+fn what_a_system_makes_is_left_out_and_counted() {
+    let files: &[(&str, &[u8])] = &[
+        ("recordings/a.wav", b"RIFF"),
+        ("recordings/.DS_Store", b"finder"),
+        ("__MACOSX/recordings/._a.wav", b"appledouble"),
+        ("recordings/._b.png", b"appledouble"),
+        ("recordings/b.png", b"PNG"),
+    ];
+    for format in FAMILIES {
+        let scratch = Scratch::new();
+        let unpacked = scratch.unpack(format, &archive(format, files)).unwrap();
+        let paths: Vec<&str> = unpacked
+            .members
+            .iter()
+            .map(|member| member.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            ["recordings/a.wav", "recordings/b.png"],
+            "{format:?}"
+        );
+        assert_eq!(unpacked.skipped.files, 3, "{format:?}");
+        assert_eq!(
+            unpacked.skipped.first.as_deref(),
+            Some("recordings/.DS_Store"),
+            "{format:?}"
+        );
+        assert_eq!(scratch.cache.objects().len(), 2, "{format:?}");
+    }
+}
+
 #[test]
 fn large_archives_with_modest_expansion_unpack() {
     let mut bytes = vec![0; 5 << 20];
@@ -496,6 +531,46 @@ fn a_rar_left_packed_has_a_next_step_for_each_system() {
     assert_eq!(
         step(System::Windows),
         r#"unpack it with 7-Zip: `winget install 7zip.7zip`, then `& "C:\Program Files\7-Zip\7z.exe" x data\sample\sample.rar -osample-unpacked`. extract = false stops this warning"#
+    );
+}
+
+/// an archive that came inside another stays packed, and the next step unpacks it beside itself
+/// with what each system has: unzip or powershell for a zip, tar for the rest, and on linux
+/// bsdtar for a 7z, which gnu tar does not read.
+#[test]
+fn an_archive_inside_another_has_a_next_step_for_each_system() {
+    let step = |system, name| super::unpack_inner(system, &format!("data/x/{name}"), "data/x/");
+    assert_eq!(
+        step(System::Linux, "inner.zip"),
+        "unpack it with unzip from your package manager: `unzip data/x/inner.zip -d data/x/inner-unpacked`"
+    );
+    assert_eq!(
+        step(System::Linux, "train.tar.gz"),
+        "unpack it with tar: `mkdir -p data/x/train-unpacked && tar -xf data/x/train.tar.gz -C data/x/train-unpacked`"
+    );
+    assert_eq!(
+        step(System::Linux, "scans.7z"),
+        "unpack it with bsdtar from your package manager: `mkdir -p data/x/scans-unpacked && bsdtar -xf data/x/scans.7z -C data/x/scans-unpacked`"
+    );
+    assert_eq!(
+        step(System::Macos, "inner.zip"),
+        "unpack it with the unzip macos has: `unzip data/x/inner.zip -d data/x/inner-unpacked`"
+    );
+    assert_eq!(
+        step(System::Macos, "scans.7z"),
+        "unpack it with the tar macos has: `mkdir -p data/x/scans-unpacked && tar -xf data/x/scans.7z -C data/x/scans-unpacked`"
+    );
+    assert_eq!(
+        step(System::Windows, "inner.zip"),
+        r"unpack it with powershell's Expand-Archive: `Expand-Archive data\x\inner.zip -DestinationPath data\x\inner-unpacked`"
+    );
+    assert_eq!(
+        step(System::Windows, "train.tar.gz"),
+        r"unpack it with the tar windows has: `mkdir data\x\train-unpacked; tar -xf data\x\train.tar.gz -C data\x\train-unpacked`"
+    );
+    assert_eq!(
+        step(System::Linux, "clips.rar"),
+        "unpack it with unrar from your package manager: `unrar x data/x/clips.rar data/x/clips-unpacked/`"
     );
 }
 
