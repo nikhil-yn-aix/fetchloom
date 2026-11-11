@@ -258,7 +258,14 @@ fn misplaced_option(argument: &str, parent: Option<&str>) -> Option<String> {
         (last, rest) => format!("{} and {last}", rest.join(", ")),
     };
     let mut example = format!("fetchloom {first_name}");
-    for arg in first.get_positionals().filter(|arg| arg.is_required_set()) {
+    // a positional also counts when the command needs it or an option in its place
+    let needed = |arg: &clap::Arg| {
+        arg.is_required_set()
+            || first.get_groups().any(|group| {
+                group.is_required_set() && group.get_args().any(|id| id == arg.get_id())
+            })
+    };
+    for arg in first.get_positionals().filter(|arg| needed(arg)) {
         let name = arg
             .get_value_names()
             .and_then(|names| names.first())
@@ -348,7 +355,7 @@ mod tests {
     fn extra_positionals_are_arguments_not_options() -> Result<(), Box<dyn std::error::Error>> {
         for (arguments, expected) in [
             (
-                &["fetchloom", "sync", "iris"][..],
+                &["fetchloom", "status", "iris"][..],
                 "unexpected argument \"iris\"",
             ),
             (
@@ -356,7 +363,7 @@ mod tests {
                 "unexpected argument \"iris\"",
             ),
             (
-                &["fetchloom", "sync", "--", "-iris"],
+                &["fetchloom", "status", "--", "-iris"],
                 "unexpected argument \"-iris\"",
             ),
         ] {
@@ -374,7 +381,7 @@ mod tests {
     fn a_secret_in_a_mistyped_link_stays_masked() -> Result<(), Box<dyn std::error::Error>> {
         let link = "https://example.org/file?token=AUDIT_CANARY";
         for arguments in [
-            &["fetchloom", "sync", link][..],
+            &["fetchloom", "status", link][..],
             &["fetchloom", link],
             &[
                 "fetchloom",
@@ -467,8 +474,8 @@ mod tests {
                 "`fetchloom get --help` says what it takes",
             ),
             (
-                &["fetchloom", "sync", "iris"],
-                "`fetchloom sync --help` says what it takes",
+                &["fetchloom", "status", "iris"],
+                "`fetchloom status --help` says what it takes",
             ),
             (
                 &["fetchloom", "cache", "verify", "--wat"],

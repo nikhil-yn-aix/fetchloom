@@ -3,12 +3,15 @@
 mod add;
 mod args;
 mod auth;
+mod build;
 mod cache;
 mod completions;
 mod export;
 mod fetch;
 mod get;
 mod help;
+mod import;
+mod links;
 mod list;
 mod logs;
 mod path;
@@ -62,6 +65,8 @@ struct Context {
     unsaved: std::sync::Mutex<Vec<net::Credential>>,
     /// whether this run has already warned about keys it cannot use safely or at all.
     cautioned: std::sync::atomic::AtomicBool,
+    /// the mirrors asked for pinned files before their sources, and what they answered.
+    mirrors: fetch::mirrors::Mirrored,
 }
 
 impl Context {
@@ -80,6 +85,7 @@ impl Context {
             needed: std::sync::Mutex::default(),
             unsaved: std::sync::Mutex::default(),
             cautioned: std::sync::atomic::AtomicBool::default(),
+            mirrors: fetch::mirrors::Mirrored::default(),
         }
     }
 
@@ -165,13 +171,27 @@ impl Context {
             self.settings.s3_buckets.value.clone(),
             Arc::new(crate::auth::env),
         );
-        Net::new(options, self.work.clone(), self.stop.clone(), notify)
+        let net = Net::new(options, self.work.clone(), self.stop.clone(), notify)
             .with_rate(self.rate.clone())
             .with_allowed_origins(&self.settings.allowed_origins.value)
             .with_signing(signing)
             .with_retries(self.settings.retries.value)
             .with_host_jobs(self.settings.host_jobs.value)
-            .with_timeout(self.settings.timeout.value)
+            .with_timeout(self.settings.timeout.value);
+        let net = if self.mirrors.mirrors.only {
+            net.with_mirrors_only(self.mirrors.mirrors.web().cloned().collect())
+        } else {
+            net
+        };
+        // a person named these mirrors, as they type a link, so a lab server on their network
+        // may be one
+        net.trust(
+            self.mirrors
+                .mirrors
+                .web()
+                .filter_map(|base| base.host_str().map(str::to_owned)),
+        );
+        net
     }
 }
 
@@ -476,6 +496,10 @@ pub(crate) fn run() -> ExitCode {
         }
         Err(error) => return finish::<()>(&context, name, Err(error), started),
     }
+    match fetch::mirrors::read(&global.mirror, &context.settings) {
+        Ok(mirrors) => context.mirrors = fetch::mirrors::Mirrored::new(mirrors),
+        Err(error) => return finish::<()>(&context, name, Err(error), started),
+    }
     match net::Rate::read(&var) {
         Ok(rate) => context.rate = rate,
         Err(error) => return finish::<()>(&context, name, Err(error), started),
@@ -525,6 +549,17 @@ pub(crate) fn runs(command: &str) -> bool {
     use clap::Parser;
     command_words(command, cfg!(windows))
         .is_some_and(|words| args::Args::try_parse_from(words).is_ok())
+}
+
+/// whether `command`, as help quotes it, runs the project's code: `fetchloom build` without
+/// `--dry-run`. only a person may agree to that, so no script is handed it as the next step.
+pub(crate) fn runs_code(command: &str) -> bool {
+    use clap::Parser;
+    command_words(command, cfg!(windows))
+        .and_then(|words| args::Args::try_parse_from(words).ok())
+        .is_some_and(
+            |args| matches!(args.command, Some(args::Command::Build(build)) if !build.dry.dry_run),
+        )
 }
 
 /// reads the literal quoting in suggestions without interpreting expansions or shell operators.
@@ -605,6 +640,10 @@ fn dispatch(context: &Arc<Context>, command: args::Command, started: Instant) ->
         }
         args::Command::Lock(args) => {
             let outcome = block_on(context, project::lock(context, args));
+            finish(context, name, outcome, started)
+        }
+        args::Command::Build(args) => {
+            let outcome = blocking(context, move |context| build::run(context, &args));
             finish(context, name, outcome, started)
         }
         args::Command::Status(args) => {

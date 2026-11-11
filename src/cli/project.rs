@@ -16,7 +16,7 @@ use tracing::Instrument as _;
 use super::args;
 use super::sync::disk::{self, Survey};
 use super::sync::place::{self, Changes, Download, Placement, Preview, Seen};
-use super::sync::{self as engine, Loop, Upgrade};
+use super::sync::{self as engine, Given, Loop, Scope, Upgrade};
 use super::{Context, open_cache, peek_cache};
 use crate::digest;
 use crate::error::{Error, Kind};
@@ -28,13 +28,17 @@ use crate::project::lock::{self, Drift, Lock};
 use crate::project::manifest::Manifest;
 use crate::project::state::Synced;
 use crate::project::{Held, Hold, Project};
-use crate::source::Listing;
+use crate::recipe::{self, Change};
+use crate::source::{Listing, local};
 use crate::units;
 
 /// what a project command did, or with `--dry-run` would do, as `--json` prints it.
 #[derive(Default, Serialize)]
 pub(super) struct Report {
     pub(super) project: PathBuf,
+    /// for `sync`, the datasets it was asked for: their names, or null for every dataset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) selected: Option<Scope>,
     /// datasets added, removed or upgraded.
     pub(super) datasets: Vec<String>,
     pub(super) lock_changed: bool,
@@ -54,6 +58,7 @@ impl Report {
     pub(super) fn dry(project: PathBuf, datasets: Vec<String>, outcome: Outcome<Preview>) -> Self {
         Report {
             project,
+            selected: None,
             datasets,
             lock_changed: outcome.lock_changed,
             placement: Some(outcome.placed.placement),
@@ -121,6 +126,7 @@ pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, 
         }
     };
     let (text, manifest) = project.manifest()?;
+    let scope = selected(&manifest, &args.names, "sync")?;
     let read = project.lock_and_text()?;
     if args.locked {
         locked(
@@ -128,6 +134,7 @@ pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, 
             &manifest,
             read.as_ref().map(|(lock, _)| lock),
             "sync without --locked",
+            &scope,
         )?;
     }
     let seen = Seen {
@@ -137,10 +144,10 @@ pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, 
             .map(|(_, text)| digest::sha256(text.as_bytes())),
     };
     if dry_run {
-        return preview_sync(context, &project, &manifest, read, &seen, &args).await;
+        return preview_sync(context, &project, &manifest, read, &seen, &args, scope).await;
     }
     let old = read.map(|(lock, _)| lock);
-    let work = Loop::new(context, &project, Arc::new(context.net()), open_cache()?);
+    let work = Loop::new(context, &project, Arc::new(context.net()), open_cache()?).within(scope);
     let Outcome {
         lock_changed,
         pins,
@@ -149,11 +156,13 @@ pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, 
         &work,
         &manifest,
         old,
-        &Upgrade::Nothing,
-        args.force,
-        args.verify,
         None,
-        Read::Settled(&seen),
+        Run {
+            upgrade: Upgrade::Nothing,
+            force: args.force,
+            verify: args.verify,
+            read: Read::Settled(&seen),
+        },
     )
     .await?;
     // a project that became a git repository after its add gets its ignore rule now
@@ -162,17 +171,35 @@ pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, 
         context,
         &project,
         &manifest,
+        &work.scope,
         lock_changed,
         &placement,
         args.verify,
     );
     Ok(Report {
+        selected: Some(work.scope.clone()),
         project: project.root,
         datasets: pins,
         lock_changed,
         placement: Some(placement),
         ..Report::default()
     })
+}
+
+/// the datasets `names` asks `command` for: every one when it names none. a name data.toml does
+/// not have is refused before anything else happens, with the closest name it has.
+pub(super) fn selected(
+    manifest: &Manifest,
+    names: &[String],
+    command: &str,
+) -> Result<Scope, Error> {
+    if names.is_empty() {
+        return Ok(Scope::All);
+    }
+    for name in names {
+        known(manifest, name, command)?;
+    }
+    Ok(Scope::Only(names.iter().cloned().collect()))
 }
 
 /// a sync that would write nothing, found without the project's hold: data.toml and data.lock
@@ -185,11 +212,18 @@ fn settled_unheld(
     args: &args::Sync,
 ) -> Result<Option<Report>, Error> {
     let (text, manifest) = project.manifest()?;
+    let scope = selected(&manifest, &args.names, "sync")?;
     let Some((lock, lock_text)) = project.lock_and_text()? else {
         return Ok(None);
     };
     if args.locked {
-        locked(project, &manifest, Some(&lock), "sync without --locked")?;
+        locked(
+            project,
+            &manifest,
+            Some(&lock),
+            "sync without --locked",
+            &scope,
+        )?;
     }
     let seen = Seen {
         manifest: digest::sha256(text.as_bytes()),
@@ -208,7 +242,7 @@ fn settled_unheld(
     survey.needs_writing = false;
     survey.check_doubted(&project.root, &cache)?;
     if args.verify {
-        survey.verify(&project.root)?;
+        survey.verify(&project.root, &scope)?;
     }
     let Some(placement) = place::untouched(project, &manifest, &survey, &seen, false)? else {
         return Ok(None);
@@ -219,9 +253,18 @@ fn settled_unheld(
     if held && let Err(err) = cache.register(&project.root) {
         tracing::debug!(%err, "could not list a read-only project in the cache");
     }
-    tell_synced(context, project, &manifest, false, &placement, args.verify);
+    tell_synced(
+        context,
+        project,
+        &manifest,
+        &scope,
+        false,
+        &placement,
+        args.verify,
+    );
     Ok(Some(Report {
         project: project.root.clone(),
+        selected: Some(scope),
         datasets: Vec::new(),
         lock_changed: false,
         placement: Some(placement),
@@ -229,11 +272,12 @@ fn settled_unheld(
     }))
 }
 
-/// the last lines of a sync: nothing to do, or what it synced and what to do next.
+/// the last lines of a sync of `scope`: nothing to do, or what it synced and what to do next.
 fn tell_synced(
     context: &Context,
     project: &Project,
     manifest: &Manifest,
+    scope: &Scope,
     lock_changed: bool,
     placement: &Placement,
     verified: bool,
@@ -242,40 +286,30 @@ fn tell_synced(
         && placement.placed + placement.replaced + placement.removed == 0
         && placement.kept.is_empty()
     {
+        let found = in_place(scope, verified);
         context.output.done(
             "Ok",
-            if verified {
-                "all pinned files are in place, checked byte for byte; nothing to do"
+            &if verified {
+                format!("{found}; nothing to do")
             } else {
-                "all pinned files are in place by size and time, nothing to do"
+                format!("{found}, nothing to do")
             },
         );
     } else {
-        let datasets = crate::units::count(manifest.datasets.len() as u64, "dataset", "datasets");
-        if placement.kept.is_empty() {
-            context
-                .output
-                .done("Synced", &format!("{datasets} into {}", manifest.data_dir));
-        } else {
-            let kept = crate::units::count(
-                placement.kept.len() as u64,
-                "file left unchanged",
-                "files left unchanged",
-            );
-            context.output.done(
-                "Synced",
-                &format!(
-                    "{datasets} into {}, {kept}; see the warnings above",
-                    manifest.data_dir
-                ),
-            );
-        }
+        context.output.done(
+            "Synced",
+            &synced_into(manifest, scope, placement.kept.len()),
+        );
+        let first = match scope {
+            Scope::All => manifest.datasets.keys().next(),
+            Scope::Only(names) => names.iter().next(),
+        };
         if lock_changed {
             context.output.next(&format!(
                 "commit {}, so other clones use these pins",
                 committed(project)
             ));
-        } else if let Some(name) = manifest.datasets.keys().next()
+        } else if let Some(name) = first
             && placement.placed + placement.replaced > 0
         {
             context.output.next(&format!(
@@ -285,8 +319,63 @@ fn tell_synced(
     }
 }
 
-/// `sync --dry-run`: what syncing would change, given data.lock as `read` and both files as
-/// `seen`.
+/// what a sync of `scope` that changed something synced, with how many other datasets it left
+/// as they were and how many files, `kept`, it left unchanged.
+fn synced_into(manifest: &Manifest, scope: &Scope, kept: usize) -> String {
+    let (datasets, others) = match scope {
+        Scope::All => (
+            units::count(manifest.datasets.len() as u64, "dataset", "datasets"),
+            0,
+        ),
+        Scope::Only(names) => (
+            named(names),
+            manifest
+                .datasets
+                .keys()
+                .filter(|name| !names.contains(*name))
+                .count(),
+        ),
+    };
+    let mut said = format!("{datasets} into {}", manifest.data_dir);
+    if others > 0 {
+        let others = units::count(
+            others as u64,
+            "other dataset left as it was",
+            "other datasets left as they were",
+        );
+        said = format!("{said} · {others}");
+    }
+    if kept > 0 {
+        let kept = units::count(kept as u64, "file left unchanged", "files left unchanged");
+        said = format!("{said}, {kept}; see the warnings above");
+    }
+    said
+}
+
+/// what a sync of `scope` with nothing to do found in place: every pinned file, or the named
+/// datasets' files, by size and time or, `verified`, byte for byte.
+fn in_place(scope: &Scope, verified: bool) -> String {
+    let files = match scope {
+        Scope::All => "all pinned files".to_owned(),
+        Scope::Only(names) => format!("the pinned files of {}", named(names)),
+    };
+    if verified {
+        format!("{files} are in place, checked byte for byte")
+    } else {
+        format!("{files} are in place by size and time")
+    }
+}
+
+/// the datasets a sync was asked for, as its last line names them: the one name, or how many.
+fn named(names: &BTreeSet<String>) -> String {
+    match names.iter().next() {
+        Some(only) if names.len() == 1 => only.clone(),
+        _ => units::count(names.len() as u64, "dataset", "datasets"),
+    }
+}
+
+/// `sync --dry-run` of `scope`: what syncing would change, given data.lock as `read` and both
+/// files as `seen`.
 async fn preview_sync(
     context: &Context,
     project: &Project,
@@ -294,16 +383,17 @@ async fn preview_sync(
     read: Option<(Lock, String)>,
     seen: &Seen,
     args: &args::Sync,
+    scope: Scope,
 ) -> Result<Report, Error> {
     let old = read.map(|(lock, _)| lock);
-    let work = Loop::new(context, project, Arc::new(context.net()), peek_cache()?);
+    let work = Loop::new(context, project, Arc::new(context.net()), peek_cache()?).within(scope);
     let outcome = preview_all(
         &work,
         manifest,
         old,
         args.force,
         args.verify,
-        None,
+        Vec::new(),
         Some(seen),
     )
     .await?;
@@ -311,14 +401,15 @@ async fn preview_sync(
     let nothing = !outcome.lock_changed && outcome.placed.changes_nothing();
     dry_run_done(
         &context.output,
-        nothing.then_some(if args.verify {
-            "all pinned files are in place, checked byte for byte"
-        } else {
-            "all pinned files are in place by size and time"
-        }),
+        nothing
+            .then(|| in_place(&work.scope, args.verify))
+            .as_deref(),
     );
     let pins = outcome.pins.clone();
-    Ok(Report::dry(project.root.clone(), pins, outcome))
+    Ok(Report {
+        selected: Some(work.scope.clone()),
+        ..Report::dry(project.root.clone(), pins, outcome)
+    })
 }
 
 pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, Error> {
@@ -340,14 +431,20 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
     let (_, manifest) = project.manifest()?;
     let old = project.lock()?;
     if args.check {
-        return check(&project, &manifest, old.as_ref());
+        return check(&project, &manifest, old.as_ref(), &Scope::All);
     }
     let upgrade = match args.upgrade {
         None => Upgrade::Nothing,
-        Some(names) if names.is_empty() => Upgrade::All,
+        Some(names) if names.is_empty() => {
+            tell_imports_kept(&context.output, &manifest);
+            Upgrade::All
+        }
         Some(names) => {
             for name in &names {
                 known(&manifest, name, "lock --upgrade")?;
+                if manifest.datasets[name].is_import() {
+                    return Err(local::no_newer(name));
+                }
             }
             Upgrade::Only(names.into_iter().collect::<BTreeSet<_>>())
         }
@@ -356,7 +453,7 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
         return preview_lock(context, &project, &manifest, old, &upgrade).await;
     }
     let work = Loop::new(context, &project, Arc::new(context.net()), open_cache()?);
-    let (lock, before) = work.relock(&manifest, old, &upgrade, None).await?;
+    let (lock, before) = work.relock(&manifest, old, &upgrade, Vec::new()).await?;
     // a stop asked while the datasets were resolved leaves data.lock as it was
     context.stop.check()?;
     context.stop.finish();
@@ -391,6 +488,26 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
     })
 }
 
+/// says which datasets an upgrade of all leaves as they are: imports, which no source has a newer
+/// version of.
+fn tell_imports_kept(output: &Output, manifest: &Manifest) {
+    let imported: Vec<&str> = manifest
+        .datasets
+        .iter()
+        .filter(|(_, entry)| entry.is_import())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let names = match imported.as_slice() {
+        [] => return,
+        [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
+        _ => imported.join(""),
+    };
+    output.step(
+        "Skipped",
+        &format!("{names}, imported from files, which no source has a newer version of"),
+    );
+}
+
 /// `lock --dry-run`: what locking would change, found without downloading, unpacking or
 /// writing. a file no checksum pins is planned with the pin it had and listed as a download,
 /// since only its bytes can tell whether it changed.
@@ -402,7 +519,7 @@ async fn preview_lock(
     upgrade: &Upgrade,
 ) -> Result<Report, Error> {
     let work = Loop::new(context, project, Arc::new(context.net()), peek_cache()?);
-    let dry = work.relock_dry(manifest, old, upgrade, None).await?;
+    let dry = work.relock_dry(manifest, old, upgrade, Vec::new()).await?;
     let output = &context.output;
     let changed = !dry.before.holds(&dry.lock);
     if changed {
@@ -446,6 +563,7 @@ async fn preview_lock(
     dry_run_done(output, nothing.then_some("data.lock is already up to date"));
     Ok(Report {
         project: project.root.clone(),
+        selected: None,
         datasets: engine::repinned(&dry.before, &dry.lock),
         lock_changed: changed,
         placement: None,
@@ -459,30 +577,59 @@ async fn preview_lock(
     })
 }
 
-/// what `--locked` asks: data.lock exists and is up to date with data.toml, or the command fails
-/// without writing it. `instead` is the other way out the help names, such as
-/// "sync without --locked".
+/// what `--locked` asks: data.lock exists and its entries for the datasets of `scope` are up to
+/// date with data.toml, or the command fails without writing it. `instead` is the other way out
+/// the help names, such as "sync without --locked".
 pub(super) fn locked(
     project: &Project,
     manifest: &Manifest,
     lock: Option<&Lock>,
     instead: &str,
+    scope: &Scope,
 ) -> Result<(), Error> {
     let help = format!("run `fetchloom lock` and commit data.lock, or {instead}");
     let Some(lock) = lock else {
         return Err(Error::new(Kind::Outdated, "there is no data.lock yet").help(help));
     };
-    check(project, manifest, Some(lock))
+    check(project, manifest, Some(lock), scope)
         .map(drop)
-        .map_err(|error| error.help(help))
+        .map_err(|error| match error.kind {
+            Kind::Outdated => error.help(help),
+            _ => error,
+        })
 }
 
-/// `lock --check`: compares without the network and without writing.
-fn check(project: &Project, manifest: &Manifest, old: Option<&Lock>) -> Result<Report, Error> {
+/// `lock --check`: compares the entries of the datasets in `scope` without the network and
+/// without writing. a fetched dataset data.lock does not pin as data.toml asks is
+/// `lock.outdated`, which `fetchloom lock` fixes; a recipe whose result data.lock does not pin as
+/// building it now would make is `build.needed`, which only `fetchloom build` fixes, since it
+/// runs the project's code.
+fn check(
+    project: &Project,
+    manifest: &Manifest,
+    old: Option<&Lock>,
+    scope: &Scope,
+) -> Result<Report, Error> {
     let empty = Lock::default();
     let old = old.unwrap_or(&empty);
     let mut stale: Vec<String> = Vec::new();
+    let mut unbuilt: Vec<(String, Vec<Change>)> = Vec::new();
     for (name, entry) in &manifest.datasets {
+        if !scope.includes(name) {
+            continue;
+        }
+        if entry.recipe().is_some() {
+            if old.get(name).is_some() {
+                stale.push(format!(
+                    "{name} is made by a recipe in data.toml, but data.lock has it as fetched"
+                ));
+            }
+            let changes = recipe::drift(&project.root, manifest, old, name)?;
+            if !changes.is_empty() {
+                unbuilt.push((name.clone(), changes));
+            }
+            continue;
+        }
         match old.get(name).map(|locked| locked.drift(entry)) {
             None => stale.push(format!("{name} is not in data.lock yet")),
             Some(Some(Drift::Spec)) => stale.push(format!("{name} changed in data.toml")),
@@ -492,25 +639,75 @@ fn check(project: &Project, manifest: &Manifest, old: Option<&Lock>) -> Result<R
             Some(None) => {}
         }
     }
-    for dataset in &old.datasets {
-        if !manifest.datasets.contains_key(&dataset.name) {
-            stale.push(format!(
-                "{} is in data.lock but no longer in data.toml",
-                dataset.name
-            ));
+    let names = old.datasets.iter().map(|dataset| &dataset.name);
+    for name in names.chain(old.derived.iter().map(|result| &result.name)) {
+        if !scope.includes(name) {
+            continue;
+        }
+        match manifest.datasets.get(name) {
+            None => stale.push(format!("{name} is in data.lock but no longer in data.toml")),
+            Some(entry) if entry.source().is_some() && old.result(name).is_some() => {
+                stale.push(format!(
+                    "{name} is fetched in data.toml, but data.lock has it as made by a recipe"
+                ));
+            }
+            Some(_) => {}
         }
     }
-    if stale.is_empty() {
-        return Ok(Report {
-            project: project.root.clone(),
-            ..Report::default()
-        });
+    if !stale.is_empty() {
+        let mut error = Error::new(Kind::Outdated, "data.lock is out of date with data.toml");
+        for line in stale {
+            error = error.detail(line);
+        }
+        return Err(error.help("run `fetchloom lock` and commit data.lock"));
     }
-    let mut error = Error::new(Kind::Outdated, "data.lock is out of date with data.toml");
-    for line in stale {
-        error = error.detail(line);
+    if let Some(error) = needs_building(&unbuilt) {
+        return Err(error);
     }
-    Err(error.help("run `fetchloom lock` and commit data.lock"))
+    Ok(Report {
+        project: project.root.clone(),
+        ..Report::default()
+    })
+}
+
+/// the error for recipes whose result data.lock does not pin as building them now would make,
+/// each named with what moved since it was built, or nothing when there are none.
+pub(super) fn needs_building(unbuilt: &[(String, Vec<Change>)]) -> Option<Error> {
+    let message = match unbuilt {
+        [] => return None,
+        [(name, changes)] if changes.first() == Some(&Change::Unbuilt) => {
+            format!("data.lock is out of date: {name} is not built yet")
+        }
+        [(name, _)] => format!("data.lock is out of date: {name} changed since it was built"),
+        many => {
+            let names: Vec<&str> = many.iter().map(|(name, _)| name.as_str()).collect();
+            let (last, rest) = names.split_last()?;
+            format!(
+                "data.lock is out of date: {} and {last} need building",
+                rest.join(", ")
+            )
+        }
+    };
+    let mut error = Error::new(Kind::BuildNeeded, message);
+    for (name, changes) in unbuilt {
+        error = error.detail(format!("{name}: {}", said(changes)));
+    }
+    let build = match unbuilt {
+        [(name, _)] => format!("fetchloom build {name}"),
+        _ => "fetchloom build".to_owned(),
+    };
+    Some(error.help(format!(
+        "run `{build}`, then commit data.lock and data.lock.d"
+    )))
+}
+
+/// what moved since a recipe was built, in a few words.
+pub(super) fn said(changes: &[Change]) -> String {
+    changes
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// data.toml and data.lock as a run read them, which the state records as the run leaves them.
@@ -534,26 +731,50 @@ pub(super) struct Outcome<T> {
     pub(super) placed: T,
 }
 
+/// the choices a command makes for one [`sync_all`].
+pub(super) struct Run<'a> {
+    /// which datasets resolve their newest version.
+    pub(super) upgrade: Upgrade,
+    /// whether edited files and files fetchloom did not place are replaced.
+    pub(super) force: bool,
+    /// whether every placed file is hashed, so changes that kept their size and time show.
+    pub(super) verify: bool,
+    pub(super) read: Read<'a>,
+}
+
+impl<'a> Run<'a> {
+    /// a run that plans even when the data folder looks settled, upgrades nothing, replaces no
+    /// edit and hashes only the files it must, as `path` makes when its dataset is not in place.
+    pub(super) fn planned(seen: &'a Seen) -> Self {
+        Run {
+            upgrade: Upgrade::Nothing,
+            force: false,
+            verify: false,
+            read: Read::Planned(seen),
+        }
+    }
+}
+
 /// the lock, the cache and the data folder brought in line, in that order, and the state left
-/// recording data.toml and data.lock as `read` and as this run leaves them.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each is one independent choice a command makes for the run"
-)]
+/// recording data.toml and data.lock as the run read them and as it leaves them. `given` is a
+/// listing already resolved for one dataset.
 pub(super) async fn sync_all(
     work: &Loop<'_>,
     manifest: &Manifest,
     old: Option<Lock>,
-    upgrade: &Upgrade,
-    force: bool,
-    verify: bool,
     given: Option<(String, Listing)>,
-    read: Read<'_>,
+    run: Run<'_>,
 ) -> Result<Outcome<Placement>, Error> {
+    let Run {
+        upgrade,
+        force,
+        verify,
+        read,
+    } = run;
     let mut survey = Survey::read(work.project, &manifest.data_dir, work.context.threads);
     survey.check_doubted(&work.project.root, &work.cache)?;
     if verify {
-        survey.verify(&work.project.root)?;
+        survey.verify(&work.project.root, &work.scope)?;
     }
     disk::audit(work.project, &survey, &work.cache)?;
     let seen = match read {
@@ -586,7 +807,15 @@ pub(super) async fn sync_all(
         Read::Planned(seen) => seen,
     };
     let (lock, before) = work
-        .relock(manifest, old, upgrade, given)
+        .relock(
+            manifest,
+            old,
+            &upgrade,
+            given
+                .into_iter()
+                .map(|(name, listing)| Given::Listing(name, listing))
+                .collect(),
+        )
         .instrument(tracing::debug_span!("relock"))
         .await
         .map_err(|error| work.before_placing(error))?;
@@ -629,13 +858,13 @@ pub(super) async fn preview_all(
     old: Option<Lock>,
     force: bool,
     verify: bool,
-    given: Option<(String, Listing)>,
+    given: Vec<Given>,
     seen: Option<&Seen>,
 ) -> Result<Outcome<Preview>, Error> {
     let mut survey = Survey::read(work.project, &manifest.data_dir, work.context.threads);
     survey.check_doubted(&work.project.root, &work.cache)?;
     if verify {
-        survey.verify(&work.project.root)?;
+        survey.verify(&work.project.root, &work.scope)?;
     }
     let damaged = work.damaged_objects(&survey)?;
     if let Some(seen) = seen
@@ -684,7 +913,7 @@ pub(super) async fn preview_all(
     if !preview.changes.unpack.is_empty() {
         output.hint("an archive's files are known once it is unpacked, so they are not counted");
     }
-    place::tell_preview(output, manifest, &preview);
+    place::tell_preview(output, manifest, &work.scope, &preview);
     Ok(Outcome {
         lock_changed: changed,
         pins: engine::repinned(&before, &lock),
@@ -806,14 +1035,18 @@ pub(super) async fn hold_until<T>(
 }
 
 /// refuses a dataset name data.toml does not have, suggesting the closest one as the `command`
-/// that names it, such as `path` in `fetchloom path iris`.
+/// that names it, such as `path` in `fetchloom path iris`. a link given where a name belongs is
+/// shown with its secrets masked.
 pub(super) fn known(manifest: &Manifest, name: &str, command: &str) -> Result<(), Error> {
     if manifest.datasets.contains_key(name) {
         return Ok(());
     }
     let error = Error::new(
         Kind::Usage,
-        format!("data.toml has no dataset called {name}"),
+        format!(
+            "data.toml has no dataset called {}",
+            crate::net::mask_query(name)
+        ),
     );
     Err(
         match name::closest(name, manifest.datasets.keys().map(String::as_str)) {
@@ -1016,7 +1249,7 @@ pub(crate) mod tests {
         .unwrap();
         let a = pinned(
             "a",
-            lock::spec(&manifest.datasets["a"]),
+            lock::spec(manifest.datasets["a"].source().unwrap()),
             vec![pinned_file("README", "https://example.org/a", b"a")],
         );
         let old = Lock {
@@ -1037,11 +1270,8 @@ pub(crate) mod tests {
             &work,
             &manifest,
             Some(old.clone()),
-            &Upgrade::Nothing,
-            false,
-            false,
             Some(given),
-            Read::Planned(&unread()),
+            Run::planned(&unread()),
         ))
         .unwrap_err();
 
@@ -1072,7 +1302,7 @@ pub(crate) mod tests {
         .unwrap();
         let b = pinned(
             "b",
-            lock::spec(&manifest.datasets["b"]),
+            lock::spec(manifest.datasets["b"].source().unwrap()),
             vec![pinned_file("README", "https://example.org/b", b"b")],
         );
         let old = Lock {
@@ -1089,11 +1319,8 @@ pub(crate) mod tests {
             &work,
             &manifest,
             Some(old.clone()),
-            &Upgrade::Nothing,
-            false,
-            false,
             Some(given),
-            Read::Planned(&unread()),
+            Run::planned(&unread()),
         ))
         .unwrap_err();
         let kept = std::fs::read_to_string(project.root.join(lock::FILE)).unwrap() == old.render();
@@ -1177,11 +1404,8 @@ pub(crate) mod tests {
             &work,
             &manifest,
             Some(old.clone()),
-            &Upgrade::Nothing,
-            false,
-            false,
             Some(given),
-            Read::Planned(&unread()),
+            Run::planned(&unread()),
         ))
         .unwrap_err();
 
@@ -1198,6 +1422,25 @@ pub(crate) mod tests {
             "data.lock lists a path twice"
         );
         assert!(Lock::parse(&old.render()).is_ok());
+    }
+
+    /// a name data.toml lacks is shown with any secret it holds masked, as when a link is given
+    /// where a dataset's name belongs.
+    #[test]
+    fn an_unknown_name_never_shows_a_secret() {
+        let manifest =
+            Manifest::parse("[datasets.iris]\nref = \"https://example.org/iris.csv\"\n").unwrap();
+
+        let error = known(
+            &manifest,
+            "https://example.org/x?token=AUDIT_CANARY",
+            "sync",
+        )
+        .unwrap_err();
+
+        let shown = format!("{} {:?} {:?}", error.message, error.details, error.help);
+        assert!(!shown.contains("AUDIT_CANARY"), "{shown}");
+        assert!(shown.contains("token=***"), "{shown}");
     }
 
     /// a sync that finds its project settled has nothing left to do, so a stop asked once it
@@ -1225,16 +1468,7 @@ pub(crate) mod tests {
             lock: None,
         };
         let work = Loop::new(&first, &project, Arc::new(first.net()), cache.clone());
-        let synced = sync_all(
-            &work,
-            &manifest,
-            None,
-            &Upgrade::Nothing,
-            false,
-            false,
-            None,
-            Read::Planned(&unlocked),
-        );
+        let synced = sync_all(&work, &manifest, None, None, Run::planned(&unlocked));
         assert!(super::super::block_on(&first, synced).is_ok());
         let (lock, text) = project.lock_and_text().unwrap().unwrap();
         let seen = Seen {
@@ -1260,11 +1494,11 @@ pub(crate) mod tests {
                     &work,
                     &manifest,
                     Some(lock.clone()),
-                    &Upgrade::Nothing,
-                    false,
-                    false,
                     None,
-                    Read::Settled(&seen),
+                    Run {
+                        read: Read::Settled(&seen),
+                        ..Run::planned(&seen)
+                    },
                 )
                 .await;
                 context.stop.ask();

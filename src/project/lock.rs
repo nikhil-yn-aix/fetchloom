@@ -19,7 +19,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 
 use self::derived::Derived;
-use super::manifest::Entry;
+use super::manifest::{Entry, Source};
 use crate::digest::{self, Md5, Sha256};
 use crate::error::{Error, Kind};
 use crate::glob::Glob;
@@ -74,11 +74,15 @@ pub(crate) enum Drift {
 }
 
 impl Locked {
-    /// what changed in `entry` since this pin was made, or nothing when it still answers it.
+    /// what changed in `entry` since this pin was made, or nothing when it still answers it. a
+    /// dataset a recipe now makes is no longer the one fetched.
     pub(crate) fn drift(&self, entry: &Entry) -> Option<Drift> {
-        if self.spec != spec(entry) {
+        let Some(source) = entry.source() else {
+            return Some(Drift::Spec);
+        };
+        if self.spec != spec(source) {
             Some(Drift::Spec)
-        } else if self.extract != entry.extract {
+        } else if self.extract != source.extract {
             Some(Drift::Extract)
         } else {
             None
@@ -163,11 +167,13 @@ struct StoredInput {
     content: String,
 }
 
+/// a file of code with its hash, or a folder with its tree.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredCode {
     path: String,
-    sha256: Sha256,
+    sha256: Option<Sha256>,
+    tree: Option<String>,
 }
 
 impl StoredDataset {
@@ -298,11 +304,34 @@ impl StoredDataset {
             .code
             .unwrap_or_default()
             .into_iter()
-            .map(|code| derived::Code {
-                path: code.path,
-                sha256: code.sha256,
+            .map(|code| {
+                let path = quoted(&code.path);
+                let (sha256, folder) = match (code.sha256, code.tree) {
+                    (Some(sha256), None) => (sha256, false),
+                    (None, Some(tree)) => (
+                        prefixed(&tree).ok_or_else(|| {
+                            broken(format!("data.lock gives {name} a tree for the code {path} that is not sha256: and 64 hex digits"))
+                        })?,
+                        true,
+                    ),
+                    (sha256, _) => {
+                        let what = if sha256.is_some() {
+                            "both a sha256 and a tree"
+                        } else {
+                            "neither a sha256 nor a tree"
+                        };
+                        return Err(broken(format!(
+                            "data.lock gives the code {path} of {name} with {what}"
+                        )));
+                    }
+                };
+                Ok(derived::Code {
+                    path: code.path,
+                    sha256,
+                    folder,
+                })
             })
-            .collect();
+            .collect::<Result<_, Error>>()?;
         let derived = Derived {
             name,
             from,
@@ -345,6 +374,16 @@ impl Lock {
             .binary_search_by(|dataset| dataset.name.as_str().cmp(name))
             .ok()?;
         self.datasets.get(index)
+    }
+
+    /// the result of the recipe named `name`, found by halving, as [`Lock::get`] finds a
+    /// fetched dataset.
+    pub(crate) fn result(&self, name: &str) -> Option<&Derived> {
+        let index = self
+            .derived
+            .binary_search_by(|derived| derived.name.as_str().cmp(name))
+            .ok()?;
+        self.derived.get(index)
     }
 
     /// the lock's text, the same bytes for the same contents. a source of more than
@@ -594,9 +633,9 @@ fn project<'a>(root: Option<&'a Path>, name: &str) -> Result<&'a Path, Error> {
 
 /// the hash of everything in a data.toml entry that decides what is downloaded. `copy` and
 /// `path` only change where files go, and `extract` what they unpack to, so they are left out.
-pub(crate) fn spec(entry: &Entry) -> String {
-    let mut text = format!("ref={}\n", entry.reference);
-    for (key, globs) in [("select", &entry.select), ("exclude", &entry.exclude)] {
+pub(crate) fn spec(source: &Source) -> String {
+    let mut text = format!("ref={}\n", source.reference);
+    for (key, globs) in [("select", &source.select), ("exclude", &source.exclude)] {
         for glob in globs.iter().map(Glob::as_str) {
             let _ = writeln!(text, "{key}={glob}");
         }
@@ -926,6 +965,7 @@ mod tests {
             code: vec![derived::Code {
                 path: "clean.py".to_owned(),
                 sha256: digest::sha256(b"print()"),
+                folder: false,
             }],
             env: BTreeMap::from([("SOURCE_DATE_EPOCH".to_owned(), "315532800".to_owned())]),
             key: digest::sha256(b"key"),
@@ -980,6 +1020,56 @@ mod tests {
         assert_eq!(parse_toml(&text).unwrap(), sorted.parsed());
         let error = Lock::parse(&text).unwrap_err();
         assert!(error.message.contains("which only a project can read"));
+    }
+
+    /// a folder of code enters the key by the tree of its files, which data.lock keeps prefixed,
+    /// as every tree hash, beside the plain hash of a file.
+    #[test]
+    fn a_code_folder_is_pinned_by_its_tree() {
+        let mut result = clean();
+        result.code.push(derived::Code {
+            path: "lib".to_owned(),
+            sha256: digest::sha256(b"tree of lib"),
+            folder: true,
+        });
+        let lock = Lock {
+            derived: vec![result.clone()],
+            ..Lock::default()
+        };
+        let (root, text) = written(&lock);
+        let lines = format!(
+            "code = [\n  {{ path = \"clean.py\", sha256 = \"{}\" }},\n  {{ path = \"lib\", tree = \"sha256:{}\" }},\n]\n",
+            digest::sha256(b"print()"),
+            digest::sha256(b"tree of lib")
+        );
+        assert!(text.contains(&lines), "{text}");
+        assert_eq!(Lock::read(&text, root.path()).unwrap(), lock);
+        assert_eq!(canonical::read(&text, false), Some(lock.parsed()));
+        assert_eq!(parse_toml(&text).unwrap(), lock.parsed());
+        let tree = format!("tree = \"sha256:{}\"", digest::sha256(b"tree of lib"));
+        for (changed, says) in [
+            (
+                text.replacen(
+                    &tree,
+                    &format!("{tree}, sha256 = \"{}\"", digest::sha256(b"x")),
+                    1,
+                ),
+                "the code \"lib\" of clean with both a sha256 and a tree",
+            ),
+            (
+                text.replacen(&format!(", {tree}"), "", 1),
+                "the code \"lib\" of clean with neither a sha256 nor a tree",
+            ),
+            (
+                text.replacen("tree = \"sha256:", "tree = \"", 1),
+                "a tree for the code \"lib\" that is not sha256: and 64 hex digits",
+            ),
+        ] {
+            let error = Lock::read(&changed, root.path()).unwrap_err();
+            assert_eq!(error.kind, Kind::ProjectInvalid, "{changed}");
+            assert!(error.message.contains(says), "{says}: {}", error.message);
+            assert_eq!(canonical::read(&changed, false), None, "{changed}");
+        }
     }
 
     #[test]
@@ -1163,16 +1253,20 @@ mod tests {
                 .datasets["x"]
                 .clone()
         };
-        let plain = spec(&entry(""));
+        let plain = spec(entry("").source().unwrap());
         assert_eq!(
             plain,
-            spec(&entry("copy = true\npath = \"elsewhere\"\n")),
+            spec(
+                entry("copy = true\npath = \"elsewhere\"\n")
+                    .source()
+                    .unwrap()
+            ),
             "copy and path do not change what is downloaded"
         );
-        assert_ne!(plain, spec(&entry("select = \"*.csv\"\n")));
+        assert_ne!(plain, spec(entry("select = \"*.csv\"\n").source().unwrap()));
         assert_eq!(
             plain,
-            spec(&entry("extract = false\n")),
+            spec(entry("extract = false\n").source().unwrap()),
             "extract is compared on its own, so a switch keeps the files"
         );
         assert!(plain.starts_with("sha256:") && plain.len() == 71);
@@ -1223,7 +1317,7 @@ mod tests {
                 .clone()
         };
         let locked = Locked {
-            spec: spec(&entry("")),
+            spec: spec(entry("").source().unwrap()),
             extract: true,
             ..sample().datasets[1].clone()
         };

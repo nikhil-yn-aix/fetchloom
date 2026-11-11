@@ -1,16 +1,18 @@
 //! `fetchloom path`: where a dataset, or a file or folder in it, is. it answers from data.lock and
-//! the data folder when the files are in place, and syncs first when they are not.
+//! the data folder when the files are in place, and syncs that dataset alone first when they are
+//! not.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::Serialize;
 
 use super::args;
-use super::project::{Read, Waited, find, hold_until, ignore_data, known, locked, sync_all};
+use super::project::{Run, Waited, find, hold_until, ignore_data, known, locked, sync_all};
 use super::sync::disk::Survey;
 use super::sync::place::Seen;
-use super::sync::{Loop, Upgrade};
+use super::sync::{Loop, Scope};
 use super::{Context, open_cache};
 use crate::cache::Cache;
 use crate::digest;
@@ -38,6 +40,17 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<Report, 
         None => (args.target.as_str(), None),
     };
     known(&manifest, name, "path")?;
+    // only `fetchloom build` makes a recipe's result, and nothing places one yet
+    if manifest.datasets[name].recipe().is_some() {
+        return Err(Error::new(
+            Kind::BuildNeeded,
+            format!(
+                "{name} is made by a recipe, and its result is not in {}/ yet",
+                manifest.data_dir
+            ),
+        )
+        .help(format!("run `fetchloom build {name}`, which makes it")));
+    }
     let lock = project.lock()?;
     let mut cache = None;
     let path = if let Some(path) = ready_path(
@@ -70,19 +83,22 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<Report, 
                 )? {
                     path
                 } else {
+                    let scope = Scope::Only(BTreeSet::from([name.to_owned()]));
                     if args.locked {
                         locked(
                             &project,
                             &manifest,
                             read.as_ref().map(|(lock, _)| lock),
                             "run path without --locked",
+                            &scope,
                         )?;
                     }
                     let cache = match cache {
                         Some(cache) => cache,
                         None => open_cache()?,
                     };
-                    let work = Loop::new(context, &project, Arc::new(context.net()), cache);
+                    let work =
+                        Loop::new(context, &project, Arc::new(context.net()), cache).within(scope);
                     let seen = Seen {
                         manifest: digest::sha256(text.as_bytes()),
                         lock: read
@@ -93,11 +109,8 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<Report, 
                         &work,
                         &manifest,
                         read.map(|(lock, _)| lock),
-                        &Upgrade::Nothing,
-                        false,
-                        false,
                         None,
-                        Read::Planned(&seen),
+                        Run::planned(&seen),
                     )
                     .await?;
                     ignore_data(&work, &manifest)?;
@@ -295,7 +308,7 @@ mod tests {
         let lock = Lock {
             datasets: vec![pinned(
                 "a",
-                lock::spec(&manifest.datasets["a"]),
+                lock::spec(manifest.datasets["a"].source().unwrap()),
                 vec![lock::LockedFile {
                     path: "x".to_owned(),
                     size: 4,

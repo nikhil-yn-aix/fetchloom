@@ -6,16 +6,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use tokio::task::JoinSet;
 use tracing::Instrument as _;
 
 use super::args::Add;
+use super::import::{self, Walked};
+use super::links::{self, Line};
 use super::project::{
     Outcome, Report, committed, dry_run_done, hold, ignore_data, preview_all, preview_ignore,
     register,
 };
 use super::sync::disk::{self, Survey};
-use super::sync::place::Placement;
-use super::sync::{self as engine, Loop, Upgrade};
+use super::sync::place::{Changes, Placement};
+use super::sync::{self as engine, Given, Loop, Upgrade};
 use super::{Context, fetch, open_cache, peek_cache};
 use crate::digest::{self, Sha256};
 use crate::error::{Error, Kind};
@@ -24,10 +27,11 @@ use crate::net::Net;
 use crate::output::Output;
 use crate::plan;
 use crate::project::lock::{self, Lock};
-use crate::project::manifest::{self, Manifest};
+use crate::project::manifest::{self, Manifest, Source};
 use crate::project::state::Synced;
 use crate::project::{Held, Project};
-use crate::source::{Listing, Parsed, Reference};
+use crate::source::{Listing, Parsed, Reference, Remote, local};
+use crate::units;
 
 struct AddProject {
     project: Project,
@@ -187,11 +191,26 @@ impl Drop for BeforeAdd<'_> {
     }
 }
 
+/// what an add adds: what one link or search words name, a dataset for each link of a list, or
+/// the files at a path on this machine, as typed.
+enum Request {
+    Link(String),
+    List(List),
+    Path(String),
+}
+
+/// a list of links `add -i` read, each line checked.
+struct List {
+    /// the name messages give the list, such as `links.txt`.
+    name: String,
+    lines: Vec<(Line, Parsed)>,
+}
+
 pub(super) async fn add(context: &Context, mut args: Add) -> Result<Report, Error> {
     let dry_run = args.dry.dry_run;
     let here =
         std::env::current_dir().map_err(|err| Error::io("cannot read the current folder", &err))?;
-    super::search::refuse_local(&args.link)?;
+    let mut request = request(context, &mut args).await?;
     let found = Project::find(&here);
     let starting = found.is_none();
     let project = found.unwrap_or_else(|| Project { root: here.clone() });
@@ -200,7 +219,7 @@ pub(super) async fn add(context: &Context, mut args: Add) -> Result<Report, Erro
             .output
             .aside(&format!("using the project in {}", project.root.display()));
     }
-    before_holding(context, &mut args, &project.root, starting && !dry_run)
+    before_holding(context, &mut request, &project.root, starting && !dry_run)
         .await
         .map_err(|error| stopped(context, error, true))?;
     let fresh = starting.then(|| Fresh::look(&project));
@@ -222,9 +241,17 @@ pub(super) async fn add(context: &Context, mut args: Add) -> Result<Report, Erro
         lock_text: None,
         unrestored: AtomicBool::new(false),
     };
-    let added = match adding.read() {
-        Ok(()) => add_held(context, &mut adding, args, &here, starting).await,
-        Err(error) => Err(error),
+    let added = match (adding.read(), request) {
+        (Ok(()), Request::Link(link)) => {
+            add_held(context, &mut adding, args, &link, &here, starting).await
+        }
+        (Ok(()), Request::List(list)) => {
+            add_list_held(context, &mut adding, &args, list, &here, starting).await
+        }
+        (Ok(()), Request::Path(typed)) => {
+            import_held(context, &mut adding, &args, &typed, &here, starting).await
+        }
+        (Err(error), _) => Err(error),
     };
     added.map_err(|error| {
         let restored = !adding.unrestored.load(Ordering::Relaxed);
@@ -235,20 +262,43 @@ pub(super) async fn add(context: &Context, mut args: Add) -> Result<Report, Erro
     })
 }
 
+/// what `args` ask to add: a list of links, read and checked whole before any request, or one
+/// link or search words, refused when they name something on this machine.
+async fn request(context: &Context, args: &mut Add) -> Result<Request, Error> {
+    if let Some(path) = args.input_file.take() {
+        let (name, text) = links::read(&path, &context.stop).await?;
+        let lines = links::checked(&name, links::parse(&name, &text)?, true)?;
+        return Ok(Request::List(List { name, lines }));
+    }
+    let Some(link) = args.link.take() else {
+        return Err(
+            Error::new(Kind::Usage, "add needs a link, or a list of links with -i")
+                .help("run `fetchloom add <link>`, or `fetchloom add -i links.txt`"),
+        );
+    };
+    if local::is_path(&link) {
+        return Ok(Request::Path(link));
+    }
+    super::search::refuse_local(&link)?;
+    Ok(Request::Link(link))
+}
+
 /// what an add settles before it holds the project: whether to start a project in `root`, and
 /// which dataset search words name. a question answered no, q at the list or ctrl-c then leaves
 /// nothing behind.
 async fn before_holding(
     context: &Context,
-    args: &mut Add,
+    request: &mut Request,
     root: &Path,
     starting: bool,
 ) -> Result<(), Error> {
     if starting {
         start_here(context, root, std::env::home_dir().as_deref())?;
     }
-    if crate::source::search::is_search(&args.link) {
-        args.link = super::search::pick(context, &context.net(), &args.link, "add").await?;
+    if let Request::Link(link) = request
+        && crate::source::search::is_search(link)
+    {
+        *link = super::search::pick(context, &context.net(), link, "add").await?;
     }
     Ok(())
 }
@@ -340,6 +390,7 @@ async fn add_held(
     context: &Context,
     adding: &mut AddProject,
     mut args: Add,
+    link: &str,
     here: &Path,
     starting: bool,
 ) -> Result<Report, Error> {
@@ -352,13 +403,13 @@ async fn add_held(
     }
     let manifest = &adding.manifest;
     let net = Arc::new(context.net());
-    let parsed = validate_add(context, manifest, &net, &args)?;
+    let parsed = validate_add(context, manifest, &net, &args, link)?;
     let cache = if dry_run {
         peek_cache()?
     } else {
         open_cache()?
     };
-    let mut addition = resolve_add(context, &net, &args, &parsed).await?;
+    let mut addition = resolve_add(context, &net, &args, link, &parsed).await?;
     if args.name.is_none()
         && let Some(name) = present(manifest, old.as_ref(), &addition.entry, &addition.listing)
     {
@@ -374,11 +425,11 @@ async fn add_held(
     // written against the link's own name, which the server's name would replace before they apply
     let patterns = !args.filter.select.is_empty() || !args.filter.exclude.is_empty();
     if args.name.is_none() && !dry_run && !patterns {
-        learn_name(
+        learn_names(
             context,
             &net,
             &cache,
-            &mut addition.listing,
+            vec![&mut addition.listing],
             !args.no_extract,
         )
         .await?;
@@ -391,17 +442,24 @@ async fn add_held(
     let (updated, new_manifest) = added(text, &name, &args, &addition)?;
     let work = Loop::new(context, project, net, cache).telling(&name);
     if dry_run {
-        return preview_add(&work, &new_manifest, old, name, addition.listing, here).await;
+        let given = vec![Given::Listing(name.clone(), addition.listing)];
+        return preview_add(&work, &new_manifest, old, (vec![name], given), here, None).await;
     }
+    let names = [name];
     let outcome = sync_add(
         &work,
         adding,
         &new_manifest,
         Some(&updated),
         old,
-        (&name, Some(addition.listing)),
+        (
+            &names,
+            vec![Given::Listing(names[0].clone(), addition.listing)],
+        ),
+        &[],
     )
     .await?;
+    let [name] = names;
     render_add(&work, &new_manifest, &name, here, starting)?;
     Ok(Report {
         project: project.root.clone(),
@@ -412,14 +470,777 @@ async fn add_held(
     })
 }
 
+/// `add <path>`: the files of a folder, or one file, on this machine, pinned by their bytes. with
+/// `--as` naming a dataset data.toml has as an import, the files supply it instead: they must be
+/// the ones data.lock pins, and then only the data folder changes. the files are only read.
+async fn import_held(
+    context: &Context,
+    adding: &mut AddProject,
+    args: &Add,
+    typed: &str,
+    here: &Path,
+    starting: bool,
+) -> Result<Report, Error> {
+    let dry_run = args.dry.dry_run;
+    let shown = typed.trim();
+    let old = adding.old.take();
+    let adding = &*adding;
+    let project = &adding.project;
+    let manifest = &adding.manifest;
+    let start = import::located(shown, here, std::env::home_dir().as_deref())?;
+    if !dry_run {
+        project.check_writable()?;
+    }
+    let cache = if dry_run {
+        peek_cache()?
+    } else {
+        open_cache()?
+    };
+    import::refuse_overlap(
+        &start,
+        shown,
+        &project.root,
+        &project.root.join(&manifest.data_dir),
+        cache.root(),
+    )?;
+    let supplied = args
+        .name
+        .as_deref()
+        .filter(|name| {
+            manifest
+                .datasets
+                .get(*name)
+                .is_some_and(manifest::Entry::is_import)
+        })
+        .map(str::to_owned);
+    let source = import_entry(manifest, supplied.as_deref(), args)?;
+    let walked = import::walk(&start, shown, &source, &context.stop)?;
+    tell_skipped(&context.output, shown, &walked.skipped);
+    let pinned = supplied
+        .as_ref()
+        .and_then(|name| current(old.as_ref(), name, &manifest.datasets[name.as_str()]));
+    if let (Some(name), Some(pinned)) = (&supplied, pinned)
+        && let Some(difference) = import::first_difference(&walked.files, &pinned.files)
+    {
+        return Err(other_files(shown, name, difference));
+    }
+    let own = match (&supplied, args.name.as_deref()) {
+        (Some(name), _) => name.clone(),
+        (None, Some(asked)) => asked.to_owned(),
+        (None, None) => unreserved(
+            import::dataset_name(&start, start.is_file()).unwrap_or_else(|| "dataset".to_owned()),
+        ),
+    };
+    let net = Arc::new(context.net());
+    if dry_run {
+        let supplying = supplied.is_some();
+        let name = if supplying || args.name.is_some() {
+            own
+        } else {
+            free_name(&context.output, own, manifest)?
+        };
+        let work = Loop::new(context, project, net, cache).telling(&name);
+        let found = (&walked, shown, supplying);
+        return Ok(preview_import(&work, manifest, found, &name, here));
+    }
+    import::room(context, &cache, &walked, shown)?;
+    let copied = import::into_cache(context, &cache, &walked)?;
+    let how = if copied.cloned { "cloned" } else { "copied" };
+    let told = format!(
+        "{} · {}, {how} into the cache; {shown} is unchanged",
+        units::count(walked.files.len() as u64, "file", "files"),
+        units::size(walked.bytes())
+    );
+    if let Some(name) = supplied {
+        let work = Loop::new(context, project, net, cache).telling(&name);
+        let imported = Imported {
+            name: &name,
+            source: &source,
+            files: copied.files,
+        };
+        return supply(&work, adding, old, imported, (shown, &told), here).await;
+    }
+    // the same files imported again under their own name change nothing, as the same link does
+    if args.name.is_none() && same_import(manifest, old.as_ref(), &own, &source, &copied.files) {
+        let work = Loop::new(context, project, net, cache).telling(&own);
+        context.output.step("Imported", &format!("{own} · {told}"));
+        return already_imported(&work, adding, old, &own, here).await;
+    }
+    let name = if args.name.is_some() {
+        own
+    } else {
+        free_name(&context.output, own, manifest)?
+    };
+    context.output.step("Imported", &format!("{name} · {told}"));
+    let work = Loop::new(context, project, net, cache).telling(&name);
+    let imported = Imported {
+        name: &name,
+        source: &source,
+        files: copied.files,
+    };
+    import_new(&work, adding, old, imported, here, starting).await
+}
+
+/// files of a folder copied into the cache, pinned for the dataset `name` as data.toml's `source`
+/// would have them.
+struct Imported<'a> {
+    name: &'a str,
+    source: &'a Source,
+    files: Vec<lock::LockedFile>,
+}
+
+/// the source of data.toml's `entry` of `name`, which an import has and a recipe does not.
+fn import_source<'e>(entry: &'e manifest::Entry, name: &str) -> Result<&'e Source, Error> {
+    entry.source().ok_or_else(|| {
+        Error::new(
+            Kind::Usage,
+            format!("{name} is made by a recipe in data.toml, so no files are imported for it"),
+        )
+    })
+}
+
+/// the source an import is checked against: data.toml's for `supplied`, an import `--as` names,
+/// whose patterns and extract setting stay as data.toml has them, or else one made from `args`,
+/// once `--as` gives a usable name.
+fn import_entry(manifest: &Manifest, supplied: Option<&str>, args: &Add) -> Result<Source, Error> {
+    if let Some(name) = supplied {
+        return supplied_entry(manifest, name, args);
+    }
+    if let Some(asked) = args.name.as_deref() {
+        usable(asked, manifest)?;
+    }
+    let text = manifest::with_dataset(
+        "",
+        "new",
+        local::IMPORTED,
+        &args.filter.select,
+        &args.filter.exclude,
+        !args.no_extract,
+    )?;
+    import_source(&Manifest::parse(&text)?.datasets["new"], "new").cloned()
+}
+
+/// data.lock's pin of `name`, when `old` has one that still answers data.toml's `entry`.
+fn current<'a>(
+    old: Option<&'a Lock>,
+    name: &str,
+    entry: &manifest::Entry,
+) -> Option<&'a lock::Locked> {
+    old.and_then(|lock| lock.get(name))
+        .filter(|locked| locked.drift(entry).is_none())
+}
+
+/// whether data.toml has `name` as an import with the settings of `source`, pinned in `old` to
+/// exactly the files `copied` holds.
+fn same_import(
+    manifest: &Manifest,
+    old: Option<&Lock>,
+    name: &str,
+    source: &Source,
+    copied: &[lock::LockedFile],
+) -> bool {
+    let Some(existing) = manifest.datasets.get(name) else {
+        return false;
+    };
+    let Some(had) = existing.source() else {
+        return false;
+    };
+    let pin = |file: &lock::LockedFile| (file.path.clone(), file.size, file.sha256);
+    local::is_imported(&had.reference)
+        && had.select == source.select
+        && had.exclude == source.exclude
+        && had.extract == source.extract
+        && current(old, name, existing)
+            .is_some_and(|locked| locked.files.iter().map(pin).eq(copied.iter().map(pin)))
+}
+
+/// an import whose files data.toml and data.lock pin already: it syncs, and says so.
+async fn already_imported(
+    work: &Loop<'_>,
+    adding: &AddProject,
+    old: Option<Lock>,
+    name: &str,
+    here: &Path,
+) -> Result<Report, Error> {
+    let manifest = &adding.manifest;
+    let names = [name.to_owned()];
+    let outcome = sync_add(work, adding, manifest, None, old, (&names, Vec::new()), &[]).await?;
+    ignore_data(work, manifest)?;
+    let folder = from_here(work.project, here, &plan::folder(manifest, name));
+    work.context.output.done(
+        "Ok",
+        &format!("{name} is already in data.toml, its files are in {folder}"),
+    );
+    Ok(Report {
+        project: work.project.root.clone(),
+        datasets: Vec::new(),
+        lock_changed: outcome.lock_changed,
+        placement: Some(outcome.placed),
+        ..Report::default()
+    })
+}
+
+/// adds `imported` to data.toml and pins it in data.lock, then places it, as any add does.
+async fn import_new(
+    work: &Loop<'_>,
+    adding: &AddProject,
+    old: Option<Lock>,
+    imported: Imported<'_>,
+    here: &Path,
+    starting: bool,
+) -> Result<Report, Error> {
+    let Imported {
+        name,
+        source,
+        files,
+    } = imported;
+    let text = adding.text.as_deref().unwrap_or_default();
+    let patterns = |globs: &[crate::glob::Glob]| -> Vec<String> {
+        globs.iter().map(|glob| glob.as_str().to_owned()).collect()
+    };
+    let updated = manifest::with_dataset(
+        text,
+        name,
+        local::IMPORTED,
+        &patterns(&source.select),
+        &patterns(&source.exclude),
+        source.extract,
+    )?;
+    let manifest = Manifest::parse(&updated)?;
+    let pinned = import::pinned(name, import_source(&manifest.datasets[name], name)?, files);
+    let names = [name.to_owned()];
+    let outcome = sync_add(
+        work,
+        adding,
+        &manifest,
+        Some(&updated),
+        old,
+        (&names, vec![Given::Locked(pinned)]),
+        &[],
+    )
+    .await?;
+    render_add(work, &manifest, name, here, starting)?;
+    Ok(Report {
+        project: work.project.root.clone(),
+        datasets: names.to_vec(),
+        lock_changed: outcome.lock_changed,
+        placement: Some(outcome.placed),
+        ..Report::default()
+    })
+}
+
+/// the entry of `name`, an import in data.toml that `add <path> --as <name>` supplies. its
+/// patterns and extract setting stay as data.toml has them.
+fn supplied_entry(manifest: &Manifest, name: &str, args: &Add) -> Result<Source, Error> {
+    if !args.filter.select.is_empty() || !args.filter.exclude.is_empty() || args.no_extract {
+        return Err(Error::new(
+            Kind::Usage,
+            format!("{name} is in data.toml already, so its patterns and extract setting come from there"),
+        )
+        .help(format!(
+            "leave out --select, --exclude and --no-extract, or change datasets.{name} in data.toml"
+        )));
+    }
+    import_source(&manifest.datasets[name], name).cloned()
+}
+
+/// the error of a supply whose folder, `shown`, holds other files than data.lock pins for `name`,
+/// as `difference` says first.
+fn other_files(shown: &str, name: &str, difference: String) -> Error {
+    Error::new(
+        Kind::LocalIo,
+        format!("{shown} does not hold the files data.lock pins for {name}"),
+    )
+    .detail(difference)
+    .help(format!(
+        "supply the files {name} was imported from, or run `fetchloom remove {name}` and add these as a new import"
+    ))
+}
+
+/// supplies an import from its files copied into the cache: when data.lock pins them, nothing
+/// but the data folder changes; when it holds no pin of them, they are pinned as data.toml's
+/// entry asks. other bytes than data.lock pins change nothing. `shown` names the folder, and
+/// `told` what was copied.
+async fn supply(
+    work: &Loop<'_>,
+    adding: &AddProject,
+    old: Option<Lock>,
+    imported: Imported<'_>,
+    (shown, told): (&str, &str),
+    here: &Path,
+) -> Result<Report, Error> {
+    let Imported {
+        name,
+        source,
+        files,
+    } = imported;
+    let manifest = &adding.manifest;
+    let given = match current(old.as_ref(), name, &manifest.datasets[name]) {
+        Some(pinned) => {
+            if let Some(difference) = import::first_other_bytes(&files, &pinned.files) {
+                return Err(other_files(shown, name, difference));
+            }
+            Vec::new()
+        }
+        None => vec![Given::Locked(import::pinned(name, source, files))],
+    };
+    let pins = !given.is_empty();
+    let output = &work.context.output;
+    output.step("Supplied", &format!("{name} · {told}"));
+    let names = [name.to_owned()];
+    let outcome = sync_add(work, adding, manifest, None, old, (&names, given), &[]).await?;
+    ignore_data(work, manifest)?;
+    let folder = from_here(work.project, here, &plan::folder(manifest, name));
+    if pins {
+        output.done(
+            "Pinned",
+            &format!("{name} in data.lock, its files are in {folder}"),
+        );
+    } else {
+        output.done(
+            "Ok",
+            &format!("{name} is in data.toml and data.lock as it was, its files are in {folder}"),
+        );
+    }
+    Ok(Report {
+        project: work.project.root.clone(),
+        datasets: if pins { names.to_vec() } else { Vec::new() },
+        lock_changed: outcome.lock_changed,
+        placement: Some(outcome.placed),
+        ..Report::default()
+    })
+}
+
+/// `add <path> --dry-run`: what importing the files `walked` found in `shown` as `name` would
+/// change, or supplying them when `supplying`, found without reading a byte of them, told from
+/// `here`.
+fn preview_import(
+    work: &Loop<'_>,
+    manifest: &Manifest,
+    (walked, shown, supplying): (&Walked, &str, bool),
+    name: &str,
+    here: &Path,
+) -> Report {
+    let output = &work.context.output;
+    let folder = plan::folder(manifest, name);
+    let files = units::count(walked.files.len() as u64, "file", "files");
+    let size = units::size(walked.bytes());
+    if supplying {
+        output.step(
+            "Would supply",
+            &format!("{name} · {files} · {size} into the cache; {shown} stays unchanged"),
+        );
+    } else {
+        output.step(
+            "Would import",
+            &format!("{name} · {files} · {size} into the cache; {shown} stays unchanged"),
+        );
+        output.step(
+            "Would add",
+            &format!(
+                "{name} to data.toml, its files in {}",
+                from_here(work.project, here, &folder)
+            ),
+        );
+    }
+    dry_run_done(output, None);
+    Report {
+        project: work.project.root.clone(),
+        selected: None,
+        datasets: if supplying {
+            Vec::new()
+        } else {
+            vec![name.to_owned()]
+        },
+        lock_changed: !supplying,
+        placement: None,
+        dry_run: true,
+        changes: Some(Changes {
+            place: walked
+                .files
+                .iter()
+                .map(|file| format!("{folder}/{}", file.path))
+                .collect(),
+            ..Changes::default()
+        }),
+        merge: None,
+    }
+}
+
+/// warns about the links and special files below `shown` that an import left out.
+fn tell_skipped(output: &Output, shown: &str, skipped: &[String]) {
+    match skipped {
+        [] => {}
+        [one] => output.warn(&format!(
+            "left out {one} in {shown}, a link or a special file, which fetchloom never follows or imports"
+        )),
+        [first, ..] => output.warn(&format!(
+            "left out {} in {shown}, such as {first}, which fetchloom never follows or imports",
+            units::count(skipped.len() as u64, "link or special file", "links and special files")
+        )),
+    }
+}
+
+/// `add -i`: a dataset for each link of a list, resolved, downloaded and placed together, with
+/// data.toml and data.lock each written once. a link data.toml has already stays as it is.
+async fn add_list_held(
+    context: &Context,
+    adding: &mut AddProject,
+    args: &Add,
+    list: List,
+    here: &Path,
+    starting: bool,
+) -> Result<Report, Error> {
+    let dry_run = args.dry.dry_run;
+    let old = adding.old.take();
+    let adding = &*adding;
+    let project = &adding.project;
+    if !dry_run {
+        project.check_writable()?;
+    }
+    let extract = !args.no_extract;
+    // a list is a file anyone could have written, as data.toml is, so no host it names is trusted
+    let net = Arc::new(context.net());
+    let cache = if dry_run {
+        peek_cache()?
+    } else {
+        open_cache()?
+    };
+    let mut listings = resolve_lines(context, &net, &list).await?;
+    let entries = list
+        .lines
+        .iter()
+        .zip(&listings)
+        .map(|((line, parsed), listing)| listed_entry(&list.name, line, parsed, listing, extract))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !dry_run {
+        learn_names(
+            context,
+            &net,
+            &cache,
+            listings.iter_mut().collect(),
+            extract,
+        )
+        .await?;
+    }
+    let mut text = adding.text.clone().unwrap_or_default();
+    let mut manifest = adding.manifest.clone();
+    let (mut names, mut given, mut promised, mut already) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (((line, parsed), listing), listed) in list.lines.iter().zip(listings).zip(entries) {
+        let at = line.named(&list.name);
+        if let Some(name) = present(&adding.manifest, old.as_ref(), &listed.entry, &listing) {
+            same_settings(&adding.manifest.datasets[&name], &listed.entry, &name, &at)?;
+            already.push(name);
+            continue;
+        }
+        let name = choose_name(&context.output, &listing, parsed, &manifest)?;
+        text = manifest::with_dataset(
+            &text,
+            &name,
+            &listed.reference,
+            &listed.select,
+            &[],
+            extract,
+        )?;
+        manifest = Manifest::parse(&text)?;
+        if let Some(sha256) = line.sha256 {
+            promised.push(Promised {
+                dataset: name.clone(),
+                sha256,
+                line: at,
+            });
+        }
+        given.push(Given::Listing(name.clone(), listing));
+        names.push(name);
+    }
+    let work = Loop::new(context, project, net, cache);
+    if dry_run {
+        let nothing = format!("each link of {} is in data.toml already", list.name);
+        return preview_add(&work, &manifest, old, (names, given), here, Some(&nothing)).await;
+    }
+    let updated = (!names.is_empty()).then_some(text.as_str());
+    let outcome = sync_add(
+        &work,
+        adding,
+        &manifest,
+        updated,
+        old,
+        (&names, given),
+        &promised,
+    )
+    .await?;
+    if starting {
+        context.output.step(
+            "Started",
+            &format!("a project in {}", project.root.display()),
+        );
+    }
+    ignore_data(&work, &manifest)?;
+    tell_list(&work, &manifest, &names, &already, here)?;
+    Ok(Report {
+        project: project.root.clone(),
+        datasets: names,
+        lock_changed: outcome.lock_changed,
+        placement: Some(outcome.placed),
+        ..Report::default()
+    })
+}
+
+/// a dataset a line of a list names, as data.toml records it.
+struct Listed {
+    reference: String,
+    select: Vec<String>,
+    /// the entry as data.toml reads it back.
+    entry: manifest::Entry,
+}
+
+/// how data.toml records what `line` of the list `list` names, once the files its listing keeps
+/// are checked: a file or folder the link points at is selected, and a SHA-256 on the line must
+/// name the one file left, unless its source states another.
+fn listed_entry(
+    list: &str,
+    line: &Line,
+    parsed: &Parsed,
+    listing: &Listing,
+    extract: bool,
+) -> Result<Listed, Error> {
+    let at = line.named(list);
+    let select = parsed.select();
+    let reference = stored_reference(&line.link, parsed);
+    let alone = Manifest::parse(&manifest::with_dataset(
+        "",
+        "new",
+        &reference,
+        &select,
+        &[],
+        extract,
+    )?)?;
+    let mut entry = alone.datasets["new"].clone();
+    entry.lines.clear();
+    let files = match entry.source() {
+        Some(source) => engine::filter(&parsed.reference.shown(), &entry, source, listing),
+        None => Ok(listing.files.clone()),
+    }
+    .map_err(|error| links::on_line(error, &at))?;
+    if let Some(sha256) = line.sha256 {
+        let [file] = files.as_slice() else {
+            return Err(Error::new(
+                Kind::Usage,
+                format!(
+                    "the SHA-256 on {at} checks one file, and {} has {}",
+                    parsed.reference.shown(),
+                    units::count(files.len() as u64, "file", "files")
+                ),
+            )
+            .help("list a link to one file there, or leave its SHA-256 off"));
+        };
+        if let Some(stated) = file.sha256.filter(|stated| *stated != sha256) {
+            return Err(Error::new(
+                Kind::IntegrityMismatch,
+                format!("{} is not the file the SHA-256 on {at} names", file.path),
+            )
+            .detail(format!(
+                "expected sha256 {}, the source states {}",
+                sha256.short(),
+                stated.short()
+            ))
+            .help(format!(
+                "check the hash on {at}, or ask the file's owner which bytes are right"
+            )));
+        }
+    }
+    Ok(Listed {
+        reference,
+        select,
+        entry,
+    })
+}
+
+/// refuses a line of a list, `at`, that names `name`, a dataset data.toml has already, with other
+/// settings than the line's own: adding it again would place the same data twice.
+fn same_settings(
+    existing: &manifest::Entry,
+    wanted: &manifest::Entry,
+    name: &str,
+    at: &str,
+) -> Result<(), Error> {
+    let alike = existing
+        .source()
+        .zip(wanted.source())
+        .is_some_and(|(existing, wanted)| {
+            existing.select == wanted.select
+                && existing.exclude == wanted.exclude
+                && existing.extract == wanted.extract
+        });
+    if alike {
+        return Ok(());
+    }
+    Err(Error::new(
+        Kind::Usage,
+        format!("{at} names {name}, which data.toml has already with other settings"),
+    )
+    .help("leave that line out, or add its link on its own with --as <name> to have it twice"))
+}
+
+/// resolves every line of `list` at once, within the network's limits, in the lines' order. the
+/// first line that fails stops the add, so a list adds all its datasets or none.
+async fn resolve_lines(
+    context: &Context,
+    net: &Arc<Net>,
+    list: &List,
+) -> Result<Vec<Listing>, Error> {
+    let mut tasks = JoinSet::new();
+    let mut asked = 0_u64;
+    for (index, (line, parsed)) in list.lines.iter().enumerate() {
+        engine::tell_raw(&context.output, &line.link, &parsed.reference);
+        if !engine::resolves_locally(&parsed.reference) {
+            asked += 1;
+        }
+        let reference = parsed.reference.clone();
+        let folders = crate::glob::folders_of(&parsed.select());
+        let net = net.clone();
+        tasks.spawn(async move {
+            let listing = reference.resolve_in(&*net, folders.as_deref()).await;
+            (index, listing)
+        });
+    }
+    let _waiting = (asked > 0).then(|| {
+        context
+            .output
+            .wait("Resolving", units::count(asked, "link", "links"))
+    });
+    let mut listings: Vec<Option<Listing>> = list.lines.iter().map(|_| None).collect();
+    let mut failed: Option<(usize, Error)> = None;
+    while let Some(joined) = tasks.join_next().await {
+        let (index, listing) = joined.map_err(|err| {
+            Error::new(
+                Kind::LocalIo,
+                format!("resolving stopped unexpectedly: {err}"),
+            )
+        })?;
+        match listing {
+            Ok(listing) => {
+                engine::tell_resolved(&context.output, &listing);
+                listings[index] = Some(listing);
+            }
+            Err(error) if error.kind == Kind::Interrupted => {
+                tasks.abort_all();
+                return Err(error);
+            }
+            Err(error) => {
+                if failed.as_ref().is_none_or(|(first, _)| index < *first) {
+                    failed = Some((index, error));
+                }
+            }
+        }
+    }
+    if let Some((index, error)) = failed {
+        let at = list.lines[index].0.named(&list.name);
+        return Err(links::on_line(error, &at));
+    }
+    Ok(listings.into_iter().flatten().collect())
+}
+
+/// a SHA-256 a line of a list gave for its dataset's one file, checked once relocking knows the
+/// bytes and before anything is written.
+struct Promised {
+    dataset: String,
+    sha256: Sha256,
+    /// the line that gave it, as `line 2 of links.txt`.
+    line: String,
+}
+
+impl Promised {
+    /// refuses `lock` when it pins other bytes for the dataset than the hash names.
+    fn kept(&self, lock: &Lock) -> Result<(), Error> {
+        let files = lock
+            .get(&self.dataset)
+            .map_or(&[][..], |locked| locked.files.as_slice());
+        match files {
+            [file] if file.sha256 == self.sha256 => Ok(()),
+            [file] => Err(Error::new(
+                Kind::IntegrityMismatch,
+                format!(
+                    "{}/{} does not match the SHA-256 on {}",
+                    self.dataset, file.path, self.line
+                ),
+            )
+            .detail(format!(
+                "expected sha256 {}, got {}",
+                self.sha256.short(),
+                file.sha256.short()
+            ))
+            .help(format!(
+                "check the hash on {}, or ask the file's owner which bytes are right",
+                self.line
+            ))),
+            files => Err(Error::new(
+                Kind::Usage,
+                format!(
+                    "the SHA-256 on {} checks one file, and {} has {}",
+                    self.line,
+                    self.dataset,
+                    units::count(files.len() as u64, "file", "files")
+                ),
+            )
+            .help("list a link to one file there, or leave its SHA-256 off")),
+        }
+    }
+}
+
+/// the last lines of `add -i`: each dataset added and where its files are, from `here`, then
+/// each one data.toml had already.
+fn tell_list(
+    work: &Loop<'_>,
+    manifest: &Manifest,
+    names: &[String],
+    already: &[String],
+    here: &Path,
+) -> Result<(), Error> {
+    let output = &work.context.output;
+    let lock = work.project.lock()?.unwrap_or_default();
+    let placed: std::collections::BTreeSet<String> =
+        plan::from_cache(manifest, &lock, &work.cache)?
+            .targets
+            .iter()
+            .map(|target| target.dataset.to_owned())
+            .collect();
+    for name in names {
+        if placed.contains(name) {
+            let folder = from_here(work.project, here, &plan::folder(manifest, name));
+            output.done("Added", &format!("{name}, its files are in {folder}"));
+        } else {
+            output.done(
+                "Added",
+                &format!("{name}, its archives contain no regular files"),
+            );
+        }
+    }
+    for name in already {
+        output.done("Ok", &format!("{name} is already in data.toml"));
+    }
+    match names {
+        [] => return Ok(()),
+        [name] => output.hint(&format!("scripts can find it with `fetchloom path {name}`")),
+        _ => output.hint("scripts can find each with `fetchloom path <name>`"),
+    }
+    output.next(&format!(
+        "commit {}; anyone who clones runs `fetchloom sync`",
+        committed(work.project)
+    ));
+    Ok(())
+}
+
 fn validate_add(
     context: &Context,
     manifest: &Manifest,
     net: &Net,
     args: &Add,
+    link: &str,
 ) -> Result<Parsed, Error> {
-    let parsed = Reference::parse(&args.link)?;
-    engine::tell_raw(&context.output, &args.link, &parsed.reference);
+    let parsed = Reference::parse(link)?;
+    engine::tell_raw(&context.output, link, &parsed.reference);
     parsed.reference.check_shareable()?;
     // no answer from the source changes whether the name --as gives is usable
     if let Some(asked) = args.name.as_deref() {
@@ -434,6 +1255,7 @@ async fn resolve_add(
     context: &Context,
     net: &Net,
     args: &Add,
+    link: &str,
     parsed: &Parsed,
 ) -> Result<Addition, Error> {
     let select = if args.filter.select.is_empty() {
@@ -445,7 +1267,7 @@ async fn resolve_add(
     let listing =
         engine::resolve(&context.output, &parsed.reference, net, folders.as_deref()).await?;
     engine::tell_resolved(&context.output, &listing);
-    let reference = stored_reference(&args.link, parsed);
+    let reference = stored_reference(link, parsed);
     // patterns from the command line are checked before any byte moves, and no line of
     // data.toml is to blame for them
     let alone = Manifest::parse(&manifest::with_dataset(
@@ -458,7 +1280,9 @@ async fn resolve_add(
     )?)?;
     let mut entry = alone.datasets["new"].clone();
     entry.lines.clear();
-    engine::filter(&parsed.reference.shown(), &entry, &listing)?;
+    if let Some(source) = entry.source() {
+        engine::filter(&parsed.reference.shown(), &entry, source, &listing)?;
+    }
     Ok(Addition {
         listing,
         reference,
@@ -486,55 +1310,62 @@ fn added(
     Ok((updated, manifest))
 }
 
-/// `add --dry-run`: what adding the dataset would change, with data.toml as it would be, told
-/// from `here`.
+/// `add --dry-run`: what adding the datasets `names` would change, with data.toml as it would
+/// be, told from `here`. `given` holds what their sources listed, and `nothing` what to say when
+/// there is nothing to add.
 async fn preview_add(
     work: &Loop<'_>,
     manifest: &Manifest,
     old: Option<Lock>,
-    name: String,
-    listing: Listing,
+    (names, given): (Vec<String>, Vec<Given>),
     here: &Path,
+    nothing: Option<&str>,
 ) -> Result<Report, Error> {
-    let given = Some((name.clone(), listing));
     let outcome = preview_all(work, manifest, old, false, false, given, None).await?;
     let output = &work.context.output;
     preview_ignore(work, manifest)?;
-    output.step(
-        "Would add",
-        &format!(
-            "{name} to data.toml, its files in {}",
-            from_here(work.project, here, &plan::folder(manifest, &name))
-        ),
-    );
-    dry_run_done(output, None);
-    Ok(Report::dry(work.project.root.clone(), vec![name], outcome))
+    for name in &names {
+        output.step(
+            "Would add",
+            &format!(
+                "{name} to data.toml, its files in {}",
+                from_here(work.project, here, &plan::folder(manifest, name))
+            ),
+        );
+    }
+    let nothing = nothing.filter(|_| names.is_empty() && !outcome.lock_changed);
+    dry_run_done(output, nothing);
+    Ok(Report::dry(work.project.root.clone(), names, outcome))
 }
 
 /// brings the project in line with `manifest`, an add's data.toml, whose text is `updated`
-/// when the add changes data.toml, with data.lock as read, `old`. `dataset` names the dataset
-/// added and gives its listing when that was resolved already. every byte the project needs goes
-/// into the cache first, and only then are data.toml and data.lock written and the files placed,
-/// so an add cut off while it downloads, even killed, has changed nothing. a failure or a stop
-/// once the project is changing puts data.toml and data.lock back.
+/// when the add changes data.toml, with data.lock as read, `old`. `datasets` names the datasets
+/// added, with what the add already has of them. every byte the project needs goes into the cache
+/// first, and only then are data.toml and data.lock written and the files placed, so an add cut
+/// off while it downloads, even killed, has changed nothing. a hash the person `promised` for a
+/// dataset's one file is checked before anything is written. a failure or a stop once the project
+/// is changing puts data.toml and data.lock back.
 async fn sync_add(
     work: &Loop<'_>,
     adding: &AddProject,
     manifest: &Manifest,
     updated: Option<&str>,
     old: Option<Lock>,
-    dataset: (&str, Option<Listing>),
+    datasets: (&[String], Vec<Given>),
+    promised: &[Promised],
 ) -> Result<Outcome<Placement>, Error> {
-    let (name, listing) = dataset;
+    let (names, given) = datasets;
     let project = work.project;
     let mut survey = Survey::read(project, &manifest.data_dir, work.context.threads);
     survey.check_doubted(&project.root, &work.cache)?;
     disk::audit(project, &survey, &work.cache)?;
-    let given = listing.map(|listing| (name.to_owned(), listing));
     let (lock, before) = work
         .relock(manifest, old, &Upgrade::Nothing, given)
         .instrument(tracing::debug_span!("relock"))
         .await?;
+    for promise in promised {
+        promise.kept(&lock)?;
+    }
     // a lock whose files cannot all land is refused before anything is written, so data.lock
     // never pins what no sync can place
     let plan = plan::from_cache(manifest, &lock, &work.cache)?;
@@ -615,7 +1446,7 @@ async fn sync_add(
         }
         Err(error) => Err(match saved.as_mut() {
             Some(saved) => {
-                let error = restore(project, saved, name, error);
+                let error = restore(project, saved, names, error);
                 if saved.keep {
                     adding.unrestored.store(true, Ordering::Relaxed);
                 }
@@ -666,11 +1497,23 @@ fn render_add(
     tell_added(work, manifest, name, here)
 }
 
-/// restores both project files after a failed add, including their original absence. a file the
-/// add never wrote needs nothing restored, so a failure to write it again is no failure. a file
-/// someone changed after the add wrote it stays as they left it, with the steps that put it back
-/// by hand, since restoring it would lose their change.
-fn restore(project: &Project, saved: &mut BeforeAdd<'_>, name: &str, mut failure: Error) -> Error {
+/// restores both project files after a failed add of the datasets `names`, including their
+/// original absence. a file the add never wrote needs nothing restored, so a failure to write it
+/// again is no failure. a file someone changed after the add wrote it stays as they left it, with
+/// the steps that put it back by hand, since restoring it would lose their change.
+fn restore(
+    project: &Project,
+    saved: &mut BeforeAdd<'_>,
+    names: &[String],
+    mut failure: Error,
+) -> Error {
+    let entries = match names {
+        [name] => format!("the {name} dataset entry"),
+        [first @ .., last] if !first.is_empty() => {
+            format!("the {} and {last} dataset entries", first.join(", "))
+        }
+        _ => "the new dataset entries".to_owned(),
+    };
     let mut complete = true;
     let mut restored = Vec::new();
     for file in &saved.files {
@@ -718,7 +1561,7 @@ fn restore(project: &Project, saved: &mut BeforeAdd<'_>, name: &str, mut failure
                 backup.display()
             )),
             BeforeFile::Absent => failure.detail(format!(
-                "remove the {name} dataset entry from {0}, or remove {0} if it holds nothing else",
+                "remove {entries} from {0}, or remove {0} if it holds nothing else",
                 file.name
             )),
         };
@@ -747,22 +1590,24 @@ fn present(
     wanted: &manifest::Entry,
     listing: &Listing,
 ) -> Option<String> {
+    let wanted = wanted.source()?;
     let resolved = listing.resolved.to_string();
     manifest
         .datasets
         .iter()
-        .filter(|(name, entry)| {
-            entry.reference == wanted.reference
+        .filter_map(|(name, entry)| Some((name, entry.source()?)))
+        .filter(|(name, source)| {
+            source.reference == wanted.reference
                 || old.and_then(|old| old.get(name)).is_some_and(|locked| {
-                    locked.reference == entry.reference && locked.resolved == resolved
+                    locked.reference == source.reference && locked.resolved == resolved
                 })
         })
-        .min_by_key(|(_, entry)| {
+        .min_by_key(|(_, source)| {
             (
-                entry.select != wanted.select
-                    || entry.exclude != wanted.exclude
-                    || entry.extract != wanted.extract,
-                entry.reference != wanted.reference,
+                source.select != wanted.select
+                    || source.exclude != wanted.exclude
+                    || source.extract != wanted.extract,
+                source.reference != wanted.reference,
             )
         })
         .map(|(name, _)| name.clone())
@@ -785,13 +1630,16 @@ async fn again(
         listing,
     } = *present;
     let manifest = &adding.manifest;
-    let existing = &manifest.datasets[name];
-    let differs = if existing.select != entry.select || existing.exclude != entry.exclude {
-        Some(("other patterns", "the patterns of"))
-    } else if existing.extract != entry.extract {
-        Some(("another extract setting", "extract on"))
-    } else {
-        None
+    let differs = match (manifest.datasets[name].source(), entry.source()) {
+        (Some(existing), Some(wanted))
+            if existing.select != wanted.select || existing.exclude != wanted.exclude =>
+        {
+            Some(("other patterns", "the patterns of"))
+        }
+        (Some(existing), Some(wanted)) if existing.extract != wanted.extract => {
+            Some(("another extract setting", "extract on"))
+        }
+        _ => None,
     };
     if let Some((differs, setting)) = differs {
         return Err(Error::new(
@@ -806,7 +1654,7 @@ async fn again(
         )));
     }
     if dry_run {
-        let outcome = preview_all(work, manifest, old, false, false, None, None).await?;
+        let outcome = preview_all(work, manifest, old, false, false, Vec::new(), None).await?;
         preview_ignore(work, manifest)?;
         dry_run_done(
             &work.context.output,
@@ -814,7 +1662,8 @@ async fn again(
         );
         return Ok(Report::dry(work.project.root.clone(), Vec::new(), outcome));
     }
-    let outcome = sync_add(work, adding, manifest, None, old, (name, None)).await?;
+    let names = [name.to_owned()];
+    let outcome = sync_add(work, adding, manifest, None, old, (&names, Vec::new()), &[]).await?;
     // a project that became a git repository after its first add gets its ignore rule now
     ignore_data(work, manifest)?;
     let contents = if has_files(work, manifest, name)? {
@@ -875,45 +1724,58 @@ fn has_files(work: &Loop<'_>, manifest: &Manifest, name: &str) -> Result<bool, E
         .any(|target| target.dataset == name))
 }
 
-/// downloads a lone file whose name only the server knows, so the dataset can be named after it.
-async fn learn_name(
+/// downloads each lone file whose name only its server knows, so each dataset can be named after
+/// its file. they download together.
+async fn learn_names(
     context: &Context,
     net: &Arc<Net>,
     cache: &crate::cache::Cache,
-    listing: &mut Listing,
+    listings: Vec<&mut Listing>,
     extract: bool,
 ) -> Result<(), Error> {
-    let [remote] = listing.files.as_mut_slice() else {
-        return Ok(());
-    };
-    if !remote.named_by_server {
+    let mut lone: Vec<&mut Remote> = listings
+        .into_iter()
+        .filter_map(|listing| match listing.files.as_mut_slice() {
+            [remote] if remote.named_by_server => Some(remote),
+            _ => None,
+        })
+        .collect();
+    if lone.is_empty() {
         return Ok(());
     }
-
-    let job = fetch::listed_job(remote, &remote.path, extract);
+    let jobs = lone
+        .iter()
+        .map(|remote| fetch::listed_job(remote, &remote.path, extract))
+        .collect();
     let started = std::time::Instant::now();
     // the add changes nothing before its downloads are done
-    let fetched = fetch::all(context, net, cache, vec![job])
+    let fetched = fetch::all(context, net, cache, jobs)
         .await
         .map_err(Error::unchanged)?;
-    if let Some(fetched) = fetched.first() {
+    let mut downloaded = Vec::new();
+    for (remote, fetched) in lone.iter_mut().zip(&fetched) {
         if let Some(given) = fetched.name.as_deref().and_then(name::sanitize) {
             remote.path = given;
         }
         if fetched.origin == crate::net::Origin::Network {
-            context.output.step(
-                "Downloaded",
-                &format!(
-                    "{} · {}",
-                    remote.path,
-                    crate::units::downloaded([(fetched.size, fetched.moved)], started.elapsed())
-                ),
-            );
+            downloaded.push((remote.path.clone(), (fetched.size, fetched.moved)));
         }
         remote.sha256 = Some(fetched.digest);
         remote.size = Some(fetched.size);
         remote.named_by_server = false;
     }
+    let what = match downloaded.as_slice() {
+        [] => return Ok(()),
+        [(path, _)] => path.clone(),
+        several => units::count(several.len() as u64, "file", "files"),
+    };
+    let moved = units::downloaded(
+        downloaded.iter().map(|(_, moved)| *moved),
+        started.elapsed(),
+    );
+    context
+        .output
+        .step("Downloaded", &format!("{what} · {moved}"));
     Ok(())
 }
 
@@ -986,6 +1848,12 @@ fn choose_name(
         .or_else(|| listing.naming_title().and_then(name::title_name))
         .or_else(|| name::reference_name(&parsed.reference.to_string()))
         .unwrap_or_else(|| "dataset".to_owned());
+    free_name(output, name, manifest)
+}
+
+/// `name`, a name fetchloom chose, made usable: with `-data` added where windows keeps it for a
+/// device, and the next number when data.toml has it already.
+fn free_name(output: &Output, name: String, manifest: &Manifest) -> Result<String, Error> {
     // data.toml travels to windows machines, where a folder named con or aux cannot exist
     let name = unreserved(name);
     // a clash with --as is refused, but a name fetchloom chose can simply take the next number
@@ -1079,7 +1947,7 @@ mod tests {
         std::fs::write(&manifest_path, "[datasets]\n").unwrap();
         let failure = || Error::new(Kind::LocalIo, "could not write data.toml");
         let mut saved = BeforeAdd::save(&project, (Some("[datasets]\n"), None)).unwrap();
-        let untouched = restore(&project, &mut saved, "iris", failure());
+        let untouched = restore(&project, &mut saved, &["iris".to_owned()], failure());
         assert!(untouched.details.is_empty(), "{:?}", untouched.details);
         assert!(!saved.keep);
         drop(saved);
@@ -1088,7 +1956,7 @@ mod tests {
         let mut saved = BeforeAdd::save(&project, (Some("[datasets]\n"), None)).unwrap();
         saved.writing(manifest::FILE, b"[datasets.iris]\nref = 'x'\n");
         saved.writing(lock::FILE, b"version = 1\n");
-        let restored = restore(&project, &mut saved, "iris", failure());
+        let restored = restore(&project, &mut saved, &["iris".to_owned()], failure());
         assert_eq!(
             restored.details,
             ["restored data.toml and data.lock to their state before add"]
@@ -1126,7 +1994,7 @@ mod tests {
         let theirs = format!("{added}# a note made meanwhile\n");
         std::fs::write(&manifest_path, &theirs).unwrap();
         let failure = Error::new(Kind::LocalIo, "could not place a file");
-        let restored = restore(&project, &mut saved, "iris", failure);
+        let restored = restore(&project, &mut saved, &["iris".to_owned()], failure);
         assert_eq!(std::fs::read_to_string(&manifest_path).unwrap(), theirs);
         assert!(!project.root.join(lock::FILE).exists());
         assert!(saved.keep);
@@ -1176,7 +2044,7 @@ mod tests {
         let mode = |mode| std::fs::Permissions::from_mode(mode);
         std::fs::set_permissions(&project.root, mode(0o555)).unwrap();
         let failure = Error::new(Kind::LocalIo, "could not place a file");
-        let restored = restore(&project, &mut saved, "a", failure);
+        let restored = restore(&project, &mut saved, &["a".to_owned()], failure);
         std::fs::set_permissions(&project.root, mode(0o755)).unwrap();
         let shown = format!("{}\n{}", restored.message, restored.details.join("\n"));
         assert!(
@@ -1258,7 +2126,7 @@ mod tests {
         let old = Lock {
             datasets: vec![pinned(
                 "a",
-                lock::spec(&manifest.datasets["a"]),
+                lock::spec(manifest.datasets["a"].source().unwrap()),
                 vec![pinned_file("a", "https://example.org/a", b"a")],
             )],
             ..Lock::default()
@@ -1296,13 +2164,15 @@ mod tests {
         let old = adding.old.take();
         let work = Loop::new(&context, &adding.project, Arc::new(context.net()), cache);
         EDIT_AT.set(Some((point, edit)));
+        let names = ["b".to_owned()];
         let outcome = block_on(sync_add(
             &work,
             &adding,
             &manifest,
             Some(&updated),
             old,
-            ("b", Some(listing)),
+            (&names, vec![Given::Listing("b".to_owned(), listing)]),
+            &[],
         ));
         EDIT_AT.set(None);
         drop(work);

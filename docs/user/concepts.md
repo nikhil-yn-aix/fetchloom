@@ -20,6 +20,8 @@ fetchloom sync
 
 `data.lock` records selected source files by SHA-256 and size, plus stated MD5 when available. source metadata and resolved versions make the origin inspectable. archive extraction adds a hash of the unpacked file tree.
 
+files on your own machine can be pinned too: `fetchloom add ./flowers` copies them into the cache and pins them by their bytes, with `ref = "local"` and no path or link, and leaves the folder as it was. a teammate gets the same files from a copy, or by running the same `add` with `--as` where the files are; no source can download them again. see [files on this machine](commands/add.md#files-on-this-machine).
+
 downloads must match their locked size and hashes. cached objects are not rehashed on every use: sealing dates each object by its birth, and one whose time has moved since, as an edit through a placed hardlink moves it, is hashed before it is used. file metadata and saved state avoid unnecessary reads; [cache verify](commands/cache.md#verify) checks cached bytes explicitly.
 
 source checksum support covers MD5 and SHA-256. a known SHA-256 and size can allow a file to be locked without downloading it. hashes pin bytes after resolution; a source reference is not always immutable. see [lock rules](reference/data-lock.md#the-spec-hash).
@@ -93,11 +95,11 @@ offline mode prevents fetchloom from making HTTP or DNS requests. a locked proje
 
 search and entries needing resolution fail offline, even when you already know a source id or plain URL. repository listings are not cached for offline resolution. offline `get` of a direct URL needs its URL record and cached bytes, or with `-o`, a file at the path that still holds what the link served last time. an unpinned new link reports "offline, and a new link must be downloaded once to learn its SHA-256". the help names the flag or environment setting to change, followed by "to pin it. `fetchloom get <link> --offline` reuses a file fetched before".
 
-prepare the project online before disconnecting and keep its manifest and lock unchanged. `FETCHLOOM_OFFLINE=1` also enables offline mode. to reconnect, remove `--offline` and unset that variable if it is `1`.
+prepare the project online before disconnecting and keep its manifest and lock unchanged. `FETCHLOOM_OFFLINE=1` also enables offline mode. to reconnect, remove `--offline` and unset that variable if it is `1`. offline, a folder [mirror](mirrors.md), such as a usb drive, still gives the pinned files the cache lacks.
 
 ## recovery
 
-if a locked download returns 404 or 410, fetchloom asks its recorded source for a new URL and checks the new download against the original size and hashes. it does not rewrite the lock. an unchanged URL or another kind of failure cannot recover this way.
+a [mirror](mirrors.md) you name is asked for a pinned file before its source, so a file whose source is gone can still come from a lab's copy. if a locked download returns 404 or 410, fetchloom asks its recorded source for a new URL and checks the new download against the original size and hashes. it does not rewrite the lock. an unchanged URL or another kind of failure cannot recover this way.
 
 successful downloads stay cached when another file fails. retries can reuse saved partial bytes when hashes or server validators allow it. unsupported ranges, changed validators or damaged saved bytes can require a restart.
 

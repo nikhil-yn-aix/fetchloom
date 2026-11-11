@@ -6,10 +6,12 @@ new to fetchloom? start with [getting started](getting-started.md).
 |---|---|
 | [getting started](getting-started.md) | install fetchloom, add a first dataset, restore it and undo it |
 | [concepts](concepts.md) | understand pins, placement, archives and offline work |
+| [recipes](recipes.md) | declare a dataset your own command makes from others, and see when it needs building |
 | [commands](commands/README.md) | choose a command and check global options |
 | [add](commands/add.md) | put a dataset in a project and download it |
 | [sync](commands/sync.md) | restore pinned inputs and handle local conflicts |
 | [lock](commands/lock.md) | check or update exact input versions |
+| [build](commands/build.md) | see what the recipes in data.toml would run, in order |
 | [list](commands/list.md) | see dataset references, locked sizes and folders |
 | [export](commands/export.md) | write checksums or links of the project's files for other tools |
 | [search](commands/search.md) | find a dataset by words and choose a canonical reference |
@@ -41,6 +43,7 @@ new to fetchloom? start with [getting started](getting-started.md).
 | [cache folder](reference/cache-folder.md) | inspect shared cache objects and indexes |
 | [project folder](reference/project-folder.md) | inspect local owner records and placement state |
 | [scripting](scripting.md) | use JSON recipes or the python helper |
+| [mirrors](mirrors.md) | restore pinned files from a lab disk, a usb drive or a company server instead of their sources |
 | [CI](ci.md) | keep data between CI jobs so it downloads once per lock change |
 | [clusters](hpc.md) | use a cluster's home and scratch disks, many jobs and offline nodes, or share one cache in a lab |
 | [notebooks and containers](notebooks.md) | keep the cache in hosted notebooks, dev containers and kubernetes jobs, with read-only roots and small disks |

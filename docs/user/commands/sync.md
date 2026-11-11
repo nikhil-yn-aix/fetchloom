@@ -4,6 +4,7 @@
 
 ```sh
 fetchloom sync
+fetchloom sync iris
 fetchloom sync --offline
 fetchloom sync --locked
 fetchloom sync --verify
@@ -13,13 +14,15 @@ fetchloom sync --force --dry-run
 ## usage
 
 ```sh
-fetchloom sync [options]
+fetchloom sync [options] [name]...
 ```
+
+name datasets, by their names in data.toml, to sync only those, as [named datasets](#named-datasets) describes; with no name, sync syncs every dataset.
 
 | option | effect |
 |---|---|
 | `--force` | replace edited files, and files fetchloom did not place, at the paths `data.lock` lists, naming each replaced file, and remove what stands in a locked file's way: a link, never what it points to, a file where a folder belongs, or an empty folder. it finds changes by size and time; add `--verify` for changes that kept both |
-| `--locked` | fail instead of updating data.lock when it is out of date with data.toml, for CI |
+| `--locked` | fail instead of updating data.lock when it is out of date with data.toml, for CI. given names, only their entries are checked |
 | `--verify` | check the SHA-256 of every placed file, and put back those that changed though their size and time did not |
 | `-n`, `--dry-run` | plan locking, downloads, placement and removal without applying project or cache changes |
 
@@ -29,12 +32,12 @@ fetchloom sync [options]
 
 1. find the project and read its manifest and lock.
 2. fail if `--locked` finds a missing or stale lock; otherwise update it, retaining unchanged entries. a dataset pinned for the first time gets a `Pinned` line of its own, with what it resolved to, its title, file count and size, so an entry whose id has a typo and pins an unrelated record stands out.
-3. reuse unchanged local files and cached objects, downloading missing bytes when online. a file fetchloom did not place that already holds the pinned bytes is adopted, as [already in place](#already-in-place) describes.
+3. reuse unchanged local files and cached objects, copy what the cache lacks from the [mirrors](../mirrors.md) you named, and download the rest when online. in [mirror-only mode](../mirrors.md#mirror-only-mode) a file no mirror holds fails the run before any download. a file fetchloom did not place that already holds the pinned bytes is adopted, as [already in place](#already-in-place) describes.
 4. check downloads against locked sizes and hashes, then place files and remove unchanged managed files no longer needed.
 5. save project state and register the project with the cache.
 6. in a git repository, add the data folder to `.gitignore` if needed, as `add` does, so a repository started after the first `add` stops listing `data/`.
 
-with `--json`, `result.datasets` names the datasets whose pins changed: pinned for the first time, pinned to other data, or no longer in `data.lock`. [JSON output](../reference/json-output.md) describes the rest.
+with `--json`, `result.datasets` names the datasets whose pins changed: pinned for the first time, pinned to other data, or no longer in `data.lock`. `result.selected` lists the names the sync was given, or is null when it was given none. [JSON output](../reference/json-output.md) describes the rest.
 
 placement tries a reflink, then a hardlink, then a copy; read-only placement on windows tries hardlinks first. files are read-only by default. recognized synced folders skip hardlinks. `copy = true` requests writable reflinks or copies. see [placement](../concepts.md#placement).
 
@@ -47,6 +50,25 @@ error: iris/iris.csv is not the file data.lock records
 ```
 
 follow the upgrade hint only when you intend to change the input. [recovery](../concepts.md#recovery) covers expired download URLs and interrupted transfers.
+
+## named datasets
+
+`fetchloom sync small` works on small alone. it resolves small when its entry in data.toml changed, downloads and places small's files, and removes the files fetchloom placed for small that small no longer pins. every other dataset keeps its entry in data.lock and its files as they are, even one data.toml changed, dropped or added: nothing of theirs is resolved, downloaded, placed, replaced or removed. stderr in a fresh clone of a project with datasets small and large, from a real run:
+
+```text
+ Downloaded 1 file · 1 B in 26 ms
+     Placed data/small · 1 file linked to the cache
+     Synced small into data · 1 other dataset left as it was
+```
+
+`--force small` replaces edits in small's files only, and the warning about a file a named sync keeps names that command, so following it replaces nothing in the other datasets. `--verify small` hashes small's files only, `--locked small` checks only small's entry in data.lock, so a job needing small passes while another entry is stale, and `--dry-run` shows what the named sync would do. a name data.toml does not have fails before any request, with exit 2 and the closest name:
+
+```text
+error: data.toml has no dataset called smal
+  help: did you mean `fetchloom sync small`?
+```
+
+a named sync never records the project as fully synced, so the next plain `sync` looks at every dataset again: it places what the named sync left out, and removes the files of a dataset gone from data.toml. a file of another dataset that stands where a named dataset needs a folder stays, even with `--force`, and its warning says to sync that dataset first, or every dataset.
 
 ## already in place
 
@@ -118,7 +140,7 @@ a checkout this user may not write, such as a read-only mount in a job or a cont
 
 ## exit codes
 
-0 includes success with preserved conflicts or a registration warning. offline missing data exits 20; changed downloaded bytes exit 30. approval failures exit 1. a missing or stale lock under `--locked` exits 1 with `lock.outdated` before downloads or changes to the manifest, lock or data folder. a missing lock reports `there is no data.lock yet`. other failures use the [shared exit codes](../reference/exit-codes.md).
+0 includes success with preserved conflicts or a registration warning. a name data.toml does not have exits 2 with `usage`. offline missing data exits 20; changed downloaded bytes exit 30. approval failures exit 1. a missing or stale lock under `--locked` exits 1 with `lock.outdated` before downloads or changes to the manifest, lock or data folder. a missing lock reports `there is no data.lock yet`. other failures use the [shared exit codes](../reference/exit-codes.md).
 
 ## common mistakes
 
@@ -128,6 +150,7 @@ a checkout this user may not write, such as a read-only mount in a job or a cont
 | offline sync needs resolution | the manifest changed or pins are missing | prepare the project online before disconnecting |
 | inputs reject writes | placement is read-only | set `copy = true` in the dataset and sync |
 | the lock changed unexpectedly | sync updates stale locks | use `sync --locked` in a job that requires committed pins |
+| status still lists another dataset after `sync <name>` | a named sync leaves the other datasets as they are | run `fetchloom sync` |
 
 ## stopping a sync
 

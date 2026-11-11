@@ -15,11 +15,11 @@ const TEMPLATE: &str = "{about}\n\nusage: {usage}\n\n{all-args}{after-help}";
 mod examples {
     pub(super) const ADD: &str = "examples:
   fetchloom add iris    # at a terminal, pick one from a list
-  fetchloom add https://huggingface.co/datasets/scikit-learn/iris
-  fetchloom add https://zenodo.org/records/3608990 --as flowers
   fetchloom add hf:datasets/scikit-learn/iris --select \"*.csv\" --dry-run
+  fetchloom add ./flowers    # files on this machine, copied into the cache
+  fetchloom add -i links.txt    # a dataset for each link in a list
 
-on disk: writes data.toml, data.lock and data/<name>, and adds data/ to a git project's .gitignore. --dry-run writes nothing";
+on disk: writes data.toml, data.lock and data/<name>, and adds data/ to a git project's .gitignore. an imported folder is only read. --dry-run writes nothing";
 
     pub(super) const REMOVE: &str = "examples:
   fetchloom remove iris
@@ -30,11 +30,11 @@ on disk: edits data.toml and data.lock, and deletes the unchanged files it place
 
     pub(super) const SYNC: &str = "examples:
   fetchloom sync
-  fetchloom sync --locked
-  fetchloom sync --verify
-  fetchloom sync --force --dry-run
+  fetchloom sync iris
+  fetchloom sync --locked --verify
+  fetchloom sync --force iris --dry-run
 
-on disk: updates the data folder from data.lock, writing data.lock first if needed unless --locked, and adds data/ to a git project's .gitignore. reports files it cannot replace without --force. --dry-run writes nothing";
+on disk: updates the data folder from data.lock, writing data.lock first if needed unless --locked, and adds data/ to a git project's .gitignore. given names, it changes only those datasets' entries and files. reports files it cannot replace without --force. --dry-run writes nothing";
 
     pub(super) const LOCK: &str = "examples:
   fetchloom lock
@@ -43,6 +43,13 @@ on disk: updates the data folder from data.lock, writing data.lock first if need
   fetchloom lock --theirs iris
 
 on disk: writes data.lock and may add files to the cache. after a git merge, it merges data.toml and data.lock without downloading. --check and --dry-run write nothing";
+
+    pub(super) const BUILD: &str = "examples:
+  fetchloom build --dry-run
+  fetchloom build --dry-run clean
+  fetchloom build -n --json
+
+on disk: nothing. this fetchloom only shows what building would run: --dry-run reads data.toml, data.lock and each recipe's code";
 
     pub(super) const STATUS: &str = "examples:
   fetchloom status
@@ -71,7 +78,7 @@ on disk: nothing, or the one file -o names, which it never replaces without --fo
   fetchloom path iris -q
   fetchloom path iris --locked
 
-on disk: nothing when the dataset is ready. otherwise it syncs first, as `fetchloom sync` does, or with --locked fails rather than change data.lock";
+on disk: nothing when the dataset is ready. otherwise it syncs that dataset alone first, as `fetchloom sync <name>` does, or with --locked fails rather than change data.lock";
 
     pub(super) const SETTINGS: &str = "examples:
   fetchloom settings
@@ -441,12 +448,17 @@ pub(crate) struct Global {
         help_heading = "options"
     )]
     pub(crate) directory: Option<PathBuf>,
+
+    /// ask the mirror at this web address or folder for files before their sources. repeat it
+    /// for more
+    #[arg(long, value_name = "url", global = true, help_heading = "options")]
+    pub(crate) mirror: Vec<String>,
 }
 
 #[derive(Clone, Debug, Subcommand)]
 pub(crate) enum Command {
     /// add a dataset to the project and download it into the data folder
-    #[command(override_usage = "fetchloom add [options] <link>", help_template = TEMPLATE, after_help = examples::ADD)]
+    #[command(override_usage = "fetchloom add [options] <link>\n       fetchloom add [options] <path>\n       fetchloom add [options] -i <file>", help_template = TEMPLATE, after_help = examples::ADD)]
     Add(Add),
 
     /// remove a dataset and the unchanged files fetchloom placed for it
@@ -454,12 +466,16 @@ pub(crate) enum Command {
     Remove(Remove),
 
     /// put the files data.lock lists into the data folder
-    #[command(override_usage = "fetchloom sync [options]", help_template = TEMPLATE, after_help = examples::SYNC)]
+    #[command(override_usage = "fetchloom sync [options] [name]...", help_template = TEMPLATE, after_help = examples::SYNC)]
     Sync(Sync),
 
     /// update data.lock from data.toml, without changing the data folder
     #[command(override_usage = "fetchloom lock [options]", help_template = TEMPLATE, after_help = examples::LOCK)]
     Lock(Lock),
+
+    /// show what the recipes in data.toml would run
+    #[command(override_usage = "fetchloom build [options] [name]...", help_template = TEMPLATE, mut_arg("dry_run", |arg| arg.help(BUILD_DRY_RUN)), after_help = examples::BUILD)]
+    Build(Build),
 
     /// list files that are missing, changed locally or extra
     #[command(override_usage = "fetchloom status [options]", help_template = TEMPLATE, after_help = examples::STATUS)]
@@ -473,7 +489,7 @@ pub(crate) enum Command {
     #[command(override_usage = "fetchloom export [options] [name]...", help_template = TEMPLATE, after_help = examples::EXPORT)]
     Export(Export),
 
-    /// print where a dataset or a file in it is, syncing first if needed
+    /// print where a dataset or a file in it is, syncing it if needed
     #[command(override_usage = "fetchloom path [options] <name>[/file]", help_template = TEMPLATE, after_help = examples::PATH)]
     Path(Path),
 
@@ -513,6 +529,7 @@ impl Command {
             Command::Remove(_) => "remove",
             Command::Sync(_) => "sync",
             Command::Lock(_) => "lock",
+            Command::Build(_) => "build",
             Command::Status(_) => "status",
             Command::List(_) => "list",
             Command::Export(_) => "export",
@@ -653,6 +670,10 @@ pub(crate) struct Filter {
 /// `--dry-run` help for commands that never ask a source anything.
 const LOCAL_DRY_RUN: &str = "show what would change on disk without changing it";
 
+/// `--dry-run` help for `build`, which says what would run.
+const BUILD_DRY_RUN: &str =
+    "say what each step would run, what it reads and where its result goes; run nothing";
+
 /// `--dry-run`, for the commands that change files.
 #[derive(Clone, Copy, Debug, clap::Args)]
 pub(crate) struct DryRun {
@@ -664,14 +685,27 @@ pub(crate) struct DryRun {
 
 /// add a dataset to the project and download it into the data folder
 #[derive(Clone, Debug, clap::Args)]
+#[command(group(clap::ArgGroup::new("what").required(true).args(["link", "input_file"])))]
 pub(crate) struct Add {
-    /// search words, a link, a DOI, or an id such as zenodo:3608990
+    /// search words, a link, a DOI, an id such as zenodo:3608990, or a path to files on this
+    /// machine, such as ./flowers, which are copied into the cache
     #[arg(value_name = "link", help_heading = "arguments")]
-    pub(crate) link: String,
+    pub(crate) link: Option<String>,
 
     /// the dataset's name in data.toml and its folder's name
     #[arg(long = "as", value_name = "name", help_heading = "options")]
     pub(crate) name: Option<String>,
+
+    /// add a dataset for each link in <file>, one per line, or in stdin for -. a SHA-256
+    /// after a link checks its one file. blank lines and lines starting with # are skipped
+    #[arg(
+        short,
+        long,
+        value_name = "file",
+        conflicts_with_all = ["name", "select", "exclude"],
+        help_heading = "options"
+    )]
+    pub(crate) input_file: Option<PathBuf>,
 
     #[command(flatten)]
     pub(crate) filter: Filter,
@@ -698,6 +732,11 @@ pub(crate) struct Remove {
 /// put the files data.lock lists into the data folder
 #[derive(Clone, Debug, clap::Args)]
 pub(crate) struct Sync {
+    /// the datasets to sync, by their names in data.toml; all of them when none is named. the
+    /// others keep their entries in data.lock and their files as they are
+    #[arg(value_name = "name", help_heading = "arguments")]
+    pub(crate) names: Vec<String>,
+
     /// replace edited files, and files fetchloom did not place, at the paths data.lock lists,
     /// naming each. it finds changes by size and time; add --verify for changes that kept both
     #[arg(long, help_heading = "options")]
@@ -744,6 +783,18 @@ pub(crate) struct Lock {
     /// after a git merge, keep the merged branch's side of such a dataset. repeat it for more
     #[arg(long, value_name = "name", conflicts_with_all = ["check", "upgrade"], help_heading = "options")]
     pub(crate) theirs: Vec<String>,
+
+    #[command(flatten)]
+    pub(crate) dry: DryRun,
+}
+
+/// show what the recipes in data.toml would run
+#[derive(Clone, Debug, clap::Args)]
+pub(crate) struct Build {
+    /// the recipes to build, by their names in data.toml, with the recipes they are made from;
+    /// all of them when none is named
+    #[arg(value_name = "name", help_heading = "arguments")]
+    pub(crate) names: Vec<String>,
 
     #[command(flatten)]
     pub(crate) dry: DryRun,
@@ -843,8 +894,8 @@ pub(crate) struct Get {
     #[arg(short, long, value_name = "folder", help_heading = "options")]
     pub(crate) dir: Option<PathBuf>,
 
-    /// read links from <file>, one per line, or from stdin for -. blank lines and lines
-    /// starting with # are skipped
+    /// read links from <file>, one per line, or from stdin for -. a SHA-256 after a link
+    /// checks its one file. blank lines and lines starting with # are skipped
     #[arg(short, long, value_name = "file", help_heading = "options")]
     pub(crate) input_file: Option<PathBuf>,
 

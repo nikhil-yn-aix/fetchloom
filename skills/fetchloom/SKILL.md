@@ -14,18 +14,23 @@ fetchloom puts the exact files a project needs into `data/`, pinned by SHA-256 i
 | the task | run |
 |---|---|
 | a project needs a dataset | `fetchloom add <ref> --json` |
+| a project needs several datasets from a list of links | `fetchloom add -i links.txt --json`: a dataset a line, `result.datasets` names them; a SHA-256 after a link checks its one file, and any failure writes nothing |
+| a project needs files that are only on this machine | `fetchloom add ./folder --json`: they are copied into the cache and pinned by their bytes, with `ref = "local"` and no path; the folder is left as it was |
 | a cloned project has data.toml but no data/ | `fetchloom sync --json` |
-| a script needs a dataset's path | `fetchloom path <name>`; stdout is the path, or `result.path` with `--json`, and it syncs first if needed. add `--locked` where data.lock must not change |
+| one dataset, without downloading or changing the others | `fetchloom sync <name> --json`; `result.selected` echoes the names. the other datasets keep their data.lock entries and files, and the next plain `fetchloom sync` still checks them all |
+| a script needs a dataset's path | `fetchloom path <name>`; stdout is the path, or `result.path` with `--json`, and it syncs that dataset alone first if needed. add `--locked` where data.lock must not change |
 | scripts already read `data/train.csv` | set `path = "."` on the dataset in data.toml, then `fetchloom sync --json`: its files land straight in `data/`. datasets may share a folder unless two of their files land on one path, which exits 50 with `project.invalid` naming both |
 | download once, no project files | `fetchloom get <ref> --dir <folder> --json` |
 | one file at a path the user chose | `fetchloom get <url> -o <file> --json`; `result.file` is its absolute path. it needs one link to one file, else exit 2 naming `--dir` |
-| several links, or a list of them | `fetchloom get <ref> <ref> --json` or `fetchloom get -i links.txt --json` |
+| several links, or a list of them | `fetchloom get <ref> <ref> --json` or `fetchloom get -i links.txt --json`; a SHA-256 after a link on its line checks its one file |
 | words, not a reference | `fetchloom search <words> --json`, then use a `reference` from `result.candidates`. `--source hf,kaggle,zenodo` and `--limit <n>` narrow or widen it |
+| restore a cloned project from a mirror of pinned files: a lab disk, a usb drive or a web server, as when a source is gone | `fetchloom sync --locked --mirror <folder or url> --json`; files not on the [mirror](https://github.com/nikhil-yn-aix/fetchloom/blob/main/docs/user/mirrors.md) come from their sources, and a folder mirror works with `--offline` |
 | check data/ against the lock | `fetchloom status --json` |
 | inspect signed-in accounts | `fetchloom auth --json` |
 | check cached bytes | `fetchloom cache verify --json` |
 | git left `<<<<<<<` lines in data.toml or data.lock after a merge | `fetchloom lock --json`. it merges both files without downloading; when it exits 1 with `unconfirmed`, `result.merge.conflicts` names the datasets each side changed its own way: ask the user which side to keep, then run `fetchloom lock --ours <name>` or `--theirs <name>` |
 | what the project uses | `fetchloom list --json`; `fetchloom list <name> --json` for one dataset, with `locked_files` paths, sizes, `sha256` and `url`, and `access`, what its source said about who may read it (`public`, `login`, `terms` or `unknown`) |
+| a project with recipes, datasets data.toml makes with `from` and `run` | `fetchloom build --dry-run --json` shows each step's command in `result.steps[].run` and what it reads; show the user the commands. a build runs the project's code, so only the user decides to build. this version runs no step |
 | checksums for an audit, or links for another downloader | `fetchloom export --json`: `result.placed` (files in data/, archive members included, with `sha256`) and `result.sources` (downloaded files with `url` and `sha256`). `fetchloom export -o data.sha256` writes `sha256sum -c` lines, `--format links` or `--format aria2` the links. a text form is complete or refused; JSON names what is unknown in `unlocked`, `not_unpacked` and `no_link` |
 
 `<ref>` is a link, a DOI or an id: `hf:datasets/org/name`, `kaggle:owner/name`, `kaggle:competitions/slug`, `zenodo:3608990`, `figshare:34744689`, `osf:3eunr`, `dataverse:host/doi:10.7910/DVN/X`, `s3://bucket/prefix/`, `s3:https://host:port/bucket/prefix/` for another S3 service, `gs://bucket/prefix/`, `doi:10.5281/zenodo.3608990` or an https URL. `--select "**/*.csv"` and `--exclude` keep only some files.
@@ -35,10 +40,12 @@ fetchloom puts the exact files a project needs into `data/`, pinned by SHA-256 i
 - pass `--json`. stdout is then one JSON document, with no colors and no questions, whatever the terminal.
 - project commands look for `data.toml` from the current folder up to the top of its git repository, never above it. to use a project above the repository, name its folder with `-C <folder>`.
 - plain words given to `add` or `get` are a search. without a terminal fetchloom does not guess: it exits 10 with `reference.ambiguous` and lists `result.candidates`. pick one and run again with its `reference`.
-- a path such as `./x.csv`, `~/x` or `file:///x` is never searched or fetched: it exits 10 with `reference.invalid`, and plain words that name a file or folder in the current folder exit 2 with `usage`. fetchloom pins only data it can download again, so ask the user for the link, DOI or id where the data is published.
+- a path such as `./x.csv`, `~/x` or `file:///x` is never searched or sent anywhere. `add` imports what it names, and `get` exits 10 with `reference.invalid`; plain words that name a file or folder in the current folder exit 2 with `usage`, so write them as `./name`. prefer the link, DOI or id where the data is published when there is one, since only that lets a teammate download it.
+- a clone whose data.lock pins an import the cache lacks exits 10 with `reference.unresolved`. ask the user where those files are, then run `fetchloom add <folder> --as <name> --json`, which checks them against data.lock and changes neither file; other files exit 50 and change nothing. `lock --upgrade` never changes an import.
 - a download over 1 GiB, or the size the user set in `FETCHLOOM_ASK_ABOVE`, stops with exit 1 and `unconfirmed`. ask the user before adding `--yes`; it approves the size, never a choice of dataset. do not raise `FETCHLOOM_ASK_ABOVE` to avoid asking.
 - a server on this machine or its local network that only data.toml, data.lock or a `get -i` list names is refused with `network.refused`, exit 20, naming `allowed_origins`. do not set `FETCHLOOM_ALLOWED_ORIGINS` or that setting yourself; ask the user whether they trust that server.
 - a private S3 bucket is read with the user's AWS keys only when the `s3_buckets` setting lists it; otherwise it exits 40 with `auth.required`, naming the setting. do not set `FETCHLOOM_S3_BUCKETS` or that setting yourself; ask the user whether they trust that bucket with their keys. an AWS profile that signs in through a role or IAM identity center also exits 40, with the command that exports its keys in `help`.
+- mirror-only mode, the `mirrors_only` setting, refuses every request but to the mirrors, with `network.refused`, exit 20, naming the setting. never turn it off, or unset `FETCHLOOM_MIRRORS_ONLY`, yourself: it is the user's or their admin's rule. tell the user which files no mirror holds, from `errors[0].details`.
 - never put a token in data.toml, code or a command you show. fetchloom reads keys the source's own tools saved; if none exists, ask the user to run `fetchloom auth login <source>` in their terminal.
 - `get` checks every target in an output folder before removing earlier versions; a later conflict leaves earlier files in place.
 - `get -o` leaves a file already at the path as it is: holding the same bytes it exits 0, holding others it exits 50 with `local.not_empty`. `--force` replaces it; use it only with the user's agreement.
@@ -63,6 +70,7 @@ fetchloom puts the exact files a project needs into `data/`, pinned by SHA-256 i
 | 30 | `integrity.mismatch` | the bytes, size, archive tree or stated hash differ from the expected pin. check any supplied `--sha256` and the source; this does not prove upstream data changed. `cache verify` means cached bytes differ, possibly through a shared hardlink. preserve edits and ask before `sync --force` restores the pins |
 | 40 | `auth.required` | ask the user to sign in in their own terminal with the command in `help`, or to accept terms at the page in `help` |
 | 50 | `local.*`, `project.*` | a local I/O or resource failure, file conflict, or broken data.toml; report the cause. `project.changed` means data.toml or data.lock changed while an add downloaded, so it wrote neither: check the change, then run the add again. an unfinished git merge conflict in data.toml or data.lock is for `fetchloom lock`, as `fix` says; it never picks a side, and neither may you: `--ours` and `--theirs` only with the user's choice |
+| 60 | `build.needed` | a recipe changed, or was never built, since data.lock pinned it; `details` say what moved. building runs the project's code, so `fix` is null: show the user `fetchloom build --dry-run --json` and build only with their agreement |
 | 130 | `interrupted` | the run was stopped; completed placements stay, unfinished copies are discarded; run it again |
 
 `cache gc` failures retain successful counts and `result.not_removed`; `cache verify` uses `result.unreadable`. these entries contain `path`, `kind`, `os_code` and `message`. use the original cause before suggesting permission changes. unreadable cache change marks stop sync and get: repair storage or access, verify and retry; never delete the marks to bypass the refusal.
@@ -75,6 +83,7 @@ a reporting failure does not roll back command effects. JSON encoding failures a
 
 ```python
 import fetchloom
-path = fetchloom.path("iris")  # syncs if needed and returns the folder
+path = fetchloom.path("iris")  # syncs iris alone if needed and returns its folder
+fetchloom.sync(names=["iris"])  # syncs iris alone and returns the project folder
 iris = fetchloom.get("https://example.org/iris.csv", "iris.csv")  # one file, no project
 ```

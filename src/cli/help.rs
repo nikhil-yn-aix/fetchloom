@@ -76,6 +76,10 @@ const ENVIRONMENT: &str = "fetchloom environment
                        http://lab.local:8080, separated by commas
   FETCHLOOM_S3_BUCKETS private S3 buckets your AWS keys may sign for, as
                        s3://lab-data, separated by commas
+  FETCHLOOM_MIRRORS    folders or web addresses to copy files from before
+                       their sources, separated by commas
+  FETCHLOOM_MIRRORS_ONLY
+                       true asks the mirrors alone, never a source
   FETCHLOOM_LOG        a log filter such as fetchloom=debug, as -vv uses
   FETCHLOOM_TRACE      a file to write a timeline of the run to, for profiling
   FETCHLOOM_COLORS     other colors, as done=blue:accent=#d787ff
@@ -109,6 +113,8 @@ const EXIT_CODES: &str = "fetchloom exit codes
    30  integrity.mismatch: the bytes are not the ones data.lock pins
    40  auth.required: sign in, or accept the source's terms
    50  local.*, project.*: disk, permissions, a broken or changed project file
+   60  build.needed: a recipe changed or is not built; it runs your code, so
+       build it yourself
   130  interrupted
 
 with --json, errors[0].kind names the exact cause and errors[0].fix, when
