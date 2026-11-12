@@ -1,5 +1,6 @@
 //! file and folder names that windows and linux can both store.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use icu_normalizer::properties::CanonicalCombiningClassMapBorrowed;
@@ -244,6 +245,33 @@ pub(crate) fn closest<'a>(
         .map(|(_, candidate)| candidate)
 }
 
+/// the candidate closest to `word` when it is close enough to be a likely typo and no other is
+/// as close. a candidate equal to `word` means `word` is no typo, so none is.
+pub(crate) fn sole_closest<'a>(
+    word: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let limit = (word.chars().count() / 3).max(1);
+    let mut best: Option<(usize, &str)> = None;
+    let mut tied = false;
+    for candidate in candidates {
+        let edits = distance(word, candidate);
+        if edits == 0 {
+            return None;
+        }
+        match best {
+            _ if edits > limit => {}
+            Some((nearest, _)) if edits > nearest => {}
+            Some((nearest, _)) if edits == nearest => tied = true,
+            _ => {
+                best = Some((edits, candidate));
+                tied = false;
+            }
+        }
+    }
+    best.filter(|_| !tied).map(|(_, candidate)| candidate)
+}
+
 /// the `most` candidates nearest to `word`, nearest first, however far that is.
 pub(crate) fn nearest<'a>(
     word: &str,
@@ -414,7 +442,7 @@ pub(crate) fn unstorable(path: &str) -> Option<String> {
             part.len()
         };
         if length > 255 {
-            return Some(format!("\"{}…\" is longer than disks allow", shorten(part)));
+            return Some(too_long(path, part));
         }
         if cfg!(windows) {
             if let Some(c) = part
@@ -438,6 +466,32 @@ pub(crate) fn unstorable(path: &str) -> Option<String> {
     None
 }
 
+/// why `path` cannot be stored when its name `part` is longer than disks allow. messages show
+/// the path beside this reason, so the path's own name is not shown again, and a folder's is
+/// shown short.
+fn too_long(path: &str, part: &str) -> String {
+    if path.rsplit('/').next() == Some(part) {
+        "its name is longer than disks allow".to_owned()
+    } else {
+        format!(
+            "its folder \"{}\" has a name longer than disks allow",
+            abridged(part)
+        )
+    }
+}
+
+/// `text` as a message shows a name or a path: whole up to 100 characters, else its first 60
+/// and its last 30 around `…`, so a name near the most a disk allows does not fill the screen.
+pub(crate) fn abridged(text: &str) -> Cow<'_, str> {
+    let count = text.chars().count();
+    if count <= 100 {
+        return Cow::Borrowed(text);
+    }
+    let head: String = text.chars().take(60).collect();
+    let tail: String = text.chars().skip(count - 30).collect();
+    Cow::Owned(format!("{head}…{tail}"))
+}
+
 /// why some disk fetchloom supports cannot store `path`, whatever this machine is: a name longer
 /// than 255 bytes, which ext4 refuses, or one windows refuses, with a character it does not
 /// allow, a dot or a space at its end, or a name it keeps for devices. a recipe's result is
@@ -445,7 +499,7 @@ pub(crate) fn unstorable(path: &str) -> Option<String> {
 pub(crate) fn unportable(path: &str) -> Option<String> {
     for part in path.split('/') {
         if part.len() > 255 {
-            return Some(format!("\"{}…\" is longer than disks allow", shorten(part)));
+            return Some(too_long(path, part));
         }
         if let Some(c) = part
             .chars()

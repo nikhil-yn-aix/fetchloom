@@ -30,6 +30,8 @@ pub(super) struct Report {
     project: PathBuf,
     /// each file left out, by its path in the project.
     dropped: Vec<Left>,
+    /// each members table drop wrote for an archive a glob key's table covered, as a copy of it.
+    copied: Vec<Copied>,
     lock_changed: bool,
     placement: Option<Placement>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -47,6 +49,23 @@ struct Left {
     dataset: String,
     archive: Option<String>,
     pattern: String,
+}
+
+/// a members table drop wrote for `archive` of `dataset` as a copy of the one under the glob key
+/// `from`, which covered it: a table under the archive's own path wins over a glob, so the
+/// archive keeps what the glob chose.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct Copied {
+    dataset: String,
+    archive: String,
+    from: String,
+}
+
+/// the glob key whose table an archive's own table starts as a copy of, and the select patterns
+/// of it that match no file of the archive, which the copy leaves out.
+struct FromGlob {
+    key: String,
+    unmatched: Vec<String>,
 }
 
 /// the planned files one path names: the file at it, or every file under a folder.
@@ -71,6 +90,8 @@ struct Edit<'a> {
     leaving: BTreeSet<&'a str>,
     /// patterns for the members table of each archive, by its path in data.lock.
     members: BTreeMap<&'a str, BTreeSet<String>>,
+    /// the glob key's table each archive in `members` without a table of its own starts from.
+    copied: BTreeMap<&'a str, FromGlob>,
     /// the files left out, as `--json` lists them.
     left: Vec<Left>,
 }
@@ -149,6 +170,7 @@ pub(super) async fn run(context: &Context, args: Drop) -> Result<Report, Error> 
     let lock_changed = edits.values().any(|edit| !edit.leaving.is_empty());
     let mut dropped: Vec<Left> = edits.values().flat_map(|edit| edit.left.clone()).collect();
     dropped.sort_by(|a, b| a.path.cmp(&b.path));
+    let copied = copies(&edits);
     let scope = Scope::Only(edits.keys().map(|name| (*name).to_owned()).collect());
     pace.look()?;
     let survey = Survey::read(&project, &new_manifest.data_dir, context.threads);
@@ -166,6 +188,7 @@ pub(super) async fn run(context: &Context, args: Drop) -> Result<Report, Error> 
     let report = |placement, changes| Report {
         project: project.root.clone(),
         dropped: dropped.clone(),
+        copied: copied.clone(),
         lock_changed,
         placement: Some(placement),
         dry_run,
@@ -176,7 +199,7 @@ pub(super) async fn run(context: &Context, args: Drop) -> Result<Report, Error> 
         pace.look()?;
         context.stop.finish();
         drop(progress);
-        tell(&context.output, &edits, "Would exclude");
+        tell(&context.output, &edits, true);
         place::tell_preview(&context.output, &new_manifest, &scope, &preview);
         dry_run_done(&context.output, None);
         return Ok(report(preview.placement, Some(preview.changes)));
@@ -191,7 +214,7 @@ pub(super) async fn run(context: &Context, args: Drop) -> Result<Report, Error> 
         &updated,
         lock_changed.then_some(&new_lock),
     )?;
-    tell(&context.output, &edits, "Excluded");
+    tell(&context.output, &edits, false);
     let placement = placing.remove_only(&context.output).map_err(|error| {
         let written = if lock_changed {
             "data.toml and data.lock were"
@@ -202,6 +225,20 @@ pub(super) async fn run(context: &Context, args: Drop) -> Result<Report, Error> 
     })?;
     tell_next(context, &project, &new_manifest, &edits, lock_changed);
     Ok(report(placement, None))
+}
+
+/// the members tables `edits` copy from a glob key's, as `--json` lists them.
+fn copies(edits: &BTreeMap<&str, Edit>) -> Vec<Copied> {
+    edits
+        .iter()
+        .flat_map(|(dataset, edit)| {
+            edit.copied.iter().map(|(archive, from)| Copied {
+                dataset: (*dataset).to_owned(),
+                archive: (*archive).to_owned(),
+                from: from.key.clone(),
+            })
+        })
+        .collect()
 }
 
 /// a stop asked while drop plans, which writes nothing, so the stop says that nothing changed.
@@ -609,7 +646,16 @@ fn exclude_help(
         None => last.to_owned(),
     };
     let table = match inside {
-        Some(_) => format!("members.\"{}\" of datasets.{dataset}", first.path),
+        Some(_) => {
+            // the table that covers the archive, since a table of its own would win over a glob
+            let key = manifest
+                .datasets
+                .get(dataset)
+                .and_then(|entry| entry.source())
+                .and_then(|source| source.members.of(dataset, &first.path).ok().flatten())
+                .map_or(first.path.as_str(), |(key, _)| key);
+            format!("members.\"{key}\" of datasets.{dataset}")
+        }
         None => format!("datasets.{dataset}"),
     };
     format!(
@@ -634,8 +680,8 @@ fn left_out(manifest: &Manifest, lock: &Lock, cache: &Cache, path: &str) -> Opti
             Pinned::Archive(archive) => Some(archive),
             Pinned::File(_) => None,
         }) {
-            let (Some(filter), Some(members)) = (
-                source.members.get(&archive.file.path),
+            let (Some((key, filter)), Some(members)) = (
+                source.members.of(name, &archive.file.path).ok().flatten(),
                 archive.recorded(cache),
             ) else {
                 continue;
@@ -645,7 +691,7 @@ fn left_out(manifest: &Manifest, lock: &Lock, cache: &Cache, path: &str) -> Opti
                 .zip(plan::unpacked_paths(archive.path(), alone, &members))
                 .find(|(_, placed)| name::fold(&format!("{folder}/{placed}")) == asked);
             if let Some((member, _)) = found.filter(|(member, _)| !filter.keeps(&member.path)) {
-                let table = format!("members.\"{}\" of datasets.{name}", archive.file.path);
+                let table = format!("members.\"{key}\" of datasets.{name}");
                 return Some(match filter.exclude.matching(&member.path) {
                     Some(glob) => format!("by exclude \"{}\" in {table}", glob.as_str()),
                     None => format!("since select in {table} does not keep it"),
@@ -758,8 +804,52 @@ fn edits<'a>(
     for (dataset, edit) in &mut edits {
         let locked = lock.get(dataset).ok_or_else(|| missing_pin(dataset))?;
         whole_archives(locked, edit, &archives);
+        if let Some(source) = manifest
+            .datasets
+            .get(*dataset)
+            .and_then(|entry| entry.source())
+        {
+            edit.copied = from_globs(source, locked, &edit.members, cache)?;
+        }
     }
     Ok(edits)
+}
+
+/// the glob key's table each archive in `members`, by its path in `locked`, starts its own table
+/// from, for one with no table of its own: a pattern added to the glob's table would reach every
+/// archive it covers.
+fn from_globs<'a>(
+    source: &manifest::Source,
+    locked: &Locked,
+    members: &BTreeMap<&'a str, BTreeSet<String>>,
+    cache: &Cache,
+) -> Result<BTreeMap<&'a str, FromGlob>, Error> {
+    let mut copied = BTreeMap::new();
+    for archive in members.keys() {
+        let Some((key, filter)) = source
+            .members
+            .of(&locked.name, archive)?
+            .filter(|(key, _)| key != archive)
+        else {
+            continue;
+        };
+        let holds = locked
+            .files
+            .iter()
+            .find(|file| file.path == *archive)
+            .and_then(|file| archives::archive(&locked.files, file).recorded(cache))
+            .unwrap_or_default();
+        let unmatched = filter
+            .select
+            .globs()
+            .iter()
+            .filter(|glob| !holds.iter().any(|member| glob.matches(&member.path)))
+            .map(|glob| glob.as_str().to_owned())
+            .collect();
+        let key = key.to_owned();
+        copied.insert(*archive, FromGlob { key, unmatched });
+    }
+    Ok(copied)
 }
 
 /// the error for a planned file whose dataset data.lock does not pin, which planning rules out.
@@ -787,17 +877,20 @@ fn unpacked(
         )
         .help("run `fetchloom sync`, then drop again")
     })?;
-    let filter = manifest
+    let filter = match manifest
         .datasets
         .get(&locked.name)
         .and_then(|entry| entry.source())
-        .and_then(|source| source.members.get(&file.path));
+    {
+        Some(source) => source.members.of(&locked.name, &file.path)?,
+        None => None,
+    };
     let folder = plan::folder(manifest, &locked.name);
     let alone = archives::pinned(&locked.files).len() == 1;
     Ok(members
         .iter()
         .zip(plan::unpacked_paths(archive.path(), alone, &members))
-        .filter(|(member, _)| filter.is_none_or(|filter| filter.keeps(&member.path)))
+        .filter(|(member, _)| filter.is_none_or(|(_, filter)| filter.keeps(&member.path)))
         .map(|(member, path)| (format!("{folder}/{path}"), member.path.clone()))
         .collect())
 }
@@ -1033,17 +1126,35 @@ fn written(
     for (dataset, edit) in edits {
         pace.look()?;
         for (archive, patterns) in &edit.members {
+            if let Some(from) = edit.copied.get(archive) {
+                updated = manifest::with_members_copied(
+                    &updated,
+                    dataset,
+                    &from.key,
+                    archive,
+                    &from.unmatched,
+                )?;
+            }
             let patterns: Vec<String> = patterns.iter().cloned().collect();
             updated = manifest::with_exclusions(&updated, dataset, Some(archive), &patterns)?;
         }
-        let tables = manifest
+        // a table that matches no archive left would be refused, as a whole archive's own is
+        if let Some(source) = manifest
             .datasets
             .get(*dataset)
             .and_then(|entry| entry.source())
-            .map(|source| &source.members);
-        for archive in &edit.leaving {
-            if tables.is_some_and(|tables| tables.contains_key(*archive)) {
-                updated = manifest::without_members(&updated, dataset, archive)?;
+            && let Some(locked) = lock.get(dataset)
+            && !edit.leaving.is_empty()
+        {
+            let kept: Vec<&str> = locked
+                .files
+                .iter()
+                .filter(|file| file.unpacks_to.is_some())
+                .map(|file| file.path.as_str())
+                .filter(|path| !edit.leaving.contains(path))
+                .collect();
+            for (key, _) in source.members.unmatched(&kept) {
+                updated = manifest::without_members(&updated, dataset, key)?;
             }
         }
         if !edit.exclude.is_empty() {
@@ -1078,7 +1189,8 @@ fn written(
 }
 
 /// a line for each dataset and archive drop leaves files out of, with `-v` naming each file.
-fn tell(output: &crate::output::Output, edits: &BTreeMap<&str, Edit>, verb: &str) {
+fn tell(output: &crate::output::Output, edits: &BTreeMap<&str, Edit>, dry_run: bool) {
+    let verb = if dry_run { "Would exclude" } else { "Excluded" };
     for (dataset, edit) in edits {
         let mut groups: BTreeMap<Option<&str>, Vec<&Left>> = BTreeMap::new();
         for left in &edit.left {
@@ -1102,6 +1214,16 @@ fn tell(output: &crate::output::Output, edits: &BTreeMap<&str, Edit>, verb: &str
             );
             for left in left {
                 output.detail(&left.path);
+            }
+            if let Some(from) = archive
+                .and_then(|archive| edit.copied.get(archive))
+                .map(|from| &from.key)
+            {
+                output.hint(&if dry_run {
+                    format!("{of} would have its own members table, copied from members.\"{from}\", so later changes to that table would not reach it")
+                } else {
+                    format!("{of} now has its own members table, copied from members.\"{from}\", so later changes to that table do not reach it")
+                });
             }
         }
     }

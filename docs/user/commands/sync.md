@@ -51,6 +51,8 @@ error: iris/iris.csv is not the file data.lock records
 
 a [folder mirror](../mirrors.md) that holds the pinned bytes gives them back; follow the upgrade only when you intend to change the input, since it pins what the source serves now. with `--json` the error's `fix` is null. [recovery](../concepts.md#recovery) covers expired download URLs and interrupted transfers.
 
+a failed sync reports the step it stopped in, not every problem. archives are fetched and unpacked before other files, so a missing archive stops the run before any other file is asked for, and those datasets go unchecked. files that did download and match their pins wait in the cache, since nothing is placed while a file failed. to place the datasets you need now, [name them](#named-datasets), as `fetchloom sync tips`.
+
 ## named datasets
 
 `fetchloom sync small` works on small alone. it resolves small when its entry in data.toml changed, downloads and places small's files, and removes the files fetchloom placed for small that small no longer pins. every other dataset keeps its entry in data.lock and its files as they are, even one data.toml changed, dropped or added: nothing of theirs is resolved, downloaded, placed, replaced or removed. stderr in a fresh clone of a project with datasets small and large, from a real run:
@@ -64,7 +66,7 @@ a [folder mirror](../mirrors.md) that holds the pinned bytes gives them back; fo
 `--force small` replaces edits in small's files only, and the warning about a file a named sync keeps names that command with the dataset of that file alone, so following it replaces nothing in the other datasets. a build places what it made the same way, so its warning about an edit it keeps names only that file's dataset, as `fetchloom sync --force clean`. `--verify small` hashes small's files only, `--locked small` checks only small's entry in data.lock, so a job needing small passes while another entry is stale, and `--dry-run` shows what the named sync would do. a name data.toml does not have fails before any request, with exit 2 and the closest name:
 
 ```text
-error: data.toml has no dataset called smal
+error: data.toml has no dataset called "smal"
   help: did you mean `fetchloom sync small`?
 ```
 
@@ -145,7 +147,7 @@ on windows, a folder's listing can keep a hardlink's old size and time after ano
 
 an entry in a locked file's way, such as a link at its path or a file where its folder belongs, stays without `--force`, with kept reason `blocked` and the entry's path as `blocked_by`. with `--force`, sync removes it, a link itself and never what it points to, and places the files; a folder that holds anything stays even then. a file fetchloom placed that no dataset needs now is in nobody's way: sync removes it first, as it removes any such file, so when a pinned file becomes a folder of files, or a folder becomes one file, one sync places the new files. an old file you changed stays, and still keeps the new files out as blocked.
 
-sync compares sizes and times, and hashes only files those cannot vouch for, so with nothing to do it says `Ok all pinned files are in place by size and time, nothing to do`. `--verify` hashes every placed file too: one whose bytes changed though its size and time did not is put back without `--force`, while an edit that shows in its size or time keeps the rule above.
+sync compares sizes and times, and hashes only files those cannot vouch for, so with nothing to do it says `Ok all pinned files are in place by size and time, nothing to do`. `--verify` hashes every placed file too: one whose bytes changed though its size and time did not is put back without `--force`, while an edit that shows in its size or time keeps the rule above. at a terminal, a `Checking` bar shows the bytes hashed so far.
 
 if cache registration fails, sync still succeeds with a warning that gc may not keep the project's files. check cache permissions and run sync again.
 

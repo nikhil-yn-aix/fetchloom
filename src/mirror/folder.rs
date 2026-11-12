@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use super::{LARGEST_TREE, MARKER, MARKER_LINE, Wanted, below};
 use crate::cache::{Cache, Copied, Stored, read_unfollowed};
-use crate::digest::{Hasher, Sha256};
+use crate::digest::{Block, Hasher, Sha256};
 use crate::place::Placer;
 use crate::stop::Stop;
 use crate::threads::Threads;
@@ -296,9 +296,6 @@ const TMP: &str = "tmp";
 /// push that was killed leaves one.
 const STALE: Duration = Duration::from_hours(24);
 
-/// how much a push reads before it looks for a stop again.
-const BLOCK: usize = 1 << 20;
-
 /// a file a push writes into a mirror: a pinned file under [`OBJECTS`], or under [`TREES`] the
 /// list of what an archive unpacks to, each named by the SHA-256 its bytes must have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -421,20 +418,24 @@ pub(crate) fn look(root: &Path) -> Result<State, Refused> {
         Ok(()) => return Ok(State::Mirror),
         Err(Missing::Unreadable(err)) => return Err(Refused::Failed(err)),
         Err(Missing::Folder) => {
-            return match fs::metadata(root) {
-                Ok(_) => Err(Refused::NotAFolder),
+            #[cfg(test)]
+            tests::between_looks(root);
+            match fs::metadata(root) {
+                // a push starting this mirror at the same time made the folder since
+                Ok(found) if found.is_dir() => {}
+                Ok(_) => return Err(Refused::NotAFolder),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     let parent = std::path::absolute(root)
                         .ok()
                         .and_then(|root| root.parent().map(Path::to_path_buf));
-                    if parent.is_some_and(|parent| parent.is_dir()) {
+                    return if parent.is_some_and(|parent| parent.is_dir()) {
                         Ok(State::New)
                     } else {
                         Err(Refused::NoParent)
-                    }
+                    };
                 }
-                Err(err) => Err(Refused::Failed(err)),
-            };
+                Err(err) => return Err(Refused::Failed(err)),
+            }
         }
         Err(Missing::Marker) => {}
     }
@@ -751,6 +752,8 @@ impl Target {
         batch: Option<&Batch>,
     ) -> Result<Written<'_>, Fault> {
         let mut temp = self.temporary().map_err(Fault::Mirror)?;
+        #[cfg(debug_assertions)]
+        held(&self.stop);
         let file = temp.file().map_err(Fault::Mirror)?;
         let most = item.size.saturating_add(1);
         if copy_hashed(source, file, most, &self.stop)? != (item.size, item.digest) {
@@ -1021,6 +1024,19 @@ fn identity(file: &File) -> io::Result<Identity> {
     }
 }
 
+/// holds a copy whose part is in `tmp/` until a stop is asked or the file
+/// `FETCHLOOM_TEST_HOLD_PUSH` names appears, so a CLI test can stop a push in the middle of a copy
+/// on any disk, even one that clones files at once. release builds never read it.
+#[cfg(debug_assertions)]
+fn held(stop: &Stop) {
+    let Some(release) = std::env::var_os("FETCHLOOM_TEST_HOLD_PUSH").map(PathBuf::from) else {
+        return;
+    };
+    while !stop.is_asked() && !release.exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// copies at most `most` bytes of `source` into `file`, hashing them, and says how many there
 /// were and their SHA-256. a stop is looked for between blocks.
 fn copy_hashed(
@@ -1073,7 +1089,8 @@ fn hashed(
     stop: &Stop,
     mut each: impl FnMut(&[u8]) -> bool,
 ) -> io::Result<(u64, Sha256)> {
-    let mut block = vec![0; usize::try_from(most).map_or(BLOCK, |most| most.clamp(1, BLOCK))];
+    let mut block = Block::sized(most);
+    let block = block.get();
     let mut hasher = Hasher::default();
     let mut read = 0_u64;
     while read < most {
@@ -1139,6 +1156,16 @@ pub(crate) mod tests {
         /// which of a push's flushes fails, as a disk whose write-back failed makes it fail.
         #[cfg(target_os = "linux")]
         static FAILING: Cell<Option<Failing>> = const { Cell::new(None) };
+        /// what another push does to a mirror's folder between a look that found none and the
+        /// next, once.
+        static BETWEEN_LOOKS: Cell<Option<fn(&Path)>> = const { Cell::new(None) };
+    }
+
+    /// runs what a test has another push do between two looks at `root`.
+    pub(super) fn between_looks(root: &Path) {
+        if let Some(other) = BETWEEN_LOOKS.take() {
+            other(root);
+        }
     }
 
     /// what a test makes happen between a push writing its files and naming them.
@@ -1421,6 +1448,25 @@ pub(crate) mod tests {
             look(&folder.path().join("file")),
             Err(Refused::NotAFolder)
         ));
+    }
+
+    /// two pushes start one new mirror at once: one finds no folder, and the other makes it, or
+    /// the whole mirror, before the first looks again. the first takes it as new or as the
+    /// other's mirror, and the other, or a later push, finds one mirror with its marker.
+    #[test]
+    fn a_folder_another_push_makes_between_two_looks_is_taken() {
+        let folder_only: fn(&Path) = |root| fs::create_dir(root).unwrap();
+        let whole_mirror: fn(&Path) = |root| drop(Target::open(root, Arc::default()).unwrap());
+        for (other, starts) in [(folder_only, true), (whole_mirror, false)] {
+            let folder = tempfile::tempdir().unwrap();
+            let root = folder.path().join("mirror");
+            BETWEEN_LOOKS.set(Some(other));
+            let (_, started) = Target::open(&root, Arc::default()).unwrap();
+            assert_eq!(started, starts);
+            assert!(probe(&root).is_ok());
+            let (_, started) = Target::open(&root, Arc::default()).unwrap();
+            assert!(!started);
+        }
     }
 
     /// a file takes its name only checked, as a read-only file, and nothing is left behind.

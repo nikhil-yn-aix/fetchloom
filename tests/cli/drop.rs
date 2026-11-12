@@ -187,6 +187,138 @@ fn drop_excludes_a_member_of_its_own_archive_only() -> Result {
     Ok(())
 }
 
+/// data.toml for [`set`] with one members table under the glob key `*.zip`, which keeps the
+/// images of both zips.
+const GLOBBED: &str = "[datasets.set]\nref = \"local\"\n\n[datasets.set.members.\"*.zip\"]\nselect = [\"images/*\"]\n";
+
+/// [`set`] synced with [`GLOBBED`] as its data.toml.
+fn globbed(sandbox: &Sandbox) -> Result<PathBuf> {
+    let folder = set(sandbox)?;
+    fs::write(sandbox.work().join("data.toml"), GLOBBED)?;
+    ok(&sandbox.run(&["sync"])?)?;
+    assert!(!folder.join("train/labels.csv").exists());
+    Ok(folder)
+}
+
+/// a file a glob key's table leaves out already is told by that key, as for any table.
+#[test]
+fn a_file_a_glob_table_leaves_out_is_named_by_its_key() -> Result {
+    let sandbox = Sandbox::new()?;
+    globbed(&sandbox)?;
+    let output = sandbox.run(&["--json", "drop", "data/set/test/labels.csv"])?;
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        json(&output)?["errors"][0]["message"],
+        "data/set/test/labels.csv is left out already, since select in members.\"*.zip\" of datasets.set does not keep it"
+    );
+    Ok(())
+}
+
+/// a file of an archive a glob key's table covers is left out in a table of the archive's own,
+/// copied from the glob's, since an archive's own table wins over a glob: the archive keeps what
+/// the glob chose, and the pattern never reaches the other archives the glob covers.
+#[test]
+fn drop_under_a_glob_table_writes_the_archives_own_table_from_it() -> Result {
+    let sandbox = Sandbox::new()?;
+    let folder = globbed(&sandbox)?;
+    let preview = sandbox.run(&["--json", "drop", "-n", "data/set/train/images/x.png"])?;
+    ok(&preview)?;
+    assert_eq!(
+        json(&preview)?["result"]["copied"],
+        json!([{"dataset": "set", "archive": "train.zip", "from": "*.zip"}])
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.work().join("data.toml"))?,
+        GLOBBED
+    );
+    let output = sandbox.run(&["drop", "data/set/train/images/x.png"])?;
+    ok(&output)?;
+    assert!(
+        text(&output.stderr)?.contains(
+            "  hint: train.zip now has its own members table, copied from members.\"*.zip\", so later changes to that table do not reach it\n"
+        ),
+        "{}",
+        text(&output.stderr)?
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.work().join("data.toml"))?,
+        format!(
+            "{GLOBBED}\n[datasets.set.members.\"train.zip\"]\nselect = [\"images/*\"]\nexclude = [\"images/x.png\"]\n"
+        )
+    );
+    assert!(!folder.join("train/images/x.png").exists());
+    assert!(
+        !folder.join("train/labels.csv").exists(),
+        "the select stays"
+    );
+    assert_eq!(fs::read(folder.join("test/images/x.png"))?, b"test");
+    let synced = sandbox.run(&["--json", "sync", "--locked"])?;
+    ok(&synced)?;
+    let placement = &json(&synced)?["result"]["placement"];
+    assert_eq!(
+        (&placement["placed"], &placement["removed"]),
+        (&json!(0), &json!(0))
+    );
+    Ok(())
+}
+
+/// leaving out every file of an archive leaves out the archive, and a glob key's table goes once
+/// it matches no archive left, as an archive's own table goes with it.
+#[test]
+fn a_glob_table_goes_with_the_last_archive_it_matches() -> Result {
+    let sandbox = Sandbox::new()?;
+    let folder = globbed(&sandbox)?;
+    let manifest = sandbox.work().join("data.toml");
+    ok(&sandbox.run(&["drop", "data/set/test"])?)?;
+    assert_eq!(
+        fs::read_to_string(&manifest)?,
+        "[datasets.set]\nref = \"local\"\nexclude = [\"test.zip\"]\n\n[datasets.set.members.\"*.zip\"]\nselect = [\"images/*\"]\n",
+        "train.zip still takes the table"
+    );
+    ok(&sandbox.run(&["drop", "data/set/train"])?)?;
+    assert_eq!(
+        fs::read_to_string(&manifest)?,
+        "[datasets.set]\nref = \"local\"\nexclude = [\n  \"test.zip\",\n  \"train.zip\",\n]\n"
+    );
+    assert!(!folder.join("train").exists());
+    ok(&sandbox.run(&["sync", "--locked"])?)?;
+    Ok(())
+}
+
+/// a glob key's select pattern that matches no file of the archive drop copies its table for
+/// stays out of the copy: it keeps nothing there, and the archive's own table, held to today's
+/// rule, would refuse it.
+#[test]
+fn drop_copies_only_the_select_patterns_its_archive_matches() -> Result {
+    let sandbox = Sandbox::new()?;
+    let folder = sandbox.folder("uneven")?;
+    fs::write(
+        folder.join("a.zip"),
+        zipped(&[("x.png", b"x"), ("notes.md", b"n")])?,
+    )?;
+    fs::write(
+        folder.join("b.zip"),
+        zipped(&[("y.png", b"y"), ("z.png", b"z")])?,
+    )?;
+    ok(&sandbox.run(&["add", "../uneven"])?)?;
+    let manifest = sandbox.work().join("data.toml");
+    let glob = "[datasets.uneven]\nref = \"local\"\n\n[datasets.uneven.members.\"*.zip\"]\nselect = [\"*.png\", \"*.md\"]\n";
+    fs::write(&manifest, glob)?;
+    ok(&sandbox.run(&["sync"])?)?;
+    ok(&sandbox.run(&["drop", "data/uneven/b/y.png"])?)?;
+    assert_eq!(
+        fs::read_to_string(&manifest)?,
+        format!(
+            "{glob}\n[datasets.uneven.members.\"b.zip\"]\nselect = [\"*.png\"]\nexclude = [\"y.png\"]\n"
+        )
+    );
+    let data = sandbox.work().join("data/uneven");
+    assert!(!data.join("b/y.png").exists());
+    assert_eq!(fs::read(data.join("b/z.png"))?, b"z");
+    ok(&sandbox.run(&["sync", "--locked"])?)?;
+    Ok(())
+}
+
 /// a file the source lists leaves data.lock too, rewritten as relocking would pin it, so a
 /// locked sync takes it. an import could not be listed again, so a stale pin would fail here.
 #[test]

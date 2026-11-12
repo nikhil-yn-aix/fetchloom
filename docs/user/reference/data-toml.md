@@ -60,7 +60,7 @@ warning: iris was taken, so this one is iris-2
 
 to rename a dataset, change its table's name in data.toml, as `[datasets.iris]` to `[datasets.flowers]`, the name in each of its [members tables](#files-inside-archives), as `[datasets.iris.members."x.zip"]` to `[datasets.flowers.members."x.zip"]`, and the `from` and `{iris}` words of any recipe that reads it. members tables left under the old name are refused with `project.invalid`, as `datasets.iris in data.toml has members tables but no ref`, and when another dataset's link ends in their archive's file, the help names it as the new table to move them to. the next `fetchloom sync` or `fetchloom lock` moves its pin in data.lock to the new name without asking the source, as long as the table asks for the same `ref`, `select`, `exclude` and `extract` as before, and says so, as in `Renamed iris to flowers in data.lock · its pin stays`; sync then places the files in the new name's folder. a rename together with one of those edits, or a new name that two old names, or two new names that one old name, would answer equally, resolves the new name again, which may pin newer data, as a new dataset does. `sync flowers` or `path flowers` copies the pin to the new name and keeps the old entry, since a run of named datasets changes no other entry, until a sync or lock of every dataset removes it. a recipe renamed with the rest of its table as it was keeps its pinned result the same way, since its key never held its name; a recipe that reads a renamed dataset has a new `from` and `run`, so it needs `fetchloom build`.
 
-an explicitly supplied `--as` name that is taken is refused. a name that breaks the rules above is refused with the rule it breaks, such as its length or the characters it holds, and a suggestion made from it: lowercase, with accents dropped from letters (`ïris` gives `iris`), other characters turned into `-`, at most 40 characters, and `-data` after a name windows keeps for a device, such as `con`. generated names are made the same way, so a file `con.csv` gives `con-data`.
+an explicitly supplied `--as` name that is taken is refused. a name that breaks the rules above is refused with the rule it breaks, such as its length or the characters it holds, and a suggestion made from it: lowercase, with accents dropped from letters (`ïris` gives `iris`), other characters turned into `-`, at most 40 characters, and `-data` after a name windows keeps for a device, such as `con`, whose help asks for another name, such as `--as con-data`. generated names are made the same way, so a file `con.csv` gives `con-data`.
 
 ## destination paths
 
@@ -173,7 +173,7 @@ patterns select the files a source lists, before download and before a server-su
 
 ## files inside archives
 
-`select` and `exclude` choose among the files a source lists, so an archive is one file to them. a `members` table chooses among the files inside one archive, named by the archive's path as data.lock gives it:
+`select` and `exclude` choose among the files a source lists, so an archive is one file to them. a `members` table chooses among the files inside one archive, named by the archive's path as data.lock gives it, or inside each archive a [glob key](#one-table-for-many-shards) matches:
 
 ```toml
 [datasets.pets]
@@ -186,18 +186,40 @@ exclude = [
 ]
 ```
 
-`select` and `exclude` in a members table take the [patterns](#patterns) above and match each file by its path inside the archive, its top folder included, before placing strips that folder. `pets-v1/images/dog_010_corrupt.png` above lands at `data/pets/images/dog_010_corrupt.png`, since a dataset that is one archive loses the folder all its files share. a file a table leaves out is not placed, and every other file lands where it would without the table. a table names one archive, so in a dataset of `train.zip` and `test.zip` that both hold `images/x.png`, a table under `"train.zip"` leaves `test.zip`'s copy in place. without such a table the two copies would land on one path, so the run stops before placing anything, naming the path and both archives, as in `two files would land on data/fold/train/0000.txt: one from fold-000000.zip and one from fold-000001.zip`. leave one copy out, keep the archives packed with `extract = false`, or give each archive a dataset of its own. [`fetchloom drop`](../commands/drop.md) writes these lines for you from the paths in the data folder.
+`select` and `exclude` in a members table take the [patterns](#patterns) above and match each file by its path inside the archive, its top folder included, before placing strips that folder. `pets-v1/images/dog_010_corrupt.png` above lands at `data/pets/images/dog_010_corrupt.png`, since a dataset that is one archive loses the folder all its files share. a file a table leaves out is not placed, and every other file lands where it would without the table. a table under an archive's path names that archive alone, so in a dataset of `train.zip` and `test.zip` that both hold `images/x.png`, a table under `"train.zip"` leaves `test.zip`'s copy in place. without such a table the two copies would land on one path, so the run stops before placing anything, naming the path and both archives, as in `two files would land on data/fold/train/0000.txt: one from fold-000000.zip and one from fold-000001.zip`. leave one copy out, keep the archives packed with `extract = false`, or give each archive a dataset of its own. [`fetchloom drop`](../commands/drop.md) writes these lines for you from the paths in the data folder.
 
 a members table changes which files land, not what data.lock pins, so editing one needs no network: sync removes the files it leaves out and places those it lets back in from the cache, and `sync --locked` accepts it. a [recipe](../recipes.md#what-fetchloom-keys) made from the dataset reads only the files kept, so the tables enter its key, and changing one means building it again. each of these is refused with `project.invalid`, exit 50, pointing at its line:
 
 | mistake | why |
 |---|---|
-| a table for an archive data.lock does not pin for the dataset | after an upgrade renames `pets.zip`, the table must follow it, or the files it left out would come back without a word |
+| a table for an archive data.lock does not pin for the dataset, or a glob key that matches none | after an upgrade renames `pets.zip`, the table must follow it, or the files it left out would come back without a word |
+| two glob keys that match one archive with no table of its own | the archive would have two tables, so the error names both keys and the archive; give it a table of its own, which wins over both |
 | a members table on a dataset with `extract = false` | its archives stay packed, so there are no files inside to choose |
-| a `select` pattern that matches no file inside its archive | the error shows a path inside the archive, or the pattern with the archive's top folder in front when that one matches |
-| patterns that leave an archive no file | to leave the whole archive out, `exclude` it in the dataset instead |
+| a `select` pattern that matches no file inside its archive, or for a glob key, inside any archive the key covers | the error shows a path inside the archive, or the pattern with the archive's top folder in front when that one matches |
+| patterns of an archive's own table that leave it no file | to leave the whole archive out, `exclude` it in the dataset instead; a glob key's table may leave a shard none |
 
 an `exclude` that matches nothing is fine: the upstream may have fixed the file. the archive is still unpacked whole into the cache, and [`fetchloom cache gc`](../commands/cache.md#gc) frees the files no project keeps.
+
+### one table for many shards
+
+a key with `*`, `?` or `[` is a [pattern](#patterns) too, matched against each archive's path as data.lock gives it, so one table chooses the same files in every shard of a [webdataset](../concepts.md#webdataset-shards), and in a shard that arrives later. with six shards of 40 samples each, served from this machine:
+
+```toml
+[datasets.shards]
+ref = "s3:http://127.0.0.1:19380/speech/shards/"
+
+[datasets.shards.members."shard-*.tar"]
+select = ["*.wav", "*.txt"]
+```
+
+sync placed only the 40 `.wav` and 40 `.txt` files of each shard, from `data/shards/shard-000000` to `shard-000005`. once `fetchloom lock --upgrade shards` pinned a seventh shard, sync placed its files the same way, as its stderr shows:
+
+```text
+     Placed data/shards · 80 files linked to the cache
+     Synced 1 dataset into data
+```
+
+shards may differ, so each `select` pattern of a glob key needs a file in one archive the key covers, not in each, and a shard the table leaves no file places none: with `.flac` files in one of six shards, `select = ["*.flac", "*.txt"]` placed the `.txt` files of all six and the `.flac` files of that one. a pattern that matches in no shard, as the typo `"*.flca"`, is refused once every shard the key covers is unpacked here: `the select pattern "*.flca" in members."shard-*.tar" of datasets.shards matches no file inside the 6 archives it covers`. a table under an archive's own path wins over any glob, so `[datasets.shards.members."shard-000003.tar"]` alone chooses for that shard. `*` stays inside one folder: `"shard-*.tar"` does not match `train/shard-000000.tar`, which `"train/shard-*.tar"` or `"**/shard-*.tar"` does.
 
 ## encoding and validation
 

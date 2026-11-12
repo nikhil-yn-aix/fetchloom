@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use super::Scope;
 use super::place::local;
 use crate::cache::{self, Cache};
-use crate::digest::Sha256;
+use crate::digest::{Block, Sha256};
 use crate::error::Error;
 use crate::output::Output;
 use crate::place::{self, Method};
@@ -336,7 +336,7 @@ impl Survey {
             match self.disk.get(path) {
                 None => missing.push(path),
                 Some(seen) if placed.look.modified >= written && *seen == placed.look => {
-                    racy.push((path, &placed.sha256));
+                    racy.push((path, placed));
                 }
                 Some(_) => {}
             }
@@ -354,7 +354,7 @@ impl Survey {
                 && placed.look.modified >= written
                 && look == placed.look
             {
-                racy.push((path, &placed.sha256));
+                racy.push((path, placed));
             }
         }
         if racy.is_empty() {
@@ -366,8 +366,9 @@ impl Survey {
             files = racy.len(),
             "hashing files placed too recently to trust their time"
         );
-        let unchanged = place::run_all(&racy, self.threads, |(path, sha256)| {
-            Sha256::of_file(&root.join(path)).is_ok_and(|digest| digest == **sha256)
+        let unchanged = place::run_all(&racy, self.threads, |(path, placed)| {
+            let block = Block::sized(placed.look.size.saturating_add(1));
+            Sha256::of_file(&root.join(path), block).is_ok_and(|digest| digest == placed.sha256)
         });
         for ((path, _), unchanged) in racy.into_iter().zip(unchanged) {
             if unchanged {
@@ -597,7 +598,8 @@ impl Survey {
         );
         let files = &self.state.files;
         let intact = place::run_all(&doubted, self.threads, |path| {
-            Sha256::of_file(&root.join(path)).map(|digest| digest == files[path].sha256)
+            let block = Block::sized(files[path].look.size.saturating_add(1));
+            Sha256::of_file(&root.join(path), block).map(|digest| digest == files[path].sha256)
         });
         let marks = cache.marks()?;
         for (path, intact) in doubted.into_iter().zip(intact) {
@@ -627,18 +629,13 @@ impl Survey {
         Ok(())
     }
 
-    /// as [`Survey::verify_shown`] does, with no bar.
-    pub(crate) fn verify(&mut self, root: &Path, scope: &Scope) -> Result<HashSet<String>, Error> {
-        self.verify_shown(root, scope, None)
-    }
-
     /// hashes every placed file of a dataset in `scope` that still looks as placed and that
     /// nothing here hashed or put in doubt already, so changed bytes that kept their size and
     /// time show too, as `--verify` asks. given `output`, a bar of the bytes moves as each block
     /// is read. a hardlink found changed is the cache's copy, so it joins `elsewhere`; any other
     /// file joins `damaged`. a file that cannot be read stops the check. returns the files it
     /// found changed, which a plain sync cannot see.
-    pub(crate) fn verify_shown(
+    pub(crate) fn verify(
         &mut self,
         root: &Path,
         scope: &Scope,
@@ -675,7 +672,8 @@ impl Survey {
         };
         let intact = place::run_all(&files, self.threads, |(path, placed)| {
             let file = fs::File::open(root.join(path.as_str()))?;
-            Sha256::of_reader_telling(file, &read).map(|digest| digest == placed.sha256)
+            let block = Block::sized(placed.look.size.saturating_add(1));
+            Sha256::of_reader_telling(file, block, &read).map(|digest| digest == placed.sha256)
         });
         drop(shown);
         let mut changed = Vec::new();
@@ -1265,7 +1263,7 @@ mod tests {
         survey.edited.insert("data/edited".to_owned());
 
         let named = Scope::Only(std::collections::BTreeSet::from(["set".to_owned()]));
-        survey.verify_shown(&project.root, &named, None).unwrap();
+        survey.verify(&project.root, &named, None).unwrap();
 
         let (shared, alone): (Vec<_>, Vec<_>) = ["data/copy", "data/link", "data/lone"]
             .into_iter()
@@ -1280,9 +1278,7 @@ mod tests {
             survey.state.files["data/intact"].look,
         );
         assert!(
-            survey
-                .verify_shown(&project.root, &Scope::All, None)
-                .is_err(),
+            survey.verify(&project.root, &Scope::All, None).is_err(),
             "an unreadable file stops it"
         );
     }

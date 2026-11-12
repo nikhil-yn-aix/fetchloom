@@ -7,7 +7,9 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use indicatif::{MultiProgress, ProgressBar, ProgressState, ProgressStyle};
+use indicatif::{
+    MultiProgress, ProgressBar, ProgressDrawTarget, ProgressState, ProgressStyle, TermLike,
+};
 
 use crate::units;
 
@@ -382,6 +384,75 @@ fn fraction(done: u64, total: u64) -> String {
     }
 }
 
+/// where bars draw: stderr, with the cursor back at the start of the last bar's line after each
+/// frame. indicatif pads every line to the last column, which leaves the cursor waiting to wrap,
+/// so the ^C a terminal echoes at a stop went onto a line of its own, and clearing the bars then
+/// cleared that line and left the bar's last frame on the screen.
+pub(super) fn terminal() -> ProgressDrawTarget {
+    let rested = Rested {
+        term: console::Term::buffered_stderr(),
+        drawn: AtomicBool::new(false),
+    };
+    ProgressDrawTarget::term_like_with_hz(Box::new(rested), 20)
+}
+
+#[derive(Debug)]
+struct Rested {
+    term: console::Term,
+    /// whether a frame was written since the last flush, which leaves the cursor past its end.
+    drawn: AtomicBool,
+}
+
+impl TermLike for Rested {
+    fn width(&self) -> u16 {
+        self.term.size().1
+    }
+
+    fn height(&self) -> u16 {
+        self.term.size().0
+    }
+
+    fn move_cursor_up(&self, n: usize) -> std::io::Result<()> {
+        self.term.move_cursor_up(n)
+    }
+
+    fn move_cursor_down(&self, n: usize) -> std::io::Result<()> {
+        self.term.move_cursor_down(n)
+    }
+
+    fn move_cursor_right(&self, n: usize) -> std::io::Result<()> {
+        self.term.move_cursor_right(n)
+    }
+
+    fn move_cursor_left(&self, n: usize) -> std::io::Result<()> {
+        self.term.move_cursor_left(n)
+    }
+
+    fn write_line(&self, s: &str) -> std::io::Result<()> {
+        self.term.write_line(s)
+    }
+
+    fn write_str(&self, s: &str) -> std::io::Result<()> {
+        if !s.is_empty() {
+            self.drawn.store(true, Ordering::Relaxed);
+        }
+        self.term.write_str(s)
+    }
+
+    fn clear_line(&self) -> std::io::Result<()> {
+        self.term.clear_line()
+    }
+
+    /// ends what indicatif drew or cleared; after a frame, the cursor goes back to its line's
+    /// start.
+    fn flush(&self) -> std::io::Result<()> {
+        if self.drawn.swap(false, Ordering::Relaxed) {
+            self.term.write_str("\r")?;
+        }
+        self.term.flush()
+    }
+}
+
 /// keeps a wait visible until its owner finishes.
 pub(crate) struct Wait {
     pub(super) _bar: Bar,
@@ -531,7 +602,9 @@ fn tick(
 
 /// the line a batch tells once it has run `elapsed`: the `first` time what it does, after that
 /// how far it got of `total`, which is known once every file's size is. a download with every
-/// byte in waits only for the disk to keep its files, so it says that.
+/// byte in waits only for the disk to keep its files, so it says that, and an unpack that has
+/// read every byte of its archives says it is finishing, as its bar does, while their files are
+/// written and put in the cache.
 fn report(
     verb: &'static str,
     what: &str,
@@ -554,6 +627,9 @@ fn report(
             "Waiting",
             format!("for the disk to finish writing {what} · {elapsed}"),
         );
+    }
+    if verb == "Unpacking" && every_byte_in(done, total) {
+        return ("Finishing", format!("{what} · {elapsed}"));
     }
     (
         verb,
@@ -969,8 +1045,29 @@ mod tests {
             "a batch of empty files has had no byte yet"
         );
         assert_eq!(
-            told("Unpacking", 57, Some(57)),
-            ("Unpacking", "57 B of 57 B · 10 s".to_owned())
+            told("Unpacking", 20, Some(57)),
+            ("Unpacking", "20 B of 57 B · 10 s".to_owned())
+        );
+    }
+
+    /// an unpack that has read every byte of its archives still writes their files and puts
+    /// them in the cache, so its plain line says it is finishing, as its bar does, rather than
+    /// a count that stands full.
+    #[test]
+    fn a_plain_line_says_an_unpack_that_read_every_byte_is_finishing() {
+        let ten = Duration::from_secs(10);
+        assert_eq!(
+            report("Unpacking", "set/set.tar", (57, Some(57)), ten, false),
+            ("Finishing", "set/set.tar · 10 s".to_owned())
+        );
+        assert_eq!(
+            report("Unpacking", "2 archives", (57, Some(80)), ten, false),
+            ("Unpacking", "57 B of 80 B · 10 s".to_owned())
+        );
+        assert_eq!(
+            report("Unpacking", "set/set.tar", (57, Some(57)), ten, true),
+            ("Unpacking", "set/set.tar · 57 B".to_owned()),
+            "the first line says what the batch does"
         );
     }
 
