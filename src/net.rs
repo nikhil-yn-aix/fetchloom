@@ -3,6 +3,8 @@
 
 mod address;
 mod api;
+mod azure;
+mod cookies;
 mod download;
 mod failure;
 mod google;
@@ -17,7 +19,7 @@ pub(crate) mod sign;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use reqwest::StatusCode;
 use reqwest::header::{self, HeaderName, HeaderValue};
@@ -26,11 +28,14 @@ use url::Url;
 
 pub(crate) use address::Allowed;
 pub(crate) use api::{Api, Response};
+#[cfg(test)]
+pub(crate) use azure::Given;
+pub(crate) use azure::{Azure, Sent};
 pub(crate) use download::{Divert, Event, Expect, Expired, Fetch, Fetched, Origin, Resumable};
 pub(crate) use failure::{MOST_RETRIES, MOVED_HELP, RETRIES, offline as offline_missing};
 #[cfg(debug_assertions)]
 pub(crate) use google::test_token_endpoint;
-pub(crate) use google::{Authorized, Google};
+pub(crate) use google::{Authorized, DriveAnswered, Google, Private};
 pub(crate) use rate::Rate;
 pub(crate) use shown::{Shown, mask_query, secret};
 
@@ -190,17 +195,45 @@ impl Split {
 
 type Permits = (OwnedSemaphorePermit, OwnedSemaphorePermit);
 
+struct Holding<'a> {
+    key: &'a Url,
+    permits: &'a mut Option<Permits>,
+    owned: bool,
+}
+
+impl<'a> Holding<'a> {
+    fn new(key: &'a Url, permits: &'a mut Option<Permits>) -> Self {
+        let owned = permits.is_some();
+        Self {
+            key,
+            permits,
+            owned,
+        }
+    }
+
+    fn borrow(&mut self) -> Holding<'_> {
+        Holding {
+            key: self.key,
+            permits: &mut *self.permits,
+            owned: self.owned,
+        }
+    }
+}
+
 pub(crate) struct Net {
     /// made on the first request, so a run that never goes online loads no TLS roots and reads no
     /// proxy settings.
     wire: OnceLock<Result<Wire, Error>>,
     offline: Offline,
+    metadata: api::Memo,
     typed: address::Typed,
     credentials: Vec<Key>,
     /// which requests to S3 buckets go signed, and with which keys.
     signing: crate::source::Signing,
     /// which requests to cloud storage buckets carry a google token.
     google: Google,
+    /// which requests to azure containers carry a SAS.
+    azure: Azure,
     /// buckets that refused this run an old version of an object whose version as it is now
     /// matched its pin: they likely refuse every old version, so their objects are asked for as
     /// they are now first.
@@ -258,7 +291,7 @@ struct Wire {
     /// needed, where [`Wire::slot`] puts it.
     clients: [OnceLock<Result<reqwest::Client, Error>>; 4],
     /// the cookies every client sends, so a sign-in cookie reaches the added streams too.
-    cookies: Arc<reqwest::cookie::Jar>,
+    cookies: Arc<cookies::Cookies>,
     typed: address::Typed,
     offline: bool,
     connect: Duration,
@@ -269,6 +302,7 @@ struct Wire {
 #[derive(Clone, Copy)]
 enum Lane {
     Shared,
+    Metadata,
     /// for file bodies and added ranges: HTTP/1.1, so each request has a connection of its own
     /// instead of sharing one with every other request to the host.
     Apart,
@@ -305,7 +339,7 @@ impl Wire {
             // which hands back a cookie the archive then asks for. cookies live for this run only
             .cookie_provider(self.cookies.clone());
         let builder = match lane {
-            Lane::Shared => builder,
+            Lane::Shared | Lane::Metadata => builder,
             Lane::Apart => builder.http1_only(),
         };
         #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
@@ -335,8 +369,8 @@ impl Wire {
     /// where [`Wire::clients`] keeps the client of `lane` and `reach`.
     fn slot(lane: Lane, reach: address::Reach) -> usize {
         match (lane, reach) {
-            (Lane::Shared, address::Reach::Public) => 0,
-            (Lane::Shared, address::Reach::Trusted) => 1,
+            (Lane::Shared | Lane::Metadata, address::Reach::Public) => 0,
+            (Lane::Shared | Lane::Metadata, address::Reach::Trusted) => 1,
             (Lane::Apart, address::Reach::Public) => 2,
             (Lane::Apart, address::Reach::Trusted) => 3,
         }
@@ -379,10 +413,12 @@ impl Net {
         Net {
             wire: OnceLock::new(),
             offline: options.offline,
+            metadata: api::Memo::new(crate::settings::LEAST_MEMORY / 16),
             typed: address::Typed::default(),
             credentials,
             signing: crate::source::Signing::default(),
             google: Google::default(),
+            azure: Azure::default(),
             refuse_versions: Mutex::default(),
             mirrors_only: None,
             jobs: Arc::new(Semaphore::new(options.jobs.max(1))),
@@ -435,6 +471,15 @@ impl Net {
     /// cloud storage refused them without one.
     pub(crate) fn with_google(mut self, google: Google) -> Net {
         self.google = google;
+        self.metadata.invalidate();
+        self
+    }
+
+    /// sends a SAS with requests for the azure containers `azure` lists, once azure refused
+    /// them without one.
+    pub(crate) fn with_azure(mut self, azure: Azure) -> Net {
+        self.azure = azure;
+        self.metadata.invalidate();
         self
     }
 
@@ -496,30 +541,34 @@ impl Net {
         url: &Url,
         shape: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, Failure> {
-        self.send_on(Lane::Shared, url, false, shape).await
+        self.send_on(Lane::Shared, url, false, shape, None).await
     }
 
     /// [`Net::send_on`] for a file body, which a `mirror` may be asked for in mirror-only mode.
+    #[cfg(test)]
     async fn send_body(
         &self,
         url: &Url,
         mirror: bool,
         shape: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, Failure> {
-        let response = self.send_on(Lane::Apart, url, mirror, shape).await?;
+        let response = self.send_on(Lane::Apart, url, mirror, shape, None).await?;
         tracing::debug!(host = host(url), version = ?response.version(), "file response transport");
         Ok(response)
     }
 
-    /// [`Net::send_on`] on a connection of the request's own, for the added streams of a split
-    /// download.
-    async fn send_apart(
+    async fn send_body_holding(
         &self,
         url: &Url,
         mirror: bool,
         shape: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+        holding: Holding<'_>,
     ) -> Result<reqwest::Response, Failure> {
-        self.send_on(Lane::Apart, url, mirror, shape).await
+        let response = self
+            .send_on(Lane::Apart, url, mirror, shape, Some(holding))
+            .await?;
+        tracing::debug!(host = host(url), version = ?response.version(), "file response transport");
+        Ok(response)
     }
 
     /// a GET to `url`, shaped by `shape`, with redirects followed one hop at a time, so that each
@@ -539,12 +588,13 @@ impl Net {
         url: &Url,
         mirror: bool,
         shape: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+        mut holding: Option<Holding<'_>>,
     ) -> Result<reqwest::Response, Failure> {
         self.may_ask(url, mirror, None)?;
-        let refused = |url: &Url, reason| Failure::Final(failure::refused(url, &reason));
         // the bucket is judged on the link as written, before a test server stands in for it
         let bucket = self.signing.locate(url);
         let stored = self.google.locate(url);
+        let container = self.azure.locate(url);
         #[cfg(debug_assertions)]
         let local = api::stand_in(url).inspect(|local| self.typed(local));
         #[cfg(debug_assertions)]
@@ -558,14 +608,7 @@ impl Net {
         let mut asked_signed = false;
         loop {
             self.may_ask(&hop, mirror, sent_by.as_ref())?;
-            wire.proxies
-                .check(&hop, &self.typed)
-                .await
-                .map_err(|reason| refused(&hop, reason))?;
-            let carrier = wire.proxies.carrier(&hop);
-            // each hop picks its client, since only a trusted origin's lookups keep private
-            // addresses
-            let client = wire.lane(lane, &hop).map_err(Failure::Final)?;
+            let (client, carrier) = self.checked_client(wire, lane, &hop).await?;
             first_origin &= hop.origin() == url.origin();
             // a signature goes with the first request alone, never after a redirect
             let located = bucket.as_ref().filter(|_| redirects == 0);
@@ -575,7 +618,11 @@ impl Net {
                 .await
                 .map_err(Failure::Final)?;
             let tokened = self.google_bearer(stored.as_ref(), redirects).await?;
-            let ticket = self.pace(&hop).await.map_err(Failure::Final)?;
+            let blobbed = self.azure_hop(container.as_ref(), redirects)?;
+            let ticket = self
+                .pace_holding(&hop, holding.as_mut())
+                .await
+                .map_err(Failure::Final)?;
             let request = match &signer {
                 Some(signer) => {
                     tracing::debug!(host = host(&hop), "signing the request with an AWS key");
@@ -585,16 +632,26 @@ impl Net {
                     )
                     .map_err(Failure::Final)?
                 }
-                None => shape(self.request(client, &hop, first_origin)).headers(tokened.headers()),
+                None => shape(self.request(client, &blobbed.url(&hop), first_origin))
+                    .headers(tokened.headers())
+                    .headers(blobbed.headers()),
             };
             // counted as it goes: one refused before is no request, and a redirect's hop is part
             // of the request it follows
             if redirects == 0 {
                 Work::add(&self.work.requests, 1);
             }
-            let mut response = self.sent(wire, &hop, carrier.as_ref(), request).await?;
+            let mut response = self
+                .sent(
+                    wire,
+                    &hop,
+                    carrier.as_ref(),
+                    request,
+                    matches!(lane, Lane::Metadata),
+                )
+                .await?;
             let limits = pace::limits(response.status(), response.headers(), SystemTime::now());
-            pace::Paces::heard(ticket, limits, Instant::now());
+            pace::Paces::heard(ticket, limits, tokio::time::Instant::now().into_std());
             if let Some(located) = located
                 && signer.is_none()
                 && !asked_signed
@@ -622,27 +679,58 @@ impl Net {
                     .extensions_mut()
                     .insert(located.keyed(signer.as_ref()));
             }
-            if self.google_again(&tokened, &mut response).await? {
+            if self.google_again(&tokened, &mut response).await?
+                || self.azure_again(&blobbed, &mut response)?
+            {
                 continue;
             }
-            let Some(next) = redirect_target(&hop, &response) else {
+            let Some(next) = self.next_hop(url, &hop, &response, &mut redirects, &mut name)? else {
                 if let Some(name) = name {
                     response.extensions_mut().insert(RedirectName(name));
                 }
                 return Ok(response);
             };
-            name = headers::file_name(response.headers()).or(name);
-            redirects += 1;
-            if redirects > REDIRECTS {
-                let reason = address::Refused::new(format!("more than {REDIRECTS} redirects"));
-                return Err(refused(url, reason));
-            }
-            self.typed
-                .check(&next)
-                .map_err(|reason| refused(&next, reason))?;
-            tracing::debug!(from = host(&hop), to = host(&next), "redirect");
             sent_by = Some(std::mem::replace(&mut hop, next));
         }
+    }
+
+    async fn checked_client<'w>(
+        &self,
+        wire: &'w Wire,
+        lane: Lane,
+        hop: &Url,
+    ) -> Result<(&'w reqwest::Client, Option<address::Carrier>), Failure> {
+        wire.proxies
+            .check(hop, &self.typed)
+            .await
+            .map_err(|reason| Failure::Final(failure::refused(hop, &reason)))?;
+        let carrier = wire.proxies.carrier(hop);
+        let client = wire.lane(lane, hop).map_err(Failure::Final)?;
+        Ok((client, carrier))
+    }
+
+    fn next_hop(
+        &self,
+        from: &Url,
+        hop: &Url,
+        response: &reqwest::Response,
+        redirects: &mut usize,
+        name: &mut Option<String>,
+    ) -> Result<Option<Url>, Failure> {
+        let Some(next) = redirect_target(hop, response) else {
+            return Ok(None);
+        };
+        *name = headers::file_name(response.headers()).or_else(|| name.take());
+        *redirects += 1;
+        if *redirects > REDIRECTS {
+            let reason = address::Refused::new(format!("more than {REDIRECTS} redirects"));
+            return Err(Failure::Final(failure::refused(from, &reason)));
+        }
+        self.typed
+            .check(&next)
+            .map_err(|reason| Failure::Final(failure::refused(&next, &reason)))?;
+        tracing::debug!(from = host(hop), to = host(&next), "redirect");
+        Ok(Some(next))
     }
 
     /// sends `request` for `hop`, which `carrier` carries when a proxy does: the answer, or why
@@ -653,9 +741,13 @@ impl Net {
         hop: &Url,
         carrier: Option<&address::Carrier>,
         request: reqwest::RequestBuilder,
+        metadata: bool,
     ) -> Result<reqwest::Response, Failure> {
+        let sent = metadata
+            .then(|| api::Sent::capture(wire, hop, &request))
+            .flatten();
         let deadline = self.connect + self.idle;
-        let response = tokio::select! {
+        let mut response = tokio::select! {
             sent = tokio::time::timeout(deadline, request.send()) => match sent {
                 Err(_) => return Err(failure::transient(format!("{} did not answer within {} s", host(hop), deadline.as_secs()))),
                 Ok(Err(err)) => return Err(unanswered(wire, hop, carrier, &err, self.offline).await),
@@ -668,6 +760,9 @@ impl Net {
         };
         if let Some(carrier) = carrier {
             wire.proxies.reached(carrier);
+        }
+        if let Some(sent) = sent {
+            response.extensions_mut().insert(sent);
         }
         Ok(response)
     }
@@ -703,13 +798,31 @@ impl Net {
     /// waits while a rate limit of the URL's host is used up, telling the person watching once
     /// for each reset, then counts the request as on its way.
     async fn pace(&self, url: &Url) -> Result<pace::Ticket, Error> {
+        self.pace_holding(url, None).await
+    }
+
+    async fn pace_holding(
+        &self,
+        url: &Url,
+        mut holding: Option<&mut Holding<'_>>,
+    ) -> Result<pace::Ticket, Error> {
         let name = host(url).to_ascii_lowercase();
         loop {
-            let now = Instant::now();
+            self.stop.check()?;
+            if let Some(holding) = holding.as_mut()
+                && holding.owned
+                && holding.permits.is_none()
+            {
+                self.keep_permit(holding.key, holding.permits).await?;
+            }
+            let now = tokio::time::Instant::now().into_std();
             let hold = match self.paces.admit(&name, now) {
                 Ok(ticket) => return Ok(ticket),
                 Err(hold) => hold,
             };
+            if let Some(holding) = holding.as_mut() {
+                Self::release_for_wait(holding.permits);
+            }
             let wait = hold.until.saturating_duration_since(now);
             tracing::debug!(host = name, ?wait, "waiting for a rate limit to reset");
             if let Some(wait) = hold.told(now) {
@@ -725,6 +838,10 @@ impl Net {
                 () = self.stop.asked() => return Err(failure::interrupted(url)),
             }
         }
+    }
+
+    fn release_for_wait(permits: &mut Option<Permits>) {
+        drop(permits.take());
     }
 
     /// waits for a free slot for this host, then for one overall.
@@ -743,6 +860,7 @@ impl Net {
     }
 
     async fn keep_permit(&self, url: &Url, permits: &mut Option<Permits>) -> Result<(), Error> {
+        self.stop.check()?;
         if permits.is_none() {
             *permits = Some(self.permit(url).await?);
         }
@@ -1076,7 +1194,7 @@ mod tests {
             ("http://mirror.invalid/fetchloom/objects/ab/cd", true),
         ] {
             let url = Url::parse(link).unwrap();
-            let sent = block_on(net.send_on(Lane::Shared, &url, mirror, |request| request));
+            let sent = block_on(net.send_on(Lane::Shared, &url, mirror, |request| request, None));
             let Err(Failure::Final(error)) = sent else {
                 panic!("{link} was not refused");
             };
@@ -1103,7 +1221,7 @@ mod tests {
         let net = mirror_only(&[base.as_str()]);
         net.typed(&url);
         let marker = base.join("fetchloom-mirror").unwrap();
-        let sent = block_on(net.send_on(Lane::Shared, &marker, true, |request| request));
+        let sent = block_on(net.send_on(Lane::Shared, &marker, true, |request| request, None));
         let Err(Failure::Final(error)) = sent else {
             panic!("the redirect off the mirror was followed");
         };
@@ -1111,3 +1229,6 @@ mod tests {
         assert_eq!(asked.lock().unwrap().len(), 1);
     }
 }
+
+#[cfg(test)]
+mod waits_tests;

@@ -8,6 +8,9 @@ every change measured with the current harness, one row each: what it gained whe
 
 | area | change | result | outcome | details |
 |---|---|---|---|---|
+| network | request slots released during retry and quota sleeps | mixed 2/2 case: glibc 0.619, musl 0.622; healthy/default controls within noise | kept | [sleeping requests](#network-slots-while-a-request-waits-2026-11-12) |
+| network | one recovery probe after an unknown-quota 429 | 429 counts stay at 13–14 per run, below the required 20% reduction | dropped, no request-count win | [quota probe](#probing-after-an-unknown-quota-2026-11-12) |
+| network | successful metadata reused within one run | 100 selections at 50 ms: glibc 0.166, musl 0.163; 100 requests to 5; +0.18 MiB on a one-dataset run, musl | kept | [metadata memo](#a-per-run-metadata-memo-2026-11-12) |
 | network | several connections per host for file bodies | far s2 0.288, poor s2 0.424; lan and home flat | kept | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | network | hosts interleaved in the download queue | two-host fixture 0.764 | kept | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | network | download jobs built at admission | peak memory 228 to 205 MB at 100,000 pins | kept | [lab](#ab-passes-on-the-linux-lab-2026-11) |
@@ -20,6 +23,8 @@ every change measured with the current harness, one row each: what it gained whe
 | network | shorter download queues | xfs s1 1.108 | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | hashing | a hashing read's buffer sized to the file | importing 100,000 files 0.812; `cache verify` of 100,000 objects 0.784 | kept | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
 | hashing | hashing read buffers started at a page | `cache verify` of 8 GiB on glibc 0.697; flat on musl | kept | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
+| hashing | SHA-256 and a required MD5 on separate workers | 512 MiB 0.776 glibc, 0.767 musl; musl median RSS 106.3 to 120.3 MiB, maximum 168.6 to 154.3 MiB | kept | [paired checksums](#overlapping-required-checksums-2026-11-12) |
+| hashing | placed-file verification scheduled by bytes as well as file count | 8 × 64 MiB warm 0.163 glibc, 0.151 musl; cold 0.263 and 0.262; median RSS +6.1 and +10.3 MiB, lean unchanged | kept | [verification](#byte-aware-placed-file-verification-2026-11-12) |
 | flushing | runs of up to 64 files flushed one by one, larger batches with one `syncfs` | a sync of 4 small files on a busy disk 684 to 185 ms; the lab flat | kept | [busy disk](#flushing-a-few-files-on-a-busy-disk-2026-11-09) |
 | flushing | a waiting group of finished downloads named after at most 1 s | a second project on a shared cache 26.4 to 12.9 s | kept | [shared cache](#a-second-run-on-a-shared-cache-2026-11-12) |
 | flushing | one flush per file instead of one `syncfs` a batch | ext4 s3 1.567 | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
@@ -29,6 +34,9 @@ every change measured with the current harness, one row each: what it gained whe
 | archives | no-replace rename for new objects | ext4 s4 1.090 | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | archives | xfs staging through `O_TMPFILE` | xfs s4 0.955 [0.914, 1.026] | dropped, no win | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | archives | a new object published on btrfs by one rename | 0.970 | dropped, no win | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
+| archives | short memory moves in the musl bzip2 decoder | 64 MiB 2.843 s musl, 2.211 s glibc; 31.47% of musl user samples in `memmove` | upstream note, no change | [bzip2](#musl-bzip2-short-memory-moves-2026-11-12) |
+| archives | stream every member above 1 MiB to an existing writer | large gzip 0.717 glibc, 0.774 musl; 1.0625 MiB-member control 1.021 [1.005, 1.044] on glibc | dropped | [archive handoffs](#overlapping-archive-decoding-and-storage-2026-11-12) |
+| archives | stream declared large members with spare writer budget | large gzip 0.754 glibc, 0.759 musl; 4.0625 MiB-member control 0.856 and 0.885; highest musl RSS 88.6 MiB | kept | [archive handoffs](#overlapping-archive-decoding-and-storage-2026-11-12) |
 | placement | placement workers limited by parent folder, one on exfat | wall flat; cpu 0.79 to 0.81, on exfat 85% lower | kept | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | placement | a hardlink's details taken from its object | xfs s4 0.933 | kept | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | placement | placement work per file cut | 100,000 files 0.840 | kept | [placement](#ab-passes-on-placement-and-startup-2026-11) |
@@ -512,6 +520,134 @@ the fixtures are the scale map's files-n folders, hardlinked into a folder of th
 
 kept: 11% less peak memory for 100,000 files on glibc and 9% on musl, below the replay's 17% of heap, with no time interval away from 1. the import's time is mostly copying the files into the cache.
 
+## overlapping required checksums, 2026-11-12
+
+SHA-256 and MD5 shared one download hash worker. the CPU sweep found their combined throughput about 0.37 GB/s, against 1.49 GB/s for SHA-256 alone. a large download that needs both now gives MD5 a second worker when the quota-aware CPU count and `FETCHLOOM_THREADS` leave a slot. a SHA-256 pin still needs no MD5, and known small files still hash on the writer. no caller waits for an extra CPU slot or fails because the optional thread could not start.
+
+each lane shares the same immutable byte batches. the MD5 handoff holds one waiting batch, not another copy of the body; it can retain about two extra 1 MiB batches across queued and running work. checkpoints wait for both prefixes, and finish and cancellation join both workers before the partial claim is released. range readback returns MD5 to the original worker so it reads the file only once. a new hash worker that exceeds the CPU budget also returns an existing pair to one lane at its next batch. after resource levels landed, lean's derived ceiling was kept on the original single-lane path so it spends no extra batch memory; an explicit `FETCHLOOM_THREADS` still overrides the level. fixed-input tests check that distinction, and no lean speedup is claimed by this default-level table.
+
+the test: a local TLS Dataverse stand-in, with a private test CA trusted for the child process alone, stated independently calculated MD5 or SHA-256 values. release builds of 7dc24bbd plus the change, fat LTO, one codegen unit, abort, frame pointers and line tables, one binary per libc with a read-once switch. the EPYC 7V13 had 24 visible CPUs and shared training load; builds used cores 0–11 at nice 10, and timed commands 12–23 at nice 0. `abh.py` shuffled both arms per round under the measure lock, each batch under five minutes; each began with an empty cache/output on ext4 NVMe and warm source files. Python hashlib checked every resulting file outside the clock.
+
+there were twelve measured rounds before bounded noise retries; a pair with a burst in either arm was left out. GNU time supplied the actual child's RSS, since the harness's parent can set a higher inherited wait4 floor. the table gives clean paired medians and their 95% bootstrap intervals, with before/after median time and median RSS. counts are process pairs, not response chunks.
+
+| workload | libc | pairs | before s | after s | after/before [95%] | median MiB before → after |
+|---|---|---:|---:|---:|---|---|
+| one 512 MiB file, MD5 | glibc | 9 | 1.5574 | 1.2086 | 0.776 [0.768, 0.782] | 79.3 → 75.6 |
+| one 512 MiB file, MD5 | musl | 11 | 1.5323 | 1.1774 | 0.767 [0.765, 0.771] | 106.3 → 120.3 |
+| eight 64 MiB files, MD5 | glibc | 11 | 0.9603 | 0.9236 | 0.982 [0.953, 1.037] | 146.1 → 129.1 |
+| eight 64 MiB files, MD5 | musl | 14 | 0.7828 | 0.7087 | 0.934 [0.870, 0.999] | 244.0 → 217.2 |
+| 64 files of 4 KiB, MD5 | glibc | 23 | 0.7200 | 0.7210 | 1.003 [0.999, 1.005] | 15.1 → 15.0 |
+| 64 files of 4 KiB, MD5 | musl | 14 | 0.7208 | 0.7186 | 0.999 [0.994, 1.003] | 34.8 → 34.9 |
+| one 512 MiB SHA-256 pin | glibc | 11 | 0.7578 | 0.7875 | 0.962 [0.923, 1.130] | 25.7 → 24.2 |
+| one 512 MiB SHA-256 pin | musl | 13 | 0.7600 | 0.7614 | 1.009 [0.983, 1.063] | 70.9 → 68.6 |
+| 512 MiB MD5, thread cap 1 | glibc | 8 | 1.5417 | 1.5382 | 0.998 [0.991, 1.010] | 55.0 → 54.0 |
+| 512 MiB MD5, thread cap 1 | musl | 12 | 1.5344 | 1.5301 | 1.001 [0.993, 1.004] | 94.5 → 91.5 |
+| 512 MiB MD5, split requested | glibc | 12 | 1.5832 | 1.2118 | 0.768 [0.765, 0.771] | 70.0 → 64.5 |
+| 512 MiB MD5, split requested | musl | 12 | 1.5263 | 1.1670 | 0.766 [0.765, 0.770] | 104.5 → 108.5 |
+
+the 512 MiB MD5 case wins by 22–23%, with no established time regression in the controls. the first small-file GNU pilot included the switch only on one arm; a confirmation with it set to 0 and 1 on the two arms was flat, 1.001 [0.997, 1.004]. that switch is removed from the kept code. the slow split scheduler was entered in the split-requested case, but these fast transfers could finish before its next stream; a separate checked 64 MiB/s-capped run made three requests and exercised real range readback. its wall time is not in this table.
+
+memory is not claimed neutral. for the main MD5 case, glibc's largest clean child RSS was 95.7 → 90.0 MiB; musl's median rose by 14.1 MiB, while its largest clean peak fell from 168.6 to 154.3 MiB. both run envelopes already extend past the historical ordinary-workload 150 MB target. the measured worst peak did not grow, but the higher median residency is a cost of this change, not memory neutrality. the many-file case used less memory. cap one adds no second lane.
+
+characterization checks use independently generated hashlib vectors, including a prefixed checkpoint, range readback and final SHA-256/MD5. channel-controlled tests cover bounded shared ownership, cancellation/claim lifetime, optional-thread refusal, worker failure and CPU slots becoming busy. the lane-selection test failed on the original code; deliberately losing the saved MD5 state on thread-start refusal failed the independent vector test, then passed after restoration. no test uses elapsed time to prove blocking.
+
+raw commands, binary hashes, checked payload hashes, round records and noise flags are retained under `/datadisk/fl-perf/cpu2/records/p2-*`; `scripts/measure-p2.py` and `scripts/analyze-p2.py` reproduce the comparison and its paired analysis. no bandwidth, interface, global cache or global filesystem flush was changed for the test.
+
+
+## musl bzip2 short memory moves, 2026-11-12
+
+the CPU sweep found a libc-specific bzip2 gap, not a measured fix. on a8f9dad7, release builds with frame pointers and line tables unpacked one 64 MiB member to fresh tmpfs cache staging. five interleaved clean rounds on the EPYC 7V13 gave glibc 2.211 s [2.192, 2.235] and musl 2.843 s [2.817, 3.296]. native GNU tar 1.35 with bzip2 1.0.8 took 2.217 s [2.215, 2.251] in the musl batch. these bounds are observed ranges, not confidence intervals. independent hashes checked the outputs outside the clock.
+
+the static musl user profile put 31.47% of samples in `memmove`, 51.61% in `libbz2_rs_sys::decompress::decompress`, and 14.28% in the wrapper's decompressor. fetchloom uses bzip2 0.6.1 and libbz2-rs-sys 0.2.5. the short move-to-front rotations are an upstream investigation lead; they do not prove which replacement would help. the native command also omits fetchloom's SHA-256, staged publication and archive guards, so its time is not a promised decoder speedup.
+
+no dependency, decoder or allocator is changed, and no upstream issue was submitted. the raw `archive-large-tar.bz2-{glibc,musl}` rounds and `profile-musl-large-bzip` samples remain with the CPU sweep's records. a future fix needs an independent before/after comparison on both libc builds, not the native gap as its acceptance result.
+
+## overlapping archive decoding and storage, 2026-11-12
+
+the original archive reader decoded, wrote and hashed a large member before sending it to a writer for sealing. the first prototype sent the 1 MiB prefix and then reused three 256 KiB buffers while an existing writer wrote and hashed them. it made a real `get` of a 64 MiB gzip member 0.717 [0.695, 0.741] of the glibc time and 0.774 [0.762, 0.785] on musl, twelve clean pairs each. ZIP was 0.816 [0.779, 0.833] and 0.806 [0.782, 0.815]. these are command timings, not the earlier CPU-only ceiling.
+
+that version was dropped. a boundary control with 32 different 1.0625 MiB members took 0.1614 → 0.1647 s on glibc, ratio 1.021 [1.005, 1.044], over 22 clean pairs including a bounded confirmation. its median child RSS was 17.1 → 17.9 MiB. extra memory was not the failure: the handoff's cost was not repaid for short members. the boundary regression remains in the records rather than being hidden by the large-file win.
+
+these runs used separate switched release binaries for glibc and static musl, fat LTO, one codegen unit, abort, frame pointers and line tables, on the same EPYC 7V13 as the checksum measurements. a local HTTP server supplied ZIP, plain tar, tar.gz, tar.zst, tar.xz, tar.bz2 and 7z fixtures with one 64 MiB member, plus a ZIP of 4,000 × 4 KiB files and the boundary control. `get` used a fresh cache/output on ext4 NVMe, warm source files, ordinary defaults and a thread-cap-one control. hashlib checked every output's size and SHA-256 outside the clock. the first setup batch's checker expected a `data/` directory which `get` correctly stripped; those failed-check rows are retained separately and are not measurements accepted here.
+
+`abh.py` randomized the two arms within each round, four pairs per lock acquisition on cores 12–23 at nice 0. builds used cores 0–11, nice 10 and three jobs. a burst on either arm excluded the whole pair. GNU time measured child peak RSS without the Python parent's inherited floor; paired median ratios have 95% bootstrap intervals. all commands, source patches, binary hashes and round records remain with the CPU sweep's archive handoff evidence.
+
+the kept version admits streaming only for a member declared above 4 MiB. shorter members take the original path. the declared size is only a scheduling hint: no buffer is sized from it, and every actual byte still passes the existing guard. the size admission removed the earlier boundary regression; a separate 32-member fixture just beyond the new boundary, at 4.0625 MiB per file, also gained. after resource levels landed, a zero- or one-writer budget was kept inline as well, so single-core and lean runs allocate no new handoff buffers. this fallback is checked directly with paused writers, not claimed as a timed speedup.
+
+| workload | libc | clean pairs | before s | after s | after/before [95%] | median MiB before → after |
+|---|---|---:|---:|---:|---|---|
+| 64 MiB ZIP | glibc | 13 | 0.2991 | 0.2448 | 0.816 [0.780, 0.830] | 19.7 → 19.5 |
+| 64 MiB ZIP | musl | 12 | 0.2923 | 0.2400 | 0.817 [0.778, 0.840] | 64.3 → 61.3 |
+| 64 MiB gzip | glibc | 8 | 0.2853 | 0.2174 | 0.754 [0.751, 0.778] | 19.9 → 19.2 |
+| 64 MiB gzip | musl | 8 | 0.2734 | 0.2078 | 0.759 [0.726, 0.774] | 58.3 → 60.3 |
+| 64 MiB zstd | glibc | 14 | 0.2328 | 0.2243 | 0.962 [0.952, 0.978] | 19.7 → 19.3 |
+| 64 MiB zstd | musl | 12 | 0.2363 | 0.2242 | 0.949 [0.928, 0.970] | 63.5 → 62.5 |
+| 64 MiB xz | glibc | 14 | 0.7797 | 0.7178 | 0.926 [0.917, 0.929] | 24.4 → 25.0 |
+| 64 MiB xz | musl | 12 | 0.7817 | 0.7149 | 0.909 [0.897, 0.923] | 72.1 → 72.3 |
+| 64 MiB bzip2 | glibc | 16 | 2.2748 | 2.2154 | 0.972 [0.966, 0.975] | 21.7 → 21.2 |
+| 64 MiB bzip2 | musl | 12 | 3.0295 | 2.9879 | 0.982 [0.978, 0.992] | 62.8 → 68.8 |
+| 64 MiB plain tar | glibc | 13 | 0.2998 | 0.3074 | 0.977 [0.957, 1.015] | 37.2 → 32.8 |
+| 64 MiB plain tar | musl | 12 | 0.3140 | 0.3120 | 0.971 [0.955, 0.999] | 59.0 → 58.4 |
+| 64 MiB 7z | glibc | 10 | 0.8800 | 0.8184 | 0.930 [0.922, 0.940] | 23.3 → 23.6 |
+| 64 MiB 7z | musl | 11 | 0.9403 | 0.8725 | 0.936 [0.929, 0.945] | 70.4 → 72.0 |
+| 32 × 1.0625 MiB ZIP | glibc | 8 | 0.1492 | 0.1509 | 0.993 [0.961, 1.037] | 17.2 → 17.2 |
+| 32 × 1.0625 MiB ZIP | musl | 12 | 0.1610 | 0.1641 | 1.006 [0.976, 1.031] | 57.5 → 56.4 |
+| 32 × 4.0625 MiB ZIP | glibc | 15 | 0.5935 | 0.4979 | 0.856 [0.835, 0.869] | 24.9 → 24.2 |
+| 32 × 4.0625 MiB ZIP | musl | 8 | 0.5872 | 0.5119 | 0.885 [0.856, 0.905] | 72.5 → 71.5 |
+| 4,000 × 4 KiB ZIP | glibc | 12 | 0.2286 | 0.2247 | 0.982 [0.957, 0.999] | 23.7 → 23.7 |
+| 4,000 × 4 KiB ZIP | musl | 12 | 0.2302 | 0.2322 | 1.007 [0.964, 1.052] | 80.8 → 78.7 |
+| 64 MiB ZIP, thread cap 1 | glibc | 12 | 0.2925 | 0.2938 | 0.995 [0.964, 1.012] | 19.8 → 19.6 |
+| 64 MiB ZIP, thread cap 1 | musl | 10 | 0.2388 | 0.2416 | 1.011 [0.977, 1.026] | 50.3 → 49.2 |
+
+large gzip is 24–25% faster and ZIP about 18% faster end to end on both libc builds. no control establishes a time regression; the wider small-file, old-boundary and single-thread intervals do not establish equivalence either. GNU's largest clean child RSS across the fixtures was 38.2 MiB after the change, musl's 88.6 MiB. small median increases in some cases remain well inside the default budget and are shown in the table. the pipeline keeps at most the initial 1 MiB prefix and three 256 KiB reusable buffers for its handoff, not a whole large member.
+
+the second build kept both arms in the same binary again. busy GNU rounds were retained and replaced by bounded quiet batches, with any wait for lower load outside the measure lock. the table pools clean whole pairs only. the default writer budget and thread-cap-one paths used in these A/Bs are unchanged by the subsequently rebased reader-budget and resource-level changes.
+
+the old reader failed the paused-writer offload test. the first prototype failed the boundary-admission test. independent 8 MiB SHA-256 vectors check successful storage and refused-thread fallback; bounded-buffer reuse, interruption and all archive guard tests pass. deliberately replacing interrupted-channel handling with a writer error changed `Interrupted` to `LocalIo` and failed its assertion. deliberately enabling the handoff for a one-writer budget failed the inline-storage assertion; both were restored. the experiment switch is absent from the kept code.
+
+## byte-aware placed-file verification, 2026-11-12
+
+`status --verify` and `sync --verify` gave fewer than 128 files one hashing thread, however large they were. `Survey::verify` now sums the sizes of only the files still needing a check, then uses the shared ordered runner with byte-aware worker admission. the larger of one worker per 64 files and one per 4 MiB can run, bounded by the actual files, available CPUs, eight workers and the command's thread ceiling. ceilings of one or two keep the old count-based choice, so lean adds no hash buffers to a short list. the IO change's same-survey `racy_intact` skip stays intact, including its damaged-file exception.
+
+one switched release binary per libc was built over [the IO/resource-level base](https://github.com/nikhil-yn-aix/fetchloom/commit/7ba99701) plus the checksum and archive changes: fat LTO, one codegen unit, abort, frame pointers and line tables. the test ran real commands on the EPYC 7V13, cores 12–23 at nice 0, with settled projects and independently checked cache/placed files on ext4 NVMe. every output file was checked again with hashlib outside the clock. each pair's complete JSON report had to match after removing only `work.elapsed_ms`; requests stayed at zero. cold runs flushed and evicted only their own eight files, never a global cache. every cold child recorded exactly 1,048,576 input blocks of 512 bytes, the full 512 MiB payload.
+
+`abh.py` randomized both arms in four-pair blocks, with an initial warmup. early blocks took separate leases. to avoid repeated waits behind long network cases, only unfinished blocks were then grouped under bounded leases: the longest was 122.16 s. no accepted pair was repeated. a burst in either arm excluded the whole pair; rows and flags remain in the records. the table gives median times, paired median after/before ratios with 95% bootstrap intervals, and median child peak RSS from GNU time, not the harness parent's inherited floor.
+
+| workload | libc | clean pairs | before s | after s | after/before [95%] | median MiB before → after |
+|---|---|---:|---:|---:|---|---|
+| 8 × 64 MiB, warm | glibc | 9 | 0.4021 | 0.0655 | 0.163 [0.153, 0.204] | 11.8 → 17.9 |
+| 8 × 64 MiB, warm | musl | 12 | 0.3944 | 0.0593 | 0.151 [0.149, 0.153] | 15.4 → 25.7 |
+| 8 × 64 MiB, cold | glibc | 12 | 0.6609 | 0.1734 | 0.263 [0.261, 0.264] | 11.7 → 17.8 |
+| 8 × 64 MiB, cold | musl | 12 | 0.6589 | 0.1731 | 0.262 [0.261, 0.264] | 15.1 → 25.3 |
+| 8 × 64 MiB, lean | glibc | 12 | 0.3953 | 0.3963 | 1.001 [0.998, 1.005] | 11.6 → 11.6 |
+| 8 × 64 MiB, lean | musl | 12 | 0.3988 | 0.3983 | 1.000 [0.996, 1.002] | 14.9 → 14.9 |
+| 8 × 64 MiB, max | glibc | 11 | 0.3947 | 0.0622 | 0.158 [0.154, 0.180] | 11.6 → 17.8 |
+| 8 × 64 MiB, max | musl | 12 | 0.3991 | 0.0597 | 0.150 [0.148, 0.151] | 14.9 → 25.1 |
+| 8 × 64 MiB, thread cap 1 | glibc | 12 | 0.3950 | 0.3953 | 1.001 [0.999, 1.001] | 11.7 → 11.4 |
+| 8 × 64 MiB, thread cap 1 | musl | 12 | 0.3987 | 0.3983 | 1.001 [0.999, 1.003] | 14.9 → 14.9 |
+| 8 × 64 MiB, thread cap 2 | glibc | 10 | 0.3955 | 0.3943 | 0.998 [0.994, 1.002] | 11.6 → 11.7 |
+| 8 × 64 MiB, thread cap 2 | musl | 12 | 0.3989 | 0.3995 | 1.002 [1.000, 1.003] | 14.9 → 14.9 |
+| 8 × 64 MiB, thread cap 4 | glibc | 12 | 0.3966 | 0.1093 | 0.276 [0.275, 0.276] | 11.7 → 14.8 |
+| 8 × 64 MiB, thread cap 4 | musl | 12 | 0.4000 | 0.1074 | 0.268 [0.267, 0.271] | 14.9 → 19.1 |
+| 8 × 4 MiB | glibc | 7 | 0.0348 | 0.0169 | 0.472 [0.389, 0.509] | 11.5 → 17.5 |
+| 8 × 4 MiB | musl | 12 | 0.0323 | 0.0111 | 0.341 [0.339, 0.353] | 14.9 → 25.1 |
+| 8 × 1 MiB | glibc | 7 | 0.0140 | 0.0110 | 0.837 [0.763, 0.894] | 11.8 → 12.9 |
+| 8 × 1 MiB | musl | 12 | 0.0132 | 0.0101 | 0.763 [0.677, 0.780] | 14.9 → 17.1 |
+| 8 × 4 KiB | glibc | 6 | 0.0058 | 0.0058 | 0.981 [0.876, 1.153] | 10.6 → 10.8 |
+| 8 × 4 KiB | musl | 12 | 0.0059 | 0.0059 | 1.009 [0.950, 1.042] | 14.9 → 14.9 |
+| one 64 MiB file | glibc | 12 | 0.0560 | 0.0559 | 1.000 [0.996, 1.008] | 11.2 → 11.3 |
+| one 64 MiB file | musl | 12 | 0.0569 | 0.0567 | 0.994 [0.993, 1.007] | 14.9 → 15.0 |
+| settled status without verify | glibc | 12 | 0.0069 | 0.0068 | 1.005 [0.978, 1.027] | 10.7 → 10.8 |
+| settled status without verify | musl | 12 | 0.0072 | 0.0072 | 0.999 [0.985, 1.034] | 15.0 → 15.0 |
+| sync --verify, 8 × 64 MiB | glibc | 12 | 0.4006 | 0.0626 | 0.155 [0.154, 0.173] | 12.6 → 18.8 |
+| sync --verify, 8 × 64 MiB | musl | 12 | 0.4074 | 0.0612 | 0.150 [0.149, 0.153] | 18.0 → 26.3 |
+
+warm 512 MiB verification is 84–85% faster, cold verification about 74% faster. the largest clean candidate RSS across all cases was 19.1 MiB on glibc and 26.3 MiB on musl, within the default budget. the main warm case spends 6.1 MiB more median RSS on glibc and 10.3 MiB on musl; this is reported, not called memory neutral. lean and low thread ceilings retain the original reader count and show no established memory increase. the control intervals do not establish a time regression, but the wider tiny-command bounds are not proof of equivalence.
+
+an unlocked strace check, outside timing, counted exactly 64 MiB read from each of the eight files on both arms: one reading thread before, eight after, 536,870,912 bytes in each. the gain therefore does not come from skipping hashes. worker-choice tests use fixed CPUs, sizes and ceilings. independent 4 MiB SHA-256 vectors check result ordering and refused-thread fallback; interrupted reads stay errors. the count-only policy failed the new scheduling test. deliberately dropping the IO racy-proof filter failed its existing regression, and allowing extra readers under a small ceiling failed the lean-buffer test; restoration passed. the kept path has no experiment switch.
+
+raw commands, binary hashes, source patch, reports, per-file read counts and every paired run remain in the CPU sweep's `p1-*` records. these measurements cover warm/cold ext4 NVMe on linux, not rotational disks, network filesystems, native macos/windows or aarch64 throughput; those remain unmeasured rather than inferred from the CPU gain.
+
 ## evidence limits
 
 the sections from here on are non-reproducible historical observations, not benchmark results from the current harness. raw run records and complete reproduction commands were not retained alongside these tables. commits establish the implementation, not the measured ratios. missing machines, profiles, counts or statistics remain unknown; do not infer them or treat a reported percentage as a current guarantee.
@@ -601,3 +737,64 @@ parenthesized bounds are observed minima and maxima. when only a time, rate or p
 | historical 1,000 URLs of 100 KiB | 240f17a | same L run | lan 3.53 s; home 9.46 s | not recorded | later hint-flush rows supersede this cost |
 
 related: [budgets](budgets.md), [windows defender study](windows-defender.md), [profiling](../engineering/profiling.md), [network](../architecture/network.md), [placing](../architecture/placing.md).
+
+## a per-run metadata memo, 2026-11-12
+
+100 datasets selected different 4 KiB files from five S3 references, each listing 100 files. `fetchloom --json --yes lock --dry-run` resolved them with an empty cache. a second manifest selected one file from one reference. an isolated veth added 1 or 50 ms RTT, without loss or a bandwidth cap. jobs stayed at 8 overall and 4 per host. every reported dataset, path and size was checked against the fixture, and a dry run wrote no lock.
+
+one stock release executable per libc carried `FETCHLOOM_EXP_API_MEMO`, read once. the supplied interleaved harness ran both arms on cores 12–23 under the shared lock, with one warmup per arm after each acquisition. whole rounds with a load burst were excluded; failed runs remained failures. RSS below is GNU time’s child reading, not the Python parent’s inherited `wait4` high-water mark. times and RSS are medians, with observed ranges.
+
+| selections / RTT | libc | quiet pairs | seconds before → after | peak MiB before → after |
+|---|---|---:|---|---|
+| 100 / 1 ms | glibc | 5/12 | 0.096 (0.095–0.098) → 0.026 (0.024–0.027) | 18.88 (17.77–18.98) → 18.53 (18.24–18.77) |
+| 100 / 1 ms | musl | 11/12 | 0.099 (0.096–0.268) → 0.022 (0.022–0.024) | 39.12 (35.23–39.37) → 37.24 (35.15–37.37) |
+| 100 / 50 ms | glibc | 11/12 | 0.741 (0.738–0.787) → 0.123 (0.123–0.124) | 18.75 (18.18–19.01) → 18.58 (18.25–19.20) |
+| 100 / 50 ms | musl | 12/12 | 0.739 (0.737–0.792) → 0.121 (0.120–0.153) | 37.37 (37.12–39.38) → 37.19 (37.06–37.40) |
+| 1 / 1 ms | glibc | 13/20 | 0.013 (0.012–0.017) → 0.013 (0.013–0.017) | 13.17 (12.87–13.34) → 12.96 (12.83–13.34) |
+| 1 / 1 ms | musl | 20/20 | 0.013 (0.013–0.014) → 0.013 (0.012–0.014) | 20.96 (19.12–22.98) → 21.14 (19.21–21.21) |
+| 1 / 50 ms | glibc | 16/20 | 0.111 (0.111–0.112) → 0.111 (0.111–0.112) | 13.06 (12.86–13.35) → 13.08 (12.73–13.29) |
+| 1 / 50 ms | musl | 15/20 | 0.112 (0.111–0.112) → 0.112 (0.111–0.115) | 20.97 (20.90–23.04) → 21.14 (21.02–21.20) |
+
+at 50 ms, requests fell from 100 to 5. paired time ratios were 0.166 [0.166, 0.167] on glibc and 0.163 [0.158, 0.164] on musl, clearing the 10% speed gate. the five quiet glibc pairs at 1 ms are diagnostic, not another qualified result. one musl baseline run at 1 ms hit the harness’s 70 s limit after 77 server GETs; its cause was not isolated. it is retained as a failed run, not discarded as load noise.
+
+kept under the corrected default-memory rule: memory is a budget, not a requirement to spend no extra byte. the one-dataset musl control adds 0.18 MiB at both RTTs, well inside the ordinary default budget of about 150 MB. its paired RSS ratios were 1.0086 [1.0066, 1.0088] at 1 ms and 1.0087 [1.0048, 1.0089] at 50 ms; control time stayed within noise. the initial brief’s stricter control-memory wording was withdrawn. no allocator option was changed to conceal the increase.
+
+the prototype shared in-flight requests and body bytes, bounded retained entries to one sixteenth of the memory setting, at most 64 MiB, and keyed them by the outgoing URL, headers and credential/bucket scope. only 2xx responses were retained; offline and mirror-only checks preceded reuse, and hints and mirror reads bypassed it. a dead origin download invalidated discovery without letting an older flight republish it. regression and mutation checks covered refusals, different URLs and credentials, paging, S3 signing, refreshed google tokens, cookies, cancellation, byte bounds and dead-link recovery. the memo is kept without its experiment switch; the memory cost is reported beside the gain.
+
+build and raw evidence: the retained `net2/results/builds/v3` executables and source freeze, `memo-*-v3-1` paired records, `results/tests` red/mutation logs, and `scripts/ab.py` / `scripts/analyze.py`. the experiment used source base `27811da3`; earlier v1/v2 probes are separate and do not supply the keep decision.
+
+## network slots while a request waits, 2026-11-12
+
+one host returned 429 with `Retry-After: 5` before serving two distinct 4 KiB files; another served two distinct 64 MiB files, each paced at 8 MiB/s. the mixed `fetchloom --json --yes add -i inputs.txt` used `FETCHLOOM_JOBS=2 FETCHLOOM_HOST_JOBS=2`. this constrains connections, not the whole `lean` resources level: memory and local workers kept their defaults. the link had 1 ms RTT, no loss and no bandwidth cap. controls removed the limited host or used the normal 8/4 connection limits. native hash checks remained timed; every placed payload was independently checked with SHA-256 afterwards.
+
+`FETCHLOOM_EXP_RELEASE_WAITS`, read once, switched both arms in each stock release executable. each shuffled batch held the shared lock for at most five minutes on cores 12–23, with one warmup per arm. the two musl controls each needed one bounded two-pair fill after a noisy round; every earlier row remains recorded. no permit-matrix run failed. the paired method and GNU-time child RSS are as in the metadata experiment above.
+
+| workload / jobs | libc | quiet pairs | seconds before → after | peak MiB before → after |
+|---|---|---:|---|---|
+| mixed / 2/2 | glibc | 10/10 | 13.176 (13.072–13.200) → 8.159 (8.106–8.196) | 23.22 (22.45–25.93) → 21.25 (20.29–24.46) |
+| mixed / 2/2 | musl | 10/10 | 13.185 (13.107–13.218) → 8.205 (8.193–8.214) | 50.34 (48.53–53.58) → 51.41 (45.96–53.52) |
+| healthy host / 2/2 | glibc | 10/10 | 8.159 (8.103–8.217) → 8.114 (8.104–8.233) | 20.80 (20.21–22.30) → 20.59 (20.19–22.49) |
+| healthy host / 2/2 | musl | 11/12 | 8.171 (8.104–8.221) → 8.117 (8.106–8.225) | 48.73 (44.03–54.69) → 49.45 (43.79–53.31) |
+| mixed / 8/4 | glibc | 10/10 | 8.112 (8.106–8.128) → 8.114 (8.104–8.216) | 22.78 (21.00–23.73) → 22.75 (21.59–25.34) |
+| mixed / 8/4 | musl | 11/12 | 8.210 (8.186–8.225) → 8.216 (8.200–8.224) | 52.51 (47.41–57.38) → 52.78 (50.00–58.19) |
+
+mixed-run time ratios were 0.619 [0.619, 0.620] on glibc and 0.622 [0.621, 0.626] on musl, about 38% faster. server timestamps explain the change: the healthy host’s second request started about 5.008 s after the limited host’s first, versus 0.004 s after releasing sleeping requests’ slots. with 8/4 limits, both healthy requests already started immediately, so no default-two-host speedup is claimed. the control time intervals include 1 and end below 1.005. RSS varies between runs; its control intervals also include 1. the largest observed candidate peak was 58.19 MiB, inside the ordinary default budget.
+
+kept. metadata requests, ordinary downloads and split ranges release their host and global slots during retry and host-quota waits, but keep the partial-file claim. requests retake slots and then check the current quota before sending. stop and errors release ownership. after rebasing, fixed-clock tests also caught and fixed spending NCBI’s 334 ms spacing twice during reacquisition, and a one-try hint retaining slots when quota arrived while it queued. every `Retry-After` floor remains.
+
+five focused tests cover retry/quota sleeps, successful reacquisition and acquisition failure, a newer quota learned during reacquisition, NCBI spacing, and one-try hints. each faulty path was observed failing; deliberate release, quota-check, spacing and hint mutations were caught and restored. the recorded A/B source is `27811da3` plus the frozen v3 experiment. the later integration corrections concern spacing and hint paths, not this numeric-host fixture. raw evidence is retained under `net2/results/permit-*-v3-*`, `results/tests` and `results/builds/v3`. the switch is removed from the kept code.
+
+## probing after an unknown quota, 2026-11-12
+
+a local host allowed two successful requests per second, ten distinct 4 KiB files in all, and otherwise returned 429 with `Retry-After: 1` but no remaining-quota headers. the prototype admitted one recovery probe after the floor and widened after its first non-429 answer. older in-flight answers could not widen it. `FETCHLOOM_EXP_QUOTA_PROBE` selected the candidate; a second comparison enabled sleeping-slot release in both arms. default 8/4 limits, 1 ms RTT, native verification and an independent hash oracle were the same in both arms. each case has ten quiet paired rounds, one warmup per arm, and no failures.
+
+| slot release in both arms | libc | total 429s before → after (range per run) | seconds before → after | peak MiB before → after |
+|---|---|---|---|---|
+| off | glibc | 138 (13–14) → 138 (13–14) | 4.043 (4.041–4.044) → 4.044 (4.043–4.048) | 13.98 (13.77–14.53) → 14.00 (13.77–14.17) |
+| off | musl | 137 (13–14) → 135 (13–14) | 4.043 (4.041–4.045) → 4.045 (4.043–4.089) | 24.96 (24.35–26.12) → 25.60 (23.88–25.95) |
+| on | glibc | 138 (13–14) → 139 (13–14) | 4.043 (4.040–4.046) → 4.045 (4.043–4.047) | 13.96 (13.75–14.31) → 13.92 (13.61–14.18) |
+| on | musl | 137 (13–14) → 136 (13–14) | 4.041 (4.040–4.044) → 4.044 (4.043–4.047) | 25.12 (24.14–26.25) → 25.73 (23.83–26.30) |
+
+dropped. none of the comparisons reduced 429s by the required 20%; time differed by about 0.1%. one successful probe did not reveal the remaining quota, so widening immediately recreated the refusal burst. ordinary-file controls also ran on both libc targets and showed no established time or RSS regression. the proposed narrowing, its state and its switch are not shipped. red and mutation checks for serialization, old in-flight responses, widening and the `Retry-After` floor remain with the prototype evidence.
+
+raw evidence: `net2/results/quota-*-v3-1`, the frozen v3 source and executables, and `results/tests`. these are local HTTP fixtures, not a claim about every provider or HTTPS/HTTP/2 profile.

@@ -636,3 +636,728 @@ fn get_downloads_a_gitlab_release_link_at_its_path() -> Result {
     assert!(!folder.join("release.sha256").exists());
     Ok(())
 }
+
+const ENA_API: &str = "/www.ebi.ac.uk/ena/portal/api";
+
+/// a file a stand-in serves: its name, its bytes and the hash its source states.
+type Served<'a> = (&'a str, &'a [u8], &'a str);
+const ENA_FIELDS: &str = "run_accession,fastq_ftp,fastq_md5,fastq_bytes,submitted_ftp,submitted_md5,submitted_bytes,submitted_format,sra_ftp,sra_md5,sra_bytes,study_title";
+
+/// ENA's answers for `accession`: the count of its runs, and its report of each run's FASTQ
+/// files `(name, bytes, md5)` at their addresses on ftp.sra.ebi.ac.uk, with the bytes there. a
+/// run with no files is under controlled access, as ENA reports a run dbGaP holds.
+fn ena(accession: &str, runs: &[(&str, &[Served])]) -> Result<Routes> {
+    let mut routes = Vec::new();
+    let rows: Vec<_> = runs
+        .iter()
+        .map(|(run, files)| {
+            let at = |name: &str| format!("ftp.sra.ebi.ac.uk/vol1/fastq/{run}/{name}");
+            let joined = |part: &dyn Fn(&Served) -> String| {
+                files.iter().map(part).collect::<Vec<_>>().join(";")
+            };
+            let protected = files.is_empty();
+            serde_json::json!({
+                "run_accession": run,
+                "fastq_ftp": joined(&|(name, _, _)| at(name)),
+                "fastq_md5": joined(&|(_, _, md5)| (*md5).to_owned()),
+                "fastq_bytes": joined(&|(_, body, _)| body.len().to_string()),
+                "submitted_ftp": if protected { "Protected file(s). Go to dbGap" } else { "" },
+                "submitted_format": if protected { "PROTECTED" } else { "" },
+                "study_title": "a small study",
+            })
+        })
+        .collect();
+    routes.push((
+        format!("{ENA_API}/filereportcount?accession={accession}&result=read_run&format=json"),
+        answer(&serde_json::json!({"count": runs.len().to_string()}))?,
+    ));
+    routes.push((
+        format!(
+            "{ENA_API}/filereport?accession={accession}&result=read_run&fields={ENA_FIELDS}&format=json&limit={}",
+            runs.len()
+        ),
+        answer(&serde_json::Value::from(rows))?,
+    ));
+    for (run, files) in runs {
+        for (name, body, md5) in *files {
+            routes.push((
+                format!("/ftp.sra.ebi.ac.uk/vol1/fastq/{run}/{name}"),
+                file(body, &format!("\"{md5}\"")),
+            ));
+        }
+    }
+    Routes::start(routes)
+}
+
+/// a pasted page of ENA's browser is pinned with the MD5 ENA states for each of the run's files,
+/// and a teammate's empty cache gets the same bytes from the lock alone.
+#[test]
+fn an_ena_run_is_pinned_with_enas_md5_and_synced_from_the_lock() -> Result {
+    let sandbox = Sandbox::new()?;
+    let reads = md5(ROWS);
+    let routes = ena(
+        "ERR1160846",
+        &[("ERR1160846", &[("ERR1160846.fastq.gz", ROWS, &reads)])],
+    )?;
+    let page = "https://www.ebi.ac.uk/ena/browser/view/ERR1160846";
+    let output = command(&sandbox, &routes, &["add", page, "--as", "blank"]).output()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    let work = sandbox.work();
+    let manifest = fs::read_to_string(work.join("data.toml"))?;
+    assert!(
+        manifest.contains("[datasets.blank]\nref = \"ena:ERR1160846\"\n"),
+        "{manifest}"
+    );
+    let lock = fs::read_to_string(work.join("data.lock"))?;
+    assert!(
+        lock.contains(&format!(
+            "md5 = \"{reads}\", url = \"https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR1160846/ERR1160846.fastq.gz\""
+        )),
+        "{lock}"
+    );
+    assert_eq!(fs::read(work.join("data/blank/ERR1160846.fastq.gz"))?, ROWS);
+
+    let teammate = sandbox.folder("teammate")?;
+    for name in ["data.toml", "data.lock"] {
+        fs::copy(work.join(name), teammate.join(name))?;
+    }
+    let listed = routes.targets().len();
+    let synced = sandbox
+        .command_in(&teammate, &["sync", "--locked"])
+        .env("FETCHLOOM_TEST_SOURCES", &routes.url)
+        .env("FETCHLOOM_CACHE", sandbox.folder("teammate-cache")?)
+        .output()?;
+    ok(&synced)?;
+    assert_eq!(
+        fs::read(teammate.join("data/blank/ERR1160846.fastq.gz"))?,
+        ROWS
+    );
+    assert!(
+        routes.targets()[listed..]
+            .iter()
+            .all(|target| target.starts_with("/ftp.sra.ebi.ac.uk/")),
+        "the lock alone says what to download"
+    );
+    Ok(())
+}
+
+/// a study's runs under controlled access are left out, and the add says so, as a warning a
+/// script can match.
+#[test]
+fn an_ena_study_leaves_out_runs_under_controlled_access_and_says_so() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (one, two) = (md5(ROWS), md5(NOTES));
+    let routes = ena(
+        "PRJNA172563",
+        &[
+            ("SRR036297", &[]),
+            (
+                "SRR1236466",
+                &[
+                    ("SRR1236466_1.fastq.gz", ROWS, &one),
+                    ("SRR1236466_2.fastq.gz", NOTES, &two),
+                ],
+            ),
+        ],
+    )?;
+    let output = command(
+        &sandbox,
+        &routes,
+        &["--json", "add", "ena:PRJNA172563", "--as", "nhl"],
+    )
+    .output()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    let document = json(&output)?;
+    let warning = &document["warnings"][0];
+    assert_eq!(warning["kind"], "source.partial", "{document}");
+    assert_eq!(
+        warning["message"],
+        "1 of the 2 runs is under controlled access, so its files are left out"
+    );
+    let folder = sandbox.work().join("data/nhl/SRR1236466");
+    assert_eq!(fs::read(folder.join("SRR1236466_1.fastq.gz"))?, ROWS);
+    assert!(!sandbox.work().join("data/nhl/SRR036297").exists());
+    Ok(())
+}
+
+/// `get` takes an experiment's runs, and `--select` picks one run by its accession.
+#[test]
+fn get_selects_one_run_of_an_ena_experiment_by_its_accession() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (one, two) = (md5(ROWS), md5(NOTES));
+    let routes = ena(
+        "SRX079566",
+        &[
+            ("SRR292241", &[("SRR292241_1.fastq.gz", ROWS, &one)]),
+            ("SRR390728", &[("SRR390728_1.fastq.gz", NOTES, &two)]),
+        ],
+    )?;
+    let output = command(
+        &sandbox,
+        &routes,
+        &[
+            "get",
+            "ena:SRX079566",
+            "--select",
+            "SRR390728/*",
+            "--dir",
+            "runs",
+        ],
+    )
+    .output()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    let folder = sandbox.work().join("runs");
+    assert_eq!(
+        fs::read(folder.join("SRR390728/SRR390728_1.fastq.gz"))?,
+        NOTES
+    );
+    assert!(!folder.join("SRR292241").exists());
+    Ok(())
+}
+
+/// the MD5 ENA states checks the bytes its file server sends: other bytes are never placed.
+#[test]
+fn bytes_that_differ_from_enas_md5_are_refused() -> Result {
+    let sandbox = Sandbox::new()?;
+    let stated = md5(NOTES);
+    let routes = ena(
+        "ERR1160846",
+        &[("ERR1160846", &[("ERR1160846.fastq.gz", ROWS, &stated)])],
+    )?;
+    let output = command(
+        &sandbox,
+        &routes,
+        &["--json", "add", "ena:ERR1160846", "--as", "blank"],
+    )
+    .output()?;
+    assert_eq!(output.status.code(), Some(30), "{}", text(&output.stderr)?);
+    assert_eq!(json(&output)?["errors"][0]["kind"], "integrity.mismatch");
+    assert!(
+        !sandbox
+            .work()
+            .join("data/blank/ERR1160846.fastq.gz")
+            .exists()
+    );
+    Ok(())
+}
+
+const GEO_SERIES: &str = "/ftp.ncbi.nlm.nih.gov/geo/series/GSE1nnn/GSE1000";
+
+/// NCBI's file server for GSE1000: its folder, and the folders in it holding `(path, bytes)`
+/// files, as `matrix/GSE1000_series_matrix.txt.gz`, each index rounding sizes as NCBI's do.
+fn geo(files: &[(&str, &[u8])]) -> Result<Routes> {
+    let index = |entries: &[String]| -> Vec<Part> {
+        let links = entries
+            .iter()
+            .map(|entry| format!("<a href=\"{entry}\">{entry}</a>  2026-10-05 16:24  1.3M\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        reply(
+            "200 OK",
+            &[("Content-Type", "text/html;charset=UTF-8")],
+            format!("<pre><a href=\"/geo/series/GSE1nnn/\">Parent Directory</a>\n{links}</pre>")
+                .as_bytes(),
+        )
+    };
+    let mut folders: Vec<String> = Vec::new();
+    for (path, _) in files {
+        let (folder, _) = path.split_once('/').ok_or("a file outside a folder")?;
+        if !folders.iter().any(|known| known == folder) {
+            folders.push(folder.to_owned());
+        }
+    }
+    let mut routes = vec![(
+        format!("{GEO_SERIES}/"),
+        index(
+            &folders
+                .iter()
+                .map(|folder| format!("{folder}/"))
+                .collect::<Vec<_>>(),
+        ),
+    )];
+    for folder in &folders {
+        let names: Vec<String> = files
+            .iter()
+            .filter_map(|(path, _)| path.strip_prefix(&format!("{folder}/")).map(str::to_owned))
+            .collect();
+        routes.push((format!("{GEO_SERIES}/{folder}/"), index(&names)));
+    }
+    for (path, body) in files {
+        routes.push((format!("{GEO_SERIES}/{path}"), file(body, "\"v1\"")));
+    }
+    Routes::start(routes)
+}
+
+/// a pasted page of GEO's site is pinned by each file's SHA-256 and the size its download gave,
+/// not the size an index rounds, and a teammate's empty cache gets the same bytes from the lock
+/// alone.
+#[test]
+fn a_geo_series_is_pinned_by_its_bytes_and_synced_from_the_lock() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = geo(&[
+        ("matrix/GSE1000_series_matrix.txt.gz", ROWS),
+        ("suppl/filelist.txt", NOTES),
+    ])?;
+    let page = "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE1000";
+    let output = command(&sandbox, &routes, &["add", page, "--as", "gse1000"]).output()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    let work = sandbox.work();
+    let manifest = fs::read_to_string(work.join("data.toml"))?;
+    assert!(
+        manifest.contains("[datasets.gse1000]\nref = \"geo:GSE1000\"\n"),
+        "{manifest}"
+    );
+    let lock = fs::read_to_string(work.join("data.lock"))?;
+    assert!(
+        lock.contains(&format!(
+            "{{ path = \"matrix/GSE1000_series_matrix.txt.gz\", size = {}, sha256 = \"{}\", url = \"https://ftp.ncbi.nlm.nih.gov/geo/series/GSE1nnn/GSE1000/matrix/GSE1000_series_matrix.txt.gz\" }}",
+            ROWS.len(),
+            sha256_hex(ROWS)
+        )),
+        "{lock}"
+    );
+    assert_eq!(
+        fs::read(work.join("data/gse1000/suppl/filelist.txt"))?,
+        NOTES
+    );
+
+    let teammate = sandbox.folder("teammate")?;
+    for name in ["data.toml", "data.lock"] {
+        fs::copy(work.join(name), teammate.join(name))?;
+    }
+    let listed = routes.targets().len();
+    let synced = sandbox
+        .command_in(&teammate, &["sync", "--locked"])
+        .env("FETCHLOOM_TEST_SOURCES", &routes.url)
+        .env("FETCHLOOM_CACHE", sandbox.folder("teammate-cache")?)
+        .output()?;
+    ok(&synced)?;
+    assert_eq!(
+        fs::read(teammate.join("data/gse1000/matrix/GSE1000_series_matrix.txt.gz"))?,
+        ROWS
+    );
+    assert!(
+        routes.targets()[listed..]
+            .iter()
+            .all(|target| !target.ends_with('/')),
+        "the lock alone says what to download, so no index is read"
+    );
+    Ok(())
+}
+
+/// a pasted link to one of a series' folders on NCBI's file server takes that folder alone.
+#[test]
+fn get_takes_the_folder_a_pasted_geo_link_names() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = geo(&[
+        ("matrix/GSE1000_series_matrix.txt.gz", ROWS),
+        ("suppl/filelist.txt", NOTES),
+    ])?;
+    let folder = "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE1nnn/GSE1000/suppl/";
+    let output = command(&sandbox, &routes, &["get", folder, "--dir", "gse1000"]).output()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    let got = sandbox.work().join("gse1000");
+    assert_eq!(fs::read(got.join("suppl/filelist.txt"))?, NOTES);
+    assert!(!got.join("matrix").exists());
+    Ok(())
+}
+
+/// GEO remakes a series' files from time to time, and states no hash for them, so the SHA-256
+/// the lock pinned is what tells remade bytes apart: a sync that receives them refuses them.
+#[test]
+fn bytes_geo_remade_under_the_same_name_are_refused_by_the_lock() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = geo(&[("matrix/GSE1000_series_matrix.txt.gz", ROWS)])?;
+    let output = command(
+        &sandbox,
+        &routes,
+        &["add", "geo:GSE1000", "--as", "gse1000"],
+    )
+    .output()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    routes.change(vec![(
+        format!("{GEO_SERIES}/matrix/GSE1000_series_matrix.txt.gz"),
+        file(NOTES, "\"v2\""),
+    )]);
+    let teammate = sandbox.folder("teammate")?;
+    for name in ["data.toml", "data.lock"] {
+        fs::copy(sandbox.work().join(name), teammate.join(name))?;
+    }
+    let synced = sandbox
+        .command_in(&teammate, &["--json", "sync", "--locked"])
+        .env("FETCHLOOM_TEST_SOURCES", &routes.url)
+        .env("FETCHLOOM_CACHE", sandbox.folder("teammate-cache")?)
+        .output()?;
+    assert_eq!(synced.status.code(), Some(30), "{}", text(&synced.stderr)?);
+    assert_eq!(json(&synced)?["errors"][0]["kind"], "integrity.mismatch");
+    assert!(
+        !teammate
+            .join("data/gse1000/matrix/GSE1000_series_matrix.txt.gz")
+            .exists()
+    );
+    Ok(())
+}
+
+const DANDI_API: &str = "/api.dandiarchive.org/api/dandisets/000027";
+const DANDI_VERSION: &str = "0.210831.2033";
+
+/// dandi's answers for dandiset 000027, `embargo` as its status, whose newest published version
+/// holds `(path, bytes, stated SHA-256)` assets, and the bytes behind each one's blob on S3.
+fn dandi(embargo: &str, assets: &[(&str, &[u8], &str)]) -> Result<Routes> {
+    let version = format!("{DANDI_API}/versions/{DANDI_VERSION}");
+    let mut routes = vec![
+        (
+            format!("{DANDI_API}/"),
+            answer(&serde_json::json!({
+                "identifier": "000027",
+                "embargo_status": embargo,
+                "most_recent_published_version": {"version": DANDI_VERSION, "name": "a test dandiset"},
+                "draft_version": {"version": "draft", "name": "a test dandiset"},
+            }))?,
+        ),
+        (
+            format!("{version}/info/"),
+            answer(&serde_json::json!({
+                "version": DANDI_VERSION,
+                "name": "a test dandiset",
+                "dandiset": {"identifier": "000027", "embargo_status": embargo},
+                "metadata": {"license": ["spdx:CC-BY-4.0"], "doi": "10.48324/dandi.000027/0.210831.2033"},
+            }))?,
+        ),
+    ];
+    let mut results = Vec::new();
+    for (at, (path, body, sha256)) in assets.iter().enumerate() {
+        let blob = format!("blobs/2db/af0/2dbaf0fd-5003-4a0a-b4c0-bc8cdbdb382{at}");
+        results.push(serde_json::json!({
+            "asset_id": format!("1c095f5f-d1e2-45db-b807-fdcfea08c6d{at}"),
+            "blob": format!("2dbaf0fd-5003-4a0a-b4c0-bc8cdbdb382{at}"),
+            "zarr": null,
+            "path": path,
+            "size": body.len(),
+            "metadata": {
+                "digest": {"dandi:dandi-etag": "6ec084ca9d3be17ec194a8f700d65344-1", "dandi:sha2-256": sha256},
+                "contentUrl": [
+                    format!("https://api.dandiarchive.org/api/assets/1c095f5f-d1e2-45db-b807-fdcfea08c6d{at}/download/"),
+                    format!("https://dandiarchive.s3.amazonaws.com/{blob}"),
+                ],
+            },
+        }));
+        routes.push((
+            format!("/dandiarchive.s3.amazonaws.com/{blob}"),
+            file(body, &format!("\"{}\"", md5(body))),
+        ));
+    }
+    routes.push((
+        format!("{version}/assets/?metadata=true&order=path&page_size=1000"),
+        answer(&serde_json::json!({"count": assets.len(), "next": null, "previous": null, "results": results}))?,
+    ));
+    Routes::start(routes)
+}
+
+/// a command whose requests to dandi's API and its S3 bucket go to `routes`.
+fn dandi_command(sandbox: &Sandbox, routes: &Routes, args: &[&str]) -> Command {
+    let mut command = command(sandbox, routes, args);
+    command.env("FETCHLOOM_TEST_BUCKETS", &routes.url);
+    command
+}
+
+/// a dandiset is pinned at its newest published version with the SHA-256 dandi states for each
+/// asset, and a teammate's sync reads only the blobs data.lock names.
+#[test]
+fn a_dandiset_is_pinned_with_dandis_sha256_and_synced_from_the_lock() -> Result {
+    let sandbox = Sandbox::new()?;
+    let stated = sha256_hex(ROWS);
+    let routes = dandi("OPEN", &[("sub-RAT123/sub-RAT123.nwb", ROWS, &stated)])?;
+    let output =
+        dandi_command(&sandbox, &routes, &["add", "dandi:000027", "--as", "rat"]).output()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    let work = sandbox.work();
+    let lock = fs::read_to_string(work.join("data.lock"))?;
+    assert!(
+        lock.contains("resolved = \"dandi:000027@0.210831.2033\"")
+            && lock.contains(&format!("sha256 = \"{stated}\""))
+            && lock.contains("url = \"https://dandiarchive.s3.amazonaws.com/blobs/2db/af0/2dbaf0fd-5003-4a0a-b4c0-bc8cdbdb3820\""),
+        "{lock}"
+    );
+    assert_eq!(
+        fs::read(work.join("data/rat/sub-RAT123/sub-RAT123.nwb"))?,
+        ROWS
+    );
+    let teammate = sandbox.folder("teammate")?;
+    for name in ["data.toml", "data.lock"] {
+        fs::copy(work.join(name), teammate.join(name))?;
+    }
+    let listed = routes.targets().len();
+    let synced = sandbox
+        .command_in(&teammate, &["sync", "--locked"])
+        .env("FETCHLOOM_TEST_SOURCES", &routes.url)
+        .env("FETCHLOOM_TEST_BUCKETS", &routes.url)
+        .env("FETCHLOOM_CACHE", sandbox.folder("teammate-cache")?)
+        .output()?;
+    ok(&synced)?;
+    assert_eq!(
+        routes.targets()[listed..],
+        ["/dandiarchive.s3.amazonaws.com/blobs/2db/af0/2dbaf0fd-5003-4a0a-b4c0-bc8cdbdb3820"],
+        "the lock alone says what to download"
+    );
+    Ok(())
+}
+
+/// bytes whose SHA-256 is not the one dandi states for the asset are refused, and nothing is
+/// placed.
+#[test]
+fn bytes_that_differ_from_dandis_sha256_are_refused() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = dandi(
+        "OPEN",
+        &[("sub-RAT123/sub-RAT123.nwb", ROWS, &sha256_hex(NOTES))],
+    )?;
+    let output =
+        dandi_command(&sandbox, &routes, &["add", "dandi:000027", "--as", "rat"]).output()?;
+    let stderr = text(&output.stderr)?;
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!("expected {}", sha256_hex(NOTES))),
+        "{stderr}"
+    );
+    assert!(
+        !sandbox
+            .work()
+            .join("data/rat/sub-RAT123/sub-RAT123.nwb")
+            .exists()
+    );
+    Ok(())
+}
+
+/// an embargoed dandiset, which dandi shows to no one without an account, is refused with what
+/// that means, and no data.toml is written.
+#[test]
+fn an_embargoed_dandiset_is_refused_and_says_why() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = Routes::start(vec![(
+        format!("{DANDI_API}/"),
+        reply(
+            "401 Unauthorized",
+            &[("Content-Type", "application/json")],
+            br#"{"detail":"Authentication credentials were not provided."}"#,
+        ),
+    )])?;
+    let output = dandi_command(&sandbox, &routes, &["--json", "add", "dandi:000027"]).output()?;
+    assert_eq!(output.status.code(), Some(40), "{}", text(&output.stderr)?);
+    let said = json(&output)?;
+    assert_eq!(said["errors"][0]["kind"], "auth.required");
+    let message = said["errors"][0]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("embargo"), "{message}");
+    assert!(!sandbox.work().join("data.toml").exists());
+    Ok(())
+}
+
+/// a pasted page of a folder in a dandiset fetches that folder's assets alone.
+#[test]
+fn get_takes_the_folder_a_pasted_dandi_page_names() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = dandi(
+        "OPEN",
+        &[
+            ("sub-RAT123/sub-RAT123.nwb", ROWS, &sha256_hex(ROWS)),
+            ("sub-RAT124/sub-RAT124.nwb", NOTES, &sha256_hex(NOTES)),
+        ],
+    )?;
+    let page =
+        "https://dandiarchive.org/dandiset/000027/0.210831.2033/files?location=sub-RAT124%2F";
+    let output = dandi_command(&sandbox, &routes, &["get", page, "--dir", "rats"]).output()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    let rats = sandbox.work().join("rats");
+    assert_eq!(fs::read(rats.join("sub-RAT124/sub-RAT124.nwb"))?, NOTES);
+    assert!(!rats.join("sub-RAT123").exists());
+    Ok(())
+}
+
+const OPENNEURO: &str = "/openneuro.org/crn/graphql";
+const OPENNEURO_TREE: &str = "db72baeb3665a309db35d6ef649e117eb45a8a87";
+const OPENNEURO_README: &str = "b6aff27bdd11bd66b06f01339be7cd794c56f586";
+const OPENNEURO_SCAN: &str = "/s3.amazonaws.com/openneuro.org/ds000001/sub-01/sub-01_T1w.nii.gz?versionId=SHOhSfza0LCFpgctRH3sMZ8iwAGSUwIy";
+
+/// the link of a GraphQL query to openneuro's API at the stand-in, as fetchloom sends it.
+fn graphql(query: &str) -> String {
+    let encoded = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("query", query)
+        .finish();
+    format!("{OPENNEURO}?{encoded}")
+}
+
+/// the query for snapshot 1.0.0 of ds000001: its description and its top folder.
+fn openneuro_top() -> String {
+    graphql(
+        r#"query{snapshot(datasetId:"ds000001",tag:"1.0.0"){tag deprecated{reason} description{Name License DatasetDOI} files{id filename size directory annexed urls}}}"#,
+    )
+}
+
+/// the query for one folder of snapshot 1.0.0 of ds000001.
+fn openneuro_folder(tree: &str) -> String {
+    graphql(&format!(
+        r#"query{{snapshot(datasetId:"ds000001",tag:"1.0.0"){{files(tree:"{tree}"){{id filename size directory annexed urls}}}}}}"#
+    ))
+}
+
+/// openneuro's answers for snapshot 1.0.0 of ds000001: a README kept in git, `DataLad`'s own
+/// folder, and a folder holding one scan in git-annex under `key`, whose bytes are `scan`.
+fn openneuro(key: &str, scan: &[u8]) -> Result<Routes> {
+    let objects = format!(
+        "https://openneuro.org/crn/datasets/ds000001/objects/{OPENNEURO_README}?filename=README"
+    );
+    let top = serde_json::json!({"data": {"snapshot": {
+        "tag": "1.0.0",
+        "deprecated": null,
+        "description": {"Name": "Balloon Analog Risk-taking Task", "License": "CC0", "DatasetDOI": "10.18112/openneuro.ds000001.v1.0.0"},
+        "files": [
+            {"id": OPENNEURO_README, "filename": "README", "size": NOTES.len(), "directory": false, "annexed": false, "urls": [objects]},
+            {"id": "37e92e55882570ffb064bcb64423481b98e68da3", "filename": ".datalad", "size": 0, "directory": true, "annexed": false, "urls": []},
+            {"id": OPENNEURO_TREE, "filename": "sub-01", "size": 0, "directory": true, "annexed": false, "urls": []},
+        ],
+    }}});
+    let folder = serde_json::json!({"data": {"snapshot": {"files": [
+        {"id": key, "filename": "sub-01_T1w.nii.gz", "size": scan.len(), "directory": false, "annexed": true,
+         "urls": [format!("https://s3.amazonaws.com{}", OPENNEURO_SCAN.trim_start_matches("/s3.amazonaws.com"))]},
+    ]}}});
+    Routes::start(vec![
+        (openneuro_top(), answer(&top)?),
+        (openneuro_folder(OPENNEURO_TREE), answer(&folder)?),
+        (
+            format!(
+                "/openneuro.org/crn/datasets/ds000001/objects/{OPENNEURO_README}?filename=README"
+            ),
+            file(NOTES, &format!("\"{OPENNEURO_README}\"")),
+        ),
+        (
+            OPENNEURO_SCAN.to_owned(),
+            file(scan, &format!("\"{}\"", md5(scan))),
+        ),
+    ])
+}
+
+/// a command whose requests to openneuro's API and its S3 bucket go to `routes`.
+fn openneuro_command(sandbox: &Sandbox, routes: &Routes, args: &[&str]) -> Command {
+    let mut command = command(sandbox, routes, args);
+    command.env("FETCHLOOM_TEST_BUCKETS", &routes.url);
+    command
+}
+
+/// a snapshot is pinned with the SHA-256 its git-annex keys state, from the S3 links pinned to
+/// it, every query carrying the header openneuro's API asks of a query sent by GET. `DataLad`'s
+/// own folder is not asked for, and a teammate's sync reads only the files data.lock names.
+#[test]
+fn an_openneuro_snapshot_is_pinned_by_its_annex_keys_and_synced_from_the_lock() -> Result {
+    let sandbox = Sandbox::new()?;
+    let key = format!("SHA256E-s{}--{}.nii.gz", ROWS.len(), sha256_hex(ROWS));
+    let routes = openneuro(&key, ROWS)?;
+    let output = openneuro_command(
+        &sandbox,
+        &routes,
+        &["add", "openneuro:ds000001@1.0.0", "--as", "bart"],
+    )
+    .output()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    let work = sandbox.work();
+    let lock = fs::read_to_string(work.join("data.lock"))?;
+    assert!(
+        lock.contains("resolved = \"openneuro:ds000001@1.0.0\"")
+            && lock.contains(&format!("sha256 = \"{}\"", sha256_hex(ROWS)))
+            && lock.contains("url = \"https://s3.amazonaws.com/openneuro.org/ds000001/sub-01/sub-01_T1w.nii.gz?versionId=SHOhSfza0LCFpgctRH3sMZ8iwAGSUwIy\""),
+        "{lock}"
+    );
+    assert_eq!(fs::read(work.join("data/bart/README"))?, NOTES);
+    assert_eq!(
+        fs::read(work.join("data/bart/sub-01/sub-01_T1w.nii.gz"))?,
+        ROWS
+    );
+    let queries: Vec<String> = routes
+        .requests()
+        .into_iter()
+        .filter(|head| head.contains(OPENNEURO))
+        .collect();
+    assert_eq!(
+        queries.len(),
+        2,
+        "the top folder and sub-01, not .datalad: {queries:?}"
+    );
+    assert!(
+        queries.iter().all(|head| head
+            .to_ascii_lowercase()
+            .contains("apollo-require-preflight: true")),
+        "{queries:?}"
+    );
+    let teammate = sandbox.folder("teammate")?;
+    for name in ["data.toml", "data.lock"] {
+        fs::copy(work.join(name), teammate.join(name))?;
+    }
+    let listed = routes.targets().len();
+    let synced = sandbox
+        .command_in(&teammate, &["sync", "--locked"])
+        .env("FETCHLOOM_TEST_SOURCES", &routes.url)
+        .env("FETCHLOOM_TEST_BUCKETS", &routes.url)
+        .env("FETCHLOOM_CACHE", sandbox.folder("teammate-cache")?)
+        .output()?;
+    ok(&synced)?;
+    let mut fetched = routes.targets()[listed..].to_vec();
+    fetched.sort();
+    assert_eq!(
+        fetched,
+        [
+            format!(
+                "/openneuro.org/crn/datasets/ds000001/objects/{OPENNEURO_README}?filename=README"
+            ),
+            OPENNEURO_SCAN.to_owned(),
+        ],
+        "the lock alone says what to download"
+    );
+    Ok(())
+}
+
+/// bytes whose MD5 is not the one an old dataset's git-annex key states are refused, and
+/// nothing is placed.
+#[test]
+fn bytes_that_differ_from_an_openneuro_annex_key_are_refused() -> Result {
+    let sandbox = Sandbox::new()?;
+    let key = format!("MD5E-s{}--{}.nii.gz", ROWS.len(), md5(NOTES));
+    let routes = openneuro(&key, ROWS)?;
+    let output = openneuro_command(
+        &sandbox,
+        &routes,
+        &["add", "openneuro:ds000001@1.0.0", "--as", "bart"],
+    )
+    .output()?;
+    let stderr = text(&output.stderr)?;
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("MD5"), "{stderr}");
+    assert!(
+        !sandbox
+            .work()
+            .join("data/bart/sub-01/sub-01_T1w.nii.gz")
+            .exists()
+    );
+    Ok(())
+}
+
+/// a dataset openneuro shows to no one without an account is refused with what that means, and
+/// no data.toml is written.
+#[test]
+fn a_private_openneuro_dataset_is_refused_and_says_why() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = Routes::start(vec![(
+        graphql(r#"query{dataset(id:"ds004999"){latestSnapshot{tag}}}"#),
+        answer(&serde_json::json!({
+            "errors": [{"message": "You do not have access to read this dataset.", "path": ["dataset"]}],
+            "data": {"dataset": null},
+        }))?,
+    )])?;
+    let output =
+        openneuro_command(&sandbox, &routes, &["--json", "add", "openneuro:ds004999"]).output()?;
+    assert_eq!(output.status.code(), Some(40), "{}", text(&output.stderr)?);
+    let said = json(&output)?;
+    assert_eq!(said["errors"][0]["kind"], "auth.required");
+    let message = said["errors"][0]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("openneuro:ds004999"), "{message}");
+    assert!(!sandbox.work().join("data.toml").exists());
+    Ok(())
+}

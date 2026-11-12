@@ -225,14 +225,21 @@ impl Context {
         let google = net::Google::new(
             self.settings.gcs_buckets.value.clone(),
             Arc::new(crate::auth::env),
-        );
+        )
+        .with_drive(self.settings.drive_folders.value.clone());
         #[cfg(debug_assertions)]
         let google = google.with_token_endpoint(net::test_token_endpoint());
+        let azure = net::Azure::new(
+            self.settings.azure_containers.value.clone(),
+            Arc::new(crate::auth::env),
+        );
         let net = Net::new(options, self.work.clone(), self.stop.clone(), notify)
+            .with_memory(self.settings.memory.value)
             .with_rate(self.rate.clone())
             .with_allowed_origins(self.allowed())
             .with_signing(signing)
             .with_google(google)
+            .with_azure(azure)
             .with_retries(self.settings.retries.value)
             .with_host_jobs(self.settings.host_jobs.value)
             .with_timeout(self.settings.timeout.value);
@@ -625,6 +632,7 @@ pub(crate) fn run() -> ExitCode {
                 context.threads = context.threads.at_most(threads.value);
             }
             crate::cache::set_hash_batches(settings.hash_batches());
+            crate::cache::set_hash_workers(context.threads.limit(settings.hash_workers()));
             crate::source::set_most_files(settings.most_files.value);
             crate::archive::set_limits(settings.archive_limits());
             context.settings = settings;

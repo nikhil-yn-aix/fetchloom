@@ -1,6 +1,6 @@
 # cloud buckets
 
-fetchloom lists and downloads S3 and google cloud storage buckets over HTTPS, without an AWS or google SDK. a public bucket needs no account; a private S3 bucket you list in the `s3_buckets` setting is read with your AWS keys, which a profile may also get from a program or, for a sign-in or a role, from the AWS CLI, and a private cloud storage bucket you list in the `gcs_buckets` setting with your google application default credentials.
+fetchloom lists and downloads S3 and google cloud storage buckets over HTTPS, without an AWS or google SDK. a public bucket needs no account; a private S3 bucket you list in the `s3_buckets` setting is read with your AWS keys, which a profile may also get from a program or, for a sign-in or a role, from the AWS CLI, and a private cloud storage bucket you list in the `gcs_buckets` setting with your google application default credentials. azure blob containers have [a page of their own](azure.md).
 
 ```sh
 fetchloom add s3://openneuro.org/ds000001/
@@ -74,7 +74,7 @@ keys come from where the AWS tools keep them, in this order:
    3. `credential_process`, a program that prints the keys.
    4. `aws_access_key_id` and `aws_secret_access_key` in `~/.aws/config`.
 
-a profile is never passed over for another identity: one that signs in or takes on a role on a machine without the AWS CLI fails with `auth.required`, exit 40, and says to install it. an `AWS_PROFILE` neither file has fails with `usage`, exit 2.
+`fetchloom auth` names where the keys would come from, a program by name, without running it. a profile is never passed over for another identity: one that signs in or takes on a role on a machine without the AWS CLI fails with `auth.required`, exit 40, and says to install it. an `AWS_PROFILE` neither file has fails with `usage`, exit 2.
 
 the region a request is signed for is the one its host names, as `s3.eu-west-1.amazonaws.com` does, else the one S3 named for the bucket, else `AWS_REGION`, `AWS_DEFAULT_REGION` or the profile's `region`, else `us-east-1`. a signed listing names the bucket's region in its object links, so a later run signs them for it. cloudflare r2 signs for `auto`, and backblaze and wasabi take the region in their host.
 
@@ -88,7 +88,7 @@ a `credential_process`, or the AWS CLI for a sign-in or a role, runs only once a
 
 - the setting is split into words as the AWS CLI splits it, by shell quoting on linux and macos and by the windows rules on windows. no shell runs it, so `$HOME`, `~`, pipes and `;` reach the program as written. the program is a full path, or a name found in a folder on PATH. a folder PATH names relatively, such as `.`, is never searched, since it would be whatever folder fetchloom runs in, and a program named by a relative path fails with `usage`, exit 2. the AWS CLI is found the same way.
 - the program runs from its own folder with nothing on its input. fetchloom reads up to 64 KiB of what it prints on stdout as the JSON AWS defines for `credential_process`: `Version` 1, `AccessKeyId`, `SecretAccessKey`, and `SessionToken` and `Expiration` for keys that expire. stderr is never read. nothing the program prints reaches a message, a log, `--json` output or a file, and the keys stay in memory for the run.
-- one run serves every request for the buckets those keys sign for. keys with an `Expiration` are asked for again 5 minutes before it, or halfway for keys that hold less than 10 minutes. requests that need new keys at the same moment wait for one run.
+- one run serves every request for the buckets those keys sign for. keys with an `Expiration` are asked for again 5 minutes before it, or halfway for keys that hold less than 10 minutes. requests that need new keys at the same moment wait for one run. a request S3 refuses because its keys expired anyway, as after a jump in this machine's clock, fails with S3's refusal and is not tried again with new keys; run the command again.
 - a program that fails, prints no keys fetchloom can read, gives keys that have expired or has given none within a minute fails the request with `auth.required`, exit 40, and every later request for that bucket fails the same way. no request goes without a key or with other keys instead. ctrl-c ends the program.
 
 a profile whose sign-in has expired, as the AWS CLI reports with exit code 255:
@@ -117,7 +117,9 @@ the credentials are google's application default credentials, found as google's 
 
 a service account asks for the read-only storage scope, `devstorage.read_only`; a login's token carries the scopes you granted when you signed in, cloud storage among them by default. fetchloom keeps a token until 5 minutes before it expires, then asks for a new one, and a token cloud storage refuses with 401, as an expired or revoked one, is replaced once. it never asks a metadata server for the identity of the machine it runs on, so on a google cloud virtual machine use a key file or a login. files of other kinds, for workload identity federation or service account impersonation, are refused with `auth.required`, never passed over for another identity; so is a file that names a token endpoint other than google's, or a `GOOGLE_APPLICATION_CREDENTIALS` file that cannot be read, which fails with `usage`, exit 2.
 
-no key, token or login reaches data.toml, data.lock, the cache, logs or `--json` output. messages name the identity, such as `the service account loader@lab-project.iam.gserviceaccount.com in /home/ada/keys/lab.json`, and never what it signs with.
+`fetchloom auth` names the file and whose credentials it holds. no key, token or login reaches data.toml, data.lock, the cache, logs or `--json` output. messages name the identity, such as `the service account loader@lab-project.iam.gserviceaccount.com in /home/ada/keys/lab.json`, and never what it signs with.
+
+the same credentials read the [private google drive folders and files](google-drive.md#private-files-and-folders) that `drive_folders` lists, with a scope of their own.
 
 ## access and limits
 
@@ -132,7 +134,7 @@ a listed bucket with no keys on this machine:
 
 ```text
 error: s3://lab-raw/2026/ is private: S3 refused to list it without a key, and no AWS keys were found
-  help: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or AWS_PROFILE to a profile in ~/.aws/credentials
+  help: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or AWS_PROFILE to a profile with keys in ~/.aws/credentials, a credential_process, or sso or a role through the AWS CLI. see https://nikhil-yn-aix.github.io/fetchloom/user/sources/buckets.html#private-s3-buckets
 ```
 
 a cloud storage bucket `gcs_buckets` does not list:

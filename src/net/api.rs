@@ -2,6 +2,10 @@
 
 use std::borrow::Cow;
 use std::future::Future;
+use std::sync::Arc;
+
+mod memo;
+pub(super) use memo::{Memo, Sent};
 
 use reqwest::header;
 use serde::de::DeserializeOwned;
@@ -20,11 +24,43 @@ const LARGEST: usize = 64 * 1024 * 1024;
 pub(crate) trait Api: Sync {
     fn get(&self, url: &Url) -> impl Future<Output = Result<Response, Error>> + Send;
 
+    /// a GET that also carries `headers`, as a GraphQL server's guard against requests from
+    /// other sites asks of a query sent by GET. the network keeps its answer for the run by the
+    /// link and every header it carried, so one query never gets another's answer. a test's
+    /// network that answers by link alone may answer as [`Api::get`] does.
+    fn get_with(
+        &self,
+        url: &Url,
+        headers: Extra,
+    ) -> impl Future<Output = Result<Response, Error>> + Send {
+        let _ = headers;
+        self.get(url)
+    }
+
     /// one try at a GET, for a hint a person can do without: an answer a retry or a wait for a
     /// rate limit would get past fails at once instead.
     fn get_once(&self, url: &Url) -> impl Future<Output = Result<Response, Error>> + Send {
         self.get(url)
     }
+
+    /// tells the network that drive refused item `id` without a token, and asks whether drive's
+    /// api may be asked about it with one. a network that sends no google credentials says no.
+    fn drive_refused<'a>(
+        &'a self,
+        _id: &'a str,
+    ) -> impl Future<Output = Result<super::Private, Error>> + Send + 'a {
+        std::future::ready(Ok(super::Private::Unlisted))
+    }
+}
+
+/// headers a request carries besides those the network gives it, by name and value.
+pub(crate) type Extra = &'static [(&'static str, &'static str)];
+
+/// `request` with the `extra` headers.
+fn with_extra(request: reqwest::RequestBuilder, extra: Extra) -> reqwest::RequestBuilder {
+    extra.iter().fold(request, |request, (name, value)| {
+        request.header(*name, *value)
+    })
 }
 
 /// what a server answered, with the few headers sources read.
@@ -45,7 +81,9 @@ pub(crate) struct Response {
     pub(crate) keyed: Option<crate::source::Keyed>,
     /// how a request for a cloud storage bucket went out: with a google token or not, and why.
     pub(crate) authorized: Option<super::Authorized>,
-    pub(crate) body: Vec<u8>,
+    /// how a request to google drive's api went out: with a google token or not, and whose.
+    pub(crate) drive: Option<super::DriveAnswered>,
+    pub(crate) body: Arc<Vec<u8>>,
 }
 
 impl Response {
@@ -64,23 +102,43 @@ impl Response {
 
 impl Api for Net {
     async fn get(&self, url: &Url) -> Result<Response, Error> {
-        self.get_for(url, false).await
+        Box::pin(self.get_for(url, false, &[])).await
+    }
+
+    async fn get_with(&self, url: &Url, headers: Extra) -> Result<Response, Error> {
+        Box::pin(self.get_for(url, false, headers)).await
+    }
+
+    fn drive_refused<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> impl Future<Output = Result<super::Private, Error>> + Send + 'a {
+        Net::drive_refused(self, id)
     }
 
     async fn get_once(&self, url: &Url) -> Result<Response, Error> {
         let url = self.asking(url)?;
-        if self
-            .paces
-            .holds(&host(&url).to_ascii_lowercase(), std::time::Instant::now())
-        {
+        if self.paces.holds(
+            &host(&url).to_ascii_lowercase(),
+            tokio::time::Instant::now().into_std(),
+        ) {
             return Err(Error::new(
                 Kind::NetworkStatus,
                 format!("{} asked for a pause", host(&url)),
             ));
         }
-        let _permits = self.permit(&url).await?;
-        match self.answer(&url, false).await {
-            Ok(response) => Ok(response),
+        let mut permits = Some(self.permit(&url).await?);
+        match self
+            .answer(
+                &url,
+                false,
+                false,
+                Some(super::Holding::new(&url, &mut permits)),
+                &[],
+            )
+            .await
+        {
+            Ok((response, _)) => Ok(response),
             Err(Failure::Final(err)) => Err(err),
             Err(Failure::Transient { reason, .. } | Failure::Limited { reason, .. }) => {
                 Err(Error::new(Kind::NetworkStatus, reason))
@@ -93,24 +151,170 @@ impl Net {
     /// [`Api::get`] for what a mirror gives, its marker or a tree, which mirror-only mode lets a
     /// request ask a mirror for.
     pub(crate) async fn mirror_get(&self, url: &Url) -> Result<Response, Error> {
-        self.get_for(url, true).await
+        let url = self.asking(url)?;
+        self.get_unmemoized(&url, true, false, &[])
+            .await
+            .map(|(response, _)| response)
     }
 
-    async fn get_for(&self, url: &Url, mirror: bool) -> Result<Response, Error> {
-        let url = &self.asking(url)?;
-        let _permits = self.permit(url).await?;
+    pub(crate) fn with_memory(mut self, bytes: u64) -> Self {
+        self.metadata = Memo::new(bytes / 16);
+        self
+    }
+
+    async fn get_for(&self, url: &Url, mirror: bool, extra: Extra) -> Result<Response, Error> {
+        let url = self.asking(url)?;
+        self.may_ask(&url, mirror, None)
+            .map_err(|failure| match failure {
+                Failure::Final(error) => error,
+                Failure::Transient { reason, .. } | Failure::Limited { reason, .. } => {
+                    Error::new(Kind::NetworkRefused, reason)
+                }
+            })?;
+        loop {
+            self.stop.check()?;
+            let Some(key) = self.metadata_key(&url, mirror, extra).await? else {
+                return self
+                    .get_unmemoized(&url, mirror, false, extra)
+                    .await
+                    .map(|(response, _)| response);
+            };
+            match self.metadata.find(key.clone()) {
+                memo::Found::Ready(response) => {
+                    if key.sent.current(self.wire()?) {
+                        return Ok(response);
+                    }
+                }
+                memo::Found::Waiting(flight) => {
+                    tokio::select! {
+                        () = flight.finished() => {}
+                        () = self.stop.asked() => return Err(failure::interrupted(&url)),
+                    }
+                    self.stop.check()?;
+                    if let Some(key) = self.metadata_key(&url, mirror, extra).await?
+                        && key.sent.current(self.wire()?)
+                        && let Some(response) = flight.response(&key)
+                    {
+                        return Ok(response);
+                    }
+                }
+                memo::Found::Fetching(claim) => {
+                    let (response, sent) = self.get_unmemoized(&url, mirror, true, extra).await?;
+                    if let Some(sent) = sent
+                        && sent.sent.current(self.wire()?)
+                    {
+                        claim.keep(sent, &response);
+                    }
+                    return Ok(response);
+                }
+                memo::Found::Unkept => {
+                    return self
+                        .get_unmemoized(&url, mirror, false, extra)
+                        .await
+                        .map(|(response, _)| response);
+                }
+            }
+        }
+    }
+
+    async fn metadata_key(
+        &self,
+        url: &Url,
+        mirror: bool,
+        extra: Extra,
+    ) -> Result<Option<memo::Key>, Error> {
+        let bucket = self.signing.locate(url);
+        let stored = self.google.locate(url);
+        let container = self.azure.locate(url);
+        #[cfg(debug_assertions)]
+        let local = stand_in(url).inspect(|local| self.typed(local));
+        #[cfg(debug_assertions)]
+        let url = local.as_ref().unwrap_or(url);
+        let wire = self.wire()?;
+        let client = wire.lane(super::Lane::Shared, url)?;
+        let signer = self
+            .signing
+            .signer(bucket.as_ref(), std::time::SystemTime::now(), &self.stop)
+            .await?;
+        let tokened =
+            self.google_bearer(stored.as_ref(), 0)
+                .await
+                .map_err(|failure| match failure {
+                    Failure::Final(error) => error,
+                    Failure::Transient { reason, .. } | Failure::Limited { reason, .. } => {
+                        Error::new(Kind::NetworkStatus, reason)
+                    }
+                })?;
+        let blobbed = self
+            .azure_hop(container.as_ref(), 0)
+            .map_err(|failure| match failure {
+                Failure::Final(error) => error,
+                Failure::Transient { reason, .. } | Failure::Limited { reason, .. } => {
+                    Error::new(Kind::NetworkStatus, reason)
+                }
+            })?;
+        let request = match &signer {
+            Some(signer) => super::signed(
+                client.get(url.clone()),
+                signer.headers(url, std::time::SystemTime::now()),
+            )?,
+            None => self
+                .request(client, &blobbed.url(url), true)
+                .headers(tokened.headers())
+                .headers(blobbed.headers()),
+        }
+        .header(
+            header::ACCEPT,
+            "application/json, text/html;q=0.9, */*;q=0.8",
+        );
+        let request = with_extra(request, extra);
+        let (authorized, drive) = tokened.metadata_scope();
+        let authorized = authorized.or_else(|| blobbed.authorized());
+        Ok(Sent::capture(wire, url, &request).map(|sent| memo::Key {
+            sent,
+            keyed: bucket
+                .as_ref()
+                .map(|located| located.keyed(signer.as_ref())),
+            authorized,
+            drive: drive.map(Arc::new),
+            mirror,
+        }))
+    }
+
+    async fn get_unmemoized(
+        &self,
+        url: &Url,
+        mirror: bool,
+        memoized: bool,
+        extra: Extra,
+    ) -> Result<(Response, Option<memo::Key>), Error> {
+        let mut permits = Some(self.permit(url).await?);
         let mut retry = Retry::new(self, url);
         loop {
-            match self.answer(url, mirror).await {
+            self.keep_permit(url, &mut permits).await?;
+            match self
+                .answer(
+                    url,
+                    mirror,
+                    memoized,
+                    Some(super::Holding::new(url, &mut permits)),
+                    extra,
+                )
+                .await
+            {
                 Ok(response) => return Ok(response),
                 Err(Failure::Final(err)) => return Err(err),
                 Err(Failure::Limited { reason, wait }) => {
+                    Self::release_for_wait(&mut permits);
                     retry.limited(reason, wait, false).await?;
                 }
                 Err(Failure::Transient {
                     reason,
                     retry_after,
-                }) => retry.wait(reason, retry_after, false).await?,
+                }) => {
+                    Self::release_for_wait(&mut permits);
+                    retry.wait(reason, retry_after, false).await?;
+                }
             }
         }
     }
@@ -141,14 +345,34 @@ impl Net {
         Ok(url)
     }
 
-    async fn answer(&self, url: &Url, mirror: bool) -> Result<Response, Failure> {
+    async fn answer(
+        &self,
+        url: &Url,
+        mirror: bool,
+        memoized: bool,
+        holding: Option<super::Holding<'_>>,
+        extra: Extra,
+    ) -> Result<(Response, Option<memo::Key>), Failure> {
         let mut response = self
-            .send_on(super::Lane::Shared, url, mirror, |request| {
-                request.header(
-                    header::ACCEPT,
-                    "application/json, text/html;q=0.9, */*;q=0.8",
-                )
-            })
+            .send_on(
+                if memoized {
+                    super::Lane::Metadata
+                } else {
+                    super::Lane::Shared
+                },
+                url,
+                mirror,
+                |request| {
+                    with_extra(
+                        request.header(
+                            header::ACCEPT,
+                            "application/json, text/html;q=0.9, */*;q=0.8",
+                        ),
+                        extra,
+                    )
+                },
+                holding,
+            )
             .await?;
         let status = response.status();
         tracing::debug!(url = %super::Shown(url), status = status.as_u16(), "answer");
@@ -173,6 +397,18 @@ impl Net {
         let region = text(header::HeaderName::from_static("x-amz-bucket-region"));
         let keyed = response.extensions().get::<crate::source::Keyed>().cloned();
         let authorized = response.extensions().get::<super::Authorized>().cloned();
+        let drive = response.extensions().get::<super::DriveAnswered>().cloned();
+        let sent = response
+            .extensions()
+            .get::<Sent>()
+            .cloned()
+            .map(|sent| memo::Key {
+                sent,
+                keyed: keyed.clone(),
+                authorized: authorized.clone(),
+                drive: drive.clone().map(Arc::new),
+                mirror,
+            });
         let final_url = response.url().clone();
         let mut body = Vec::new();
         loop {
@@ -211,16 +447,23 @@ impl Net {
                 }
             }
         }
-        Ok(Response {
-            status: status.as_u16(),
-            url: final_url,
-            next,
-            total,
-            region,
-            keyed,
-            authorized,
-            body,
-        })
+        if let Some(answered) = &drive {
+            self.drive_heard(answered, status.as_u16(), &body)?;
+        }
+        Ok((
+            Response {
+                status: status.as_u16(),
+                url: final_url,
+                next,
+                total,
+                region,
+                keyed,
+                authorized,
+                drive,
+                body: Arc::new(body),
+            },
+            sent,
+        ))
     }
 }
 
@@ -244,18 +487,21 @@ fn test_endpoint(url: &Url) -> Option<Url> {
 /// it set one.
 #[cfg(debug_assertions)]
 pub(super) fn stand_in(url: &Url) -> Option<Url> {
-    test_bucket(url).or_else(|| test_source(url))
+    test_bucket(url)
+        .or_else(|| test_source(url))
+        .or_else(|| test_drive(url))
 }
 
-/// local object storage for CLI tests, listings and object bytes alike: a request to an S3 or
-/// cloud storage host goes to `/<host><path>` on the test server instead. release builds never
-/// read this override.
+/// local object storage for CLI tests, listings and object bytes alike: a request to an S3, cloud
+/// storage or azure blob host goes to `/<host><path>` on the test server instead. release builds
+/// never read this override.
 #[cfg(debug_assertions)]
 fn test_bucket(url: &Url) -> Option<Url> {
     let host = url.host_str()?;
     let storage = host.ends_with(".amazonaws.com")
         || host == "storage.googleapis.com"
-        || host.ends_with(".storage.googleapis.com");
+        || host.ends_with(".storage.googleapis.com")
+        || host.ends_with(".blob.core.windows.net");
     if !storage {
         return None;
     }
@@ -274,11 +520,38 @@ fn test_source(url: &Url) -> Option<Url> {
     let host = url.host_str()?;
     if !matches!(
         host,
-        "datadryad.org" | "data.mendeley.com" | "api.github.com" | "github.com" | "gitlab.com"
+        "datadryad.org"
+            | "data.mendeley.com"
+            | "api.github.com"
+            | "github.com"
+            | "gitlab.com"
+            | "www.ebi.ac.uk"
+            | "ftp.sra.ebi.ac.uk"
+            | "ftp.ncbi.nlm.nih.gov"
+            | "api.dandiarchive.org"
+            | "openneuro.org"
     ) {
         return None;
     }
     let mut local = local_test_server("FETCHLOOM_TEST_SOURCES")?;
+    local.set_path(&format!("/{host}{}", url.path()));
+    local.set_query(url.query());
+    local.set_fragment(None);
+    Some(local)
+}
+
+/// a local stand-in for google drive: its folder pages, its download host and its api. a request
+/// to one of their hosts goes to `/<host><path>` on the test server instead. release builds never
+/// read this override.
+#[cfg(debug_assertions)]
+fn test_drive(url: &Url) -> Option<Url> {
+    let host = url.host_str()?;
+    let drive = matches!(host, "drive.google.com" | "drive.usercontent.google.com")
+        || (host == "www.googleapis.com" && url.path().starts_with("/drive/"));
+    if !drive {
+        return None;
+    }
+    let mut local = local_test_server("FETCHLOOM_TEST_DRIVE")?;
     local.set_path(&format!("/{host}{}", url.path()));
     local.set_query(url.query());
     local.set_fragment(None);
@@ -653,3 +926,6 @@ mod tests {
         assert_eq!(response.total, Some(47));
     }
 }
+
+#[cfg(test)]
+mod memo_tests;

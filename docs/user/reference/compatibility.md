@@ -99,6 +99,10 @@ fetchloom talks to each source's public web API. when a source changes its API, 
 | dataverse | native API: `/api/datasets/:persistentId`, `/api/access/datafile` | dataverse.harvard.edu |
 | dryad | API v2: datasets, versions and files | datadryad.org for listings; downloads, which need an API account, against a local stand-in |
 | mendeley data | the public API under `/public-api` that its site uses: a version, its folders and their files | data.mendeley.com |
+| ENA | portal API: `filereportcount` and `filereport` for read runs | www.ebi.ac.uk, its files on ftp.sra.ebi.ac.uk over https |
+| GEO | the folder indexes of NCBI's file server under `/geo` | ftp.ncbi.nlm.nih.gov over https |
+| DANDI | API: a dandiset, a version's `info/` and its `assets/` with `metadata=true`, in pages | api.dandiarchive.org, its blobs on dandiarchive.s3.amazonaws.com over https |
+| OpenNeuro | GraphQL by GET with `apollo-require-preflight`: a dataset's newest snapshot, a snapshot's description and its folders, one at a time | openneuro.org, its files on s3.amazonaws.com/openneuro.org over https |
 | osf | API v2 and its file storage links | api.osf.io |
 | hugging face | hub API under `/api` and `resolve` links | huggingface.co |
 | kaggle | public API v1 | api.kaggle.com |
@@ -106,6 +110,7 @@ fetchloom talks to each source's public web API. when a source changes its API, 
 | gitlab releases | REST API v4: a release by tag, or the newest through its permalink | gitlab.com |
 | s3 buckets | ListObjectsV2 and GetObject, anonymous or with AWS signature version 4, path-style at other services | aws s3 for anonymous reads; signatures against AWS's published examples and a local stand-in; minio, r2, b2, wasabi and ceph from their documentation only |
 | google cloud storage buckets | JSON API v1 and object links, anonymous or with an OAuth 2.0 access token from application default credentials: a service account's signed assertion or a gcloud login's refresh token | storage.googleapis.com for anonymous reads; the token request and the bearer token against google's published OAuth 2.0 flows and a local stand-in |
+| azure blob containers | `List Blobs` and blob links in version 2020-10-02 of the REST API, anonymous or with a SAS from the settings or `AZURE_STORAGE_SAS_TOKEN` | `<account>.blob.core.windows.net` |
 | DOIs | doi.org handle API, then the repository it names | doi.org |
 | plain links | HTTP/1.1 and HTTP/2 over https; range requests resume and split downloads where the server allows | any server |
 

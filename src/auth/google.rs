@@ -17,6 +17,8 @@ use crate::source::Var;
 
 /// the scope of a token that reads cloud storage.
 pub(crate) const STORAGE_READ: &str = "https://www.googleapis.com/auth/devstorage.read_only";
+/// the scope of a token that reads google drive: every file its account can see.
+pub(crate) const DRIVE_READ: &str = "https://www.googleapis.com/auth/drive.readonly";
 /// where every token comes from, whatever a credentials file names.
 pub(crate) const TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 /// the token endpoints a credentials file may name: all google's, all answering as the first.
@@ -116,6 +118,16 @@ fn gcloud_file(var: Var<'_>, windows: bool) -> Option<PathBuf> {
 }
 
 impl Credentials {
+    /// the file the credentials came from and, for a service account, its email, as `auth`
+    /// lists them. a person's login names no email.
+    pub(crate) fn described(&self) -> (&Path, Option<&str>) {
+        let email = match &self.identity {
+            Identity::Service { email, .. } => Some(email.as_str()),
+            Identity::Person { .. } => None,
+        };
+        (&self.path, email)
+    }
+
     /// who the credentials sign in as, as messages name them.
     pub(crate) fn shown(&self) -> String {
         match &self.identity {
@@ -238,7 +250,7 @@ struct Answer {
 
 /// `said` with control characters escaped and at most 300 characters kept, so a server's words
 /// cannot rewrite a terminal or flood it.
-fn plain(said: &str) -> String {
+pub(crate) fn plain(said: &str) -> String {
     let mut shown = String::new();
     for (count, character) in said.chars().enumerate() {
         if count == 300 {

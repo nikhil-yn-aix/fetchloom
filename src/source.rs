@@ -4,18 +4,22 @@
 //! were accepted.
 
 mod bucket;
+mod dandi;
 mod dataverse;
 mod doi;
-mod drive;
+pub(crate) mod drive;
 mod dropbox;
 mod dryad;
+mod ena;
 mod figshare;
+mod geo;
 mod github;
 mod gitlab;
 mod hf;
 pub(crate) mod kaggle;
 pub(crate) mod local;
 mod mendeley;
+mod openneuro;
 mod osf;
 #[cfg(test)]
 pub(crate) mod recorded;
@@ -30,7 +34,12 @@ use std::path::PathBuf;
 use tracing::Instrument as _;
 use url::Url;
 
-pub(crate) use bucket::{Bucket, GcsBucket, Keyed, Signing, unversioned, with_version};
+pub(crate) use bucket::{
+    AzureContainer, Bucket, GcsBucket, Keyed, Sas, Signing, VERSION as AZURE_VERSION,
+    account_of as azure_account, is_account as is_azure_account,
+    is_container as is_azure_container, unversioned, with_version,
+};
+pub(crate) use drive::DriveId;
 
 use crate::digest::{Md5, Sha256};
 use crate::error::{Error, Kind};
@@ -102,6 +111,10 @@ pub(crate) enum Reference {
     Mendeley(mendeley::Dataset),
     GitHub(github::Release),
     GitLab(gitlab::Release),
+    Ena(ena::Accession),
+    Geo(geo::Accession),
+    Dandi(dandi::Dandiset),
+    OpenNeuro(openneuro::Dataset),
     Figshare(figshare::Article),
     Dataverse(dataverse::Dataset),
     Osf(osf::Node),
@@ -152,6 +165,10 @@ impl Parsed {
             ),
         );
         Err(match &self.reference {
+            Reference::Url(url) if url.host_str().and_then(bucket::account_of).is_some() => error
+                .help(
+                    "keep the SAS out of the link: list the container in azure_containers and set AZURE_STORAGE_SAS_TOKEN to the SAS, or download the file once with `fetchloom get`",
+                ),
             Reference::Url(_) | Reference::Dropbox(_) => error.help(
                 "use a link that works without it, or download the file once with `fetchloom get`",
             ),
@@ -299,6 +316,10 @@ impl Reference {
             "mendeley" => whole(Reference::Mendeley(mendeley::Dataset::parse(rest)?)),
             "github" => whole(Reference::GitHub(github::Release::parse(rest)?)),
             "gitlab" => whole(Reference::GitLab(gitlab::Release::parse(rest)?)),
+            "ena" => whole(Reference::Ena(ena::Accession::parse(rest)?)),
+            "geo" => whole(Reference::Geo(geo::Accession::parse(rest)?)),
+            "dandi" => whole(Reference::Dandi(dandi::Dandiset::parse(rest)?)),
+            "openneuro" => whole(Reference::OpenNeuro(openneuro::Dataset::parse(rest)?)),
             "figshare" => whole(Reference::Figshare(figshare::Article::parse(rest)?)),
             "dataverse" => whole(Reference::Dataverse(dataverse::Dataset::parse(rest)?)),
             "osf" => whole(Reference::Osf(osf::Node::parse(rest)?)),
@@ -311,6 +332,10 @@ impl Reference {
             )?)),
             "gs" => whole(Reference::Bucket(bucket::Prefix::parse(
                 bucket::Store::Gcs,
+                rest,
+            )?)),
+            "azure" => whole(Reference::Bucket(bucket::Prefix::parse(
+                bucket::Store::Azure,
                 rest,
             )?)),
             _ => Err(unknown(text)),
@@ -402,6 +427,10 @@ impl Reference {
             Reference::Mendeley(dataset) => dataset.resolve(api).await,
             Reference::GitHub(release) => release.resolve(api).await,
             Reference::GitLab(release) => release.resolve(api).await,
+            Reference::Ena(accession) => accession.resolve(api).await,
+            Reference::Geo(accession) => accession.resolve(api).await,
+            Reference::Dandi(dandiset) => dandiset.resolve(api).await,
+            Reference::OpenNeuro(dataset) => dataset.resolve(api, folders).await,
             Reference::Figshare(article) => article.resolve(api).await,
             Reference::Dataverse(dataset) => dataset.resolve(api).await,
             Reference::Osf(node) => node.resolve(api).await,
@@ -426,6 +455,10 @@ impl fmt::Display for Reference {
             Reference::Mendeley(dataset) => write!(f, "{dataset}"),
             Reference::GitHub(release) => write!(f, "{release}"),
             Reference::GitLab(release) => write!(f, "{release}"),
+            Reference::Ena(accession) => write!(f, "{accession}"),
+            Reference::Geo(accession) => write!(f, "{accession}"),
+            Reference::Dandi(dandiset) => write!(f, "{dandiset}"),
+            Reference::OpenNeuro(dataset) => write!(f, "{dataset}"),
             Reference::Figshare(article) => write!(f, "{article}"),
             Reference::Dataverse(dataset) => write!(f, "{dataset}"),
             Reference::Osf(node) => write!(f, "{node}"),
@@ -458,6 +491,11 @@ pub(crate) fn fetch_plan(url: &Url) -> Fetch {
 /// bytes show the wrapper, and its listed size is no expectation for them.
 pub(crate) fn may_wrap(url: &Url) -> bool {
     kaggle::may_wrap(url)
+}
+
+/// how far apart requests to `host` start, for a host that asks for that, as NCBI's do.
+pub(crate) fn spacing(host: &str) -> Option<std::time::Duration> {
+    geo::spacing(host)
 }
 
 /// a source's own error for a download it refused, when it says more than the status.
@@ -558,17 +596,12 @@ fn link(text: &str) -> Result<Parsed, Error> {
                 .map(|(record, file)| parsed(Reference::Zenodo(record), file))
         })
         .or_else(|| {
-            dryad::Dataset::from_link(&url).map(|dataset| parsed(Reference::Dryad(dataset), None))
-        })
-        .or_else(|| {
-            mendeley::Dataset::from_link(&url)
-                .map(|dataset| parsed(Reference::Mendeley(dataset), None))
-        })
-        .or_else(|| {
-            github::Release::from_link(&url).map(|release| parsed(Reference::GitHub(release), None))
-        })
-        .or_else(|| {
-            gitlab::Release::from_link(&url).map(|release| parsed(Reference::GitLab(release), None))
+            repository_link(&url).map(|(reference, folder)| Parsed {
+                reference,
+                file: None,
+                folder,
+                secret: secret.clone(),
+            })
         })
         .or_else(|| {
             figshare::Article::from_link(&url)
@@ -614,6 +647,37 @@ fn link(text: &str) -> Result<Parsed, Error> {
     Ok(routed)
 }
 
+/// a pasted link to a page of a repository whose links name no single file: the dataset the
+/// page shows, and the folder inside it a link to one names, as a GEO folder's does.
+fn repository_link(url: &Url) -> Option<(Reference, Option<String>)> {
+    let whole = |reference| (reference, None);
+    dryad::Dataset::from_link(url)
+        .map(|dataset| whole(Reference::Dryad(dataset)))
+        .or_else(|| {
+            mendeley::Dataset::from_link(url).map(|dataset| whole(Reference::Mendeley(dataset)))
+        })
+        .or_else(|| {
+            github::Release::from_link(url).map(|release| whole(Reference::GitHub(release)))
+        })
+        .or_else(|| {
+            gitlab::Release::from_link(url).map(|release| whole(Reference::GitLab(release)))
+        })
+        .or_else(|| {
+            ena::Accession::from_link(url).map(|accession| whole(Reference::Ena(accession)))
+        })
+        .or_else(|| {
+            geo::Accession::from_link(url)
+                .map(|(accession, folder)| (Reference::Geo(accession), folder))
+        })
+        .or_else(|| {
+            dandi::Dandiset::from_link(url)
+                .map(|(dandiset, folder)| (Reference::Dandi(dandiset), folder))
+        })
+        .or_else(|| {
+            openneuro::Dataset::from_link(url).map(|dataset| whole(Reference::OpenNeuro(dataset)))
+        })
+}
+
 /// repository file pages have a stable raw endpoint, unlike their HTML view.
 fn raw_link(url: &Url) -> Option<Url> {
     let parts: Vec<_> = url.path_segments()?.collect();
@@ -653,6 +717,16 @@ fn known_host(url: &Url) -> Option<&'static str> {
         "zenodo.org" | "www.zenodo.org" => "zenodo",
         "datadryad.org" | "www.datadryad.org" => "dryad",
         "data.mendeley.com" if !url.path().starts_with("/public-files/") => "mendeley data",
+        "www.ncbi.nlm.nih.gov" | "ncbi.nlm.nih.gov" if url.path().starts_with("/geo/") => "geo",
+        "dandiarchive.org" | "www.dandiarchive.org" => "dandi",
+        "openneuro.org" | "www.openneuro.org" if !url.path().starts_with("/crn/") => "openneuro",
+        "www.ebi.ac.uk" | "ebi.ac.uk"
+            if ["/ena/browser/view/", "/ena/data/view/"]
+                .iter()
+                .any(|page| url.path().starts_with(page)) =>
+        {
+            "ena"
+        }
         host if figshare::is_portal(host) && !url.path().starts_with("/ndownloader/") => "figshare",
         "osf.io" | "www.osf.io" => "osf",
         "huggingface.co" | "www.huggingface.co" | "hf.co" => "hugging face",
@@ -877,6 +951,16 @@ mod tests {
         }
         let plain = parse("https://zenodo.org/records/3608990?download=1");
         assert!(plain.check_shareable().is_ok());
+        let sas = parse(
+            "https://lab.blob.core.windows.net/raw/a.csv?sv=2022-11-02&sr=c&sp=rl&se=2026-12-31&sig=abc",
+        );
+        let error = sas.check_shareable().unwrap_err();
+        assert!(!error.message.contains("abc"), "{}", error.message);
+        let help = error.help.unwrap_or_default();
+        assert!(
+            help.contains("AZURE_STORAGE_SAS_TOKEN") && help.contains("azure_containers"),
+            "{help}"
+        );
     }
 
     #[test]
@@ -933,6 +1017,163 @@ mod tests {
             "https://example.org/org/repo/blob/main/data.csv",
         ] {
             assert_eq!(parse(unchanged).reference.to_string(), unchanged);
+        }
+    }
+
+    /// accessions of the read archives and of GEO, and the pages that show them, find their
+    /// source, written as each archive writes them.
+    #[test]
+    fn archive_accessions_and_pages_find_their_source() {
+        for (text, canonical) in [
+            ("ena:SRR390728", "ena:SRR390728"),
+            ("ena:srr390728", "ena:SRR390728"),
+            ("ena:submitted/ERR1160846", "ena:submitted/ERR1160846"),
+            ("ena:fastq/PRJNA172563", "ena:PRJNA172563"),
+            (
+                "https://www.ebi.ac.uk/ena/browser/view/SRX079566",
+                "ena:SRX079566",
+            ),
+            (
+                "https://www.ebi.ac.uk/ena/browser/view/PRJNA172563?show=reads",
+                "ena:PRJNA172563",
+            ),
+            ("geo:GSE1000", "geo:GSE1000"),
+            ("geo:gsm2666939", "geo:GSM2666939"),
+            (
+                "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GPL96",
+                "geo:GPL96",
+            ),
+            (
+                "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE1nnn/GSE1000/",
+                "geo:GSE1000",
+            ),
+        ] {
+            assert_eq!(parse(text).reference.to_string(), canonical, "{text}");
+        }
+    }
+
+    /// a container is written with its account, and a pasted link to a container or a folder
+    /// in one is read as that. a link to one blob stays a link, as one to an S3 object does.
+    #[test]
+    fn azure_containers_and_their_links_find_their_source() {
+        for (text, canonical) in [
+            (
+                "azure:azureopendatastorage/mnist/",
+                "azure:azureopendatastorage/mnist/",
+            ),
+            (
+                "azure:AzureOpenDataStorage/mnist",
+                "azure:azureopendatastorage/mnist/",
+            ),
+            (
+                "azure:azureopendatastorage/mnist/t10k-labels",
+                "azure:azureopendatastorage/mnist/t10k-labels",
+            ),
+            (
+                "https://azureopendatastorage.blob.core.windows.net/mnist/",
+                "azure:azureopendatastorage/mnist/",
+            ),
+            (
+                "https://azureopendatastorage.blob.core.windows.net/mnist",
+                "azure:azureopendatastorage/mnist/",
+            ),
+            (
+                "https://azureopendatastorage.blob.core.windows.net/mnist/processedManifest/",
+                "azure:azureopendatastorage/mnist/processedManifest/",
+            ),
+            (
+                "https://azureopendatastorage.blob.core.windows.net/mnist/t10k-labels-idx1-ubyte.gz",
+                "https://azureopendatastorage.blob.core.windows.net/mnist/t10k-labels-idx1-ubyte.gz",
+            ),
+        ] {
+            assert_eq!(parse(text).reference.to_string(), canonical, "{text}");
+        }
+        for bad in [
+            "azure:mnist",
+            "azure:azureopendatastorage/",
+            "azure:open_data/mnist/",
+            "azure:azureopendatastorage/MNIST/",
+            "azure:azureopendatastorage/mn--ist/",
+        ] {
+            let error = Reference::parse(bad).unwrap_err();
+            assert_eq!(error.kind, Kind::ReferenceInvalid, "{bad}");
+        }
+    }
+
+    /// a dandiset is its number, at a version or the newest, and a pasted page of one, or of a
+    /// folder in one, is read as that, the folder as what to select.
+    #[test]
+    fn dandisets_and_their_pages_find_their_source() {
+        for (text, canonical, select) in [
+            ("dandi:000027", "dandi:000027", &[][..]),
+            ("DANDI:000027", "dandi:000027", &[]),
+            (
+                "dandi:000027@0.210831.2033",
+                "dandi:000027@0.210831.2033",
+                &[],
+            ),
+            ("dandi:000027@draft", "dandi:000027@draft", &[]),
+            (
+                "https://dandiarchive.org/dandiset/000027",
+                "dandi:000027",
+                &[],
+            ),
+            (
+                "https://dandiarchive.org/dandiset/000027/0.210831.2033",
+                "dandi:000027@0.210831.2033",
+                &[],
+            ),
+            (
+                "https://dandiarchive.org/dandiset/000027/draft/files?location=sub-RAT123%2F",
+                "dandi:000027@draft",
+                &["sub-RAT123/**"],
+            ),
+        ] {
+            let parsed = parse(text);
+            assert_eq!(parsed.reference.to_string(), canonical, "{text}");
+            assert_eq!(parsed.select(), select, "{text}");
+        }
+        for bad in [
+            "dandi:27",
+            "dandi:0000271",
+            "dandi:000027@",
+            "dandi:000027@1.0",
+        ] {
+            let error = Reference::parse(bad).unwrap_err();
+            assert_eq!(error.kind, Kind::ReferenceInvalid, "{bad}");
+        }
+    }
+
+    /// an openneuro dataset is its accession, at a snapshot or the newest, and a pasted page of
+    /// it or of one of its snapshots, where its DOI leads, is read as that.
+    #[test]
+    fn openneuro_datasets_and_their_pages_find_their_source() {
+        for (text, canonical) in [
+            ("openneuro:ds000001", "openneuro:ds000001"),
+            ("openneuro:DS000001@1.0.0", "openneuro:ds000001@1.0.0"),
+            (
+                "https://openneuro.org/datasets/ds000001",
+                "openneuro:ds000001",
+            ),
+            (
+                "https://openneuro.org/datasets/ds000001/versions/1.0.0",
+                "openneuro:ds000001@1.0.0",
+            ),
+            (
+                "https://openneuro.org/datasets/ds000001/versions/1.0.0/download",
+                "openneuro:ds000001@1.0.0",
+            ),
+        ] {
+            assert_eq!(parse(text).reference.to_string(), canonical, "{text}");
+        }
+        for bad in [
+            "openneuro:ds1",
+            "openneuro:ds000001@",
+            "openneuro:ds000001@1.0\"0",
+            "openneuro:sub000001",
+        ] {
+            let error = Reference::parse(bad).unwrap_err();
+            assert_eq!(error.kind, Kind::ReferenceInvalid, "{bad}");
         }
     }
 
@@ -1197,7 +1438,8 @@ mod tests {
                 region: None,
                 keyed: None,
                 authorized: None,
-                body: b"not json".to_vec(),
+                drive: None,
+                body: std::sync::Arc::new(b"not json".to_vec()),
             };
             let error = json::<serde_json::Value>(&reference, &response).unwrap_err();
             let text = format!("{} {}", error.message, error.details.join(" "));

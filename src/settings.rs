@@ -17,7 +17,7 @@ pub(crate) use resources::Level;
 use crate::error::{Error, Kind};
 use crate::machine::Machine;
 use crate::mirror::Location;
-use crate::source::{Bucket, GcsBucket};
+use crate::source::{AzureContainer, Bucket, DriveId, GcsBucket};
 use crate::units;
 
 /// reads one environment variable, so tests can give each run its own.
@@ -42,7 +42,7 @@ const MOST_MEMORY: u64 = 4 << 30;
 /// the settings file's name, in fetchloom's folder beside the credentials file.
 const FILE: &str = "settings.toml";
 /// the keys the settings file takes, each with the variable that overrides it.
-const KEYS: [(&str, &str); 19] = [
+const KEYS: [(&str, &str); 21] = [
     ("cache", "FETCHLOOM_CACHE"),
     ("resources", "FETCHLOOM_RESOURCES"),
     ("jobs", "FETCHLOOM_JOBS"),
@@ -58,6 +58,8 @@ const KEYS: [(&str, &str); 19] = [
     ("allowed_origins", "FETCHLOOM_ALLOWED_ORIGINS"),
     ("s3_buckets", "FETCHLOOM_S3_BUCKETS"),
     ("gcs_buckets", "FETCHLOOM_GCS_BUCKETS"),
+    ("azure_containers", "FETCHLOOM_AZURE_CONTAINERS"),
+    ("drive_folders", "FETCHLOOM_DRIVE_FOLDERS"),
     ("mirrors", "FETCHLOOM_MIRRORS"),
     ("mirrors_only", "FETCHLOOM_MIRRORS_ONLY"),
     ("push_to", "FETCHLOOM_PUSH_TO"),
@@ -65,16 +67,25 @@ const KEYS: [(&str, &str); 19] = [
 ];
 /// the keys that hold a list: an array of text in the settings file, text separated by commas in
 /// a variable.
-const LISTS: [&str; 4] = ["allowed_origins", "s3_buckets", "gcs_buckets", "mirrors"];
+const LISTS: [&str; 6] = [
+    "allowed_origins",
+    "s3_buckets",
+    "gcs_buckets",
+    "azure_containers",
+    "drive_folders",
+    "mirrors",
+];
 /// the keys that hold true or false.
 const BOOLEANS: [&str; 1] = ["mirrors_only"];
 /// the keys an empty variable clears rather than leaving to the settings file: who may be
 /// reached, which buckets keys sign for, where requests go and where push writes, so blanking one
 /// for a run cannot leave the file's choice in force.
-const CLEARED: [&str; 6] = [
+const CLEARED: [&str; 8] = [
     "allowed_origins",
     "s3_buckets",
     "gcs_buckets",
+    "azure_containers",
+    "drive_folders",
     "mirrors",
     "mirrors_only",
     "push_to",
@@ -381,6 +392,12 @@ pub(crate) struct Settings {
     /// the cloud storage buckets a request may carry a token of this machine's google
     /// credentials for, after cloud storage refused it without one.
     pub(crate) gcs_buckets: Set<Vec<GcsBucket>>,
+    /// the azure containers a request may carry a SAS for, its entry's own or the one in
+    /// `AZURE_STORAGE_SAS_TOKEN`, after azure refused it without one.
+    pub(crate) azure_containers: Set<Vec<AzureContainer>>,
+    /// the google drive folders and files a request to drive's api may carry a token of this
+    /// machine's google credentials for, after drive refused them without one.
+    pub(crate) drive_folders: Set<Vec<DriveId>>,
     /// the folders and web servers asked for pinned files before their sources, in order.
     pub(crate) mirrors: Set<Vec<Location>>,
     /// whether requests may go to the mirrors alone, never to a source.
@@ -412,6 +429,8 @@ impl Settings {
             allowed_origins: Set::default(Vec::new()),
             s3_buckets: Set::default(Vec::new()),
             gcs_buckets: Set::default(Vec::new()),
+            azure_containers: Set::default(Vec::new()),
+            drive_folders: Set::default(Vec::new()),
             mirrors: Set::default(Vec::new()),
             mirrors_only: Set::default(false),
             push_to: Set::default(None),
@@ -492,6 +511,8 @@ impl Settings {
             allowed_origins: origins(&given, "allowed_origins")?,
             s3_buckets: buckets(&given, "s3_buckets")?,
             gcs_buckets: gcs_buckets(&given, "gcs_buckets")?,
+            azure_containers: azure_containers(&given, "azure_containers")?,
+            drive_folders: drive_folders(&given, "drive_folders")?,
             mirrors: mirrors(&given, "mirrors")?,
             mirrors_only: boolean(&given, "mirrors_only", false)?,
             push_to: push_folder(&given, "push_to")?,
@@ -513,6 +534,21 @@ impl Settings {
             bytes: self.archive_size.value,
             ratio: self.archive_ratio.value,
             memory: (self.steady_memory / 4).max(defaults.memory),
+        }
+    }
+
+    /// the CPU budget for checksum lanes; lean must not retain an extra lane's byte batches.
+    pub(crate) fn hash_workers(&self) -> usize {
+        if matches!(
+            self.threads,
+            Some(Set {
+                origin: Origin::Resources(Level::Lean),
+                ..
+            })
+        ) {
+            1
+        } else {
+            self.machine.processors
         }
     }
 
@@ -872,6 +908,77 @@ fn gcs_buckets(given: &Given<'_>, key: &str) -> Result<Set<Vec<GcsBucket>>, Erro
         value: buckets,
         origin,
     })
+}
+
+/// the azure containers `key` lists, separated by commas: `azure:account/container`, or the
+/// container's link, which may carry its SAS as the azure portal gives one. none when it is unset
+/// or empty.
+fn azure_containers(given: &Given<'_>, key: &str) -> Result<Set<Vec<AzureContainer>>, Error> {
+    let Some((entries, origin, named)) = given.list(key) else {
+        return Ok(Set::default(Vec::new()));
+    };
+    let mut containers: Vec<AzureContainer> = Vec::new();
+    for entry in entries
+        .iter()
+        .map(|entry| entry.trim())
+        .filter(|entry| !entry.is_empty())
+    {
+        let Some(container) = AzureContainer::parse(entry) else {
+            return Err(Error::new(
+                Kind::Usage,
+                format!(
+                    "{named} holds \"{}\", which is not a container such as azure:lab/raw or its link",
+                    crate::net::mask_query(entry)
+                ),
+            )
+            .help(format!(
+                "{} to send a SAS to none, or list containers as azure:account/container, or as the container's link with its SAS, separated by commas",
+                undo(origin, key)
+            )));
+        };
+        let known = |listed: &AzureContainer| {
+            listed.account() == container.account() && listed.name() == container.name()
+        };
+        if !containers.iter().any(known) {
+            containers.push(container);
+        }
+    }
+    Ok(Set {
+        value: containers,
+        origin,
+    })
+}
+
+/// the google drive folders and files `key` lists, separated by commas: ids, or the links drive
+/// gives when they are shared. none when it is unset or empty.
+fn drive_folders(given: &Given<'_>, key: &str) -> Result<Set<Vec<DriveId>>, Error> {
+    let Some((entries, origin, named)) = given.list(key) else {
+        return Ok(Set::default(Vec::new()));
+    };
+    let mut ids = Vec::new();
+    for entry in entries
+        .iter()
+        .map(|entry| entry.trim())
+        .filter(|entry| !entry.is_empty())
+    {
+        let Some(id) = DriveId::parse(entry) else {
+            return Err(Error::new(
+                Kind::Usage,
+                format!(
+                    "{named} holds \"{}\", which is not a google drive folder or file: its id or the link drive gives when you share it",
+                    crate::net::mask_query(entry)
+                ),
+            )
+            .help(format!(
+                "{} to send google credentials to drive for nothing, or list ids or sharing links, separated by commas",
+                undo(origin, key)
+            )));
+        };
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(Set { value: ids, origin })
 }
 
 /// the mirrors `key` lists, in order: folders, and http or https addresses. a relative folder in
@@ -1269,7 +1376,7 @@ mod tests {
         assert_eq!(
             unknown.help.as_deref(),
             Some(
-                "the settings file takes cache, resources, jobs, host_jobs, retries, timeout, ask_above, memory, most_files, archive_files, archive_size, archive_ratio, allowed_origins, s3_buckets, gcs_buckets, mirrors, mirrors_only, push_to, build_floor, each a number or text"
+                "the settings file takes cache, resources, jobs, host_jobs, retries, timeout, ask_above, memory, most_files, archive_files, archive_size, archive_ratio, allowed_origins, s3_buckets, gcs_buckets, azure_containers, drive_folders, mirrors, mirrors_only, push_to, build_floor, each a number or text"
             )
         );
     }
@@ -1374,6 +1481,38 @@ mod tests {
             assert_eq!(error.message, said, "{name}");
             assert_eq!(error.help.as_deref(), Some(help), "{name}");
         }
+    }
+
+    #[test]
+    fn lean_keeps_required_checksums_on_existing_workers() {
+        for (level, processors, ceiling, expected) in [
+            ("default", 12, 8, 8),
+            ("default", 12, 2, 2),
+            ("lean", 12, 2, 1),
+            ("max", 12, 8, 8),
+            ("max", 1, 8, 1),
+        ] {
+            let mut settings = read(&[("FETCHLOOM_RESOURCES", level)], None).unwrap();
+            settings.machine.processors = processors;
+            let cap = crate::threads::Threads::default().at_most(ceiling);
+            assert_eq!(
+                cap.limit(settings.hash_workers()),
+                expected,
+                "{level} on {processors} CPUs"
+            );
+        }
+        let mut explicit = read(
+            &[("FETCHLOOM_RESOURCES", "lean"), ("FETCHLOOM_THREADS", "8")],
+            None,
+        )
+        .unwrap();
+        explicit.machine.processors = 12;
+        let cap = crate::threads::Threads::default().at_most(8);
+        assert_eq!(
+            cap.limit(explicit.hash_workers()),
+            8,
+            "a named ceiling overrides the level"
+        );
     }
 
     #[test]
@@ -1763,6 +1902,154 @@ mod tests {
                 error.help.as_deref(),
                 Some(
                     "unset FETCHLOOM_GCS_BUCKETS to send google credentials to none, or list buckets as gs://name, separated by commas"
+                )
+            );
+        }
+    }
+
+    /// containers are named by account and container, or by link, which in the settings file
+    /// may carry the container's own SAS. the SAS never shows, not even in a refused entry.
+    #[test]
+    fn azure_containers_name_containers_and_keep_their_sas_unshown() {
+        let shown = |settings: &Settings| -> Vec<String> {
+            settings
+                .azure_containers
+                .value
+                .iter()
+                .map(|container| format!("{container:?}"))
+                .collect()
+        };
+        assert_eq!(
+            read(&[], None).unwrap().azure_containers,
+            Set::default(vec![])
+        );
+        let set = read(
+            &[(
+                "FETCHLOOM_AZURE_CONTAINERS",
+                " azure:Lab/raw, https://lab.blob.core.windows.net/scans/ ,azure:lab/raw/,",
+            )],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            shown(&set),
+            [
+                "AzureContainer(azure:lab/raw)",
+                "AzureContainer(azure:lab/scans)"
+            ]
+        );
+        assert_eq!(set.azure_containers.origin, Origin::Environment);
+        let filed = file(
+            "azure_containers = [\"https://lab.blob.core.windows.net/raw?sv=2022-11-02&sr=c&sp=rl&sig=abc%3D\"]\n",
+        )
+        .unwrap();
+        let set = Settings::read(&env(&[]), filed.clone(), machine(None)).unwrap();
+        assert_eq!(shown(&set), ["AzureContainer(azure:lab/raw with a SAS)"]);
+        assert_eq!(
+            set.azure_containers.value[0]
+                .sas()
+                .map(crate::source::Sas::query),
+            Some("sv=2022-11-02&sr=c&sp=rl&sig=abc%3D")
+        );
+        assert_eq!(set.azure_containers.origin, Origin::File);
+        let cleared = Settings::read(
+            &env(&[("FETCHLOOM_AZURE_CONTAINERS", " ")]),
+            filed,
+            machine(None),
+        )
+        .unwrap();
+        assert_eq!(
+            cleared.azure_containers,
+            Set {
+                value: Vec::new(),
+                origin: Origin::Environment
+            }
+        );
+        for (entry, said) in [
+            ("azure:lab", "azure:lab"),
+            ("azure:lab/Raw", "azure:lab/Raw"),
+            ("gs://lab-raw", "gs://lab-raw"),
+            (
+                "http://lab.blob.core.windows.net/raw",
+                "http://lab.blob.core.windows.net/raw",
+            ),
+            (
+                "https://lab.blob.core.windows.net/raw/scans",
+                "https://lab.blob.core.windows.net/raw/scans",
+            ),
+            (
+                "https://lab.blob.core.windows.net/raw?sp=rl&sig=abc",
+                "https://lab.blob.core.windows.net/raw?sp=***&sig=***",
+            ),
+        ] {
+            let error = read(&[("FETCHLOOM_AZURE_CONTAINERS", entry)], None).unwrap_err();
+            assert_eq!(error.kind, Kind::Usage, "{entry}");
+            assert_eq!(
+                error.message,
+                format!(
+                    "FETCHLOOM_AZURE_CONTAINERS holds \"{said}\", which is not a container such as azure:lab/raw or its link"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn drive_folders_name_drive_ids() {
+        const LAB: &str = "1AbCdEfGhIjKlMnOpQrStUvWxYz012345";
+        const SCANS: &str = "0B-ScansFolder_2019";
+        const NOTES: &str = "1notesFileIdOfTheLab";
+        let shown = |settings: &Settings| -> Vec<String> {
+            settings
+                .drive_folders
+                .value
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(read(&[], None).unwrap().drive_folders, Set::default(vec![]));
+        let listed = format!(
+            " {LAB}, https://drive.google.com/drive/folders/{SCANS}?usp=sharing ,drive:{NOTES},https://drive.google.com/file/d/{LAB}/view,"
+        );
+        let set = read(&[("FETCHLOOM_DRIVE_FOLDERS", listed.as_str())], None).unwrap();
+        assert_eq!(shown(&set), [LAB, SCANS, NOTES]);
+        assert_eq!(set.drive_folders.origin, Origin::Environment);
+        let filed = file(&format!("drive_folders = [\"drive:folders/{SCANS}\"]\n")).unwrap();
+        let set = Settings::read(&env(&[]), filed.clone(), machine(None)).unwrap();
+        assert_eq!(shown(&set), [SCANS]);
+        assert_eq!(set.drive_folders.origin, Origin::File);
+        // a blank variable clears what the file lists, so nothing on drive gets a token
+        let cleared = Settings::read(
+            &env(&[("FETCHLOOM_DRIVE_FOLDERS", " ")]),
+            filed,
+            machine(None),
+        )
+        .unwrap();
+        assert_eq!(
+            cleared.drive_folders,
+            Set {
+                value: Vec::new(),
+                origin: Origin::Environment
+            }
+        );
+        for entry in [
+            "lab-data",
+            "gs://lab-private",
+            "drive:folders/short",
+            "https://example.org/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz012345",
+            "1AbCdEfGhIjKlMnOp/QrStUvWxYz012345",
+        ] {
+            let error = read(&[("FETCHLOOM_DRIVE_FOLDERS", entry)], None).unwrap_err();
+            assert_eq!(error.kind, Kind::Usage, "{entry}");
+            assert_eq!(
+                error.message,
+                format!(
+                    "FETCHLOOM_DRIVE_FOLDERS holds \"{entry}\", which is not a google drive folder or file: its id or the link drive gives when you share it"
+                )
+            );
+            assert_eq!(
+                error.help.as_deref(),
+                Some(
+                    "unset FETCHLOOM_DRIVE_FOLDERS to send google credentials to drive for nothing, or list ids or sharing links, separated by commas"
                 )
             );
         }

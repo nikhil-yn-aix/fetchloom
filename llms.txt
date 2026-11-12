@@ -62,13 +62,18 @@ agents and scripts pass `--json`, which makes stdout one JSON document with no c
 - [dataverse](docs/user/sources/dataverse.md): published dataset and file versions
 - [dryad](docs/user/sources/dryad.md): published dataset versions, downloaded with an API account's key
 - [mendeley data](docs/user/sources/mendeley.md): published dataset versions and their folders
+- [ENA](docs/user/sources/ena.md): the read files of runs, experiments, samples and studies, by accession, including runs from NCBI's SRA
+- [GEO](docs/user/sources/geo.md): the files GEO keeps for a series, a sample or a platform, pinned by their bytes since NCBI states no checksums
+- [DANDI](docs/user/sources/dandi.md): a dandiset's assets at one version, by number, page link or DOI, checked against the SHA-256 dandi states; embargoed dandisets are refused
+- [OpenNeuro](docs/user/sources/openneuro.md): a dataset's files at one snapshot, by accession, page link or DOI, checked against the SHA-256 or MD5 their git-annex keys state; private datasets are refused
 - [OSF](docs/user/sources/osf.md): osfstorage files and folders
 - [hugging face](docs/user/sources/hugging-face.md): repository commits and gated access
 - [kaggle](docs/user/sources/kaggle.md): dataset versions and competitions
-- [google drive](docs/user/sources/google-drive.md): shared files and folders
+- [google drive](docs/user/sources/google-drive.md): shared files and folders, and private ones read through drive's api with google application default credentials once `drive_folders` lists them, with a service account or a login through an oauth client of your own
 - [dropbox](docs/user/sources/dropbox.md): shared files and folder zips
 - [github and gitlab releases](docs/user/sources/releases.md): the files of a release at its tag, and github's limit of 60 requests an hour without a key
 - [cloud buckets](docs/user/sources/buckets.md): `s3://`, `s3:https://` and `gs://` prefixes, private S3 buckets read with AWS keys once `s3_buckets` lists them, and private cloud storage buckets read with google application default credentials once `gcs_buckets` lists them
+- [azure blob storage](docs/user/sources/azure.md): `azure:<account>/<container>/<prefix>` and container links, checked against the MD5 azure states, and private containers read with a SAS once `azure_containers` lists them
 
 ## reference
 

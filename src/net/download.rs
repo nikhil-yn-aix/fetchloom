@@ -121,6 +121,7 @@ impl Fetch {
             origin: Origin::Cache,
             version,
             arrived: None,
+            asked: Duration::ZERO,
         })
     }
 
@@ -265,23 +266,46 @@ pub(crate) struct Fetched {
     /// when the last byte this run received arrived, before the disk kept the file. none when
     /// nothing was received.
     pub(crate) arrived: Option<Instant>,
+    /// how long the download waited for a person to say whether it may go on, as its size
+    /// asks, which its time leaves out.
+    pub(crate) asked: Duration,
 }
 
 impl Fetched {
     /// how long the downloads among `fetched` took from `started`: until their last byte
     /// arrived, so the time a slow disk takes to keep them does not count against the link, and
-    /// until now, which counts it. with nothing received, the time since `started` for both.
+    /// until now, which counts it. each leaves out the time it waited for a person's answer, so
+    /// the batch ends with the latest of them once that is left out. with nothing received, the
+    /// time since `started` for both.
     pub(crate) fn transfer<'a>(
         fetched: impl IntoIterator<Item = &'a Fetched>,
         started: Instant,
     ) -> units::Took {
-        let all = started.elapsed();
-        let arrived = fetched
+        Fetched::transfer_until(fetched, started, Instant::now())
+    }
+
+    /// [`Fetched::transfer`], with `now` as the moment it ends.
+    fn transfer_until<'a>(
+        fetched: impl IntoIterator<Item = &'a Fetched>,
+        started: Instant,
+        now: Instant,
+    ) -> units::Took {
+        let all = now.saturating_duration_since(started);
+        // the latest last byte without each one's wait for an answer, and the latest that came
+        let latest = fetched
             .into_iter()
-            .filter_map(|fetched| fetched.arrived)
-            .max()
-            .map_or(all, |arrived| arrived.saturating_duration_since(started));
-        units::Took { arrived, all }
+            .filter_map(|fetched| {
+                let arrived = fetched.arrived?.saturating_duration_since(started);
+                Some((arrived.saturating_sub(fetched.asked), arrived))
+            })
+            .reduce(|(own, came), (other, then)| (own.max(other), came.max(then)));
+        match latest {
+            Some((arrived, came)) => units::Took {
+                arrived,
+                all: arrived.saturating_add(all.saturating_sub(came)),
+            },
+            None => units::Took { arrived: all, all },
+        }
     }
 }
 
@@ -422,7 +446,16 @@ impl Net {
     ) -> Result<Fetched, Error> {
         // one span per file, so a timeline shows each download as a bar with its link
         let span = tracing::debug_span!("download", url = %crate::net::Shown(&fetch.url));
-        tracing::Instrument::instrument(self.download_in_span(fetch, cache, on), span).await
+        let result =
+            tracing::Instrument::instrument(self.download_in_span(fetch, cache, on), span).await;
+        if !fetch.mirror
+            && result
+                .as_ref()
+                .is_err_and(|error| error.kind == Kind::ReferenceUnresolved)
+        {
+            self.metadata.invalidate();
+        }
+        result
     }
 
     async fn download_in_span(
@@ -459,7 +492,7 @@ impl Net {
             .sha256
             .and_then(|_| crate::source::unversioned(&fetch.from));
         let Some((current, version)) = versioned else {
-            return self.claim_and_download(fetch, cache, known, on).await;
+            return self.drive_download(fetch, cache, known, on).await;
         };
         let now = Fetch {
             url: fetch.url.clone(),
@@ -518,7 +551,7 @@ impl Net {
             .contains(bucket)
     }
 
-    async fn claim_and_download(
+    pub(in crate::net) async fn claim_and_download(
         &self,
         fetch: &Fetch,
         cache: &Cache,
@@ -634,12 +667,14 @@ impl Net {
                 Ok(Answer::Divert(next)) => from = self.divert(fetch, next, &mut diversions)?,
                 Err(Failure::Final(err)) => return Err(err),
                 Err(Failure::Limited { reason, wait }) => {
+                    Self::release_for_wait(&mut state.permits);
                     retry.limited(reason, wait, known.is_some()).await?;
                 }
                 Err(Failure::Transient {
                     reason,
                     retry_after,
                 }) => {
+                    Self::release_for_wait(&mut state.permits);
                     retry.wait(reason, retry_after, known.is_some()).await?;
                 }
             }
@@ -724,6 +759,10 @@ impl Net {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "response checks and the writer handover stay in order"
+    )]
     async fn attempt(
         &self,
         from: &Url,
@@ -737,7 +776,10 @@ impl Net {
             .resumable()
             .filter(|(_, validators)| fetch.expect.proves() || if_range(validators).is_some());
         let shape = conditions(earlier.as_ref(), known);
-        let response = self.send_body(from, fetch.mirror, shape).await?;
+        let holding = super::Holding::new(&fetch.from, &mut state.permits);
+        let response = self
+            .send_body_holding(from, fetch.mirror, shape, holding)
+            .await?;
         let status = response.status();
         tracing::debug!(url = %super::Shown(from), status = status.as_u16(), from_byte = earlier.as_ref().map(|(received, _)| *received), "response");
         let head = response.headers().clone();
@@ -822,7 +864,10 @@ impl Net {
             on,
             measured,
         };
-        let (writer, pieced) = match self.split(job, writer, response, &mut state.split).await? {
+        let (writer, pieced) = match self
+            .split(job, writer, response, &mut state.split, &mut state.permits)
+            .await?
+        {
             split::Streamed::Whole { writer, pieced } => (*writer, pieced),
             split::Streamed::StartOver => return Ok(Answer::StartOver),
         };
@@ -890,6 +935,14 @@ impl Net {
             && let Some(authorized) = response.extensions().get::<super::Authorized>()
         {
             return Err(Failure::Final(authorized.refusal(from)));
+        }
+        if matches!(
+            status,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ) && let Some(answered) = response.extensions().get::<super::DriveAnswered>().cloned()
+        {
+            let body = self.page(from, response).await?;
+            return Err(answered.failure(status.as_u16(), body.as_bytes()));
         }
         if let Some(divert) = fetch.divert
             && is_page(status, response.headers())
@@ -1196,6 +1249,7 @@ impl Net {
             origin: Origin::Network,
             version,
             arrived: None,
+            asked: Duration::ZERO,
         }
     }
 }
@@ -1424,6 +1478,7 @@ fn fetched(record: UrlRecord, origin: Origin) -> Fetched {
         origin,
         version: record.validators.version,
         arrived: None,
+        asked: Duration::ZERO,
     }
 }
 
