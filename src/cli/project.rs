@@ -159,13 +159,169 @@ pub(super) fn untracked<'a>(root: &Path, parts: impl Iterator<Item = &'a str>) -
 }
 
 /// the project files a person commits: data.lock.d as well when a recipe's result or a big
-/// dataset keeps its file list there, since a clone without it cannot read data.lock.
+/// dataset keeps its file list there, since a clone without it cannot read data.lock, and in a
+/// git repository the .gitignore beside data.toml, where fetchloom keeps the data folder out.
 pub(super) fn committed(project: &Project) -> &'static str {
-    if project.root.join(lock::lists::FOLDER).is_dir() {
-        "data.toml, data.lock and data.lock.d"
-    } else {
-        "data.toml and data.lock"
+    let lists = project.root.join(lock::lists::FOLDER).is_dir();
+    let ignore =
+        Project::repository(&project.root).is_some() && project.root.join(".gitignore").is_file();
+    match (lists, ignore) {
+        (true, true) => "data.toml, data.lock, data.lock.d and .gitignore",
+        (true, false) => "data.toml, data.lock and data.lock.d",
+        (false, true) => "data.toml, data.lock and .gitignore",
+        (false, false) => "data.toml and data.lock",
     }
+}
+
+/// `fetchloom`, then `-C` and the folder the run worked in when its command line gave `-C`, then
+/// `words`: a command a help names, which then finds the same project from whatever folder a
+/// person runs it in. the folder is quoted for a shell as typed commands are.
+pub(super) fn command(words: &str) -> String {
+    static DIRECTORY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    // the run changed into the folder -C named, so only the command line still says it did
+    let directory = DIRECTORY.get_or_init(|| {
+        let typed = args::read().ok()?.global.directory?;
+        let folder = std::env::current_dir().unwrap_or(typed);
+        Some(super::shell_word(&folder.to_string_lossy()).into_owned())
+    });
+    match directory {
+        Some(directory) => format!("fetchloom -C {directory} {words}"),
+        None => format!("fetchloom {words}"),
+    }
+}
+
+/// the most files of recipe code a warning names in its `git add`; `-v` names each one.
+const NAMED_CODE: usize = 5;
+
+/// a file of a recipe's code git does not have: its path from the project's folder, the code
+/// entry of data.toml that holds it and the recipes that name that entry.
+struct Uncommitted<'m> {
+    file: String,
+    code: &'m str,
+    recipes: &'m [&'m str],
+}
+
+/// warns of the files a recipe's code in data.toml takes in that git does not have, which a
+/// commit then leaves out, so a clone cannot build the recipe from the same code: new files, as
+/// a new file in a code folder, apart from those .gitignore leaves out. `-v` names each file.
+/// it asks git once, and says nothing with no git, outside a repository, or when git has them
+/// all.
+pub(super) fn warn_recipe_code(output: &Output, project: &Project, manifest: &Manifest) {
+    let mut code: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (name, entry) in &manifest.datasets {
+        for path in entry.recipe().map_or(&[][..], |recipe| &recipe.code[..]) {
+            match code.iter_mut().find(|(seen, _)| seen == path) {
+                Some((_, recipes)) => recipes.push(name),
+                None => code.push((path, vec![name])),
+            }
+        }
+    }
+    let files: Vec<Uncommitted<'_>> = code
+        .iter()
+        .flat_map(|(path, recipes)| {
+            // code a build would refuse or cannot read is the build's to tell
+            recipe::code::files(&project.root, recipes[0], path)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|file| Uncommitted {
+                    file,
+                    code: path,
+                    recipes,
+                })
+        })
+        .collect();
+    if files.is_empty() {
+        return;
+    }
+    let paths: Vec<&str> = code.iter().map(|(path, _)| *path).collect();
+    let Some(known) = std::env::var_os("PATH")
+        .and_then(|path| git::find(Some(&path), &project.root))
+        .and_then(|program| git::known(&program, &project.root, &paths))
+    else {
+        return;
+    };
+    let (untracked, ignored): (Vec<Uncommitted<'_>>, Vec<Uncommitted<'_>>) = files
+        .into_iter()
+        .filter(|file| !in_git(&known.tracked, &file.file, ""))
+        .partition(|file| in_git(&known.untracked, &file.file, "/"));
+    for (files, ignored) in [(untracked, false), (ignored, true)] {
+        let Some((said, help)) = uncommitted(&files, ignored) else {
+            continue;
+        };
+        output.warn_with(&said, &help);
+        if files.len() > 1 {
+            for file in &files {
+                output.detail(&file.file);
+            }
+        }
+    }
+}
+
+/// whether `listed` holds `file`, or a folder above it, written with `end`, as git lists a
+/// submodule or a repository inside the work tree whole.
+fn in_git(listed: &std::collections::HashSet<String>, file: &str, end: &str) -> bool {
+    listed.contains(file)
+        || file
+            .match_indices('/')
+            .any(|(at, _)| listed.contains(&format!("{}{end}", &file[..at])))
+}
+
+/// the warning and its help for `files`, recipe code git does not have, which .gitignore leaves
+/// out when `ignored`.
+fn uncommitted(files: &[Uncommitted<'_>], ignored: bool) -> Option<(String, String)> {
+    let first = files.first()?;
+    let mut recipes: Vec<&str> = files
+        .iter()
+        .flat_map(|file| file.recipes.iter().copied())
+        .collect();
+    recipes.sort_unstable();
+    recipes.dedup();
+    let recipes = match recipes.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => recipes.join(""),
+    };
+    let what = match files.len() {
+        1 => format!("{}, code of {recipes}", first.file),
+        count => format!(
+            "{count} files of the code of {recipes}, such as {}",
+            first.file
+        ),
+    };
+    let it = if files.len() == 1 { "it" } else { "them" };
+    let words = |paths: &mut dyn Iterator<Item = &str>| {
+        let mut words: Vec<String> = paths
+            .map(|path| super::shell_word(path).into_owned())
+            .collect();
+        words.dedup();
+        words.join(" ")
+    };
+    let since = format!("a clone without {it} cannot build {recipes} from the same code");
+    if ignored {
+        let add = if files.len() <= NAMED_CODE {
+            format!(
+                "`git add -f {}`",
+                words(&mut files.iter().map(|file| &*file.file))
+            )
+        } else {
+            format!(
+                "`git add -f`, as `git add -f {}`",
+                super::shell_word(&first.file)
+            )
+        };
+        return Some((
+            format!(".gitignore leaves out {what}"),
+            format!("{since}: commit {it} with {add}, or move {it} out of the recipe's code"),
+        ));
+    }
+    let add = if files.len() <= NAMED_CODE {
+        words(&mut files.iter().map(|file| &*file.file))
+    } else {
+        words(&mut files.iter().map(|file| file.code))
+    };
+    Some((
+        format!("git does not have {what}"),
+        format!("run `git add {add}`, then commit {it}, since {since}"),
+    ))
 }
 
 pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, Error> {
@@ -377,8 +533,9 @@ fn tell_synced(
         && placement.placed + placement.replaced + placement.removed == 0
         && placement.kept.is_empty()
         && placement.unbuilt.is_empty()
+        && placement.adopted.is_empty()
     {
-        let found = in_place(scope, verified);
+        let found = in_place(manifest, scope, verified);
         context.output.done(
             "Ok",
             &if verified {
@@ -480,16 +637,37 @@ fn synced(
 }
 
 /// what a sync of `scope` with nothing to do found in place: every pinned file, or the named
-/// datasets' files, by size and time or, `verified`, byte for byte.
-fn in_place(scope: &Scope, verified: bool) -> String {
-    let files = match scope {
-        Scope::All => "all pinned files".to_owned(),
-        Scope::Only(names) => format!("the pinned files of {}", named(names)),
+/// datasets' files, by size and time or, `verified`, byte for byte. a dataset with `place = false`
+/// has no files in the data folder, so it is named as not placed instead.
+fn in_place(manifest: &Manifest, scope: &Scope, verified: bool) -> String {
+    let placed = |name: &String| manifest.datasets.get(name).is_some_and(|entry| entry.place);
+    let (files, unplaced) = match scope {
+        Scope::All if !manifest.datasets.keys().any(placed) => {
+            return format!("nothing to place in {}", manifest.data_dir);
+        }
+        Scope::All => ("all pinned files".to_owned(), None),
+        Scope::Only(names) => {
+            let (shown, unplaced): (BTreeSet<String>, BTreeSet<String>) =
+                names.iter().cloned().partition(placed);
+            let unplaced = (!unplaced.is_empty()).then(|| {
+                let are = if unplaced.len() == 1 { "is" } else { "are" };
+                format!("{} {are} not placed", named(&unplaced))
+            });
+            if shown.is_empty() {
+                let unplaced = unplaced.unwrap_or_default();
+                return format!("{unplaced} · place = false in data.toml");
+            }
+            (format!("the pinned files of {}", named(&shown)), unplaced)
+        }
     };
-    if verified {
+    let found = if verified {
         format!("{files} are in place, checked byte for byte")
     } else {
         format!("{files} are in place by size and time")
+    };
+    match unplaced {
+        Some(unplaced) => format!("{found} · {unplaced}, place = false in data.toml"),
+        None => found,
     }
 }
 
@@ -533,7 +711,7 @@ async fn preview_sync(
         dry_run_done(
             &context.output,
             nothing
-                .then(|| in_place(&work.scope, args.verify))
+                .then(|| in_place(manifest, &work.scope, args.verify))
                 .as_deref(),
         );
     }
@@ -1041,9 +1219,11 @@ pub(super) async fn sync_all(
         lock,
         complete: false,
     });
+    let refetched = refetched(&survey, &work.scope);
     let placement = work
         .place(manifest, &lock, plan, force, survey, synced)
-        .await?;
+        .await
+        .map_err(|error| refetched.iter().cloned().fold(error, Error::detail))?;
     work.context.stop.finish();
     work.drop_unpacked(&lock);
     register(work);
@@ -1055,6 +1235,40 @@ pub(super) async fn sync_all(
 }
 
 /// what [`sync_all`] would do, told as it is found: the lock it would write when that changes,
+/// the lines a sync that stops before it places adds to its error for the files of `scope` linked
+/// to a cache copy someone changed, whose pinned bytes it must fetch again: why it needed them,
+/// since the error alone may name only the download. at most five, then how many more.
+fn refetched(survey: &Survey, scope: &Scope) -> Vec<String> {
+    let mut paths: Vec<&String> = survey
+        .elsewhere
+        .iter()
+        .filter(|path| {
+            survey
+                .state
+                .files
+                .get(*path)
+                .is_some_and(|placed| scope.includes(&placed.dataset))
+        })
+        .collect();
+    paths.sort_unstable();
+    let mut said: Vec<String> = paths
+        .iter()
+        .take(5)
+        .map(|path| {
+            format!(
+                "{path} is linked to the cache's copy, which was changed, so its pinned bytes must be fetched again"
+            )
+        })
+        .collect();
+    if paths.len() > 5 {
+        said.push(format!(
+            "and {} more files linked to changed cache copies",
+            paths.len() - 5
+        ));
+    }
+    said
+}
+
 /// the downloads and unpacking it would need, then what placing would change. it stops before
 /// anything [`sync_all`] changes: no download, unpacking, lock, state or registration, and cached
 /// objects are read without being sealed or marked. given `seen`, it takes the settled-sync
@@ -1369,6 +1583,23 @@ pub(crate) mod tests {
         };
         let context = Context::new(Output::new(style, Level::Quiet, false, false));
         (dir, project, context)
+    }
+
+    /// git lists a submodule as one tracked entry and a repository inside the work tree as one
+    /// untracked folder, so a file below either is git's, and nothing else is.
+    #[test]
+    fn a_file_inside_a_folder_git_lists_whole_counts_as_listed() {
+        let listed = |paths: &[&str]| -> std::collections::HashSet<String> {
+            paths.iter().map(|path| (*path).to_owned()).collect()
+        };
+        let tracked = listed(&["prep.py", "lib/vendor"]);
+        assert!(in_git(&tracked, "prep.py", ""));
+        assert!(in_git(&tracked, "lib/vendor/x.py", ""));
+        assert!(!in_git(&tracked, "lib/vendored.py", ""));
+        assert!(!in_git(&tracked, "lib/new.py", ""));
+        let untracked = listed(&["lib/new.py", "lib/nested/"]);
+        assert!(in_git(&untracked, "lib/nested/deep/x.py", "/"));
+        assert!(!in_git(&untracked, "lib/nested.py", "/"));
     }
 
     #[test]

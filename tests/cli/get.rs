@@ -241,24 +241,50 @@ fn output_writes_exactly_that_file_writable_and_alone() -> Result {
 }
 
 /// a download nothing else needs moves out of the cache into the file, so its bytes are written
-/// once, however large. windows copies, since fetchloom cannot count a file's names there.
+/// once, however large, also into folders `-o` names that are not there yet. windows copies,
+/// since fetchloom cannot count a file's names there.
 #[test]
 fn output_moves_a_one_off_out_of_the_cache() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    let output = sandbox.run(&["--json", "get", &server.url, "-o", "data.csv"])?;
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
-    let document = json(&output)?;
-    let method = &document["result"]["files"][0]["method"];
-    if cfg!(unix) {
-        assert_eq!(method, "move");
-        for key in ["reflinks", "hardlinks", "copies"] {
-            assert_eq!(document["work"][key], 0, "{key}");
+    for path in ["data.csv", "new/sub/data.csv"] {
+        let sandbox = Sandbox::new()?;
+        let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+        let output = sandbox.run(&["--json", "get", &server.url, "-o", path])?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+        let document = json(&output)?;
+        let method = &document["result"]["files"][0]["method"];
+        if cfg!(unix) {
+            assert_eq!(method, "move", "{path}");
+            for key in ["reflinks", "hardlinks", "copies"] {
+                assert_eq!(document["work"][key], 0, "{path}: {key}");
+            }
+        } else {
+            assert_ne!(method, "move");
         }
-    } else {
-        assert_ne!(method, "move");
+        assert_eq!(fs::read(sandbox.work().join(path))?, IRIS);
+        assert_eq!(objects(&sandbox), 0);
     }
-    assert_eq!(objects(&sandbox), 0);
+    Ok(())
+}
+
+/// a rerun the server answers with 304 after a one-off moved its bytes out of the cache says the
+/// server still serves what was downloaded last time, which is true, rather than that the cache
+/// holds those bytes, which it no longer does.
+#[test]
+fn a_304_after_a_one_off_left_the_cache_says_what_the_server_serves() -> Result {
+    let sandbox = Sandbox::new()?;
+    let unchanged = reply("304 Not Modified", &[("ETag", "\"v1\"")], b"");
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), unchanged])?;
+    let first = sandbox.run(&["get", &server.url, "-o", "data.csv"])?;
+    assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr)?);
+    assert_eq!(objects(&sandbox), 0, "the one-off moved out");
+    let output = sandbox.run(&["get", &server.url, "-o", "data.csv"])?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(server.requests()[1].contains("if-none-match: \"v1\""));
+    assert!(
+        stderr.contains("Checked iris.csv · 127.0.0.1 still serves the bytes downloaded last time"),
+        "{stderr}"
+    );
     Ok(())
 }
 
@@ -304,6 +330,38 @@ fn output_moves_a_one_off_though_a_registered_project_is_gone() -> Result {
         assert_eq!(document["work"]["copies"], 0);
     }
     assert_eq!(fs::read(sandbox.work().join("data.csv"))?, IRIS);
+    Ok(())
+}
+
+/// a path beneath a file cannot be written, since that file stands where a folder must be: the
+/// error names it and another path, before anything is asked of the server or written.
+#[test]
+fn output_beneath_a_file_names_the_file_in_the_way() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let data = sandbox.work().join("data");
+    fs::create_dir(&data)?;
+    fs::write(data.join("py.csv"), b"mine")?;
+    let output = sandbox.run(&["--json", "get", &server.url, "-o", "data/py.csv/x.csv"])?;
+    assert_eq!(output.status.code(), Some(50), "{}", text(&output.stdout)?);
+    let document = json(&output)?;
+    let error = &document["errors"][0];
+    assert_eq!(error["kind"], "local.io");
+    assert_eq!(
+        error["message"],
+        "cannot write data/py.csv/x.csv: data/py.csv is a file, not a folder"
+    );
+    let separator = std::path::MAIN_SEPARATOR;
+    assert_eq!(
+        error["help"],
+        format!(
+            "choose another name with -o, such as `-o data{separator}x.csv`, or rename data/py.csv so a folder can take its name"
+        )
+    );
+    assert!(server.requests().is_empty(), "nothing is downloaded");
+    assert_eq!(fs::read(data.join("py.csv"))?, b"mine");
+    assert_eq!(names(&sandbox)?, ["data"]);
+    assert_eq!(objects(&sandbox), 0);
     Ok(())
 }
 
@@ -1290,6 +1348,50 @@ fn two_runs_of_one_link_download_it_once() -> Result {
         fs::read(sandbox.work().join("second").join("iris.csv"))?,
         IRIS
     );
+    Ok(())
+}
+
+/// a second `-o` run of one link to the same file waits for the first, then keeps the file the
+/// first wrote, as a run started afterwards would, though the first moved its bytes out of the
+/// cache: a server asked again answers unchanged, and with `--sha256` nobody asks.
+#[test]
+fn a_second_output_of_one_link_keeps_the_file_the_first_wrote() -> Result {
+    for extra in [&[][..], &["--sha256", IRIS_SHA256][..]] {
+        let sandbox = Sandbox::new()?;
+        let mut slow = reply(
+            "200 OK",
+            &[
+                ("Content-Length", &IRIS.len().to_string()),
+                ("ETag", "\"v1\""),
+            ],
+            b"",
+        );
+        let (release, held) = std::sync::mpsc::channel();
+        slow.push(Part::Wait(held));
+        slow.push(Part::Bytes(IRIS.to_vec()));
+        let unchanged = reply("304 Not Modified", &[("ETag", "\"v1\"")], b"");
+        let server = Server::start(PATH, vec![slow, unchanged])?;
+        let args = [&["get", &server.url, "-o", "out/data.csv"][..], extra].concat();
+        let first = crate::support::Running::start(&mut sandbox.command(&args))?;
+        server.wait_for_requests(1)?;
+        let second = crate::support::Running::start(
+            sandbox.command(&args).env("FETCHLOOM_TEST_TICKER", "on"),
+        )?;
+        let waiting = second.wait_for("Waiting iris.csv · another fetchloom is downloading it");
+        drop(release);
+        waiting?;
+        let second = second.finish()?;
+        let first = first.finish()?;
+        assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr)?);
+        assert_eq!(second.status.code(), Some(0), "{}", text(&second.stderr)?);
+        let downloads = server
+            .requests()
+            .iter()
+            .filter(|head| !head.contains("if-none-match"))
+            .count();
+        assert_eq!(downloads, 1, "{extra:?}: the second run downloads nothing");
+        assert_eq!(fs::read(sandbox.work().join("out").join("data.csv"))?, IRIS);
+    }
     Ok(())
 }
 

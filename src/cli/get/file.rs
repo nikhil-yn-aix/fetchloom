@@ -16,7 +16,7 @@ use super::{
     Done, Expected, Got, Written, approve, folder_for, matches_sha256, one_file, tell_fetched, vet,
 };
 use crate::archive::{self, Packed};
-use crate::cache::{Cache, UrlRecord};
+use crate::cache::{Cache, Claim, Partial, UrlRecord};
 use crate::digest::Sha256;
 use crate::error::{Error, Kind};
 use crate::net::{Fetched, Net, Origin};
@@ -28,8 +28,8 @@ use crate::volume::Volume;
 use crate::work::Work;
 
 /// refuses an `-o` that cannot name the one file to write, before anything is asked of a source:
-/// stdout, several links or a list of them, a folder, or a name this machine's disks cannot
-/// store.
+/// stdout, several links or a list of them, a folder, a name this machine's disks cannot store,
+/// or a path beneath a file.
 pub(super) fn usage(path: &Path, links: &[String], listed: bool) -> Result<(), Error> {
     if path == Path::new("-") {
         return Err(Error::new(
@@ -84,7 +84,36 @@ pub(super) fn usage(path: &Path, links: &[String], listed: bool) -> Result<(), E
                 .help("choose another name for -o"),
         );
     }
+    if let Some((blocked, what)) = blocked(path) {
+        let instead = blocked
+            .parent()
+            .unwrap_or(Path::new(""))
+            .join(path.file_name().unwrap_or_default());
+        return Err(Error::new(
+            Kind::LocalIo,
+            format!("cannot write {shown}: {} is {what}", blocked.display()),
+        )
+        .help(format!(
+            "choose another name with -o, such as `-o {}`, or rename {} so a folder can take its name",
+            instead.display(),
+            blocked.display()
+        )));
+    }
     Ok(())
+}
+
+/// what stands where a folder of `path` must be, as the file `data.csv` does for
+/// `data.csv/x.csv`, and what it is: nothing can be written at `path` then.
+fn blocked(path: &Path) -> Option<(&Path, &'static str)> {
+    for folder in path.ancestors().skip(1) {
+        match fs::metadata(folder) {
+            Ok(metadata) if metadata.is_dir() => return None,
+            Ok(metadata) if metadata.is_file() => return Some((folder, "a file, not a folder")),
+            Ok(_) => return Some((folder, "not a folder")),
+            Err(_) => {}
+        }
+    }
+    None
 }
 
 /// the name of the file a link points at, as its path ends, when that shows before any source
@@ -269,10 +298,26 @@ async fn put(
             .map_err(|err| Error::io(format_args!("could not find where {shown} is"), &err))?,
         shown,
     };
-    let done = match decided_early(context, cache, remote, args, &destination, last)? {
+    let mut early = decided_early(context, cache, remote, args, &destination, last)?;
+    if matches!(early, Early::Download(_)) && !context.offline.enabled() {
+        // once another run's download of the link is over, the run decides again, as a rerun
+        // would, holding the link meanwhile so that run's bytes stay where it put them
+        let (_link, waited) = claimed(context, cache, remote, true).await?;
+        if waited {
+            early = decided_early(context, cache, remote, args, &destination, last)?;
+        }
+    }
+    let done = match early {
         Early::Kept(kept) => kept,
         Early::Download(known) => {
             let fetched = download(context, net, cache, remote, known.held).await?;
+            // bytes this run wrote may leave the cache for the file, so it holds the link until
+            // they are there, for a run waiting for the link to find them in one or the other
+            let _link = if context.work.cached_before(&fetched.digest) {
+                None
+            } else {
+                Some(claimed(context, cache, remote, false).await?.0)
+            };
             if let Some(expected) = &expected {
                 matches_sha256(&remote.path, &fetched.digest, expected)?;
             }
@@ -395,6 +440,40 @@ fn stated(cache: &Cache, remote: &Remote) -> Option<Sha256> {
     })
 }
 
+/// how often a run waiting for another fetchloom's hold on its link asks again, as a download
+/// does.
+const WAITING: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// the link's claim, which its download takes too, once no other fetchloom on this machine
+/// holds it, and whether the run waited for it, saying so first when `tell` asks. while it is
+/// held, no download of the link starts and no `-o` run moves the link's bytes out of the cache.
+async fn claimed(
+    context: &Context,
+    cache: &Cache,
+    remote: &Remote,
+    tell: bool,
+) -> Result<(Partial, bool), Error> {
+    let mut waiting = None;
+    let mut waited = false;
+    loop {
+        match cache.claim(remote.url.as_str()) {
+            Ok(Claim::Owned(link)) => return Ok((link, waited)),
+            Ok(Claim::Busy) => waited = true,
+            Err(err) => return Err(Error::io("could not write to the cache", &err)),
+        }
+        if tell && waiting.is_none() {
+            waiting = Some(context.output.wait(
+                "Waiting",
+                format!("{} · another fetchloom is downloading it", remote.path),
+            ));
+        }
+        tokio::select! {
+            () = tokio::time::sleep(WAITING) => {}
+            () = context.stop.asked() => return Err(Stop::stopped()),
+        }
+    }
+}
+
 /// downloads the one file into the cache, or finds it there, and says so.
 async fn download(
     context: &Context,
@@ -482,44 +561,42 @@ fn settle(
         }
         return Ok(kept(context, Wanted::Served, destination, record(None)));
     }
-    let object = cache
-        .find(&fetched.digest, Some(fetched.size))
-        .ok_or_else(|| {
-            Error::new(
-                Kind::LocalIo,
-                format!("the cache lost {} while writing it", remote.path),
-            )
-            .help("run the same command again to download it")
-        })?;
+    // another run of the link may write the file between that look and this write, moving the
+    // bytes out of the cache to do so, and a file it wrote with them is kept as a rerun keeps it
+    let holds_them = || {
+        matches!(
+            existing(&destination.path),
+            Ok(Existing::Holds(found)) if found == fetched.digest
+        )
+    };
+    let Some(object) = cache.find(&fetched.digest, Some(fetched.size)) else {
+        if holds_them() {
+            return Ok(kept(context, Wanted::Served, destination, record(None)));
+        }
+        return Err(Error::new(
+            Kind::LocalIo,
+            format!("the cache lost {} while writing it", remote.path),
+        )
+        .help("run the same command again to download it"));
+    };
     let replace = step == Step::Replace;
     let one_off = one_off(context, cache, &fetched.digest);
-    let moved = one_off
-        && take(&object, &destination.path, replace)
-            .map_err(|err| unwritten(&destination.shown, &err))?;
-    let how = if moved {
-        Written::Move
-    } else {
-        let method = publish(
-            &object,
-            &destination.path,
-            replace,
-            context.threads,
-            &context.stop,
-        )
-        .map_err(|err| unwritten(&destination.shown, &err))?;
-        let counter = match method {
-            Method::Reflink => &context.work.reflinks,
-            Method::Hardlink => &context.work.hardlinks,
-            Method::Copy => &context.work.copies,
-        };
-        Work::add(counter, 1);
-        if context.work.cached_before(&fetched.digest) {
-            Work::add(&context.work.placed_from_cache, 1);
+    let how = match write(
+        context,
+        cache,
+        (&object, &fetched.digest),
+        &destination.path,
+        replace,
+        one_off,
+    ) {
+        Ok(how) => how,
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists && holds_them() => {
+            if one_off {
+                forget(cache, &fetched.digest);
+            }
+            return Ok(kept(context, Wanted::Served, destination, record(None)));
         }
-        if one_off {
-            forget(cache, &fetched.digest);
-        }
-        Written::from(method)
+        Err(err) => return Err(unwritten(&destination.shown, &err)),
     };
     context.output.done(
         if replace { "Replaced" } else { "Saved" },
@@ -527,6 +604,35 @@ fn settle(
     );
     warn_packed(context, remote, fetched, destination);
     Ok(written(destination, record(Some(how))))
+}
+
+/// gives `path` the bytes of `object`, the cache's copy of `digest`: moved out of the cache for a
+/// one-off, else published beside it and counted, the one-off's copy then dropped.
+fn write(
+    context: &Context,
+    cache: &Cache,
+    (object, digest): (&Path, &Sha256),
+    path: &Path,
+    replace: bool,
+    one_off: bool,
+) -> io::Result<Written> {
+    if one_off && take(object, path, replace)? {
+        return Ok(Written::Move);
+    }
+    let method = publish(object, path, replace, context.threads, &context.stop)?;
+    let counter = match method {
+        Method::Reflink => &context.work.reflinks,
+        Method::Hardlink => &context.work.hardlinks,
+        Method::Copy => &context.work.copies,
+    };
+    Work::add(counter, 1);
+    if context.work.cached_before(digest) {
+        Work::add(&context.work.placed_from_cache, 1);
+    }
+    if one_off {
+        forget(cache, digest);
+    }
+    Ok(Written::from(method))
 }
 
 /// warns of an archive saved under a name that does not say so, as a zip saved as `data.csv`:
@@ -766,7 +872,8 @@ fn forget(cache: &Cache, digest: &Sha256) {
 }
 
 /// moves `object`, a download nothing else needs, from the cache to `path`, so a file of any size
-/// costs no second copy of its bytes, and says whether it did. it does not across disks, for an
+/// costs no second copy of its bytes, and says whether it did. a folder of `path` that is not
+/// there yet is made first, as [`publish`] makes it. it does not move across disks, for an
 /// object with another name, as a project's hardlink is, which the file made writable would let
 /// an edit reach, or on windows, where fetchloom cannot count a file's names; the caller copies
 /// then. a name the file cannot take gives the object back to the cache as it was.
@@ -776,6 +883,7 @@ fn take(object: &Path, path: &Path, replace: bool) -> io::Result<bool> {
     let Some(folder) = path.parent() else {
         return Ok(false);
     };
+    Placer::in_named_folder(folder).check_folders(path, true)?;
     let taken = folder.join(format!(".fetchloom-{:016x}.take", fastrand::u64(..)));
     if fs::rename(object, &taken).is_err() {
         return Ok(false);
@@ -1075,6 +1183,23 @@ mod tests {
         assert_eq!(names_in(&dir.path().join("objects")), Vec::<String>::new());
     }
 
+    /// a folder `-o` names that is not there yet is made before the move, so the download still
+    /// moves rather than being copied once a copy has made the folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_one_off_moves_into_a_folder_made_for_it() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let object = sealed(dir.path());
+        let inode = fs::metadata(&object).unwrap().ino();
+        let folder = dir.path().join("new").join("sub");
+        let path = folder.join("data.csv");
+        assert!(take(&object, &path, false).unwrap());
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(names_in(&folder), ["data.csv"]);
+        assert_eq!(names_in(&dir.path().join("objects")), Vec::<String>::new());
+    }
+
     /// with --force the download takes the name of the file there, in one rename.
     #[cfg(unix)]
     #[test]
@@ -1149,5 +1274,88 @@ mod tests {
             Some("use `--dir train` to unpack it into a folder")
         );
         refuse_zipped(&cache, &remote, &plain.digest).unwrap();
+    }
+
+    /// another run of the same link may write the file between this run's look at the path and
+    /// its own write, taking the bytes out of the cache or not: a file holding the same bytes is
+    /// kept, as a rerun keeps it, and one holding others stays as it is.
+    #[test]
+    fn a_file_another_run_wrote_meanwhile_is_kept_only_with_the_same_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("cache")).unwrap();
+        let context = Context::new(crate::output::Output::new(
+            crate::output::Style {
+                color: false,
+                unicode: false,
+                interactive: false,
+                watched: false,
+                links: false,
+            },
+            crate::output::Level::Quiet,
+            false,
+            false,
+        ));
+        let served = b"served";
+        let remote = Remote {
+            path: "data.csv".to_owned(),
+            size: None,
+            sha256: None,
+            md5: None,
+            url: url::Url::parse("https://example.org/data.csv").unwrap(),
+            named_by_server: false,
+        };
+        let fetched = Fetched {
+            digest: crate::digest::sha256(served),
+            size: served.len() as u64,
+            moved: 0,
+            name: None,
+            origin: Origin::Cache,
+            version: None,
+            arrived: None,
+        };
+        // the path was free when the run looked, before it waited for the other run
+        let known = Known {
+            found: Some(Existing::Missing),
+            held: None,
+        };
+        for (index, (cached, there)) in [
+            (true, &served[..]),
+            (false, &served[..]),
+            (true, &b"mine"[..]),
+            (false, &b"mine"[..]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if cached {
+                crate::cache::tests::store(&cache, served);
+            } else if cache.find(&fetched.digest, None).is_some() {
+                cache.drop_object(&fetched.digest).unwrap();
+            }
+            let path = dir.path().join(index.to_string()).join("data.csv");
+            fs::create_dir(path.parent().unwrap()).unwrap();
+            fs::write(&path, there).unwrap();
+            let destination = Destination {
+                shown: path.display().to_string(),
+                path: path.clone(),
+            };
+            let settled = settle(
+                &context,
+                &cache,
+                &remote,
+                &fetched,
+                false,
+                &destination,
+                &known,
+            );
+            if there == served {
+                let (written, done) = settled.unwrap();
+                assert_eq!(written, path, "{index}");
+                assert_eq!(done.files[0].method, None, "{index}: nothing was written");
+            } else {
+                assert!(settled.is_err(), "{index}");
+            }
+            assert_eq!(fs::read(&path).unwrap(), there, "{index}");
+        }
     }
 }

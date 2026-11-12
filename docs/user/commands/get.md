@@ -77,9 +77,10 @@ an unchanged direct URL can return a 304 response, avoiding its file-body downlo
 
 - the file is yours: writable, and no other name shares its bytes. archives stay packed, and so do bytes a server compressed on their way, as `Content-Encoding: gzip` says, since those are what a published hash matches. a warning names the encoding and how to decompress it, unless the name already says so, as `.gz` does, and another names an archive saved under a name that does not say so, as a zip saved as `data.csv`, with the `--dir` that unpacks it.
 - a download nothing else on this machine needs moves out of the cache into the file when both sit on one disk, so its bytes are written once: a 200 GB file needs 200 GB, not 400, and no time to copy. otherwise the file is a clone of the cached bytes where the drive makes clones, else a copy. windows always clones or copies, since fetchloom cannot tell there whether another name shares a cached file.
-- it takes its name only after its size, any MD5 its source states and any `--sha256` are checked, and only once its bytes are on disk. it is written under a hidden name in the same folder, then named in a step that fails rather than replace a file that appeared meanwhile.
-- missing folders on the path are made. the folder you name may be a link to a folder elsewhere. a path that starts with a folder named `~`, as a quoted `~` reaches fetchloom, means a folder of that name here, not your home folder, so a warning says so; write `./~/...` when you mean that folder.
+- it takes its name only after its size, any MD5 its source states and any `--sha256` are checked, and only once its bytes are on disk. it is written under a hidden name in the same folder, then named in a step that fails rather than replace a file that appeared meanwhile. a file that appeared holding the same bytes, as another run of the same link writes it, stays as it is, and the run ends with `Ok` as a rerun would.
+- missing folders on the path are made first, so a download still moves into a new folder rather than being copied. the folder you name may be a link to a folder elsewhere. a path that starts with a folder named `~`, as a quoted `~` reaches fetchloom, means a folder of that name here, not your home folder, so a warning says so; write `./~/...` when you mean that folder.
 - bytes this run downloaded leave the cache once the file holds them, unless a project on this machine pins them, so the file is their only copy. bytes the cache held before stay until [`cache gc`](cache.md#gc) frees them, and so do the bytes of a run that stopped before the file took them, which a rerun then reuses.
+- two runs of one link share its download. the second waits, as `Waiting iris.csv · another fetchloom is downloading it` says, then decides as a run started afterwards would: when the first wrote the same file, the second finds it written and ends with `Ok`, asking the server at most whether those bytes changed, though they left the cache for that file. a second run writing another file downloads them again once they left the cache.
 
 `-o` takes one link that resolves to one file. several links, `-i` and a dataset with several files left after `--select` are usage errors, exit 2, before any file downloads, and they say to use `--dir`. a path that names a folder is one too, and its help names a file inside that folder, since `--dir` refuses a folder that already holds other files:
 
@@ -90,6 +91,14 @@ error: -o needs a file name, and results names a folder
 ```
 
 a file its source sends inside a zip, as kaggle may send a competition's file, is a usage error too once its bytes show it. `-o -` is refused as well, since the file is checked before it appears and stdout cannot wait for that.
+
+a path beneath a file, where that file stands in place of a folder, fails before anything downloads or is written, with exit 50, as `local.io`. the error names the file in the way and another path:
+
+```text
+$ fetchloom get https://example.org/data/iris.csv -o data/py.csv/iris.csv
+error: cannot write data/py.csv/iris.csv: data/py.csv is a file, not a folder
+  help: choose another name with -o, such as `-o data/iris.csv`, or rename data/py.csv so a folder can take its name
+```
 
 ### a file already there
 
@@ -111,7 +120,7 @@ $ fetchloom get http://127.0.0.1:18931/iris.csv -o other.csv
 error: other.csv already exists and holds other bytes than the link serves now
   help: add --force to replace it, or choose another name with -o
 $ fetchloom get http://127.0.0.1:18931/iris.csv -o other.csv --force
-    Checked iris.csv · the cache holds what 127.0.0.1 serves now
+    Checked iris.csv · 127.0.0.1 still serves the bytes downloaded last time
    Replaced other.csv
 /home/me/work/other.csv
 ```
@@ -127,7 +136,7 @@ batch destination checks use those final folders, after downloads have supplied 
 a link that fails is reported on a `Failed` line while the others finish. the run then ends with one error naming each failed link, and exits with the code of the first failed link in the order given. links already placed stay in place. stderr from a snapshot where the first link is cached and the second answers 404. `[port]` replaces the fixture server's port:
 
 ```text
-    Checked iris.csv · the cache holds what 127.0.0.1 serves now
+    Checked iris.csv · 127.0.0.1 still serves the bytes downloaded last time
          Ok iris/iris.csv is already up to date
      Failed http://127.0.0.1:[port]/gone.csv · 127.0.0.1 has nothing at http://127.0.0.1:[port]/gone.csv (404)
 error: 1 of 2 links could not be fetched

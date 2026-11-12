@@ -336,3 +336,132 @@ fn a_pinned_recipe_result_stays_and_a_damaged_list_is_refused() -> Result {
     );
     Ok(())
 }
+
+/// no link fetches an import, so offline a clone whose cache lacks one is told where its bytes
+/// can come from without a network, never to download them or to run the same sync again, which
+/// would only fail the same way. copying the files from the folder they came from, as the help
+/// says, then syncing works offline.
+#[test]
+fn an_import_missing_offline_is_never_offered_a_download() -> Result {
+    let sandbox = Sandbox::new()?;
+    let flowers = sandbox.folder("flowers")?;
+    fs::write(flowers.join("sepals.csv"), b"length,width\n5.1,3.5\n")?;
+    assert!(sandbox.run(&["add", "../flowers"])?.status.success());
+    let clone = crate::project::clone(&sandbox, "clone")?;
+    let cache = sandbox.folder("clone-cache")?;
+    let sync = || {
+        sandbox
+            .command_in(&clone, &["--json", "sync", "--locked"])
+            .env("FETCHLOOM_CACHE", &cache)
+            .env("FETCHLOOM_OFFLINE", "1")
+            .output()
+    };
+    let output = sync()?;
+    assert_eq!(output.status.code(), Some(20), "{}", text(&output.stdout)?);
+    let document = crate::support::json(&output)?;
+    let error = &document["errors"][0];
+    assert_eq!(error["kind"], "offline.missing");
+    assert_eq!(
+        error["message"],
+        "flowers was imported from files, and this machine's cache does not hold them"
+    );
+    assert_eq!(error["details"], serde_json::json!(["flowers/sepals.csv"]));
+    assert_eq!(
+        error["help"],
+        "no link fetches an import, so going online does not help: copy its files from the folder they came from to data/flowers by hand, then run `fetchloom sync`, or sync with `--mirror <folder>` naming a folder mirror that holds them"
+    );
+    assert_eq!(error["fix"], Value::Null);
+    let placed = clone.join("data").join("flowers");
+    fs::create_dir_all(&placed)?;
+    fs::copy(flowers.join("sepals.csv"), placed.join("sepals.csv"))?;
+    let output = sync()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+    Ok(())
+}
+
+/// offline, a run asks no web mirror, so the error for the files the cache lacks says the web
+/// mirror was not asked, not that it lacks them, and names a folder mirror beside a cache as the
+/// ways that need no network. a folder mirror a push filled then serves the same run offline.
+#[test]
+fn offline_says_a_web_mirror_was_not_asked_and_names_a_folder_mirror() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/iris.csv", vec![file(b"iris", "\"v1\"")])?;
+    sandbox.allow(&server.url);
+    assert!(sandbox.run(&["add", &server.url])?.status.success());
+    let clone = crate::project::clone(&sandbox, "clone")?;
+    let cache = sandbox.folder("clone-cache")?;
+    let sync = |mirror: &str| {
+        sandbox
+            .command_in(
+                &clone,
+                &[
+                    "--json",
+                    "--offline",
+                    "sync",
+                    "--locked",
+                    "--mirror",
+                    mirror,
+                ],
+            )
+            .env("FETCHLOOM_CACHE", &cache)
+            .output()
+    };
+    // offline, nothing listening there is ever reached
+    let output = sync("http://127.0.0.1:9/")?;
+    assert_eq!(output.status.code(), Some(20), "{}", text(&output.stdout)?);
+    let document = crate::support::json(&output)?;
+    assert_eq!(document["errors"][0]["kind"], "offline.missing");
+    assert_eq!(
+        document["errors"][0]["help"],
+        "offline asks no web mirror, so http://127.0.0.1:9 was not asked: run it again without --offline to download them, or set FETCHLOOM_CACHE to a cache folder that already holds them, or name a folder mirror that holds them with `--mirror <folder>`"
+    );
+    let mirror = sandbox.folder("mirror")?;
+    let mirror = mirror.to_string_lossy();
+    let pushed = sandbox.run(&["--yes", "push", "--to", &mirror])?;
+    assert_eq!(pushed.status.code(), Some(0), "{}", text(&pushed.stderr)?);
+    let output = sync(&mirror)?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+    assert_eq!(
+        fs::read(clone.join("data").join("iris").join("iris.csv"))?,
+        b"iris"
+    );
+    Ok(())
+}
+
+/// an edit made in place through a hardlink changed the cache's copy, so sync must fetch the
+/// pinned bytes again. when it cannot, as offline, its error still says why it needed them and
+/// the edit stays; once it can, the file is put back with the edit kept beside it.
+#[test]
+fn a_refetch_of_a_changed_cache_copy_that_fails_says_why() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(
+        "/iris.csv",
+        vec![file(b"iris", "\"v1\""), file(b"iris", "\"v1\"")],
+    )?;
+    sandbox.allow(&server.url);
+    let added = crate::support::json(&sandbox.run(&["--json", "add", &server.url])?)?;
+    if added["work"]["hardlinks"] != 1 {
+        return Ok(());
+    }
+    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
+    crate::support::edit(&placed, b"changed in place\n")?;
+    let output = sandbox.run(&["--json", "--offline", "sync"])?;
+    assert_eq!(output.status.code(), Some(20), "{}", text(&output.stdout)?);
+    let error = &crate::support::json(&output)?["errors"][0];
+    assert_eq!(
+        error["details"],
+        serde_json::json!([
+            "iris/iris.csv",
+            "data/iris/iris.csv is linked to the cache's copy, which was changed, so its pinned bytes must be fetched again"
+        ])
+    );
+    assert_eq!(fs::read(&placed)?, b"changed in place\n");
+    let synced = sandbox.run(&["sync"])?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    assert_eq!(fs::read(&placed)?, b"iris");
+    assert_eq!(
+        fs::read(placed.with_file_name("iris.csv.changed"))?,
+        b"changed in place\n"
+    );
+    Ok(())
+}

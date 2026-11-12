@@ -177,6 +177,55 @@ fn a_second_sync_does_nothing_at_all() -> Result {
     Ok(())
 }
 
+/// a sync's last line follows what it did: taking files that already hold the pinned bytes as
+/// placed is work, and a dataset with `place = false` has no files in the data folder to be in
+/// place, so neither ends with all files in place and nothing to do.
+#[test]
+fn a_sync_that_adopts_or_places_nothing_says_so() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    // a copy of the pinned bytes nothing records as placed, as one downloaded by hand
+    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
+    delete(&placed)?;
+    fs::write(&placed, IRIS)?;
+    delete(&sandbox.work().join(".fetchloom").join("state"))?;
+    let adopted = text(&sandbox.run(&["sync"])?.stderr)?;
+    assert!(
+        adopted.contains("    Adopted data/iris · 1 file "),
+        "{adopted}"
+    );
+    assert!(
+        adopted.ends_with("     Synced 1 dataset into data\n"),
+        "{adopted}"
+    );
+    let manifest = sandbox.work().join("data.toml");
+    let written = fs::read_to_string(&manifest)?;
+    fs::write(
+        &manifest,
+        written.replacen("[datasets.iris]\n", "[datasets.iris]\nplace = false\n", 1),
+    )?;
+    let retired = sandbox.run(&["sync"])?;
+    assert_eq!(retired.status.code(), Some(0), "{}", text(&retired.stderr)?);
+    for (args, said) in [
+        (
+            &["sync", "iris"][..],
+            "         Ok iris is not placed · place = false in data.toml, nothing to do\n",
+        ),
+        (
+            &["sync"][..],
+            "         Ok nothing to place in data, nothing to do\n",
+        ),
+        (
+            &["sync", "--dry-run", "iris"][..],
+            "         Ok iris is not placed · place = false in data.toml; dry run, nothing was changed\n",
+        ),
+    ] {
+        assert_eq!(text(&sandbox.run(args)?.stderr)?, said, "{args:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_fresh_clone_gets_the_same_bytes_without_downloading_them_again() -> Result {
     let sandbox = Sandbox::new()?;
@@ -223,9 +272,9 @@ fn hand_edits_survive_sync_until_forced() -> Result {
     fs::write(&placed, "my own notes\n")?;
     let status = sandbox.run(&["status"])?;
     assert!(
-        text(&status.stderr)?.contains("Edited data/iris/iris.csv"),
+        text(&status.stdout)?.contains("Edited data/iris/iris.csv"),
         "{}",
-        text(&status.stderr)?
+        text(&status.stdout)?
     );
     let kept = sandbox.run(&["sync"])?;
     assert_eq!(kept.status.code(), Some(0));
@@ -246,6 +295,53 @@ fn hand_edits_survive_sync_until_forced() -> Result {
     Ok(())
 }
 
+/// the folder a suggested `fetchloom -C <folder> ...` names, unquoted, from the help `told`
+/// gives before `then`.
+fn named_folder(told: &str, then: &str) -> Option<std::path::PathBuf> {
+    let (_, after) = told.split_once("`fetchloom -C ")?;
+    let (quoted, _) = after.split_once(then)?;
+    let unquoted = quoted
+        .strip_prefix(['"', '\''])
+        .and_then(|inner| inner.strip_suffix(['"', '\'']))
+        .unwrap_or(quoted);
+    Some(std::path::PathBuf::from(unquoted))
+}
+
+/// a run that reached its project with -C suggests a force that names the same project, so a
+/// person who pastes it into the folder they ran fetchloom from never forces another project's
+/// files. a run inside the project keeps the plain command.
+#[test]
+fn a_force_after_a_run_with_c_names_its_project() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
+    // editors save by writing a new file in place of the old one
+    delete(&placed)?;
+    fs::write(&placed, "my own notes\n")?;
+    let elsewhere = sandbox.folder("elsewhere")?;
+    let work = sandbox.work();
+    let project = fs::canonicalize(&work)?;
+    let typed = work.to_string_lossy();
+    for (args, then) in [
+        (["-C", &typed, "sync"], " sync --force` replaces it"),
+        (["-C", &typed, "status"], " sync --force` to replace"),
+    ] {
+        let output = sandbox.command_in(&elsewhere, &args).output()?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+        let told = text(&output.stderr)?;
+        let named = named_folder(&told, then).ok_or_else(|| format!("no -C in {told}"))?;
+        assert_eq!(fs::canonicalize(named)?, project, "{told}");
+    }
+    let inside = text(&sandbox.run(&["sync"])?.stderr)?;
+    assert!(
+        inside.contains("`fetchloom sync --force` replaces it"),
+        "{inside}"
+    );
+    assert_eq!(fs::read_to_string(&placed)?, "my own notes\n");
+    Ok(())
+}
+
 /// a hardlink is the cache's own copy, which every project placing the file shares, so an edit
 /// made in place through it is damage to that copy: status says so, and sync puts the pinned file
 /// back and keeps the changed copy beside it. a reflink or a copy is the project's own, and its
@@ -258,7 +354,7 @@ fn an_edit_in_place_through_a_shared_link_is_put_back_and_kept_beside_it() -> Re
     let added = json(&sandbox.run(&["--json", "add", &server.url])?)?;
     let placed = sandbox.work().join("data").join("iris").join("iris.csv");
     edit(&placed, b"changed in place\n")?;
-    let status = text(&sandbox.run(&["status"])?.stderr)?;
+    let status = text(&sandbox.run(&["status"])?.stdout)?;
     let preview = text(&sandbox.run(&["sync", "--dry-run"])?.stderr)?;
     let synced = json(&sandbox.run(&["--json", "sync"])?)?;
     let placement = &synced["result"]["placement"];
@@ -529,8 +625,13 @@ fn a_clone_without_data_lock_says_nothing_pins_its_files() -> Result {
     assert_eq!(locked.status.code(), Some(1));
     let status = sandbox.command_in(&clone, &["status"]).output()?;
     assert_eq!(status.status.code(), Some(0));
-    let stderr = format!("{}{}", text(&locked.stderr)?, text(&status.stderr)?);
-    sandbox.filters().bind(|| insta::assert_snapshot!(stderr));
+    let streams = format!(
+        "{}status stdout:\n{}status stderr:\n{}",
+        text(&locked.stderr)?,
+        text(&status.stdout)?,
+        text(&status.stderr)?
+    );
+    sandbox.filters().bind(|| insta::assert_snapshot!(streams));
     assert!(
         !clone.join("data.lock").exists(),
         "neither writes data.lock"
@@ -598,6 +699,87 @@ fn status_names_lists_git_does_not_have() -> Result {
     crate::merge::ok(&sandbox, &["add", "data.lock.d"])?;
     let status = json(&sandbox.run(&["--json", "status"])?)?;
     assert_eq!(git_warnings(&status), Vec::<String>::new());
+    Ok(())
+}
+
+/// the warnings of the json document `value` about recipe code git does not have.
+fn code_warnings(value: &serde_json::Value) -> Vec<String> {
+    value["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|warning| warning.contains("code of clean"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// a recipe's code is part of what its key answers, so a commit that leaves out a code file, a
+/// new file in a code folder or one .gitignore leaves out, leaves a clone unable to build the
+/// recipe from the same code: status names each, with the git command that adds it, and says
+/// nothing of what the code's hash skips, once git has them all, or with no git.
+#[test]
+fn status_names_recipe_code_git_does_not_have() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    added(&sandbox, &server)?;
+    let work = sandbox.work();
+    let manifest = work.join("data.toml");
+    let written = fs::read_to_string(&manifest)?;
+    fs::write(
+        &manifest,
+        format!(
+            "{written}\n[datasets.clean]\nfrom = [\"iris\"]\nrun = [\"python3\", \"prep.py\", \"{{iris}}\", \"{{out}}\"]\ncode = [\"prep.py\", \"lib\"]\n"
+        ),
+    )?;
+    fs::create_dir_all(work.join("lib").join("__pycache__"))?;
+    for (path, bytes) in [
+        ("prep.py", "print(1)\n"),
+        ("lib/a.py", "a = 1\n"),
+        ("lib/new.py", "b = 2\n"),
+        ("lib/model.bin", "weights"),
+        ("lib/__pycache__/a.cpython-312.pyc", "cache"),
+    ] {
+        fs::write(work.join(path), bytes)?;
+    }
+    let ignore = fs::read_to_string(work.join(".gitignore"))?;
+    fs::write(work.join(".gitignore"), format!("{ignore}*.bin\n"))?;
+    let commit = ["data.toml", "data.lock", ".gitignore", "lib/a.py"];
+    crate::merge::ok(&sandbox, &[&["add"][..], &commit].concat())?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "clean"])?;
+
+    let status = json(&sandbox.run(&["--json", "status"])?)?;
+    assert_eq!(
+        code_warnings(&status),
+        [
+            "git does not have 2 files of the code of clean, such as prep.py; run `git add prep.py lib/new.py`, then commit them, since a clone without them cannot build clean from the same code",
+            ".gitignore leaves out lib/model.bin, code of clean; a clone without it cannot build clean from the same code: commit it with `git add -f lib/model.bin`, or move it out of the recipe's code",
+        ]
+    );
+    let told = sandbox.run(&["-v", "status"])?;
+    let stderr = text(&told.stderr)?;
+    assert!(
+        stderr
+            .contains("warning: git does not have 2 files of the code of clean, such as prep.py\n"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("            lib/new.py\n"), "{stderr}");
+    assert!(!stderr.contains("__pycache__"), "{stderr}");
+    let unfound = sandbox
+        .command(&["--json", "status"])
+        .env("PATH", "")
+        .output()?;
+    assert_eq!(code_warnings(&json(&unfound)?), Vec::<String>::new());
+
+    crate::merge::ok(&sandbox, &["add", "prep.py", "lib"])?;
+    let status = json(&sandbox.run(&["--json", "status"])?)?;
+    assert_eq!(code_warnings(&status).len(), 1, "{status}");
+    crate::merge::ok(&sandbox, &["add", "-f", "lib/model.bin"])?;
+    let status = json(&sandbox.run(&["--json", "status"])?)?;
+    assert_eq!(code_warnings(&status), Vec::<String>::new());
     Ok(())
 }
 
@@ -924,22 +1106,67 @@ fn every_command_that_places_files_ignores_the_data_folder_in_git() -> Result {
     Ok(())
 }
 
+/// status prints each difference as a row on stdout, where a pipe or a file gets it, and its
+/// closing line and hints on stderr, so `fetchloom status | grep Missing` finds what is missing.
+/// `-v` rows go with their row, quiet prints none, and `--json` keeps stdout one document.
 #[test]
 fn status_lists_what_differs() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
     added(&sandbox, &server)?;
     let folder = sandbox.work().join("data").join("iris");
+    let clean = sandbox.run(&["status"])?;
     assert_eq!(
-        text(&sandbox.run(&["status"])?.stderr)?,
+        text(&clean.stderr)?,
         "         Ok everything matches data.lock by size and time\n"
     );
+    assert!(clean.stdout.is_empty(), "{}", text(&clean.stdout)?);
+    // editors save by writing a new file in place of the old one
     delete(&folder.join("iris.csv"))?;
+    fs::write(folder.join("iris.csv"), "mine")?;
     fs::write(folder.join("notes.txt"), "mine")?;
+    let edited = sandbox.run(&["status"])?;
+    assert_eq!(
+        text(&edited.stdout)?,
+        "     Edited data/iris/iris.csv\n      Extra data/iris/notes.txt\n"
+    );
+    let stderr = text(&edited.stderr)?;
+    assert!(
+        stderr.starts_with("      Found 2 differences from data.lock\n  hint: "),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("data/iris/"), "{stderr}");
+    delete(&folder.join("iris.csv"))?;
     let output = sandbox.run(&["status"])?;
     assert_eq!(output.status.code(), Some(0));
-    let stderr = text(&output.stderr)?;
-    sandbox.filters().bind(|| insta::assert_snapshot!(stderr));
+    let streams = format!(
+        "stdout:\n{}stderr:\n{}",
+        text(&output.stdout)?,
+        text(&output.stderr)?
+    );
+    sandbox.filters().bind(|| insta::assert_snapshot!(streams));
+    let quiet = sandbox.run(&["-q", "status"])?;
+    assert_eq!(quiet.status.code(), Some(0));
+    assert!(quiet.stdout.is_empty(), "{}", text(&quiet.stdout)?);
+    let document = json(&sandbox.run(&["--json", "status"])?)?;
+    assert_eq!(document["result"]["missing"][0], "data/iris/iris.csv");
+    assert_eq!(document["result"]["extra"][0], "data/iris/notes.txt");
+    // a dataset set to place = false names the files the next sync removes, each with -v
+    let synced = sandbox.run(&["sync"])?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    let manifest = sandbox.work().join("data.toml");
+    let written = fs::read_to_string(&manifest)?;
+    fs::write(
+        &manifest,
+        written.replacen("[datasets.iris]\n", "[datasets.iris]\nplace = false\n", 1),
+    )?;
+    let retiring = sandbox.run(&["-v", "status"])?;
+    assert_eq!(
+        text(&retiring.stdout)?,
+        " Not placed iris · place = false in data.toml, so `fetchloom sync` removes its file from data/iris\n            data/iris/iris.csv\n      Extra data/iris/notes.txt\n"
+    );
+    let stderr = text(&retiring.stderr)?;
+    assert!(!stderr.contains("data/iris/"), "{stderr}");
     Ok(())
 }
 
@@ -1312,10 +1539,14 @@ fn status_reports_datasets_removed_from_the_manifest() -> Result {
     let before = fs::read(clone.join("data.lock"))?;
     let output = sandbox.command_in(&clone, &["status"]).output()?;
     assert!(output.status.success());
+    let stdout = text(&output.stdout)?;
+    assert!(
+        stdout.contains(
+            "    Removed iris · not in data.toml, so `fetchloom sync` takes it out of data.lock\n"
+        ),
+        "{stdout}"
+    );
     let stderr = text(&output.stderr)?;
-    assert!(stderr.contains("Removed"), "{stderr}");
-    assert!(stderr.contains("iris from data.toml"), "{stderr}");
-    assert!(stderr.contains("fetchloom sync"), "{stderr}");
     assert!(!stderr.contains("everything matches"), "{stderr}");
     let output = sandbox.command_in(&clone, &["--json", "status"]).output()?;
     let report = json(&output)?;
@@ -1365,15 +1596,19 @@ fn status_caps_human_lists_but_keeps_all_differences_in_json() -> Result {
         )?;
     }
     let output = sandbox.run(&["--offline", "status"])?;
+    let stdout = text(&output.stdout)?;
     let stderr = text(&output.stderr)?;
     assert_eq!(output.status.code(), Some(0), "{stderr}");
-    assert!(stderr.contains("Unlocked new"), "{stderr}");
-    assert!(stderr.contains("Removed old from data.toml"), "{stderr}");
-    assert!(stderr.contains("Missing data/set/file19.csv"), "{stderr}");
-    assert!(!stderr.contains("file20.csv"), "{stderr}");
-    assert!(stderr.contains("Extra data/extra19.txt"), "{stderr}");
-    assert!(!stderr.contains("extra20.txt"), "{stderr}");
-    assert_eq!(stderr.matches("and 5 more").count(), 2);
+    assert!(stdout.contains("Unlocked new"), "{stdout}");
+    assert!(
+        stdout.contains("Removed old · not in data.toml"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Missing data/set/file19.csv"), "{stdout}");
+    assert!(!stdout.contains("file20.csv"), "{stdout}");
+    assert!(stdout.contains("Extra data/extra19.txt"), "{stdout}");
+    assert!(!stdout.contains("extra20.txt"), "{stdout}");
+    assert_eq!(stdout.matches("and 5 more").count(), 2);
     assert!(stderr.contains("53 differences from data.lock"), "{stderr}");
     let output = sandbox.run(&["--offline", "--json", "status"])?;
     assert_eq!(output.status.code(), Some(0));
@@ -2486,5 +2721,159 @@ fn a_locked_sync_places_what_sources_serve_before_it_stops_for_a_build() -> Resu
     let document = json(&output)?;
     assert_eq!(output.status.code(), Some(30), "{document}");
     assert_eq!(document["errors"][0]["kind"], "integrity.mismatch");
+    Ok(())
+}
+
+/// a folder named data.toml still marks its project, so commands there say it is no file rather
+/// than that no project exists and how to start one, and they write nothing.
+#[test]
+fn a_folder_named_data_toml_is_told_as_such() -> Result {
+    let sandbox = Sandbox::new()?;
+    let work = sandbox.work();
+    fs::create_dir_all(work.join("data.toml"))?;
+    let sub = work.join("sub");
+    fs::create_dir_all(&sub)?;
+    for folder in [&work, &sub] {
+        let output = sandbox.command_in(folder, &["status"]).output()?;
+        assert_eq!(output.status.code(), Some(50), "{}", text(&output.stderr)?);
+        let stderr = text(&output.stderr)?;
+        assert!(
+            stderr.contains("data.toml is a folder, not a file"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("fetchloom add"), "{stderr}");
+    }
+    let mut left: Vec<String> = fs::read_dir(&work)?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_>>()?;
+    left.sort();
+    assert_eq!(left, ["data.toml", "sub"]);
+    Ok(())
+}
+
+/// a dataset renamed in data.lock alone keeps its pin, since sync carries it over to the name
+/// data.toml has and keeps its files, so status forecasts that: no name data.toml never had is
+/// told as removed from it, and no file sync keeps is told as one it removes.
+#[test]
+fn status_forecasts_a_rename_as_sync_carries_it() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let lock = sandbox.work().join("data.lock");
+    let pinned = fs::read_to_string(&lock)?;
+    fs::write(
+        &lock,
+        pinned.replacen("name = \"iris\"", "name = \"irisx\"", 1),
+    )?;
+    let document = json(&sandbox.run(&["--json", "status"])?)?;
+    let result = &document["result"];
+    assert_eq!(result["unlocked"], serde_json::json!(["iris"]), "{result}");
+    assert_eq!(result["removed"], serde_json::json!([]), "{result}");
+    assert_eq!(
+        (&result["extra"], &result["unneeded"]),
+        (&serde_json::json!([]), &serde_json::json!([])),
+        "{result}"
+    );
+    let told = text(&sandbox.run(&["status"])?.stdout)?;
+    assert_eq!(
+        told,
+        "   Unlocked iris · data.lock pins it as irisx, which data.toml does not have, and `fetchloom sync` keeps that pin under this name without asking the source\n"
+    );
+    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt as _;
+        fs::metadata(&placed)?.ino()
+    };
+    let synced = sandbox.run(&["sync"])?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    assert_eq!(fs::read_to_string(&lock)?, pinned);
+    assert_eq!(fs::read(&placed)?, IRIS);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!(fs::metadata(&placed)?.ino(), inode, "sync keeps the file");
+    }
+    Ok(())
+}
+
+/// in git, the add that starts a project writes a .gitignore beside data.toml that keeps the data
+/// folder out, so the commit it suggests names that file too, and committing what it names leaves
+/// nothing untracked. outside git no .gitignore is written or named, as
+/// `the_next_step_is_told_only_at_a_terminal` shows.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_commit_a_git_project_is_told_names_its_gitignore() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    sandbox.allow(&server.url);
+    let Some(screen) = sandbox.on_a_terminal(&["add", &server.url])? else {
+        return Ok(());
+    };
+    assert!(
+        screen.contains(
+            "\n  next: commit data.toml, data.lock and .gitignore; anyone who clones runs `fetchloom sync`\n"
+        ),
+        "{screen}"
+    );
+    crate::merge::ok(&sandbox, &["add", "data.toml", "data.lock", ".gitignore"])?;
+    let left = crate::merge::git(&sandbox, &sandbox.work(), &["status", "--porcelain"])?
+        .ok_or("no git")?;
+    assert_eq!(
+        text(&left.stdout)?,
+        "A  .gitignore\nA  data.lock\nA  data.toml\n"
+    );
+    Ok(())
+}
+
+/// a list in data.lock.d that data.lock no longer names, as one a build wrote before `git
+/// checkout` put the older data.lock back, is read by nothing: status names it with the exact
+/// command that takes it away, `git rm` once git has it, and deletes nothing itself.
+#[test]
+fn status_names_a_list_data_lock_no_longer_names() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    sandbox.allow(&server.url);
+    let in_git = crate::merge::ok(&sandbox, &["init", "-q"])?.is_some();
+    let added = sandbox
+        .command(&["add", &server.url])
+        .env("FETCHLOOM_TEST_INLINE", "0")
+        .output()?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let stale = "data.lock.d/iris.0123456789ab.tsv.zst";
+    fs::write(sandbox.work().join(stale), b"a list of another data.lock")?;
+    let unnamed = || -> Result<Vec<String>> {
+        let document = json(&sandbox.run(&["--json", "status"])?)?;
+        Ok(document["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .filter(|warning| warning.contains("no longer names"))
+            .map(str::to_owned)
+            .collect())
+    };
+    assert_eq!(
+        unnamed()?,
+        [format!(
+            "data.lock no longer names {stale}, so nothing reads it; delete {stale}"
+        )]
+    );
+    if in_git {
+        crate::merge::ok(&sandbox, &["add", "data.lock.d"])?;
+        assert_eq!(
+            unnamed()?,
+            [format!(
+                "data.lock no longer names {stale}, so nothing reads it; run `git rm {stale}`, then commit"
+            )]
+        );
+    }
+    assert!(
+        sandbox.work().join(stale).is_file(),
+        "status deletes nothing"
+    );
     Ok(())
 }

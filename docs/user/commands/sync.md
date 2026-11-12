@@ -78,7 +78,7 @@ a file someone put at a pinned path before fetchloom placed it, such as one down
     Adopted data/iris · 1 file already held the pinned bytes, so it is now linked to the cache
 ```
 
-datasets that share a folder share its line, so three datasets with `path = "raw"` whose files were already in `data/raw` give one line, `Adopted data/raw · 3 files already held the pinned bytes, so they are now linked to the cache`. `status` lists such files before the sync as untracked files that hold the pinned bytes, which sync adopts. a file in a dataset with `copy = true`, a file with another name, and a file whose bytes the cache does not hold stay as they are, and the line says so: `so it stays as it is`. `remove` later deletes an adopted file as it deletes the files sync placed, and warns that it was already there. a dry run lists adoptions under `Would adopt`, and a file whose hash only its download can tell under `Would check`.
+datasets that share a folder share its line, so three datasets with `path = "raw"` whose files were already in `data/raw` give one line, `Adopted data/raw · 3 files already held the pinned bytes, so they are now linked to the cache`. `status` lists such files before the sync as untracked files that hold the pinned bytes, which sync adopts. a file in a dataset with `copy = true`, a file with another name, and a file whose bytes the cache does not hold stay as they are, and the line says so: `so it stays as it is`. a sync that adopts files ends with `Synced`, as `Synced 1 dataset into data`, never with `nothing to do`, since it took them as placed. `remove` later deletes an adopted file as it deletes the files sync placed, and warns that it was already there. a dry run lists adoptions under `Would adopt`, and a file whose hash only its download can tell under `Would check`.
 
 a file sync must place whose bytes the cache lacks comes from another file that holds them in place, kept or adopted, at a path data.lock places them at too, as when two datasets hold one file, or a recipe copies one, in a project [moved to another machine](cache.md#moving-a-project-to-another-machine). the cache gets a clone or a copy of that file, never a link, and keeps it only when it hashes to the pin, so nothing is downloaded and a recipe's result needs no build. stderr from a real run in such a project, after `data/squares/table.csv` was deleted:
 
@@ -124,11 +124,11 @@ warning: put back data/pets/images/dog_010_corrupt.png, which was deleted or mov
   help: to leave a file out for good, run `fetchloom drop data/pets/images/dog_010_corrupt.png`; keep files of your own in a folder outside data/
 ```
 
-to leave a sample out for good, [`fetchloom drop`](drop.md) writes a pattern into data.toml, so every clone leaves it out too. the help names drop only for a file it leaves out: a file of a recipe's result comes from the recipe's step, which chooses its files, as the example above shows, and the only file of a dataset goes with the dataset, through `fetchloom remove`. a copy you moved elsewhere in the data folder stays, and status lists it as extra; outputs of your own belong in a folder outside the data folder. a dry run warns the same way, as `a sync would put back`.
+to leave a sample out for good, [`fetchloom drop`](drop.md) writes a pattern into data.toml, so every clone leaves it out too. the help names drop only for a file it leaves out: a file of a recipe's result comes from the recipe's step, which chooses its files, as the example above shows, and the only file of a dataset goes with the dataset, through `fetchloom remove`. when the files put back are of several kinds, the help names the way for each, up to five. counts keep their thousands apart, as `put back 5,000 files ... and 4,995 more`, and when no file of the data folder was left, as after `mv data inputs`, the help adds `to keep the data folder somewhere else than data/, set data_dir in data.toml`. a copy you moved elsewhere in the data folder stays, and status lists it as extra; outputs of your own belong in a folder outside the data folder. a dry run warns the same way, as `a sync would put back`.
 
-without `--force`, edited files and conflicting untracked files stay in place. JSON lists them in `result.placement.kept`. unrelated extras are not included there; use [status](status.md) to find them.
+without `--force`, edited files and conflicting untracked files stay in place. JSON lists them in `result.placement.kept`. unrelated extras are not included there; use [status](status.md) to find them. the warning about each names the `fetchloom sync --force` that replaces it. after a run with `-C`, as `fetchloom -C ../other sync`, that command names the same folder after `-C` as a full path, as in `fetchloom -C /home/ada/other sync --force`, so it replaces files in that project from whatever folder you run it in; status's hint does the same.
 
-save your files before using `--force`. it can overwrite edited and untracked files at locked paths, and names each one as it does, as in `Replaced data/iris/iris.csv · your edit`; JSON lists them in `result.placement.overwritten`, and `--dry-run` warns about each first. it does not delete unrelated extras or edited files no longer needed. a file it replaces, or takes out of a locked file's way, keeps its bytes until the pinned files are in place: sync first renames it to `.fetchloom-<hex>.old` in the same folder, deletes that once the pinned files have their names, and renames it back when placing fails or is stopped. a run cut off midway can leave such a file, which status lists as extra.
+save your files before using `--force`. it can overwrite edited and untracked files at locked paths, and names each one as it does, as in `Replaced data/iris/iris.csv · discarding your edit`; JSON lists them in `result.placement.overwritten`, and `--dry-run` warns about each first. it does not delete unrelated extras or edited files no longer needed. a file it replaces, or takes out of a locked file's way, keeps its bytes until the pinned files are in place: sync first renames it to `.fetchloom-<hex>.old` in the same folder, deletes that once the pinned files have their names, and renames it back when placing fails or is stopped. a run cut off midway can leave such a file, which status lists as extra.
 
 a file placed as a hardlink is the cache's own copy, which every project placing that file shares. an edit made in place through any link to it, after making the read-only file writable, changes that shared copy, so sync treats it as damage, not as a project's edit: it marks the cached copy as changed, downloads the file again and puts the pinned file back, without `--force`, in each project whose file is still that copy, the one that made the edit included. each of those projects keeps the changed copy beside the pinned file as `<path>.changed`, or `<path>.changed.2` and on when that name is taken, so the edit is not lost; status lists it as extra until you delete it. each project's `.changed` file is its own: while other projects' links still share the changed copy, sync clones or copies it rather than linking it, so editing one project's `.changed` file changes no other's. to edit a dataset's files, set `copy = true` for it. a file saved anew, as most editors save, is the project's own and stays an edit. the warning reads, with `<path>` replaced by the affected path:
 
@@ -136,6 +136,8 @@ a file placed as a hardlink is the cache's own copy, which every project placing
 warning: <path> was put back as pinned: it is linked to the cache's copy, which was changed. the changed copy is kept as <path>.changed
   help: to edit a dataset's files, set copy = true for it in data.toml
 ```
+
+when that download fails, as offline or when the source's address is refused, nothing is put back and the edited file stays as it is. the error then names each such file under the download's own message, as `data/iris/iris.csv is linked to the cache's copy, which was changed, so its pinned bytes must be fetched again`, so the cause shows beside the refusal; the next sync that can download puts the file back as above.
 
 a changed hardlink still shared by other projects whose shared copy the cache no longer holds or records, as after the cache folder was deleted, stays with kept reason `shared` until `fetchloom sync --force`, since nothing tells which project made the change.
 
@@ -185,6 +187,14 @@ a dataset with [`place = false`](../reference/data-toml.md#datasets-only-recipes
     Retired data/raw · 1 file, since raw has place = false
 ```
 
+after that, a sync with nothing to do names such a dataset as not placed rather than saying its files are in place, as `fetchloom sync raw` does:
+
+```text
+         Ok raw is not placed · place = false in data.toml, nothing to do
+```
+
+and a sync of every dataset when each has `place = false` says `Ok nothing to place in data, nothing to do`.
+
 ## dry run
 
 `sync --dry-run`, or `-n`, prints what sync would change without downloading files for placement, writing `data.lock` or state, changing `data/` or writing the cache. explicit `FETCHLOOM_TRACE` output is still created or truncated. to see whether `data.lock` would change, it resolves changed entries as `lock` does, so a source may still be asked what a link holds; for a kaggle competition whose rules the account may not have accepted, that means reading its smallest file when its listed size is at most 4 MiB. a zip wrapper can make the response larger; the probe uses the 64 MiB API-response limit and keeps none of the bytes. stderr after a dataset `cows` was added to `data.toml`, matching a test, where `[port]` stands for the test server's port:
@@ -212,6 +222,8 @@ a checkout this user may not write, such as a read-only mount in a job or a cont
 |---|---|---|
 | success leaves an edited input | sync preserves conflicts | inspect status and save the edit before choosing `--force` |
 | offline sync needs resolution | the manifest changed or pins are missing | prepare the project online before disconnecting |
+| `error: offline, and 2 files data.lock names are not in the cache`, though a web mirror holds them | offline asks no web mirror, and the help says so, as `offline asks no web mirror, so http://127.0.0.1:8000 was not asked` | go online, or use what needs no network: a cache that holds them in `FETCHLOOM_CACHE`, or a folder mirror that holds them with `--mirror <folder>` |
+| `error: flowers was imported from files, and this machine's cache does not hold them` offline, exit 20 with `offline.missing` | no link fetches an [imported](add.md#files-on-this-machine) file, so going online does not help, and the help offers no download | copy its files from the folder they came from into the dataset's folder by hand, then sync, or sync with `--mirror <folder>` naming a folder [mirror](../mirrors.md) that holds them; JSON's `fix` is null |
 | inputs reject writes | placement is read-only | set `copy = true` in the dataset and sync |
 | the lock changed unexpectedly | sync updates stale locks | use `sync --locked` in a job that requires committed pins |
 | status still lists another dataset after `sync <name>` | a named sync leaves the other datasets as they are | run `fetchloom sync` |

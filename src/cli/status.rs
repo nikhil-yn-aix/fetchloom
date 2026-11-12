@@ -99,6 +99,10 @@ pub(super) struct Status {
     /// `fetchloom build` brings in line.
     #[serde(skip)]
     building: BTreeMap<String, String>,
+    /// the datasets among `unlocked` that data.lock pins under another name data.toml does not
+    /// have, which a sync carries over, each with that name.
+    #[serde(skip)]
+    renamed: BTreeMap<String, String>,
     /// the fetched datasets each of `unbuilt` is made from that the cache lacks files of, which
     /// building it reads first.
     #[serde(skip)]
@@ -145,7 +149,7 @@ pub(super) fn run(context: &Context, verify: bool) -> Result<Status, Error> {
     let project = super::project::find(&context.output)?;
     let status = check(&project, context.threads, &context.mirrors.mirrors, verify)?;
     let output = &context.output;
-    warn_untracked(output, &project);
+    warn_git(output, &project)?;
     list(output, &status);
     if sum_up(output, &status) {
         // a sync would pin what the sources serve now, which a clone may not want
@@ -173,7 +177,10 @@ pub(super) fn run(context: &Context, verify: bool) -> Result<Status, Error> {
             );
         }
         if !status.edited.is_empty() || !status.untracked.is_empty() || !status.blocked.is_empty() {
-            output.hint("save any changes you need, then use `fetchloom sync --force` to replace edited or conflicting files at paths in data.lock");
+            output.hint(&format!(
+                "save any changes you need, then use `{}` to replace edited or conflicting files at paths in data.lock",
+                super::project::command("sync --force")
+            ));
         }
         if !status.building.is_empty() {
             output.hint("`fetchloom build --dry-run` shows the commands that would build them");
@@ -204,11 +211,90 @@ pub(super) fn run(context: &Context, verify: bool) -> Result<Status, Error> {
 pub(super) fn brief(context: &Context, project: &Project) -> Result<Status, Error> {
     let status = check(project, context.threads, &context.mirrors.mirrors, false)?;
     let output = &context.output;
-    warn_untracked(output, project);
+    warn_git(output, project)?;
     if sum_up(output, &status) {
         output.hint("`fetchloom status` lists what differs");
     }
     Ok(status)
+}
+
+/// warns of the files a commit would leave out that a clone needs: lists data.lock names and code
+/// recipes take in, and of lists data.lock no longer names, which a commit should not take.
+fn warn_git(output: &Output, project: &Project) -> Result<(), Error> {
+    warn_untracked(output, project);
+    warn_unnamed(output, project);
+    let (_, manifest) = project.manifest()?;
+    super::project::warn_recipe_code(output, project, &manifest);
+    Ok(())
+}
+
+/// the most lists a warning about lists nothing reads names in its command; `-v` names each.
+const NAMED_LISTS: usize = 5;
+
+/// warns of the lists in data.lock.d that data.lock no longer names, as one a build wrote before
+/// `git checkout` put an older data.lock back: nothing reads them, and `git add data.lock.d` would
+/// commit them. the help names the exact command that takes them away, `git rm` for those git
+/// has; status itself deletes nothing, since only data.lock's next write sweeps them.
+fn warn_unnamed(output: &Output, project: &Project) {
+    use crate::project::lock::{self, lists};
+    let Ok(text) = std::fs::read_to_string(project.root.join(lock::FILE)) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(project.root.join(lists::FOLDER)) else {
+        return;
+    };
+    let named: HashSet<String> = lock::parts(&text).into_iter().collect();
+    let mut unnamed: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|file| lists::is_part(file))
+        .map(|file| format!("{}/{file}", lists::FOLDER))
+        .filter(|part| !named.contains(part))
+        .collect();
+    if unnamed.is_empty() {
+        return;
+    }
+    unnamed.sort();
+    let tracked = std::env::var_os("PATH")
+        .and_then(|path| crate::project::git::find(Some(&path), &project.root))
+        .and_then(|git| crate::project::git::tracked(&git, &project.root, lists::FOLDER))
+        .unwrap_or_default();
+    let (in_git, loose): (Vec<String>, Vec<String>) =
+        unnamed.into_iter().partition(|part| tracked.contains(part));
+    for (parts, is_tracked) in [(in_git, true), (loose, false)] {
+        let Some(first) = parts.first() else {
+            continue;
+        };
+        let words = |parts: &[String]| {
+            parts
+                .iter()
+                .map(|part| super::shell_word(part).into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let (said, them) = match parts.len() {
+            1 => (format!("data.lock no longer names {first}"), "it"),
+            count => (
+                format!("data.lock no longer names {count} lists in data.lock.d, such as {first}"),
+                "them",
+            ),
+        };
+        let help = match (is_tracked, parts.len() <= NAMED_LISTS) {
+            (true, true) => format!("run `git rm {}`, then commit", words(&parts)),
+            (true, false) => format!(
+                "run `git rm` with their paths, as `git rm {}`, then commit",
+                super::shell_word(first)
+            ),
+            (false, true) => format!("delete {}", parts.join(", ")),
+            (false, false) => format!("delete {them}; `fetchloom status -v` names each"),
+        };
+        output.warn_with(&format!("{said}, so nothing reads {them}"), &help);
+        if parts.len() > 1 {
+            for part in &parts {
+                output.detail(part);
+            }
+        }
+    }
 }
 
 /// warns of the lists data.lock names in data.lock.d that git does not have, which a commit then
@@ -306,11 +392,20 @@ fn check(
             .map(|(_, text)| digest::sha256(text.as_bytes())),
     };
     let lockless = read.is_none();
-    let lock = read.map(|(lock, _)| lock).unwrap_or_default();
+    // a sync carries a pin over to the name data.toml gives it now, so status reads data.lock
+    // as that sync would leave it, and names what it renames
+    let (lock, carried) =
+        super::sync::rename::forecast(&manifest, read.map(|(lock, _)| lock).unwrap_or_default());
+    let renamed: BTreeMap<String, String> = carried
+        .into_iter()
+        .map(|rename| (rename.new, rename.old))
+        .collect();
     let (mut unlocked, removed) = out_of_date(&manifest, &lock);
     let building = unbuilt(project, &manifest, &lock)?;
     unlocked.extend(building.keys().cloned());
+    unlocked.extend(renamed.keys().cloned());
     unlocked.sort();
+    unlocked.dedup();
     let mut status = Status {
         project: project.root.clone(),
         verified: verify,
@@ -318,6 +413,7 @@ fn check(
         unlocked,
         removed,
         building,
+        renamed,
         unplaced: manifest
             .datasets
             .iter()
@@ -642,8 +738,22 @@ fn compare(
     wanted.extend(status.blocked.iter().map(|blocker| blocker.path.as_str()));
     let going =
         going.get_or_insert_with(|| place::going(survey, targets, &planned.unknown, &project.root));
+    // what fetchloom placed of a dataset whose archive's list this machine lacks may be that
+    // archive's files, which only the list tells, so it is neither extra nor going
+    let unsure: HashSet<&str> = planned
+        .unknown
+        .iter()
+        .map(|(dataset, _)| *dataset)
+        .collect();
     (status.unneeded, status.extra) = extra(survey, &wanted)
         .into_iter()
+        .filter(|path| {
+            !survey
+                .state
+                .files
+                .get(path)
+                .is_some_and(|placed| unsure.contains(placed.dataset.as_str()))
+        })
         .partition(|path| going.contains(path));
     Ok(())
 }
@@ -731,8 +841,9 @@ impl Status {
     }
 }
 
-/// a line for each dataset with `place = false`: faint, as no difference, once no file an earlier
-/// sync placed of it is left, and saying the next sync removes them while some are.
+/// a line for each dataset with `place = false`: faint on stderr, as no difference, once no file
+/// an earlier sync placed of it is left, and a row saying the next sync removes them while some
+/// are.
 fn tell_unplaced(output: &Output, status: &Status) {
     for name in &status.unplaced {
         let Some((folder, paths)) = status.retiring.get(name) else {
@@ -746,20 +857,20 @@ fn tell_unplaced(output: &Output, status: &Status) {
             1 => "its file".to_owned(),
             count => format!("its {count} files"),
         };
-        output.mark(
+        output.report(
             "Not placed",
             &format!(
                 "{name} · place = false in data.toml, so `fetchloom sync` removes {files} from {folder}"
             ),
         );
         for path in paths {
-            output.detail(path);
+            report_detail(output, path);
         }
     }
 }
 
-/// a line for each difference, at most `SHOWN` of each kind, after the lines of the datasets with
-/// `place = false`.
+/// a row on stdout for each difference, at most `SHOWN` of each kind, after the lines of the
+/// datasets with `place = false`, so a pipe or a file gets the rows and stderr keeps the story.
 fn list(output: &Output, status: &Status) {
     tell_unplaced(output, status);
     let unpinned = if status.lockless {
@@ -768,13 +879,19 @@ fn list(output: &Output, status: &Status) {
         "data.toml changed since data.lock was written"
     };
     for name in &status.unlocked {
-        let reason = status.building.get(name).map_or(unpinned, String::as_str);
-        output.mark("Unlocked", &format!("{name} · {reason}"));
+        let reason = match (status.building.get(name), status.renamed.get(name)) {
+            (Some(moved), _) => moved.clone(),
+            (None, Some(old)) => format!(
+                "data.lock pins it as {old}, which data.toml does not have, and `fetchloom sync` keeps that pin under this name without asking the source"
+            ),
+            (None, None) => unpinned.to_owned(),
+        };
+        output.report("Unlocked", &format!("{name} · {reason}"));
     }
     for name in &status.removed {
-        output.mark(
+        output.report(
             "Removed",
-            &format!("{name} from data.toml; `fetchloom sync` updates data.lock"),
+            &format!("{name} · not in data.toml, so `fetchloom sync` takes it out of data.lock"),
         );
     }
     for kept in &status.candidates {
@@ -792,31 +909,33 @@ fn list(output: &Output, status: &Status) {
             .collect();
         for path in paths.iter().copied().take(SHOWN) {
             if let Some(said) = said {
-                output.mark(verb, &format!("{path} · {said}"));
+                output.report(verb, &format!("{path} · {said}"));
             } else if status.shared.contains(path) {
-                output.mark(
+                output.report(
                     verb,
                     &format!("{path} · changed through a hardlink other projects may share"),
                 );
             } else if status.unsealed.contains(path) {
-                output.mark(
+                output.report(
                     verb,
                     &format!(
                         "{path} · a link to the cache's copy made writable, so an edit would change it for every project"
                     ),
                 );
             } else {
-                output.mark(verb, path);
+                output.report(verb, path);
             }
         }
         if paths.len() > SHOWN {
-            output.mark("", &format!("and {} more", paths.len() - SHOWN));
+            output.report("", &format!("and {} more", paths.len() - SHOWN));
         }
     }
     for archive in &status.not_unpacked {
-        output.mark(
-            "Missing",
-            &format!("{archive} · not unpacked on this machine yet"),
+        output.report(
+            "Unchecked",
+            &format!(
+                "{archive} · this machine has no list of the files it holds, so they are not checked"
+            ),
         );
     }
     for name in &status.unbuilt {
@@ -829,17 +948,17 @@ fn list(output: &Output, status: &Status) {
                 first.join(", ")
             ),
         };
-        output.mark("Unbuilt", &said);
+        output.report("Unbuilt", &said);
     }
     for blocker in status.blocked.iter().take(SHOWN) {
-        output.mark(
+        output.report(
             "Blocked",
             &format!("{} · {}", blocker.path, in_the_way(blocker)),
         );
     }
     if status.blocked.len() > SHOWN {
         let more = status.blocked.len() - SHOWN;
-        output.mark("", &format!("and {more} more"));
+        output.report("", &format!("and {more} more"));
     }
     for path in status.damaged.iter().take(SHOWN) {
         let cause = if status.linked.contains(path) {
@@ -847,25 +966,25 @@ fn list(output: &Output, status: &Status) {
         } else {
             "its bytes changed though its size and time did not"
         };
-        output.mark("Damaged", &format!("{path} · {cause}"));
+        output.report("Damaged", &format!("{path} · {cause}"));
     }
     if status.damaged.len() > SHOWN {
         let more = status.damaged.len() - SHOWN;
-        output.mark("", &format!("and {more} more"));
+        output.report("", &format!("and {more} more"));
     }
 }
 
-/// the line of a kept rebuild, and with `-v` each of its files that differs from data.lock with
+/// the row of a kept rebuild, and with `-v` each of its files that differs from data.lock with
 /// the cache file that holds the rebuild's bytes.
 fn tell_kept(output: &Output, kept: &Kept) {
     let name = &kept.name;
     if kept.stale {
-        output.mark(
+        output.report(
             "Kept",
             &format!("{name} · a rebuild from another recipe or pin than data.lock has now, so `fetchloom build --accept` refuses it"),
         );
     } else {
-        output.mark(
+        output.report(
             "Kept",
             &format!("{name} · a rebuild that differs from data.lock; `fetchloom build --accept {name}` pins it"),
         );
@@ -876,14 +995,24 @@ fn tell_kept(output: &Output, kept: &Kept) {
             how => how,
         };
         let path = &file.path;
-        output.detail(&match (&file.file, file.difference) {
-            (Some(found), _) => format!("{how} {path}: {}", found.display()),
-            (None, "missing") => format!("{how} {path}"),
-            (None, _) => format!("{how} {path}, which the cache no longer holds"),
-        });
+        report_detail(
+            output,
+            &match (&file.file, file.difference) {
+                (Some(found), _) => format!("{how} {path}: {}", found.display()),
+                (None, "missing") => format!("{how} {path}"),
+                (None, _) => format!("{how} {path}, which the cache no longer holds"),
+            },
+        );
     }
     if kept.files.len() > SHOWN {
-        output.detail(&format!("and {} more", kept.files.len() - SHOWN));
+        report_detail(output, &format!("and {} more", kept.files.len() - SHOWN));
+    }
+}
+
+/// a `-v` row under the row before it, on stdout with it.
+fn report_detail(output: &Output, text: &str) {
+    if output.shows_details() {
+        output.report("", text);
     }
 }
 
