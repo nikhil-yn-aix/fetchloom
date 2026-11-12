@@ -46,8 +46,8 @@ if deleting files fails after metadata was written, fix the reported error and r
 `remove --dry-run`, or `-n`, makes the same plan and stops before writing: `data.toml`, `data.lock`, `data/` and the cache stay as they are, and nothing is asked of the network. explicit `FETCHLOOM_TRACE` output is still created or truncated. `-v` names each file it would delete. stderr for a dataset `a` with one placed file, matching a test snapshot:
 
 ```text
-Would remove a from data.toml and data.lock
-Would remove 1 file no dataset needs
+      Would remove a from data.toml and data.lock
+      Would remove 1 file from data/ that no dataset needs
          Ok dry run, nothing was changed
 ```
 
@@ -55,7 +55,14 @@ edited files that a real removal would keep, and the folders that keep files fet
 
 ## exit codes
 
-0 means removal completed, even when edited files remain. invalid usage exits 2; local or invalid-project failures use 50. [exit codes](../reference/exit-codes.md) lists all kinds.
+0 means removal completed, even when edited files remain. invalid usage exits 2; local or invalid-project failures use 50. `remove` with no name exits 2 too, and lists the datasets it could remove, with one as an example:
+
+```text
+error: name the dataset to remove
+  datasets: iris, wine
+  help: name one of them, as in `fetchloom remove iris`
+```
+ [exit codes](../reference/exit-codes.md) lists all kinds.
 
 ## common mistakes
 

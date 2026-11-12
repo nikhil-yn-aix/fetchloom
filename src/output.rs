@@ -15,7 +15,7 @@ use anstyle::Style as Paint;
 use indicatif::{MultiProgress, ProgressDrawTarget};
 use serde::Serialize;
 
-pub(crate) use progress::{Bar, Ticker, Wait};
+pub(crate) use progress::{Bar, Setup, Ticker, Wait};
 use style::Tone;
 pub(crate) use style::{ColorChoice, Style};
 
@@ -59,6 +59,10 @@ pub(crate) struct Output {
     stopping: Arc<AtomicBool>,
     /// whether report rows on stdout take color, which stdout decides apart from stderr.
     report_color: bool,
+    /// every bar made, so a first ctrl-c redraws each at once to say it is stopping.
+    drawn: Mutex<Vec<indicatif::WeakProgressBar>>,
+    /// how long work that is usually quick goes untold at a terminal.
+    untold: Duration,
     /// the last closing line told, such as `Added iris`, and whether a ctrl-c that let the run
     /// finish came after it. a terminal drops what a program wrote but it had not yet shown when
     /// a ctrl-c comes, so that line is told once more at the end.
@@ -66,6 +70,12 @@ pub(crate) struct Output {
     /// every line told, for tests.
     #[cfg(test)]
     said: Mutex<Vec<String>>,
+}
+
+/// work told once it lasts, as [`Output::lasting`] makes it, until dropped.
+pub(crate) struct Lasting {
+    _setup: Setup,
+    _ticker: Ticker,
 }
 
 /// the document `--json` prints, described in docs/user/reference/json-output.md.
@@ -178,6 +188,8 @@ impl Output {
             locked: AtomicBool::new(false),
             stopping: Arc::default(),
             report_color: Style::stdout_colored(),
+            drawn: Mutex::new(Vec::new()),
+            untold: progress::UNTOLD,
             closing: Mutex::new((None, false)),
             #[cfg(test)]
             said: Mutex::new(Vec::new()),
@@ -201,10 +213,10 @@ impl Output {
         }
     }
 
-    /// a difference found, in the same rhythm as steps but in the warning color.
+    /// a difference found, in the same rhythm as steps but in the color of its kind.
     pub(crate) fn mark(&self, verb: &str, text: &str) {
         if self.tells(Level::Normal) {
-            self.line(&verb_line(verb, text, Tone::Warn, self.style.color));
+            self.line(&verb_line(verb, text, difference(verb), self.style.color));
         }
     }
 
@@ -284,6 +296,25 @@ impl Output {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// for tests elsewhere: an output whose bars draw on `screen`, as a terminal's would, and
+    /// which tells lasting work at once.
+    #[cfg(test)]
+    pub(crate) fn on_screen(screen: impl indicatif::TermLike + 'static) -> Output {
+        let style = Style {
+            color: false,
+            unicode: false,
+            interactive: false,
+            watched: false,
+            links: false,
+        };
+        let mut output = Output::new(style, Level::Normal, false, false);
+        output.bars = Some(MultiProgress::with_draw_target(
+            ProgressDrawTarget::term_like(Box::new(screen)),
+        ));
+        output.untold = Duration::ZERO;
+        output
     }
 
     /// the warnings told so far, as `--json` lists them.
@@ -400,12 +431,12 @@ impl Output {
             .then(|| usize::from(console::Term::stdout().size().1))
     }
 
-    /// one numbered choice: what to type, padded to `pad`, then its title and dim facts, both
+    /// one match of a search: what to type, padded to `pad`, then its title and dim facts, both
     /// already padded into columns, the facts on a line of their own under what to type when
-    /// `below` says so. what is cut on a narrow terminal is the end, never what to type.
+    /// `below` says so. it has no number, since nothing reads one. what is cut on a narrow
+    /// terminal is the end, never what to type.
     pub(crate) fn candidate(
         &self,
-        number: usize,
         typed: &str,
         pad: usize,
         title: &str,
@@ -415,22 +446,21 @@ impl Output {
             return;
         }
         if below {
-            self.candidate(number, typed, pad, title, ("", false));
+            self.candidate(typed, pad, title, ("", false));
             let dim = paint(self.style.color, Paint::new().dimmed());
             self.line(&format!("{:>11} {dim}{}{dim:#}", "", plain(facts)));
             return;
         }
         let color = self.style.color;
-        let cyan = paint(color, accent().bold());
         let accent = paint(color, accent());
         let dim = paint(color, Paint::new().dimmed());
         let typed = plain(typed);
         let title = plain(title);
-        let head = format!("{cyan}{number:>11}{cyan:#} {accent}{typed:pad$}{accent:#}");
+        let head = format!("{:>11} {accent}{typed:pad$}{accent:#}", "");
         let head_width = 12 + typed.chars().count().max(pad);
         let width = self.width().unwrap_or(usize::MAX);
         let mut line = if head_width > width {
-            format!("{cyan}{number:>3}{cyan:#} {accent}{typed}{accent:#}")
+            format!("    {accent}{typed}{accent:#}")
         } else {
             head
         };
@@ -508,15 +538,53 @@ impl Output {
 
     /// a bar for one download, hidden unless a person is watching the terminal.
     pub(crate) fn bar(&self, verb: &'static str, message: String) -> Bar {
+        let Some(bars) = &self.bars else {
+            return Bar::hidden();
+        };
+        let bar = Bar::add(
+            bars,
+            verb,
+            message,
+            (self.style.color, self.style.unicode),
+            self.stopping.clone(),
+        );
+        if let Some(weak) = bar.weak() {
+            let mut drawn = self.drawn.lock().unwrap_or_else(PoisonError::into_inner);
+            drawn.retain(|bar| bar.upgrade().is_some());
+            drawn.push(weak);
+        }
+        bar
+    }
+
+    /// a step a command takes before its own work, as `verb` and `what`, such as `Locking the
+    /// project`: a debug line as it begins, and at a terminal a live line once it lasts a second,
+    /// for a slow disk or a network filesystem that makes such a step take seconds.
+    pub(crate) fn setup(&self, verb: &'static str, what: &'static str) -> Setup {
+        tracing::debug!(step = %format!("{verb} {what}").to_lowercase(), "setting up");
+        self.untold(verb, what.to_owned())
+    }
+
+    /// a live line for `verb` and `what` once they last [`Output::untold`], at a terminal.
+    fn untold(&self, verb: &'static str, what: String) -> Setup {
         match &self.bars {
-            Some(bars) => Bar::add(
+            Some(bars) => Setup::after(
+                self.untold,
                 bars,
-                verb,
-                message,
+                (verb, what),
                 (self.style.color, self.style.unicode),
                 self.stopping.clone(),
             ),
-            None => Bar::hidden(),
+            None => Setup::quiet(),
+        }
+    }
+
+    /// work that is usually quick but grows with its size, such as placing many files: at a
+    /// terminal a live line once it lasts a second, and where no bar shows, the plain lines a
+    /// long batch tells, which `--progress` keeps beside `--json`.
+    pub(crate) fn lasting(&self, verb: &'static str, what: String) -> Lasting {
+        Lasting {
+            _setup: self.untold(verb, what.clone()),
+            _ticker: self.ticker(verb, what, [None]),
         }
     }
 
@@ -841,6 +909,15 @@ impl Output {
     pub(crate) fn stopping(&self) {
         self.stopping.store(true, Ordering::Relaxed);
         self.heard("Stopping", "(press ctrl-c again to quit at once)");
+        // each bar says so now, not at its next tick, which a busy machine can put off
+        let drawn = self
+            .drawn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for bar in drawn.iter().filter_map(indicatif::WeakProgressBar::upgrade) {
+            bar.tick();
+        }
     }
 
     /// says that a first ctrl-c was heard once the run had marked its work as finishing, so it
@@ -871,17 +948,28 @@ impl Output {
         );
     }
 
-    /// a line told as a ctrl-c is heard. the terminal echoes `^C` where its cursor waits, at the
-    /// start of a fresh line unless bars are drawn there, so the line first clears it.
+    /// a line told as a ctrl-c is heard, which clears what the terminal echoed of it.
     fn heard(&self, verb: &str, text: &str) {
         if self.tells(Level::Normal) {
             self.line(&self.over_echo(&verb_line(verb, text, Tone::Warn, self.style.color)));
         }
     }
 
+    /// `line`, clearing its own line first at a terminal, which echoes `^C` where its cursor
+    /// waits, at the start of a fresh line unless bars are drawn there.
     fn over_echo(&self, line: &str) -> String {
         if self.style.interactive {
-            format!("\r\u{1b}[2K{line}")
+            format!("\u{1b}[2K{line}")
+        } else {
+            line.to_owned()
+        }
+    }
+
+    /// `line` as it goes to a terminal: from the start of its own line, so a `^C` the terminal
+    /// echoed there before it is written over rather than shifting the verb column.
+    fn at_start(&self, line: &str) -> String {
+        if self.style.interactive {
+            format!("\r{line}")
         } else {
             line.to_owned()
         }
@@ -896,7 +984,7 @@ impl Output {
             // the bars are hidden, and a question may hold its lines back, so this goes out alone
             write_line(
                 self.style.color,
-                &shown(&self.over_echo(&line), self.style.unicode),
+                &shown(&self.at_start(&self.over_echo(&line)), self.style.unicode),
             );
         }
     }
@@ -914,15 +1002,15 @@ impl Output {
     }
 
     fn line(&self, text: &str) {
-        let text = shown(text, self.style.unicode);
+        let text = self.at_start(&shown(text, self.style.unicode));
         #[cfg(test)]
         self.said
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(text.clone().into_owned());
+            .push(text.clone());
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(waiting) = held.as_mut() {
-            waiting.push(text.into_owned());
+            waiting.push(text);
             return;
         }
         let write = || write_line(self.style.color, &text);
@@ -951,7 +1039,7 @@ impl Output {
     fn report_text(&self, verb: &str, text: &str) -> Option<String> {
         self.tells(Level::Normal).then(|| {
             shown(
-                &verb_line(verb, text, Tone::Warn, self.report_color),
+                &verb_line(verb, text, difference(verb), self.report_color),
                 self.style.unicode,
             )
             .into_owned()
@@ -1066,7 +1154,9 @@ pub(crate) fn wrap_help(text: &str, width: usize) -> String {
         if !line.starts_with(' ') {
             examples = line == "examples:";
         }
-        if line.chars().count() <= width || (examples && line.starts_with("  ")) {
+        // a command on a line of its own stays whole too, so it can be copied
+        let command = line.starts_with("  fetchloom ") && !line.trim_start().contains("  ");
+        if line.chars().count() <= width || (examples && line.starts_with("  ")) || command {
             out.push(line.to_owned());
             continue;
         }
@@ -1213,7 +1303,7 @@ fn verb_color(verb: &str) -> Tone {
         "Missing" | "Extra" | "Kept" | "Edited" | "Unlocked" | "Untracked" | "Outdated" => {
             Tone::Warn
         }
-        "Failed" => Tone::Fail,
+        "Failed" | "Damaged" | "Blocked" => Tone::Fail,
         // a dry run's plan is work not yet done
         verb if verb.starts_with("Would ") => Tone::Work,
         // the numbers of a list to choose from
@@ -1222,8 +1312,25 @@ fn verb_color(verb: &str) -> Tone {
     }
 }
 
+/// the color a difference shows in, the same wherever a command reports it: red where the bytes
+/// in place are wrong or an entry stands in a file's way, yellow for every other difference.
+fn difference(verb: &str) -> Tone {
+    match verb {
+        "Damaged" | "Blocked" => Tone::Fail,
+        _ => Tone::Warn,
+    }
+}
+
 fn verb_line(verb: &str, text: &str, tone: Tone, color: bool) -> String {
     let style = toned(color, tone);
+    // a dry run's `Would` takes the verb column, its action the start of the line
+    if let Some(action) = verb.strip_prefix("Would ") {
+        return format!(
+            "{style}{:>11} {action}{style:#} {}",
+            "Would",
+            subject(&plain(text), color)
+        );
+    }
     format!(
         "{style}{verb:>11}{style:#} {}",
         subject(&plain(text), color)
@@ -1262,12 +1369,12 @@ fn stopped_text(error: &Error, color: bool) -> String {
         "Stopped",
         accented(&rest, Paint::new(), color)
     );
-    for line in &error.details {
+    for line in error.details.iter().flat_map(|line| readable(line)) {
         let _ = write!(
             text,
             "\n{:>11} {dim}{}{dim:#}",
             "",
-            accented(&plain(&hashes_apart(line)), dim, color)
+            accented(&plain(&line), dim, color)
         );
     }
     if let Some(help) = &error.help {
@@ -1284,11 +1391,11 @@ fn error_text(error: &Error, level: Level, color: bool) -> String {
         "{red}error:{red:#} {}",
         accented(&plain(&error.message), Paint::new(), color)
     );
-    for line in &error.details {
+    for line in error.details.iter().flat_map(|line| readable(line)) {
         let _ = write!(
             text,
             "\n  {dim}{}{dim:#}",
-            accented(&plain(&hashes_apart(line)), dim, color)
+            accented(&plain(&line), dim, color)
         );
     }
     if let Some(help) = &error.help {
@@ -1301,12 +1408,28 @@ fn error_text(error: &Error, level: Level, color: bool) -> String {
     text
 }
 
-/// `line` as a person reads it: each whole SHA-256 on it, a word of 64 hex digits, cut to its
-/// first 12 digits, or to one past the first digit where it differs from another hash on the
-/// line, so two hashes that differ late still read apart. `--json` gives them whole.
-fn hashes_apart(line: &str) -> Cow<'_, str> {
-    const WHOLE: usize = 64;
-    const SHORT: usize = 12;
+/// the lines a person reads for the detail `line`: a comparison of two whole SHA-256 values, as
+/// `expected sha256 <a>, got <b>`, on two lines with every digit, one value under the other,
+/// since a person checks them against a published checksum; any other line as [`hashes_apart`]
+/// shows it.
+fn readable(line: &str) -> Vec<Cow<'_, str>> {
+    if let [(first, a), (second, b)] = whole_hashes(line)[..]
+        && line[first + a.len()..second].starts_with(", ")
+        && second + b.len() == line.len()
+    {
+        let before = &line[..first];
+        let between = &line[first + a.len() + 2..second];
+        let width = before.chars().count().max(between.chars().count());
+        return vec![
+            Cow::Owned(format!("{before:<width$}{a}")),
+            Cow::Owned(format!("{between:<width$}{b}")),
+        ];
+    }
+    vec![hashes_apart(line)]
+}
+
+/// each whole SHA-256 on `line`, a word of 64 hex digits, with where it starts.
+fn whole_hashes(line: &str) -> Vec<(usize, &str)> {
     let bytes = line.as_bytes();
     let digit = |byte: &u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
     let mut hashes: Vec<(usize, &str)> = Vec::new();
@@ -1319,11 +1442,21 @@ fn hashes_apart(line: &str) -> Cow<'_, str> {
         let closes = bytes
             .get(end)
             .is_none_or(|byte| matches!(byte, b' ' | b',' | b';' | b'.' | b')'));
-        if run == WHOLE && opens && closes {
+        if run == 64 && opens && closes {
             hashes.push((start, &line[start..end]));
         }
         start = end + 1;
     }
+    hashes
+}
+
+/// `line` as a person reads it: each whole SHA-256 on it, a word of 64 hex digits, cut to its
+/// first 12 digits, or to one past the first digit where it differs from another hash on the
+/// line, so two hashes that differ late still read apart. `--json` gives them whole.
+fn hashes_apart(line: &str) -> Cow<'_, str> {
+    const WHOLE: usize = 64;
+    const SHORT: usize = 12;
+    let hashes = whole_hashes(line);
     if hashes.is_empty() {
         return Cow::Borrowed(line);
     }
@@ -1895,11 +2028,27 @@ mod tests {
             console::strip_ansi_codes(&row),
             "    Missing data/iris/iris.csv"
         );
-        // a row is a difference whatever its verb, as a mark is, never a finished step
-        let damaged = plain_story
-            .report_text("Damaged", "data/iris/iris.csv")
-            .unwrap_or_default();
-        assert_eq!(damaged.replace("Damaged", "Missing"), row);
+        // a row is a difference whatever its verb, as a mark is, never a finished step, and
+        // wrong bytes or an entry in the way are failures
+        for (verb, tone) in [
+            ("Removed", super::Tone::Warn),
+            ("Unbuilt", super::Tone::Warn),
+            ("Damaged", super::Tone::Fail),
+            ("Blocked", super::Tone::Fail),
+        ] {
+            let shown = plain_story
+                .report_text(verb, "data/iris/iris.csv")
+                .unwrap_or_default();
+            assert_eq!(
+                shown,
+                super::verb_line(verb, "data/iris/iris.csv", tone, true),
+                "{verb}"
+            );
+            assert_eq!(
+                super::verb_color(verb) == super::Tone::Fail,
+                tone == super::Tone::Fail
+            );
+        }
         for (level, json) in [(Level::Quiet, false), (Level::Normal, true)] {
             let silent = Output::new(style(false), level, json, false);
             assert_eq!(silent.report_text("Missing", "data/iris/iris.csv"), None);
@@ -1939,6 +2088,30 @@ mod tests {
 
     /// two hashes on a line read apart wherever they differ, at least 12 digits each; a lone
     /// hash takes 12, and hex digits in a path or a longer word stay as they are.
+    #[test]
+    fn a_hash_comparison_reads_whole_one_value_under_the_other() {
+        let wrong = "0".repeat(64);
+        let got = "492d5ea49605a5bb7e1c3c4d8b1f0f6c2a9d3e7b5c1a0f9e8d7c6b5a49382716";
+        assert_eq!(
+            super::readable(&format!("expected sha256 {wrong}, got {got}")),
+            [
+                format!("expected sha256 {wrong}"),
+                format!("got             {got}")
+            ]
+        );
+        assert_eq!(
+            super::readable(&format!("expected sha256 {wrong}, the source states {got}")),
+            [
+                format!("expected sha256   {wrong}"),
+                format!("the source states {got}")
+            ]
+        );
+        assert_eq!(
+            super::readable(&format!("got {got}.")),
+            [format!("got {}.", &got[..12])]
+        );
+    }
+
     #[test]
     fn hashes_on_a_line_read_apart_however_late_they_differ() {
         let hash = "e54cc4d2ce1bff65d32ca60b3e4b802e06bde1d7e7caf6f796f6bf7370e863b1";
@@ -1985,6 +2158,21 @@ mod tests {
         assert!(shown.ends_with("\\|__|\n\n"));
         assert!(!shown.contains('\u{1b}'));
         assert!(super::wordmark(100, true).contains('\u{1b}'));
+    }
+
+    /// a dry run's verb keeps `Would` in the verb column every other verb ends in, however long
+    /// its action is.
+    #[test]
+    fn a_dry_run_verb_sits_in_the_verb_column() {
+        let text = "1 file from data/ that no dataset needs";
+        assert_eq!(
+            super::verb_line("Would remove", text, super::Tone::Work, false),
+            format!("      Would remove {text}")
+        );
+        assert_eq!(
+            super::verb_line("Removed", text, super::Tone::Done, false),
+            format!("    Removed {text}")
+        );
     }
 
     #[test]
@@ -2369,19 +2557,23 @@ mod tests {
     }
 
     /// a terminal echoes ctrl-c as `^C` at the start of the empty line where its cursor waits, so
-    /// the line told then clears it first, keeping the verb column; a pipe gets the line alone.
+    /// the line told then clears it first, and every line starts from the start of its own line,
+    /// writing over an echo the command's next line once followed, so the verb column stays; a
+    /// pipe gets the lines alone.
     #[test]
     fn a_line_told_at_a_ctrl_c_clears_the_echo() {
         let stopping = "   Stopping (press ctrl-c again to quit at once)";
         let terminal = telling(true);
         terminal.stopping();
         terminal.finishing_downloads(1);
+        terminal.done("Added", "late, its files are in data/late");
         assert_eq!(
             terminal.said(),
             [
                 format!("\r\u{1b}[2K{stopping}"),
                 "\r\u{1b}[2K  Finishing (the download is complete; ctrl-c again to quit at once)"
-                    .to_owned()
+                    .to_owned(),
+                "\r      Added late, its files are in data/late".to_owned(),
             ]
         );
         let piped = telling(false);
@@ -2405,6 +2597,31 @@ mod tests {
         let none = piped.waiting("Waiting", text);
         assert_eq!(none.told(), None);
         assert_eq!(piped.said(), [format!("    Waiting {text}")]);
+    }
+
+    /// work that grows with its size, such as placing many files, gets a live line at a
+    /// terminal once it lasts, where it once went untold for seconds after `Imported`.
+    #[test]
+    fn lasting_work_is_told_once_it_lasts() {
+        let mut terminal = telling(false);
+        let screen = Screen::default();
+        terminal.bars = Some(indicatif::MultiProgress::with_draw_target(
+            indicatif::ProgressDrawTarget::term_like(Box::new(screen.clone())),
+        ));
+        terminal.untold = Duration::ZERO;
+        let placing = terminal.lasting("Placing", "20,000 files".to_owned());
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !screen
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|drawn| drawn.contains("Placing 20,000 files"))
+        {
+            assert!(std::time::Instant::now() < deadline, "no line");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(placing);
     }
 
     #[test]

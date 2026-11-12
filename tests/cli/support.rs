@@ -262,7 +262,13 @@ impl Sandbox {
             )
             .into()),
             Ok(output) => Ok(Some(
-                String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+                // a return to the start of a fresh line, as each line written there begins
+                // with, moves nothing
+                String::from_utf8_lossy(&output.stdout)
+                    .replace("\r\n", "\n")
+                    .replace("\n\r", "\n")
+                    .trim_start_matches('\r')
+                    .to_owned(),
             )),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
@@ -423,6 +429,19 @@ pub(crate) fn delete(path: &Path) -> Result {
         }
         removed => Ok(removed?),
     }
+}
+
+/// deletes the folder at `path` with all it holds as a person can, each file through [`delete`].
+pub(crate) fn delete_folder(path: &Path) -> Result {
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            delete_folder(&entry.path())?;
+        } else {
+            delete(&entry.path())?;
+        }
+    }
+    Ok(std::fs::remove_dir(path)?)
 }
 
 /// makes `link` name the folder `target` the way a user can without admin: a junction on

@@ -136,10 +136,12 @@ fn the_next_step_is_told_only_at_a_terminal() -> Result {
         let sandbox = Sandbox::new()?;
         let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
         if let Some(screen) = sandbox.on_a_terminal(&["add", &server.url])? {
+            // the server is on this machine, so anyone who clones lists it in their settings
+            let origin = server.url.trim_end_matches(PATH);
             assert!(
-                screen.contains(
-                    "\n  next: commit data.toml and data.lock; anyone who clones runs `fetchloom sync`\n"
-                ),
+                screen.contains(&format!(
+                    "\n  next: commit data.toml and data.lock; anyone who clones adds `allowed_origins = [\"{origin}\"]` to their settings file, then runs `fetchloom sync`\n"
+                )),
                 "{screen}"
             );
             for args in [
@@ -339,6 +341,61 @@ fn a_force_after_a_run_with_c_names_its_project() -> Result {
         "{inside}"
     );
     assert_eq!(fs::read_to_string(&placed)?, "my own notes\n");
+    Ok(())
+}
+
+/// two datasets imported from folders of this machine, birds and cows, each one file.
+#[cfg(target_os = "linux")]
+fn birds_and_cows(sandbox: &Sandbox) -> Result {
+    for name in ["birds", "cows"] {
+        let folder = sandbox.folder(name)?;
+        fs::write(folder.join(format!("{name}.csv")), format!("{name}\n"))?;
+        let output = sandbox.run(&["add", &format!("../{name}")])?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    }
+    Ok(())
+}
+
+/// after a run with -C, each hint and `next:` that names a fetchloom command for the project
+/// names it after -C too, so it works as typed in the folder the person ran it from; the sync's
+/// `next:` names the dataset it just placed.
+#[cfg(target_os = "linux")]
+#[test]
+fn hints_after_a_run_with_c_name_the_project_and_the_dataset_placed() -> Result {
+    let sandbox = Sandbox::new()?;
+    birds_and_cows(&sandbox)?;
+    let work = sandbox.work();
+    let typed = work.to_string_lossy();
+    let cows = work.join("data").join("cows").join("cows.csv");
+    delete(&cows)?;
+    let elsewhere = sandbox.folder("elsewhere")?;
+    let on_a_terminal =
+        |args: &[&str]| sandbox.on_a_terminal_running(&sandbox.command_in(&elsewhere, args));
+    let Some(status) = on_a_terminal(&["-C", &typed, "status"])? else {
+        return Ok(());
+    };
+    assert!(
+        status.contains(&format!("hint: `fetchloom -C {typed} sync` places missing")),
+        "{status}"
+    );
+    let alone = on_a_terminal(&["-C", &typed])?.unwrap_or_default();
+    assert!(
+        alone.contains(&format!(
+            "hint: `fetchloom -C {typed} status` lists what differs"
+        )),
+        "{alone}"
+    );
+    let synced = on_a_terminal(&["-C", &typed, "sync"])?.unwrap_or_default();
+    assert!(
+        synced.contains(&format!(
+            "next: `fetchloom -C {typed} path cows` tells your scripts where cows is"
+        )),
+        "{synced}"
+    );
+    assert!(
+        synced.contains(&format!("run `fetchloom -C {typed} remove cows`")),
+        "{synced}"
+    );
     Ok(())
 }
 
@@ -598,7 +655,14 @@ fn lock_check_fails_until_the_lock_follows_data_toml() -> Result {
         1,
         "a new filter on the same version downloads nothing"
     );
-    assert_eq!(sandbox.run(&["lock", "--check"])?.status.code(), Some(0));
+    // a check that passes says so, as lock does, and -q keeps it quiet
+    let checked = sandbox.run(&["lock", "--check"])?;
+    assert_eq!(checked.status.code(), Some(0));
+    assert_eq!(
+        text(&checked.stderr)?,
+        "         Ok data.lock matches data.toml\n"
+    );
+    assert_eq!(text(&sandbox.run(&["-q", "lock", "--check"])?.stderr)?, "");
     assert_eq!(sandbox.run(&["sync", "--locked"])?.status.code(), Some(0));
     let empty = sandbox.folder("empty")?;
     fs::write(empty.join("data.toml"), "")?;
@@ -1559,8 +1623,87 @@ fn status_reports_datasets_removed_from_the_manifest() -> Result {
     Ok(())
 }
 
+/// a project whose data.lock pins 25 files in data/set/a and one in data/set/b, with only the one
+/// in b in place and 25 files of a person's own in data, for status to list.
+fn many_differences(sandbox: &Sandbox) -> Result {
+    use std::fmt::Write as _;
+
+    let mut lock = String::from(
+        "version = 1\n\n[[dataset]]\nname = 'set'\nref = 'zenodo:2'\nspec = ''\nresolved = 'zenodo:2'\nlocked = '2026-01-01T00:00:00Z'\n",
+    );
+    for (path, sha256) in (0..25)
+        .map(|index| (format!("a/file{index:02}.csv"), "0".repeat(64)))
+        .chain(std::iter::once(("b/kept.csv".to_owned(), sha256(b"kept"))))
+        .chain(std::iter::once(("c/only.csv".to_owned(), "1".repeat(64))))
+    {
+        writeln!(
+            lock,
+            "\n[[dataset.files]]\npath = '{path}'\nsize = 4\nsha256 = '{sha256}'\nurl = 'https://example.org/{path}'"
+        )?;
+    }
+    fs::write(
+        sandbox.work().join("data.toml"),
+        "[datasets.set]\nref = 'zenodo:2'\n",
+    )?;
+    fs::write(sandbox.work().join("data.lock"), lock)?;
+    let data = sandbox.work().join("data");
+    fs::create_dir_all(data.join("set").join("b"))?;
+    fs::write(data.join("set").join("b").join("kept.csv"), b"kept")?;
+    for index in 0..25 {
+        fs::write(data.join(format!("extra{index:02}.txt")), b"keep")?;
+    }
+    Ok(())
+}
+
+/// a pipe or a file gets every row, as `git status` gives them, so grep finds each path.
 #[test]
-fn status_caps_human_lists_but_keeps_all_differences_in_json() -> Result {
+fn status_lists_every_row_for_a_script() -> Result {
+    let sandbox = Sandbox::new()?;
+    many_differences(&sandbox)?;
+    let output = sandbox.run(&["--offline", "status"])?;
+    let stdout = text(&output.stdout)?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    assert_eq!(stdout.matches("    Missing data/set/a/file").count(), 25);
+    assert_eq!(stdout.matches("      Extra data/extra").count(), 25);
+    assert!(!stdout.contains(" more"), "{stdout}");
+    Ok(())
+}
+
+/// at a terminal, a folder whose files are all gone is one row, each kind shows 20 rows, and the
+/// line after them says how to see the rest.
+#[cfg(target_os = "linux")]
+#[test]
+fn status_at_a_terminal_names_a_gone_folder_once_and_caps_each_kind() -> Result {
+    let sandbox = Sandbox::new()?;
+    many_differences(&sandbox)?;
+    let Some(screen) = sandbox.on_a_terminal(&["--offline", "status"])? else {
+        return Ok(());
+    };
+    assert!(
+        screen.contains("    Missing data/set/a/ · 25 files\n"),
+        "{screen}"
+    );
+    assert!(!screen.contains("file00.csv"), "{screen}");
+    // a folder that held one file is named by that file
+    assert!(
+        screen.contains("    Missing data/set/c/only.csv\n"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("      Extra data/extra19.txt\n"),
+        "{screen}"
+    );
+    assert!(!screen.contains("extra20.txt"), "{screen}");
+    assert!(
+        screen.contains("            and 5 more · `fetchloom status | less` shows all\n"),
+        "{screen}"
+    );
+    assert!(screen.contains("Found 53 differences"), "{screen}");
+    Ok(())
+}
+
+#[test]
+fn status_keeps_all_differences_in_json() -> Result {
     use std::fmt::Write as _;
 
     let sandbox = Sandbox::new()?;
@@ -1604,11 +1747,7 @@ fn status_caps_human_lists_but_keeps_all_differences_in_json() -> Result {
         stdout.contains("Removed old · not in data.toml"),
         "{stdout}"
     );
-    assert!(stdout.contains("Missing data/set/file19.csv"), "{stdout}");
-    assert!(!stdout.contains("file20.csv"), "{stdout}");
-    assert!(stdout.contains("Extra data/extra19.txt"), "{stdout}");
-    assert!(!stdout.contains("extra20.txt"), "{stdout}");
-    assert_eq!(stdout.matches("and 5 more").count(), 2);
+    assert!(stdout.contains("Missing data/set/file24.csv"), "{stdout}");
     assert!(stderr.contains("53 differences from data.lock"), "{stderr}");
     let output = sandbox.run(&["--offline", "--json", "status"])?;
     assert_eq!(output.status.code(), Some(0));
@@ -2813,10 +2952,11 @@ fn the_commit_a_git_project_is_told_names_its_gitignore() -> Result {
     let Some(screen) = sandbox.on_a_terminal(&["add", &server.url])? else {
         return Ok(());
     };
+    let origin = server.url.trim_end_matches(PATH);
     assert!(
-        screen.contains(
-            "\n  next: commit data.toml, data.lock and .gitignore; anyone who clones runs `fetchloom sync`\n"
-        ),
+        screen.contains(&format!(
+            "\n  next: commit data.toml, data.lock and .gitignore; anyone who clones adds `allowed_origins = [\"{origin}\"]` to their settings file, then runs `fetchloom sync`\n"
+        )),
         "{screen}"
     );
     crate::merge::ok(&sandbox, &["add", "data.toml", "data.lock", ".gitignore"])?;

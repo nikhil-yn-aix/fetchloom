@@ -19,8 +19,16 @@ const SETTLE: Duration = Duration::from_secs(3);
 /// [`STEADY`] has passed.
 const REACH: u32 = 60;
 const STEADY: Duration = Duration::from_secs(30);
-/// how long a download receives nothing before its bar says so instead of showing a fading rate.
-const STALL: Duration = Duration::from_secs(5);
+/// how long a download receives nothing before its bar drops a time left that no longer holds,
+/// and then before it says it receives nothing instead of showing a fading rate.
+const STILL: Duration = Duration::from_secs(1);
+const STALL: Duration = Duration::from_secs(2);
+/// how far into a transfer its rate starts over, once, so bytes that arrive at once when it
+/// begins, as those a server sent while this run checked what an earlier run kept, are no speed.
+const RERATE: Duration = Duration::from_secs(1);
+/// how often the point a bar's rate is measured from moves on, so the rate covers the last 10 to
+/// 20 s of the transfer and follows a link that speeds up or slows down.
+const WINDOW: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_millis(100);
 /// how long a batch runs before its first plain line, so a quick one adds no line at all.
 const MOMENT: Duration = Duration::from_secs(2);
@@ -48,6 +56,16 @@ struct Moved {
     kept: AtomicU64,
     /// the try a download waits to make after one failed, until a try gets an answer.
     retry: Mutex<Option<Retrying>>,
+    /// milliseconds from `born` to the start of the transfer, and whether its rate started over
+    /// [`RERATE`] into it.
+    started: AtomicU64,
+    rerated: AtomicBool,
+    /// whether the download waits for the disk to take what arrived, so its silence is the
+    /// disk's rather than the network's.
+    behind: AtomicBool,
+    /// when, and at how many bytes moved, the rate is measured from, the older first, each
+    /// moving on every [`WINDOW`].
+    marks: Mutex<[(Instant, u64); 2]>,
 }
 
 /// a download's next try, as its bar tells it.
@@ -67,7 +85,49 @@ impl Moved {
             stopping,
             kept: AtomicU64::new(0),
             retry: Mutex::new(None),
+            started: AtomicU64::new(0),
+            rerated: AtomicBool::new(false),
+            behind: AtomicBool::new(false),
+            marks: Mutex::new([(Instant::now(), 0); 2]),
         }
+    }
+
+    /// measures the rate from `now`, with `moved` bytes moved so far.
+    fn mark(&self, now: Instant, moved: u64) {
+        *self.marks.lock().unwrap_or_else(PoisonError::into_inner) = [(now, moved); 2];
+    }
+
+    /// bytes a second over this transfer's last 10 to 20 s, with `moved` bytes moved by `now`.
+    fn rate(&self, moved: u64, now: Instant) -> f64 {
+        let mut marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+        if now.saturating_duration_since(marks[1].0) >= WINDOW {
+            *marks = [marks[1], (now, moved)];
+        }
+        let (since, from) = marks[0];
+        let seconds = now.saturating_duration_since(since).as_secs_f64();
+        if seconds <= 0.0 {
+            return 0.0;
+        }
+        #[expect(clippy::cast_precision_loss, reason = "a rate needs no exact count")]
+        let bytes = moved.saturating_sub(from) as f64;
+        bytes / seconds
+    }
+
+    /// marks `now` as the start of a transfer, whose rate has yet to start over.
+    fn restart(&self, now: Instant) {
+        let millis = now.saturating_duration_since(self.born).as_millis();
+        self.started
+            .store(u64::try_from(millis).unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.rerated.store(false, Ordering::Relaxed);
+        self.mark(now, 0);
+    }
+
+    /// whether the rate starts over at `now`: once, [`RERATE`] into the transfer.
+    fn rerate(&self, now: Instant) -> bool {
+        let since = now
+            .saturating_duration_since(self.born)
+            .saturating_sub(Duration::from_millis(self.started.load(Ordering::Relaxed)));
+        since >= RERATE && !self.rerated.swap(true, Ordering::Relaxed)
     }
 
     /// what the bar says of a try it waits to make, if it waits for one.
@@ -160,9 +220,21 @@ impl Bar {
         }
     }
 
+    /// the bar as drawn, to redraw it without keeping it.
+    pub(super) fn weak(&self) -> Option<indicatif::WeakProgressBar> {
+        self.drawn.as_ref().map(ProgressBar::downgrade)
+    }
+
+    /// whether the download waits for the disk to take the bytes that arrived.
+    pub(crate) fn behind(&self, behind: bool) {
+        self.moved.behind.store(behind, Ordering::Relaxed);
+    }
+
     /// a transfer of `total` bytes that goes on from `resumed`, which it does not rate.
     pub(crate) fn start(&self, total: Option<u64>, resumed: u64) {
         if let Some(bar) = &self.drawn {
+            // the answer is news, before the wait for it ends, so no frame between calls it quiet
+            self.moved.now();
             self.moved
                 .retry
                 .lock()
@@ -172,10 +244,13 @@ impl Bar {
             if let Some(total) = total {
                 bar.set_length(total.saturating_sub(resumed));
             }
-            // back to 0, which indicatif reads as a fresh start of its estimate
+            // back to 0, which indicatif reads as a fresh start of its estimate, with the time
+            // this transfer takes counted from now, not from an earlier try or a check
             bar.set_position(0);
             bar.reset_eta();
+            bar.reset_elapsed();
             self.moved.now();
+            self.moved.restart(Instant::now());
         }
     }
 
@@ -194,6 +269,10 @@ impl Bar {
         if let Some(bar) = &self.drawn {
             bar.inc(bytes);
             self.moved.now();
+            let now = Instant::now();
+            if self.moved.rerate(now) {
+                self.moved.mark(now, bar.position());
+            }
         }
     }
 
@@ -250,20 +329,20 @@ fn style(
                 // unpacking and checking read local files, whose pauses mean nothing
                 let quiet = (verb == "Downloading").then(|| moved.quiet());
                 let stopping = moved.stopping.load(Ordering::Relaxed);
-                let amount = match moved.retrying().filter(|_| !stopping) {
-                    // a server that refused a try answered at once, so no stall is told
-                    Some(next) if done > 0 => format!("{} · {next}", counted(done, total)),
-                    Some(next) => next,
-                    None => measure(
-                        done,
-                        total,
-                        state.per_sec(),
-                        state.elapsed(),
-                        state.eta(),
-                        quiet,
-                        stopping,
-                    ),
-                };
+                let behind = quiet.filter(|_| moved.behind.load(Ordering::Relaxed));
+                let amount = waiting(done, total, moved.retrying(), behind)
+                    .filter(|_| !stopping)
+                    .unwrap_or_else(|| {
+                        // this run's bytes over its own time, as the time left is
+                        let rate = moved.rate(state.pos(), Instant::now());
+                        let left = state
+                            .len()
+                            .filter(|_| rate > 0.0)
+                            .map_or(Duration::ZERO, |length| {
+                                time_left(length.saturating_sub(state.pos()), rate)
+                            });
+                        measure(done, total, rate, state.elapsed(), left, quiet, stopping)
+                    });
                 let width = usize::from(console::Term::stderr().size().1);
                 let line = render(&name, &heading, &bar, &amount, width, color);
                 let _ = out.write_str(&super::shown(&line, unicode));
@@ -401,18 +480,64 @@ fn measure(
         }
     }
     let settled = done > 0 && rate > 0.0 && elapsed >= SETTLE;
-    let foreseen =
-        settled && total.is_some() && (elapsed >= STEADY || left <= elapsed.saturating_mul(REACH));
+    // a download that just went quiet still has a rate, but no time left it can keep to
+    let still = quiet.is_some_and(|quiet| quiet >= STILL);
+    let foreseen = settled
+        && !still
+        && total.is_some()
+        && (elapsed >= STEADY || left <= elapsed.saturating_mul(REACH));
     if settled {
         parts.push(units::speed(rate));
         if foreseen {
-            parts.push(format!("{} left", units::seconds(left)));
+            parts.push(format!("{} left", units::seconds(whole_up(left))));
         }
     }
-    if elapsed >= MOMENT && !foreseen {
+    if elapsed >= MOMENT && !foreseen && !still {
         parts.push(units::seconds(elapsed));
     }
     parts.join(" · ")
+}
+
+/// how long the `rest` of a transfer takes at `rate` bytes a second, the longest duration when a
+/// rate slow enough makes it too long to count.
+fn time_left(rest: u64, rate: f64) -> Duration {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a time left needs no exact count"
+    )]
+    let rest = rest as f64;
+    Duration::try_from_secs_f64(rest / rate).unwrap_or(Duration::MAX)
+}
+
+/// `wait` in whole seconds, rounded up, so time still to come never reads 0 s.
+fn whole_up(wait: Duration) -> Duration {
+    Duration::from_secs(
+        wait.as_secs()
+            .saturating_add(u64::from(wait.subsec_nanos() > 0)),
+    )
+}
+
+/// what a download's bar says while it waits on something other than the server's bytes: the
+/// try it makes next after one failed, as `next_try` says it, which a server that refused one
+/// answered at once, or the disk, which has been `behind` for that long taking what arrived.
+fn waiting(
+    done: u64,
+    total: Option<u64>,
+    retry: Option<String>,
+    behind: Option<Duration>,
+) -> Option<String> {
+    let what = match (retry, behind) {
+        (Some(next), _) => next,
+        (None, Some(quiet)) if quiet >= STALL && !every_byte_in(done, total) => {
+            format!("waiting for the disk · {}", units::seconds(quiet))
+        }
+        _ => return None,
+    };
+    Some(if done > 0 {
+        format!("{} · {what}", counted(done, total))
+    } else {
+        what
+    })
 }
 
 /// how far a bar got: `done` of `total` when it is known.
@@ -429,12 +554,7 @@ fn next_try(next: u32, of: u32, left: Duration, limit: Option<&str>) -> String {
     }
     parts.push(format!("try {next} of {of}"));
     if !left.is_zero() {
-        // rounded up, so a wait under way never reads 0 s
-        let seconds = left.as_secs() + u64::from(left.subsec_nanos() > 0);
-        parts.push(format!(
-            "next in {}",
-            units::seconds(Duration::from_secs(seconds))
-        ));
+        parts.push(format!("next in {}", units::seconds(whole_up(left))));
     }
     parts.join(" · ")
 }
@@ -531,6 +651,75 @@ impl TermLike for Rested {
             self.term.write_str("\r")?;
         }
         self.term.flush()
+    }
+}
+
+/// a step a command takes before its own work, such as taking the project lock, which a slow
+/// disk or a network filesystem can make last seconds. at a terminal a live line names it once
+/// it has lasted [`UNTOLD`], until it ends, so the screen is never blank for long.
+pub(crate) struct Setup {
+    ended: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// how long a step before a command's own work goes untold at a terminal.
+pub(super) const UNTOLD: Duration = Duration::from_secs(1);
+
+impl Setup {
+    pub(super) fn quiet() -> Setup {
+        Setup {
+            ended: Arc::default(),
+            thread: None,
+        }
+    }
+
+    /// shows `verb` and `what` on `bars` once the step has lasted `untold`, usually [`UNTOLD`],
+    /// in the bar's `look`, until the step ends.
+    pub(super) fn after(
+        untold: Duration,
+        bars: &MultiProgress,
+        (verb, what): (&'static str, String),
+        look: (bool, bool),
+        stopping: Arc<AtomicBool>,
+    ) -> Setup {
+        let ended: Arc<(Mutex<bool>, Condvar)> = Arc::default();
+        let watched = ended.clone();
+        let bars = bars.clone();
+        let began = Instant::now();
+        // without a thread the step goes untold, which costs nothing but the line
+        let thread = std::thread::Builder::new()
+            .name("setup".to_owned())
+            .spawn(move || {
+                let (over, wake) = &*watched;
+                let ended = over.lock().unwrap_or_else(PoisonError::into_inner);
+                let (ended, _) = wake
+                    .wait_timeout_while(ended, untold, |ended| !*ended)
+                    .unwrap_or_else(PoisonError::into_inner);
+                if *ended {
+                    return;
+                }
+                let bar = Bar::add(&bars, verb, what, look, stopping);
+                if let Some(drawn) = &bar.drawn {
+                    drawn.set_elapsed(began.elapsed());
+                }
+                let _ended = wake
+                    .wait_while(ended, |ended| !*ended)
+                    .unwrap_or_else(PoisonError::into_inner);
+                drop(bar);
+            })
+            .ok();
+        Setup { ended, thread }
+    }
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        let (over, wake) = &*self.ended;
+        *over.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        wake.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -778,6 +967,156 @@ mod tests {
             Some((0, Some(1000))),
             "a fresh start keeps nothing"
         );
+    }
+
+    /// a terminal that keeps what bars draw on it.
+    #[derive(Debug, Default, Clone)]
+    struct Drawn(Arc<Mutex<Vec<String>>>);
+
+    impl TermLike for Drawn {
+        fn width(&self) -> u16 {
+            100
+        }
+        fn move_cursor_up(&self, _: usize) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn move_cursor_down(&self, _: usize) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn move_cursor_right(&self, _: usize) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn move_cursor_left(&self, _: usize) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn write_line(&self, line: &str) -> std::io::Result<()> {
+            self.0.lock().unwrap().push(line.to_owned());
+            Ok(())
+        }
+        fn write_str(&self, text: &str) -> std::io::Result<()> {
+            self.0.lock().unwrap().push(text.to_owned());
+            Ok(())
+        }
+        fn clear_line(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn flush(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// a step before a command's own work that lasts its moment gets a live line naming it, and
+    /// one that ends sooner draws nothing.
+    #[test]
+    fn a_long_setup_step_gets_a_line_and_a_short_one_none() {
+        let screen = Drawn::default();
+        let bars = MultiProgress::with_draw_target(ProgressDrawTarget::term_like(Box::new(
+            screen.clone(),
+        )));
+        let hour = Duration::from_secs(3600);
+        let look = (false, false);
+        drop(Setup::after(
+            hour,
+            &bars,
+            ("Locking", "the project".to_owned()),
+            look,
+            Arc::default(),
+        ));
+        assert!(screen.0.lock().unwrap().is_empty());
+        let setup = Setup::after(
+            Duration::ZERO,
+            &bars,
+            ("Opening", "the cache".to_owned()),
+            look,
+            Arc::default(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !screen
+            .0
+            .lock()
+            .unwrap()
+            .join("")
+            .contains("Opening the cache")
+        {
+            assert!(Instant::now() < deadline, "no line for a long step");
+            std::thread::sleep(TICK);
+        }
+        drop(setup);
+    }
+
+    /// a first ctrl-c redraws every bar at once to say it is stopping, rather than at its next
+    /// tick, which a busy machine once put off for 6 s while the bar kept saying `9 s left`.
+    #[test]
+    fn a_stop_shows_on_every_bar_at_once() {
+        let style = super::super::Style {
+            color: false,
+            unicode: false,
+            interactive: false,
+            watched: false,
+            links: false,
+        };
+        let mut output =
+            super::super::Output::new(style, super::super::Level::Normal, false, false);
+        let screen = Drawn::default();
+        output.bars = Some(MultiProgress::with_draw_target(
+            ProgressDrawTarget::term_like(Box::new(screen.clone())),
+        ));
+        let bar = output.bar("Downloading", "mid.bin".to_owned());
+        if let Some(drawn) = &bar.drawn {
+            drawn.disable_steady_tick();
+        }
+        bar.start(Some(1000), 0);
+        bar.advance(452);
+        screen.0.lock().unwrap().clear();
+        output.stopping();
+        let drawn = screen.0.lock().unwrap().join("\n");
+        assert!(drawn.contains("452/1000 B - stopping"), "{drawn}");
+    }
+
+    /// a transfer's time counts from its start, not from when its bar appeared, as when the
+    /// bar waited for the server or checked what an earlier run kept, so its rate settles over
+    /// this run's transfer alone; and the rate starts over once, a second in, leaving out the
+    /// bytes that arrived at once as it began, which once read as `58.5 MiB/s` from a server
+    /// sending 38.1.
+    #[test]
+    fn a_resumed_transfer_rates_from_its_own_start() {
+        let bars = MultiProgress::with_draw_target(indicatif::ProgressDrawTarget::hidden());
+        let bar = Bar::add(
+            &bars,
+            "Downloading",
+            "res.bin".to_owned(),
+            (false, false),
+            Arc::default(),
+        );
+        let drawn = bar
+            .drawn
+            .clone()
+            .unwrap()
+            .with_elapsed(Duration::from_secs(5));
+        assert!(drawn.elapsed() >= Duration::from_secs(5));
+        bar.start(Some(300), 152);
+        assert!(
+            drawn.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            drawn.elapsed()
+        );
+        let begun = Instant::now();
+        bar.moved.restart(begun);
+        assert!(!bar.moved.rerate(begun + Duration::from_millis(900)));
+        assert!(bar.moved.rerate(begun + RERATE));
+        assert!(!bar.moved.rerate(begun + 2 * RERATE), "once a transfer");
+        let mib = 1024 * 1024;
+        let second = Duration::from_secs(1);
+        // 7 MiB arrived at once, then 38 MiB a second: the rate starts over a second in
+        bar.moved.mark(begun + second, 7 * mib);
+        let rate = bar.moved.rate(7 * mib + 76 * mib, begun + 3 * second);
+        assert!((rate - 38.0 * 1_048_576.0).abs() < 1.0, "{rate}");
+        // a link that slows to 19 MiB a second shows it within 20 s
+        bar.moved.rate(7 * mib + 38 * mib * 11, begun + 12 * second);
+        let slower = bar
+            .moved
+            .rate(7 * mib + 38 * mib * 11 + 19 * mib * 20, begun + 32 * second);
+        assert!((slower - 19.0 * 1_048_576.0).abs() < 1.0, "{slower}");
     }
 
     #[test]
@@ -1068,11 +1407,59 @@ mod tests {
                 512.0,
                 12 * second,
                 6 * second,
-                Some(4 * second),
+                Some(2 * second),
+                false
+            ),
+            "1.0/4.0 KiB · no data for 2 s",
+            "two seconds of nothing is a stall to tell"
+        );
+        assert_eq!(
+            measure(
+                1024,
+                Some(4096),
+                512.0,
+                12 * second,
+                second / 2,
+                Some(second + second / 2),
+                false
+            ),
+            "1.0/4.0 KiB · 512 B/s",
+            "a second of nothing drops a time left it cannot keep to"
+        );
+        assert_eq!(
+            measure(
+                1024,
+                Some(4096),
+                512.0,
+                12 * second,
+                6 * second,
+                Some(second / 2),
                 false
             ),
             "1.0/4.0 KiB · 512 B/s · 6 s left",
-            "a gap of a few seconds is ordinary"
+            "a gap of a moment is ordinary"
+        );
+    }
+
+    /// a download whose disk is behind taking what arrived says it waits for the disk, not
+    /// that no data came, which would send a person to check the network.
+    #[test]
+    fn a_download_held_by_the_disk_says_so() {
+        let second = Duration::from_secs(1);
+        let mib = 1024 * 1024;
+        assert_eq!(
+            waiting(680 * mib, Some(800 * mib), None, Some(3 * second)).as_deref(),
+            Some("680.0/800.0 MiB · waiting for the disk · 3 s")
+        );
+        assert_eq!(
+            waiting(680 * mib, Some(800 * mib), None, Some(second)),
+            None,
+            "a moment behind is ordinary"
+        );
+        assert_eq!(waiting(680 * mib, Some(800 * mib), None, None), None);
+        assert_eq!(
+            waiting(0, None, Some("try 2 of 5".to_owned()), Some(3 * second)).as_deref(),
+            Some("try 2 of 5")
         );
     }
 
@@ -1298,6 +1685,29 @@ mod tests {
             ),
             "0.00/136.0 MiB · 2.9 KiB/s · 801 min 00 s left",
             "half a minute of a steady slow rate is worth telling"
+        );
+        let rate = 4.0 * 1_048_576.0;
+        let after = |done, left| measure(done, Some(20 * mib), rate, 5 * second, left, busy, false);
+        assert_eq!(
+            after(13 * mib, Duration::from_millis(1750)),
+            "13.0/20.0 MiB · 4.0 MiB/s · 2 s left",
+            "a time left rounds up, as a wait does"
+        );
+        assert_eq!(
+            after(17 * mib, Duration::from_millis(750)),
+            "17.0/20.0 MiB · 4.0 MiB/s · 1 s left",
+            "a transfer under way never has 0 s left"
+        );
+    }
+
+    /// a rate too slow to count what is left in a duration gives the longest one, where the
+    /// conversion panicked, which a release build turns into an abort.
+    #[test]
+    fn a_time_left_beyond_counting_is_the_longest() {
+        assert_eq!(time_left(u64::MAX, 1e-6), Duration::MAX);
+        assert_eq!(
+            time_left(3 * 1024 * 1024, 2.0 * 1_048_576.0),
+            Duration::from_millis(1500)
         );
     }
 

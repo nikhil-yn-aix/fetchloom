@@ -1,7 +1,7 @@
 //! the lines a placement prints: what each dataset cost, what was removed, and every file left
 //! alone or put back, with the reason.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::put::Tally;
 use super::{
@@ -19,7 +19,7 @@ pub(super) fn tell(
     placer: &Placer,
     tallies: &BTreeMap<&str, Tally>,
     placement: &Placement,
-    told: Option<&str>,
+    told: Option<&BTreeSet<String>>,
     scope: &Scope,
 ) {
     for (path, found) in &placement.cleared {
@@ -40,9 +40,10 @@ pub(super) fn tell(
     }
     // datasets that share a folder share its line, where the first of them comes
     let mut folders: Vec<(String, Tally)> = Vec::new();
+    let told = told.filter(|_| !output.shows_details());
     for (dataset, tally) in tallies
         .iter()
-        .filter(|(dataset, _)| told != Some(**dataset))
+        .filter(|(dataset, _)| !told.is_some_and(|told| told.contains(**dataset)))
     {
         let folder = plan::folder(manifest, dataset);
         let at = folders
@@ -63,10 +64,15 @@ pub(super) fn tell(
             (0, _) => format!("copied, {}", units::size(tally.copied)),
             (_, _) => format!("partly copied, {}", units::size(tally.copied)),
         };
+        let fresh = if placement.refilled.contains(folder) {
+            " · the folder was missing"
+        } else {
+            ""
+        };
         output.step(
             "Placed",
             &format!(
-                "{folder} · {} {how}",
+                "{folder} · {} {how}{fresh}",
                 units::count(tally.files, "file", "files")
             ),
         );
@@ -147,11 +153,11 @@ fn unreached_said(found: &plan::Unreached) -> (String, String) {
         many => format!("{} archives", many.len()),
     };
     let first = found.paths.first().map_or("", String::as_str);
-    let command = format!("fetchloom drop {}", crate::cli::shell_word(first));
+    let command = crate::cli::project::command(&format!("drop {}", crate::cli::shell_word(first)));
     let (what, help) = match found.paths.len() {
         1 => ("a file".to_owned(), format!("run `{command}`")),
         count => (
-            format!("{count} files"),
+            format!("{} files", units::grouped(count as u64)),
             format!("run `fetchloom drop` with their paths, as `{command}`"),
         ),
     };
@@ -170,40 +176,59 @@ const NAMED: usize = 5;
 /// a warning for the files fetchloom placed that someone deleted or moved, which a sync puts
 /// back, as `verb` says, since data.lock still pins them: how to leave each kind of them out for
 /// good, at most [`NAMED`] ways, where a person's own files stay out of the way, and, when no
-/// file of the data folder was left, how to keep that folder elsewhere.
+/// file of the data folder was left, how to keep that folder elsewhere. a folder deleted whole
+/// is named once, and a dataset's own folder deleted whole is a fresh start, which needs no
+/// warning.
 fn warn_put_back(output: &Output, manifest: &Manifest, placement: &Placement, verb: &str) {
-    let paths = &placement.put_back;
-    let Some(first) = paths.first() else {
-        return;
+    let fresh = |path: &String| {
+        placement
+            .emptied
+            .get(path)
+            .is_some_and(|folder| placement.refilled.contains(folder))
     };
-    let said = match paths.len() {
-        1 => format!("{verb} {first}, which was deleted or moved, since data.lock pins it"),
-        count => {
-            let named = paths[..count.min(NAMED)].join(", ");
-            let more = match count.saturating_sub(NAMED) {
-                0 => String::new(),
-                more => format!(" and {} more", units::grouped(more as u64)),
-            };
-            format!(
-                "{verb} {} that were deleted or moved, since data.lock pins them: {named}{more}",
-                units::count(count as u64, "file", "files")
-            )
-        }
-    };
-    let mut leave = Vec::new();
-    if let Some(droppable) = paths
+    let paths: Vec<&String> = placement
+        .put_back
         .iter()
-        .find(|path| !placement.undroppable.contains_key(*path))
+        .filter(|path| !fresh(path))
+        .collect();
+    if paths.is_empty() {
+        return;
+    }
+    // each folder deleted whole, with its files, or a file alone
+    let mut items: Vec<(&str, u64, &String)> = Vec::new();
+    let mut folders: BTreeMap<&str, usize> = BTreeMap::new();
+    for path in &paths {
+        match placement.emptied.get(*path) {
+            Some(folder) => {
+                let at = *folders.entry(folder).or_insert_with(|| {
+                    items.push((folder, 0, path));
+                    items.len() - 1
+                });
+                items[at].1 += 1;
+            }
+            None => items.push((path, 1, path)),
+        }
+    }
+    let said = put_back_said(verb, &paths, &items, &folders);
+    let mut leave = Vec::new();
+    if let Some((name, files, path)) = items
+        .iter()
+        .find(|(_, _, path)| !placement.undroppable.contains_key(*path))
     {
+        let (what, name) = if *files > 1 {
+            ("folder", *name)
+        } else {
+            ("file", path.as_str())
+        };
         leave.push(format!(
-            "to leave a file out for good, run `fetchloom drop {}`",
-            crate::cli::shell_word(droppable)
+            "to leave a {what} out for good, run `{}`",
+            crate::cli::project::command(&format!("drop {}", crate::cli::shell_word(name)))
         ));
     }
     let mut told = BTreeSet::new();
     for (path, why) in paths
         .iter()
-        .filter_map(|path| Some((path, placement.undroppable.get(path)?)))
+        .filter_map(|path| Some((*path, placement.undroppable.get(*path)?)))
     {
         if leave.len() == NAMED {
             break;
@@ -213,7 +238,8 @@ fn warn_put_back(output: &Output, manifest: &Manifest, placement: &Placement, ve
                 "{recipe} makes {path}, so to leave it out for good, choose the files inside {recipe}'s step"
             )),
             Undroppable::Only(dataset) if told.insert(dataset) => leave.push(format!(
-                "{path} is the only file of {dataset}, so to leave it out for good, run `fetchloom remove {dataset}`"
+                "{path} is the only file of {dataset}, so to leave it out for good, run `{}`",
+                crate::cli::project::command(&format!("remove {dataset}"))
             )),
             _ => {}
         }
@@ -232,6 +258,79 @@ fn warn_put_back(output: &Output, manifest: &Manifest, placement: &Placement, ve
     for path in paths {
         output.detail(path);
     }
+}
+
+/// what a warning about `paths`, put back as `verb` says, names: the one file, the one folder
+/// deleted whole, or the first [`NAMED`] of `items`, each folder of `folders` with how many files
+/// it held, and how many files the rest hold.
+fn put_back_said(
+    verb: &str,
+    paths: &[&String],
+    items: &[(&str, u64, &String)],
+    folders: &BTreeMap<&str, usize>,
+) -> String {
+    let shown = |(name, files, path): &(&str, u64, &String)| match *files {
+        1 => (*path).clone(),
+        files if folders.contains_key(name) => format!("the {} in {name}/", units::grouped(files)),
+        _ => (*name).to_owned(),
+    };
+    match (paths.len(), items) {
+        (1, _) => format!(
+            "{verb} {}, which was deleted or moved, since data.lock pins it",
+            paths[0]
+        ),
+        (count, [(folder, ..)]) => format!(
+            "{verb} the {} files in {folder}/, which was deleted or moved, since data.lock pins them",
+            units::grouped(count as u64)
+        ),
+        (count, _) => {
+            let named: Vec<String> = items.iter().take(NAMED).map(shown).collect();
+            let more: u64 = items.iter().skip(NAMED).map(|(_, files, _)| files).sum();
+            let more = match more {
+                0 => String::new(),
+                more => format!(" and {} more", units::grouped(more)),
+            };
+            format!(
+                "{verb} {} that were deleted or moved, since data.lock pins them: {}{more}",
+                units::count(count as u64, "file", "files"),
+                named.join(", ")
+            )
+        }
+    }
+}
+
+/// every folder above a file in `files`, by its path in the project, so a folder outside the set
+/// holds no file.
+pub(crate) fn holding<'f>(files: impl Iterator<Item = &'f String>) -> HashSet<&'f str> {
+    let mut folders = HashSet::new();
+    for file in files {
+        let mut path = file.as_str();
+        while let Some((parent, _)) = path.rsplit_once('/') {
+            if !folders.insert(parent) {
+                break;
+            }
+            path = parent;
+        }
+    }
+    folders
+}
+
+/// the topmost folder above `path`, no higher than `floor`, that holds no file, as `holding`
+/// says: the folder a person deleted whole, or emptied, or none while the file's own folder still
+/// holds one.
+pub(crate) fn emptied<'p>(holding: &HashSet<&str>, path: &'p str, floor: &str) -> Option<&'p str> {
+    let inside = path.strip_prefix(floor)?.strip_prefix('/')?;
+    if !holding.contains(floor) {
+        return Some(&path[..floor.len()]);
+    }
+    let mut end = floor.len();
+    for part in inside.split('/').collect::<Vec<_>>().split_last()?.1 {
+        end += 1 + part.len();
+        if !holding.contains(&path[..end]) {
+            return Some(&path[..end]);
+        }
+    }
+    None
 }
 
 /// the paths of `by_dataset` gathered by the folder of their dataset, in the order the folders
@@ -268,10 +367,14 @@ fn tell_adopted(output: &Output, folder: &str, paths: &[&String], linked: bool) 
         }
         (1, false) => "1 file already held the pinned bytes, so it stays as it is".to_owned(),
         (count, true) => format!(
-            "{count} files already held the pinned bytes, so they are now linked to the cache"
+            "{} files already held the pinned bytes, so they are now linked to the cache",
+            units::grouped(count as u64)
         ),
         (count, false) => {
-            format!("{count} files already held the pinned bytes, so they stay as they are")
+            format!(
+                "{} files already held the pinned bytes, so they stay as they are",
+                units::grouped(count as u64)
+            )
         }
     };
     output.step("Adopted", &format!("{folder} · {said}"));
@@ -385,7 +488,8 @@ pub(crate) fn tell_preview(output: &Output, manifest: &Manifest, scope: &Scope, 
 
 /// the lines for the files a placement removed, or would remove: under the first of `verbs`, one
 /// for each dataset `place = false` keeps out of the data folder now, then under the second one
-/// for the files no dataset needs.
+/// for the files no dataset needs, which names the data folder they leave, so it never reads as
+/// a cleanup of the cache.
 fn tell_removed(output: &Output, manifest: &Manifest, verbs: [&str; 2], placement: &Placement) {
     for (dataset, files) in &placement.unplaced {
         output.step(
@@ -403,7 +507,11 @@ fn tell_removed(output: &Output, manifest: &Manifest, verbs: [&str; 2], placemen
     if unneeded > 0 {
         output.step(
             verbs[1],
-            &units::count(unneeded, "file no dataset needs", "files no dataset needs"),
+            &format!(
+                "{} from {}/ that no dataset needs",
+                units::count(unneeded, "file", "files"),
+                manifest.data_dir
+            ),
         );
     }
 }
@@ -416,7 +524,8 @@ fn tell_checks(output: &Output, manifest: &Manifest, dataset: &str, files: &[Str
         1 => "1 file is already there; the download tells whether it holds the pinned bytes"
             .to_owned(),
         count => format!(
-            "{count} files are already there; the downloads tell whether they hold the pinned bytes"
+            "{} files are already there; the downloads tell whether they hold the pinned bytes",
+            units::grouped(count as u64)
         ),
     };
     output.step(
@@ -434,7 +543,10 @@ fn tell_adoptions(output: &Output, folder: &str, files: &[&String]) {
     let said = match files.len() {
         0 => return,
         1 => "1 file already holds the pinned bytes".to_owned(),
-        count => format!("{count} files already hold the pinned bytes"),
+        count => format!(
+            "{} files already hold the pinned bytes",
+            units::grouped(count as u64)
+        ),
     };
     output.step("Would adopt", &format!("{folder} · {said}"));
     for path in files {
@@ -461,7 +573,10 @@ pub(super) fn left_behind(output: &Output, manifest: &Manifest, left: Option<&Le
     if let (Some(folder), [one, ..]) = (folder, others.as_slice()) {
         let placed = match files.len() {
             1 => format!("{first}, a file fetchloom placed {before}"),
-            count => format!("{count} files fetchloom placed {before}, such as {first}"),
+            count => format!(
+                "{} files fetchloom placed {before}, such as {first}",
+                units::grouped(count as u64)
+            ),
         };
         let (theirs, help) = match others.len() {
             1 => (
@@ -469,9 +584,14 @@ pub(super) fn left_behind(output: &Output, manifest: &Manifest, left: Option<&Le
                 format!("move {one} out of {folder} before you delete {folder}"),
             ),
             count => (
-                format!("{count} files it did not place: {}", some_of(others)),
                 format!(
-                    "move the {count} files fetchloom did not place out of {folder} before you delete {folder}"
+                    "{} files it did not place: {}",
+                    units::grouped(count as u64),
+                    some_of(others)
+                ),
+                format!(
+                    "move the {} files fetchloom did not place out of {folder} before you delete {folder}",
+                    units::grouped(count as u64)
                 ),
             ),
         };
@@ -495,7 +615,8 @@ pub(super) fn left_behind(output: &Output, manifest: &Manifest, left: Option<&Le
         ),
         (Some(folder), count) => (
             format!(
-                "{folder} still holds {count} files fetchloom placed {before}, such as {first}. fetchloom leaves them there"
+                "{folder} still holds {} files fetchloom placed {before}, such as {first}. fetchloom leaves them there",
+                units::grouped(count as u64)
             ),
             format!("delete {folder} when you no longer need what it holds"),
         ),
@@ -507,7 +628,8 @@ pub(super) fn left_behind(output: &Output, manifest: &Manifest, left: Option<&Le
         ),
         (None, count) => (
             format!(
-                "{count} files fetchloom placed {before} are outside the data folder now, such as {first}. fetchloom leaves them there"
+                "{} files fetchloom placed {before} are outside the data folder now, such as {first}. fetchloom leaves them there",
+                units::grouped(count as u64)
             ),
             "delete them when you no longer need them".to_owned(),
         ),
@@ -525,7 +647,10 @@ fn some_of(paths: &[String]) -> String {
             format!("{} and {last}", first.join(", "))
         }
         [a, b, c, rest @ ..] if !rest.is_empty() => {
-            format!("{a}, {b}, {c} and {} more", rest.len())
+            format!(
+                "{a}, {b}, {c} and {} more",
+                units::grouped(rest.len() as u64)
+            )
         }
         _ => paths.join(""),
     }
@@ -543,17 +668,23 @@ fn warn_retired(output: &Output, placement: &Placement) {
                 format!(
                     "{folder} still holds {only}, a file fetchloom did not place, so the folder stays"
                 ),
-                "`fetchloom status` lists it as extra; delete it when you no longer need it",
+                format!(
+                    "`{}` lists it as extra; delete it when you no longer need it",
+                    crate::cli::project::command("status")
+                ),
             ),
             [first, ..] => (
                 format!(
                     "{folder} still holds {} files fetchloom did not place, such as {first}, so the folder stays",
                     retired.unplaced.len()
                 ),
-                "`fetchloom status` lists them as extra; delete them when you no longer need them",
+                format!(
+                    "`{}` lists them as extra; delete them when you no longer need them",
+                    crate::cli::project::command("status")
+                ),
             ),
         };
-        output.warn_with(&said, help);
+        output.warn_with(&said, &help);
         for path in &retired.unplaced {
             output.detail(path);
         }
@@ -663,8 +794,9 @@ fn not_read(manifest: &Manifest, path: &str, dataset: &str) -> (String, String) 
             "{path} has changed, so it stays, but {them} {verb} the bytes data.lock pins for {dataset}, not this edit"
         ),
         format!(
-            "to build from the fix, make it in a step of {either}, or copy the file out of {}/ and add it as a dataset of its own with `fetchloom add <copy> --as <name>` for {either} to read",
-            manifest.data_dir
+            "to build from the fix, make it in a step of {either}, or copy the file out of {}/ and add it as a dataset of its own with `{}` for {either} to read",
+            manifest.data_dir,
+            crate::cli::project::command("add <copy> --as <name>")
         ),
     )
 }
@@ -699,11 +831,14 @@ fn forcing(manifest: &Manifest, scope: &Scope, datasets: &BTreeSet<&str>) -> Str
 fn left_alone(manifest: &Manifest, dataset: &str) -> String {
     if manifest.datasets.contains_key(dataset) {
         format!(
-            "it belongs to {dataset}: run `fetchloom sync {dataset}` first, or `fetchloom sync` for every dataset"
+            "it belongs to {dataset}: run `{}` first, or `{}` for every dataset",
+            crate::cli::project::command(&format!("sync {dataset}")),
+            crate::cli::project::command("sync")
         )
     } else {
         format!(
-            "it belongs to {dataset}, which data.toml no longer has: `fetchloom sync` syncs every dataset and removes it"
+            "it belongs to {dataset}, which data.toml no longer has: `{}` syncs every dataset and removes it",
+            crate::cli::project::command("sync")
         )
     }
 }
@@ -766,6 +901,44 @@ fn entry_name(found: Entry) -> &'static str {
 mod tests {
     use super::*;
     use crate::output::{Level, Style};
+
+    /// a warning names a folder deleted whole once, with how many files it held, and a folder
+    /// that held one file by that file.
+    #[test]
+    fn a_deleted_folder_is_named_once_and_a_lone_file_by_its_path() {
+        let (only, first, second) = (
+            "data/set/c/only.csv".to_owned(),
+            "data/set/a/1.csv".to_owned(),
+            "data/set/a/2.csv".to_owned(),
+        );
+        let paths = [&first, &second, &only];
+        let items = [("data/set/a", 2, &first), ("data/set/c", 1, &only)];
+        let folders = BTreeMap::from([("data/set/a", 0), ("data/set/c", 1)]);
+        assert_eq!(
+            put_back_said("put back", &paths, &items, &folders),
+            "put back 3 files that were deleted or moved, since data.lock pins them: the 2 in data/set/a/, data/set/c/only.csv"
+        );
+    }
+
+    /// the folder a file was deleted with is the topmost that holds no file, never above the
+    /// floor, and a file whose own folder still holds one was deleted alone.
+    #[test]
+    fn a_file_belongs_to_the_topmost_folder_left_without_files() {
+        let files = [
+            "data/set/b/kept.csv".to_owned(),
+            "data/notes.txt".to_owned(),
+        ];
+        let holding = holding(files.iter());
+        for (path, floor, folder) in [
+            ("data/set/a/x/y.csv", "data/set", Some("data/set/a")),
+            ("data/set/b/gone.csv", "data/set", None),
+            ("data/set/top.csv", "data/set", None),
+            ("data/other/a/y.csv", "data/other", Some("data/other")),
+            ("data/other/a/y.csv", "data/elsewhere", None),
+        ] {
+            assert_eq!(emptied(&holding, path, floor), folder, "{path}");
+        }
+    }
 
     /// a sync that puts back many files names the first five and counts the rest, with their
     /// thousands apart, and points at drop with the first drop leaves out, quoted for a shell.

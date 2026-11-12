@@ -8,7 +8,7 @@ mod model_tests;
 mod put;
 mod tell;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -16,7 +16,7 @@ use serde::Serialize;
 
 use self::put::put_all;
 use self::tell::tell;
-pub(crate) use self::tell::tell_preview;
+pub(crate) use self::tell::{emptied, holding, tell_preview};
 use super::Scope;
 use super::disk::{Blocker, Entry, LeftBehind, Retired, Survey};
 use crate::cache::{Cache, Doubt};
@@ -55,6 +55,17 @@ pub(crate) struct Placement {
     /// those of `put_back` that `fetchloom drop` would not leave out, by path, with why.
     #[serde(skip)]
     pub(crate) undroppable: BTreeMap<String, Undroppable>,
+    /// those of `put_back` in a folder that held no file, with that folder, no higher than
+    /// their dataset's own, so a warning names the folder once.
+    #[serde(skip)]
+    pub(crate) emptied: HashMap<String, String>,
+    /// the folders of datasets that were gone, as after a person deleted one, or the data folder,
+    /// to start afresh. a sync fills them again without a warning.
+    #[serde(skip)]
+    pub(crate) refilled: BTreeSet<String>,
+    /// the datasets the run places or replaces files of.
+    #[serde(skip)]
+    pub(crate) filled: BTreeSet<String>,
     /// recipes whose pinned results a sync of every dataset left out, since neither the cache nor
     /// a mirror holds them and only `fetchloom build` makes them.
     pub(crate) unbuilt: Vec<String>,
@@ -133,7 +144,37 @@ impl Placement {
         for target in targets {
             *planned.entry(target.dataset).or_default() += 1;
         }
+        self.filled = targets
+            .iter()
+            .zip(actions)
+            .filter(|(_, action)| {
+                matches!(
+                    action,
+                    Action::Place
+                        | Action::Freed(_)
+                        | Action::Replace
+                        | Action::Overwrite(_)
+                        | Action::Unblock(_)
+                )
+            })
+            .map(|(target, _)| target.dataset.to_owned())
+            .collect();
         let back: HashSet<&str> = self.put_back.iter().map(String::as_str).collect();
+        let holding = tell::holding(survey.disk.keys());
+        for target in targets
+            .iter()
+            .filter(|target| back.contains(target.path.as_str()))
+        {
+            let floor = plan::folder(manifest, target.dataset);
+            let Some(folder) = tell::emptied(&holding, &target.path, &floor) else {
+                continue;
+            };
+            // a folder still there after its files went is no fresh start
+            if folder == floor && !survey.entries.contains_key(&floor) {
+                self.refilled.insert(floor);
+            }
+            self.emptied.insert(target.path.clone(), folder.to_owned());
+        }
         // as drop refuses them: a result's file, and a dataset's every file
         self.undroppable = targets
             .iter()
@@ -809,18 +850,23 @@ impl<'a> Placing<'a> {
         }
     }
 
+    /// how many files the plan puts in the data folder, placed already or not.
+    pub(crate) fn files(&self) -> usize {
+        self.targets.len()
+    }
+
     /// removes what no dataset needs, places what is missing or outdated, and records it, with
-    /// `synced` marked complete when every file the lock asks for ended up in place. `told` is
-    /// the dataset an add adds: its line stays out of what this tells, since the add tells it
-    /// last, and when placing fails or stops, what this placed for it goes again, since the add
-    /// is then rolled back.
+    /// `synced` marked complete when every file the lock asks for ended up in place. `told`
+    /// holds the datasets an add adds: their lines stay out of what this tells but for `-v`,
+    /// since the add tells each last, and when placing fails or stops, what this placed for them
+    /// goes again, since the add is then rolled back.
     pub(crate) fn apply(
         self,
         output: &Output,
         work: &Work,
         cache: &Cache,
         synced: Option<Synced>,
-        told: Option<&str>,
+        told: Option<&BTreeSet<String>>,
         stop: &std::sync::Arc<Stop>,
     ) -> Result<Placement, Error> {
         stop.check()?;
@@ -860,7 +906,7 @@ impl<'a> Placing<'a> {
         tell::left_behind(output, manifest, placement.left_behind.as_ref());
         let folders = swept(&scope, &targets, &actions);
         sweep(project, &mut placer, &survey, &wanted, folders.as_ref());
-        let adding = told.map(|name| added_here(name, &targets, &actions));
+        let adding = told.map(|names| added_here(names, &targets, &actions));
         let found = found_in_place(&targets, &actions, &survey);
         placement.notice(
             manifest, &targets, &actions, &survey, &scope, &unknown, &unlisted,
@@ -1148,13 +1194,17 @@ fn link_adopted(
     }
 }
 
-/// the paths of `dataset`'s files a placing records afresh, each with whether it places the file
-/// where nothing stood, rather than taking a file already there as placed.
-fn added_here(dataset: &str, targets: &[Target], actions: &[Action]) -> Vec<(String, bool)> {
+/// the paths of the files of the datasets `names` a placing records afresh, each with whether it
+/// places the file where nothing stood, rather than taking a file already there as placed.
+fn added_here(
+    names: &BTreeSet<String>,
+    targets: &[Target],
+    actions: &[Action],
+) -> Vec<(String, bool)> {
     targets
         .iter()
         .zip(actions)
-        .filter(|(target, _)| target.dataset == dataset)
+        .filter(|(target, _)| names.contains(target.dataset))
         .filter_map(|(target, action)| match action {
             Action::Place | Action::Freed(_) => Some((target.path.clone(), true)),
             Action::Adopt(_) => Some((target.path.clone(), false)),

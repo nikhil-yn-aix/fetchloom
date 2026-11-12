@@ -112,15 +112,16 @@ a file already at the path stays as it is unless `--force` asks to replace it:
 
 a file that still holds what the link served last time, while the link serves other bytes now, is refused the same way, and the error says its source changed it since. a link to a file counts as that file's bytes, and `--force` replaces the link itself, never the file it leads to. the replacement takes the name in one rename, so the old file stays whole until then. on windows a read-only file there loses its flag for the rename, and on FAT and exFAT, which may refuse it, the old file is moved aside first and back again if the new one cannot take its name.
 
-with `--sha256`, or a hash the source states, the file there is hashed before anything downloads, and a run that finds those bytes downloads nothing. a stated MD5 counts once this machine has downloaded bytes that match it. without such a hash, the bytes the link served the last time this machine fetched it stand in. offline they decide, so a run without a network keeps a file that still holds them. that holds for a link only its site can list, such as a hugging face link, too: once a run fetched its one file, an offline run takes that file in place of the listing, and with `--sha256` an offline run needs no earlier one. online, a file that still holds them makes the run ask the server whether they changed, even after they left the cache for the file: an unchanged answer leaves the file as it is, and a large file asks about its size only when new bytes come. otherwise the run downloads the file to compare it. a refused run leaves those bytes in the cache, so `--force` afterwards can reuse them when the server says they are unchanged:
+with `--sha256`, or a hash the source states, the file there is hashed before anything downloads, and a run that finds those bytes downloads nothing. a stated MD5 counts once this machine has downloaded bytes that match it. without such a hash, the bytes the link served the last time this machine fetched it stand in. offline they decide, so a run without a network keeps a file that still holds them. that holds for a link only its site can list, such as a hugging face link, too: once a run fetched its one file, an offline run takes that file in place of the listing, and with `--sha256` an offline run needs no earlier one. online, a file that still holds them makes the run ask the server whether they changed, even after they left the cache for the file: an unchanged answer leaves the file as it is, and a large file asks about its size only when new bytes come. otherwise the run downloads the file to compare it, and says so before it starts, so a large download never ends in a refusal you did not see coming; a file of another size than the source states is refused before any download. a refused run leaves those bytes in the cache, so `--force` afterwards can reuse them when the server says they are unchanged:
 
 ```text
-$ fetchloom get http://127.0.0.1:18931/iris.csv -o other.csv
- Downloaded iris.csv · 81 B in 20 ms
+$ fetchloom get http://127.0.0.1:19450/files/iris81.csv -o other.csv
+   Checking other.csv · already there, so the link downloads first to compare
+ Downloaded iris81.csv · 81 B in 7 ms
 error: other.csv already exists and holds other bytes than the link serves now
   help: add --force to replace it, or choose another name with -o
-$ fetchloom get http://127.0.0.1:18931/iris.csv -o other.csv --force
-    Checked iris.csv · 127.0.0.1 still serves the bytes downloaded last time
+$ fetchloom get http://127.0.0.1:19450/files/iris81.csv -o other.csv --force
+    Checked iris81.csv · 127.0.0.1 still serves the bytes downloaded last time
    Replaced other.csv
 /home/me/work/other.csv
 ```
@@ -179,7 +180,14 @@ a list always runs as several links, even when it holds one, so `--dir` names th
 
 ## checking a hash
 
-`--sha256 <hex>` takes the 64 hex digits a publisher states for a file, in either case, alone or after `sha256:` as a list line takes them, with surrounding whitespace ignored. a value of 32 or 40 hex digits is refused as the MD5 or SHA-1 it looks like, since sites often state one beside the SHA-256. it needs exactly one link that keeps exactly one file; use `--select` to keep one file of a dataset. a source that states another SHA-256 for the file fails before the download, and so does a file already at the `-o` path that holds other bytes: its error says the hash or the file may be wrong, and shows both hashes, since a hash typed or copied by hand is as likely to be off as the file. otherwise fetchloom hashes the bytes as they arrive, and bytes with another hash fail with `integrity.mismatch` and exit 30 before anything is placed or written. the details show the expected and received hashes, each cut to its first 12 digits, or to just past the first digit where the two differ, so hashes that differ late still read apart; `--json` gives both whole.
+`--sha256 <hex>` takes the 64 hex digits a publisher states for a file, in either case, alone or after `sha256:` as a list line takes them, with surrounding whitespace ignored. a value of 32 or 40 hex digits is refused as the MD5 or SHA-1 it looks like, since sites often state one beside the SHA-256. it needs exactly one link that keeps exactly one file; use `--select` to keep one file of a dataset. a source that states another SHA-256 for the file fails before the download, and so does a file already at the `-o` path that holds other bytes: its error says the hash or the file may be wrong, and shows both hashes, since a hash typed or copied by hand is as likely to be off as the file. otherwise fetchloom hashes the bytes as they arrive, and bytes with another hash fail with `integrity.mismatch` and exit 30 before anything is placed or written. the details show the expected and received hashes whole, one under the other, to check against a published checksum; `--json` gives both in one detail:
+
+```text
+error: cows.csv does not match --sha256
+  expected sha256 0000000000000000000000000000000000000000000000000000000000000000
+  got             492d5ea496056f1a6a6592241032fab764c321596317930b4fa0e1e8bc3b7470
+  help: check the hash given to --sha256, or ask the file's owner which bytes are right
+```
 
 ## existing folders
 

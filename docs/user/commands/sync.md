@@ -126,9 +126,16 @@ warning: put back data/pets/images/dog_010_corrupt.png, which was deleted or mov
   help: to leave a file out for good, run `fetchloom drop data/pets/images/dog_010_corrupt.png`; keep files of your own in a folder outside data/
 ```
 
-to leave a sample out for good, [`fetchloom drop`](drop.md) writes a pattern into data.toml, so every clone leaves it out too. the help names drop only for a file it leaves out: a file of a recipe's result comes from the recipe's step, which chooses its files, as the example above shows, and the only file of a dataset goes with the dataset, through `fetchloom remove`. when the files put back are of several kinds, the help names the way for each, up to five. counts keep their thousands apart, as `put back 5,000 files ... and 4,995 more`, and when no file of the data folder was left, as after `mv data inputs`, the help adds `to keep the data folder somewhere else than data/, set data_dir in data.toml`. a copy you moved elsewhere in the data folder stays, and status lists it as extra; outputs of your own belong in a folder outside the data folder. a dry run warns the same way, as `a sync would put back`.
+to leave a sample out for good, [`fetchloom drop`](drop.md) writes a pattern into data.toml, so every clone leaves it out too. the help names drop only for a file it leaves out: a file of a recipe's result comes from the recipe's step, which chooses its files, as the example above shows, and the only file of a dataset goes with the dataset, through `fetchloom remove`. when the files put back are of several kinds, the help names the way for each, up to five. counts keep their thousands apart, as `put back 5,000 files ... and 4,995 more`. a folder deleted whole inside a dataset is named once, with the drop that leaves it out:
 
-without `--force`, edited files and conflicting untracked files stay in place. JSON lists them in `result.placement.kept`. unrelated extras are not included there; use [status](status.md) to find them. the warning about each names the `fetchloom sync --force` that replaces it. after a run with `-C`, as `fetchloom -C ../other sync`, that command names the same folder after `-C` as a full path, as in `fetchloom -C /home/ada/other sync --force`, so it replaces files in that project from whatever folder you run it in; status's hint does the same.
+```text
+warning: put back 60 files that were deleted or moved, since data.lock pins them: the 30 in data/many/part03/, the 30 in data/many/part04/
+  help: to leave a folder out for good, run `fetchloom drop data/many/part03`; keep files of your own in a folder outside data/
+```
+
+a dataset's own folder, or the whole data folder, deleted to start afresh is no mistake, so sync places it again with no warning, and its line says why, as `Placed data/many · 120 files linked to the cache · the folder was missing`. when every file fetchloom placed was gone while files of your own stayed in the data folder, the help adds `to keep the data folder somewhere else than data/, set data_dir in data.toml`. a copy you moved elsewhere in the data folder stays, and status lists it as extra; outputs of your own belong in a folder outside the data folder. a dry run warns the same way, as `a sync would put back`.
+
+without `--force`, edited files and conflicting untracked files stay in place. JSON lists them in `result.placement.kept`. unrelated extras are not included there; use [status](status.md) to find them. the warning about each names the `fetchloom sync --force` that replaces it. after a run with `-C`, as `fetchloom -C ../other sync`, that command names the same folder after `-C` as a full path, as in `fetchloom -C /home/ada/other sync --force`, so it replaces files in that project from whatever folder you run it in, as every other hint and `next:` line about the project does. a sync that placed files ends with where a script finds the dataset it placed, as `` next: `fetchloom path cows` tells your scripts where cows is``.
 
 save your files before using `--force`. it can overwrite edited and untracked files at locked paths, and names each one as it does, as in `Replaced data/iris/iris.csv · discarding your edit`; JSON lists them in `result.placement.overwritten`, and `--dry-run` warns about each first. it does not delete unrelated extras or edited files no longer needed. a file it replaces, or takes out of a locked file's way, keeps its bytes until the pinned files are in place: sync first renames it to `.fetchloom-<hex>.old` in the same folder, deletes that once the pinned files have their names, and renames it back when placing fails or is stopped. a run cut off midway can leave such a file, which status lists as extra.
 
@@ -202,9 +209,9 @@ and a sync of every dataset when each has `place = false` says `Ok nothing to pl
 `sync --dry-run`, or `-n`, prints what sync would change without downloading files for placement, writing `data.lock` or state, changing `data/` or writing the cache. explicit `FETCHLOOM_TRACE` output is still created or truncated. to see whether `data.lock` would change, it resolves changed entries as `lock` does, so a source may still be asked what a link holds; for a kaggle competition whose rules the account may not have accepted, that means reading its smallest file when its listed size is at most 4 MiB. a zip wrapper can make the response larger; the probe uses the 64 MiB API-response limit and keeps none of the bytes. stderr after a dataset `cows` was added to `data.toml`, matching a test, where `[port]` stands for the test server's port:
 
 ```text
-  Would pin cows, new in data.lock: http://127.0.0.1:[port]/files/cows.csv · 1 file · size unknown
-Would fetch cows/cows.csv · size unknown
-Would place data/cows · 1 file
+      Would pin cows, new in data.lock: http://127.0.0.1:[port]/files/cows.csv · 1 file · size unknown
+      Would fetch cows/cows.csv · size unknown
+      Would place data/cows · 1 file
          Ok dry run, nothing was changed
 ```
 

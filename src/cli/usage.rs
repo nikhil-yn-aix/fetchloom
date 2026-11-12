@@ -20,7 +20,8 @@ pub(super) fn answer(err: &clap::Error, started: Instant) -> ExitCode {
     if err.kind() == ErrorKind::DisplayHelp {
         let color = args::color();
         let output = Output::new(Style::detect(color), Level::Normal, false, false);
-        let outcome = crate::output::help(&err.render().to_string(), color);
+        let shown = super::help::examples_first(&err.render().to_string());
+        let outcome = crate::output::help(&shown, color);
         return finish(&Context::new(output), None, outcome, started);
     }
     let read = args::Args::command()
@@ -200,16 +201,7 @@ fn describe(err: &clap::Error, parent: Option<&str>) -> Error {
     let placement = (err.kind() == ErrorKind::UnknownArgument)
         .then(|| named(ContextKind::InvalidArg).and_then(|arg| misplaced_option(&arg, parent)))
         .flatten();
-    // `fetchloom add fashion mnist` meant one search, not a link and a stray word
-    let quoted = (err.kind() == ErrorKind::UnknownArgument && parent == Some("add"))
-        .then(|| named(ContextKind::InvalidArg))
-        .flatten()
-        .filter(|arg| !arg.starts_with('-'))
-        .map(|_| {
-            "quote the words of one search, as in `fetchloom add \"fashion mnist\"`, or add one dataset at a time"
-                .to_owned()
-        });
-    let help = if let Some(placement) = placement.or(quoted) {
+    let help = if let Some(placement) = placement {
         placement
     } else if let Some(meant) = (err.kind() == ErrorKind::InvalidSubcommand)
         .then(|| named(ContextKind::InvalidSubcommand))
@@ -270,6 +262,7 @@ fn needs(command: &str, forms: &[String]) -> String {
         .map(|form| {
             form.split_once("[options] ")
                 .map_or(form.as_str(), |(_, wanted)| wanted)
+                .trim_end_matches("...")
         })
         .collect();
     match wanted.split_last() {
@@ -329,6 +322,20 @@ fn command_meant(typed: &str, parent: Option<&str>) -> Option<String> {
             .try_fold(&root, |command, name| command.find_subcommand(name))
     })?;
     let lower = typed.to_lowercase();
+    // what other tools call them, which no spelling reaches
+    let other = match lower.as_str() {
+        "rm" => Some("remove"),
+        "ls" => Some("list"),
+        "version" => Some("--version"),
+        _ => None,
+    };
+    if let Some(meant) = other.filter(|_| parent.is_none()) {
+        return Some(super::meant(
+            &[typed],
+            &[meant],
+            format!("fetchloom {meant}"),
+        ));
+    }
     let names = holder
         .get_subcommands()
         .filter(|command| !command.is_hide_set())
@@ -480,21 +487,12 @@ mod tests {
                 "unexpected argument \"iris\"",
             ),
             (
-                &["fetchloom", "add", "https://example.org/file.csv", "iris"],
-                "unexpected argument \"iris\"",
-            ),
-            (
                 &["fetchloom", "status", "--", "-iris"],
                 "unexpected argument \"-iris\"",
             ),
         ] {
             assert_eq!(problem(arguments)?.message, expected);
         }
-        let quoted = problem(&["fetchloom", "add", "fashion", "mnist"])?;
-        assert_eq!(
-            &*quoted.help.unwrap(),
-            "quote the words of one search, as in `fetchloom add \"fashion mnist\"`, or add one dataset at a time"
-        );
         Ok(())
     }
 
@@ -539,6 +537,9 @@ mod tests {
             (&["fetchloom", "snyc"], "fetchloom sync"),
             (&["fetchloom", "cache", "gx"], "fetchloom cache gc"),
             (&["fetchloom", "VERIFY"], "fetchloom cache verify"),
+            (&["fetchloom", "rm", "iris"], "fetchloom remove"),
+            (&["fetchloom", "ls"], "fetchloom list"),
+            (&["fetchloom", "version"], "fetchloom --version"),
         ] {
             assert_eq!(
                 problem(arguments)?.help.as_deref(),

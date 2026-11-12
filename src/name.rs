@@ -185,7 +185,10 @@ pub(crate) fn dataset_name_problem(text: &str) -> Option<String> {
         });
     }
     if others.len() > shown {
-        held.push(format!("{} more", others.len() - shown));
+        held.push(format!(
+            "{} more",
+            crate::units::grouped((others.len() - shown) as u64)
+        ));
     }
     if let [first @ .., last] = held.as_slice() {
         return Some(if first.is_empty() {
@@ -288,6 +291,11 @@ pub(crate) fn nearest<'a>(
         .take(most)
         .map(|(_, candidate)| candidate)
         .collect()
+}
+
+/// whether one typo turns `a` into `b`, as [`distance`] counts typos.
+pub(crate) fn one_typo(a: &str, b: &str) -> bool {
+    distance(a, b) == 1
 }
 
 /// the number of edits that turn `a` into `b`: adding, dropping or changing a character, or

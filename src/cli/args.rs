@@ -196,9 +196,10 @@ pub(crate) const INTRO: &str =
   fetchloom sync        fill data/ in a project you cloned
 
 a name is looked up on hugging face, kaggle and zenodo. a link works too:
-  fetchloom add https://huggingface.co/datasets/scikit-learn/iris
+  fetchloom add https://zenodo.org/records/3608990
 
-learn more with `fetchloom help concepts` and `fetchloom <command> --help`";
+learn more: `fetchloom --help` lists the commands;
+`fetchloom help <topic>` explains concepts, recipes, environment or exit-codes";
 
 /// put the exact data a project needs onto any machine with one command
 #[derive(Debug, Parser)]
@@ -480,7 +481,7 @@ pub(crate) struct Global {
 #[derive(Clone, Debug, Subcommand)]
 pub(crate) enum Command {
     /// add a dataset to the project and download it into the data folder
-    #[command(override_usage = "fetchloom add [options] <link>\n       fetchloom add [options] <path>\n       fetchloom add [options] -i <file>", help_template = TEMPLATE, after_help = examples::ADD)]
+    #[command(override_usage = "fetchloom add [options] <link>...\n       fetchloom add [options] <path>\n       fetchloom add [options] -i <file>", help_template = TEMPLATE, after_help = examples::ADD)]
     Add(Add),
 
     /// remove a dataset and the unchanged files fetchloom placed for it
@@ -753,12 +754,13 @@ pub(crate) struct DryRun {
 
 /// add a dataset to the project and download it into the data folder
 #[derive(Clone, Debug, clap::Args)]
-#[command(group(clap::ArgGroup::new("what").required(true).args(["link", "input_file"])))]
+#[command(group(clap::ArgGroup::new("what").required(true).args(["links", "input_file"])))]
 pub(crate) struct Add {
     /// search words, a link, a DOI, an id such as zenodo:3608990, or a path to files on this
-    /// machine, such as ./flowers, which are copied into the cache
+    /// machine, such as ./flowers, which are copied into the cache. several links add a dataset
+    /// each
     #[arg(value_name = "link", help_heading = "arguments")]
-    pub(crate) link: Option<String>,
+    pub(crate) links: Vec<String>,
 
     /// the dataset's name in data.toml and its folder's name
     #[arg(long = "as", value_name = "name", help_heading = "options")]
@@ -791,7 +793,7 @@ pub(crate) struct Add {
 pub(crate) struct Remove {
     /// the dataset's name in data.toml
     #[arg(value_name = "name", help_heading = "arguments")]
-    pub(crate) name: String,
+    pub(crate) name: Option<String>,
 
     #[command(flatten)]
     pub(crate) dry: DryRun,
@@ -1058,7 +1060,7 @@ pub(crate) struct Completions {
 /// explain the ideas behind fetchloom, or one command
 #[derive(Clone, Debug, clap::Args)]
 pub(crate) struct Help {
-    /// concepts, environment, exit-codes, or a command such as add or cache gc
+    /// concepts, recipes, environment, exit-codes, or a command such as add or cache gc
     #[arg(value_name = "topic", help_heading = "arguments")]
     pub(crate) topic: Vec<String>,
 }

@@ -8,20 +8,21 @@ fetchloom add https://huggingface.co/datasets/scikit-learn/iris
 fetchloom add https://zenodo.org/records/3608990 --as flowers
 fetchloom add hf:datasets/scikit-learn/iris --select "*.csv" --dry-run
 fetchloom add ./flowers    # files on this machine, pinned by their bytes
+fetchloom add zenodo:3608990 hf:datasets/scikit-learn/iris    # a dataset for each link
 fetchloom add -i links.txt    # a dataset for each link in a list
 ```
 
 ## usage
 
 ```sh
-fetchloom add [options] <link>
+fetchloom add [options] <link>...
 fetchloom add [options] <path>
 fetchloom add [options] -i <file>
 ```
 
 | option | effect |
 |---|---|
-| `--as <name>` | choose the dataset name and its default folder under `data/` |
+| `--as <name>` | choose the dataset name and its default folder under `data/`; one link only |
 | `--select <glob>` | keep files matching any supplied pattern; repeat for more patterns |
 | `--exclude <glob>` | drop matching files; repeat for more exclusions |
 | `--no-extract` | keep archives packed and record `extract = false`; webdataset loaders read `.tar` shards packed |
@@ -53,11 +54,24 @@ stderr for a single-file addition in a new project, matching a test snapshot. `[
 
 commit `data.toml` and `data.lock`, not `data/`. names follow the [manifest rules](../reference/data-toml.md). a zenodo file-page link selects that file unless you supply `--select`.
 
-a link you type may be on this machine or your network, such as a lab server: `add` reaches its origin, the scheme, host and port, for that run alone. a later run that downloads from it, here or in a clone, is refused with `network.refused`, exit 20, until the [`allowed_origins`](../reference/environment.md#settings-file) setting lists that origin, so the add ends with a hint that quotes the line to write. from a real run, on stderr, with the settings file's folder shortened to `~`:
+a link you type may be on this machine or your network, such as a lab server: `add` reaches its origin, the scheme, host and port, for that run alone. a later run that downloads from it, here or in a clone, is refused with `network.refused`, exit 20, until the [`allowed_origins`](../reference/environment.md#settings-file) setting lists that origin, so the add warns of it, with `-q` too, quoting the line to write. a clone's machine has settings of its own, so the closing line at a terminal says that anyone who clones lists the origin before `fetchloom sync`, even when your settings list it already and no warning comes. the last lines of a real run in a git repository, on stderr, with the settings file's folder shortened to `~`:
 
 ```text
-  hint: a later run downloads from http://127.0.0.1:19291, a private address, only once allowed_origins lists it: put `allowed_origins = ["http://127.0.0.1:19291"]` in ~/.config/fetchloom/settings.toml, or set `FETCHLOOM_ALLOWED_ORIGINS=http://127.0.0.1:19291` for one run
+      Added cows, its files are in data/cows
+  hint: scripts can find it with `fetchloom path cows`
+warning: a later run downloads from http://127.0.0.1:19450, a private address, only once allowed_origins lists it
+  help: put `allowed_origins = ["http://127.0.0.1:19450"]` in ~/.config/fetchloom/settings.toml, or set `FETCHLOOM_ALLOWED_ORIGINS=http://127.0.0.1:19450` for one run
+  next: commit data.toml, data.lock and .gitignore; anyone who clones adds `allowed_origins = ["http://127.0.0.1:19450"]` to their settings file, then runs `fetchloom sync`
 ```
+
+a new link with nothing at it, or an id its source does not know, is fixed on the command line, since data.toml has no entry for it yet, so the help runs the add again, from a real run in an empty folder:
+
+```text
+error: 127.0.0.1 has nothing at http://127.0.0.1:19450/files/missing.csv (404)
+  help: check the link in a browser. if it moved, run `fetchloom add <new link>`
+```
+
+a link data.toml has already keeps the help that names its `ref` there, whether you add it again or another add syncs it.
 
 adding an existing reference with identical filters and extraction settings syncs it without another entry, and in a git repository adds the data folder to `.gitignore` if needed. a resolved reference from an old lock identifies that entry only while its manifest reference is unchanged; editing `ref` does not make the old source count as already added. different settings fail unless you supply an unused `--as` name. edit `data.toml` to change an existing entry.
 
@@ -74,6 +88,8 @@ the files are copied into the cache and hashed as they are copied, several at on
       Added flowers, its files are in data/flowers
   hint: scripts can find it with `fetchloom path flowers`
 ```
+
+pinning the files in data.lock and placing them in the data folder come after `Imported`. for a folder of many files each takes a moment, so a terminal shows `Pinning flowers`, then `Placing 20,000 files`, each with the time it has taken once it lasts a second, and a log or a pipe gets those lines after 2 seconds and again every 10 seconds, as other long work does. an add of a link shows `Pinning` only once every file is downloaded, since downloads tell their own lines.
 
 below the folder, `.git`, `.hg`, `.svn` and `.fetchloom` are left out unseen. what a system writes into folders by itself is no data, so it is left out too, and one `Skipped` line names it: finder's `.DS_Store`, the `._` files a mac leaves beside each file on a disk not its own, `__MACOSX`, the `.Spotlight-V100`, `.Trashes`, `.fseventsd`, `.TemporaryItems` and `.Trash-<uid>` folders of removable disks, and windows' `Thumbs.db`, `ehthumbs.db`, `desktop.ini`, `$RECYCLE.BIN` and `System Volume Information`. a folder supplied after finder wrote more of them still matches its pins. links and special files, such as named pipes, are left out with a warning and never followed. names are checked as an archive's members are, before anything is copied: a name with a control character or a `\`, one longer than 4096 bytes, one this machine cannot store, or two names that are one on disks that ignore case or unicode composition, stop the import with `source.invalid`, exit 10. `--select` and `--exclude` match the paths below the folder, and a select pattern that keeps nothing is a usage error. a folder holding more files than `most_files`, 100,000 unless raised, is refused before it is all read; past 50,000 files data.lock keeps the list in [data.lock.d](../reference/data-lock.md#big-datasets). archives in the folder unpack as a downloaded dataset's do.
 
@@ -113,7 +129,16 @@ https://example.org/iris.csv sha256:d144ff83495e88cf892b8415db97343ff575bf11e47b
 zenodo:3608990
 ```
 
-the whole list is checked before any request: a line of search words, a path on this machine, a line naming the same data as an earlier one, a link fetchloom cannot read, and a link carrying a secret data.toml and data.lock would keep, stop the add naming the line, the secret masked. the links resolve together, then each dataset gets a name as a single add would, the next number when one is taken, and every file downloads together. a line with a SHA-256 must keep one file, and the bytes must have that hash, or the add stops with `integrity.mismatch`, exit 30, naming the line. a link data.toml has already stays as it is. a link that fails later, while its file downloads, is named by its line too, in the error and in each of the JSON `failures`, and a link with nothing at it gets help to fix that line, since data.toml has no entry for it yet, as in `line 3 of links.txt: 127.0.0.1 has nothing at http://127.0.0.1:43121/files/missing.csv (404)`. files that fail alike are told once, the others listed under the first with their help once, which for links with nothing at them says to fix each on its line of the list. data.toml and data.lock are each written once, and any failure leaves both as they were. hosts a list names are not trusted as typed ones are, so a server on this machine or your network needs the [`allowed_origins` setting](../reference/environment.md). `--as`, `--select` and `--exclude` are usage errors with `-i`; `--no-extract` applies to every dataset.
+the whole list is checked before any request: a line of search words, a path on this machine, a line naming the same data as an earlier one, a link fetchloom cannot read, and a link carrying a secret data.toml and data.lock would keep, stop the add naming the line, the secret masked. the links resolve together, then each dataset gets a name as a single add would, the next number when one is taken, and every file downloads together. a line with a SHA-256 must keep one file, and the bytes must have that hash, or the add stops with `integrity.mismatch`, exit 30, naming the line. a link data.toml has already stays as it is. a link that fails later, while its file downloads, is named by its line too, in the error and in each of the JSON `failures`, and a link with nothing at it gets help to fix that line, since data.toml has no entry for it yet, as in `line 3 of links.txt: 127.0.0.1 has nothing at http://127.0.0.1:43121/files/missing.csv (404)`. files that fail alike are told once, the others listed under the first with their help once, which for links with nothing at them says to fix each on its line of the list. data.toml and data.lock are each written once, and any failure leaves both as they were and takes back the files it placed. the add ends with one `Added` line for each dataset, as a single add does; `-v` adds the `Pinned` and `Placed` lines that say what each one pinned and where its files went. hosts a list names are not trusted as typed ones are, so a server on this machine or your network needs the [`allowed_origins` setting](../reference/environment.md), and the closing line names its origin for anyone who clones, as it does for a typed link. `--as`, `--select` and `--exclude` are usage errors with `-i`; `--no-extract` applies to every dataset.
+
+### several links at once
+
+several links on the command line add a dataset each, as the lines of a list do: they are checked before any request, resolve and download together, and data.toml and data.lock are each written once, or not at all when one fails. each link you type is trusted as a single typed link is, so a lab server on a private address gets the warning above. messages name a link by itself rather than by a line, and the help for one with nothing at it says to run the add again with the new link in its place. search words go alone, in quotes, and a path on this machine is added one at a time. `--as`, `--select` and `--exclude` are each for one dataset, so with several links they are usage errors, exit 2, as with `-i`:
+
+```text
+error: --as names one dataset, and 2 links add 2
+  help: add the link to name on its own, as in `fetchloom add <link> --as <name>`
+```
 
 ## stopping an add
 
@@ -130,11 +155,11 @@ a first add that ends without adding anything, because it failed, was stopped or
 `add --dry-run`, or `-n`, prints what adding would do without writing `data.toml`, `data.lock`, `.gitignore`, `data/` or the cache, or downloading files for placement. explicit `FETCHLOOM_TRACE` output is still created or truncated. it still resolves the link, so a source may be asked what the link holds; for a kaggle competition whose rules the account may not have accepted, that means reading its smallest file when its listed size is at most 4 MiB. a zip wrapper can make the response larger; the probe uses the 64 MiB API-response limit and keeps none of the bytes. stderr from a git repository with no manifest yet, matching a test snapshot, where `[port]` stands for the test server's port:
 
 ```text
-  Would pin iris, new in data.lock: http://127.0.0.1:[port]/files/iris.csv · 1 file · size unknown
-Would fetch iris/iris.csv · size unknown
-Would place data/iris · 1 file
-  Would add data/ to .gitignore, since its files come from data.lock
-  Would add iris to data.toml, its files in data/iris
+      Would pin iris, new in data.lock: http://127.0.0.1:[port]/files/iris.csv · 1 file · size unknown
+      Would fetch iris/iris.csv · size unknown
+      Would place data/iris · 1 file
+      Would add data/ to .gitignore, since its files come from data.lock
+      Would add iris to data.toml, its files in data/iris
          Ok dry run, nothing was changed
 ```
 
@@ -162,6 +187,7 @@ the [dataset naming rules](../reference/data-toml.md#dataset-names) choose a nam
 | a large download stops in CI | it needs approval | check the size, then pass `--yes` if approved |
 | `the project folder ... is read-only` | you may not write in the project folder | make the folder writable for you, then add again; on unix this is checked before anything downloads |
 | `could not find ./flower.csv: it does not exist` | the path has a typo, or the file is somewhere else | when one name in that folder is a typo away, the help line gives the command with it, as ``did you mean `fetchloom add ./flowers.csv`?``, keeping your other options; only that folder is read, and nothing is searched for |
+| `huggingface.co has no dataset scikit-learn/irsi, or it is private` | a typo in a hugging face or kaggle id, or a private dataset: both sources answer the two alike | when the owner lists a public dataset a typo away, which `add` asks the source once, never with `--json` or offline, the help gives your command with the name fixed, as ``did you mean `fetchloom add hf:datasets/scikit-learn/iris`?``, and no sign-in is offered. otherwise see [when a download is refused](auth.md#when-a-download-is-refused) |
 | `"iris" is a folder here, so fetchloom did not search for it` | a plain word names a file or folder in the current folder | write it as a path, `fetchloom add ./iris`, to import it, or run `fetchloom search iris` |
 | `... was imported from files, and this machine's cache does not hold them` | a clone has the pins of an import but not its files | copy them to the dataset's folder and sync, or run `fetchloom add <folder> --as <name>` where they are |
 | `... was imported from files, and neither this machine's cache nor a mirror holds them` | the mirrors asked lack the files named, or hold damaged copies | ask whoever keeps the mirror to push them again, or copy them to the dataset's folder and sync |

@@ -193,19 +193,53 @@ impl Drop for BeforeAdd<'_> {
     }
 }
 
-/// what an add adds: what one link or search words name, a dataset for each link of a list, or
-/// the files at a path on this machine, as typed.
+/// what an add adds: what one link or search words name, a dataset for each link of a list or of
+/// several typed together, or the files at a path on this machine, as typed.
 enum Request {
     Link(String),
     List(List),
     Path(String),
 }
 
-/// a list of links `add -i` read, each line checked.
+/// a list of links `add -i` read, or several typed on the command line, each line checked.
 struct List {
-    /// the name messages give the list, such as `links.txt`.
-    name: String,
+    /// the name messages give the list, such as `links.txt`, or none for links typed on the
+    /// command line, which messages name by their links.
+    name: Option<String>,
     lines: Vec<(Line, Parsed)>,
+}
+
+impl List {
+    /// how messages name `line`: as `line 2 of links.txt`, or none for a link typed on the
+    /// command line, which the message names itself.
+    fn at(&self, line: &Line) -> Option<String> {
+        self.name.as_deref().map(|name| line.named(name))
+    }
+
+    /// `line` as a message's subject: where it is in its list, or its link, masked.
+    fn subject(&self, line: &Line) -> String {
+        self.at(line)
+            .unwrap_or_else(|| crate::net::mask_query(&line.link).into_owned())
+    }
+
+    /// lets `net` reach the origin of each link typed on the command line, as it does a single
+    /// typed link's. a list is a file anyone could have written, as data.toml is, so no host it
+    /// names is trusted.
+    fn trust_typed(&self, net: &Net) {
+        if self.name.is_none() {
+            for (_, parsed) in &self.lines {
+                net.trust(parsed.reference.written_origin());
+            }
+        }
+    }
+
+    /// what a dry run says when data.toml has every link already.
+    fn nothing_new(&self) -> String {
+        match &self.name {
+            Some(name) => format!("each link of {name} is in data.toml already"),
+            None => "each link is in data.toml already".to_owned(),
+        }
+    }
 }
 
 pub(super) async fn add(context: &Context, mut args: Add) -> Result<Report, Error> {
@@ -278,15 +312,23 @@ pub(super) async fn add(context: &Context, mut args: Add) -> Result<Report, Erro
     })
 }
 
-/// what `args` ask to add: a list of links, read and checked whole before any request, or one
-/// link or search words, refused when they name something on this machine.
+/// what `args` ask to add: a list of links, read and checked whole before any request, several
+/// links typed together, checked the same way, or one link or search words, refused when they
+/// name something on this machine.
 async fn request(context: &Context, args: &mut Add) -> Result<Request, Error> {
     if let Some(path) = args.input_file.take() {
         let (name, text) = links::read(&path, &context.stop).await?;
         let lines = links::checked(&name, links::parse(&name, &text)?, true)?;
-        return Ok(Request::List(List { name, lines }));
+        return Ok(Request::List(List {
+            name: Some(name),
+            lines,
+        }));
     }
-    let Some(link) = args.link.take() else {
+    let mut typed = std::mem::take(&mut args.links);
+    if typed.len() > 1 {
+        return several(args, typed).map(Request::List);
+    }
+    let Some(link) = typed.pop() else {
         return Err(
             Error::new(Kind::Usage, "add needs a link, or a list of links with -i")
                 .help("run `fetchloom add <link>`, or `fetchloom add -i links.txt`"),
@@ -297,6 +339,31 @@ async fn request(context: &Context, args: &mut Add) -> Result<Request, Error> {
     }
     super::search::refuse_local(&link, true)?;
     Ok(Request::Link(link))
+}
+
+/// the links typed for one add, `links`, which add a dataset each, as the lines of a list do:
+/// `--as` and the patterns that choose files are each for one dataset, so they are refused.
+fn several(args: &Add, links: Vec<String>) -> Result<List, Error> {
+    let count = links.len();
+    let what = units::count(count as u64, "link", "links");
+    if args.name.is_some() {
+        return Err(Error::new(
+            Kind::Usage,
+            format!("--as names one dataset, and {what} add {count}"),
+        )
+        .help("add the link to name on its own, as in `fetchloom add <link> --as <name>`"));
+    }
+    if !args.filter.select.is_empty() || !args.filter.exclude.is_empty() {
+        return Err(Error::new(
+            Kind::Usage,
+            format!("--select and --exclude choose the files of one dataset, and {what} add {count}"),
+        )
+        .help("add the link whose files to choose on its own, as in `fetchloom add <link> --select \"*.csv\"`"));
+    }
+    Ok(List {
+        name: None,
+        lines: links::typed(links)?,
+    })
 }
 
 /// what an add settles before it holds the project: whether to start a project in `root`, and
@@ -401,6 +468,68 @@ fn stopped(context: &Context, error: Error, restored: bool) -> Error {
     stop
 }
 
+/// resolves `link`, typed for a new dataset, with the help its failure needs: one with nothing at
+/// it is fixed on the command line, and one a source may not show may be a typo. a link
+/// `manifest` has already is fixed there, so its help stays.
+async fn resolve_typed(
+    context: &Context,
+    net: &Net,
+    args: &Add,
+    (link, parsed): (&str, &Parsed),
+    manifest: &Manifest,
+) -> Result<Addition, Error> {
+    let reference = stored_reference(link, parsed);
+    let known = manifest
+        .datasets
+        .values()
+        .filter_map(manifest::Entry::source)
+        .any(|source| source.reference == reference);
+    match resolve_add(context, net, args, link, parsed).await {
+        Ok(addition) => Ok(addition),
+        Err(error) if known => Err(error),
+        Err(error) => Err(near_miss(context, net, link, parsed, typed(error, false)).await),
+    }
+}
+
+/// `error`, from a source that answers alike for a dataset it does not have and a private one, as
+/// hugging face and kaggle do, with the help of a typo: the command the person meant, when the
+/// source lists a public dataset of the same owner one typo from the link. a sign-in could not
+/// help then, so none is offered. it asks once, and never for `--json` or offline.
+async fn near_miss(
+    context: &Context,
+    net: &Net,
+    link: &str,
+    parsed: &Parsed,
+    mut error: Error,
+) -> Error {
+    let maybe_missing = error.need.as_ref().is_some_and(|need| need.maybe_missing);
+    if !maybe_missing || context.output.json() || context.offline.enabled() {
+        return error;
+    }
+    let near = {
+        let _searching = context.output.wait(
+            "Searching",
+            format!(
+                "for a public dataset named like {}",
+                parsed.reference.shown()
+            ),
+        );
+        crate::source::search::near(net, &parsed.reference).await
+    };
+    let Some(near) = near else {
+        return error;
+    };
+    // the link as typed, with the name fixed, keeps a link's file or folder
+    let fixed = if link.contains(&near.given) {
+        link.replacen(&near.given, &near.id, 1)
+    } else {
+        near.reference.to_string()
+    };
+    let meant = super::meant(&[link], &[&fixed], format!("fetchloom add {fixed}"));
+    error.need = None;
+    error.help(format!("did you mean `{meant}`?"))
+}
+
 /// the add once the project is held: everything but the steps before holding it.
 async fn add_held(
     context: &Context,
@@ -425,7 +554,7 @@ async fn add_held(
     } else {
         open_cache()?
     };
-    let mut addition = resolve_add(context, &net, &args, link, &parsed).await?;
+    let mut addition = resolve_typed(context, &net, &args, (link, &parsed), manifest).await?;
     if args.name.is_none()
         && let Some(name) =
             Sources::new(manifest, old.as_ref()).present(&addition.entry, &addition.listing)
@@ -449,7 +578,8 @@ async fn add_held(
             vec![&mut addition.listing],
             !args.no_extract,
         )
-        .await?;
+        .await
+        .map_err(|error| typed(error, false))?;
     }
     let name = match args.name.take() {
         Some(asked) => asked,
@@ -469,6 +599,11 @@ async fn add_held(
         return preview_add(&work, &new_manifest, old, (vec![name], given), here, None).await;
     }
     let names = [name];
+    let typed_line = FromLine {
+        at: None,
+        shown: parsed.reference.shown(),
+        dataset: Some(names[0].clone()),
+    };
     let outcome = sync_add(
         &work,
         adding,
@@ -481,10 +616,11 @@ async fn add_held(
         ),
         &[],
     )
-    .await?;
+    .await
+    .map_err(|error| on_lines(error, None, std::slice::from_ref(&typed_line)))?;
     let [name] = names;
-    render_add(&work, &new_manifest, &name, here, starting)?;
-    tell_private(&work, &parsed.reference);
+    let private = private_origins(&work, [&parsed.reference]);
+    render_add(&work, &new_manifest, &name, here, starting, &private)?;
     Ok(Report {
         project: project.root.clone(),
         datasets: vec![name],
@@ -741,7 +877,7 @@ async fn import_new(
         &[],
     )
     .await?;
-    render_add(work, &manifest, name, here, starting)?;
+    render_add(work, &manifest, name, here, starting, &[])?;
     Ok(Report {
         project: work.project.root.clone(),
         datasets: names.to_vec(),
@@ -967,8 +1103,9 @@ fn tell_system(output: &Output, shown: &str, system: &[String]) {
     }
 }
 
-/// `add -i`: a dataset for each link of a list, resolved, downloaded and placed together, with
-/// data.toml and data.lock each written once. a link data.toml has already stays as it is.
+/// `add -i`, or several links typed together: a dataset for each link, resolved, downloaded and
+/// placed together, with data.toml and data.lock each written once. a link data.toml has already
+/// stays as it is.
 async fn add_list_held(
     context: &Context,
     adding: &mut AddProject,
@@ -985,8 +1122,8 @@ async fn add_list_held(
         project.check_writable()?;
     }
     let extract = !args.no_extract;
-    // a list is a file anyone could have written, as data.toml is, so no host it names is trusted
     let net = Arc::new(context.net());
+    list.trust_typed(&net);
     let cache = if dry_run {
         peek_cache()?
     } else {
@@ -997,7 +1134,9 @@ async fn add_list_held(
         .lines
         .iter()
         .zip(&listings)
-        .map(|((line, parsed), listing)| listed_entry(&list.name, line, parsed, listing, extract))
+        .map(|((line, parsed), listing)| {
+            listed_entry(list.at(line).as_deref(), line, parsed, listing, extract)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let mut lines = FromLine::each(&list);
     if !dry_run {
@@ -1009,7 +1148,7 @@ async fn add_list_held(
             extract,
         )
         .await
-        .map_err(|error| on_lines(error, &list.name, &lines))?;
+        .map_err(|error| on_lines(error, list.name.as_deref(), &lines))?;
     }
     let found = listings.into_iter().zip(entries).collect();
     let NewDatasets {
@@ -1028,9 +1167,14 @@ async fn add_list_held(
         &mut lines,
         extract,
     )?;
-    let work = Loop::new(context, project, net, cache);
+    // each dataset added gets one last line, so what it pinned and placed is told only with -v
+    let work = names
+        .iter()
+        .fold(Loop::new(context, project, net, cache), |work, name| {
+            work.telling(name)
+        });
     if dry_run {
-        let nothing = format!("each link of {} is in data.toml already", list.name);
+        let nothing = list.nothing_new();
         return preview_add(&work, &manifest, old, (names, given), here, Some(&nothing)).await;
     }
     let updated = (!names.is_empty()).then_some(text.as_str());
@@ -1044,10 +1188,18 @@ async fn add_list_held(
         &promised,
     )
     .await
-    .map_err(|error| on_lines(error, &list.name, &lines))?;
+    .map_err(|error| on_lines(error, list.name.as_deref(), &lines))?;
     tell_started(&work, starting);
     ignore_data(&work, &manifest)?;
-    tell_list(&work, &manifest, &names, &already, here)?;
+    let private = private_origins(
+        &work,
+        list.lines
+            .iter()
+            .zip(&lines)
+            .filter(|(_, from)| from.dataset.is_some())
+            .map(|((_, parsed), _)| &parsed.reference),
+    );
+    tell_list(&work, &manifest, &names, &already, here, &private)?;
     Ok(Report {
         project: project.root.clone(),
         datasets: names,
@@ -1087,7 +1239,7 @@ fn new_datasets(
     let (mut names, mut given, mut promised, mut already) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (((line, parsed), (listing, listed)), from) in list.lines.iter().zip(found).zip(lines) {
-        let at = line.named(&list.name);
+        let at = list.subject(line);
         if let Some(name) = sources.present(&listed.entry, &listing) {
             same_settings(&adding.manifest.datasets[&name], &listed.entry, &name, &at)?;
             already.push(name);
@@ -1149,17 +1301,17 @@ struct Listed {
     entry: manifest::Entry,
 }
 
-/// how data.toml records what `line` of the list `list` names, once the files its listing keeps
-/// are checked: a file or folder the link points at is selected, and a SHA-256 on the line must
-/// name the one file left, unless its source states another.
+/// how data.toml records what `line` of a list, `at` in it, names, once the files its listing
+/// keeps are checked: a file or folder the link points at is selected, and a SHA-256 on the line
+/// must name the one file left, unless its source states another. a link typed on the command
+/// line is at no line, and its messages name it.
 fn listed_entry(
-    list: &str,
+    at: Option<&str>,
     line: &Line,
     parsed: &Parsed,
     listing: &Listing,
     extract: bool,
 ) -> Result<Listed, Error> {
-    let at = line.named(list);
     let select = parsed.select();
     let reference = stored_reference(&line.link, parsed);
     let alone = Manifest::parse(&manifest::with_dataset(
@@ -1176,8 +1328,11 @@ fn listed_entry(
         Some(source) => engine::filter(&parsed.reference.shown(), &entry, source, listing),
         None => Ok(listing.files.clone()),
     }
-    .map_err(|error| links::on_line(error, &at))?;
-    if let Some(sha256) = line.sha256 {
+    .map_err(|error| match at {
+        Some(at) => links::on_line(error, at),
+        None => error,
+    })?;
+    if let (Some(sha256), Some(at)) = (line.sha256, at) {
         let [file] = files.as_slice() else {
             return Err(Error::new(
                 Kind::Usage,
@@ -1234,7 +1389,7 @@ fn same_settings(
         Kind::Usage,
         format!("{at} names {name}, which data.toml has already with other settings"),
     )
-    .help("leave that line out, or add its link on its own with --as <name> to have it twice"))
+    .help("leave it out, or add its link on its own with --as <name> to have it twice"))
 }
 
 /// resolves every line of `list` at once, within the network's limits, in the lines' order. the
@@ -1290,16 +1445,17 @@ async fn resolve_lines(
         }
     }
     if let Some((index, error)) = failed {
-        let at = list.lines[index].0.named(&list.name);
-        return Err(on_line(error, &at));
+        let at = list.at(&list.lines[index].0);
+        return Err(on_line(error, at.as_deref(), true));
     }
     Ok(listings.into_iter().flatten().collect())
 }
 
-/// a line of a list as messages name it, such as `line 2 of links.txt`, the link it holds as
-/// messages show it, and the dataset it became, so a failure met later says which line to fix.
+/// a line of a list as messages name it, such as `line 2 of links.txt`, or none for a link typed
+/// on the command line, which messages name by the link itself, the link as messages show it, and
+/// the dataset it became, so a failure met later says which line or link to fix.
 struct FromLine {
-    at: String,
+    at: Option<String>,
     shown: String,
     dataset: Option<String>,
 }
@@ -1310,7 +1466,7 @@ impl FromLine {
         list.lines
             .iter()
             .map(|(line, parsed)| FromLine {
-                at: line.named(&list.name),
+                at: list.at(line),
                 shown: parsed.reference.shown(),
                 dataset: None,
             })
@@ -1319,8 +1475,12 @@ impl FromLine {
 }
 
 /// `error`, about the link on `at`, saying so. a link with nothing at it is fixed on that line,
-/// since data.toml has no entry for it yet.
-fn on_line(error: Error, at: &str) -> Error {
+/// since data.toml has no entry for it yet, or on the command line for a link typed there, which
+/// is `several` with others.
+fn on_line(error: Error, at: Option<&str>, several: bool) -> Error {
+    let Some(at) = at else {
+        return typed(error, several);
+    };
     let moved = error.help.as_deref() == Some(crate::net::MOVED_HELP);
     let error = links::on_line(error, at);
     if moved {
@@ -1341,24 +1501,85 @@ fn moved_in(list_name: &str) -> String {
     )
 }
 
+/// `error`, about a link or id typed on the command line for a new dataset, `several` with
+/// others, with the help for one that has nothing at it in the words of an add: data.toml has no
+/// entry to fix, so the add runs again with the right one.
+fn typed(mut error: Error, several: bool) -> Error {
+    if let Some(help) = error
+        .help
+        .as_deref()
+        .and_then(|help| typed_help(help, several))
+    {
+        error = error.help(help);
+    }
+    for failure in &mut error.failures {
+        if let Some(help) = failure
+            .help
+            .as_deref()
+            .and_then(|help| typed_help(help, several))
+        {
+            failure.help = Some(help);
+        }
+    }
+    error
+}
+
+/// `help`, which a source or a server's answer gives a link or an id with nothing at it, for one
+/// typed on the command line of an add, `several` with others, which then go again with it. none
+/// for any other help.
+fn typed_help(help: &str, several: bool) -> Option<String> {
+    let moved = help == crate::net::MOVED_HELP;
+    if !moved && help != crate::source::UNKNOWN_HELP {
+        return None;
+    }
+    Some(match (moved, several) {
+        (true, false) => format!(
+            "check the link in a browser. if it moved, run `{}`",
+            super::project::command("add <new link>")
+        ),
+        (true, true) => {
+            "check the link in a browser. if it moved, run the add again with the new link in its place"
+                .to_owned()
+        }
+        (false, false) => format!(
+            "check the id in a browser, then run `{}` with the right one. a dataset that was removed cannot be fetched",
+            super::project::command("add <id>")
+        ),
+        (false, true) => {
+            "check the id in a browser, then run the add again with the right one in its place. a dataset that was removed cannot be fetched"
+                .to_owned()
+        }
+    })
+}
+
 /// `error` from downloading what the lines of the list `list_name` name, each failed file with
 /// the line it came from: the line whose link its message names, or whose dataset holds the file.
-fn on_lines(mut error: Error, list_name: &str, lines: &[FromLine]) -> Error {
+/// a failure of a link typed on the command line, for which `list_name` is none, keeps its
+/// message and gets the help of [`typed`]; one of no line, as of a dataset data.toml has, stays as
+/// it is.
+fn on_lines(mut error: Error, list_name: Option<&str>, lines: &[FromLine]) -> Error {
     let from = |file: &str, message: &str| {
-        lines
-            .iter()
-            .find(|line| {
-                message.contains(&line.shown)
-                    || line.dataset.as_deref().is_some_and(|name| {
-                        file.strip_prefix(name)
-                            .is_some_and(|rest| rest.starts_with('/'))
-                    })
-            })
-            .map(|line| line.at.as_str())
+        lines.iter().find(|line| {
+            message.contains(&line.shown)
+                || line.dataset.as_deref().is_some_and(|name| {
+                    file.strip_prefix(name)
+                        .is_some_and(|rest| rest.starts_with('/'))
+                })
+        })
     };
     let mut ats: Vec<&str> = Vec::new();
     for failure in &mut error.failures {
-        let Some(at) = from(&failure.file, &failure.message) else {
+        let Some(line) = from(&failure.file, &failure.message) else {
+            continue;
+        };
+        let Some(at) = line.at.as_deref() else {
+            if let Some(help) = failure
+                .help
+                .as_deref()
+                .and_then(|help| typed_help(help, lines.len() > 1))
+            {
+                failure.help = Some(help);
+            }
             continue;
         };
         failure.message = format!("{at}: {}", failure.message);
@@ -1377,10 +1598,15 @@ fn on_lines(mut error: Error, list_name: &str, lines: &[FromLine]) -> Error {
             error
         }
         [] => match from("", &error.message) {
-            Some(at) => on_line(error, at),
+            Some(line) => on_line(error, line.at.as_deref(), lines.len() > 1),
             None => error,
         },
         _ => {
+            // failures of typed links and of datasets data.toml has may share a help, which then
+            // stays as it is
+            let Some(list_name) = list_name else {
+                return error;
+            };
             let moved = format!("help: {}", crate::net::MOVED_HELP);
             for detail in &mut error.details {
                 if *detail == moved {
@@ -1450,13 +1676,14 @@ impl Promised {
 }
 
 /// the last lines of `add -i`: each dataset added and where its files are, from `here`, then
-/// each one data.toml had already.
+/// each one data.toml had already, then the closing lines, which name the `private` origins.
 fn tell_list(
     work: &Loop<'_>,
     manifest: &Manifest,
     names: &[String],
     already: &[String],
     here: &Path,
+    private: &[url::Origin],
 ) -> Result<(), Error> {
     let output = &work.context.output;
     let lock = work.project.lock()?.unwrap_or_default();
@@ -1485,10 +1712,7 @@ fn tell_list(
         [name] => output.hint(&format!("scripts can find it with `fetchloom path {name}`")),
         _ => output.hint("scripts can find each with `fetchloom path <name>`"),
     }
-    output.next(&format!(
-        "commit {}; anyone who clones runs `fetchloom sync`",
-        committed(work.project)
-    ));
+    close(work, private);
     Ok(())
 }
 
@@ -1620,6 +1844,12 @@ async fn sync_add(
 ) -> Result<Outcome<Placement>, Error> {
     let (names, given) = datasets;
     let project = work.project;
+    // relocking, readying the placement and writing data.lock grow with the files the add pins,
+    // which a first add of many files otherwise sits through untold. downloads tell their own
+    // lines, so the line starts once every byte is in, but for an import, whose bytes are in the
+    // cache already
+    let imported = !given.is_empty() && given.iter().all(|given| matches!(given, Given::Locked(_)));
+    let mut pinning = imported.then(|| pinning_line(work, names)).flatten();
     let mut survey = Survey::read(project, &manifest.data_dir, work.context.threads);
     survey.check_doubted(&project.root, &work.cache)?;
     disk::audit(project, &survey, &work.cache)?;
@@ -1634,6 +1864,9 @@ async fn sync_add(
     // never pins what no sync can place
     let plan = plan::from_cache_adding(manifest, &lock, &work.cache, names)?;
     let placing = work.prepare(manifest, &lock, plan, false, survey).await?;
+    if pinning.is_none() {
+        pinning = pinning_line(work, names);
+    }
     // every byte is in the cache now, and a stop asked meanwhile ends the add before anything in
     // the project changed
     work.context.stop.check()?;
@@ -1683,6 +1916,8 @@ async fn sync_add(
             }
             None => None,
         };
+        // placing tells its own line
+        drop(pinning);
         let lock_text = written.as_deref().or(adding.lock_text.as_deref());
         let synced = lock_text.map(|text| Synced {
             manifest: digest::sha256(manifest_text.as_bytes()),
@@ -1723,6 +1958,16 @@ async fn sync_add(
     }
 }
 
+/// a line, once the work lasts, that the add pins the datasets `names`, or none for none.
+fn pinning_line(work: &Loop<'_>, names: &[String]) -> Option<crate::output::Lasting> {
+    let what = match names {
+        [] => return None,
+        [name] => name.clone(),
+        many => units::count(many.len() as u64, "dataset", "datasets"),
+    };
+    Some(work.context.output.lasting("Pinning", what))
+}
+
 /// the error of an add that found data.toml or data.lock, as `changed` names them, changed once
 /// its downloads were done: it writes neither, so the change stays.
 fn changed_meanwhile(changed: &[&str]) -> Error {
@@ -1752,10 +1997,11 @@ fn render_add(
     name: &str,
     here: &Path,
     starting: bool,
+    private: &[url::Origin],
 ) -> Result<(), Error> {
     tell_started(work, starting);
     ignore_data(work, manifest)?;
-    tell_added(work, manifest, name, here)
+    tell_added(work, manifest, name, here, private)
 }
 
 /// says that the add started its project, when it did.
@@ -1768,24 +2014,75 @@ fn tell_started(work: &Loop<'_>, starting: bool) {
     }
 }
 
-/// says, after an add of a link a person typed, that its origin is on a private address, such as
-/// a lab server's: typing it trusted it for this run alone, so a later run that downloads from
-/// it, here or in a clone, needs `allowed_origins` to list it.
-fn tell_private(work: &Loop<'_>, reference: &Reference) {
-    let Some(origin) = reference.written_origin() else {
-        return;
-    };
+/// the origins of `references`, links an add pinned, that are on a private address, such as a lab
+/// server's, which a later run reaches only once `allowed_origins` lists them.
+fn private_origins<'r>(
+    work: &Loop<'_>,
+    references: impl IntoIterator<Item = &'r Reference>,
+) -> Vec<url::Origin> {
+    let mut private: Vec<url::Origin> = Vec::new();
+    for origin in references.into_iter().filter_map(Reference::written_origin) {
+        if work.net.on_private_address(&origin) && !private.contains(&origin) {
+            private.push(origin);
+        }
+    }
+    private
+}
+
+/// the last lines of an add: a warning for each `private` origin this machine's settings do not
+/// list, since typing its link trusted it for this run alone, then what to commit, and what
+/// anyone who clones does, which for such an origin starts with listing it in their settings.
+fn close(work: &Loop<'_>, private: &[url::Origin]) {
     let context = work.context;
-    if context.settings.allowed_origins.value.contains(&origin)
-        || !work.net.on_private_address(&origin)
-    {
+    let unlisted: Vec<&url::Origin> = private
+        .iter()
+        .filter(|origin| !context.settings.allowed_origins.value.contains(origin))
+        .collect();
+    if let Some((last, rest)) = unlisted.split_last() {
+        let named: Vec<String> = unlisted
+            .iter()
+            .map(|origin| origin.ascii_serialization())
+            .collect();
+        let (what, them) = if rest.is_empty() {
+            ("a private address", "it")
+        } else {
+            ("private addresses", "them")
+        };
+        let mut allowed = context.allowed();
+        allowed
+            .origins
+            .extend(rest.iter().map(|origin| (*origin).clone()));
+        context.output.warn_with(
+            &format!(
+                "a later run downloads from {}, {what}, only once allowed_origins lists {them}",
+                listed(&named)
+            ),
+            &allowed.remedy(last),
+        );
+    }
+    let committed = committed(work.project);
+    if private.is_empty() {
+        context.output.next(&format!(
+            "commit {committed}; anyone who clones runs `fetchloom sync`"
+        ));
         return;
     }
-    context.output.hint(&format!(
-        "a later run downloads from {}, a private address, only once allowed_origins lists it: {}",
-        origin.ascii_serialization(),
-        context.allowed().remedy(&origin)
+    let quoted: Vec<String> = private
+        .iter()
+        .map(|origin| format!("\"{}\"", origin.ascii_serialization()))
+        .collect();
+    context.output.next(&format!(
+        "commit {committed}; anyone who clones adds `allowed_origins = [{}]` to their settings file, then runs `fetchloom sync`",
+        quoted.join(", ")
     ));
+}
+
+/// `words` as a sentence lists them: `a`, `a and b`, or `a, b and c`.
+fn listed(words: &[String]) -> String {
+    match words.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => words.concat(),
+    }
 }
 
 /// restores both project files after a failed add of the datasets `names`, including their
@@ -2011,7 +2308,13 @@ async fn again(
     })
 }
 
-fn tell_added(work: &Loop<'_>, manifest: &Manifest, name: &str, here: &Path) -> Result<(), Error> {
+fn tell_added(
+    work: &Loop<'_>,
+    manifest: &Manifest,
+    name: &str,
+    here: &Path,
+    private: &[url::Origin],
+) -> Result<(), Error> {
     if has_files(work, manifest, name)? {
         let folder = from_here(work.project, here, &plan::folder(manifest, name));
         work.context
@@ -2026,10 +2329,7 @@ fn tell_added(work: &Loop<'_>, manifest: &Manifest, name: &str, here: &Path) -> 
             &format!("{name}, its archives contain no regular files"),
         );
     }
-    work.context.output.next(&format!(
-        "commit {}; anyone who clones runs `fetchloom sync`",
-        committed(work.project)
-    ));
+    close(work, private);
     Ok(())
 }
 
@@ -2445,7 +2745,7 @@ mod tests {
         });
         let lines = links::parse("links.txt", &text).unwrap();
         let list = List {
-            name: "links.txt".to_owned(),
+            name: Some("links.txt".to_owned()),
             lines: links::checked("links.txt", lines, true).unwrap(),
         };
         let found = list
@@ -2457,7 +2757,8 @@ mod tests {
                     &line.link,
                     vec![stated(file, &line.link, line.link.as_bytes())],
                 );
-                let entry = listed_entry(&list.name, line, parsed, &listing, true).unwrap();
+                let entry =
+                    listed_entry(list.at(line).as_deref(), line, parsed, &listing, true).unwrap();
                 (listing, entry)
             })
             .collect();
@@ -2618,5 +2919,103 @@ mod tests {
             "{error:?}"
         );
         assert!(!root.join("data").join("b").exists());
+    }
+
+    /// a terminal that keeps the text bars draw on it, and says when it changes.
+    #[derive(Clone, Debug, Default)]
+    struct Screen(Arc<(std::sync::Mutex<String>, std::sync::Condvar)>);
+
+    impl Screen {
+        fn draw(&self, text: &str) {
+            let (shown, changed) = &*self.0;
+            shown.lock().unwrap().push_str(text);
+            changed.notify_all();
+        }
+
+        /// whether `text` shows, waiting for it a while.
+        fn shows(&self, text: &str) -> bool {
+            let (shown, changed) = &*self.0;
+            let shown = changed
+                .wait_timeout_while(
+                    shown.lock().unwrap(),
+                    std::time::Duration::from_secs(10),
+                    |shown| !shown.contains(text),
+                )
+                .unwrap()
+                .0;
+            shown.contains(text)
+        }
+    }
+
+    impl indicatif::TermLike for Screen {
+        fn width(&self) -> u16 {
+            80
+        }
+        fn move_cursor_up(&self, _: usize) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn move_cursor_down(&self, _: usize) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn move_cursor_right(&self, _: usize) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn move_cursor_left(&self, _: usize) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn write_line(&self, line: &str) -> std::io::Result<()> {
+            self.draw(line);
+            Ok(())
+        }
+        fn write_str(&self, text: &str) -> std::io::Result<()> {
+            self.draw(text);
+            Ok(())
+        }
+        fn clear_line(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn flush(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    thread_local! {
+        /// the terminal an add a test runs draws on.
+        static SCREEN: std::cell::RefCell<Option<Screen>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// relocking, planning and writing data.lock grow with the files an add pins, which a first
+    /// add of many files sat through untold after `Imported`, so a terminal shows what the add
+    /// pins meanwhile.
+    #[test]
+    fn an_add_tells_what_it_pins_before_it_places() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut adding, cache, updated, listing) = adding_b(dir.path());
+        let screen = Screen::default();
+        SCREEN.set(Some(screen.clone()));
+        let mut context = Context::new(Output::on_screen(screen.clone()));
+        context.offline = crate::net::Offline::Flag;
+        let manifest = Manifest::parse(&updated).unwrap();
+        let old = adding.old.take();
+        let work =
+            Loop::new(&context, &adding.project, Arc::new(context.net()), cache).telling("b");
+        // the add goes on once the line shows, as one of many files would still be pinning
+        EDIT_AT.set(Some(("saved", |_| {
+            let screen = SCREEN.with_borrow(Clone::clone).unwrap();
+            screen.shows("Pinning b");
+        })));
+        let names = ["b".to_owned()];
+        block_on(sync_add(
+            &work,
+            &adding,
+            &manifest,
+            Some(&updated),
+            old,
+            (&names, vec![Given::Listing("b".to_owned(), listing)]),
+            &[],
+        ))
+        .unwrap();
+        EDIT_AT.set(None);
+        assert!(screen.shows("Pinning b"));
     }
 }

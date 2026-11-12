@@ -115,7 +115,7 @@ pub(super) fn remind_lists(context: &Context) {
         [one] => one.clone(),
         [first, ..] => format!(
             "{} lists data.lock names now, such as {first}",
-            missing.len()
+            units::grouped(missing.len() as u64)
         ),
     };
     let output = &context.output;
@@ -283,7 +283,8 @@ fn uncommitted(files: &[Uncommitted<'_>], ignored: bool) -> Option<(String, Stri
     let what = match files.len() {
         1 => format!("{}, code of {recipes}", first.file),
         count => format!(
-            "{count} files of the code of {recipes}, such as {}",
+            "{} files of the code of {recipes}, such as {}",
+            units::grouped(count as u64),
             first.file
         ),
     };
@@ -481,7 +482,9 @@ fn settled_unheld(
         Ok(cache) => (cache, true),
         Err(_) => (peek_cache()?, false),
     };
+    let reading = context.output.setup("Reading", "the data folder");
     let mut survey = Survey::read(project, &manifest.data_dir, context.threads);
+    drop(reading);
     // hashing proved the files placed too recently to trust by time unchanged, and only asks
     // for the state to be written again, which this project cannot be. an edit hashing found
     // stays an edit
@@ -547,26 +550,25 @@ fn tell_synced(
     } else {
         let (verb, text) = synced(manifest, scope, placement.kept.len(), &placement.unbuilt);
         context.output.done(verb, &text);
-        // `path` answers only a dataset placed in the data folder
-        let placed = |name: &&String| manifest.datasets[*name].place;
-        let first = match scope {
-            Scope::All => manifest
-                .datasets
-                .keys()
-                .filter(placed)
-                .find(|name| !placement.unbuilt.contains(*name)),
-            Scope::Only(names) => names.iter().find(placed),
-        };
+        // `path` answers only a dataset placed in the data folder, and the line names one this
+        // sync just placed
+        let first = placement.filled.iter().find(|name| {
+            scope.includes(name)
+                && manifest
+                    .datasets
+                    .get(*name)
+                    .is_some_and(|entry| entry.place)
+                && !placement.unbuilt.contains(*name)
+        });
         if lock_changed {
             context.output.next(&format!(
                 "commit {}, so other clones use these pins",
                 committed(project)
             ));
-        } else if let Some(name) = first
-            && placement.placed + placement.replaced > 0
-        {
+        } else if let Some(name) = first {
             context.output.next(&format!(
-                "`fetchloom path {name}` tells your scripts where {name} is"
+                "`{}` tells your scripts where {name} is",
+                command(&format!("path {name}"))
             ));
         }
     }
@@ -744,7 +746,9 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
     let (_, manifest) = project.manifest()?;
     let old = project.lock()?;
     if args.check {
-        return check(&project, &manifest, old.as_ref(), &Scope::All);
+        let report = check(&project, &manifest, old.as_ref(), &Scope::All)?;
+        context.output.done("Ok", "data.lock matches data.toml");
+        return Ok(report);
     }
     let upgrade = match args.upgrade {
         None => Upgrade::Nothing,
@@ -785,7 +789,8 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
     if changed {
         context.output.done("Locked", "data.toml into data.lock");
         context.output.next(&format!(
-            "run `fetchloom sync` to update {}/, then commit {}",
+            "run `{}` to update {}/, then commit {}",
+            command("sync"),
             manifest.data_dir,
             committed(&project)
         ));
@@ -912,7 +917,12 @@ async fn preview_lock(
 
 /// the two ways on for a project without data.lock, such as a clone whose owner never committed
 /// it: the owner's pins, or new pins of what the sources serve now.
-pub(super) const UNPINNED: &str = "ask whoever shares the project to commit data.lock, or run `fetchloom lock` to pin what the sources serve today";
+pub(super) fn unpinned() -> String {
+    format!(
+        "ask whoever shares the project to commit data.lock, or run `{}` to pin what the sources serve today",
+        command("lock")
+    )
+}
 
 /// what `--locked` asks: data.lock exists and its entries for the datasets of `scope` are up to
 /// date with data.toml, or the command fails without writing it. `instead` is the other way out
@@ -929,9 +939,12 @@ pub(super) fn locked(
             Kind::Outdated,
             "there is no data.lock, so nothing pins the files' bytes yet",
         )
-        .help(UNPINNED));
+        .help(unpinned()));
     };
-    let help = format!("run `fetchloom lock` and commit data.lock, or {instead}");
+    let help = format!(
+        "run `{}` and commit data.lock, or {instead}",
+        command("lock")
+    );
     check(project, manifest, Some(lock), scope)
         .map(drop)
         .map_err(|error| match error.kind {
@@ -1000,7 +1013,7 @@ fn check(
         for line in stale {
             error = error.detail(line);
         }
-        return Err(error.help("run `fetchloom lock` and commit data.lock"));
+        return Err(error.help(format!("run `{}` and commit data.lock", command("lock"))));
     }
     if let Some(error) = needs_building(&unbuilt) {
         return Err(error);
@@ -1146,7 +1159,9 @@ pub(super) async fn sync_all(
         read,
     } = run;
     refuse_unbuilt(manifest, old.as_ref(), &work.scope)?;
+    let reading = work.context.output.setup("Reading", "the data folder");
     let mut survey = Survey::read(work.project, &manifest.data_dir, work.context.threads);
+    drop(reading);
     survey.check_doubted(&work.project.root, &work.cache)?;
     if verify {
         survey.verify(&work.project.root, &work.scope, Some(&work.context.output))?;
@@ -1262,7 +1277,7 @@ pub(super) fn refetched(survey: &Survey, scope: &Scope) -> Vec<String> {
     if paths.len() > 5 {
         said.push(format!(
             "and {} more files linked to changed cache copies",
-            paths.len() - 5
+            units::grouped((paths.len() - 5) as u64)
         ));
     }
     said
@@ -1283,7 +1298,9 @@ pub(super) async fn preview_all(
     seen: Option<&Seen>,
 ) -> Result<Outcome<Preview>, Error> {
     refuse_unbuilt(manifest, old.as_ref(), &work.scope)?;
+    let reading = work.context.output.setup("Reading", "the data folder");
     let mut survey = Survey::read(work.project, &manifest.data_dir, work.context.threads);
+    drop(reading);
     survey.check_doubted(&work.project.root, &work.cache)?;
     if verify {
         survey.verify(&work.project.root, &work.scope, Some(&work.context.output))?;
@@ -1412,7 +1429,10 @@ pub(super) fn find(output: &Output) -> Result<Project, Error> {
     })?;
     tracing::debug!(root = %project.root.display(), "found data.toml");
     if project.root != here {
-        output.aside(&format!("using the project in {}", project.root.display()));
+        output.aside(&format!(
+            "using the project in {}",
+            units::path(&project.root)
+        ));
     }
     Ok(project)
 }
@@ -1457,6 +1477,7 @@ pub(super) async fn hold_until<T>(
     }
     let mut told = false;
     let mut told_owner = false;
+    let mut setup = Some(context.output.setup("Locking", "the project"));
     // counts its seconds on a terminal until the hold is taken
     let mut _waiting = None;
     loop {
@@ -1472,6 +1493,8 @@ pub(super) async fn hold_until<T>(
         match project.hold(command)? {
             Hold::Held(held) => return Ok(Waited::Held(held)),
             Hold::Busy(holder) if !told => {
+                // the line about the other fetchloom says what the wait is
+                drop(setup.take());
                 let who = holder.as_deref().unwrap_or("another fetchloom");
                 _waiting = Some(
                     context
@@ -1481,6 +1504,7 @@ pub(super) async fn hold_until<T>(
                 told = true;
             }
             Hold::Owner(message) if !told_owner => {
+                drop(setup.take());
                 _waiting = Some(context.output.waiting("Waiting", &message));
                 told = true;
                 told_owner = true;
@@ -1535,9 +1559,10 @@ pub(super) fn known_with_rest(
                 );
                 error.help(format!("did you mean `{shown}`?"))
             }
-            None if manifest.datasets.is_empty() => {
-                error.help("data.toml has no datasets yet. add one with `fetchloom add <link>`")
-            }
+            None if manifest.datasets.is_empty() => error.help(format!(
+                "data.toml has no datasets yet. add one with `{}`",
+                self::command("add <link>")
+            )),
             None => {
                 let names: Vec<&str> = manifest.datasets.keys().map(String::as_str).collect();
                 let shown = super::meant(

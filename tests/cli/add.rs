@@ -8,7 +8,9 @@ use crate::project::{Background, IRIS, PATH, added};
 use crate::project::{partial_bytes, told_a_stop};
 #[cfg(unix)]
 use crate::support::wait_until;
-use crate::support::{Part, Result, Routes, Sandbox, Server, file, json, reply, text};
+use crate::support::{
+    Part, Result, Routes, Sandbox, Server, delete_folder, file, json, reply, text,
+};
 
 #[test]
 fn an_automatic_name_that_is_taken_gets_a_number() -> Result {
@@ -1003,6 +1005,88 @@ fn a_list_adds_one_dataset_per_line_and_checks_hashes() -> Result {
     Ok(())
 }
 
+/// a list ends with one line for each dataset it adds, as a single add does, and `-v` adds what
+/// each one pinned and where its files were placed.
+#[test]
+fn a_list_tells_one_line_for_each_dataset_it_adds() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Routes::start(vec![
+        (PATH.to_owned(), file(IRIS, "\"v1\"")),
+        ("/files/wine.csv".to_owned(), file(WINE, "\"w1\"")),
+    ])?;
+    sandbox.allow(&server.url);
+    let links = format!("{0}{PATH}\n{0}/files/wine.csv\n", server.url);
+    let verbose = sandbox.folder("verbose")?;
+    for folder in [sandbox.work(), verbose.clone()] {
+        fs::write(folder.join("links.txt"), &links)?;
+    }
+    let output = sandbox.run(&["add", "-i", "links.txt"])?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let dataset_lines: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("iris") || line.contains("wine"))
+        .collect();
+    assert_eq!(
+        dataset_lines,
+        [
+            "      Added iris, its files are in data/iris",
+            "      Added wine, its files are in data/wine"
+        ],
+        "{stderr}"
+    );
+    let output = sandbox
+        .command_in(&verbose, &["-v", "add", "-i", "links.txt"])
+        .output()?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    for told in [
+        format!(
+            "     Pinned iris, new in data.lock: {}{PATH} · 1 file · 32 B",
+            server.url
+        ),
+        "     Placed data/wine · 1 file".to_owned(),
+        "      Added wine, its files are in data/wine".to_owned(),
+    ] {
+        assert!(stderr.contains(&told), "{told}: {stderr}");
+    }
+    Ok(())
+}
+
+/// several links on the command line add a dataset each, as a list does, and are trusted as one
+/// typed link is. `--as`, which names one dataset, is refused before any request.
+#[test]
+fn several_typed_links_add_a_dataset_each() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Routes::start(vec![
+        (PATH.to_owned(), file(IRIS, "\"v1\"")),
+        ("/files/wine.csv".to_owned(), file(WINE, "\"w1\"")),
+    ])?;
+    let iris = format!("{}{PATH}", server.url);
+    let wine = format!("{}/files/wine.csv", server.url);
+    let named = sandbox.run(&["--json", "add", &iris, &wine, "--as", "flowers"])?;
+    assert_eq!(named.status.code(), Some(2), "{}", text(&named.stdout)?);
+    assert_eq!(
+        json(&named)?["errors"][0]["message"],
+        "--as names one dataset, and 2 links add 2"
+    );
+    assert_eq!(server.requests(), Vec::<String>::new());
+    let output = sandbox.run(&["--json", "add", &iris, &wine])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+    assert_eq!(
+        json(&output)?["result"]["datasets"],
+        serde_json::json!(["iris", "wine"])
+    );
+    let work = sandbox.work();
+    assert_eq!(
+        fs::read_to_string(work.join("data.toml"))?,
+        format!("[datasets.iris]\nref = \"{iris}\"\n\n[datasets.wine]\nref = \"{wine}\"\n")
+    );
+    assert_eq!(fs::read(work.join("data/iris/iris.csv"))?, IRIS);
+    assert_eq!(fs::read(work.join("data/wine/wine.csv"))?, WINE);
+    Ok(())
+}
+
 /// a list takes no --as, so the help for a name an earlier line took points at data.toml, where
 /// a dataset can be renamed with its pin.
 #[test]
@@ -1057,9 +1141,9 @@ fn a_list_with_a_secret_makes_no_request_and_changes_nothing() -> Result {
 }
 
 /// a link typed for add reaches a private address, such as a lab server's, for that run alone.
-/// the add says so with the exact origin and the settings file to list it in, and a clone with an
-/// empty cache is refused, naming the link once and quoting the setting that lets it through,
-/// until `allowed_origins` lists that origin.
+/// the add warns of it with the exact origin and the settings file to list it in, which `-q`
+/// keeps, and a clone with an empty cache is refused, naming the link once and quoting the
+/// setting that lets it through, until `allowed_origins` lists that origin.
 #[test]
 fn a_private_link_typed_for_add_says_how_a_later_run_reaches_it() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1072,16 +1156,16 @@ fn a_private_link_typed_for_add_says_how_a_later_run_reaches_it() -> Result {
         settings.display()
     );
     let added = sandbox
-        .command(&["add", &server.url])
+        .command(&["-q", "add", &server.url])
         .env("FETCHLOOM_SETTINGS", &settings)
         .output()?;
     let stderr = text(&added.stderr)?;
     assert_eq!(added.status.code(), Some(0), "{stderr}");
-    assert!(
-        stderr.contains(&format!(
-            "hint: a later run downloads from {origin}, a private address, only once allowed_origins lists it: {line}"
-        )),
-        "{stderr}"
+    assert_eq!(
+        stderr,
+        format!(
+            "warning: a later run downloads from {origin}, a private address, only once allowed_origins lists it\n  help: {line}\n"
+        )
     );
     let (clone, cache) = crate::mirrors::cold(&sandbox, "clone")?;
     let sync = |allowed: Option<&str>| {
@@ -1137,6 +1221,243 @@ fn a_typed_name_on_a_private_address_gets_the_same_hint() -> Result {
         )),
         "{stderr}"
     );
+    Ok(())
+}
+
+/// at a terminal, the warning about a private address comes before the closing line, and that
+/// line says what anyone who clones needs before their sync can reach it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_private_link_is_told_before_the_closing_line() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let origin = server.url.trim_end_matches(PATH);
+    let Some(screen) = sandbox.on_a_terminal(&["add", &server.url])? else {
+        return Ok(());
+    };
+    let warned = screen.find(&format!(
+        "warning: a later run downloads from {origin}, a private address"
+    ));
+    let next = screen.find(&format!(
+        "next: commit data.toml and data.lock; anyone who clones adds `allowed_origins = [\"{origin}\"]` to their settings file, then runs `fetchloom sync`\n"
+    ));
+    assert!(
+        warned.zip(next).is_some_and(|(warned, next)| warned < next),
+        "{screen}"
+    );
+    Ok(())
+}
+
+/// a new link or id with nothing at it is fixed on the command line, since data.toml has no entry
+/// for it: the help runs the add again and names no data.toml, whether naming the dataset or
+/// syncing the project met it.
+#[test]
+fn a_new_link_with_nothing_at_it_is_fixed_on_the_command_line() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Routes::start(Vec::new())?;
+    let link = format!("{}/files/missing.csv", server.url);
+    let help = "check the link in a browser. if it moved, run `fetchloom add <new link>`";
+    for args in [
+        vec!["--json", "add", link.as_str()],
+        vec!["--json", "add", link.as_str(), "--as", "missing"],
+    ] {
+        let output = sandbox.run(&args)?;
+        let document = json(&output)?;
+        assert_eq!(output.status.code(), Some(10), "{document}");
+        let error = &document["errors"][0];
+        assert_eq!(error["help"], help, "{args:?}");
+        for failure in error["failures"].as_array().into_iter().flatten() {
+            assert_eq!(failure["help"], help, "{args:?}");
+        }
+    }
+    assert!(!sandbox.work().join("data.toml").exists());
+    // a catalog on this machine stands in for zenodo, which debug builds alone allow
+    #[cfg(debug_assertions)]
+    {
+        let nobody = Routes::start(Vec::new())?;
+        let output = sandbox
+            .command(&["--json", "add", "zenodo:1"])
+            .env("FETCHLOOM_TEST_ZENODO_API", &nobody.url)
+            .output()?;
+        assert_eq!(
+            json(&output)?["errors"][0]["help"],
+            "check the id in a browser, then run `fetchloom add <id>` with the right one. a dataset that was removed cannot be fetched"
+        );
+    }
+    Ok(())
+}
+
+/// a link data.toml has is fixed there should it have moved, whether the add names it again or
+/// syncs it beside a new link.
+#[test]
+fn a_moved_link_data_toml_has_is_fixed_there() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Routes::start(vec![
+        (PATH.to_owned(), file(IRIS, "\"v1\"")),
+        ("/files/wine.csv".to_owned(), file(WINE, "\"w1\"")),
+    ])?;
+    let iris = format!("{}{PATH}", server.url);
+    let wine = format!("{}/files/wine.csv", server.url);
+    let first = sandbox.run(&["add", &iris])?;
+    assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr)?);
+    server.change(vec![(
+        PATH.to_owned(),
+        reply("404 Not Found", &[("Content-Length", "0")], b""),
+    )]);
+    delete_folder(&sandbox.cache())?;
+    delete_folder(&sandbox.work().join("data"))?;
+    for link in [&iris, &wine] {
+        let output = sandbox.run(&["--json", "add", link])?;
+        let document = json(&output)?;
+        assert_eq!(output.status.code(), Some(10), "{document}");
+        assert_eq!(
+            document["errors"][0]["help"],
+            "check the link in a browser. if it moved, give the new link on the command line or as ref in data.toml",
+            "{link}"
+        );
+    }
+    // a catalog on this machine stands in for zenodo, which debug builds alone allow
+    #[cfg(debug_assertions)]
+    {
+        let manifest = fs::read_to_string(sandbox.work().join("data.toml"))?;
+        fs::write(
+            sandbox.work().join("data.toml"),
+            format!("{manifest}\n[datasets.record]\nref = \"zenodo:1\"\n"),
+        )?;
+        let nobody = Routes::start(Vec::new())?;
+        let output = sandbox
+            .command(&["--json", "add", "zenodo:1"])
+            .env("FETCHLOOM_TEST_ZENODO_API", &nobody.url)
+            .output()?;
+        assert_eq!(
+            json(&output)?["errors"][0]["help"],
+            "check the id in a browser, then fix it on the command line or as ref in data.toml. a dataset that was removed cannot be fetched"
+        );
+    }
+    Ok(())
+}
+
+/// a hugging face and a kaggle on this machine that answer for a dataset nobody may see, as
+/// both answer for a typo, and list the public datasets of its owner, `scikit-learn` and `uciml`.
+#[cfg(debug_assertions)]
+fn typo_sources() -> Result<(Routes, Routes)> {
+    let json = |status: &str, body: &str| {
+        let length = body.len().to_string();
+        reply(
+            status,
+            &[
+                ("Content-Type", "application/json"),
+                ("Content-Length", length.as_str()),
+            ],
+            body.as_bytes(),
+        )
+    };
+    let revision = |name: &str| {
+        format!(
+            "/api/datasets/scikit-learn/{name}/revision/main?expand=sha&expand=gated&expand=private&expand=tags&expand=cardData"
+        )
+    };
+    let hidden = r#"{"error":"Invalid username or password."}"#;
+    let hub = Routes::start(vec![
+        (revision("irsi"), json("401 Unauthorized", hidden)),
+        (revision("zzzz"), json("401 Unauthorized", hidden)),
+        (
+            "/api/datasets?author=scikit-learn&sort=downloads&direction=-1&limit=100&expand%5B%5D=private"
+                .to_owned(),
+            json(
+                "200 OK",
+                r#"[{"id":"scikit-learn/wine","private":false},{"id":"scikit-learn/iris","private":false},{"id":"scikit-learn/irsx","private":true}]"#,
+            ),
+        ),
+    ])?;
+    let kaggle = Routes::start(vec![
+        (
+            "/v1/datasets/view/uciml/irsi".to_owned(),
+            json("403 Forbidden", "{}"),
+        ),
+        (
+            "/v1/datasets/list?user=uciml&page=1".to_owned(),
+            json(
+                "200 OK",
+                r#"[{"ref":"uciml/mushroom-classification","title":"Mushrooms"},{"ref":"uciml/iris","title":"Iris Species"}]"#,
+            ),
+        ),
+    ])?;
+    Ok((hub, kaggle))
+}
+
+/// a hugging face or kaggle id one typo from a public dataset of the same owner, which its source
+/// answers as it answers a private one, gets the command meant rather than a sign-in, from one
+/// request to the source's own list of the owner's datasets. `--json` asks nothing more.
+#[cfg(debug_assertions)]
+#[test]
+fn a_typo_in_an_id_gets_the_command_meant() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (hub, kaggle) = typo_sources()?;
+    let add = |args: &[&str]| {
+        sandbox
+            .command(args)
+            .env("FETCHLOOM_TEST_HF_API", &hub.url)
+            .env("FETCHLOOM_TEST_KAGGLE_API", &kaggle.url)
+            .output()
+    };
+    // the command line comes back as typed, with only the name fixed
+    for (link, meant) in [
+        (
+            "hf:datasets/scikit-learn/irsi",
+            "fetchloom add hf:datasets/scikit-learn/iris --dry-run",
+        ),
+        (
+            "https://www.kaggle.com/datasets/uciml/irsi",
+            "fetchloom add https://www.kaggle.com/datasets/uciml/iris --dry-run",
+        ),
+    ] {
+        let output = add(&["add", link, "--dry-run"])?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(40), "{stderr}");
+        assert!(
+            stderr.contains(&format!("help: did you mean `{meant}`?\n")),
+            "{stderr}"
+        );
+    }
+    assert_eq!(hub.requests().len(), 2);
+    assert_eq!(kaggle.requests().len(), 2);
+    let output = add(&["--json", "add", "hf:datasets/scikit-learn/irsi"])?;
+    assert_eq!(output.status.code(), Some(40), "{}", text(&output.stdout)?);
+    let help = json(&output)?["errors"][0]["help"].clone();
+    assert!(
+        help.as_str()
+            .is_some_and(|help| help.contains("sign in with `fetchloom auth login hf`")),
+        "{help}"
+    );
+    assert_eq!(hub.requests().len(), 3, "--json asks nothing more");
+    Ok(())
+}
+
+/// at a terminal, an id one typo from a public dataset ends with the command meant and asks
+/// nothing, while one with no public dataset close still offers to sign in.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_sign_in_is_offered_only_when_no_public_name_is_close() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (hub, _kaggle) = typo_sources()?;
+    for (name, after, keys, asked) in [
+        ("irsi", "did you mean", "", false),
+        ("zzzz", "sign in to hugging face now?", "\r", true),
+    ] {
+        let mut add = sandbox.command(&["add", &format!("hf:datasets/scikit-learn/{name}")]);
+        add.env("FETCHLOOM_TEST_HF_API", &hub.url);
+        let Some((code, screen)) = crate::support::typed(&sandbox.work(), &add, "", after, keys)?
+        else {
+            return Ok(());
+        };
+        assert_eq!(code, Some(40), "{screen}");
+        assert_eq!(
+            screen.contains("sign in to hugging face now?"),
+            asked,
+            "{screen}"
+        );
+    }
     Ok(())
 }
 
