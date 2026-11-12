@@ -186,7 +186,10 @@ async fn run_links(context: &Context, args: Get) -> Result<Report, Error> {
                     units::count(asked.len() as u64, "link", "links")
                 ),
             )
-            .help("run one `fetchloom get --sha256` for each file to check"));
+            .help(format!(
+                "run one `{}` for each file to check",
+                super::project::command("get --sha256")
+            )));
         };
         if let Some(listed) = &one.expected
             && listed.sha256 != sha256
@@ -219,8 +222,9 @@ fn unprojected(offline: net::Offline, mut error: Error) -> Error {
             Some("check the id in a browser, then run get with the right one. a dataset that was removed cannot be fetched".to_owned())
         } else if help == offline.unlearned_help() {
             Some(format!(
-                "{} to download it once. after that, `fetchloom get <link> --offline` reuses it",
-                offline.retry()
+                "{} to download it once. after that, `{}` reuses it",
+                offline.retry(),
+                super::project::command("get <link> --offline")
             ))
         } else {
             None
@@ -300,7 +304,8 @@ async fn links(context: &Context, args: &Get) -> Result<Vec<Asked>, Error> {
             "fashion mnist".to_owned()
         };
         return Err(error.help(format!(
-            "quote the words of one search, as in `fetchloom get \"{example}\"`, or get one dataset at a time"
+            "quote the words of one search, as in `{}`, or get one dataset at a time",
+            super::project::command(&format!("get \"{example}\""))
         )));
     }
     let mut asked: Vec<Asked> = links
@@ -422,7 +427,7 @@ async fn one_link(
         wanted,
         fetched,
         started,
-        &mut Taken::default(),
+        (&mut Taken::default(), true),
     )
     .await?;
     context.output.answer(&done.folder.display().to_string());
@@ -522,7 +527,17 @@ async fn many(
                 continue;
             }
         };
-        match settle(context, &cache, wanted, fetched, started, &mut taken).await {
+        let last = index + 1 == links.len();
+        match settle(
+            context,
+            &cache,
+            wanted,
+            fetched,
+            started,
+            (&mut taken, last),
+        )
+        .await
+        {
             Ok(done) => {
                 context.output.answer(&done.folder.display().to_string());
                 items.push(Item::done(link, &done));
@@ -772,7 +787,7 @@ async fn settle(
     wanted: Wanted,
     fetched: Vec<Result<Fetched, Error>>,
     started: Instant,
-    taken: &mut Taken,
+    taken: (&mut Taken, bool),
 ) -> Result<Done, Error> {
     let labels: Vec<String> = wanted.files.iter().map(|file| file.path.clone()).collect();
     let mut found = Vec::with_capacity(fetched.len());
@@ -790,14 +805,15 @@ async fn settle(
 }
 
 /// checks what arrived, unpacks archives and puts every file in the link's folder, unless an
-/// earlier link of the run took that folder.
+/// earlier link of the run took that folder. `last` says this is the run's last link, whose
+/// placement marks the run's work as finishing.
 async fn finish(
     context: &Context,
     cache: &Cache,
     wanted: Wanted,
     fetched: Vec<Fetched>,
     started: Instant,
-    taken: &mut Taken,
+    (taken, last): (&mut Taken, bool),
 ) -> Result<Done, Error> {
     let Wanted {
         parsed,
@@ -861,7 +877,8 @@ async fn finish(
         .map(|target| target.path.clone())
         .collect();
     check(&folder, Some(&placed))?;
-    let outcomes = put_all(context, cache, &folder, &planned.targets, chosen.is_some())?;
+    let named = (chosen.is_some(), last);
+    let outcomes = put_all(context, cache, &folder, &planned.targets, named)?;
     unpacking::drop_archives(cache, &unpacked.archives, None);
     if let (Some(key), [remote], [fetched]) = (&key, files.as_slice(), fetched.as_slice()) {
         remembered::keep(cache, key, &remote.path, fetched.digest, fetched.size);
@@ -1031,7 +1048,7 @@ fn some_failed(links: &[String], failed: &[(usize, Error)]) -> Error {
         .flatten();
     let failed_links = format!(
         "{} of {} could not be fetched",
-        failed.len(),
+        units::grouped(failed.len() as u64),
         units::count(links.len() as u64, "link", "links")
     );
     // a stop says first that it stopped, as every stop does
@@ -1703,6 +1720,21 @@ mod tests {
         );
         let failed = some_failed(&links, &[(0, Error::new(Kind::SourceInvalid, "x"))]);
         assert_eq!(failed.message, "1 of 2 links could not be fetched");
+    }
+
+    /// the count of links that failed has its thousands apart, as every count a person reads.
+    #[test]
+    fn many_failed_links_are_counted_with_thousands_apart() {
+        let links: Vec<String> = (0..1200)
+            .map(|n| format!("https://a.example/{n}"))
+            .collect();
+        let failed: Vec<(usize, Error)> = (0..1200)
+            .map(|n| (n, Error::new(Kind::ReferenceUnresolved, "missing")))
+            .collect();
+        assert_eq!(
+            some_failed(&links, &failed).message,
+            "1,200 of 1,200 links could not be fetched"
+        );
     }
 
     fn approval_context() -> Context {

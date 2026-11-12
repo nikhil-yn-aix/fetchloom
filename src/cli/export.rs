@@ -107,7 +107,14 @@ pub(super) fn run(context: &Context, args: &args::Export) -> Result<Report, Erro
     for name in &args.names {
         super::project::known(&manifest, name, "export")?;
     }
-    let lock = project.lock()?.unwrap_or_default();
+    let lock = if args.names.is_empty() {
+        project.lock()?
+    } else {
+        project
+            .lock_only(&|name| args.names.iter().any(|named| named == name))?
+            .map(|(lock, _)| lock)
+    }
+    .unwrap_or_default();
     let mut report = inventory(&manifest, lock, &super::peek_cache()?, &args.names)?;
     report.left_out = left_out(&manifest, &args.names, args.format);
     let output = &context.output;
@@ -130,6 +137,9 @@ pub(super) fn run(context: &Context, args: &args::Export) -> Result<Report, Erro
         tell_left_out(output, &report);
         return Ok(report);
     };
+    // the last look for a stop: once the file is being written, the export ends as it would
+    context.stop.check()?;
+    context.stop.finish();
     match publish(path, &text, args.force) {
         Ok(file) => report.file = Some(file),
         Err(error) => return Err(with_report(error, &report)),
@@ -169,7 +179,10 @@ fn tell_imported(output: &crate::output::Output, report: &Report, format: Format
             "the list leaves out {} of {datasets}: {they_were} imported from a folder on this machine, so no link holds {them}",
             crate::units::count(files, "file", "files")
         ),
-        &format!("share {them} through a folder mirror, which `fetchloom push --to <folder>` fills"),
+        &format!(
+            "share {them} through a folder mirror, which `{}` fills",
+            super::project::command("push --to <folder>")
+        ),
     );
 }
 
@@ -394,7 +407,10 @@ fn complete(report: &Report, format: Format) -> Result<(), Error> {
             .stale
             .iter()
             .fold(error, |error, line| error.detail(line.clone()))
-            .help("run `fetchloom lock` and commit data.lock, then export again"));
+            .help(format!(
+                "run `{}` and commit data.lock, then export again",
+                super::project::command("lock")
+            )));
     }
     if !report.unbuilt.is_empty() {
         return Err(Error::new(
@@ -405,8 +421,8 @@ fn complete(report: &Report, format: Format) -> Result<(), Error> {
             ),
         )
         .help(format!(
-            "run `fetchloom build {}`, then export again",
-            report.unbuilt.join(" ")
+            "run `{}`, then export again",
+            super::project::command(&format!("build {}", report.unbuilt.join(" ")))
         )));
     }
     match format {
@@ -425,7 +441,10 @@ fn complete(report: &Report, format: Format) -> Result<(), Error> {
                 )
                 .detail(many.join(", ")),
             };
-            Err(error.help("run `fetchloom sync` to unpack them here, then export again"))
+            Err(error.help(format!(
+                "run `{}` to unpack them here, then export again",
+                super::project::command("sync")
+            )))
         }
         Format::Links | Format::Aria2 if !report.refused.is_empty() => {
             let error = match report.refused.as_slice() {

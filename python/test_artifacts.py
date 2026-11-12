@@ -10,13 +10,14 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import urllib.request
 import zipfile
 
 from check_archive import check_machine, unpack
 from check_artifacts import TARGETS, archive_name, inventory, stages
 import check_wheel
 from check_wheel import inspect_wheel
-from ci_journey import check_version
+from ci_journey import Server, check_version
 
 VERSION = '0.1.0'
 COMMIT = 'a' * 40
@@ -37,9 +38,10 @@ class InventoryTests(unittest.TestCase):
                 data = name.encode()
                 (packages / name).write_bytes(data)
                 files[name] = hashlib.sha256(data).hexdigest()
+            current = '3.14.7' if target == 'x86_64-apple-darwin' else '3.15.2'
             checks = {name: {'ok': True, 'version': VERSION, 'commit': COMMIT,
                              'binary_sha256': 'b' * 64, 'helper': name.startswith('wheel-'),
-                             'python': '3.10.11' if name == 'wheel-minimum' else '3.15.2'}
+                             'python': '3.10.11' if name == 'wheel-minimum' else current}
                       for name in stages(target)}
             folder = proofs / target
             folder.mkdir()
@@ -54,7 +56,7 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(len(inventory(packages, proofs, VERSION, COMMIT)), 14)
 
     def test_missing_target_check_asset_or_source_proof_is_rejected(self):
-        for change in ['target', 'check', 'asset', 'source', 'checksum', 'revision', 'helper']:
+        for change in ['target', 'check', 'asset', 'source', 'checksum', 'revision', 'helper', 'python']:
             with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
                 packages, proofs = self.make(Path(directory))
                 proof = next(proofs.rglob('verified.json'))
@@ -72,6 +74,9 @@ class InventoryTests(unittest.TestCase):
                     next(packages.iterdir()).write_bytes(b'wrong')
                 elif change == 'helper':
                     document['checks']['wheel-current']['helper'] = False
+                    proof.write_text(json.dumps(document))
+                elif change == 'python':
+                    document['checks']['wheel-current']['python'] = '3.13.9'
                     proof.write_text(json.dumps(document))
                 else:
                     document['commit'] = 'c' * 40
@@ -137,6 +142,14 @@ class VersionTests(unittest.TestCase):
         with patch('ci_journey.subprocess.check_output', return_value='fetchloom 0.1.0\n') as run:
             check_version(command, VERSION)
         self.assertEqual(run.call_args.args[0], [str(Path('venv/python')), '-I', '-m', 'fetchloom', '--version'])
+
+
+class LoopbackServerTests(unittest.TestCase):
+    def test_serving_needs_no_name_lookup(self):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with patch('socket.getfqdn', side_effect=AssertionError('the server looked up a name')), \
+             Server({'/file': b'body'}) as server, opener.open(server.url('/file'), timeout=10) as response:
+            self.assertEqual(response.read(), b'body')
 
 
 class WheelEnvironmentTests(unittest.TestCase):

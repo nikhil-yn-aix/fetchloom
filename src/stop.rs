@@ -34,8 +34,8 @@ const LET_FINISH: u8 = 4;
 /// what a first ctrl-c does to the run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Heard {
-    /// the work stops. the caller tells the person first, then asks the stop with [`Stop::ask`],
-    /// so no line the stopping work prints comes before it.
+    /// the work stops: [`Stop::hear`] asked it, and the caller tells the person while every
+    /// other line waits, so no line the stopping work prints comes before it.
     Stop,
     /// the work had marked itself as finishing, so it runs to its end.
     Started,
@@ -71,28 +71,44 @@ impl Stop {
         }
     }
 
-    /// asks every task to stop. a run that marked its work as finishing finishes anyway, which
-    /// [`Stop::on_late`] tells, unless a first ctrl-c already let it finish.
+    /// asks every task to stop. a run that marked its work as finishing finishes anyway, so its
+    /// work never sees the stop, which [`Stop::on_late`] tells, unless a first ctrl-c already let
+    /// it finish.
     pub(crate) fn ask(&self) {
-        let before = self.state.fetch_or(ASKED, Ordering::SeqCst);
-        self.asked.send_replace(true);
-        if before & (ASKED | FINISHED | LET_FINISH) == FINISHED {
+        let mut late = false;
+        // under the watch's lock, so a mark at the same moment comes wholly before or after
+        self.asked.send_if_modified(|asked| {
+            let before = self.state.fetch_or(ASKED, Ordering::SeqCst);
+            if before & FINISHED != 0 {
+                late = before & (ASKED | LET_FINISH) == 0;
+                return false;
+            }
+            !std::mem::replace(asked, true)
+        });
+        if late {
             self.tell_late();
         }
     }
 
-    /// decides what a first ctrl-c does, and asks nothing yet: a run that marked its work as
-    /// finishing, or whose only downloads left have every byte in, finishes; any other stops,
-    /// once the caller has told the person and called [`Stop::ask`].
+    /// decides what a first ctrl-c does: a run that marked its work as finishing, or whose only
+    /// downloads left have every byte in, finishes; any other stops, and the stop is asked here,
+    /// before the caller tells the person, so once that line shows the work sees it. the choice
+    /// and the ask are made under the watch's lock, so a mark at the same moment comes wholly
+    /// before or after them.
     pub(crate) fn hear(&self) -> Heard {
-        let heard = if self.state.load(Ordering::SeqCst) & FINISHED != 0 {
-            Heard::Started
-        } else if let Some(writing) = self.only_writing() {
-            Heard::Downloaded(writing)
-        } else {
-            return Heard::Stop;
-        };
-        self.state.fetch_or(LET_FINISH, Ordering::SeqCst);
+        let mut heard = Heard::Stop;
+        self.asked.send_if_modified(|asked| {
+            if self.state.load(Ordering::SeqCst) & FINISHED != 0 {
+                heard = Heard::Started;
+            } else if let Some(writing) = self.only_writing() {
+                heard = Heard::Downloaded(writing);
+            } else {
+                self.state.fetch_or(ASKED, Ordering::SeqCst);
+                return !std::mem::replace(asked, true);
+            }
+            self.state.fetch_or(LET_FINISH, Ordering::SeqCst);
+            false
+        });
         heard
     }
 
@@ -116,12 +132,20 @@ impl Stop {
     /// marks the point past which the run completes its work, whatever is asked. a command marks
     /// it once it last looked for a stop where it could still stop, so a stop asked later, as by
     /// ctrl-c while it prints its last lines, leaves it finished. one asked in between, after
-    /// that look, is told late through [`Stop::on_late`].
+    /// that look, is told late through [`Stop::on_late`] and taken back, so no work after the
+    /// mark stops for it.
     pub(crate) fn finish(&self) {
-        let before = self.state.fetch_or(FINISHED, Ordering::SeqCst);
-        if before & (ASKED | FINISHED | LET_FINISH) == ASKED {
+        let mut late = false;
+        self.asked.send_if_modified(|asked| {
+            let before = self.state.fetch_or(FINISHED, Ordering::SeqCst);
+            late = before & (ASKED | FINISHED | LET_FINISH) == ASKED;
+            std::mem::replace(asked, false)
+        });
+        if late {
             self.tell_late();
         }
+        #[cfg(debug_assertions)]
+        held_at_finish();
     }
 
     /// what to tell when a stop is asked of a run that finishes anyway, as when the work marks
@@ -202,6 +226,24 @@ impl Stop {
     }
 }
 
+/// holds a run right after it marks its work as finishing: with `FETCHLOOM_TEST_HOLD_FINISH`
+/// naming a file, it writes `<file>.held`, then waits until that file appears, so a CLI test can
+/// land a stop past the mark. release builds never read it.
+#[cfg(debug_assertions)]
+fn held_at_finish() {
+    let Some(release) =
+        std::env::var_os("FETCHLOOM_TEST_HOLD_FINISH").map(std::path::PathBuf::from)
+    else {
+        return;
+    };
+    let mut held = release.clone().into_os_string();
+    held.push(".held");
+    let _ = std::fs::write(held, b"");
+    while !release.exists() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -209,13 +251,17 @@ mod tests {
 
     use super::*;
 
-    /// a first ctrl-c stops work that has not marked itself as finishing and lets work that has
-    /// run to its end, without asking a stop that would end it anyway.
+    /// a first ctrl-c stops work that has not marked itself as finishing, asking the stop before
+    /// the caller tells the person, and lets work that has run to its end, without asking a stop
+    /// that would end it anyway.
     #[test]
     fn a_ctrl_c_after_the_mark_lets_the_work_finish() {
         let stop = Stop::default();
         assert_eq!(stop.hear(), Heard::Stop);
-        assert!(!stop.is_asked(), "the caller asks once it told the person");
+        assert!(
+            stop.is_asked(),
+            "the work sees the stop before the person is told"
+        );
         let finished = Stop::default();
         finished.finish();
         assert_eq!(finished.hear(), Heard::Started);
@@ -243,11 +289,20 @@ mod tests {
         between.ask();
         assert_eq!(told.load(Ordering::SeqCst), 1);
         assert!(between.check_unfinished().is_ok());
+        assert!(
+            between.check().is_ok(),
+            "the work past the mark never sees it"
+        );
         let after = counting();
         after.ask();
+        assert!(after.is_asked());
         after.finish();
         after.finish();
         assert_eq!(told.load(Ordering::SeqCst), 2);
+        assert!(
+            !after.is_asked(),
+            "the mark takes back a stop the work did not look at"
+        );
         let let_finish = counting();
         let_finish.finish();
         assert_eq!(let_finish.hear(), Heard::Started);

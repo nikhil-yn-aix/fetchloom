@@ -330,8 +330,11 @@ async fn request(context: &Context, args: &mut Add) -> Result<Request, Error> {
     }
     let Some(link) = typed.pop() else {
         return Err(
-            Error::new(Kind::Usage, "add needs a link, or a list of links with -i")
-                .help("run `fetchloom add <link>`, or `fetchloom add -i links.txt`"),
+            Error::new(Kind::Usage, "add needs a link, or a list of links with -i").help(format!(
+                "run `{}`, or `{}`",
+                super::project::command("add <link>"),
+                super::project::command("add -i links.txt")
+            )),
         );
     };
     if local::is_path(&link) {
@@ -344,21 +347,29 @@ async fn request(context: &Context, args: &mut Add) -> Result<Request, Error> {
 /// the links typed for one add, `links`, which add a dataset each, as the lines of a list do:
 /// `--as` and the patterns that choose files are each for one dataset, so they are refused.
 fn several(args: &Add, links: Vec<String>) -> Result<List, Error> {
-    let count = links.len();
-    let what = units::count(count as u64, "link", "links");
+    let count = units::grouped(links.len() as u64);
+    let what = units::count(links.len() as u64, "link", "links");
     if args.name.is_some() {
         return Err(Error::new(
             Kind::Usage,
             format!("--as names one dataset, and {what} add {count}"),
         )
-        .help("add the link to name on its own, as in `fetchloom add <link> --as <name>`"));
+        .help(format!(
+            "add the link to name on its own, as in `{}`",
+            super::project::command("add <link> --as <name>")
+        )));
     }
     if !args.filter.select.is_empty() || !args.filter.exclude.is_empty() {
         return Err(Error::new(
             Kind::Usage,
-            format!("--select and --exclude choose the files of one dataset, and {what} add {count}"),
+            format!(
+                "--select and --exclude choose the files of one dataset, and {what} add {count}"
+            ),
         )
-        .help("add the link whose files to choose on its own, as in `fetchloom add <link> --select \"*.csv\"`"));
+        .help(format!(
+            "add the link whose files to choose on its own, as in `{}`",
+            super::project::command("add <link> --select \"*.csv\"")
+        )));
     }
     Ok(List {
         name: None,
@@ -491,10 +502,11 @@ async fn resolve_typed(
     }
 }
 
-/// `error`, from a source that answers alike for a dataset it does not have and a private one, as
-/// hugging face and kaggle do, with the help of a typo: the command the person meant, when the
-/// source lists a public dataset of the same owner one typo from the link. a sign-in could not
-/// help then, so none is offered. it asks once, and never for `--json` or offline.
+/// `error`, a source's answer that it shows no dataset of the name asked, which hugging face and
+/// kaggle give alike, signed in or not, for one that does not exist and for a private one, with
+/// the help of a typo: the command the person meant, when the source lists a public dataset of
+/// the same owner one typo from the link. a sign-in could not help then, so none is offered. it
+/// asks once, with no second try, and never for `--json` or offline.
 async fn near_miss(
     context: &Context,
     net: &Net,
@@ -502,8 +514,7 @@ async fn near_miss(
     parsed: &Parsed,
     mut error: Error,
 ) -> Error {
-    let maybe_missing = error.need.as_ref().is_some_and(|need| need.maybe_missing);
-    if !maybe_missing || context.output.json() || context.offline.enabled() {
+    if !error.unseen || context.output.json() || context.offline.enabled() {
         return error;
     }
     let near = {
@@ -911,7 +922,8 @@ fn other_files(shown: &str, name: &str, difference: String) -> Error {
     )
     .detail(difference)
     .help(format!(
-        "supply the files {name} was imported from, or run `fetchloom remove {name}` and add these as a new import"
+        "supply the files {name} was imported from, or run `{}` and add these as a new import",
+        super::project::command(&format!("remove {name}"))
     ))
 }
 
@@ -1097,7 +1109,7 @@ fn tell_system(output: &Output, shown: &str, system: &[String]) {
             "Skipped",
             &format!(
                 "{first} and {} more the system makes in {shown}",
-                rest.len()
+                units::grouped(rest.len() as u64)
             ),
         ),
     }
@@ -1709,8 +1721,14 @@ fn tell_list(
     }
     match names {
         [] => return Ok(()),
-        [name] => output.hint(&format!("scripts can find it with `fetchloom path {name}`")),
-        _ => output.hint("scripts can find each with `fetchloom path <name>`"),
+        [name] => output.hint(&format!(
+            "scripts can find it with `{}`",
+            super::project::command(&format!("path {name}"))
+        )),
+        _ => output.hint(&format!(
+            "scripts can find each with `{}`",
+            super::project::command("path <name>")
+        )),
     }
     close(work, private);
     Ok(())
@@ -2009,7 +2027,7 @@ fn tell_started(work: &Loop<'_>, starting: bool) {
     if starting {
         work.context.output.step(
             "Started",
-            &format!("a project in {}", work.project.root.display()),
+            &format!("a project in {}", units::path(&work.project.root)),
         );
     }
 }
@@ -2320,9 +2338,10 @@ fn tell_added(
         work.context
             .output
             .done("Added", &format!("{name}, its files are in {folder}"));
-        work.context
-            .output
-            .hint(&format!("scripts can find it with `fetchloom path {name}`"));
+        work.context.output.hint(&format!(
+            "scripts can find it with `{}`",
+            super::project::command(&format!("path {name}"))
+        ));
     } else {
         work.context.output.done(
             "Added",
@@ -2506,7 +2525,8 @@ fn taken(name: &str) -> Error {
         format!("data.toml already has a dataset called {name}"),
     )
     .help(format!(
-        "give this one another name with --as <name>, or run `fetchloom remove {name}` first"
+        "give this one another name with --as <name>, or run `{}` first",
+        super::project::command(&format!("remove {name}"))
     ))
 }
 /// how data.toml records a reference: the canonical id where a source has one, and the link as
@@ -2716,6 +2736,43 @@ mod tests {
         context.yes = true;
         assert!(start_here(&context, root, None).is_ok());
         assert!(start_here(&context, dir.path(), Some(dir.path())).is_ok());
+    }
+
+    /// a count a person reads has its thousands apart: the files the system made that an import
+    /// skips, and the links one add with `--as` was given.
+    #[test]
+    fn counts_in_add_lines_have_their_thousands_apart() {
+        use clap::Parser as _;
+        let style = Style {
+            color: false,
+            unicode: false,
+            interactive: false,
+            watched: false,
+            links: false,
+        };
+        let output = Output::new(style, Level::Normal, false, false);
+        let system: Vec<String> = (0..1001).map(|n| format!("f{n}/.DS_Store")).collect();
+        tell_system(&output, "../photos", &system);
+        assert_eq!(
+            output.said(),
+            ["    Skipped f0/.DS_Store and 1,000 more the system makes in ../photos"]
+        );
+        let links: Vec<String> = (0..1200)
+            .map(|n| format!("https://a.example/{n}"))
+            .collect();
+        let line = ["fetchloom", "add", "--as", "x"].map(str::to_owned);
+        let parsed =
+            super::super::args::Args::try_parse_from(line.into_iter().chain(links.clone()));
+        let Some(super::super::args::Command::Add(add)) = parsed.unwrap().command else {
+            panic!("not an add");
+        };
+        let Err(refused) = several(&add, links) else {
+            panic!("--as with several links was taken");
+        };
+        assert_eq!(
+            refused.message,
+            "--as names one dataset, and 1,200 links add 1,200"
+        );
     }
 
     #[test]

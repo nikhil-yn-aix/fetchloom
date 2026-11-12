@@ -10,6 +10,7 @@ use crate::project::{partial_bytes, told_a_stop};
 use crate::support::wait_until;
 use crate::support::{
     Part, Result, Routes, Sandbox, Server, delete_folder, file, json, reply, text,
+    without_copy_warning,
 };
 
 #[test]
@@ -724,8 +725,9 @@ fn a_first_add_whose_search_ends_without_a_choice_leaves_nothing() -> Result {
     Ok(())
 }
 
-/// the first add says it started a project, and where. in the home folder, where a project would
-/// take in every folder below, it asks first, and with nobody to ask it refuses unless --yes.
+/// the first add says it started a project, and where, the home folder as `~`. in the home
+/// folder, where a project would take in every folder below, it asks first, and with nobody to
+/// ask it refuses unless --yes.
 #[test]
 fn a_first_add_says_where_it_started_a_project_and_asks_in_the_home_folder() -> Result {
     let sandbox = Sandbox::new()?;
@@ -759,6 +761,8 @@ fn a_first_add_says_where_it_started_a_project_and_asks_in_the_home_folder() -> 
         text(&approved.stderr)?
     );
     assert!(home.join("data.toml").is_file());
+    let stderr = text(&approved.stderr)?;
+    assert!(stderr.contains("    Started a project in ~\n"), "{stderr}");
     Ok(())
 }
 
@@ -1162,7 +1166,7 @@ fn a_private_link_typed_for_add_says_how_a_later_run_reaches_it() -> Result {
     let stderr = text(&added.stderr)?;
     assert_eq!(added.status.code(), Some(0), "{stderr}");
     assert_eq!(
-        stderr,
+        without_copy_warning(&stderr),
         format!(
             "warning: a later run downloads from {origin}, a private address, only once allowed_origins lists it\n  help: {line}\n"
         )
@@ -1337,47 +1341,59 @@ fn a_moved_link_data_toml_has_is_fixed_there() -> Result {
     Ok(())
 }
 
-/// a hugging face and a kaggle on this machine that answer for a dataset nobody may see, as
-/// both answer for a typo, and list the public datasets of its owner, `scikit-learn` and `uciml`.
+/// an answer of `status` with `body` as JSON.
 #[cfg(debug_assertions)]
-fn typo_sources() -> Result<(Routes, Routes)> {
-    let json = |status: &str, body: &str| {
-        let length = body.len().to_string();
-        reply(
-            status,
-            &[
-                ("Content-Type", "application/json"),
-                ("Content-Length", length.as_str()),
-            ],
-            body.as_bytes(),
-        )
-    };
-    let revision = |name: &str| {
-        format!(
-            "/api/datasets/scikit-learn/{name}/revision/main?expand=sha&expand=gated&expand=private&expand=tags&expand=cardData"
-        )
-    };
-    let hidden = r#"{"error":"Invalid username or password."}"#;
+fn json_answer(status: &str, body: &str) -> Vec<Part> {
+    let length = body.len().to_string();
+    reply(
+        status,
+        &[
+            ("Content-Type", "application/json"),
+            ("Content-Length", length.as_str()),
+        ],
+        body.as_bytes(),
+    )
+}
+
+/// where fetchloom asks hugging face about the dataset `scikit-learn/<name>`.
+#[cfg(debug_assertions)]
+fn revision(name: &str) -> String {
+    format!(
+        "/api/datasets/scikit-learn/{name}/revision/main?expand=sha&expand=gated&expand=private&expand=tags&expand=cardData"
+    )
+}
+
+/// where fetchloom asks hugging face for the datasets of `scikit-learn`.
+#[cfg(debug_assertions)]
+const OWNED: &str =
+    "/api/datasets?author=scikit-learn&sort=downloads&direction=-1&limit=100&expand%5B%5D=private";
+
+/// a hugging face and a kaggle on this machine that answer for a dataset they do not show as
+/// both answer for a typo, hugging face with `hidden`: 401 without a key or with one it refuses,
+/// 404 with one it takes. they list the datasets of its owner, `scikit-learn` and `uciml`, a
+/// private one a typo away first.
+#[cfg(debug_assertions)]
+fn typo_sources(hidden: &str) -> Result<(Routes, Routes)> {
+    let refusal = r#"{"error":"Invalid username or password."}"#;
     let hub = Routes::start(vec![
-        (revision("irsi"), json("401 Unauthorized", hidden)),
-        (revision("zzzz"), json("401 Unauthorized", hidden)),
+        (revision("irsi"), json_answer(hidden, refusal)),
+        (revision("zzzz"), json_answer(hidden, refusal)),
         (
-            "/api/datasets?author=scikit-learn&sort=downloads&direction=-1&limit=100&expand%5B%5D=private"
-                .to_owned(),
-            json(
+            OWNED.to_owned(),
+            json_answer(
                 "200 OK",
-                r#"[{"id":"scikit-learn/wine","private":false},{"id":"scikit-learn/iris","private":false},{"id":"scikit-learn/irsx","private":true}]"#,
+                r#"[{"id":"scikit-learn/irsx","private":true},{"id":"scikit-learn/wine","private":false},{"id":"scikit-learn/iris","private":false}]"#,
             ),
         ),
     ])?;
     let kaggle = Routes::start(vec![
         (
             "/v1/datasets/view/uciml/irsi".to_owned(),
-            json("403 Forbidden", "{}"),
+            json_answer("403 Forbidden", "{}"),
         ),
         (
             "/v1/datasets/list?user=uciml&page=1".to_owned(),
-            json(
+            json_answer(
                 "200 OK",
                 r#"[{"ref":"uciml/mushroom-classification","title":"Mushrooms"},{"ref":"uciml/iris","title":"Iris Species"}]"#,
             ),
@@ -1393,7 +1409,7 @@ fn typo_sources() -> Result<(Routes, Routes)> {
 #[test]
 fn a_typo_in_an_id_gets_the_command_meant() -> Result {
     let sandbox = Sandbox::new()?;
-    let (hub, kaggle) = typo_sources()?;
+    let (hub, kaggle) = typo_sources("401 Unauthorized")?;
     let add = |args: &[&str]| {
         sandbox
             .command(args)
@@ -1440,7 +1456,7 @@ fn a_typo_in_an_id_gets_the_command_meant() -> Result {
 #[test]
 fn a_sign_in_is_offered_only_when_no_public_name_is_close() -> Result {
     let sandbox = Sandbox::new()?;
-    let (hub, _kaggle) = typo_sources()?;
+    let (hub, _kaggle) = typo_sources("401 Unauthorized")?;
     for (name, after, keys, asked) in [
         ("irsi", "did you mean", "", false),
         ("zzzz", "sign in to hugging face now?", "\r", true),
@@ -1458,6 +1474,111 @@ fn a_sign_in_is_offered_only_when_no_public_name_is_close() -> Result {
             "{screen}"
         );
     }
+    Ok(())
+}
+
+/// a signed-in person's typo gets the command meant too, whether hugging face takes their key
+/// and answers 404 or refuses an old one, and when kaggle names no sign-in: none of these stops
+/// the look at the owner's datasets. a private one a typo away is never named.
+#[cfg(debug_assertions)]
+#[test]
+fn a_typo_in_an_id_gets_the_command_meant_when_signed_in() -> Result {
+    let sandbox = Sandbox::new()?;
+    for (hidden, link, code, meant) in [
+        (
+            "404 Not Found",
+            "hf:datasets/scikit-learn/irsi",
+            10,
+            "hf:datasets/scikit-learn/iris",
+        ),
+        (
+            "401 Unauthorized",
+            "hf:datasets/scikit-learn/irsi",
+            40,
+            "hf:datasets/scikit-learn/iris",
+        ),
+        (
+            "404 Not Found",
+            "kaggle:uciml/irsi",
+            40,
+            "kaggle:uciml/iris",
+        ),
+    ] {
+        let (hub, kaggle) = typo_sources(hidden)?;
+        let output = sandbox
+            .command(&["add", link])
+            .env("FETCHLOOM_TEST_HF_API", &hub.url)
+            .env("FETCHLOOM_TEST_KAGGLE_API", &kaggle.url)
+            .env("HF_TOKEN", "hf_FAKEfakeFAKEfakeFAKEfake1234")
+            .env("KAGGLE_API_TOKEN", "KGAT_fakefakefakefakefake1234")
+            .output()?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(code), "{hidden}: {stderr}");
+        assert!(
+            stderr.contains(&format!("help: did you mean `fetchloom add {meant}`?\n")),
+            "{hidden}: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// the list of the owner's datasets is a hint the person can do without, so it gets one try:
+/// a source that answers it with 429 or 500, or whose rate limit is used up, gets no further
+/// request, and the error comes at once, with no suggestion.
+#[cfg(debug_assertions)]
+#[test]
+fn a_list_of_datasets_that_fails_is_asked_once() -> Result {
+    let sandbox = Sandbox::new()?;
+    let add = |hub: &Routes| {
+        sandbox
+            .command(&["add", "hf:datasets/scikit-learn/irsi"])
+            .env("FETCHLOOM_TEST_HF_API", &hub.url)
+            .output()
+    };
+    let asked = |hub: &Routes| {
+        hub.targets()
+            .iter()
+            .filter(|target| *target == OWNED)
+            .count()
+    };
+    for (status, retry) in [
+        ("429 Too Many Requests", "2"),
+        ("500 Internal Server Error", ""),
+    ] {
+        let (hub, _kaggle) = typo_sources("401 Unauthorized")?;
+        let mut headers = vec![("Content-Length", "0")];
+        if !retry.is_empty() {
+            headers.push(("Retry-After", retry));
+        }
+        hub.change(vec![(OWNED.to_owned(), reply(status, &headers, b""))]);
+        let output = add(&hub)?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(40), "{stderr}");
+        assert!(!stderr.contains("did you mean"), "{stderr}");
+        assert_eq!(asked(&hub), 1, "{status}: {stderr}");
+    }
+    let (hub, _kaggle) = typo_sources("401 Unauthorized")?;
+    hub.change(vec![(
+        revision("irsi"),
+        reply(
+            "401 Unauthorized",
+            &[
+                ("Content-Length", "0"),
+                ("X-RateLimit-Remaining", "0"),
+                ("X-RateLimit-Reset", "60"),
+            ],
+            b"",
+        ),
+    )]);
+    let output = add(&hub)?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(40), "{stderr}");
+    assert!(!stderr.contains("did you mean"), "{stderr}");
+    assert_eq!(
+        asked(&hub),
+        0,
+        "a used-up limit is not waited for: {stderr}"
+    );
     Ok(())
 }
 

@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anstyle::Style as Paint;
@@ -32,6 +32,14 @@ pub(crate) enum Level {
     Debug,
 }
 
+/// what interrupts a run: ctrl-c at a terminal, or the SIGTERM a scheduler sends a job it ends.
+/// a second of either quits at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Interrupt {
+    CtrlC,
+    Terminate,
+}
+
 /// the one writer to the terminal, so lines, bars and questions never trample each other.
 #[expect(
     clippy::struct_excessive_bools,
@@ -42,7 +50,8 @@ pub(crate) struct Output {
     level: Level,
     json: bool,
     bars: Option<MultiProgress>,
-    /// lines told while a person answers a question, written once the answer is in.
+    /// lines told while a person answers a question, written once the answer is in. every line
+    /// is written while holding it, so a first ctrl-c holding it keeps all others back.
     held: Mutex<Option<Vec<String>>>,
     /// taken while a question waits, so two never share the terminal.
     question: Mutex<()>,
@@ -57,6 +66,9 @@ pub(crate) struct Output {
     locked: AtomicBool,
     /// set at the first ctrl-c, so every bar says the run is stopping.
     stopping: Arc<AtomicBool>,
+    /// whether the interrupt heard last was the SIGTERM a scheduler sends, so the lines told for
+    /// it say what a second SIGTERM does rather than ctrl-c.
+    terminated: AtomicBool,
     /// whether report rows on stdout take color, which stdout decides apart from stderr.
     report_color: bool,
     /// every bar made, so a first ctrl-c redraws each at once to say it is stopping.
@@ -67,9 +79,81 @@ pub(crate) struct Output {
     /// finish came after it. a terminal drops what a program wrote but it had not yet shown when
     /// a ctrl-c comes, so that line is told once more at the end.
     closing: Mutex<(Option<String>, bool)>,
-    /// every line told, for tests.
+    /// every line told, in the order it went out, for tests.
     #[cfg(test)]
     said: Mutex<Vec<String>>,
+}
+
+/// the output while a first ctrl-c is decided and told, from [`Output::alone`]: every other line
+/// waits until it is dropped, so a line told by work that sees the stop never comes first.
+pub(crate) struct Alone<'a> {
+    output: &'a Output,
+    held: MutexGuard<'a, Option<Vec<String>>>,
+}
+
+impl Alone<'_> {
+    /// says that a first ctrl-c or SIGTERM was heard, and what a second one does. every bar says
+    /// it is stopping from then on.
+    pub(crate) fn stopping(&mut self) {
+        let output = self.output;
+        output.stopping.store(true, Ordering::Relaxed);
+        self.heard("Stopping", &format!("({})", output.again(true)));
+        // each bar says so now, not at its next tick, which a busy machine can put off
+        let drawn = output
+            .drawn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for bar in drawn.iter().filter_map(indicatif::WeakProgressBar::upgrade) {
+            bar.tick();
+        }
+    }
+
+    /// says that a first ctrl-c or SIGTERM was heard once the run had marked its work as
+    /// finishing, so it finishes, and what a second one does. a closing line told before it is
+    /// told again at the end.
+    pub(crate) fn finishing(&mut self) {
+        {
+            let mut closing = self
+                .output
+                .closing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            closing.1 = closing.0.is_some();
+        }
+        let again = self.output.again(false);
+        self.heard("Finishing", &format!("what it started ({again})"));
+    }
+
+    /// says that a first ctrl-c or SIGTERM came once every byte of `count` downloads was in and
+    /// the disk only keeps them, so the run finishes rather than download them again next time.
+    pub(crate) fn finishing_downloads(&mut self, count: usize) {
+        let which = if count == 1 {
+            "the download is"
+        } else {
+            "the downloads are"
+        };
+        let again = self.output.again(false);
+        self.heard("Finishing", &format!("({which} complete; {again})"));
+    }
+
+    /// a line told as a ctrl-c is heard, which clears what the terminal echoed of it. a question
+    /// waiting for its answer keeps it with the lines it holds.
+    fn heard(&mut self, verb: &str, text: &str) {
+        let output = self.output;
+        if output.tells(Level::Normal) {
+            let line = output.prepared(&output.over_echo(&verb_line(
+                verb,
+                text,
+                Tone::Warn,
+                output.style.color,
+            )));
+            match self.held.as_mut() {
+                Some(waiting) => waiting.push(line),
+                None => output.write_lines(&[line]),
+            }
+        }
+    }
 }
 
 /// work told once it lasts, as [`Output::lasting`] makes it, until dropped.
@@ -187,6 +271,7 @@ impl Output {
             progress: false,
             locked: AtomicBool::new(false),
             stopping: Arc::default(),
+            terminated: AtomicBool::new(false),
             report_color: Style::stdout_colored(),
             drawn: Mutex::new(Vec::new()),
             untold: progress::UNTOLD,
@@ -890,69 +975,42 @@ impl Output {
         bars.set_draw_target(ProgressDrawTarget::hidden());
         let answer = ask();
         bars.set_draw_target(progress::terminal());
-        let held = self
-            .held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .unwrap_or_default();
-        bars.suspend(|| {
-            for line in &held {
-                write_line(self.style.color, line);
-            }
-        });
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let lines = held.take().unwrap_or_default();
+        self.write_lines(&lines);
         answer
     }
 
-    /// says that a first ctrl-c was heard, and what a second one does. every bar says it is
-    /// stopping from then on.
-    pub(crate) fn stopping(&self) {
-        self.stopping.store(true, Ordering::Relaxed);
-        self.heard("Stopping", "(press ctrl-c again to quit at once)");
-        // each bar says so now, not at its next tick, which a busy machine can put off
-        let drawn = self
-            .drawn
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        for bar in drawn.iter().filter_map(indicatif::WeakProgressBar::upgrade) {
-            bar.tick();
+    /// the output for a first ctrl-c or SIGTERM to decide and tell what it does, every other
+    /// line waiting meanwhile, so the stop can be asked before `Stopping` shows without any line
+    /// the stopping work tells coming first.
+    pub(crate) fn alone(&self) -> Alone<'_> {
+        Alone {
+            output: self,
+            held: self.held.lock().unwrap_or_else(PoisonError::into_inner),
         }
     }
 
-    /// says that a first ctrl-c was heard once the run had marked its work as finishing, so it
-    /// finishes, and what a second one does. a closing line told before it is told again at the
-    /// end.
+    /// says which interrupt came last, ctrl-c or a SIGTERM, whose second one the lines told
+    /// from then on name.
+    pub(crate) fn interrupted_by(&self, interrupt: Interrupt) {
+        self.terminated
+            .store(interrupt == Interrupt::Terminate, Ordering::Relaxed);
+    }
+
+    /// what quits at once after the interrupt heard last, worded for a person to `press` it.
+    fn again(&self, press: bool) -> &'static str {
+        match (self.terminated.load(Ordering::Relaxed), press) {
+            (true, _) => "a second SIGTERM quits at once",
+            (false, true) => "press ctrl-c again to quit at once",
+            (false, false) => "ctrl-c again to quit at once",
+        }
+    }
+
+    /// says that the run finishes after all, as when a stop came after its last look for one but
+    /// before it marked its work as finishing, and what a second ctrl-c or SIGTERM does.
     pub(crate) fn finishing(&self) {
-        {
-            let mut closing = self.closing.lock().unwrap_or_else(PoisonError::into_inner);
-            closing.1 = closing.0.is_some();
-        }
-        self.heard(
-            "Finishing",
-            "what it started (ctrl-c again to quit at once)",
-        );
-    }
-
-    /// says that a first ctrl-c came once every byte of `count` downloads was in and the disk
-    /// only keeps them, so the run finishes rather than download them again next time.
-    pub(crate) fn finishing_downloads(&self, count: usize) {
-        let which = if count == 1 {
-            "the download is"
-        } else {
-            "the downloads are"
-        };
-        self.heard(
-            "Finishing",
-            &format!("({which} complete; ctrl-c again to quit at once)"),
-        );
-    }
-
-    /// a line told as a ctrl-c is heard, which clears what the terminal echoed of it.
-    fn heard(&self, verb: &str, text: &str) {
-        if self.tells(Level::Normal) {
-            self.line(&self.over_echo(&verb_line(verb, text, Tone::Warn, self.style.color)));
-        }
+        self.alone().finishing();
     }
 
     /// `line`, clearing its own line first at a terminal, which echoes `^C` where its cursor
@@ -1002,18 +1060,38 @@ impl Output {
     }
 
     fn line(&self, text: &str) {
-        let text = self.at_start(&shown(text, self.style.unicode));
-        #[cfg(test)]
-        self.said
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(text.clone());
+        let text = self.prepared(text);
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(waiting) = held.as_mut() {
             waiting.push(text);
             return;
         }
-        let write = || write_line(self.style.color, &text);
+        // still holding `held`, so lines go out in the order they were told
+        self.write_lines(&[text]);
+    }
+
+    /// `text` as a line goes out: its symbols as the terminal shows them, from the start of the
+    /// line.
+    fn prepared(&self, text: &str) -> String {
+        self.at_start(&shown(text, self.style.unicode))
+    }
+
+    /// writes `lines` on stderr below the bars. callers hold `held`, so no other line comes
+    /// between.
+    fn write_lines(&self, lines: &[String]) {
+        if lines.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        self.said
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(lines);
+        let write = || {
+            for line in lines {
+                write_line(self.style.color, line);
+            }
+        };
         match &self.bars {
             Some(bars) => bars.suspend(write),
             None => write(),
@@ -1369,7 +1447,7 @@ fn stopped_text(error: &Error, color: bool) -> String {
         "Stopped",
         accented(&rest, Paint::new(), color)
     );
-    for line in error.details.iter().flat_map(|line| readable(line)) {
+    for line in error.details.iter().flat_map(|line| readable(line, 12)) {
         let _ = write!(
             text,
             "\n{:>11} {dim}{}{dim:#}",
@@ -1391,7 +1469,7 @@ fn error_text(error: &Error, level: Level, color: bool) -> String {
         "{red}error:{red:#} {}",
         accented(&plain(&error.message), Paint::new(), color)
     );
-    for line in error.details.iter().flat_map(|line| readable(line)) {
+    for line in error.details.iter().flat_map(|line| readable(line, 2)) {
         let _ = write!(
             text,
             "\n  {dim}{}{dim:#}",
@@ -1408,22 +1486,37 @@ fn error_text(error: &Error, level: Level, color: bool) -> String {
     text
 }
 
-/// the lines a person reads for the detail `line`: a comparison of two whole SHA-256 values, as
-/// `expected sha256 <a>, got <b>`, on two lines with every digit, one value under the other,
-/// since a person checks them against a published checksum; any other line as [`hashes_apart`]
-/// shows it.
-fn readable(line: &str) -> Vec<Cow<'_, str>> {
+/// the lines a person reads for the detail `line`, shown `indent` columns in: a comparison of
+/// two whole SHA-256 values, as `expected sha256 <a>, got <b>`, with every digit, one value
+/// under the other, since a person checks them against a published checksum. a label leads its
+/// value, without the `sha256` that 64 hex digits make plain, where both lines fit in 80
+/// columns, at which a terminal would wrap through a hash, else stands on a line of its own
+/// above it. any other line as [`hashes_apart`] shows it.
+fn readable(line: &str, indent: usize) -> Vec<Cow<'_, str>> {
+    const COLUMNS: usize = 80;
     if let [(first, a), (second, b)] = whole_hashes(line)[..]
         && line[first + a.len()..second].starts_with(", ")
         && second + b.len() == line.len()
     {
-        let before = &line[..first];
-        let between = &line[first + a.len() + 2..second];
-        let width = before.chars().count().max(between.chars().count());
-        return vec![
-            Cow::Owned(format!("{before:<width$}{a}")),
-            Cow::Owned(format!("{between:<width$}{b}")),
-        ];
+        let labels = [&line[..first], &line[first + a.len() + 2..second]].map(|label| {
+            let label = label.trim_end();
+            label.strip_suffix(" sha256").unwrap_or(label)
+        });
+        let width = 1 + labels
+            .iter()
+            .map(|label| label.chars().count())
+            .max()
+            .unwrap_or(0);
+        let compared = labels.into_iter().zip([a, b]);
+        if indent + width + a.len() <= COLUMNS {
+            return compared
+                .map(|(label, hash)| Cow::Owned(format!("{label:<width$}{hash}")))
+                .collect();
+        }
+        return compared
+            .flat_map(|(label, hash)| [format!("{label}:"), format!("  {hash}")])
+            .map(Cow::Owned)
+            .collect();
     }
     vec![hashes_apart(line)]
 }
@@ -2086,30 +2179,64 @@ mod tests {
         );
     }
 
-    /// two hashes on a line read apart wherever they differ, at least 12 digits each; a lone
-    /// hash takes 12, and hex digits in a path or a longer word stay as they are.
+    /// a comparison of two hashes shows both whole, one under the other, in 80 columns with
+    /// its indent: each label leads its hash where both fit, else stands on a line above it. a
+    /// lone hash reads as [`super::hashes_apart`] cuts it.
     #[test]
     fn a_hash_comparison_reads_whole_one_value_under_the_other() {
         let wrong = "0".repeat(64);
         let got = "492d5ea49605a5bb7e1c3c4d8b1f0f6c2a9d3e7b5c1a0f9e8d7c6b5a49382716";
-        assert_eq!(
-            super::readable(&format!("expected sha256 {wrong}, got {got}")),
-            [
-                format!("expected sha256 {wrong}"),
-                format!("got             {got}")
-            ]
-        );
-        assert_eq!(
-            super::readable(&format!("expected sha256 {wrong}, the source states {got}")),
-            [
-                format!("expected sha256   {wrong}"),
-                format!("the source states {got}")
-            ]
-        );
-        assert_eq!(
-            super::readable(&format!("got {got}.")),
-            [format!("got {}.", &got[..12])]
-        );
+        let cases = [
+            (
+                format!("expected sha256 {wrong}, got {got}"),
+                2,
+                vec![format!("expected {wrong}"), format!("got      {got}")],
+            ),
+            (
+                format!("expected sha256 {wrong}, the source states {got}"),
+                2,
+                vec![
+                    "expected:".to_owned(),
+                    format!("  {wrong}"),
+                    "the source states:".to_owned(),
+                    format!("  {got}"),
+                ],
+            ),
+            (
+                format!("--sha256 names {wrong}, data/iris/iris.csv holds {got}"),
+                2,
+                vec![
+                    "--sha256 names:".to_owned(),
+                    format!("  {wrong}"),
+                    "data/iris/iris.csv holds:".to_owned(),
+                    format!("  {got}"),
+                ],
+            ),
+            // under a `Stopped` line, whose details start at its twelfth column
+            (
+                format!("expected sha256 {wrong}, got {got}"),
+                12,
+                vec![
+                    "expected:".to_owned(),
+                    format!("  {wrong}"),
+                    "got:".to_owned(),
+                    format!("  {got}"),
+                ],
+            ),
+            (
+                format!("got {got}."),
+                2,
+                vec![format!("got {}.", &got[..12])],
+            ),
+        ];
+        for (line, indent, shown) in cases {
+            let read = super::readable(&line, indent);
+            assert_eq!(read, shown, "{line}");
+            assert!(
+                read.iter().all(|line| indent + line.chars().count() <= 80),
+                "{read:?}"
+            );
+        }
     }
 
     #[test]
@@ -2564,8 +2691,8 @@ mod tests {
     fn a_line_told_at_a_ctrl_c_clears_the_echo() {
         let stopping = "   Stopping (press ctrl-c again to quit at once)";
         let terminal = telling(true);
-        terminal.stopping();
-        terminal.finishing_downloads(1);
+        terminal.alone().stopping();
+        terminal.alone().finishing_downloads(1);
         terminal.done("Added", "late, its files are in data/late");
         assert_eq!(
             terminal.said(),
@@ -2577,8 +2704,30 @@ mod tests {
             ]
         );
         let piped = telling(false);
-        piped.stopping();
+        piped.alone().stopping();
         assert_eq!(piped.said(), [stopping]);
+    }
+
+    /// a SIGTERM, which a scheduler sends a job it ends, says in each line told for it what a
+    /// second SIGTERM does, and a ctrl-c after it is told as a ctrl-c.
+    #[test]
+    fn a_line_told_at_a_sigterm_names_a_second_sigterm() {
+        let output = telling(false);
+        output.interrupted_by(super::Interrupt::Terminate);
+        output.alone().stopping();
+        output.finishing();
+        output.alone().finishing_downloads(2);
+        output.interrupted_by(super::Interrupt::CtrlC);
+        output.alone().stopping();
+        assert_eq!(
+            output.said(),
+            [
+                "   Stopping (a second SIGTERM quits at once)",
+                "  Finishing what it started (a second SIGTERM quits at once)",
+                "  Finishing (the downloads are complete; a second SIGTERM quits at once)",
+                "   Stopping (press ctrl-c again to quit at once)",
+            ]
+        );
     }
 
     /// a wait for another program counts its seconds in a live line on a terminal, where a fixed

@@ -12,7 +12,7 @@ use super::args;
 use super::project::{
     Run, Waited, find, hold_until, ignore_data, known_with_rest, locked, sync_all,
 };
-use super::sync::disk::Survey;
+use super::sync::disk::{Survey, is_inside};
 use super::sync::place::Seen;
 use super::sync::{self, Loop, Scope};
 use super::{Context, open_cache};
@@ -44,7 +44,7 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<Report, 
     };
     let rest = &args.target[name.len()..];
     answerable(&manifest, name, rest)?;
-    let lock = project.lock()?;
+    let lock = pins(&project, &manifest, name)?;
     unbuilt(&manifest, lock.as_ref(), name)?;
     let mut cache = None;
     let scope = Scope::Only(BTreeSet::from([name.to_owned()]));
@@ -150,7 +150,9 @@ fn named(manifest: &Manifest, target: &str) -> Result<(), Error> {
         .next()
         .map_or("iris", String::as_str);
     Err(Error::new(Kind::Usage, message).help(format!(
-        "name a dataset, with a file or folder in it after a / if you like, as in `fetchloom path {example}` or `fetchloom path {example}/<file>`"
+        "name a dataset, with a file or folder in it after a / if you like, as in `{}` or `{}`",
+        super::project::command(&format!("path {example}")),
+        super::project::command(&format!("path {example}/<file>"))
     )))
 }
 
@@ -175,8 +177,34 @@ fn answerable(manifest: &Manifest, name: &str, rest: &str) -> Result<(), Error> 
         None => error,
     };
     Err(error.help(format!(
-        "set place = true on datasets.{name} in data.toml, then run `fetchloom sync {name}`"
+        "set place = true on datasets.{name} in data.toml, then run `{}`",
+        super::project::command(&format!("sync {name}"))
     )))
+}
+
+/// data.lock with only the pins of [`needed`] for `name`, or none when the project has none yet.
+fn pins(project: &Project, manifest: &Manifest, name: &str) -> Result<Option<Lock>, Error> {
+    let needed = needed(manifest, name);
+    Ok(project
+        .lock_only(&|other| needed.contains(other))?
+        .map(|(lock, _)| lock))
+}
+
+/// the datasets path reads from data.lock to answer for `name`: it, and those whose folders are
+/// its own, hold it or lie in it, so planning them finds every clash with its files, with the
+/// datasets the recipes among them read.
+fn needed(manifest: &Manifest, name: &str) -> BTreeSet<String> {
+    let folder = crate::name::fold(&plan::folder(manifest, name));
+    let touching = manifest
+        .datasets
+        .keys()
+        .filter(|other| {
+            let theirs = crate::name::fold(&plan::folder(manifest, other));
+            is_inside(&theirs, &folder) || is_inside(&folder, &theirs)
+        })
+        .cloned()
+        .collect();
+    sync::with_inputs(manifest, touching)
 }
 
 /// warns about the recipe `name` as [`sync::tell_stale`] does, once another run made it ready,
@@ -214,7 +242,10 @@ fn unbuilt(manifest: &Manifest, lock: Option<&Lock>, name: &str) -> Result<(), E
             manifest.data_dir
         ),
     )
-    .help(format!("run `fetchloom build {name}`, which makes it")))
+    .help(format!(
+        "run `{}`, which makes it",
+        super::project::command(&format!("build {name}"))
+    )))
 }
 
 /// validates the answer against the same plan used to check readiness.
@@ -231,7 +262,8 @@ fn planned_path(
             format!("{name} has no regular files after extraction"),
         )
         .help(format!(
-            "set extract = false on {name} in data.toml, then run `fetchloom sync` to keep the packed archive"
+            "set extract = false on {name} in data.toml, then run `{}` to keep the packed archive",
+            super::project::command("sync")
         )));
     }
     let folder = plan::folder(manifest, name);
@@ -328,7 +360,12 @@ fn ready_path(
     }
     // reject a known impossible member before a missing file can trigger downloads.
     let answer = planned_path(project, manifest, &planned, name, file)?;
-    let survey = Survey::read(project, &manifest.data_dir, context.threads);
+    let survey = Survey::read_within(
+        project,
+        &manifest.data_dir,
+        &[plan::folder(manifest, name)],
+        context.threads,
+    );
     let doubted = survey.doubted(&project.root, cache)?;
     let ready = planned
         .targets
@@ -377,7 +414,7 @@ async fn hold_path(
         before = current;
         let (_, manifest) = project.manifest()?;
         answerable(&manifest, name, rest)?;
-        let lock = project.lock()?;
+        let lock = pins(project, &manifest, name)?;
         ready_path(
             context,
             project,
@@ -448,6 +485,35 @@ mod tests {
             complete: true,
         });
         state
+    }
+
+    /// path reads the pins of its dataset, of those whose folders meet its folder, which a clash
+    /// could involve, and of what the recipes among them read: never the rest.
+    #[test]
+    fn path_reads_only_the_pins_its_dataset_needs() {
+        let text = concat!(
+            "[datasets.a]\nref = 'https://example.org/a'\n\n",
+            "[datasets.inner]\nref = 'https://example.org/inner'\npath = 'A/inner'\n\n",
+            "[datasets.ab]\nref = 'https://example.org/ab'\n\n",
+            "[datasets.raw]\nref = 'https://example.org/raw'\nplace = false\n\n",
+            "[datasets.clean]\nfrom = ['raw']\nrun = ['t', '{raw}', '{out}']\n\n",
+            "[datasets.tidy]\nfrom = ['clean']\nrun = ['t', '{clean}', '{out}']\n",
+        );
+        let manifest = Manifest::parse(text).unwrap();
+        assert_eq!(needed_in(&manifest, "a"), ["a", "inner"]);
+        assert_eq!(needed_in(&manifest, "inner"), ["a", "inner"]);
+        assert_eq!(needed_in(&manifest, "ab"), ["ab"]);
+        assert_eq!(needed_in(&manifest, "tidy"), ["clean", "raw", "tidy"]);
+        let whole = Manifest::parse(&format!(
+            "{text}\n[datasets.all]\nref = 'https://example.org/all'\npath = '.'\n"
+        ))
+        .unwrap();
+        assert_eq!(needed_in(&whole, "ab"), ["ab", "all"]);
+        assert_eq!(needed_in(&whole, "all").len(), 7);
+    }
+
+    fn needed_in(manifest: &Manifest, name: &str) -> Vec<String> {
+        needed(manifest, name).into_iter().collect()
     }
 
     #[tokio::test(start_paused = true)]

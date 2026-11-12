@@ -285,12 +285,28 @@ impl Project {
 
     /// data.lock with the text it was read from, or nothing when the project has none yet.
     pub(crate) fn lock_and_text(&self) -> Result<Option<(Lock, String)>, Error> {
+        self.lock_by(|text| Lock::read(text, &self.root))
+    }
+
+    /// [`Project::lock_and_text`] of only the datasets `keep` accepts by name, reading only their
+    /// lists.
+    pub(crate) fn lock_only(
+        &self,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Result<Option<(Lock, String)>, Error> {
+        self.lock_by(|text| Lock::read_only(text, &self.root, keep))
+    }
+
+    fn lock_by(
+        &self,
+        read: impl FnOnce(&str) -> Result<Lock, Error>,
+    ) -> Result<Option<(Lock, String)>, Error> {
         let span = tracing::debug_span!("read_lock", bytes = tracing::field::Empty).entered();
         match fs::read_to_string(self.root.join(lock::FILE)) {
             Ok(text) => {
                 span.record("bytes", text.len());
-                let lock = Lock::read(&text, &self.root)
-                    .map_err(|error| unmerged(lock::FILE, &text).unwrap_or(error))?;
+                let lock =
+                    read(&text).map_err(|error| unmerged(lock::FILE, &text).unwrap_or(error))?;
                 Ok(Some((lock, text)))
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -306,6 +322,15 @@ impl Project {
     /// the state, and when it was written in nanoseconds since 1970, like the times it records. a
     /// missing or unreadable state is empty.
     pub(crate) fn state(&self) -> (State, u64) {
+        self.state_by(State::parse)
+    }
+
+    /// [`Project::state`] with only the records of the paths `keep` accepts.
+    pub(crate) fn state_only(&self, keep: &dyn Fn(&str) -> bool) -> (State, u64) {
+        self.state_by(|bytes| State::parse_only(bytes, keep))
+    }
+
+    fn state_by(&self, parse: impl FnOnce(&[u8]) -> State) -> (State, u64) {
         let span = tracing::debug_span!("read_state", bytes = tracing::field::Empty).entered();
         // a planted link to a device or a fifo would never end; it reads as no state at all
         let read = crate::cache::read_unfollowed(&self.root.join(FOLDER).join("state")).and_then(
@@ -319,7 +344,7 @@ impl Project {
         match read {
             Ok((bytes, written)) => {
                 span.record("bytes", bytes.len());
-                (State::parse(&bytes), written)
+                (parse(&bytes), written)
             }
             Err(_) => (State::default(), 0),
         }
@@ -781,7 +806,10 @@ fn unmerged(name: &str, text: &str) -> Option<Error> {
             format!("{name} has an unfinished git merge conflict"),
         )
         .detail(format!("{name}:{}", line + 1))
-        .help("run `fetchloom lock`, which merges both sides without downloading"),
+        .help(format!(
+            "run `{}`, which merges both sides without downloading",
+            crate::cli::command("lock")
+        )),
     )
 }
 

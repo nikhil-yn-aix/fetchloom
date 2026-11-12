@@ -163,9 +163,11 @@ pub(super) async fn run(context: &Context, args: &args::Build) -> Result<Report,
         .map(|built| Report::Built(Box::new(built)))
 }
 
-/// SIGTERM, which a scheduler sends a job it ends, stops a build as ctrl-c does, and ends the
-/// group of the step running now at once, since a SIGKILL that ended fetchloom would leave the
-/// step running. a second one quits as a second ctrl-c does. dropping it stops listening.
+/// SIGTERM, which a scheduler sends a job it ends, stops a build as ctrl-c does, saying what a
+/// second SIGTERM does, and when it stops, ends the group of the step running now at once, since
+/// a SIGKILL that ended fetchloom would leave the step running. past the build's mark it
+/// finishes, as after ctrl-c. a second one quits as a second ctrl-c does. dropping it stops
+/// listening.
 #[cfg(unix)]
 struct Terminate(tokio::task::AbortHandle);
 
@@ -179,11 +181,14 @@ impl Terminate {
             if terminate.recv().await.is_none() {
                 return;
             }
-            stop.ask();
-            output.stopping();
-            step::end_running();
+            let heard = super::heard_first(&stop, &output, crate::output::Interrupt::Terminate);
+            if heard == crate::stop::Heard::Stop {
+                step::end_running();
+            }
             if terminate.recv().await.is_some() {
-                output.abandon();
+                step::end_running();
+                output.quit();
+                stop.quitting();
                 std::process::exit(130);
             }
         });
@@ -205,7 +210,10 @@ fn recipes_only(manifest: &Manifest, names: &[String]) -> Result<(), Error> {
         if manifest.datasets[name].source().is_some() {
             return Err(Error::new(
                 Kind::Usage,
-                format!("{name} is fetched, not built; `fetchloom sync` places it"),
+                format!(
+                    "{name} is fetched, not built; `{}` places it",
+                    super::project::command("sync")
+                ),
             )
             .help("name the recipes to build, the datasets data.toml makes with from and run"));
         }
@@ -344,7 +352,8 @@ impl<'a> Building<'a> {
                     ),
                 )
                 .help(format!(
-                    "run `fetchloom lock` and commit data.lock, or {instead}"
+                    "run `{}` and commit data.lock, or {instead}",
+                    super::project::command("lock")
                 )));
             }
         }
@@ -552,6 +561,7 @@ impl<'a> Building<'a> {
         if !check {
             self.ready_to_place().await?;
         }
+        self.last_look()?;
         let written = self.work.write_lock(&self.before, &self.lock)?;
         self.report.lock_changed = written.is_some();
         self.report.datasets = repinned(&self.before, &self.lock);
@@ -604,6 +614,16 @@ impl<'a> Building<'a> {
     }
 
     /// `error`, with what the build did so far beside it for `--json`.
+    /// the build's last look for a stop, right before it writes data.lock: a stop asked by then
+    /// leaves data.lock and the data folder as they were, and one asked later lets it finish.
+    fn last_look(&self) -> Result<(), Error> {
+        if self.context.stop.is_asked() {
+            return Err(self.kept(stopped()));
+        }
+        self.context.stop.finish();
+        Ok(())
+    }
+
     fn kept(&self, error: Error) -> Error {
         match serde_json::to_value(&self.report) {
             Ok(value) => error.with_result(value),
@@ -997,6 +1017,7 @@ impl<'a> Building<'a> {
         datasets.sort();
         datasets.dedup();
         let lock_read = if changed {
+            self.last_look()?;
             let text = self.lock.render();
             let text = self.work.write_rendered(&self.before, &self.lock, text)?;
             self.work.project.sweep_lists(&self.lock);
@@ -1496,14 +1517,18 @@ fn differs(manifest: &Manifest, steps: &[Done]) -> Error {
             step.name
         ));
     }
-    let accept = format!("`fetchloom build --accept {}`", names.join(" "));
+    let accept = format!(
+        "`{}`",
+        super::project::command(&format!("build --accept {}", names.join(" ")))
+    );
+    let status = super::project::command("status -v");
     error.help(match names.as_slice() {
         [name] => format!(
-            "the step made other files from the same inputs, command and code. another version of a program or library it uses can do that, as can the time or an unseeded random number; data.lock and {} are as they were. the rebuild is kept for you to compare; for example, `fetchloom status -v` says where its files are. once you choose it, {accept} pins it",
+            "the step made other files from the same inputs, command and code. another version of a program or library it uses can do that, as can the time or an unseeded random number; data.lock and {} are as they were. the rebuild is kept for you to compare; for example, `{status}` says where its files are. once you choose it, {accept} pins it",
             plan::folder(manifest, name)
         ),
         _ => format!(
-            "the steps made other files from the same inputs, commands and code. another version of a program or library they use can do that, as can the time or an unseeded random number; data.lock and the data folder are as they were. the rebuilds are kept for you to compare; for example, `fetchloom status -v` says where their files are. once you choose them, {accept} pins them"
+            "the steps made other files from the same inputs, commands and code. another version of a program or library they use can do that, as can the time or an unseeded random number; data.lock and the data folder are as they were. the rebuilds are kept for you to compare; for example, `{status}` says where their files are. once you choose them, {accept} pins them"
         ),
     })
 }
