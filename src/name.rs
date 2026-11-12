@@ -190,12 +190,8 @@ pub(crate) fn dataset_name_problem(text: &str) -> Option<String> {
             crate::units::grouped((others.len() - shown) as u64)
         ));
     }
-    if let [first @ .., last] = held.as_slice() {
-        return Some(if first.is_empty() {
-            format!("it holds {last}")
-        } else {
-            format!("it holds {} and {last}", first.join(", "))
-        });
+    if !held.is_empty() {
+        return Some(format!("it holds {}", crate::units::listed(&held, "and")));
     }
     if text.starts_with(['-', '_']) {
         return Some("it does not start with a letter or a digit".to_owned());
@@ -372,6 +368,16 @@ pub(crate) fn is_bidi_control(character: char) -> bool {
         character,
         '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
     )
+}
+
+/// `name` in `folder`, as listings and data.lock write a path: `folder/name`, or `name` alone
+/// when `folder` is the top.
+pub(crate) fn joined(folder: &str, name: &str) -> String {
+    if folder.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{folder}/{name}")
+    }
 }
 
 /// why a path inside a dataset or an archive is refused, if it is: it could reach outside its
@@ -994,6 +1000,19 @@ mod tests {
             nearest("iris.csv", ["b.txt", "iris.tsv", "a.csv"], 2),
             ["iris.tsv", "a.csv"]
         );
+    }
+
+    /// a name joins its folder with one `/`, and stands alone at the top.
+    #[test]
+    fn a_name_joins_its_folder_with_one_slash() {
+        let cases = [
+            ("", "iris.csv", "iris.csv"),
+            ("data", "iris.csv", "data/iris.csv"),
+            ("data/raw", "iris.csv", "data/raw/iris.csv"),
+        ];
+        for (folder, name, path) in cases {
+            assert_eq!(joined(folder, name), path, "{name} in {folder:?}");
+        }
     }
 
     /// `one_typo` skips `distance`'s table, so the two must agree on every pair of words up to four

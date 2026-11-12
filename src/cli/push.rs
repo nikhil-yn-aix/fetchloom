@@ -222,7 +222,7 @@ pub(super) fn run(context: &Context, args: &args::Push) -> Result<Report, Error>
             &cache,
             &fetching(&planned),
         )
-        .map_err(|error| with_report(error, &report(&planned, Outcome::Stopped)))?;
+        .map_err(|error| error.with_report(&report(&planned, Outcome::Stopped)))?;
         // what the archives hold is known now, so the push plans again
         planned = plan(
             context,
@@ -250,7 +250,7 @@ pub(super) fn run(context: &Context, args: &args::Push) -> Result<Report, Error>
                 .map(|at| &planned.needed[*at])
                 .collect();
             let error = missing(&lacked, &planned.unknown);
-            return Err(with_report(error, &report(&planned, Outcome::Stopped)));
+            return Err(error.with_report(&report(&planned, Outcome::Stopped)));
         }
     }
     take(context, &project, &manifest, &lock, &cache, &planned)?;
@@ -439,7 +439,7 @@ fn settle(
         .map(|at| &planned.needed[*at])
         .collect();
     match mispinned(cache, lock, &lacked).or_else(|| unbuilt(&lacked)) {
-        Some(error) => Err(with_report(error, &report(planned, Outcome::Stopped))),
+        Some(error) => Err(error.with_report(&report(planned, Outcome::Stopped))),
         None => Ok(()),
     }
 }
@@ -534,14 +534,14 @@ fn take(
         .filter(|needed| rest.iter().any(|want| want.digest == needed.item.digest))
         .collect();
     if let Some(error) = unbuilt(&lacked) {
-        return Err(with_report(error, &report(planned, Outcome::Stopped)));
+        return Err(error.with_report(&report(planned, Outcome::Stopped)));
     }
     let names = lacked
         .iter()
         .map(|needed| needed.dataset.as_str())
         .collect();
     fetch(context, project, manifest, lock, cache, &names)
-        .map_err(|error| with_report(error, &report(planned, Outcome::Stopped)))
+        .map_err(|error| error.with_report(&report(planned, Outcome::Stopped)))
 }
 
 /// `needed` as the data folder is asked for it.
@@ -729,7 +729,11 @@ fn unbuilt(lacked: &[&Needed]) -> Option<Error> {
             )
         })
         .collect();
-    Some(named_lines(error, &made).help(help.join("; ")))
+    Some(
+        error
+            .details_up_to(&made, super::fetch::NAMED)
+            .help(help.join("; ")),
+    )
 }
 
 /// the error for files a push still lacks once it fetched them, `lacked`, and the archives whose
@@ -745,22 +749,9 @@ fn missing(lacked: &[&Needed], unknown: &[(String, Fetch)]) -> Error {
         Kind::OfflineMissing,
         "this machine's cache lacks files the push needs",
     );
-    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-    named_lines(error, &lines).help("run the push again, which downloads them")
-}
-
-/// `error` with the first few of `lines` as details, and how many more there are.
-fn named_lines(mut error: Error, lines: &[&str]) -> Error {
-    for line in lines.iter().take(super::fetch::NAMED) {
-        error = error.detail((*line).to_owned());
-    }
-    if lines.len() > super::fetch::NAMED {
-        error = error.detail(format!(
-            "and {} more",
-            units::grouped((lines.len() - super::fetch::NAMED) as u64)
-        ));
-    }
     error
+        .details_up_to(&lines, super::fetch::NAMED)
+        .help("run the push again, which downloads them")
 }
 
 /// the datasets of `datasets` that ask before they are pushed: one fetched from a source that
@@ -858,10 +849,9 @@ fn ask(context: &Context, planned: &Planned) -> Result<(), Error> {
             let help = format!(
                 "answer yes at a terminal, or add --yes once everyone who can read {target} may have {it}"
             );
-            Err(with_report(
-                error.help(help),
-                &report(planned, Outcome::Stopped),
-            ))
+            Err(error
+                .help(help)
+                .with_report(&report(planned, Outcome::Stopped)))
         }
     }
 }
@@ -1157,14 +1147,6 @@ fn refusal(root: &Path, refused: Refused) -> Error {
     }
 }
 
-/// `error` with what the push found, so `--json` still says it.
-fn with_report(error: Error, report: &Report) -> Error {
-    match serde_json::to_value(report) {
-        Ok(value) => error.with_result(value),
-        Err(_) => error,
-    }
-}
-
 /// how a push that `planned` ended.
 #[derive(Clone, Copy)]
 enum Outcome<'a> {
@@ -1438,7 +1420,10 @@ fn everything(datasets: &[String]) -> String {
     match names.as_slice() {
         [] => "data.toml has no datasets yet, so there is nothing to push".to_owned(),
         [one] => format!("every file {one} needs is on the mirror"),
-        few if few.len() <= 3 => format!("every file {} need is on the mirror", listed(few)),
+        few if few.len() <= 3 => format!(
+            "every file {} need is on the mirror",
+            units::listed(few, "and")
+        ),
         many => format!(
             "every file the {} datasets need is on the mirror",
             units::grouped(many.len() as u64)
@@ -1451,22 +1436,9 @@ fn everything(datasets: &[String]) -> String {
 fn named(names: &[&str]) -> String {
     const FEW: usize = 5;
     if names.len() <= FEW + 1 {
-        return listed(names);
+        return units::listed(names, "and");
     }
-    format!(
-        "{} and {} more",
-        names[..FEW].join(", "),
-        units::grouped((names.len() - FEW) as u64)
-    )
-}
-
-/// `words` as a person reads a list: `a`, `a and b`, `a, b and c`.
-fn listed(words: &[&str]) -> String {
-    match words.split_last() {
-        None => String::new(),
-        Some((last, [])) => (*last).to_owned(),
-        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
-    }
+    units::some_of(names, FEW)
 }
 
 #[cfg(test)]

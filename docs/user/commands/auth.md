@@ -22,7 +22,7 @@ fetchloom auth logout [options] <account>
 
 ## signing in
 
-`fetchloom auth login hf` shows the steps to a key: make a free account if you have none, open the page where you make a key, and what to pick there, and for a gated dataset or a competition, accept its terms on its own page with the same account. paste the key; it stays hidden, then only its first and last four characters and its length show, so you can tell it arrived. fetchloom asks the source whose key it is, then asks before saving it. stderr excerpt from a loopback check with a synthetic key and the home path shortened:
+`fetchloom auth login hf` shows the steps to a key: make a free account if you have none, open the page where you make a key, and what to pick there, and for a gated dataset or a competition, accept its terms on its own page with the same account. paste the key; it stays hidden, then only its first and last four characters and its length show, so you can tell it arrived. fetchloom asks the source whose key it is, then asks before saving it. a file below your home folder reads as `~/…`, here and in `fetchloom auth`. stderr excerpt from a loopback check with a synthetic key:
 
 ```text
     Sign in hugging face
@@ -32,8 +32,8 @@ fetchloom auth logout [options] <account>
          4. a gated dataset also needs its terms accepted on its own page, with the same account
         key hf_A...x9Qz · 37 characters
     Checked the key works for ada
-save it to /home/ada/.cache/huggingface/token? [Y/n] yes
-  Signed in to hf as ada · saved to /home/ada/.cache/huggingface/token
+save it to ~/.cache/huggingface/token? [Y/n] yes
+  Signed in to hf as ada · saved to ~/.cache/huggingface/token
   hint: the hf command and the hugging face python libraries use this key too
 ```
 
@@ -71,7 +71,7 @@ sign in to hugging face now? [y/N] n
   Cancelled signing in to hugging face
 ```
 
-a command that is refused again once you signed in ends with that refusal as an error. `-q` prints the error above the question instead of the `Refused` line.
+a command that is refused again once you signed in ends with that refusal as an error, and so does any refusal while a key for the source is on this machine: signing in again is no remedy, so its help says the key was refused or has no access, and that `fetchloom auth` shows where the key comes from and whose it is; only terms to accept are still offered. a server that asks for a login over plain http gets no offer at all, since fetchloom sends a key only over https. `-q` prints the error above the question instead of the `Refused` line.
 
 `add` first asks the source, once, for the public datasets of the same owner, signed in or not. when one is a typo away, signing in could not help, so no sign-in is offered and the help gives your command with the name fixed; signed in, the error above it reads `hf:datasets/scikit-learn/irsi does not exist, or is not public`. a source that is busy, or whose rate limit is used up, gets no second try, so the error comes at once with no suggestion. `--json` and offline runs ask nothing more:
 
@@ -90,7 +90,7 @@ error: huggingface.co refused the key in HF_TOKEN for hf:datasets/bigcode/the-st
   help: the key may be old or wrong: set HF_TOKEN to a current key from https://huggingface.co/settings/tokens, or unset HF_TOKEN to use the key `fetchloom auth login hf` saves
 ```
 
-a key saved by signing in is named by its file, and the help says to sign in again. no sign-in is offered for a key from a variable, which would still win over the key a sign-in saves.
+a key saved by signing in is named by its file, below your home folder as `~/…`, and the help says that `fetchloom auth` shows where it comes from and whose it is. no sign-in is offered for a key from a variable, which would still win over the key a sign-in saves.
 
 ## status
 
@@ -101,7 +101,7 @@ fetchloom auth
 it lists each account with a key, where the key came from and, online, who the source says it belongs to. accounts without a key share one line:
 
 ```text
-  Signed in to hf as ada · /home/ada/.cache/huggingface/token
+  Signed in to hf as ada · ~/.cache/huggingface/token
   Signed in to none of kaggle, zenodo, figshare, osf, earthdata, physionet
 ```
 

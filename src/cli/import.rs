@@ -248,18 +248,14 @@ pub(super) fn walk(
                 let Some(file_name) = file_name.to_str() else {
                     return Err(refused(
                         shown,
-                        &format!("{folder}/{}", file_name.to_string_lossy()),
+                        &name::joined(&folder, &file_name.to_string_lossy()),
                         "it is not text every machine can read",
                     ));
                 };
                 if name::metadata(file_name).is_some() {
                     continue;
                 }
-                let relative = if folder.is_empty() {
-                    file_name.to_owned()
-                } else {
-                    format!("{folder}/{file_name}")
-                };
+                let relative = name::joined(&folder, file_name);
                 if name::made_by_system(file_name) {
                     walked.system.push(relative);
                     continue;

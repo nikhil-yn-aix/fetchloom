@@ -1638,13 +1638,13 @@ fn on_lines(mut error: Error, list_name: Option<&str>, lines: &[FromLine]) -> Er
             if error.help.as_deref() == Some(crate::net::MOVED_HELP) {
                 error.help = Some(moved_in(list_name).into());
             }
-            match ats.split_last() {
-                Some((last, [])) => error.detail(format!("the link on {last} failed")),
-                Some((last, rest)) => error.detail(format!(
-                    "the links on {} and {last} failed",
-                    rest.join(", ")
+            match ats.as_slice() {
+                [] => error,
+                [only] => error.detail(format!("the link on {only} failed")),
+                many => error.detail(format!(
+                    "the links on {} failed",
+                    units::listed(many, "and")
                 )),
-                None => error,
             }
         }
     }
@@ -2078,7 +2078,7 @@ fn close(work: &Loop<'_>, private: &[url::Origin]) {
         context.output.warn_with(
             &format!(
                 "a later run downloads from {}, {what}, only once allowed_origins lists {them}",
-                listed(&named)
+                units::listed(&named, "and")
             ),
             &allowed.remedy(last),
         );
@@ -2100,14 +2100,6 @@ fn close(work: &Loop<'_>, private: &[url::Origin]) {
     ));
 }
 
-/// `words` as a sentence lists them: `a`, `a and b`, or `a, b and c`.
-fn listed(words: &[String]) -> String {
-    match words.split_last() {
-        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
-        _ => words.concat(),
-    }
-}
-
 /// restores both project files after a failed add of the datasets `names`, including their
 /// original absence. a file the add never wrote needs nothing restored, so a failure to write it
 /// again is no failure. a file someone changed after the add wrote it stays as they left it, with
@@ -2119,11 +2111,9 @@ fn restore(
     mut failure: Error,
 ) -> Error {
     let entries = match names {
+        [] => "the new dataset entries".to_owned(),
         [name] => format!("the {name} dataset entry"),
-        [first @ .., last] if !first.is_empty() => {
-            format!("the {} and {last} dataset entries", first.join(", "))
-        }
-        _ => "the new dataset entries".to_owned(),
+        many => format!("the {} dataset entries", units::listed(many, "and")),
     };
     let mut complete = true;
     let mut restored = Vec::new();

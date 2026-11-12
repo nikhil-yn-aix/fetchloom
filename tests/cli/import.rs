@@ -534,6 +534,97 @@ fn an_import_the_cache_disk_cannot_hold_asks_first() -> Result {
     Ok(())
 }
 
+/// a file whose name is not text is refused by its path in the folder imported, at its top as
+/// below it.
+#[cfg(unix)]
+#[test]
+fn a_name_that_is_not_text_is_refused_by_its_path_in_the_folder() -> Result {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let sandbox = Sandbox::new()?;
+    let notes = sandbox.folder("notes")?;
+    fs::create_dir(notes.join("inner"))?;
+    let name = OsString::from_vec(b"notes-\xff.csv".to_vec());
+    // apfs and other filesystems refuse a name that is not UTF-8, so no such file reaches
+    // fetchloom there
+    match fs::write(notes.join(&name), b"1\n") {
+        Err(err) if err.raw_os_error() == Some(rustix::io::Errno::ILSEQ.raw_os_error()) => {
+            return Ok(());
+        }
+        made => made?,
+    }
+    fs::write(notes.join("inner").join(&name), b"1\n")?;
+    let refusal = |path: &str| {
+        format!(
+            "error: ../notes holds \"{path}\", which fetchloom refuses because it is not text every machine can read\n"
+        )
+    };
+    let top = sandbox.run(&["add", "../notes"])?;
+    assert_eq!(top.status.code(), Some(10));
+    assert!(
+        text(&top.stderr)?.starts_with(&refusal("notes-\u{fffd}.csv")),
+        "{}",
+        text(&top.stderr)?
+    );
+    fs::remove_file(notes.join(&name))?;
+    let below = sandbox.run(&["add", "../notes"])?;
+    assert_eq!(below.status.code(), Some(10));
+    assert!(
+        text(&below.stderr)?.starts_with(&refusal("inner/notes-\u{fffd}.csv")),
+        "{}",
+        text(&below.stderr)?
+    );
+    Ok(())
+}
+
+/// a large import's counts read with their thousands apart: a folder of more files than a run
+/// lists, its names windows cannot store, and its list in data.lock.d past the most.
+#[cfg(unix)]
+#[test]
+fn a_large_import_is_counted_with_its_thousands_apart() -> Result {
+    let sandbox = Sandbox::new()?;
+    let many = sandbox.folder("many")?;
+    for index in 0..1_001 {
+        fs::write(many.join(format!("what?{index}.csv")), b"x\n")?;
+    }
+    let most = |args: &[&str]| {
+        sandbox
+            .command(args)
+            .env("FETCHLOOM_MOST_FILES", "1000")
+            .output()
+    };
+    let over = most(&["add", "../many"])?;
+    assert!(
+        text(&over.stderr)?.starts_with(
+            "error: ../many lists more than 1,000 files, the most this run lists for one dataset\n"
+        ),
+        "{}",
+        text(&over.stderr)?
+    );
+    let added = sandbox
+        .command(&["add", "../many"])
+        .env("FETCHLOOM_TEST_INLINE", "2")
+        .output()?;
+    let stderr = text(&added.stderr)?;
+    assert_eq!(added.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(
+            "warning: many has 1,001 files whose names windows and fat disks cannot store: "
+        ),
+        "{stderr}"
+    );
+    let listed = most(&["status"])?;
+    assert!(
+        text(&listed.stderr)?.starts_with(
+            "error: data.lock lists 1,001 files in many, more than the 1,000 this run lists for one dataset\n"
+        ),
+        "{}",
+        text(&listed.stderr)?
+    );
+    Ok(())
+}
+
 /// two files whose names differ only in how their unicode is written, as a mac and a linux
 /// machine may write café, are refused as that, never as a file and a folder.
 #[cfg(not(target_os = "macos"))]

@@ -126,7 +126,7 @@ pub(super) fn run(context: &Context, args: &args::Export) -> Result<Report, Erro
         return Ok(report);
     }
     if let Err(error) = complete(&report, args.format) {
-        return Err(with_report(error, &report));
+        return Err(error.with_report(&report));
     }
     let (text, count) = render(&report, args.format);
     let Some(path) = &args.output else {
@@ -142,7 +142,7 @@ pub(super) fn run(context: &Context, args: &args::Export) -> Result<Report, Erro
     context.stop.finish();
     match publish(path, &text, args.force) {
         Ok(file) => report.file = Some(file),
-        Err(error) => return Err(with_report(error, &report)),
+        Err(error) => return Err(error.with_report(&report)),
     }
     let what = match args.format {
         Format::Sha256 => crate::units::count(count, "file", "files"),
@@ -166,9 +166,10 @@ fn tell_imported(output: &crate::output::Output, report: &Report, format: Format
         .iter()
         .map(|(name, _)| name.as_str())
         .collect();
-    let Some(datasets) = joined(&names) else {
+    if names.is_empty() {
         return;
-    };
+    }
+    let datasets = crate::units::listed(&names, "and");
     let (they_were, them) = if files == 1 {
         ("it was", "it")
     } else {
@@ -221,7 +222,8 @@ fn tell_left_out(output: &crate::output::Output, report: &Report) {
             .collect()
     };
     let recipes = named(Reason::Recipe);
-    if let Some(datasets) = joined(&recipes) {
+    if !recipes.is_empty() {
+        let datasets = crate::units::listed(&recipes, "and");
         let makes = if recipes.len() == 1 {
             "a recipe makes its"
         } else {
@@ -232,29 +234,12 @@ fn tell_left_out(output: &crate::output::Output, report: &Report) {
         ));
     }
     let unplaced = named(Reason::NotPlaced);
-    if let Some(datasets) = joined(&unplaced) {
+    if !unplaced.is_empty() {
+        let datasets = crate::units::listed(&unplaced, "and");
         let its = if unplaced.len() == 1 { "its" } else { "their" };
         output.warn(&format!(
             "the list leaves out {datasets}: place = false keeps {its} files out of the data folder"
         ));
-    }
-}
-
-/// `names` as a sentence lists them, as `a, b and c`, or none when there are none.
-fn joined(names: &[&str]) -> Option<String> {
-    let (last, rest) = names.split_last()?;
-    Some(if rest.is_empty() {
-        (*last).to_owned()
-    } else {
-        format!("{} and {last}", rest.join(", "))
-    })
-}
-
-/// `error` with what export found, so `--json` still lists it.
-fn with_report(error: Error, report: &Report) -> Error {
-    match serde_json::to_value(report) {
-        Ok(value) => error.with_result(value),
-        Err(_) => error,
     }
 }
 

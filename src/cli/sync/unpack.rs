@@ -335,27 +335,18 @@ impl Loop<'_> {
         const SHOWN: usize = 3;
         let members = |archive: &Archive<'_>| archive.recorded(&self.cache);
         let paths = plan::unportable(manifest, locked, &members);
-        let Some((last, _)) = paths.split_last() else {
+        if paths.is_empty() {
             return;
-        };
-        let listed = match paths.len() {
-            1 => last.clone(),
-            count if count <= SHOWN => {
-                format!("{} and {last}", paths[..count - 1].join(", "))
-            }
-            count => format!(
-                "{} and {} more",
-                paths[..SHOWN].join(", "),
-                units::grouped((count - SHOWN) as u64)
-            ),
-        };
+        }
+        let listed = units::some_of(&paths, SHOWN);
         let name = &locked.name;
         let said = match paths.len() {
             1 => {
                 format!("{name} has a file whose name windows and fat disks cannot store: {listed}")
             }
             count => format!(
-                "{name} has {count} files whose names windows and fat disks cannot store: {listed}"
+                "{name} has {} files whose names windows and fat disks cannot store: {listed}",
+                units::grouped(count as u64)
             ),
         };
         self.context.output.warn_with(

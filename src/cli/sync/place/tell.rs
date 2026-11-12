@@ -150,7 +150,7 @@ fn unreached_said(found: &plan::Unreached) -> (String, String) {
             .rsplit_once('/')
             .map_or(one.as_str(), |(_, name)| name)
             .to_owned(),
-        many => format!("{} archives", many.len()),
+        many => format!("{} archives", units::grouped(many.len() as u64)),
     };
     let first = found.paths.first().map_or("", String::as_str);
     let command = crate::cli::project::command(&format!("drop {}", crate::cli::shell_word(first)));
@@ -585,7 +585,7 @@ pub(super) fn left_behind(output: &Output, manifest: &Manifest, left: Option<&Le
                 format!(
                     "{} files it did not place: {}",
                     units::grouped(count as u64),
-                    some_of(others)
+                    units::some_of(others, 3)
                 ),
                 format!(
                     "move the {} files fetchloom did not place out of {folder} before you delete {folder}",
@@ -635,22 +635,6 @@ pub(super) fn left_behind(output: &Output, manifest: &Manifest, left: Option<&Le
     output.warn_with(&said, &help);
     for path in files {
         output.detail(path);
-    }
-}
-
-/// the first three of `paths`, and how many more there are: `a, b, c and 2 more`.
-fn some_of(paths: &[String]) -> String {
-    match paths {
-        [first @ .., last] if paths.len() <= 3 && !first.is_empty() => {
-            format!("{} and {last}", first.join(", "))
-        }
-        [a, b, c, rest @ ..] if !rest.is_empty() => {
-            format!(
-                "{a}, {b}, {c} and {} more",
-                units::grouped(rest.len() as u64)
-            )
-        }
-        _ => paths.join(""),
     }
 }
 
@@ -778,15 +762,9 @@ fn readers<'m>(manifest: &'m Manifest, dataset: &str) -> Vec<&'m str> {
 /// data.lock pins, so the edit reaches no result, and replacing it would undo the fix.
 fn not_read(manifest: &Manifest, path: &str, dataset: &str) -> (String, String) {
     let recipes = readers(manifest, dataset);
-    let (them, either, verb) = match recipes.split_last() {
-        Some((last, [])) => ((*last).to_owned(), (*last).to_owned(), "reads"),
-        Some((last, rest)) => (
-            format!("{} and {last}", rest.join(", ")),
-            format!("{} or {last}", rest.join(", ")),
-            "read",
-        ),
-        None => (String::new(), String::new(), "reads"),
-    };
+    let them = units::listed(&recipes, "and");
+    let either = units::listed(&recipes, "or");
+    let verb = if recipes.len() > 1 { "read" } else { "reads" };
     (
         format!(
             "{path} has changed, so it stays, but {them} {verb} the bytes data.lock pins for {dataset}, not this edit"
@@ -899,6 +877,24 @@ fn entry_name(found: Entry) -> &'static str {
 mod tests {
     use super::*;
     use crate::output::{Level, Style};
+
+    /// an exclude that names files inside more archives than a thousand counts them with their
+    /// thousands apart.
+    #[test]
+    fn files_inside_many_archives_are_counted_with_their_thousands_apart() {
+        let found = plan::Unreached {
+            dataset: "set".to_owned(),
+            pattern: "*.csv".to_owned(),
+            archives: (0..1_200)
+                .map(|index| format!("data/set/{index}.zip"))
+                .collect(),
+            paths: vec!["data/set/0/a.csv".to_owned(), "data/set/1/a.csv".to_owned()],
+        };
+        assert_eq!(
+            unreached_said(&found).0,
+            "exclude \"*.csv\" in datasets.set names 2 files inside 1,200 archives, which exclude does not reach"
+        );
+    }
 
     /// a warning names a folder deleted whole once, with how many files it held, and a folder
     /// that held one file by that file.

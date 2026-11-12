@@ -235,15 +235,6 @@ fn selected(manifest: &Manifest, names: &[String]) -> Vec<String> {
     }
 }
 
-/// `words` as a person reads a list: `a`, `a and b`, `a, b and c`.
-fn listed(words: &[&str]) -> String {
-    match words.split_last() {
-        None => String::new(),
-        Some((last, [])) => (*last).to_owned(),
-        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
-    }
-}
-
 /// the build `--prepare` readied this machine for, as a person types it there: without the
 /// network, with the recipes named and `--check` and `--locked` as `args` gave them.
 fn prepared_for(args: &args::Build) -> String {
@@ -343,12 +334,11 @@ impl<'a> Building<'a> {
         if let Some(instead) = current {
             let changed = repinned(&before, &lock);
             if !changed.is_empty() {
-                let names: Vec<&str> = changed.iter().map(String::as_str).collect();
                 return Err(Error::new(
                     Kind::Outdated,
                     format!(
                         "data.lock is out of date: building would change what it pins of {}",
-                        listed(&names)
+                        units::listed(&changed, "and")
                     ),
                 )
                 .help(format!(
@@ -383,12 +373,15 @@ impl<'a> Building<'a> {
     /// data.lock pins for its key, which keeps what the build did so far for `--json`.
     async fn steps(&mut self) -> Result<(), Error> {
         for name in self.recipes.clone() {
-            let done = self.step(&name).await.map_err(|error| self.kept(error))?;
+            let done = self
+                .step(&name)
+                .await
+                .map_err(|error| error.with_report(&self.report))?;
             let kept = done.candidate.is_some();
             self.report.steps.push(done);
             if kept {
                 let error = differs(&self.manifest, &self.report.steps);
-                return Err(self.kept(error));
+                return Err(error.with_report(&self.report));
             }
         }
         Ok(())
@@ -402,7 +395,7 @@ impl<'a> Building<'a> {
             let done = self
                 .check_step(&name)
                 .await
-                .map_err(|error| self.kept(error))?;
+                .map_err(|error| error.with_report(&self.report))?;
             self.report.steps.push(done);
         }
         if self
@@ -412,7 +405,7 @@ impl<'a> Building<'a> {
             .any(|step| step.candidate.is_some())
         {
             let error = differs(&self.manifest, &self.report.steps);
-            return Err(self.kept(error));
+            return Err(error.with_report(&self.report));
         }
         let output = &self.context.output;
         if self.recipes.is_empty() {
@@ -618,17 +611,10 @@ impl<'a> Building<'a> {
     /// leaves data.lock and the data folder as they were, and one asked later lets it finish.
     fn last_look(&self) -> Result<(), Error> {
         if self.context.stop.is_asked() {
-            return Err(self.kept(stopped()));
+            return Err(stopped().with_report(&self.report));
         }
         self.context.stop.finish();
         Ok(())
-    }
-
-    fn kept(&self, error: Error) -> Error {
-        match serde_json::to_value(&self.report) {
-            Ok(value) => error.with_result(value),
-            Err(_) => error,
-        }
     }
 
     /// builds the recipe `name`: up to date when data.lock pins what building it now would make
@@ -1486,7 +1472,7 @@ fn differs(manifest: &Manifest, steps: &[Done]) -> Error {
             step.name,
             matched(compared)
         ),
-        _ => format!("{} differ from data.lock", listed(&names)),
+        _ => format!("{} differ from data.lock", units::listed(&names, "and")),
     };
     let mut error = Error::new(Kind::BuildDiffers, message);
     for (step, compared) in &differing {
@@ -1501,15 +1487,7 @@ fn differs(manifest: &Manifest, steps: &[Done]) -> Error {
         .into_iter()
         .flat_map(|(how, paths)| paths.iter().map(move |path| format!("{how} {path}")))
         .collect();
-        for line in lines.iter().take(LISTED) {
-            error = error.detail(line.clone());
-        }
-        if lines.len() > LISTED {
-            error = error.detail(format!(
-                "and {} more",
-                units::grouped((lines.len() - LISTED) as u64)
-            ));
-        }
+        error = error.details_up_to(&lines, LISTED);
     }
     for step in steps.iter().filter(|step| step.action == Did::Skipped) {
         error = error.detail(format!(
