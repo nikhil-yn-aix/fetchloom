@@ -11,6 +11,8 @@ every change measured with the current harness, one row each: what it gained whe
 | network | request slots released during retry and quota sleeps | mixed 2/2 case: glibc 0.619, musl 0.622; healthy/default controls within noise | kept | [sleeping requests](#network-slots-while-a-request-waits-2026-11-12) |
 | network | one recovery probe after an unknown-quota 429 | 429 counts stay at 13–14 per run, below the required 20% reduction | dropped, no request-count win | [quota probe](#probing-after-an-unknown-quota-2026-11-12) |
 | network | successful metadata reused within one run | 100 selections at 50 ms: glibc 0.166, musl 0.163; 100 requests to 5; +0.18 MiB on a one-dataset run, musl | kept | [metadata memo](#a-per-run-metadata-memo-2026-11-12) |
+| network | max's requests at once doubled from the default's while each doubling brought data in 25% faster | 100 links from a server that waits 50 ms: 1.709 [1.223, 2.386] against max's fixed 32 and 16; 1,000 links from a local server: peak memory 0.847 | dropped, far case slower | [max's requests at once](#maxs-requests-at-once-on-near-and-far-servers-2026-11-12) |
+| network | max's requests at once narrowed to the default's once the first round showed each connection fast | 50 ms server flat (glibc 0.997, musl 1.000); local server peak memory glibc 0.897 [0.879, 0.913], musl 0.951 [0.924, 0.975] | dropped, memory below the 10% bar | [max's requests at once](#maxs-requests-at-once-on-near-and-far-servers-2026-11-12) |
 | network | several connections per host for file bodies | far s2 0.288, poor s2 0.424; lan and home flat | kept | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | network | hosts interleaved in the download queue | two-host fixture 0.764 | kept | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | network | download jobs built at admission | peak memory 228 to 205 MB at 100,000 pins | kept | [lab](#ab-passes-on-the-linux-lab-2026-11) |
@@ -55,6 +57,14 @@ every change measured with the current harness, one row each: what it gained whe
 | project state | the state's map built in one pass | settled sync of 100,000 files 0.784, but peak memory 1.148 | dropped | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
 | project state | the same map built in merged chunks | 0.85, but on musl peak memory 1.05 to 1.06 | dropped | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
 | project state | project state written as a stream | no measured win | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
+| lock and names | a whole dataset a command hands over, and a draft, found through sets while drafting | `add -i` of 40,000 small links 1.013 [0.985, 1.017] | dropped, no win | [scans](#scans-inside-per-file-loops-2026-11-12) |
+| project state | an unplaced dataset's files told through a set of the unplaced | status with 40,000 datasets set to `place = false`: 4.42 to 1.38 s, 0.315 | kept | [scans](#scans-inside-per-file-loops-2026-11-12) |
+| project state | each blocker listed once through a set, not a search of those listed | status with 40,000 folders where files belong: 5.04 to 1.54 s, with the scans below already gone | kept | [scans](#scans-inside-per-file-loops-2026-11-12) |
+| placement | whether a folder in a file's way holds anything, from the folders the scan found something in | the same status: 7.26 to 1.54 s, with the other scans gone | kept | [scans](#scans-inside-per-file-loops-2026-11-12) |
+| placement | what removing a run's unneeded files frees, worked out once for every blocker | 40,000 folders holding a file where files belong: status 10.45 to 1.75 s, `sync --dry-run` 10.22 to 1.55 s | kept | [scans](#scans-inside-per-file-loops-2026-11-12) |
+| placement | a changed copy's name checked against a set of the target paths | `sync --verify --dry-run` of 10,000 files edited through other links beside 100,000: 0.403 | kept | [scans](#scans-inside-per-file-loops-2026-11-12) |
+| placement | the files `--force` set aside found through an index | `sync --force` through 40,000 files where folders belong: 0.445 | kept | [scans](#scans-inside-per-file-loops-2026-11-12) |
+| push | the files the data folder held other bytes of found through a set | a push taking 100,000 files, 10,000 of them edited: 0.699 | kept | [scans](#scans-inside-per-file-loops-2026-11-12) |
 | lock and names | indexed pin membership and unique rename signatures | status at 40,000 0.146/0.254; 1,000 renames 0.0044/0.0031, musl +7.1 MiB | kept | [rename indexes](#indexing-pin-membership-and-renames-2026-11-12) |
 | lock and names | indexed export selection | 40,000 names wall 0.0367/0.0275, but musl peak 137.6–144.4 to 184.2–184.4 MiB | dropped, memory | [export selection](#indexing-export-selection-2026-11-12) |
 | lock and names | fast lock reader for commented locks | list at 100,000 files 0.213 to 0.100 s; peak memory 334 to 78 MB | kept | [lab](#ab-passes-on-the-linux-lab-2026-11) |
@@ -73,6 +83,7 @@ every change measured with the current harness, one row each: what it gained whe
 | build | a step's exit wakes the build's watch | a 10,000-file recipe 0.889, but on musl peak memory 1.061 | dropped | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
 | process | transparent huge pages turned off | peak memory 0.33 to 0.73, but a no-op sync and placing slower. left on: 100,000 files 0.884 and the no-op 0.918, for peak memory 1.17 to 2.47 | dropped, huge pages stay on | [lab](#ab-passes-on-the-linux-lab-2026-11), [placement](#ab-passes-on-placement-and-startup-2026-11) |
 | process | mimalloc for libc's own allocations on musl | no-op sync 0.833 | kept | [placement](#ab-passes-on-placement-and-startup-2026-11) |
+| process | a mimalloc purge delay of 10 ms for lean on musl | lean with `MIMALLOC_PURGE_DELAY=10` set before start: peak memory 0.703 to 0.922, time 1.013 to 1.068 | not built: nothing sets it for lean alone without unsafe code | [purge delay](#a-shorter-purge-delay-for-lean-on-musl-2026-11-12) |
 | process | `panic = unwind` for a clean thread error | no faster anywhere; binary 14.5% larger | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | process | the runtime's threads joined, at most 25 ms, before exit | fixes a rare windows hang under `-vv`; wall within noise; a stopped run waits up to the bound | kept on windows, for correctness | [end of a run](#the-end-of-a-run-2026-11-12) |
 | process | linux and macos runs end without waiting for the runtime's threads; keys looked for at the first request that needs one, their index read once | settled sync of 3 files 0.929 to 0.981 glibc and musl, back within 1.02 of a8f9dad7; `path` beside 100,000 0.981 to 1.004, still 1.019 to 1.025 of a8f9dad7 on glibc | kept | [tiny commands](#tiny-commands-2026-11-12) |
@@ -348,6 +359,23 @@ all of them, b3b182a against the changes, median times:
 
 no peak memory interval started above 1.001. beside 100,000 files, `path` of 3 still reads all of the state's 24 MB of json to pass over its records: 25 ms on musl and 45 ms on glibc, nearly all of what is left. going further needs a state that keeps each dataset's records apart.
 
+## max's requests at once on near and far servers, 2026-11-12
+
+max runs 32 requests at once, 16 to one host. against a server that waits 50 ms before each answer that wins 3.6 times over the default level; against one nearby it only holds more downloads in memory at once: `add -i` of 1,000 links of 90 to 110 kB from a local server peaked at 31.2 MiB at max and 24.3 at the default level on glibc, 109.0 and 92.9 on musl. two ways to spend those connections only where they win were built and measured, each in one experiment build of 5fe2be57 where `FETCHLOOM_EXP_FIXED_MAX=1` restored the fixed 32 and 16 for the base arm, with the default level as a third arm. cases: `add -i` of 100 links of 4 KiB from a python server that sleeps 50 ms before each answer, and of the 1,000 links from a local python server, both on tmpfs; the servers ran on cores 0-11, the client under the measure lock on cores 12-23, interleaved seeded rounds after a warmup, with ratios against the fixed arm and 95% paired bootstrap intervals from `bench/ab.py`.
+
+| change | case | libc | n | time ratio [95%] | peak memory ratio [95%] |
+|---|---|---|---:|---|---|
+| start at 4 to one host and 8 in all, double while a round of finished requests brings data in 25% faster than the round before, go back a step when one does not | 50 ms server | glibc | 12 | 1.709 [1.223, 2.386], 637 ms to 1.157 s | 0.962 [0.943, 0.991] |
+| | local server | glibc | 15 | 0.933 [0.758, 1.065] | 0.847 [0.810, 0.876], 31.4 to 26.4 MiB |
+| start at 16 and 32, narrow to 4 and 8 once the first round of finished requests brings each connection 8 MB a second or more | 50 ms server | glibc | 12 | 0.997 [0.992, 1.007] | 1.007 [0.984, 1.032] |
+| | | musl | 10 | 1.000 [0.983, 1.005] | 0.972 [0.944, 1.000] |
+| | local server | glibc | 20 | 0.972 [0.911, 1.017] | 0.897 [0.879, 0.913], 31.2 to 28.1 MiB |
+| | | musl | 20 | 1.015 [0.997, 1.034] | 0.951 [0.924, 0.975], 109.0 to 102.1 MiB |
+
+the default level against fixed max, in the same rounds: the 50 ms server 3.565 [3.525, 3.575] on glibc and 3.545 [3.501, 3.565] on musl; the local server's peak memory 0.765 [0.749, 0.778] and 0.848 [0.835, 0.869].
+
+growing from the default's numbers loses max's win where it is the point: a debug log of one run showed the first doubling, measured on a round that still held requests begun before it, bringing data in only 1.34 times faster, and other runs went back a step there, which the wide interval shows. starting at max and narrowing keeps the far case, but the first round has already run 16 downloads at once, so the local case keeps about half of max's extra memory, 10% on glibc and 5% on musl, neither interval clearing a 10% bar for the code it adds. both were dropped; max stays a fixed 32 and 16, which [resources](../../user/resources.md#which-to-pick) already tells people to pick for far servers. a level that knew a server was near before its first round could do better; nothing read today says so.
+
 ## an indexed project state, 2026-11-12
 
 the state is now one json document whose records are cut into blocks of 64 KiB, each block's first path and byte range listed after them, and where the records end written in its first 48 bytes ([state reading](../architecture/project.md#state-reading)). a read within the named folders, as a ready `path` and a settled `sync <name>` make, reads those 48 bytes, what follows the records and the blocks that can hold paths in the folders: 81,422 of 24,719,656 bytes for `path tiny` beside 100,000 records, in the `read_state` span of a trace, where the release before read all 24,700,438. whole reads parse the document as before. the version went to 2, so a version 1 state counts as empty.
@@ -486,6 +514,43 @@ a limit of 1,024 or more keeps groups of 256, so ordinary runs do what they did:
 the walk that lists every file under the data folder for a survey looked at no stop, so a first ctrl-c during it waited for the whole listing, which on a network filesystem of a million files can take many seconds. it now looks at the run's stop before each folder it lists, and `Survey::read` ends with `interrupted`. `a_survey_ends_at_a_stop_asked_before_it` lists a data folder with a stop already asked: it failed while the walk ignored the stop, and again with the check taken out.
 
 an atomic load per folder costs nothing measurable: status of 100,000 files in 102 folders, in place on ext4 over nvme, efbf3adf against the clean release build of this batch, 0.996 [0.988, 1.003] on glibc (43 pairs) and 1.003 [0.997, 1.011] on musl (46 pairs), peak memory 79.1 to 79.6 MiB and 95.2 to 95.8 MiB. how long a stop takes on a large slow tree was not timed.
+
+## scans inside per-file loops, 2026-11-12
+
+a code review found seven loops that search a list once for each file or target. each is quadratic only when its trigger is large, so these ran each trigger at the checklist's scales, 40,000 datasets or 10,000 files among 100,000, with projects made for the purpose. every one of these runs took seconds, except `add -i`, whose whole datasets are searched once each, and that change was dropped.
+
+| trigger | command | before | after | ratio [95%] | pairs |
+|---|---|---:|---:|---|---:|
+| 40,000 datasets set to `place = false` after they were placed | `status` | 4.42 s | 1.38 s | 0.315 [0.308, 0.317] | 6 |
+| 40,000 folders where the datasets' files belong | `status` | 14.36 s | 1.54 s | 0.108 [0.107, 0.109] | 5 |
+| 40,000 such folders, each holding a file of someone's | `status` | 23.83 s | 1.75 s | 0.073 [0.072, 0.078] | 4 |
+| the same | `sync --dry-run` | 18.70 s | 1.55 s | 0.084 [0.079, 0.085] | 4 |
+| 10,000 of 100,000 hardlinked files edited through another link, their times kept | `sync --verify --dry-run` | 2.50 s | 1.02 s | 0.403 [0.372, 0.426] | 8 |
+| 100,000 files the cache lacks, 10,000 of them edited, so the data folder holds other bytes | `push` | 12.45 s | 8.67 s | 0.699 [0.691, 0.704] | 5 |
+| 40,000 files where the datasets' folders belong | `sync --force` | 12.13 s | 5.40 s | 0.445 [0.436, 0.461] | 4 |
+| 40,000 links of 64 to 256 B from a local server | `add -i` | 11.59 s | 11.56 s | 1.013 [0.985, 1.017] | 3 |
+
+the folders blocking a status were three searches at once, so one experiment build chose each old search at run time, `FETCHLOOM_EXP_SCAN4`, `5` and `8`: with only the listing of blockers searching, 5.04 s; with only the search of the listing for what a folder holds, 7.26 s; with only the search for what removing frees, 10.45 s on the folders that hold a file and 10.22 s for `sync --dry-run`. so each costs seconds of its own.
+
+glibc release builds of 50fef54d and of the change, the push and the forced sync on fresh copies each run, the others read only; projects on ext4 over nvme copied from the scale lab's datasets-40000 and files-100000, the edits made with python. rounds were interleaved after a warmup, under the measure lock on cores 12-23, few because each old run took seconds; the add's third round had a load burst. peak memory fell or held on every row but the dry run's, 140.8 to 143.7 MiB, the sets a run with 40,000 blockers builds. ordinary runs build none of them: status of 100,000 files on ext4 1.006 [0.993, 1.017] (30 pairs, under load), a sync placing 40,000 datasets 0.990 [0.963, 1.000], peak memory 0.980 and 0.989.
+
+each change keeps every decision, so the tests pin the decisions and fail when the code is broken on purpose: `a_folder_in_the_way_is_freed_only_when_removing_files_empties_it` with the check for what else a folder holds taken out; `a_changed_copy_skips_names_locked_files_take` with the set ignored; `a_file_set_aside_is_found_by_its_path` with late entries unindexed; `status_names_a_file_in_a_folders_way_once` with every blocker listed; the existing `whatever_stands_in_a_files_way_is_found_from_the_scan_alone` with every folder said to hold nothing; three status tests with the unplaced set inverted; and two of `copied`'s push tests with the refused set inverted.
+
+## a shorter purge delay for lean on musl, 2026-11-12
+
+the static musl build keeps memory mimalloc has freed for 1,000 ms before it hands it back, which is most of why it peaks above glibc. a half-hour spike asked whether lean could hand it back sooner without unsafe code, which the crate forbids.
+
+- a build-time default: mimalloc 3, which libmimalloc-sys 0.1.49 builds unless asked otherwise, writes the 1,000 ms into its table of options with no `#define` around it, so no compiler flag changes it.
+- the crate's features: `v2` builds mimalloc 2, whose delay is 10 ms, but for every level and as another allocator, and the perf audit measured 10 ms costing default 1 to 8% of its time.
+- a safe call: the mimalloc crate's `extended` feature adds `version` and `stats_json` only. setting an option takes `libmimalloc_sys::mi_option_set`, an unsafe foreign function, and `std::env::set_var` is unsafe in the 2024 edition.
+
+none of them sets a delay for lean alone, so nothing was built. the delay can only come from the environment the process starts with: a person's `MIMALLOC_PURGE_DELAY`, or fetchloom starting itself again with the variable through `CommandExt::exec`, which is safe but replaces the process on every lean run, a choice beyond a spike. what lean would gain, measured with the variable set before the start, a stock musl release build with the [tiny commands](#tiny-commands-2026-11-12) changes, interleaved rounds under the measure lock on cores 12-23, against lean as it is:
+
+| run | rounds | 10 ms: time, peak memory | 0 ms: time, peak memory |
+|---|---:|---|---|
+| sync of 40,000 one-file datasets into an empty folder | 15 | 1.068 [1.063, 1.076], 184.8 to 160.0 MiB, 0.867 | 1.125 [1.111, 1.136], 150.5 MiB, 0.815 |
+| `add -i` of 1,000 links of 90 to 110 kB | 20 | 1.013 [0.992, 1.058], 71.3 to 50.6 MiB, 0.703 | 1.106 [1.069, 1.147], 40.5 MiB, 0.568 |
+| status of 100,000 files on ext4 | 20 | 1.027 [1.009, 1.033], 86.1 to 79.3 MiB, 0.922 | 1.067 [1.055, 1.076], 78.2 MiB, 0.908 |
 
 ## pending archive reader budgets, 2026-11-12
 

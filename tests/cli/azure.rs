@@ -7,16 +7,20 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use crate::support::{Part, Result, Routes, Sandbox, reply, text};
+use hmac::{Hmac, KeyInit as _, Mac as _};
+use sha2::Sha256;
+
+use crate::support::{Part, Result, Routes, Sandbox, Server, reply, text};
 
 const A_CSV: &[u8] = b"site,value\nlab,1\n";
 const A_MD5: &str = "7IgFjUFwc9UPsxF0OL2kYw==";
 const B_CSV: &[u8] = b"site,value\nfield,2\n";
 const B_MD5: &str = "wDwK+pN4pPcTmE3sjbu0wQ==";
 /// a SAS as the azure portal gives one, its values escaped as they come.
-const SAS: &str = "sv=2022-11-02&sr=c&sp=rl&se=2099-01-01T00%3A00%3A00Z&sig=lab-signature%3D";
+pub(crate) const SAS: &str =
+    "sv=2022-11-02&sr=c&sp=rl&se=2099-01-01T00%3A00%3A00Z&sig=lab-signature%3D";
 /// what of [`SAS`] must never show: its signature, as it comes and unescaped.
-const SECRETS: [&str; 2] = ["lab-signature%3D", "lab-signature="];
+pub(crate) const SECRETS: [&str; 2] = ["lab-signature%3D", "lab-signature="];
 
 /// the listing fetchloom asks azure for, of `prefix` in `container` at `account`, and with
 /// the SAS when `sas` is given.
@@ -244,6 +248,210 @@ fn a_listed_private_container_is_read_with_its_sas_after_a_refusal() -> Result {
     kept_files(&clone, &mut surfaces)?;
     kept_files(&sandbox.folder("teammate-cache")?, &mut surfaces)?;
     assert_no_sas(&surfaces);
+    Ok(())
+}
+
+/// an account key as the azure portal gives one, the base64 of `KEY_BYTES`.
+pub(crate) const KEY: &str = "c2VjcmV0LWtleQ==";
+const KEY_BYTES: &[u8] = b"secret-key";
+
+/// base64 with the standard alphabet and padding.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::new();
+    for chunk in bytes.chunks(3) {
+        let joined = chunk.iter().enumerate().fold(0_u32, |joined, (at, byte)| {
+            joined | (u32::from(*byte) << (16 - 8 * at))
+        });
+        for at in 0..4 {
+            text.push(if at <= chunk.len() {
+                char::from(ALPHABET[((joined >> (18 - 6 * at)) & 63) as usize])
+            } else {
+                '='
+            });
+        }
+    }
+    text
+}
+
+/// checks a request head's shared key as azure does, for `resource`: the account, the path at
+/// azure and the query, decoded and sorted. the test server keeps heads in lowercase, so the date
+/// is read back as `x-ms-date` writes it, and the signature compared without its case.
+fn signed_for(head: &str, resource: &str) -> Result {
+    let header = |name: &str| {
+        head.lines()
+            .find_map(|line| line.strip_prefix(&format!("{name}: ")))
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    let date: Vec<String> = header("x-ms-date")
+        .split(' ')
+        .map(|word| match word {
+            "gmt" => "GMT".to_owned(),
+            word if word.starts_with(|c: char| c.is_ascii_alphabetic()) => {
+                word[..1].to_ascii_uppercase() + &word[1..]
+            }
+            word => word.to_owned(),
+        })
+        .collect();
+    let signed = format!(
+        "GET\n\n\n\n\n\n\n\n\n\n\n\nx-ms-date:{}\nx-ms-version:{}\n{resource}",
+        date.join(" "),
+        header("x-ms-version")
+    );
+    let mut mac = Hmac::<Sha256>::new_from_slice(KEY_BYTES).map_err(|_| "no key")?;
+    mac.update(signed.as_bytes());
+    let expected = format!("sharedkey lab:{}", base64(&mac.finalize().into_bytes()));
+    if header("authorization") != expected.to_ascii_lowercase() {
+        return Err(format!("the shared key does not match:\n{signed}\n{head}").into());
+    }
+    Ok(())
+}
+
+/// a private container the person lists, with a key of its account in the environment as the az
+/// cli reads it: the listing goes without a credential, is refused, and goes again signed with
+/// the key for its path at azure; the blob is signed from the start. the key itself is never
+/// sent, and never shows.
+#[test]
+fn a_listed_private_container_is_read_with_its_account_key() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(
+        "/",
+        vec![
+            unauthenticated(),
+            page("raw", &[("scans/a.csv", A_CSV.len(), A_MD5)], None),
+            bytes(A_CSV),
+        ],
+    )?;
+    let output = sandbox
+        .command(&["-vv", "add", "azure:lab/raw/scans/", "--as", "scans"])
+        .env("FETCHLOOM_TEST_BUCKETS", &server.url)
+        .env("FETCHLOOM_AZURE_CONTAINERS", "azure:lab/raw")
+        .env("AZURE_STORAGE_KEY", KEY)
+        .env("AZURE_STORAGE_ACCOUNT", "lab")
+        .output()?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let heads = server.requests();
+    assert_eq!(heads.len(), 3, "{heads:?}");
+    assert!(!heads[0].contains("authorization"), "{}", heads[0]);
+    signed_for(
+        &heads[1],
+        "/lab/raw\ncomp:list\nprefix:scans/\nrestype:container",
+    )?;
+    signed_for(&heads[2], "/lab/raw/scans/a.csv")?;
+    assert_eq!(fs::read(sandbox.work().join("data/scans/a.csv"))?, A_CSV);
+    let key = KEY.to_ascii_lowercase();
+    for said in heads.iter().chain([&stderr, &text(&output.stdout)?]) {
+        assert!(!said.contains(&key) && !said.contains(KEY), "{said}");
+    }
+    Ok(())
+}
+
+/// a listed private container is read with the az cli's login when the environment gives no
+/// SAS or key: `az account get-access-token` runs once, found in a folder PATH names, and its
+/// token goes with the listing once refused, and with the blob. the token never shows.
+#[cfg(unix)]
+#[test]
+fn a_listed_private_container_is_read_with_the_az_clis_login() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(
+        "/",
+        vec![
+            unauthenticated(),
+            page("raw", &[("scans/a.csv", A_CSV.len(), A_MD5)], None),
+            bytes(A_CSV),
+        ],
+    )?;
+    let bin = sandbox.folder("bin")?;
+    let asked = sandbox.folder("az")?.join("asked");
+    crate::buckets::program(
+        &bin.join("az"),
+        &format!(
+            "printf '%s\\n' \"$@\" >> '{}'\nprintf '{{\"accessToken\": \"printed-token\", \"expires_on\": 4102444800, \"tokenType\": \"Bearer\"}}'",
+            asked.display()
+        ),
+    )?;
+    let output = sandbox
+        .command(&["-vv", "add", "azure:lab/raw/scans/", "--as", "scans"])
+        .env("FETCHLOOM_TEST_BUCKETS", &server.url)
+        .env("FETCHLOOM_AZURE_CONTAINERS", "azure:lab/raw")
+        .env("PATH", &bin)
+        .output()?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(&asked)?,
+        "account\nget-access-token\n--resource\nhttps://storage.azure.com/\n--output\njson\n"
+    );
+    let heads = server.requests();
+    assert_eq!(heads.len(), 3, "{heads:?}");
+    assert!(!heads[0].contains("authorization"), "{}", heads[0]);
+    for head in &heads[1..] {
+        assert!(
+            head.contains("\r\nauthorization: bearer printed-token\r\n"),
+            "{head}"
+        );
+    }
+    assert_eq!(fs::read(sandbox.work().join("data/scans/a.csv"))?, A_CSV);
+    for said in [&stderr, &text(&output.stdout)?] {
+        assert!(!said.contains("printed-token"), "{said}");
+    }
+    Ok(())
+}
+
+/// a listed private container is read with this machine's managed identity once
+/// `AZURE_TOKEN_CREDENTIALS` asks for it: the token, from a stand-in for the instance metadata
+/// service asked with `metadata: true`, goes with the listing once refused, and with the blob.
+/// the token never shows.
+#[test]
+fn a_listed_private_container_is_read_with_the_machines_identity() -> Result {
+    let sandbox = Sandbox::new()?;
+    let identity = Routes::start(vec![(
+        "/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fstorage.azure.com%2F".to_owned(),
+        reply(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            br#"{"access_token":"identity-token","expires_in":"86399","resource":"https://storage.azure.com/","token_type":"Bearer"}"#,
+        ),
+    )])?;
+    let server = Server::start(
+        "/",
+        vec![
+            unauthenticated(),
+            page("raw", &[("scans/a.csv", A_CSV.len(), A_MD5)], None),
+            bytes(A_CSV),
+        ],
+    )?;
+    let output = sandbox
+        .command(&["-vv", "add", "azure:lab/raw/scans/", "--as", "scans"])
+        .env("FETCHLOOM_TEST_BUCKETS", &server.url)
+        .env(
+            "FETCHLOOM_TEST_AZURE_IDENTITY",
+            format!("{}/metadata/identity/oauth2/token", identity.url),
+        )
+        .env("FETCHLOOM_AZURE_CONTAINERS", "azure:lab/raw")
+        .env("AZURE_TOKEN_CREDENTIALS", "ManagedIdentityCredential")
+        .output()?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let asked = identity.requests();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("\r\nmetadata: true\r\n"), "{}", asked[0]);
+    let heads = server.requests();
+    assert_eq!(heads.len(), 3, "{heads:?}");
+    assert!(!heads[0].contains("authorization"), "{}", heads[0]);
+    for head in &heads[1..] {
+        assert!(
+            head.contains("\r\nauthorization: bearer identity-token\r\n"),
+            "{head}"
+        );
+    }
+    assert_eq!(fs::read(sandbox.work().join("data/scans/a.csv"))?, A_CSV);
+    for said in [&stderr, &text(&output.stdout)?] {
+        assert!(!said.contains("identity-token"), "{said}");
+    }
     Ok(())
 }
 

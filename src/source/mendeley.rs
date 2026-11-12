@@ -158,7 +158,12 @@ impl Dataset {
         let mut url = self.url(&["files"])?;
         let mut seen: u64 = 0;
         let mut ids = HashSet::new();
+        let mut pages = super::Pages::new();
         loop {
+            let held = usize::try_from(seen).unwrap_or(usize::MAX);
+            pages
+                .next(seen, held)
+                .map_err(|reason| self.invalid(&reason))?;
             url.set_query(Some(&format!(
                 "folder_id={folder}&version={version}&$start={seen}"
             )));
@@ -257,7 +262,7 @@ impl Dataset {
             Kind::SourceInvalid,
             format!("{self} sent an invalid listing: {reason}"),
         )
-        .help("check the dataset on data.mendeley.com and report the invalid listing to mendeley")
+        .help(crate::error::report_answer())
     }
 }
 

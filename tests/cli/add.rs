@@ -9,8 +9,8 @@ use crate::project::{partial_bytes, told_a_stop};
 #[cfg(unix)]
 use crate::support::wait_until;
 use crate::support::{
-    Part, Result, Routes, Running, Sandbox, Server, delete_folder, file, json, reply, sha256_hex,
-    text, warned, without_copy_warning,
+    Part, Result, Routes, Running, Sandbox, Server, delete_folder, file, json, ok, reply,
+    sha256_hex, text, warned, without_copy_warning,
 };
 
 #[test]
@@ -40,6 +40,34 @@ fn an_automatic_name_that_is_taken_gets_a_number() -> Result {
             "help": "choose a name with --as <name>"
         }])
     );
+    Ok(())
+}
+
+/// a raw link to a file git-lfs keeps answers with the small pointer git keeps in its place,
+/// which is refused before data.lock pins it, while a larger file that starts the same way is
+/// data like any other.
+#[test]
+fn a_git_lfs_pointer_is_refused_rather_than_pinned() -> Result {
+    let pointer = b"version https://git-lfs.github.com/spec/v1\noid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 12345\n";
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/model.bin", vec![file(pointer, "\"p1\"")])?;
+    let output = sandbox.run(&["--json", "add", &server.url])?;
+    assert_eq!(output.status.code(), Some(10), "{}", text(&output.stderr)?);
+    let error = json(&output)?["errors"][0].clone();
+    assert_eq!(error["kind"], "source.invalid", "{error}");
+    assert_eq!(
+        error["message"],
+        format!(
+            "{} sent a git-lfs pointer, not the file it stands for",
+            server.url
+        ),
+        "{error}"
+    );
+    assert!(!sandbox.work().join("data.lock").exists());
+    let mut notes = pointer.to_vec();
+    notes.resize(1024, b'\n');
+    let larger = Server::start("/notes.txt", vec![file(&notes, "\"n1\"")])?;
+    ok(&sandbox.run(&["add", &larger.url])?)?;
     Ok(())
 }
 
@@ -706,7 +734,7 @@ fn a_first_add_that_fails_leaves_the_folder_as_it_was() -> Result {
 }
 
 #[cfg(debug_assertions)]
-const SEARCHED: [(&str, &[u8]); 3] = [
+const SEARCHED: [(&str, &[u8]); 7] = [
     (
         "FETCHLOOM_TEST_HF_API",
         include_bytes!("../fixtures/sources/search/hf.json"),
@@ -718,6 +746,16 @@ const SEARCHED: [(&str, &[u8]); 3] = [
     (
         "FETCHLOOM_TEST_ZENODO_API",
         include_bytes!("../fixtures/sources/search/zenodo.json"),
+    ),
+    ("FETCHLOOM_TEST_ENA_API", br#"{"entries":[]}"#),
+    (
+        "FETCHLOOM_TEST_GEO_API",
+        br#"{"esearchresult":{"idlist":[]}}"#,
+    ),
+    ("FETCHLOOM_TEST_DANDI_API", br#"{"results":[]}"#),
+    (
+        "FETCHLOOM_TEST_OPENNEURO_API",
+        br#"{"data":{"advancedSearch":{"edges":[]}}}"#,
     ),
 ];
 
@@ -1486,7 +1524,7 @@ fn typo_sources(hidden: &str) -> Result<(Routes, Routes)> {
 /// a hugging face or kaggle id one typo from a public dataset of the same owner, which its source
 /// answers as it answers a private one, gets the command meant rather than a sign-in, from one
 /// request to the source's own list of the owner's datasets, and exits 10 as an id the source
-/// does not have. `--json` asks nothing more, so it still says to sign in.
+/// does not have. `--json` asks the same, and gives the guess as help but never as a fix.
 #[cfg(debug_assertions)]
 #[test]
 fn a_typo_in_an_id_gets_the_command_meant() -> Result {
@@ -1521,14 +1559,15 @@ fn a_typo_in_an_id_gets_the_command_meant() -> Result {
     assert_eq!(hub.requests().len(), 2);
     assert_eq!(kaggle.requests().len(), 2);
     let output = add(&["--json", "add", "hf:datasets/scikit-learn/irsi"])?;
-    assert_eq!(output.status.code(), Some(40), "{}", text(&output.stdout)?);
-    let help = json(&output)?["errors"][0]["help"].clone();
-    assert!(
-        help.as_str()
-            .is_some_and(|help| help.contains("sign in with `fetchloom auth login hf`")),
-        "{help}"
+    assert_eq!(output.status.code(), Some(10), "{}", text(&output.stdout)?);
+    let error = json(&output)?["errors"][0].clone();
+    assert_eq!(error["kind"], "reference.unresolved", "{error}");
+    assert_eq!(
+        error["help"], "did you mean `fetchloom --json add hf:datasets/scikit-learn/iris`?",
+        "{error}"
     );
-    assert_eq!(hub.requests().len(), 3, "--json asks nothing more");
+    assert!(error["fix"].is_null(), "{error}");
+    assert_eq!(hub.requests().len(), 4);
     Ok(())
 }
 

@@ -7,7 +7,7 @@ use url::Url;
 
 use super::Node;
 use crate::digest::{Md5, Sha256};
-use crate::error::Error;
+use crate::error::{Error, Kind};
 use crate::net::Api;
 use crate::source::{Access, Listing, Reference, Remote};
 
@@ -104,13 +104,14 @@ pub(super) async fn files(node: &Node, api: &impl Api, root: Url) -> Result<Vec<
         url: root,
         path: String::new(),
     });
-    let mut pages = HashSet::new();
+    let mut pages = crate::source::Pages::new();
     while let Some(folder) = walk.folders.pop_front() {
         let mut url = folder.url;
+        pages.begin();
         loop {
-            if !pages.insert(url.clone()) {
-                return Err(node.invalid("the files API repeated a page or folder"));
-            }
+            pages
+                .next(url.clone(), walk.seen.len())
+                .map_err(|reason| node.invalid(&reason))?;
             let response = api.get(&url).await?;
             let page: Page = crate::source::json(node, &response)?;
             if page.data.is_empty() && page.links.next.is_some() {
@@ -143,7 +144,11 @@ impl Walk {
             format!("{parent}/{}", entry.attributes.name)
         };
         if let Some(reason) = crate::name::escapes(&path) {
-            return Err(node.invalid(&format!("the path \"{}\" {reason}", path.escape_debug())));
+            return Err(crate::source::refused_name(
+                &node.to_string(),
+                &path,
+                reason,
+            ));
         }
         match entry.attributes.kind {
             EntryKind::File => self.files.push(entry.remote(node, path)?),
@@ -225,7 +230,14 @@ impl Entry {
 
     fn remote(self, node: &Node, path: String) -> Result<Remote, Error> {
         if self.attributes.provider != "osfstorage" {
-            return Err(node.invalid(&format!("\"{path}\" is not stored in OSF storage")));
+            return Err(Error::new(
+                Kind::SourceInvalid,
+                format!(
+                    "{node} keeps \"{}\" outside OSF storage, so it has no OSF version to pin",
+                    path.escape_debug()
+                ),
+            )
+            .help("ask the project's owner to move that file into OSF storage, then run the same command again"));
         }
         let url = self.download(node, self.version(node)?)?;
         let hashes = self

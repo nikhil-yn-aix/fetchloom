@@ -173,7 +173,11 @@ impl Dataset {
             .map_err(|_| self.invalid("the files URL is invalid"))?;
         let mut files = Vec::new();
         let (mut seen, mut total) = (0, 0);
+        let mut pages = super::Pages::new();
         for page in 1.. {
+            pages
+                .next(page, seen)
+                .map_err(|reason| self.invalid(&reason))?;
             url.set_query(Some(&format!("page={page}&per_page={PAGE}")));
             let response = api.get(&url).await?;
             let answer: Page<Files> = super::json(self, &response)?;
@@ -225,7 +229,7 @@ impl Dataset {
             Kind::SourceInvalid,
             format!("{self} sent an invalid listing: {reason}"),
         )
-        .help("check the dataset on datadryad.org and report the invalid listing to dryad")
+        .help(crate::error::report_answer())
     }
 }
 

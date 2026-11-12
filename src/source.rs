@@ -31,11 +31,12 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use tracing::Instrument as _;
 use url::Url;
 
 pub(crate) use bucket::{
-    AzureContainer, Bucket, GcsBucket, Keyed, Sas, Signing, VERSION as AZURE_VERSION,
+    AzureContainer, Bucket, GcsBucket, Keyed, Sas, Signer, Signing, VERSION as AZURE_VERSION,
     account_of as azure_account, is_account as is_azure_account,
     is_container as is_azure_container, unversioned, with_version,
 };
@@ -72,6 +73,81 @@ pub(crate) fn most_files() -> usize {
 /// saying how to need fewer.
 pub(crate) fn too_many(subject: impl fmt::Display, instead: &str) -> Error {
     too_many_of(subject, most_files(), instead)
+}
+
+/// the pages of one listing, which a source names one after another by a token, a link or a
+/// number. a page named again would loop, and more pages than a listing of the most files it may
+/// hold needs would never end, nor would pages that bring nothing new, so the pages of every
+/// source are refused for any of these in one wording, which the source's own error carries.
+pub(crate) struct Pages<K> {
+    asked: HashSet<K>,
+    most: usize,
+    /// the entries the listing held when the page before, in this chain of pages, was asked for.
+    held: Option<usize>,
+    /// the pages in a row of this chain that brought no entry.
+    idle: usize,
+}
+
+/// pages in a row that bring no entry before a listing counts as broken. cloud storage may
+/// pause a listing with empty pages, which must never fail it, so only a long run counts.
+const MOST_IDLE: usize = 100;
+
+impl<K: Eq + std::hash::Hash> Pages<K> {
+    /// the pages of a listing of at most [`most_files`] files.
+    pub(crate) fn new() -> Pages<K> {
+        Pages::most(most_files())
+    }
+
+    /// the pages of a listing of at most `most` files.
+    pub(crate) fn most(most: usize) -> Pages<K> {
+        Pages {
+            asked: HashSet::new(),
+            most,
+            held: None,
+            idle: 0,
+        }
+    }
+
+    /// the pages of a listing that follows each page's token, whose first page, which no token
+    /// names, is asked for before the guard hears of the next.
+    pub(crate) fn after_first() -> Pages<K> {
+        Pages {
+            held: Some(0),
+            ..Pages::new()
+        }
+    }
+
+    /// starts another chain of pages, as a walk does for each folder it lists: an empty folder
+    /// is one page with nothing in it and no next, which leaves no listing broken.
+    pub(crate) fn begin(&mut self) {
+        self.held = None;
+        self.idle = 0;
+    }
+
+    /// counts the page `key` names before it is asked for, the listing holding `entries` from
+    /// the pages before it, or says why it is not.
+    pub(crate) fn next(&mut self, key: K, entries: usize) -> Result<(), String> {
+        if let Some(held) = self.held {
+            self.idle = if entries > held { 0 } else { self.idle + 1 };
+        }
+        self.held = Some(entries);
+        // a loop is the plainer cause, so it is told first when pages also bring nothing new
+        if !self.asked.insert(key) {
+            return Err("it repeated an earlier page".to_owned());
+        }
+        if self.idle >= MOST_IDLE {
+            return Err(format!(
+                "it sent {MOST_IDLE} pages in a row that held nothing new"
+            ));
+        }
+        if self.asked.len() > self.most {
+            return Err(format!(
+                "it sent more than {} pages",
+                crate::units::grouped(self.most as u64)
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// [`too_many`] for a listing that allows `most` files.
@@ -741,6 +817,53 @@ fn raw_link(url: &Url) -> Option<Url> {
     Some(raw)
 }
 
+/// the error for a link that answered with a git-lfs pointer, the few lines a repository keeps
+/// in place of a file git-lfs stores apart, which say nothing of the data itself.
+pub(crate) fn lfs_pointer(url: &Url) -> Error {
+    let error = Error::new(
+        Kind::SourceInvalid,
+        format!(
+            "{} sent a git-lfs pointer, not the file it stands for",
+            net::Shown(url)
+        ),
+    );
+    match lfs_link(url) {
+        Some(link) => error.help(format!(
+            "git-lfs keeps that file apart from the repository: use {link} instead"
+        )),
+        None => error.help(
+            "git-lfs keeps that file apart from the repository: use the link its site gives to download the file itself",
+        ),
+    }
+}
+
+/// the link that serves the file git-lfs keeps for a raw link to a repository's file: github's
+/// media host, or gitlab's api asked for the file rather than its pointer. it leaves out the
+/// link's query, which may hold a token.
+fn lfs_link(url: &Url) -> Option<String> {
+    match url.host_str()? {
+        "raw.githubusercontent.com" => Some(format!(
+            "https://media.githubusercontent.com/media{}",
+            url.path()
+        )),
+        "gitlab.com" => {
+            let (project, rest) = url.path().trim_start_matches('/').split_once("/-/raw/")?;
+            let (reference, path) = rest.split_once('/')?;
+            let encoded = |text: &str| {
+                let decoded = percent_decode_str(text).decode_utf8_lossy();
+                utf8_percent_encode(&decoded, NON_ALPHANUMERIC).to_string()
+            };
+            Some(format!(
+                "https://gitlab.com/api/v4/projects/{}/repository/files/{}/raw?ref={}&lfs=true",
+                encoded(project),
+                encoded(path),
+                encoded(reference)
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// the source a host belongs to, for links to its pages that are not datasets. downloading such a
 /// page would only give its HTML.
 fn known_host(url: &Url) -> Option<&'static str> {
@@ -821,14 +944,7 @@ fn check(reference: &Reference, mut listing: Listing) -> Result<Listing, Error> 
     let mut seen = HashSet::with_capacity(count);
     for path in listing.paths() {
         if let Some(reason) = name::escapes(path) {
-            let path = path.escape_debug();
-            return Err(Error::new(
-                Kind::SourceInvalid,
-                format!(
-                    "{reference} lists a file at \"{path}\", which fetchloom refuses because {reason}"
-                ),
-            )
-            .help("ask the dataset's owner to rename that file, then run the same command again"));
+            return Err(refused_name(&reference, path, reason));
         }
         if !seen.insert(path) {
             return Err(Error::new(
@@ -839,6 +955,19 @@ fn check(reference: &Reference, mut listing: Listing) -> Result<Listing, Error> 
         }
     }
     Ok(listing)
+}
+
+/// the error for a file or folder `reference` lists at `path`, a name fetchloom refuses
+/// `because` of what it holds, which only the dataset's owner can change.
+pub(crate) fn refused_name(reference: &str, path: &str, because: &str) -> Error {
+    Error::new(
+        Kind::SourceInvalid,
+        format!(
+            "{reference} lists \"{}\", which fetchloom refuses because {because}",
+            path.escape_debug()
+        ),
+    )
+    .help("ask the dataset's owner to rename it, then run the same command again")
 }
 
 /// whether a top-level file only describes a dataset: a readme, a license or citation, or git's
@@ -1006,6 +1135,41 @@ mod tests {
         );
     }
 
+    /// a page named again would loop, and more pages than a listing needs, or pages that bring
+    /// nothing, would never end, so each is refused, in the words every source's error carries.
+    #[test]
+    fn pages_refuse_a_page_named_again_and_more_than_a_listing_needs() {
+        let mut pages = Pages::most(2);
+        assert_eq!(pages.next("a", 0), Ok(()));
+        assert_eq!(
+            pages.next("a", 1),
+            Err("it repeated an earlier page".to_owned())
+        );
+        assert_eq!(pages.next("b", 1), Ok(()));
+        assert_eq!(
+            pages.next("c", 2),
+            Err("it sent more than 2 pages".to_owned())
+        );
+        let mut idle = Pages::most(1_000);
+        for page in 0..100 {
+            assert_eq!(idle.next(page, 7), Ok(()), "{page}");
+        }
+        // a page that brings an entry starts the run again
+        for page in 100..200 {
+            assert_eq!(idle.next(page, 8), Ok(()), "{page}");
+        }
+        assert_eq!(
+            idle.next(200, 8),
+            Err("it sent 100 pages in a row that held nothing new".to_owned())
+        );
+        // each empty folder of a walk is a chain of its own
+        let mut walk = Pages::most(1_000);
+        for folder in 0..200 {
+            walk.begin();
+            assert_eq!(walk.next(folder, 0), Ok(()), "{folder}");
+        }
+    }
+
     /// a commit, a dataset's version and a snapshot fix their bytes. a branch, a dataset without
     /// its version and a link do not.
     #[test]
@@ -1025,6 +1189,31 @@ mod tests {
             ("geo:GSE1000", false),
         ] {
             assert_eq!(parse(text).reference.fixes_bytes(), fixed, "{text}");
+        }
+    }
+
+    /// a git-lfs pointer's help names the link that serves the file itself, where the repository's
+    /// site has one, and never repeats the link's query.
+    #[test]
+    fn a_git_lfs_pointer_is_answered_with_the_link_of_its_file() {
+        for (link, help) in [
+            (
+                "https://raw.githubusercontent.com/lab/scans/main/data/model.bin?token=abc",
+                "git-lfs keeps that file apart from the repository: use https://media.githubusercontent.com/media/lab/scans/main/data/model.bin instead",
+            ),
+            (
+                "https://gitlab.com/lab/vision/scans/-/raw/v1.0/data/model%20one.bin",
+                "git-lfs keeps that file apart from the repository: use https://gitlab.com/api/v4/projects/lab%2Fvision%2Fscans/repository/files/data%2Fmodel%20one%2Ebin/raw?ref=v1%2E0&lfs=true instead",
+            ),
+            (
+                "https://example.org/model.bin",
+                "git-lfs keeps that file apart from the repository: use the link its site gives to download the file itself",
+            ),
+        ] {
+            let error = lfs_pointer(&Url::parse(link).unwrap());
+            assert_eq!(error.kind, Kind::SourceInvalid, "{link}");
+            assert_eq!(error.help.as_deref(), Some(help), "{link}");
+            assert!(!format!("{error:?}").contains("abc"), "{link}");
         }
     }
 

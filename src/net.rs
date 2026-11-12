@@ -30,6 +30,8 @@ pub(crate) use address::Allowed;
 pub(crate) use api::{Api, Response};
 #[cfg(test)]
 pub(crate) use azure::Given;
+#[cfg(debug_assertions)]
+pub(crate) use azure::test_identity_endpoint;
 pub(crate) use azure::{Azure, Sent};
 pub(crate) use download::{Divert, Event, Expect, Expired, Fetch, Fetched, Origin, Resumable};
 pub(crate) use failure::{MOST_RETRIES, MOVED_HELP, RETRIES, offline as offline_missing};
@@ -47,6 +49,9 @@ use crate::work::Work;
 /// how long a connection may take to open, unless `FETCHLOOM_TIMEOUT` asks for longer.
 const CONNECT: Duration = Duration::from_secs(45);
 const REDIRECTS: usize = 10;
+/// the most of a refusal's body read to learn why it refused: S3's error documents take a few
+/// hundred bytes.
+const LARGEST_REFUSAL: usize = 64 << 10;
 /// an error's text with the causes beneath it, which some errors, such as reqwest's builder
 /// error, leave out of their own.
 fn with_causes(err: &dyn std::error::Error) -> String {
@@ -236,9 +241,8 @@ pub(crate) struct Net {
     google: Google,
     /// which requests to azure containers carry a SAS.
     azure: Azure,
-    /// buckets that refused this run an old version of an object whose version as it is now
-    /// matched its pin: they likely refuse every old version, so their objects are asked for as
-    /// they are now first.
+    /// buckets that refused an old version this run, though the object as it is now matched its
+    /// pin: they likely refuse every old version, so their objects are asked for as they are now.
     refuse_versions: Mutex<std::collections::HashSet<crate::source::Bucket>>,
     /// in mirror-only mode, the web mirrors' addresses, each ending in `/`: a request goes only
     /// below one of them, and only as a mirror's request.
@@ -468,10 +472,8 @@ impl Net {
         self.typed.add(url);
     }
 
-    /// trusts origins a person gave on the command line or in the settings, such as a dataverse
-    /// install on a university network or a mirror on a lab server, each alone: another port or
-    /// scheme of its host gets no more trust than a host in data.toml, which a cloned project
-    /// could point at this machine's network.
+    /// trusts origins a person gave on the command line or in the settings, such as a lab server,
+    /// each alone: another port or scheme of its host is trusted no more than a host in data.toml.
     pub(crate) fn trust(&self, origins: impl IntoIterator<Item = url::Origin>) {
         self.typed.allow(origins);
     }
@@ -506,8 +508,7 @@ impl Net {
     }
 
     /// refuses `url` in mirror-only mode unless it is a `mirror`'s request below a mirror's
-    /// address: the same scheme, host and port, and a path inside the mirror's. a hop a redirect
-    /// gave names the origin that sent it, which may be a mirror on the same host.
+    /// address: the same origin and a path inside it. a refused redirect names its sender.
     fn may_ask(&self, url: &Url, mirror: bool, sent_by: Option<&Url>) -> Result<(), Failure> {
         let Some(bases) = &self.mirrors_only else {
             return Ok(());
@@ -586,17 +587,9 @@ impl Net {
         Ok(response)
     }
 
-    /// a GET to `url`, shaped by `shape`, with redirects followed one hop at a time, so that each
-    /// hop is checked the way its connection will be made before it is sent, and waits while its
-    /// host's rate limit is used up. a credential goes only to its own host, and never once a
-    /// redirect has left the first one, except a saved login, which answers its own host on any
-    /// hop as curl's does. a request for an S3 bucket that `s3_buckets` lists goes again once,
-    /// signed, when S3 refuses it without a key, and signed from the start once it did; keys that
-    /// a program could not give fail the request rather than let it go without them, and a
-    /// redirect never carries the signature on. a request for a cloud storage bucket that
-    /// `gcs_buckets` lists does the same with a google token, and goes once more with a new
-    /// token when cloud storage refuses one with a 401. in mirror-only mode every hop must be a
-    /// `mirror`'s request below a mirror's address, checked before any name is looked up.
+    /// a GET to `url`, shaped by `shape`, following redirects one checked hop at a time and
+    /// waiting out its host's rate limit. which credential, signature or token each hop carries is
+    /// told in docs/dev/architecture/network.md, under trust boundaries.
     async fn send_on(
         &self,
         lane: Lane,
@@ -621,6 +614,7 @@ impl Net {
         let mut name = None;
         let mut first_origin = true;
         let mut asked_signed = false;
+        let mut renewed = false;
         loop {
             self.may_ask(&hop, mirror, sent_by.as_ref())?;
             let (client, carrier) = self.checked_client(wire, lane, &hop).await?;
@@ -633,24 +627,13 @@ impl Net {
                 .await
                 .map_err(Failure::Final)?;
             let tokened = self.google_bearer(stored.as_ref(), redirects).await?;
-            let blobbed = self.azure_hop(container.as_ref(), redirects)?;
+            let blobbed = self.azure_hop(container.as_ref(), redirects).await?;
             let ticket = self
                 .pace_holding(&hop, holding.as_mut())
                 .await
                 .map_err(Failure::Final)?;
-            let request = match &signer {
-                Some(signer) => {
-                    tracing::debug!(host = host(&hop), "signing the request with an AWS key");
-                    signed(
-                        shape(client.get(hop.clone())),
-                        signer.headers(&hop, SystemTime::now()),
-                    )
-                    .map_err(Failure::Final)?
-                }
-                None => shape(self.request(client, &blobbed.url(&hop), first_origin))
-                    .headers(tokened.headers())
-                    .headers(blobbed.headers()),
-            };
+            let credentials = (signer.as_ref(), &tokened, &blobbed);
+            let request = self.hop_request(client, &hop, &shape, first_origin, credentials)?;
             // counted as it goes: one refused before is no request, and a redirect's hop is part
             // of the request it follows
             if redirects == 0 {
@@ -667,27 +650,25 @@ impl Net {
                 .await?;
             let limits = pace::limits(response.status(), response.headers(), SystemTime::now());
             pace::Paces::heard(ticket, limits, tokio::time::Instant::now().into_std());
+            if !renewed
+                && self
+                    .keys_expired(signer.as_ref(), &hop, &mut response)
+                    .await?
+            {
+                renewed = true;
+                continue;
+            }
             if let Some(located) = located
                 && signer.is_none()
                 && !asked_signed
-                && matches!(
-                    response.status(),
-                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-                )
-            {
-                let region = response
-                    .headers()
-                    .get("x-amz-bucket-region")
-                    .and_then(|value| value.to_str().ok());
-                if self
+                && self
                     .signing
-                    .refused(located, region)
+                    .refused_by(located, &response)
                     .map_err(Failure::Final)?
-                {
-                    tracing::debug!(url = %Shown(&hop), "S3 refused the request without a key, so it goes again signed");
-                    asked_signed = true;
-                    continue;
-                }
+            {
+                tracing::debug!(url = %Shown(&hop), "S3 refused the request without a key, so it goes again signed");
+                asked_signed = true;
+                continue;
             }
             if let Some(located) = located {
                 response
@@ -695,7 +676,7 @@ impl Net {
                     .insert(located.keyed(signer.as_ref()));
             }
             if self.google_again(&tokened, &mut response).await?
-                || self.azure_again(&blobbed, &mut response)?
+                || self.azure_again(&blobbed, &mut response).await?
             {
                 continue;
             }
@@ -782,9 +763,112 @@ impl Net {
         Ok(response)
     }
 
-    /// a GET with the user agent and, when `credentials` allows, the credential for this exact
-    /// host and port, over https only. a key for port 443 never goes to another port of its
-    /// host, as curl's CVE-2022-27776 let one.
+    /// the request for `hop`, as `shape` makes it: signed by `signer`, or else with its host's
+    /// stored credential while on the `first_origin`, a google token and an azure credential.
+    fn hop_request(
+        &self,
+        client: &reqwest::Client,
+        hop: &Url,
+        shape: &impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+        first_origin: bool,
+        (signer, tokened, blobbed): (
+            Option<&crate::source::Signer>,
+            &google::Tokened<'_>,
+            &azure::Blobbed<'_>,
+        ),
+    ) -> Result<reqwest::RequestBuilder, Failure> {
+        if let Some(signer) = signer {
+            tracing::debug!(host = host(hop), "signing the request with an AWS key");
+            return signed(
+                shape(client.get(hop.clone())),
+                signer.headers(hop, SystemTime::now()),
+            )
+            .map_err(Failure::Final);
+        }
+        let request = shape(self.request(client, &blobbed.url(hop), first_origin))
+            .headers(tokened.headers())
+            .headers(blobbed.headers());
+        blobbed
+            .signed(request, SystemTime::now())
+            .map_err(Failure::Final)
+    }
+
+    /// whether S3 refused `response` because the keys a program gave for `signer` expired, which
+    /// are then forgotten. the refusal's body is read to learn why, then put back to read again.
+    async fn keys_expired(
+        &self,
+        signer: Option<&crate::source::Signer>,
+        hop: &Url,
+        response: &mut reqwest::Response,
+    ) -> Result<bool, Failure> {
+        let Some(signer) = signer.filter(|signer| signer.renews()) else {
+            return Ok(false);
+        };
+        if !matches!(
+            response.status(),
+            StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN
+        ) {
+            return Ok(false);
+        }
+        let taken = std::mem::replace(response, http::Response::new(Vec::new()).into());
+        let body;
+        (*response, body) = self.read_back(taken, LARGEST_REFUSAL).await?;
+        if !crate::source::Signer::says_expired(response.status().as_u16(), &body) {
+            return Ok(false);
+        }
+        tracing::debug!(url = %Shown(hop), "S3 said the keys expired, so the request goes again with new ones");
+        signer.expired().await;
+        Ok(true)
+    }
+
+    /// the body of `response`, up to `most` bytes, and `response` made again around them with its
+    /// status, headers and extensions, so whoever reads it next reads the same answer, cut there.
+    async fn read_back(
+        &self,
+        mut response: reqwest::Response,
+        most: usize,
+    ) -> Result<(reqwest::Response, Vec<u8>), Failure> {
+        use reqwest::ResponseBuilderExt as _;
+        let url = response.url().clone();
+        let mut body = Vec::new();
+        while body.len() < most {
+            let chunk = tokio::select! {
+                chunk = tokio::time::timeout(self.idle, response.chunk()) => chunk,
+                () = self.stop.asked() => return Err(Failure::Final(failure::interrupted(&url))),
+            };
+            match chunk {
+                Err(_) => {
+                    return Err(failure::transient(format!(
+                        "{} sent nothing for {} s",
+                        host(&url),
+                        self.idle.as_secs()
+                    )));
+                }
+                Ok(Err(err)) => {
+                    return Err(failure::transient(format!(
+                        "the connection to {} broke: {err}",
+                        host(&url)
+                    )));
+                }
+                Ok(Ok(None)) => break,
+                Ok(Ok(Some(chunk))) => body.extend_from_slice(&chunk),
+            }
+        }
+        body.truncate(most);
+        let (mut parts, _) = http::Response::from(response).into_parts();
+        let marked = http::Response::builder().url(url).body(()).map_err(|err| {
+            Failure::Final(Error::new(
+                Kind::LocalIo,
+                format!("could not keep an answer to read again: {err}"),
+            ))
+        })?;
+        parts.extensions.extend(marked.into_parts().0.extensions);
+        let again = http::Response::from_parts(parts, body.clone());
+        Ok((reqwest::Response::from(again), body))
+    }
+
+    /// a GET with, when `credentials` allows, the credential for this exact host and port, over
+    /// https only, so a key for port 443 never reaches another port (curl's CVE-2022-27776).
     fn request(
         &self,
         client: &reqwest::Client,
@@ -1038,10 +1122,7 @@ mod tests {
         assert_eq!(sent, ["new"]);
     }
 
-    /// a sign-in cookie, as earthdata hands out, reaches the added streams of a split download
-    /// too.
-    /// an AWS key or session token holding a character no header can carry, such as a line break,
-    /// is refused before the request goes, rather than sent without the header it spoils.
+    /// before the request goes, rather than sent without the header it spoils.
     #[test]
     fn a_signature_no_request_header_can_carry_is_refused() {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -1065,6 +1146,7 @@ mod tests {
         );
     }
 
+    /// so a sign-in cookie, as earthdata hands out, reaches a split download's added streams too.
     #[test]
     fn both_clients_keep_cookies_in_one_jar() {
         use crate::net::scripted::{reply, serve};
@@ -1193,9 +1275,7 @@ mod tests {
             .with_mirrors_only(bases.iter().map(|base| Url::parse(base).unwrap()).collect())
     }
 
-    /// in mirror-only mode a request goes to a mirror's address alone, and only as a mirror's:
-    /// any other is refused before a name is looked up, so a host that does not exist is refused
-    /// rather than unknown.
+    /// so a host that does not exist is refused rather than unknown.
     #[test]
     fn mirror_only_refuses_other_hosts_before_any_lookup() {
         use crate::source::recorded::block_on;

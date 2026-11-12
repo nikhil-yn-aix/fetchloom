@@ -89,9 +89,15 @@ pub(crate) struct Response {
 impl Response {
     pub(crate) fn json<T: DeserializeOwned>(&self) -> Result<T, Error> {
         serde_json::from_slice(&self.body).map_err(|err| {
-            Error::new(Kind::SourceInvalid, format!("{} sent an answer fetchloom could not read: {err}", host(&self.url)))
-                .detail(format!("from {}", super::Shown(&self.url)))
-                .help("this usually means the service changed. please report it at https://github.com/nikhil-yn-aix/fetchloom/issues")
+            Error::new(
+                Kind::SourceInvalid,
+                format!(
+                    "{} sent an answer fetchloom could not read: {err}",
+                    host(&self.url)
+                ),
+            )
+            .detail(format!("from {}", super::Shown(&self.url)))
+            .help(crate::error::report_answer())
         })
     }
 
@@ -245,14 +251,15 @@ impl Net {
                         Error::new(Kind::NetworkStatus, reason)
                     }
                 })?;
-        let blobbed = self
-            .azure_hop(container.as_ref(), 0)
-            .map_err(|failure| match failure {
-                Failure::Final(error) => error,
-                Failure::Transient { reason, .. } | Failure::Limited { reason, .. } => {
-                    Error::new(Kind::NetworkStatus, reason)
-                }
-            })?;
+        let blobbed =
+            self.azure_hop(container.as_ref(), 0)
+                .await
+                .map_err(|failure| match failure {
+                    Failure::Final(error) => error,
+                    Failure::Transient { reason, .. } | Failure::Limited { reason, .. } => {
+                        Error::new(Kind::NetworkStatus, reason)
+                    }
+                })?;
         let request = match &signer {
             Some(signer) => super::signed(
                 client.get(url.clone()),
@@ -469,6 +476,10 @@ fn test_endpoint(url: &Url) -> Option<Url> {
         "huggingface.co" => "FETCHLOOM_TEST_HF_API",
         "api.kaggle.com" => "FETCHLOOM_TEST_KAGGLE_API",
         "zenodo.org" => "FETCHLOOM_TEST_ZENODO_API",
+        "www.ebi.ac.uk" => "FETCHLOOM_TEST_ENA_API",
+        "eutils.ncbi.nlm.nih.gov" => "FETCHLOOM_TEST_GEO_API",
+        "api.dandiarchive.org" => "FETCHLOOM_TEST_DANDI_API",
+        "openneuro.org" => "FETCHLOOM_TEST_OPENNEURO_API",
         _ => return None,
     };
     let mut local = local_test_server(variable)?;

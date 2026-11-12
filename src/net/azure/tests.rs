@@ -10,16 +10,20 @@ use crate::source::recorded::block_on;
 
 const SAS: &str = "sv=2022-11-02&sr=c&sp=rl&se=2099-01-01T00%3A00%3A00Z&sig=shared%3D";
 const OWN: &str = "sv=2022-11-02&sr=c&sp=rl&sig=own%3D";
+/// an account key, the base64 of `secret-key`.
+const KEY: &str = "c2VjcmV0LWtleQ==";
 
-/// one request a test server took: its request line, and whether it asked for azure's version.
+/// one request a test server took: its request line, whether it asked for azure's version, and
+/// its whole head, lowercase.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Asked {
     line: String,
     versioned: bool,
+    head: String,
 }
 
-/// a server on this machine that answers each request with what `answer` makes of its request
-/// line and of how many came before it, and keeps every request it took.
+/// a server on this machine that answers each request with what `answer` makes of its head,
+/// lowercase, and of how many came before it, and keeps every request it took.
 fn server(
     answer: impl Fn(&str, usize) -> Vec<u8> + Send + 'static,
 ) -> (Url, Arc<Mutex<Vec<Asked>>>) {
@@ -42,12 +46,13 @@ fn server(
             let count = {
                 let mut seen = seen.lock().unwrap();
                 seen.push(Asked {
-                    line: line.clone(),
+                    line,
                     versioned: head.contains("x-ms-version: 2020-10-02"),
+                    head: head.clone(),
                 });
                 seen.len() - 1
             };
-            let _ = stream.write_all(&answer(&line, count));
+            let _ = stream.write_all(&answer(&head, count));
         }
     });
     (url, asked)
@@ -56,10 +61,10 @@ fn server(
 /// azure's answers: 401 to a request without a signature, 200 to one with the signature
 /// `signature`, 403 to one with another.
 fn blob_host(signature: &'static str) -> (Url, Arc<Mutex<Vec<Asked>>>) {
-    server(move |line, _| {
-        if !line.contains("sig=") {
+    server(move |head, _| {
+        if !head.contains("sig=") {
             reply("401 Unauthorized", &[], b"")
-        } else if line.contains(signature) {
+        } else if head.contains(signature) {
             reply("200 OK", &[], b"blob")
         } else {
             reply("403 Forbidden", &[], b"")
@@ -68,12 +73,20 @@ fn blob_host(signature: &'static str) -> (Url, Arc<Mutex<Vec<Asked>>>) {
 }
 
 /// a network that sends a SAS for the `listed` containers, with the environment `set` gives.
-fn azure_net(listed: &[&str], set: &[(&'static str, &'static str)]) -> Net {
+fn azure_net(listed: &[&str], set: &[(&str, &str)]) -> Net {
+    azure_net_at(listed, set, None)
+}
+
+/// [`azure_net`], asking the instance metadata service at `identity` instead of this machine's.
+fn azure_net_at(listed: &[&str], set: &[(&str, &str)], identity: Option<Url>) -> Net {
     let listed = listed
         .iter()
         .map(|text| AzureContainer::parse(text).unwrap())
         .collect();
-    let set = set.to_vec();
+    let set: Vec<(String, String)> = set
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect();
     let azure = Azure::new(
         listed,
         Arc::new(move |name: &str| {
@@ -81,7 +94,8 @@ fn azure_net(listed: &[&str], set: &[(&'static str, &'static str)]) -> Net {
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| OsString::from(value))
         }),
-    );
+    )
+    .with_identity_endpoint(identity);
     Net::new(
         Options {
             offline: Offline::No,
@@ -333,11 +347,8 @@ fn a_sas_never_follows_a_redirect() {
     assert_eq!(asked.len(), 3);
     assert!(asked[1].line.contains("sig="), "{asked:?}");
     assert_eq!(
-        asked[2],
-        Asked {
-            line: "get /raw/a.csv http/1.1".to_owned(),
-            versioned: false,
-        }
+        (asked[2].line.as_str(), asked[2].versioned),
+        ("get /raw/a.csv http/1.1", false)
     );
 }
 
@@ -358,4 +369,255 @@ fn an_unreadable_sas_fails_without_repeating_it() {
     );
     assert!(!format!("{error:?}").contains("leaked-value"));
     assert_eq!(lines(&asked), ["get /raw/a.csv http/1.1"]);
+}
+
+/// a key of the account `AZURE_STORAGE_ACCOUNT` names signs a listed container's requests in that
+/// account once azure refused one without a credential: a `SharedKey` authorization of the
+/// account, with the time in `x-ms-date`. the key itself is never sent, and a container in
+/// another account gets no signature.
+#[test]
+fn an_account_key_signs_requests_to_its_own_account_alone() {
+    let (local, asked) = server(|head, _| {
+        if head.contains("authorization: sharedkey lab:") {
+            reply("200 OK", &[], b"blob")
+        } else {
+            reply("401 Unauthorized", &[], b"")
+        }
+    });
+    let net = azure_net(
+        &["azure:lab/raw", "azure:other/data"],
+        &[("AZURE_STORAGE_KEY", KEY), ("AZURE_STORAGE_ACCOUNT", "lab")],
+    );
+    let answer = through(&net, &local, "https://lab.blob.core.windows.net/raw/a.csv").unwrap();
+    assert_eq!(answer.status(), 200);
+    assert_eq!(
+        sent(&answer),
+        Some(&Sent::Key {
+            container: "azure:lab/raw".to_owned(),
+            account: "lab".to_owned(),
+        })
+    );
+    let elsewhere = through(
+        &net,
+        &local,
+        "https://other.blob.core.windows.net/data/a.csv",
+    )
+    .unwrap();
+    assert_eq!(elsewhere.status(), 401);
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert!(
+        !asked[0].head.contains("authorization"),
+        "{}",
+        asked[0].head
+    );
+    assert!(
+        asked[1].head.contains("\r\nx-ms-date: "),
+        "{}",
+        asked[1].head
+    );
+    assert!(
+        !asked[2].head.contains("authorization"),
+        "{}",
+        asked[2].head
+    );
+    let key = KEY.to_ascii_lowercase();
+    assert!(asked.iter().all(|asked| !asked.head.contains(&key)));
+}
+
+/// an az cli in `folder` that gives `printed-token-<n>` on its nth run, and the file that counts
+/// its runs, a line each.
+#[cfg(unix)]
+fn az(folder: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let runs = folder.join("runs");
+    let az = folder.join("az");
+    std::fs::write(
+        &az,
+        format!(
+            "#!/bin/sh\nprintf 'ran\\n' >> '{runs}'\nrun=$(wc -l < '{runs}')\nprintf '{{\"accessToken\": \"printed-token-%s\", \"expires_on\": 4102444800}}' $run\n",
+            runs = runs.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&az, std::fs::Permissions::from_mode(0o755)).unwrap();
+    runs
+}
+
+/// the az cli's login reads a listed container once it refused a request without credentials:
+/// its token goes in `authorization`, for the container's later requests too, from one run of
+/// the az cli, and never to a container nobody listed.
+#[cfg(unix)]
+#[test]
+fn the_az_clis_login_reads_a_listed_container_once_refused() {
+    let folder = tempfile::tempdir().unwrap();
+    let runs = az(folder.path());
+    let (local, asked) = server(|head, _| {
+        if head.contains("authorization: bearer printed-token-1\r\n") {
+            reply("200 OK", &[], b"blob")
+        } else {
+            reply("401 Unauthorized", &[], b"")
+        }
+    });
+    let net = azure_net(
+        &["azure:lab/raw"],
+        &[("PATH", folder.path().to_str().unwrap())],
+    );
+    for link in [
+        "https://lab.blob.core.windows.net/raw/a.csv",
+        "https://lab.blob.core.windows.net/raw/b.csv",
+    ] {
+        assert_eq!(through(&net, &local, link).unwrap().status(), 200, "{link}");
+    }
+    let unlisted = through(
+        &net,
+        &local,
+        "https://nobody.blob.core.windows.net/raw/a.csv",
+    );
+    assert_eq!(unlisted.unwrap().status(), 401);
+    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "ran\n");
+    let heads: Vec<bool> = asked
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|asked| asked.head.contains("authorization"))
+        .collect();
+    assert_eq!(heads, [false, true, true, false]);
+}
+
+/// a token azure turns away with 401, as an expired one, is asked of the az cli again, once,
+/// and the request goes again with the new one.
+#[cfg(unix)]
+#[test]
+fn a_token_azure_turns_away_is_asked_for_again_once() {
+    let folder = tempfile::tempdir().unwrap();
+    let runs = az(folder.path());
+    let (local, asked) = server(|head, _| {
+        if head.contains("authorization: bearer printed-token-2\r\n") {
+            reply("200 OK", &[], b"blob")
+        } else {
+            reply("401 Unauthorized", &[], b"")
+        }
+    });
+    let net = azure_net(
+        &["azure:lab/raw"],
+        &[("PATH", folder.path().to_str().unwrap())],
+    );
+    let answer = through(&net, &local, "https://lab.blob.core.windows.net/raw/a.csv").unwrap();
+    assert_eq!(answer.status(), 200);
+    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "ran\nran\n");
+    assert_eq!(asked.lock().unwrap().len(), 3);
+}
+
+/// the client id of a user-assigned identity, as azure writes one.
+const CLIENT_ID: &str = "0b4f5c1e-1a2b-4c3d-8e9f-000000000001";
+
+/// a stand-in for an instance metadata service, which gives `identity-token` to a request that
+/// says `metadata: true`, as azure's does, and 400 to any other.
+fn metadata_service() -> (Url, Arc<Mutex<Vec<Asked>>>) {
+    server(|head, _| {
+        if head.contains("\r\nmetadata: true\r\n") {
+            reply(
+                "200 OK",
+                &[("Content-Type", "application/json")],
+                br#"{"access_token":"identity-token","client_id":"0b4f5c1e-1a2b-4c3d-8e9f-000000000001","expires_in":"86399","expires_on":"4102444800","ext_expires_in":"86399","not_before":"1794524399","resource":"https://storage.azure.com/","token_type":"Bearer"}"#,
+            )
+        } else {
+            reply("400 Bad Request", &[], b"")
+        }
+    })
+}
+
+/// this machine's managed identity, which `AZURE_TOKEN_CREDENTIALS` asks for, reads a listed
+/// container once it refused a request without credentials: a token asked of the instance
+/// metadata service, with `metadata: true`, for azure storage and the identity `AZURE_CLIENT_ID`
+/// names, goes in `authorization`. the service's address stays refused to any other request.
+#[test]
+fn the_machines_managed_identity_reads_a_listed_container_once_refused() {
+    let (identity, identity_asked) = metadata_service();
+    let (local, asked) = server(|head, _| {
+        if head.contains("authorization: bearer identity-token\r\n") {
+            reply("200 OK", &[], b"blob")
+        } else {
+            reply("401 Unauthorized", &[], b"")
+        }
+    });
+    let net = azure_net_at(
+        &["azure:lab/raw"],
+        &[
+            ("AZURE_TOKEN_CREDENTIALS", "ManagedIdentityCredential"),
+            ("AZURE_CLIENT_ID", CLIENT_ID),
+        ],
+        Some(identity.join("metadata/identity/oauth2/token").unwrap()),
+    );
+    let answer = through(&net, &local, "https://lab.blob.core.windows.net/raw/a.csv").unwrap();
+    assert_eq!(answer.status(), 200);
+    assert_eq!(
+        sent(&answer),
+        Some(&Sent::Token {
+            container: "azure:lab/raw".to_owned(),
+            by: SignedIn::Managed,
+        })
+    );
+    assert_eq!(asked.lock().unwrap().len(), 2);
+    let identity_asked = identity_asked.lock().unwrap().clone();
+    assert_eq!(identity_asked.len(), 1);
+    assert_eq!(
+        identity_asked[0].line,
+        format!(
+            "get /metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3a%2f%2fstorage.azure.com%2f&client_id={CLIENT_ID} http/1.1"
+        )
+    );
+    let project = Url::parse("http://169.254.169.254/metadata/identity/oauth2/token").unwrap();
+    let refused = block_on(crate::net::Api::get(&net, &project)).unwrap_err();
+    assert_eq!(refused.kind, Kind::NetworkRefused);
+}
+
+/// a machine without the identity asked for says so in azure's words, and one where no metadata
+/// service answers, as off azure, says so at once rather than trying again.
+#[test]
+fn a_managed_identity_that_cannot_be_had_says_why() {
+    let (identity, _) = server(|_, _| {
+        reply(
+            "400 Bad Request",
+            &[("Content-Type", "application/json")],
+            br#"{"error":"invalid_request","error_description":"Identity not found"}"#,
+        )
+    });
+    let (local, asked) = blob_host("never");
+    let ask = |identity: Url| {
+        let net = azure_net_at(
+            &["azure:lab/raw"],
+            &[
+                ("AZURE_TOKEN_CREDENTIALS", "ManagedIdentityCredential"),
+                ("AZURE_CLIENT_ID", CLIENT_ID),
+            ],
+            Some(identity),
+        );
+        through(&net, &local, "https://lab.blob.core.windows.net/raw/a.csv").unwrap_err()
+    };
+    let missing = ask(identity.join("metadata/identity/oauth2/token").unwrap());
+    assert_eq!(missing.kind, Kind::AuthRequired);
+    assert_eq!(
+        missing.message,
+        format!(
+            "this machine has no managed identity with the client id {CLIENT_ID}, or azure refused it"
+        )
+    );
+    assert_eq!(
+        missing.details,
+        ["azure said invalid_request: Identity not found"]
+    );
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let nowhere = Url::parse(&format!("http://{}/token", closed.local_addr().unwrap())).unwrap();
+    drop(closed);
+    let unanswered = ask(nowhere);
+    assert!(
+        unanswered
+            .message
+            .starts_with("this machine's managed identity could not be asked"),
+        "{}",
+        unanswered.message
+    );
+    assert_eq!(lines(&asked).len(), 2);
 }

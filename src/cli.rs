@@ -202,6 +202,8 @@ impl Context {
             self.settings.azure_containers.value.clone(),
             Arc::new(crate::auth::env),
         );
+        #[cfg(debug_assertions)]
+        let azure = azure.with_identity_endpoint(net::test_identity_endpoint());
         let net = Net::new(options, self.work.clone(), self.stop.clone(), notify)
             .with_memory(self.settings.memory.value)
             .with_rate(self.rate.clone())
@@ -655,6 +657,7 @@ pub(crate) fn run() -> ExitCode {
             crate::cache::set_hash_batches(settings.hash_batches());
             crate::cache::set_hash_workers(context.threads.limit(settings.hash_workers()));
             crate::source::set_most_files(settings.most_files.value);
+            crate::project::lock::set_room(settings.machine.container_room());
             crate::archive::set_limits(settings.archive_limits());
             context.settings = settings;
         }
@@ -837,10 +840,33 @@ fn reminds(command: &args::Command) -> bool {
     }
 }
 
+/// whether `command` moves, hashes or places data, so `-v` starts it with what it spends.
+fn spends(command: &args::Command) -> bool {
+    matches!(
+        command,
+        args::Command::Add(_)
+            | args::Command::Remove(_)
+            | args::Command::Drop(_)
+            | args::Command::Sync(_)
+            | args::Command::Lock(_)
+            | args::Command::Build(_)
+            | args::Command::Status(_)
+            | args::Command::Path(_)
+            | args::Command::Push(_)
+            | args::Command::Get(_)
+            | args::Command::Cache(args::Cache {
+                action: Some(args::CacheAction::Verify),
+            })
+    )
+}
+
 fn dispatch(context: &Arc<Context>, command: args::Command, started: Instant) -> ExitCode {
     let name = Some(command.name());
     if command.locked() {
         context.output.leave_lock();
+    }
+    if spends(&command) {
+        settings::tell_spending(context);
     }
     match command {
         args::Command::Add(args) => {
