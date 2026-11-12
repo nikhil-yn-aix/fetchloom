@@ -76,9 +76,11 @@ every change measured with the current harness, one row each: what it gained whe
 | lock and names | a merge's data.toml edits made on one reading of each side | merge of 2,000 datasets 18.0 to 0.33 s, of 1,000 4.0 to 0.10 s; 1 and 10 flat | kept | [merge](#a-merge-of-many-datasets-2026-11-12) |
 | lock and names | a drop across datasets written in one edit, its planned files counted once | drop of a file from each of 2,000 datasets 8.8 to 0.07 s; 1 and 10 flat | kept | [drop](#a-drop-across-many-datasets-2026-11-12) |
 | lock and names | `list` builds only the view it shows | `--json list <name>` of 100,000 files 0.815, peak memory 0.746; `list` of them 0.899; 1 and 10 flat | kept | [list](#listing-only-what-is-shown-2026-11-12) |
+| cache | bounded name discovery and checked-open metadata during verification | 100,000 objects up to 22% faster, but retry at 1,000 objects 1.343 ext4 / 1.323 xfs | dropped, control time | [verification pipeline](#pipelining-cache-verification-2026-11-12) |
 | cache | the cache report's copies pass on parallel workers | 100,000 placed files 0.82 to 0.60 s, same peak memory | kept | [cache report](#the-cache-report-on-100000-placed-files-2026-11-11) |
 | cache | a file's details taken from its open's check, a new object's birth read once, a clone hashed through the file that wrote it | import of 10,000 files of 1 to 8 KiB on xfs: 4 of 41 syscalls a file fewer, cpu 0.982 [0.979, 0.986], time 1.021 [0.980, 1.036]; ext4, reflink placement and links flat | dropped, no win | [syscalls a new object costs](#the-syscalls-a-new-object-costs-2026-11-12) |
 | push | files written, flushed by the batch rule, then read back | first push of 10,000 small files 36.7 to 2.7 s | kept | [folder mirror](#pushing-into-a-folder-mirror-2026-11-11) |
+| push | staging shards only for large pushes, with compact-name retry | musl 100,000 files: time 0.732, peak RSS 1.042 [1.024, 1.050] | dropped, memory regression | [conditional shards](#conditional-mirror-staging-shards-2026-11-12) |
 | push | a push's unfinished files spread over 16 folders | 100,000 files 0.729, but 50 files 1.046 | dropped | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
 | build | memoized immutable recipe-input contents, three versions | 4,000-recipe status ratios 0.0140 glibc and 0.0092 musl, but no-reuse controls slowed about 1% | dropped, control time | [recipe inputs](#memoizing-recipe-input-contents-2026-11-12) |
 | build | a step's exit wakes the build's watch | a 10,000-file recipe 0.889, but on musl peak memory 1.061 | dropped | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
@@ -841,6 +843,38 @@ an unlocked strace check, outside timing, counted exactly 64 MiB read from each 
 
 raw commands, binary hashes, source patch, reports, per-file read counts and every paired run remain in the CPU sweep's `p1-*` records. these measurements cover warm/cold ext4 NVMe on linux, not rotational disks, network filesystems, native macos/windows or aarch64 throughput; those remain unmeasured rather than inferred from the CPU gain.
 
+## conditional mirror staging shards, 2026-11-12
+
+an earlier unconditional staging experiment saved time at 100,000 files but lost at 50. this experiment counted the mirror entries still needing a copy, not all the project's files. at the chosen threshold it prepared 16 checked subfolders below `tmp/`, selected one from each item's hash, and kept the existing flat temporary-name path below it. publication, read-back hashing, flushing and the worker limits stayed unchanged. stale cleanup also visited just the reserved shard folders, without following a listed link or touching unrelated folders.
+
+the threshold pilot used 32-byte distinct files already checked into one ext4 cache, a fresh mirror for each arm on ext4 or a mounted xfs image over nvme, and whole `push --offline` commands. one switched release binary per libc, based on 7ba9970135eb050dcb2db1edb63b7ba867f07b93, ran each arm once per seeded shuffled round. this table compares always-on sharding with the flat path to locate the crossover; there are six clean pairs unless noted. 500 entries was the first sampled size with a gain on both filesystems and libc builds, so the subsequent conditional candidate left pushes below 500 unchanged.
+
+| files | filesystem | glibc time ratio [95%] | musl time ratio [95%] |
+|---:|---|---|---|
+| 50 | ext4 | 1.001 [0.961, 1.042] | 1.049 [1.013, 1.057] |
+| 50 | xfs | 1.010 [0.963, 1.148] | 1.017 [0.957, 1.039] |
+| 500 | ext4 | 0.852 [0.824, 0.930] | 0.872 [0.829, 0.924] |
+| 500 | xfs | 0.831 [0.816, 0.839] | 0.836 [0.808, 0.845] |
+| 5,000 | ext4 | 0.737 [0.730, 0.752] | 0.748 [0.743, 0.759] |
+| 5,000 | xfs | 0.836 [0.802, 0.875] | 0.794 [0.764, 0.816] |
+| 50,000 | ext4 | 0.730 [0.725, 0.751] | 0.726 [0.723, 0.734] |
+| 50,000 | xfs | 0.781 [0.771, 0.806] | 0.789 [0.774, 0.806] |
+| 100,000 | ext4 | 0.731 [0.715, 0.739] | 0.720 [0.706, 0.730] |
+| 100,000 | xfs | 0.797 [0.792, 0.852]; 4 pairs | not measured before the rebase |
+
+before further qualification, the experiment was rebased onto c3438f1c to include the new CPU work. the old pilot was retained, not pooled with the new builds. each row below is a separate same-binary musl comparison with 12 clean pairs and a read-once switch; each candidate shards only at 500 pending entries or more.
+
+| rebased 100,000-file ext4 case | before s [range] | after s [range] | time ratio [95%] | peak RSS MiB, before to after | peak RSS ratio [95%] |
+|---|---|---|---|---|---|
+| conditional shards, full temporary paths | 6.548 [6.380, 7.578] | 4.702 [4.604, 4.885] | 0.717 [0.707, 0.731] | 164.65 to 181.11 | 1.090 [1.070, 1.123] |
+| conditional shards, compact temporary names | 6.464 [5.803, 8.476] | 4.689 [4.572, 5.741] | 0.732 [0.719, 0.774] | 163.43 to 171.13 | 1.042 [1.024, 1.050] |
+
+the first conditional candidate failed the large-push memory check. its path capacities alone explained less than 1 MiB of extra retained storage, not the observed RSS rise. one bounded alternative retained only a shard index and nonce for each unfinished file, rebuilding a full path when needed. its small-push path kept the existing full path and introduced no retained path allocation there. it reduced the memory cost, but did not remove it: peak RSS still rose by 4.2% [2.4%, 5.0%], about 7.7 MiB at the medians, with both sides already above the ordinary default memory budget. neither candidate is kept under the no-regression rule. the remaining conditional matrix and the compact candidate's glibc qualification were not run after that failure.
+
+peak RSS came from GNU time's child `wait4`, with the original harness value retained separately. the interleaved harness ran under the shared lock on cores 12–23; bounded groups used at most a 270 s timeout plus five seconds to kill a stalled group, never five minutes of ownership. load-burst pairs stayed in the raw records, excluded from these estimates. every completed push's JSON, file count, independent payload bytes, readonly files and absence of unfinished files were checked. exact commands, ranges, build hashes, raw pairs and all three source patches remain with the filesystem sweep outside the repository.
+
+two fixed-input tests failed first: the old path did not spread two pending files into distinct parents, and its sweep left a stale sharded part behind. deliberately disabling routing and shard traversal reproduced both failures. the restored mirror module passed 25 tests; the rebased CLI push module passed 20. the tests exercised read-back corruption and stop in both layouts, two interleaved pushes, unrelated and fresh leftovers, and a planted shard link. actual mixed flat/sharded CLI pushes of 5,000 files also produced one checked mirror. deliberately resolving a compact name through the wrong shard failed the live-file assertion. the prototypes and their added tests were removed; only this record is retained.
+
 ## evidence limits
 
 the sections from here on are non-reproducible historical observations, not benchmark results from the current harness. raw run records and complete reproduction commands were not retained alongside these tables. commits establish the implementation, not the measured ratios. missing machines, profiles, counts or statistics remain unknown; do not infer them or treat a reported percentage as a current guarantee.
@@ -1243,3 +1277,39 @@ native RSS and instructions ran separately on cores 0–11 at nice 10 without th
 | musl | plain sync, no selector | 40,000 | 2105.640 → 2105.638 | 32 | 0 |
 
 `selected_folders_keep_separator_boundaries_and_shared_paths` and the extended `a_survey_within_folders_lists_and_keeps_only_them` passed on the old algorithm first. they cover nested roots, shared/duplicate paths, `a` versus `a-` and `ab`, unicode, the data root, empty selection, links, missing folders and a file blocking a folder. `folder_order_matches_a_terminal_separator` independently checks the custom comparison against explicit suffixed strings. replacing it with ordinary string order made the new assertions fail; restoring it passed. the existing partial-state test still verifies that selected records, candidates and sync flags round-trip. after switch removal, the full survey characterization exercises the indexed path itself. the old paths and experiment switch are removed; raw fixtures, binaries, counters, paired runs and mutation logs remain with the sweep outside the repository.
+
+
+## pipelining cache verification, 2026-11-12
+
+dropped. a bounded name walk and checked-open metadata saved one metadata lookup per object and much of the eager scan's memory, but slower small and medium caches failed the keep rule. no pipeline, switch or changed progress behavior remains in the product.
+
+both arms ran `fetchloom --json --yes cache verify` in one release executable per libc, with `FETCHLOOM_EXP_CACHE_VERIFY_PIPE` read once. the baseline scanned names and metadata before hashing. the candidate discovered names while workers opened each object without following a link, reused the metadata checked on that handle, and hashed it. only hashing workers held object descriptors. the exact progress total was set once discovery and pending metadata checks finished; unreadable objects retained the old counts, errors and remaining progress share.
+
+the first version shared the walk and results under one mutex. 44 comparisons covered ext4 and xfs caches of 0, 1, 50, 1,000, 10,000 and 100,000 distinct 32-byte objects, two 16 MiB objects, an ext4 cache of 10,000 distinct 4 KiB objects, and one-thread controls. each comparison has 12 clean interleaved pairs, both libc builds from source `ca82974c` over `066a6416`. a flagged pair was retained and excluded as a whole. the mandated harness ran at nice 0 on cores 12–23 under the shared lock, in turns below five minutes. the intervals below use 20,000 paired log-ratio bootstrap resamples. RSS is GNU time's child `wait4` peak; the harness's parent-inherited peak is retained separately.
+
+| first version, 100,000 objects | old s | new s | ratio [95%] | median RSS MiB |
+|---|---:|---:|---|---|
+| ext4, glibc | 0.40381 | 0.34912 | 0.861 [0.843, 0.868] | 32.46 to 10.20 |
+| ext4, musl | 0.45951 | 0.36464 | 0.796 [0.786, 0.816] | 40.55 to 18.52 |
+| xfs, glibc | 0.38652 | 0.35614 | 0.932 [0.897, 0.939] | 41.79 to 10.06 |
+| xfs, musl | 0.46715 | 0.36129 | 0.775 [0.767, 0.778] | 48.55 to 18.52 |
+
+that gain did not generalize. at 1,000 objects the first version's ratios were 1.383/1.295 on ext4 and 1.421/1.271 on xfs, glibc/musl. a 50-object musl cache slowed about 8%. even the faster 100,000-object runs used more cpu: ext4 glibc cpu time was 1.586 [1.560, 1.620] of baseline. one-thread 100,000-object ratios of about 0.73–0.77 were not a reason to ship a default-path regression.
+
+one bounded retry prefetched at most 64 names on the caller, kept worker-local results, and shared only name discovery and enumeration errors. atomics reported the exact total after both enumeration and outstanding metadata completed. empty caches needed no hashing workers. this was built anew on `88f914e3` over `03b26b75`; no rounds from different versions were pooled. seven previously regressing glibc controls each received 12 clean pairs, with none excluded:
+
+| retry control | old s | new s | ratio [95%] |
+|---|---:|---:|---|
+| ext4-1000 | 0.01055 | 0.01416 | 1.344 [1.306, 1.376] |
+| xfs-1000 | 0.01026 | 0.01364 | 1.323 [1.296, 1.370] |
+| ext4-10000 | 0.04677 | 0.05463 | 1.167 [1.106, 1.201] |
+| xfs-10000 | 0.04416 | 0.04461 | 1.000 [0.978, 1.032] |
+| ext4-4k | 0.04862 | 0.04926 | 1.002 [0.986, 1.035] |
+| ext4-50 | 0.00549 | 0.00542 | 0.985 [0.967, 0.998] |
+| xfs-50 | 0.00539 | 0.00534 | 0.983 [0.971, 1.001] |
+
+`ext4-4k` holds 10,000 4 KiB objects; the other suffixes are 32-byte object counts. the retry still slowed 1,000-object caches by 32–34%, and ext4 at 10,000 objects by about 17%. it stopped there: no retry musl build or remaining large-cache qualification was run after this failure. a syscall-only retry comparison at 1,000 objects counted `statx` 2,039 to 1,039, reads unchanged at 2,055, and futex calls 29 to 1,650. those counters expose coordination work; their instrumented elapsed times are not performance evidence.
+
+functional CLI checks compared all errors, totals, changed marks and bytes for a damaged object, a link, a directory and an unreadable fan: eight comparisons in the first version and four glibc comparisons in the retry. the streaming regression failed against the eager scan. deliberately collecting the full name walk and disabling the one-shot total guard then failed both `verification_reads_before_finishing_the_name_walk` and `discovered_total_waits_for_metadata_and_is_reported_once`. after restoration, 91 upkeep, partial and link tests and all-target clippy passed.
+
+reproduction records stay under `/datadisk/fl-perf/io/impl2/`: immutable `bin/p8-*` builds, both source patches and base identities, `results/p8-ab/` and `p8-v2-ab/`, the corresponding analysis JSON, syscall counts, contract outputs and red/restored logs. `scripts/run_p8.py`, `ab_p8.py` and `analyze_p8.py` select `--experiment v1` or `v2`; the unchanged sweep harness's identity is recorded with each batch.
