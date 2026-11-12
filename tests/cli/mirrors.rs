@@ -154,6 +154,157 @@ fn the_settings_list_each_mirror_and_refuse_what_is_no_mirror() -> Result {
     Ok(())
 }
 
+/// `settings` shows the mirrors a run asks: those `--mirror` names first, then those of the
+/// setting, with where each part came from.
+#[test]
+fn settings_show_the_mirrors_a_run_asks_with_the_command_lines_first() -> Result {
+    let sandbox = Sandbox::new()?;
+    let output = sandbox
+        .command(&[
+            "--json",
+            "settings",
+            "--mirror",
+            "https://usb.lab.example/fetchloom",
+        ])
+        .env("FETCHLOOM_MIRRORS", "https://data.lab.example/fetchloom")
+        .output()?;
+    ok(&output)?;
+    let document = json(&output)?;
+    let mirrors = shown(&document, "mirrors");
+    assert_eq!(
+        mirrors["value"],
+        serde_json::json!([
+            "https://usb.lab.example/fetchloom",
+            "https://data.lab.example/fetchloom"
+        ])
+    );
+    assert_eq!(mirrors["origin"], "flag,environment");
+    Ok(())
+}
+
+/// a variable one typo from one fetchloom reads, as `FETCHLOOM_MIRROR` is from
+/// `FETCHLOOM_MIRRORS`, gets one warning from every command, naming the variable it is near and
+/// never its value, even when the command then fails, as `status` does with no project. another
+/// unknown name is left alone, since a wrapper or another version may read it.
+#[test]
+fn a_misspelled_variable_is_warned_about_once_by_every_command() -> Result {
+    let sandbox = Sandbox::new()?;
+    let run = |arguments: &[&str]| {
+        sandbox
+            .command(arguments)
+            .env("FETCHLOOM_MIRROR", "/mnt/lab-share")
+            .env("FETCHLOOM_ELSEWHERE", "1")
+            .output()
+    };
+    let output = run(&["--json", "settings"])?;
+    ok(&output)?;
+    assert_eq!(
+        shown(&json(&output)?, "mirrors")["value"],
+        serde_json::json!([])
+    );
+    for command in ["settings", "status"] {
+        assert_eq!(
+            json(&run(&["--json", command])?)?["warnings"],
+            serde_json::json!([
+                "FETCHLOOM_MIRROR is set, but fetchloom reads no such variable, so it changes nothing; did you mean FETCHLOOM_MIRRORS?"
+            ]),
+            "{command}"
+        );
+        let output = run(&[command])?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(
+            stderr
+                .matches("warning: FETCHLOOM_MIRROR is set, but fetchloom reads no such variable")
+                .count(),
+            1,
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("help: did you mean FETCHLOOM_MIRRORS?"),
+            "{stderr}"
+        );
+        for said in [&output.stdout, &output.stderr] {
+            assert!(!text(said)?.contains("lab-share"));
+            assert!(!text(said)?.contains("ELSEWHERE"));
+        }
+    }
+    Ok(())
+}
+
+/// an empty `FETCHLOOM_MIRRORS`, `FETCHLOOM_MIRRORS_ONLY` and `FETCHLOOM_PUSH_TO` clear what the
+/// settings file names, so a check meant to reach the sources never takes the file's mirror, and
+/// push never writes to the file's folder.
+#[test]
+fn empty_variables_clear_the_mirrors_and_push_folder_the_file_names() -> Result {
+    let sandbox = Sandbox::new()?;
+    let source = project(&sandbox)?;
+    let lab = sandbox.folder("lab")?;
+    mirror_of(&sandbox, &lab.join("mirror"))?;
+    let settings = lab.join("settings.toml");
+    fs::write(
+        &settings,
+        "mirrors = [\"mirror\"]\nmirrors_only = true\npush_to = \"pushed\"\n",
+    )?;
+    let asked = source.requests().len();
+    let (folder, cache) = cold(&sandbox, "cold")?;
+    let cleared = |arguments: &[&str]| {
+        sandbox
+            .command_in(&folder, arguments)
+            .env("FETCHLOOM_CACHE", &cache)
+            .env("FETCHLOOM_SETTINGS", &settings)
+            .env("FETCHLOOM_MIRRORS", "")
+            .env("FETCHLOOM_MIRRORS_ONLY", "")
+            .env("FETCHLOOM_PUSH_TO", "")
+            .output()
+    };
+    let output = cleared(&["--json", "sync", "--locked"])?;
+    ok(&output)?;
+    holds_the_project(&folder)?;
+    assert_eq!(json(&output)?["work"]["mirror_objects"], 0);
+    assert_eq!(source.requests().len(), asked + 2);
+    let output = cleared(&["--json", "push"])?;
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output.stderr)?);
+    assert_eq!(
+        json(&output)?["errors"][0]["message"],
+        "push needs a folder to copy the files into"
+    );
+    assert!(!lab.join("pushed").exists());
+    Ok(())
+}
+
+/// an empty `FETCHLOOM_ALLOWED_ORIGINS` clears the origins the settings file allows, so a sync is
+/// refused the project's private address before any request, as with no origin allowed.
+#[test]
+fn an_empty_allowed_origins_variable_clears_the_origins_the_file_allows() -> Result {
+    let sandbox = Sandbox::new()?;
+    let source = project(&sandbox)?;
+    let lab = sandbox.folder("lab")?;
+    let settings = lab.join("settings.toml");
+    fs::write(
+        &settings,
+        format!("allowed_origins = [\"{}\"]\n", source.url),
+    )?;
+    let asked = source.requests().len();
+    let (folder, cache) = cold(&sandbox, "cold")?;
+    let sync = || {
+        let mut command = sandbox.command_in(&folder, &["--json", "sync", "--locked"]);
+        command
+            .env("FETCHLOOM_CACHE", &cache)
+            .env("FETCHLOOM_SETTINGS", &settings);
+        command
+    };
+    let output = sync().env("FETCHLOOM_ALLOWED_ORIGINS", "").output()?;
+    assert_eq!(output.status.code(), Some(20), "{}", text(&output.stderr)?);
+    let document = json(&output)?;
+    assert_eq!(document["errors"][0]["kind"], "network.refused");
+    assert_eq!(document["work"]["requests"], 0);
+    assert_eq!(source.requests().len(), asked);
+    // the file alone allows the origin
+    ok(&sync().env_remove("FETCHLOOM_ALLOWED_ORIGINS").output()?)?;
+    holds_the_project(&folder)?;
+    Ok(())
+}
+
 #[test]
 fn a_cold_clone_syncs_from_a_folder_mirror_without_asking_the_source() -> Result {
     let sandbox = Sandbox::new()?;
@@ -540,6 +691,43 @@ fn mirror_only_mode_makes_no_request_to_a_source() -> Result {
         Vec::<String>::new(),
         "no site was asked"
     );
+    Ok(())
+}
+
+/// in mirror-only mode a link data.lock does not pin yet is refused before any request, as one
+/// whose SHA-256 is not known, which no mirror can be asked for, never as a file data.lock names.
+#[test]
+fn a_new_link_in_mirror_only_mode_is_not_called_a_pinned_file() -> Result {
+    let sandbox = Sandbox::new()?;
+    let source = project(&sandbox)?;
+    let root = sandbox.folder("mirror")?;
+    mirror_of(&sandbox, &root)?;
+    let asked = source.requests().len();
+    let link = format!("{}/files/iris.csv", source.url);
+    let output = sandbox
+        .command(&["--json", "add", &link, "--as", "iris2"])
+        .env("FETCHLOOM_MIRRORS", &root)
+        .env("FETCHLOOM_MIRRORS_ONLY", "1")
+        .output()?;
+    assert_eq!(output.status.code(), Some(20), "{}", text(&output.stderr)?);
+    let document = json(&output)?;
+    let error = &document["errors"][0];
+    assert_eq!(error["kind"], "network.refused");
+    assert_eq!(
+        error["message"],
+        "1 new file has no SHA-256 yet, so only its source can give it, and mirrors_only lets fetchloom ask its mirrors alone"
+    );
+    assert_eq!(
+        error["details"],
+        serde_json::json!(["iris2/iris.csv: new, so no mirror can be asked for it"])
+    );
+    assert_eq!(
+        error["help"],
+        "pin it on a machine that may ask its source, then push it to a mirror, or unset FETCHLOOM_MIRRORS_ONLY to ask sources too"
+    );
+    assert_eq!(document["work"]["requests"], 0);
+    assert_eq!(source.requests().len(), asked);
+    assert!(!fs::read_to_string(sandbox.work().join("data.toml"))?.contains("iris2"));
     Ok(())
 }
 

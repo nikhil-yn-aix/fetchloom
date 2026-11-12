@@ -10,8 +10,6 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
-use serde::Serialize;
-
 use crate::error::{Error, Kind};
 use crate::machine::Machine;
 use crate::mirror::Location;
@@ -64,10 +62,33 @@ const KEYS: [(&str, &str); 17] = [
 const LISTS: [&str; 3] = ["allowed_origins", "s3_buckets", "mirrors"];
 /// the keys that hold true or false.
 const BOOLEANS: [&str; 1] = ["mirrors_only"];
+/// the keys an empty variable clears rather than leaving to the settings file: who may be
+/// reached, which buckets keys sign for, where requests go and where push writes, so blanking one
+/// for a run cannot leave the file's choice in force.
+const CLEARED: [&str; 5] = [
+    "allowed_origins",
+    "s3_buckets",
+    "mirrors",
+    "mirrors_only",
+    "push_to",
+];
+/// the variables fetchloom reads besides those of the settings file's keys.
+const OTHERS: [&str; 11] = [
+    "FETCHLOOM_SETTINGS",
+    "FETCHLOOM_OFFLINE",
+    "FETCHLOOM_RATE",
+    "FETCHLOOM_THREADS",
+    "FETCHLOOM_SPLIT",
+    "FETCHLOOM_LOG",
+    "FETCHLOOM_TRACE",
+    "FETCHLOOM_BUILDING",
+    "FETCHLOOM_COLORS",
+    "FETCHLOOM_NO_HINTS",
+    "FETCHLOOM_KEYRING",
+];
 
 /// where a setting's value came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Origin {
     /// fetchloom's own default.
     Default,
@@ -77,6 +98,22 @@ pub(crate) enum Origin {
     Environment,
     /// the settings file.
     File,
+    /// an option on the command line, such as `--mirror`, which `fetchloom settings` shows
+    /// before what the settings give.
+    Flag,
+}
+
+impl Origin {
+    /// how `--json` names it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Origin::Default => "default",
+            Origin::Machine => "machine",
+            Origin::Environment => "environment",
+            Origin::File => "file",
+            Origin::Flag => "flag",
+        }
+    }
 }
 
 impl fmt::Display for Origin {
@@ -86,6 +123,7 @@ impl fmt::Display for Origin {
             Origin::Machine => "this machine",
             Origin::Environment => "environment",
             Origin::File => "settings file",
+            Origin::Flag => "command line",
         })
     }
 }
@@ -203,7 +241,8 @@ enum Value {
 }
 
 /// the settings file's values, refusing a key it does not take, so a mistyped key is told rather
-/// than quietly ignored.
+/// than quietly ignored. a message names where the file stops being TOML but never quotes it,
+/// since a value may hold a login.
 fn parse(path: &Path, text: &str) -> Result<Vec<(String, Value)>, Error> {
     let invalid = |message: String| {
         Error::new(Kind::Usage, message).help(format!(
@@ -212,8 +251,12 @@ fn parse(path: &Path, text: &str) -> Result<Vec<(String, Value)>, Error> {
         ))
     };
     let table: toml::Table = toml::from_str(text).map_err(|err| {
+        let at = err.span().map_or_else(String::new, |span| {
+            let (line, column) = line_and_column(text, span.start);
+            format!(" at line {line}, column {column}")
+        });
         invalid(format!(
-            "the settings file {} is not valid TOML: {}",
+            "the settings file {} is not valid TOML{at}: {}",
             path.display(),
             err.message()
         ))
@@ -222,10 +265,14 @@ fn parse(path: &Path, text: &str) -> Result<Vec<(String, Value)>, Error> {
         .into_iter()
         .map(|(key, value)| {
             if !KEYS.iter().any(|(known, _)| *known == key) {
-                return Err(invalid(format!(
+                let error = invalid(format!(
                     "the settings file {} has \"{key}\", which is not a setting",
                     path.display()
-                )));
+                ));
+                return Err(match crate::name::closest(&key, KEYS.map(|(key, _)| key)) {
+                    Some(meant) => error.help(format!("did you mean `{meant}`?")),
+                    None => error,
+                });
             }
             let value = match value {
                 toml::Value::String(text) => Value::Text(text),
@@ -431,13 +478,8 @@ impl Given<'_> {
     /// the items `key` lists, where they came from, and how to name it in a message: text
     /// separated by commas, or the items of a list in the settings file as they are.
     fn list(&self, key: &str) -> Option<(Vec<String>, Origin, String)> {
-        let variable = variable(key);
-        if let Some(value) = (self.var)(variable).filter(|value| !value.is_empty()) {
-            return Some((
-                split(&value.to_string_lossy()),
-                Origin::Environment,
-                variable.to_owned(),
-            ));
+        if let Some((value, named)) = self.environment(key) {
+            return Some((split(&value.to_string_lossy()), Origin::Environment, named));
         }
         let items = match self.file.get(key)? {
             Value::Text(text) => split(text),
@@ -453,9 +495,8 @@ impl Given<'_> {
     /// the text `key` holds as it is, never split at commas, since a folder's name may hold one,
     /// with where it came from and how to name it in a message.
     fn text(&self, key: &str) -> Option<(OsString, Origin, String)> {
-        let variable = variable(key);
-        if let Some(value) = (self.var)(variable).filter(|value| !value.is_empty()) {
-            return Some((value, Origin::Environment, variable.to_owned()));
+        if let Some((value, named)) = self.environment(key) {
+            return Some((value, Origin::Environment, named));
         }
         let Value::Text(text) = self.file.get(key)? else {
             return None;
@@ -467,9 +508,34 @@ impl Given<'_> {
         ))
     }
 
+    /// what the variable for `key` holds, and its name: a nonempty value, or an empty one for a
+    /// key an empty variable clears.
+    fn environment(&self, key: &str) -> Option<(OsString, String)> {
+        let variable = variable(key);
+        (self.var)(variable)
+            .filter(|value| !value.is_empty() || CLEARED.contains(&key))
+            .map(|value| (value, variable.to_owned()))
+    }
+
     fn file_path(&self) -> &Path {
         self.file.path.as_deref().unwrap_or(Path::new(FILE))
     }
+}
+
+/// the line and column, each from one, of byte `offset` in `text`.
+fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
+    let mut end = offset.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let before = &text[..end];
+    let line = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(0, |last| last.chars().count())
+        + 1;
+    (line, column)
 }
 
 /// text separated by commas, as a list's variable holds it, each item trimmed and empty ones
@@ -487,6 +553,56 @@ pub(crate) fn variable(key: &str) -> &'static str {
     KEYS.iter()
         .find(|(known, _)| *known == key)
         .map_or("FETCHLOOM_SETTINGS", |(_, variable)| variable)
+}
+
+/// every variable fetchloom reads.
+fn known() -> impl Iterator<Item = &'static str> {
+    KEYS.iter().map(|(_, variable)| *variable).chain(OTHERS)
+}
+
+/// the names among `names` that fetchloom does not read but that are one typo, a character
+/// added, dropped, changed or swapped with its neighbour, from a variable it does, each with that
+/// variable. any other name is left alone, since a wrapper or another version may read it.
+pub(crate) fn misnamed(names: impl IntoIterator<Item = OsString>) -> Vec<(String, &'static str)> {
+    names
+        .into_iter()
+        .filter_map(|name| name.into_string().ok())
+        .filter_map(|name| {
+            // windows finds a variable by its name in any case
+            let compared = if cfg!(windows) {
+                name.to_ascii_uppercase()
+            } else {
+                name.clone()
+            };
+            if known().any(|known| known == compared) {
+                return None;
+            }
+            let meant = known().find(|known| one_typo_apart(&compared, known))?;
+            Some((name, meant))
+        })
+        .collect()
+}
+
+/// whether `a` and `b` differ by one typo: a character added, dropped or changed, or two
+/// neighbours swapped.
+fn one_typo_apart(a: &str, b: &str) -> bool {
+    if a.chars().count().abs_diff(b.chars().count()) > 1 {
+        return false;
+    }
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let start = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[start..], &b[start..]);
+    let end = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    match (&a[..a.len() - end], &b[..b.len() - end]) {
+        ([_], [_] | []) | ([], [_]) => true,
+        ([first, second], [other, another]) => first == another && second == other,
+        _ => false,
+    }
 }
 
 /// how to undo a bad value: unset the variable, or remove the key from the file.
@@ -703,7 +819,10 @@ fn push_folder(given: &Given<'_>, key: &str) -> Result<Set<Option<PathBuf>>, Err
         });
     };
     if text.trim().is_empty() {
-        return Ok(Set::default(None));
+        return Ok(Set {
+            value: None,
+            origin,
+        });
     }
     let base = match origin {
         Origin::File => given.file_path().parent(),
@@ -731,12 +850,14 @@ fn push_folder(given: &Given<'_>, key: &str) -> Result<Set<Option<PathBuf>>, Err
     }
 }
 
-/// true or false, as `key` holds it: `true` or `1`, `false` or `0`, or `default`.
+/// true or false, as `key` holds it: `true` or `1`, `false` or `0`, or `default` when it is unset
+/// or empty.
 fn boolean(given: &Given<'_>, key: &str, default: bool) -> Result<Set<bool>, Error> {
     let Some((text, origin, named)) = given.get(key) else {
         return Ok(Set::default(default));
     };
     let value = match text.trim().to_ascii_lowercase().as_str() {
+        "" => default,
         "true" | "1" => true,
         "false" | "0" => false,
         _ => {
@@ -952,6 +1073,42 @@ mod tests {
             "jobs in the settings file /home/ada/.config/fetchloom/settings.toml is a boolean, not a whole number or text in quotes"
         );
         assert!(self::file("jobs = [").is_err());
+    }
+
+    /// a settings file that is not TOML names the line and column where reading stopped, and
+    /// never the text there, which may hold a login.
+    #[test]
+    fn a_settings_file_that_is_not_toml_names_where_reading_stopped() {
+        let error = file("jobs = 16\n[extra\n").unwrap_err();
+        assert_eq!(error.kind, Kind::Usage);
+        assert_eq!(
+            error.message,
+            "the settings file /home/ada/.config/fetchloom/settings.toml is not valid TOML at line 2, column 7: unclosed table, expected `]`"
+        );
+        let error =
+            file("jobs = 16\nmirrors = [\"https://ada:hunter2@lab.example/m\"\n").unwrap_err();
+        assert!(error.message.contains(" at line "), "{}", error.message);
+        assert!(!error.message.contains("hunter2"), "{}", error.message);
+    }
+
+    /// a key one typo away from a setting is told that setting; any other key gets the list of
+    /// settings.
+    #[test]
+    fn a_mistyped_key_is_told_the_setting_it_is_near() {
+        let typo = file("jbos = 16\n").unwrap_err();
+        assert_eq!(
+            typo.message,
+            "the settings file /home/ada/.config/fetchloom/settings.toml has \"jbos\", which is not a setting"
+        );
+        assert_eq!(typo.help.as_deref(), Some("did you mean `jobs`?"));
+        let unknown = file("colour = \"red\"\n").unwrap_err();
+        assert_eq!(unknown.kind, Kind::Usage);
+        assert_eq!(
+            unknown.help.as_deref(),
+            Some(
+                "the settings file takes cache, jobs, host_jobs, retries, timeout, ask_above, memory, most_files, archive_files, archive_size, archive_ratio, allowed_origins, s3_buckets, mirrors, mirrors_only, push_to, build_floor, each a number or text"
+            )
+        );
     }
 
     #[test]
@@ -1325,6 +1482,135 @@ mod tests {
         );
         let wrong = file("mirrors_only = [true]\n").unwrap_err();
         assert_eq!(wrong.kind, Kind::Usage);
+    }
+
+    /// an empty or blank variable for where requests go or where push writes clears what the
+    /// settings file names there, so a run meant to reach the sources cannot take the file's
+    /// mirror. other settings still fall back to the file.
+    #[test]
+    fn an_empty_variable_clears_the_files_mirrors_and_push_folder() {
+        let filed = file(
+            "mirrors = [\"/mnt/lab\"]\nmirrors_only = true\npush_to = \"/mnt/lab\"\njobs = 32\n",
+        )
+        .unwrap();
+        for empty in ["", " "] {
+            let set = Settings::read(
+                &env(&[
+                    ("FETCHLOOM_MIRRORS", empty),
+                    ("FETCHLOOM_MIRRORS_ONLY", empty),
+                    ("FETCHLOOM_PUSH_TO", empty),
+                    ("FETCHLOOM_JOBS", ""),
+                ]),
+                filed.clone(),
+                machine(None),
+            )
+            .unwrap();
+            assert_eq!(
+                set.mirrors,
+                Set {
+                    value: Vec::new(),
+                    origin: Origin::Environment
+                },
+                "{empty:?}"
+            );
+            assert_eq!(
+                set.mirrors_only,
+                Set {
+                    value: false,
+                    origin: Origin::Environment
+                },
+                "{empty:?}"
+            );
+            assert_eq!(
+                set.push_to,
+                Set {
+                    value: None,
+                    origin: Origin::Environment
+                },
+                "{empty:?}"
+            );
+            assert_eq!(
+                set.jobs,
+                Set {
+                    value: 32,
+                    origin: Origin::File
+                }
+            );
+        }
+    }
+
+    /// an empty or blank `FETCHLOOM_S3_BUCKETS` clears the buckets the settings file lists, so no
+    /// request is signed for them.
+    #[test]
+    fn an_empty_variable_clears_the_files_s3_buckets() {
+        let filed = file("s3_buckets = [\"s3://lab-raw\"]\n").unwrap();
+        for empty in ["", " "] {
+            let set = Settings::read(
+                &env(&[("FETCHLOOM_S3_BUCKETS", empty)]),
+                filed.clone(),
+                machine(None),
+            )
+            .unwrap();
+            assert_eq!(
+                set.s3_buckets,
+                Set {
+                    value: Vec::new(),
+                    origin: Origin::Environment
+                },
+                "{empty:?}"
+            );
+        }
+    }
+
+    /// a variable one typo from one fetchloom reads, a character added, dropped, changed or
+    /// swapped with its neighbour, is named with the one it is near; known names and names
+    /// further off are left alone.
+    #[test]
+    fn a_name_one_typo_from_a_variable_is_named_with_it() {
+        // put together, since the docs check takes each whole FETCHLOOM_ name in src for a setting
+        let prefixed = |rest: &str| format!("FETCHLOOM_{rest}");
+        let names = [
+            prefixed("OFLINE"),
+            prefixed("SPILT"),
+            prefixed("MIRROR"),
+            prefixed("JOBZ"),
+            "FETCHLOM_CACHE".to_owned(),
+            prefixed("OFFLINEE"),
+            "FETCHLOOM_JOBS".to_owned(),
+            "FETCHLOOM_MIRRORS".to_owned(),
+            "FETCHLOOM_TEST_TICKER".to_owned(),
+            prefixed("SOMETHING_ELSE"),
+            prefixed("JBSO"),
+            "PATH".to_owned(),
+        ];
+        assert_eq!(
+            misnamed(names.map(OsString::from)),
+            [
+                (prefixed("OFLINE"), "FETCHLOOM_OFFLINE"),
+                (prefixed("SPILT"), "FETCHLOOM_SPLIT"),
+                (prefixed("MIRROR"), "FETCHLOOM_MIRRORS"),
+                (prefixed("JOBZ"), "FETCHLOOM_JOBS"),
+                ("FETCHLOM_CACHE".to_owned(), "FETCHLOOM_CACHE"),
+                (prefixed("OFFLINEE"), "FETCHLOOM_OFFLINE"),
+            ]
+        );
+    }
+
+    /// every variable the environment page documents is one fetchloom reads, so setting it is
+    /// never taken for a typo.
+    #[test]
+    fn every_documented_variable_is_known() {
+        let page = include_str!("../docs/user/reference/environment.md");
+        let documented: Vec<&str> = page
+            .lines()
+            .filter_map(|line| line.strip_prefix("| `FETCHLOOM_"))
+            .filter_map(|rest| rest.split('`').next())
+            .collect();
+        assert!(documented.len() > 20, "{documented:?}");
+        for name in documented {
+            let name = format!("FETCHLOOM_{name}");
+            assert!(known().any(|known| known == name), "{name}");
+        }
     }
 
     #[test]

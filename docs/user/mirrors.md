@@ -16,7 +16,7 @@ mirrors = ["/mnt/lab/fetchloom", "https://data.lab.example/fetchloom"]
 fetchloom sync --mirror /media/usb/fetchloom
 ```
 
-text holding `://` is a web address and anything else a folder, so `C:\lab` is a folder. `--mirror` can be repeated; its mirrors come first, in the order given, then those of `FETCHLOOM_MIRRORS`, or of the settings file when the variable is unset. a relative folder in the settings file is taken from the file's folder, and one on the command line or in the variable from the working folder. [`fetchloom settings`](commands/settings.md) shows the mirrors a run would ask.
+text holding `://` is a web address and anything else a folder, so `C:\lab` is a folder. `--mirror` can be repeated; its mirrors come first, in the order given, then those of `FETCHLOOM_MIRRORS`, or of the settings file when the variable is unset. a relative folder in the settings file is taken from the file's folder, and one on the command line or in the variable from the working folder. [`fetchloom settings`](commands/settings.md) shows the mirrors a run would ask, those of `--mirror` first, and where each came from.
 
 ## a folder mirror
 
@@ -125,7 +125,7 @@ error: 1 file data.lock names is on no mirror, and mirrors_only lets fetchloom a
 | command | in mirror-only mode |
 |---|---|
 | `sync`, `path`, `lock` | work from the cache and the mirrors; a dataset data.lock does not pin yet is refused, since only its source can list it |
-| `add` of a link, `get`, `search` | refused before any request, naming `mirrors_only` |
+| `add` of a link, `get`, `search` | refused before any request, naming `mirrors_only`. a link data.lock does not pin yet has no SHA-256 to ask a mirror by, so only its source can give it, even when a mirror holds the same bytes |
 | `auth` | lists keys without checking them with their sites |
 
 `mirrors_only` needs a mirror: set alone it stops every command with kind `usage`. offline mode is stricter: no network at all, so it reads folder mirrors and no web mirror.

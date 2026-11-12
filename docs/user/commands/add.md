@@ -32,7 +32,7 @@ fetchloom add [options] -i <file>
 
 ## what happens
 
-1. find the nearest project manifest. without one, the current folder becomes a new project, and a `Started a project in <folder>` line says so at the end. in your home folder or at the root of a disk, where a project would take in every folder below it, `add` asks first; without a terminal it refuses unless `--yes` is given.
+1. find the nearest project manifest. without one, the current folder becomes a new project, and a `Started a project in <folder>` line says so at the end. an add that waited while another add started the project there adds to that project, without the line. in your home folder or at the root of a disk, where a project would take in every folder below it, `add` asks first; without a terminal it refuses unless `--yes` is given.
 2. resolve the reference, filter its listed files and choose a dataset name. a `Resolved` line on stderr names what the reference resolved to and counts the files kept, as `1 of 4 files` with their size, when a pasted file link, `--select` or `--exclude` keeps fewer files than the source lists. when the files that would unpack include at least 8 numbered `.tar` shards in one folder, a hint suggests `--no-extract` before anything downloads; [webdataset shards](../concepts.md#webdataset-shards) explains why.
 3. download every file the whole project lacks into the cache and learn each hash, with the project still as it was.
 4. write the entry in `data.toml`, pin selected files in `data.lock` and place the project's files from the cache. the entry goes before the dataset whose name follows its own, as `data.lock` keeps them in name order, so two people adding different datasets rarely change the same lines.
@@ -52,6 +52,12 @@ stderr for a single-file addition in a new project, matching a test snapshot. `[
 ```
 
 commit `data.toml` and `data.lock`, not `data/`. names follow the [manifest rules](../reference/data-toml.md). a zenodo file-page link selects that file unless you supply `--select`.
+
+a link you type may be on this machine or your network, such as a lab server: `add` reaches its origin, the scheme, host and port, for that run alone. a later run that downloads from it, here or in a clone, is refused with `network.refused`, exit 20, until the [`allowed_origins`](../reference/environment.md#settings-file) setting lists that origin, so the add ends with a hint that quotes the line to write. from a real run, on stderr, with the settings file's folder shortened to `~`:
+
+```text
+  hint: a later run downloads from http://127.0.0.1:19291, a private address, only once allowed_origins lists it: put `allowed_origins = ["http://127.0.0.1:19291"]` in ~/.config/fetchloom/settings.toml, or set `FETCHLOOM_ALLOWED_ORIGINS=http://127.0.0.1:19291` for one run
+```
 
 adding an existing reference with identical filters and extraction settings syncs it without another entry, and in a git repository adds the data folder to `.gitignore` if needed. a resolved reference from an old lock identifies that entry only while its manifest reference is unchanged; editing `ref` does not make the old source count as already added. different settings fail unless you supply an unused `--as` name. edit `data.toml` to change an existing entry.
 
@@ -107,7 +113,7 @@ https://example.org/iris.csv sha256:d144ff83495e88cf892b8415db97343ff575bf11e47b
 zenodo:3608990
 ```
 
-the whole list is checked before any request: a line of search words, a path on this machine, a line naming the same data as an earlier one, a link fetchloom cannot read, and a link carrying a secret data.toml and data.lock would keep, stop the add naming the line, the secret masked. the links resolve together, then each dataset gets a name as a single add would, the next number when one is taken, and every file downloads together. a line with a SHA-256 must keep one file, and the bytes must have that hash, or the add stops with `integrity.mismatch`, exit 30, naming the line. a link data.toml has already stays as it is. data.toml and data.lock are each written once, and any failure leaves both as they were. hosts a list names are not trusted as typed ones are, so a server on this machine or your network needs the [`allowed_origins` setting](../reference/environment.md). `--as`, `--select` and `--exclude` are usage errors with `-i`; `--no-extract` applies to every dataset.
+the whole list is checked before any request: a line of search words, a path on this machine, a line naming the same data as an earlier one, a link fetchloom cannot read, and a link carrying a secret data.toml and data.lock would keep, stop the add naming the line, the secret masked. the links resolve together, then each dataset gets a name as a single add would, the next number when one is taken, and every file downloads together. a line with a SHA-256 must keep one file, and the bytes must have that hash, or the add stops with `integrity.mismatch`, exit 30, naming the line. a link data.toml has already stays as it is. a link that fails later, while its file downloads, is named by its line too, in the error and in each of the JSON `failures`, and a link with nothing at it gets help to fix that line, since data.toml has no entry for it yet, as in `line 3 of links.txt: 127.0.0.1 has nothing at http://127.0.0.1:43121/files/missing.csv (404)`. data.toml and data.lock are each written once, and any failure leaves both as they were. hosts a list names are not trusted as typed ones are, so a server on this machine or your network needs the [`allowed_origins` setting](../reference/environment.md). `--as`, `--select` and `--exclude` are usage errors with `-i`; `--no-extract` applies to every dataset.
 
 ## stopping an add
 
