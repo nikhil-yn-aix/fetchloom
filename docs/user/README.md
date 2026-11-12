@@ -26,17 +26,20 @@ new to fetchloom? start with [getting started](getting-started.md).
 | [cache](commands/cache.md) | inspect, collect or verify cached bytes |
 | [settings](commands/settings.md) | see each setting and where it came from |
 | [auth](commands/auth.md) | sign in for private, restricted or gated data with one key |
-| [completions](commands/completions.md) | let your shell complete commands and options |
+| [completions](commands/completions.md) | let your shell complete commands, options and dataset names |
 | [sources](sources/README.md) | compare accepted references, pins, credentials and limits |
 | [URLs and DOIs](sources/urls-and-dois.md) | fetch a direct link or resolve a persistent handle |
 | [zenodo](sources/zenodo.md) | choose records or individual record files |
 | [figshare](sources/figshare.md) | pin article versions, including institutional articles |
 | [dataverse](sources/dataverse.md) | use public dataset or file versions |
+| [dryad](sources/dryad.md) | pin published dataset versions, downloaded with a dryad API key |
+| [mendeley data](sources/mendeley.md) | pin published dataset versions and their folders |
 | [OSF](sources/osf.md) | fetch osfstorage files and understand node changes |
 | [hugging face](sources/hugging-face.md) | pin repository commits and configure approved access |
 | [kaggle](sources/kaggle.md) | use dataset versions and competitions with existing kaggle credentials |
 | [google drive](sources/google-drive.md) | use shared files or folders and exclude google docs |
 | [dropbox](sources/dropbox.md) | download shared files or folder zips |
+| [github and gitlab releases](sources/releases.md) | pin the files of a release at its tag |
 | [cloud buckets](sources/buckets.md) | list and pin S3 and google cloud storage prefixes, private S3 buckets with your AWS keys and private cloud storage buckets with your google credentials |
 | [data.toml](reference/data-toml.md) | edit datasets, paths and selection patterns |
 | [data.lock](reference/data-lock.md) | inspect pins, spec hashes and archive tree hashes |
@@ -50,6 +53,7 @@ new to fetchloom? start with [getting started](getting-started.md).
 | [mirrors](mirrors.md) | restore pinned files from a lab disk, a usb drive or a company server instead of their sources |
 | [CI](ci.md) | keep data between CI jobs so it downloads once per lock change |
 | [clusters](hpc.md) | use a cluster's home and scratch disks, many jobs and offline nodes, or share one cache in a lab |
+| [resources](resources.md) | trade speed against memory with one word, lean, default or max, and see what a run uses |
 | [notebooks and containers](notebooks.md) | keep the cache in hosted notebooks, dev containers and kubernetes jobs, with read-only roots and small disks |
 | [AI agents](ai-agents.md) | let a coding agent find and fetch data safely |
 | [windows](windows.md) | choose drives, avoid synced-folder surprises and handle paths |

@@ -6,6 +6,7 @@
 
 mod file;
 mod folder;
+mod preview;
 mod remembered;
 
 use std::borrow::Cow;
@@ -30,6 +31,7 @@ use crate::digest::{Block, Sha256};
 use crate::error::{Error, FileFailure, Kind};
 use crate::name;
 use crate::net::{self, Fetched, Net, Origin};
+use crate::output::Warning;
 use crate::place::Method;
 use crate::plan::{self, Patterns, Plan};
 use crate::project::lock::LockedFile;
@@ -48,6 +50,16 @@ pub(super) struct Report {
     files: Vec<Got>,
     /// what happened to each link, in the order given.
     items: Vec<Item>,
+    /// for `--dry-run`, what the get would change, shaped as a dry run of add shapes it.
+    #[serde(flatten)]
+    dry: Option<Dry>,
+}
+
+/// the part of a dry run's report that tells it is one, and what it would change.
+#[derive(Serialize)]
+struct Dry {
+    dry_run: bool,
+    changes: engine::place::Changes,
 }
 
 #[derive(Clone, Serialize)]
@@ -203,6 +215,9 @@ async fn run_links(context: &Context, args: Get) -> Result<Report, Error> {
         one.expected.get_or_insert(Expected::flag(sha256));
     }
     let net = Arc::new(context.net());
+    if args.dry.dry_run {
+        return preview::run(context, &net, &args, &asked).await;
+    }
     if let [one] = asked.as_slice()
         && args.input_file.is_none()
     {
@@ -343,6 +358,7 @@ fn warn_tilde(context: &Context, path: &Path) {
         |home| home.join(parts.as_path()).display().to_string(),
     );
     context.output.warn_with(
+        Warning::PathTilde,
         &format!(
             "{shown} starts with a folder named ~ here, not your home folder, since a shell turns ~ into it only outside quotes"
         ),
@@ -437,6 +453,7 @@ async fn one_link(
         folder: Some(done.folder.clone()),
         files: done.files.clone(),
         items: vec![Item::done(&link, &done)],
+        dry: None,
     })
 }
 
@@ -449,6 +466,7 @@ fn wrote(context: &Context, args: &Get, link: &str, file: PathBuf, done: &Done) 
         folder: Some(done.folder.clone()),
         files: done.files.clone(),
         items: vec![Item::done(link, done)],
+        dry: None,
     }
 }
 
@@ -556,6 +574,7 @@ async fn many(
         folder: None,
         files: Vec::new(),
         items,
+        dry: None,
     };
     if failed.is_empty() {
         context.output.done(
@@ -1252,6 +1271,7 @@ async fn unpack(
     let tell_packed = |path: &str, said: String| {
         let placed = format!("{}/{path}", folder.display());
         context.output.warn_with(
+            Warning::ArchivePacked,
             &said,
             &archive::unpack_elsewhere(System::RUNNING, &placed, "", "--no-extract"),
         );
@@ -1741,6 +1761,7 @@ mod tests {
                 interactive: false,
                 watched: false,
                 links: false,
+                accessible: false,
             },
             crate::output::Level::Quiet,
             true,
@@ -1868,6 +1889,7 @@ mod tests {
                 exclude: Vec::new(),
             },
             no_extract: false,
+            dry: crate::cli::args::DryRun { dry_run: false },
         };
         let pasted = |file: &str| {
             Reference::parse(&format!(
@@ -1920,6 +1942,7 @@ mod tests {
                 exclude: vec!["old/*".to_owned()],
             },
             no_extract: true,
+            dry: crate::cli::args::DryRun { dry_run: false },
         };
         assert_eq!(
             pin_command(&args, "https://example.org/data.zip").as_deref(),
@@ -1960,6 +1983,7 @@ mod tests {
                 interactive: false,
                 watched: false,
                 links: false,
+                accessible: false,
             },
             Level::Quiet,
             false,

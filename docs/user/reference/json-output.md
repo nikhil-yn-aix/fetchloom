@@ -10,6 +10,8 @@ fetchloom --json status
 
 `--json` prints one document on stdout, also for usage errors, the welcome, the version and help: `fetchloom help --json` describes every command, and `<command> --help --json` only that one, in the `help` result below. a text topic, such as `help exit-codes --json`, returns `result.topic` and `result.text`. stderr gets only debug logs you asked for, and with `--progress`, plain progress lines after 2 s and then every 10 s. JSON mode never asks a question; use `--yes` when approval is needed.
 
+in a pipe or a file the document is one line. when stdout is a terminal, it is indented two spaces a level, so a person can read it; it is the same document, with no color, so read all of stdout rather than its first line.
+
 a result JSON cannot represent, such as a path that is not UTF-8, returns a complete `local.io` error document instead, exit 50, and so does a failure to write stdout, though what the command did stays done. a reader that closes its pipe early is no failure.
 
 | field | value |
@@ -18,13 +20,13 @@ a result JSON cannot represent, such as a path that is not UTF-8, returns a comp
 | `command` | `add`, `remove`, `drop`, `sync`, `lock`, `build`, `status`, `list`, `export`, `push`, `search`, `path`, `get`, `cache`, `cache gc`, `cache verify`, `settings`, `auth`, `auth login`, `auth logout`, `completions`, `help`, or null. `completions` with `--json` is always a usage error, since a script is not JSON |
 | `status` | `ok` or `error` |
 | `result` | command result on success; also retained for cache verification findings, gc removal failures, a `cache gc --inputs` that needs a yes, search candidates, `get` runs of several links, what `export` found, what a `push` planned when the cache lacks files or it needs a yes, what a `build` did before it failed, and a `lock` whose merge needs a choice; null for other failures |
-| `warnings` | array of strings, including in quiet mode |
+| `warnings` | array of warning objects, including in quiet mode: each has `kind`, `message`, `details` and `help`, as an error does; [warning kinds](#warning-kinds) lists every kind |
 | `errors` | empty on success; one error object on failure |
 | `errors[].kind` | one of the names in [exit codes](exit-codes.md) |
 | `errors[].message` | summary string |
 | `errors[].details` | array of supporting strings |
 | `errors[].help` | string or null |
-| `errors[].fix` | the first runnable `fetchloom` command that `help` names, without placeholders, or null. quoted arguments, including folders containing spaces, stay intact. an agent or script can run it as the next step. an example (`as in`), a guess (`did you mean`), a command meant for a person's own terminal, one that first needs a broken file deleted or the failures listed above fixed, as the one error for several failed downloads asks, or one that pins other bytes than data.lock does, such as `lock --upgrade` after a source changed a pinned file, is never a fix, so those leave it null. in a run with `--locked`, a command that may write data.lock, such as `fetchloom lock`, is no fix either, whatever stopped the run, so a script that runs `fix` never undoes `--locked`; `help` still names it for a person. a command line holding a link with a query, a fragment or a login is never repeated, so its help says to run the same command and `fix` is null |
+| `errors[].fix` | the first runnable `fetchloom` command that `help` names, without placeholders, or null. quoted arguments, including folders containing spaces, stay intact. an agent or script can run it as the next step. an example (`as in`), a guess (`did you mean`), a command meant for a person's own terminal, or one that first needs a broken file deleted or the failures listed above fixed, as the one error for several failed downloads asks, is never a fix, so those leave it null. nor is a command that deletes, overwrites or repins what you keep, runs the project's code or answers a question with `--yes`: `remove`, `drop`, `cache gc`, `auth logout`, `sync --force` or `--verify`, `lock --upgrade`, `--ours` or `--theirs`, `get` or `export` with `--force`, and `build` without `--dry-run`. a help that names one of those first has no `fix` at all, since what it names next is often the step after it; `help` still names each choice for a person, and their `--dry-run` forms are fixes. in a run with `--locked`, a command that may write data.lock, such as `fetchloom lock`, is no fix either, whatever stopped the run, so a script that runs `fix` never undoes `--locked`; `help` still names it for a person. a command line holding a link with a query, a fragment or a login is never repeated, so its help says to run the same command and `fix` is null |
 | `errors[].failures` | present for file download failures and for `get` runs of several links: every failed file or link, in job or command line order, with `file`, `kind`, `message`, `details` and `help` |
 | `work` | counters below, present on success and failure |
 
@@ -32,7 +34,7 @@ batch download errors keep every file in `failures`, even though the human summa
 
 SHA-256 mismatch details give each hash whole with `--json`. a person, `-v` included, reads each cut to its first 12 hex digits, or to just past the first digit where the two differ. parse `kind` and result fields rather than human messages.
 
-bare `fetchloom` inside a project reports command `status`. outside a project, and for `--version`, command is null and result is `{"version":"0.1.0"}`. on a usage error, command is the prefix clap recognized, or null. `--json` is recognized anywhere before `--` on that error path; other display flags depend on what clap read.
+bare `fetchloom` inside a project reports command `status`. outside a project, and for `--version`, command is null and result is `{"version":"0.1.0","commit":"…"}`: `commit` is the git commit the build came from, 40 hex digits, or null for a build outside git. on a usage error, command is the prefix clap recognized, or null. `--json` is recognized anywhere before `--` on that error path; other display flags depend on what clap read.
 
 ## command results
 
@@ -41,7 +43,7 @@ bare `fetchloom` inside a project reports command `status`. outside a project, a
 | `add`, `remove`, `sync`, `lock` | `project`: absolute path; for `sync`, `selected`: the dataset names it was given, or null when it was given none; `datasets`: name array; `lock_changed`: boolean; `placement`: object below or null; with `--dry-run`, also `dry_run` and `changes`, [below](#dry-runs); for a `lock` that merged both sides of a git merge, also `merge`, below |
 | `drop` | `project`: absolute path; `dropped`: one `{path, dataset, archive, pattern}` record for each file left out, by project-relative path, with `archive` the path in data.lock of the archive the file is inside, or null for a file the source lists, and `pattern` the one written for it; `copied`: one `{dataset, archive, from}` record for each archive drop gave a members table of its own as a copy of the table under the glob key `from`; `lock_changed`: boolean; `placement`: object below; with `--dry-run`, also `dry_run` and `changes`, [below](#dry-runs); [drop](../commands/drop.md#json) |
 | `build` | `project`: absolute path; `selected`: the recipes named, or every recipe; `datasets`: the datasets whose pins changed; `lock_changed`; `placement`, as sync reports it; `steps`: one record a step in build order, with `name`, `action` (`ran`, `reused`, `fetched`, `up_to_date`, `accepted`, `skipped` or `prepared`), `key` and `tree`, null with `--prepare` where not known yet, `files`, `bytes`, nullable `check` with `matching`, `changed`, `missing` and `extra`, nullable `candidate`, the tree of a rebuild that differs, kept for `--accept`, nullable `log` and nullable `seconds`, kept beside a `build.failed` or `build.differs` error for the steps before it and the one that differs. with `--dry-run`: `project`, `selected`, `dry_run`: `true`, and `steps` with `name`, `action` (`would_run`, `would_fetch`, `would_reuse`, `may_run` or `up_to_date`; each but `may_run` the one the build then reports, `ran`, `fetched`, `reused` or `up_to_date`), nullable `key`, `changes`, `run`, `env`, `inputs` of `name` and `folder`, `code` and `output`; [build](../commands/build.md#json) |
-| `get` | `file`: the absolute path of the file `-o` wrote or found, else null; `folder`: absolute path, the file's folder with `-o`, or null for several links; `files`: file records below, empty for several links; `items`: one record for each link, below |
+| `get` | `file`: the absolute path of the file `-o` wrote or found, else null; `folder`: absolute path, the file's folder with `-o`, or null for several links; `files`: file records below, empty for several links; `items`: one record for each link, below. with `--dry-run`, `dry_run: true` and `changes`, as for `sync`, where `place` and `replace` are paths relative to the current folder; `files` is empty and `folder` or `file` says where the files would land |
 | `search` | `candidates`: records [below](#search-candidates) |
 | `list` | `datasets`: records with `name`, `ref`, null for a dataset a recipe makes, `from`, the datasets a recipe makes it from or null for a fetched one, nullable `resolved`, nullable `files` and `bytes`, the files the dataset puts in its folder as `list` counts them, project-relative `folder`, `placed`, false for a dataset with `place = false`, whose `folder` holds none of its files, nullable `title`, `license` and `doi`, nullable `access` (`public`, `login`, `terms` or `unknown`, as the source said), and nullable `locked_files`, an array of `path`, `size`, `sha256` and `url` records, `url` null for a link holding a login, a secret or a control character; `locked_files` describes locked source files, an archive as itself, or the files of a recipe's pinned result, whose `url` is null. `list <name>` returns only that dataset |
 | `export` | `file`: the absolute path `-o` wrote, or null; `placed`: a record for each file in the data folder, archive members included, with `dataset`, project-relative `path`, `size`, `sha256` and `unpacked_from`, the archive's path in its dataset or null; `sources`: a record for each file data.lock pins as downloaded or imported, with `dataset`, `path` in the dataset, `size`, `sha256` and `url`, null for an imported file or a link that is not written; `unlocked`: dataset names data.lock does not pin as data.toml asks; `not_unpacked`: project-relative paths of archives whose files this machine does not know; `no_link`: `<dataset>/<path>` of files imported from a folder, which have no link, and of files whose link holds a login, a secret or a control character; `left_out`: a record for each dataset the chosen `--format` leaves out, with `dataset` and `reason`, `recipe` or `imported` for `links` and `aria2` and `not_placed` for `sha256`, which a text form also names in one warning. without `-o` it lists what is known and exits 0; with `-o` it fails as the text forms do. [export](../commands/export.md#what-it-leaves-out) |
@@ -52,7 +54,7 @@ bare `fetchloom` inside a project reports command `status`. outside a project, a
 | `cache gc` | `removed_objects`: removed object count; `removed_bytes`: their payload bytes; `kept_objects`: unneeded objects retained because they are less than a day old; `kept_bytes`: their payload bytes; `removed_leftovers`: removed partial or temporary file count; `removed_leftover_bytes`: the disk space they took; `not_removed`: failure records for paths that could not be removed or inspected for cleanup; `forgotten`: root paths of projects whose registration gc removed because their `data.toml` is gone; with `--inputs`, also `inputs`: `freed_objects` and `freed_bytes`, the raw input freed, each file once and apart from `removed_objects`, `datasets`, a `{project, name, objects, bytes, route: {mirrors}, costs: {recipes}}` record for each dataset freed, and `kept`, a `{project, name, objects, bytes, reason, mirror}` record for each dataset and reason it kept files for, as [raw input a mirror holds](../commands/cache.md#raw-input-a-mirror-holds) lists them; `unconfirmed` keeps it, with what a yes would free; with `--dry-run`, also `dry_run` and `changes`, [below](#dry-runs) |
 | `auth` | `accounts`: records with `account`, `signed_in`, `from`, `user` and `valid`; [auth](../commands/auth.md#json) |
 | `auth login`, `auth logout` | `account` with `user` and `saved_to`, or `removed_from` |
-| `settings` | `settings`: one record for each setting, with `name`, `value`, `origin` (`environment`, `file`, `machine`, `default` or `flag`, and for mirrors that `--mirror` and a setting both give, `flag,environment` or `flag,file`) and `variable`; `machine`: `processors`, `memory`, the bytes available, null off linux, and `open_files`, null where the system sets no limit; `file`: `path` of the settings file, null when there is no folder for one, `found`, and `bypassed`, true when `--no-config` or `FETCHLOOM_NO_CONFIG` left it unread. [settings](../commands/settings.md#what-it-shows) |
+| `settings` | `settings`: one record for each setting, with `name`, `value`, `origin` (`environment`, `file`, `machine`, `default`, `flag`, or `resources` for a value the [resources level](../resources.md) set, and for mirrors that `--mirror` and a setting both give, `flag,environment` or `flag,file`) and `variable`; `machine`: `processors`, `memory`, the bytes available, null off linux, and `open_files`, null where the system sets no limit; `file`: `path` of the settings file, null when there is no folder for one, `found`, and `bypassed`, true when `--no-config` or `FETCHLOOM_NO_CONFIG` left it unread. [settings](../commands/settings.md#what-it-shows) |
 | `help` | `options`: the options fetchloom itself takes, which are those every command takes and `--version`; `commands`: each command with `name`, `about`, `usage`, `arguments` and `examples`. each argument has `name`, `short`, `value`, `help`, `required` and `repeats` |
 | `cache verify` | `objects`: examined count; `bytes`: examined payload bytes; `changed`: hash array; `stuck`: hashes whose change marks could not be written; `unreadable`: failure records for contents, metadata or directory entries that could not be read |
 
@@ -95,6 +97,66 @@ JSON lists every difference, as rows in a pipe do, while a terminal shows 20 row
 `cache gc` uses `local.io` and exit 50 when a removal fails, including after other removals succeeded. this kind also covers partial cleanup failures. `result` retains the successful removal counts and `not_removed` failure records; each contains `path`, `kind` (the I/O error kind), `os_code` (the OS code or null) and `message` (the original cause). `cache verify` uses the same records in `unreadable`. human output, error details and JSON `warnings` retain those causes. a failed stale-project registration removal is included in `not_removed`, with successful object-cleanup counts retained. a path already absent is not a failed removal.
 
 successful sync still exits 0 if its cache registration cannot be written. human output and JSON `warnings` explain that gc may not keep the project's files and ask you to check cache permissions and run the command again.
+
+## warning kinds
+
+a warning's `kind` says what it is about, so a script can act on one without reading its `message`, whose words may change. `details` lists the paths or names it is about, often none, and `help` says what to do, or is null. a person reads the same warning on stderr, as `warning:` with its help on the line below.
+
+```json
+{"kind":"name.taken","message":"iris was taken, so this one is iris-2","details":[],"help":"choose a name with --as <name>"}
+```
+
+| kind | what it says |
+|---|---|
+| `archive.packed` | an archive stays packed: fetchloom does not unpack its format, it needs other parts, it came inside another archive, or `-o` saved it whole |
+| `archive.unreadable` | a file named as an archive is no archive fetchloom can read, so it stays as it is |
+| `auth.key_remains` | after `auth logout`, another place still holds a key for the account, which requests go on using |
+| `auth.key_unsendable` | a key holds a character no request header can carry, such as a line break, so it is never sent |
+| `auth.no_keyring` | this machine has no credential store, so `auth login` saved the key in a file readable only by you |
+| `auth.readable` | other users of this machine may read a file that holds logins or keys, such as a `.netrc` open to them |
+| `build.changed` | a recipe changed since it was built, and data.lock still pins the result built before |
+| `build.left_out` | a recipe's pinned result is on neither this machine nor a mirror, so the run leaves it out |
+| `build.unbuilt` | a recipe is not built yet |
+| `build.unchecked` | whether a recipe changed since its build could not be told |
+| `cache.changed` | a cached file changed, so it is downloaded again the next time it is needed |
+| `cache.unreadable` | a path in the cache could not be read or removed |
+| `cache.unregistered` | the project could not join the cache's list of projects, so `cache gc` may delete files it needs |
+| `download.encoded` | a server sent a file compressed with `Content-Encoding`, and it is kept as sent |
+| `download.unnamed` | a server gave no name for a file |
+| `download.web_page` | a link meant for a data file answered with a web page |
+| `export.left_out` | the list `export` wrote leaves out files no link holds, as `result.left_out` says |
+| `git.code_untracked` | git does not have code a recipe runs; `details` names the files |
+| `git.lock_part_untracked` | git does not have lists in `data.lock.d` that data.lock names, so a clone cannot read data.lock; `details` names them |
+| `import.skipped` | an import left out links or special files, which fetchloom never follows; `details` names them |
+| `license.restricted` | a dataset's license does not allow some uses, which the message names |
+| `lock.stale_part` | `data.lock.d` holds lists data.lock no longer names; `details` names them |
+| `merge.formatting` | a merge kept one side's entry of a dataset, which the other side writes differently only in comments or spacing |
+| `merge.unpinned` | after a merge, neither side's data.lock pins datasets as data.toml now asks |
+| `mirror.damaged` | a mirror holds a damaged copy of a file, so it was not used |
+| `mirror.skipped` | a mirror is missing, unreadable or unreachable, so the run skips it |
+| `mirror.unreadable` | `cache gc` could not read copies on a mirror |
+| `name.taken` | the name an add chose was taken, so the dataset got a number |
+| `network.private_origin` | a later run downloads from a private address only once `allowed_origins` lists it; `details` names each origin |
+| `network.retry` | a request failed and is tried again |
+| `path.tilde` | a path starts with a folder named `~`, which is not your home folder there |
+| `place.adopted_removed` | a removal deletes files that were already there when fetchloom adopted them |
+| `place.blocked` | something in the way keeps files out of the data folder |
+| `place.copied` | files were copied rather than linked to the cache |
+| `place.exclude_unreached` | an `exclude` names files inside an archive, which only its members table reaches; `details` names them |
+| `place.kept` | a file differs from data.lock and stays as it is, as `result.placement.kept` says |
+| `place.left_behind` | files stay in a folder no dataset uses now; `details` names them |
+| `place.overwritten` | a dry run of `sync --force` would replace a file sync keeps |
+| `place.path_folder` | a dataset's `path` makes a folder named like the one file it holds |
+| `place.put_back` | files fetchloom placed were deleted or moved, so they were put back; `details` names them |
+| `place.restored` | a changed file was put back as data.lock pins it |
+| `place.unportable` | files have names windows and fat disks cannot store |
+| `project.not_restored` | a stopped add could not put data.toml and data.lock back as they were |
+| `search.partial` | a catalog did not answer a search in time, or its search failed |
+| `settings.colors_unread` | `FETCHLOOM_COLORS` holds entries fetchloom cannot read, which keep their default colors |
+| `settings.unknown_variable` | a variable set is one typo from one fetchloom reads, so it changes nothing; `details` names it |
+| `source.moved` | a file is gone from its link in data.lock and came from where the source lists it now |
+| `source.partial` | what a source lists may not be all of the dataset, as for an osf project with components or a record that holds only a README |
+| `trace.unwritable` | `FETCHLOOM_TRACE` names a file fetchloom cannot write, so the run records no timeline |
 
 ## dry runs
 

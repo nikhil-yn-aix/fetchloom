@@ -7,7 +7,7 @@ use std::process::{Command, Output, Stdio};
 use crate::support::{Result, Routes, Sandbox, Server, json, reply, text, workspace};
 
 /// runs `command` with `input` on stdin.
-fn with_stdin(mut command: Command, input: &str) -> Result<Output> {
+pub(crate) fn with_stdin(mut command: Command, input: &str) -> Result<Output> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -59,7 +59,7 @@ fn auth_alone_lists_every_account() -> Result {
     let story = text(&plain.stderr)?;
     assert!(
         story.lines().any(|line| line.starts_with(
-            "  Signed in to none of hf, kaggle, zenodo, figshare, osf, earthdata, physionet"
+            "  Signed in to none of hf, kaggle, zenodo, figshare, osf, dryad, github, gitlab, earthdata, physionet"
         )),
         "{story}"
     );
@@ -125,12 +125,17 @@ fn a_hugging_face_key_goes_where_the_hf_tools_read_it_and_back_out() -> Result {
     assert_eq!(hf["signed_in"], true);
     assert_eq!(hf["from"], token.display().to_string());
 
-    // the hf tools read the same file, so nobody at a terminal means it stays without --yes
+    // the hf tools read the same file, so nobody at a terminal means it stays without --yes,
+    // and signing them out too is a choice no script is handed
     let refused = sandbox.run(&["auth", "logout", "hf", "--json"])?;
     assert_eq!(refused.status.code(), Some(2), "{}", text(&refused.stderr)?);
-    assert_eq!(
-        json(&refused)?["errors"][0]["fix"],
-        "fetchloom auth logout hf --yes"
+    let error = &json(&refused)?["errors"][0];
+    assert_eq!(error["fix"], serde_json::Value::Null);
+    assert!(
+        error["help"]
+            .as_str()
+            .is_some_and(|help| help.contains("`fetchloom auth logout hf --yes`")),
+        "{error}"
     );
     assert!(token.exists());
     let logout = sandbox.run(&["auth", "logout", "hf", "--json", "--yes"])?;
@@ -243,7 +248,7 @@ fn signing_in_without_a_terminal_names_the_scripted_way() -> Result {
             .as_str()
             .is_some_and(|help| help.contains("fetchloom auth login hf --with-token"))
     );
-    let unknown = json(&sandbox.run(&["auth", "login", "github", "--json"])?)?;
+    let unknown = json(&sandbox.run(&["auth", "login", "bitbucket", "--json"])?)?;
     assert!(
         unknown["errors"][0]["help"]
             .as_str()

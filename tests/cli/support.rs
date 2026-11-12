@@ -379,14 +379,23 @@ pub(crate) fn typed(
     };
     let screen =
         |(bytes, _): &(Vec<u8>, bool)| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+    // a command that ended can show nothing more, so its waiting ends there too
     if !after.is_empty()
         && let Err(err) = shown.wait(&format!("{after:?} on the screen"), |state| {
-            screen(state).contains(after)
+            screen(state).contains(after) || state.1
         })
     {
         let _ = child.kill();
         let _ = child.wait();
         return Err(format!("{err}\n{}", shown.read(screen)).into());
+    }
+    if !after.is_empty() && !shown.read(|state| screen(state).contains(after)) {
+        let _ = child.wait();
+        return Err(format!(
+            "the command ended before {after:?} showed\n{}",
+            shown.read(screen)
+        )
+        .into());
     }
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(keys.as_bytes())?;
@@ -435,6 +444,22 @@ pub(crate) fn zip_of(entries: &[(&str, &[u8])]) -> Result<Vec<u8>> {
 
 pub(crate) fn json(output: &Output) -> Result<serde_json::Value> {
     Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+/// each warning of a `--json` document as one sentence, its help after a semicolon.
+pub(crate) fn warned(document: &serde_json::Value) -> Vec<String> {
+    document["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|warning| {
+            let message = warning["message"].as_str().unwrap_or_default();
+            match warning["help"].as_str() {
+                Some(help) => format!("{message}; {help}"),
+                None => message.to_owned(),
+            }
+        })
+        .collect()
 }
 
 /// writes over a file as a user would, clearing its read-only flag first.

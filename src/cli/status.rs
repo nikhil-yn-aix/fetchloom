@@ -15,7 +15,7 @@ use crate::cache::{Cache, Member};
 use crate::digest::{self, Sha256};
 use crate::error::Error;
 use crate::mirror::{Location, Mirrors};
-use crate::output::Output;
+use crate::output::{Output, Warning};
 use crate::plan;
 use crate::project::Project;
 use crate::project::lock::archives::{self, Pinned};
@@ -25,6 +25,8 @@ use crate::project::state::Candidate;
 use crate::recipe;
 use crate::threads::Threads;
 use crate::units;
+
+pub(super) mod ready;
 
 /// the most rows a terminal shows of each kind of difference. a pipe, a file and `--json` get
 /// them all.
@@ -149,8 +151,10 @@ struct Differing {
     pinned: Option<PathBuf>,
 }
 
-/// `status`, hashing every placed file when `verify` asks, as `status --verify` does.
-pub(super) fn run(context: &Context, verify: bool) -> Result<Status, Error> {
+/// `status`, hashing every placed file when `verify` asks, as `status --verify` does, and failing
+/// with `data.not_ready` when `strict` asks, as `status --check` does, and the data is not ready
+/// to use.
+pub(super) fn run(context: &Context, verify: bool, strict: bool) -> Result<Status, Error> {
     let project = super::project::find(&context.output)?;
     let status = check(
         &project,
@@ -216,6 +220,9 @@ pub(super) fn run(context: &Context, verify: bool) -> Result<Status, Error> {
             "`{}` lists where the files of each kept rebuild that differ from data.lock are",
             super::project::command("status -v")
         ));
+    }
+    if strict {
+        ready::ready(&ready::of_status(&status)).map_err(|error| error.with_report(&status))?;
     }
     Ok(status)
 }
@@ -310,7 +317,12 @@ fn warn_unnamed(output: &Output, project: &Project) {
                 super::project::command("status -v")
             ),
         };
-        output.warn_with(&format!("{said}, so nothing reads {them}"), &help);
+        output.warn_detailed(
+            Warning::LockStalePart,
+            &format!("{said}, so nothing reads {them}"),
+            Some(&help),
+            &parts,
+        );
         if parts.len() > 1 {
             for part in &parts {
                 output.detail(part);
@@ -337,11 +349,13 @@ fn warn_untracked(output: &Output, project: &Project) {
         ),
     };
     let them = if missing.len() == 1 { "it" } else { "them" };
-    output.warn_with(
+    output.warn_detailed(
+        Warning::GitLockPartUntracked,
         &said,
-        &format!(
+        Some(&format!(
             "run `git add data.lock.d`, then commit {them} with data.lock, since a clone without {them} cannot read data.lock"
-        ),
+        )),
+        &missing,
     );
     if missing.len() > 1 {
         for part in &missing {
@@ -1139,6 +1153,7 @@ mod tests {
                 interactive: false,
                 watched: false,
                 links: false,
+                accessible: false,
             },
             Level::Quiet,
             false,

@@ -375,6 +375,7 @@ mod tests {
                 interactive: false,
                 watched: false,
                 links: false,
+                accessible: false,
             },
             Level::Quiet,
             false,
@@ -629,6 +630,7 @@ mod tests {
                     writable: false,
                     checked: 0,
                     adopted: false,
+                    racy_intact: std::sync::OnceLock::new(),
                 };
                 state.files.insert(path, placed);
             }

@@ -37,7 +37,7 @@ use crate::cache::{Access, Cache};
 use crate::error::{Error, Kind};
 use crate::machine::Machine;
 use crate::net::{self, Net, Notice};
-use crate::output::{Interrupt, Level, Output, Style};
+use crate::output::{Interrupt, Level, Output, Style, Warning};
 use crate::settings::{File, Settings};
 use crate::stop::{Heard, Stop};
 use crate::threads::Threads;
@@ -151,6 +151,7 @@ impl Context {
             .filter(|path| crate::auth::netrc::too_open(path))
         {
             self.output.warn_with(
+                Warning::AuthReadable,
                 &format!(
                     "other users of this machine can open {}, which holds logins",
                     path.display()
@@ -161,6 +162,7 @@ impl Context {
         for credential in credentials {
             if reqwest::header::HeaderValue::from_str(&credential.value).is_err() {
                 self.output.warn_with(
+                    Warning::AuthKeyUnsendable,
                     &format!(
                         "a key for {} is never sent, since it holds a character no request header can carry, such as a line break",
                         credential.host
@@ -194,10 +196,13 @@ impl Context {
                 of,
             } => {
                 if lines.tell(&host, Instant::now()) {
-                    output.warn(&format!(
-                        "{reason}. trying again in {} (try {next} of {of})",
-                        units::duration(wait)
-                    ));
+                    output.warn(
+                        Warning::NetworkRetry,
+                        &format!(
+                            "{reason}. trying again in {} (try {next} of {of})",
+                            units::duration(wait)
+                        ),
+                    );
                 }
             }
             Notice::Waiting {
@@ -550,7 +555,7 @@ pub(crate) fn run() -> ExitCode {
         .fitted(crate::output::story_columns());
     let mut context = Context::new(output);
     if let Some(refused) = &logs.refused {
-        context.output.warn(refused);
+        context.output.warn(Warning::TraceUnwritable, refused);
     }
     context.yes = global.yes;
     context.split = splits(var("FETCHLOOM_SPLIT"));
@@ -566,7 +571,7 @@ pub(crate) fn run() -> ExitCode {
                 "\n{} {} \u{b7} commit {} \u{b7} cache {}",
                 std::env::consts::OS,
                 std::env::consts::ARCH,
-                option_env!("FETCHLOOM_COMMIT").unwrap_or("unknown"),
+                commit().unwrap_or("unknown, built outside git"),
                 // a broken settings file is told by the commands that use it, not by --version
                 Cache::locate(
                     &var,
@@ -586,7 +591,7 @@ pub(crate) fn run() -> ExitCode {
     // a shell profile loads the script on every start, so no setting fetchloom reads for its
     // work may stop it
     if let Some(args::Command::Completions(asked)) = &args.command {
-        return completions::print(&context, asked.shell, started);
+        return completions::print(&context, asked, started);
     }
     let name = args.command.as_ref().map(args::Command::name);
     let _command = tracing::debug_span!("command", name).entered();
@@ -616,6 +621,9 @@ pub(crate) fn run() -> ExitCode {
     let _ = SETTINGS_FILE.set(file.clone());
     match Settings::read(&var, file, Machine::read()) {
         Ok(settings) => {
+            if let Some(threads) = settings.threads {
+                context.threads = context.threads.at_most(threads.value);
+            }
             crate::cache::set_hash_batches(settings.hash_batches());
             crate::source::set_most_files(settings.most_files.value);
             crate::archive::set_limits(settings.archive_limits());
@@ -707,15 +715,22 @@ pub(crate) fn runs(command: &str) -> bool {
         .is_some_and(|words| args::Args::try_parse_from(words).is_ok())
 }
 
-/// whether `command`, as help quotes it, runs the project's code: `fetchloom build` without
-/// `--dry-run`. only a person may agree to that, so no script is handed it as the next step.
-pub(crate) fn runs_code(command: &str) -> bool {
+/// fetchloom's commands and options as clap defines them, for tests that walk every one.
+#[cfg(test)]
+pub(crate) fn definition() -> clap::Command {
+    <args::Args as clap::CommandFactory>::command()
+}
+
+/// whether `command`, as help quotes it, is one a script may run as the next step with no
+/// person to ask, as [`args::Command::harmless`] says. `--yes` answers a question meant for a
+/// person, so no command with it is.
+pub(crate) fn harmless(command: &str) -> bool {
     use clap::Parser;
     command_words(command, cfg!(windows))
         .and_then(|words| args::Args::try_parse_from(words).ok())
-        .is_some_and(
-            |args| matches!(args.command, Some(args::Command::Build(build)) if !build.dry.dry_run),
-        )
+        .is_some_and(|args| {
+            !args.global.yes && args.command.is_some_and(|command| command.harmless())
+        })
 }
 
 /// whether `command`, as help quotes it, may write data.lock, which a run asked to leave it as it
@@ -820,7 +835,7 @@ fn dispatch(context: &Arc<Context>, command: args::Command, started: Instant) ->
         }
         args::Command::Status(args) => {
             let outcome = blocking(context, Effect::Reads, move |context| {
-                status::run(context, args.verify)
+                status::run(context, args.verify, args.check)
             });
             finish(context, name, outcome, started)
         }
@@ -882,7 +897,7 @@ fn dispatch(context: &Arc<Context>, command: args::Command, started: Instant) ->
             let outcome = block_on(context, auth::run(context, args));
             finish(context, name, outcome, started)
         }
-        args::Command::Completions(asked) => completions::print(context, asked.shell, started),
+        args::Command::Completions(asked) => completions::print(context, &asked, started),
         args::Command::Help(asked) => help::show(context, &asked.topic, started),
     }
 }
@@ -891,6 +906,13 @@ fn dispatch(context: &Arc<Context>, command: args::Command, started: Instant) ->
 #[derive(Serialize)]
 struct About {
     version: &'static str,
+    commit: Option<&'static str>,
+}
+
+/// the commit this build of fetchloom came from, as build.rs found it, or none for a build
+/// outside git.
+fn commit() -> Option<&'static str> {
+    option_env!("FETCHLOOM_COMMIT").filter(|commit| !commit.is_empty())
 }
 
 /// prints `text` for a person, after `banner`, or the version in the document `--json` asked for.
@@ -901,6 +923,7 @@ fn about(context: &Context, banner: &str, text: &str, started: Instant) -> ExitC
     ));
     let about = About {
         version: env!("CARGO_PKG_VERSION"),
+        commit: commit(),
     };
     finish(context, None, Ok(about), started)
 }
@@ -1522,6 +1545,7 @@ mod tests {
                     interactive: false,
                     watched: false,
                     links: false,
+                    accessible: false,
                 },
                 Level::Quiet,
                 false,
@@ -1621,6 +1645,7 @@ mod tests {
                     interactive: false,
                     watched: false,
                     links: false,
+                    accessible: false,
                 },
                 Level::Quiet,
                 false,
@@ -1670,6 +1695,7 @@ mod tests {
                 interactive: false,
                 watched: false,
                 links: false,
+                accessible: false,
             },
             Level::Quiet,
             true,
@@ -1760,6 +1786,7 @@ mod tests {
                 interactive: false,
                 watched: false,
                 links: false,
+                accessible: false,
             },
             Level::Normal,
             false,
@@ -1795,6 +1822,7 @@ mod tests {
                 interactive: false,
                 watched: false,
                 links: false,
+                accessible: false,
             },
             Level::Quiet,
             false,
@@ -2220,6 +2248,7 @@ mod tests {
                     interactive: false,
                     watched: false,
                     links: false,
+                    accessible: false,
                 },
                 Level::Quiet,
                 true,

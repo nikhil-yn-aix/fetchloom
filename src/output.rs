@@ -4,6 +4,7 @@ mod fit;
 mod picker;
 mod progress;
 mod style;
+mod warning;
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -19,6 +20,7 @@ use serde::Serialize;
 pub(crate) use progress::{Bar, Setup, Ticker, Wait};
 use style::Tone;
 pub(crate) use style::{ColorChoice, Style};
+pub(crate) use warning::Warning;
 
 use crate::error::Error;
 use crate::units;
@@ -52,11 +54,12 @@ pub(crate) struct Output {
     json: bool,
     bars: Option<MultiProgress>,
     /// lines told while a person answers a question, written once the answer is in. every line
-    /// is written while holding it, so a first ctrl-c holding it keeps all others back.
-    held: Mutex<Option<Vec<String>>>,
+    /// is written while holding it, a batch's plain lines too, so a first ctrl-c holding it keeps
+    /// all others back.
+    held: Arc<Mutex<Option<Vec<String>>>>,
     /// taken while a question waits, so two never share the terminal.
     question: Mutex<()>,
-    warnings: Mutex<Vec<String>>,
+    warnings: Mutex<Vec<Warned>>,
     failed: Mutex<Option<Error>>,
     /// off with `FETCHLOOM_NO_HINTS=1`, for people who know the next step already.
     hints: bool,
@@ -74,6 +77,9 @@ pub(crate) struct Output {
     stopped_by: std::sync::OnceLock<Interrupt>,
     /// whether report rows on stdout take color, which stdout decides apart from stderr.
     report_color: bool,
+    /// whether the `--json` document is indented for a person, as at a terminal; a program
+    /// reading a pipe gets it on one line.
+    indented: bool,
     /// every bar made, so a first ctrl-c redraws each at once to say it is stopping.
     drawn: Mutex<Vec<indicatif::WeakProgressBar>>,
     /// how long work that is usually quick goes untold at a terminal.
@@ -183,7 +189,7 @@ struct Document<'a, T> {
     command: Option<&'a str>,
     status: &'static str,
     result: Option<DocumentResult<'a, T>>,
-    warnings: Vec<String>,
+    warnings: Vec<Warned>,
     errors: Vec<Problem<'a>>,
     work: WorkDone,
 }
@@ -193,6 +199,27 @@ struct Document<'a, T> {
 enum DocumentResult<'a, T> {
     Complete(&'a T),
     Partial(&'a serde_json::Value),
+}
+
+/// a warning as `--json` lists it: its kind, what it says, the paths or names it is about, and
+/// what to do, as an error's are.
+#[derive(Clone, Debug, Serialize)]
+struct Warned {
+    kind: &'static str,
+    message: String,
+    details: Vec<String>,
+    help: Option<String>,
+}
+
+impl Warned {
+    /// the warning as one sentence, as a person reads it.
+    #[cfg(test)]
+    fn said(&self) -> String {
+        match &self.help {
+            Some(help) => format!("{}; {help}", self.message),
+            None => self.message.clone(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -211,12 +238,12 @@ struct Problem<'a> {
 /// a guess ("did you mean") or a command meant for a person's own terminal is no fix: an agent
 /// running it would act on a dataset nobody named or ask the same question again. a command
 /// that first needs a broken file deleted, a file edited by hand or the errors listed above fixed
-/// is not ready to run either, and a build runs the project's code, which only a person may agree
-/// to. neither is taking other bytes than data.lock pins, which a help offers only "if the new
-/// bytes are intended". in a run that is `locked`, a command that may write data.lock is no fix
-/// either, since a script running it would undo `--locked`.
+/// is not ready to run either. one that deletes, overwrites or repins what a person keeps, or
+/// runs the project's code, is a choice only a person makes, and so is what a help names after
+/// it, often the step that follows it. in a run that is `locked`, a command that may write
+/// data.lock is no fix either, since a script running it would undo `--locked`.
 fn fix(help: &str, locked: bool) -> Option<&str> {
-    const NOT_A_FIX: [&str; 10] = [
+    const NOT_A_FIX: [&str; 9] = [
         "as in",
         "such as",
         "for example",
@@ -226,7 +253,6 @@ fn fix(help: &str, locked: bool) -> Option<&str> {
         "delete it and run",
         "by hand, then run",
         "errors above, then run",
-        "intended, run",
     ];
     let mut before = String::new();
     for (at, part) in help.split('`').enumerate() {
@@ -242,10 +268,13 @@ fn fix(help: &str, locked: bool) -> Option<&str> {
             && part.starts_with("fetchloom ")
             && !part.contains(['<', '>'])
             && crate::cli::runs(part)
-            && !crate::cli::runs_code(part)
-            && (!locked || !crate::cli::changes_lock(part))
         {
-            return Some(part);
+            if !crate::cli::harmless(part) {
+                return None;
+            }
+            if !locked || !crate::cli::changes_lock(part) {
+                return Some(part);
+            }
         }
         before.push_str(part);
     }
@@ -269,14 +298,16 @@ impl Output {
         let unread = style::load_palette();
         // indicatif colors through the console crate, which decides on its own unless told
         console::set_colors_enabled_stderr(style.color);
-        let bars = (style.interactive && !json && !logs && level >= Level::Normal)
-            .then(|| MultiProgress::with_draw_target(progress::terminal()));
+        // a screen reader reads every redraw again, so accessible output tells progress in lines
+        let bars =
+            (style.interactive && !style.accessible && !json && !logs && level >= Level::Normal)
+                .then(|| MultiProgress::with_draw_target(progress::terminal()));
         let output = Output {
             style,
             level,
             json,
             bars,
-            held: Mutex::new(None),
+            held: Arc::default(),
             question: Mutex::new(()),
             warnings: Mutex::new(Vec::new()),
             failed: Mutex::new(None),
@@ -287,6 +318,7 @@ impl Output {
             terminated: AtomicBool::new(false),
             stopped_by: std::sync::OnceLock::new(),
             report_color: Style::stdout_colored(),
+            indented: std::io::stdout().is_terminal(),
             drawn: Mutex::new(Vec::new()),
             untold: progress::UNTOLD,
             moment: progress::moment(),
@@ -297,6 +329,7 @@ impl Output {
         };
         if !unread.is_empty() {
             output.warn_with(
+                Warning::SettingsColorsUnread,
                 &format!(
                     "FETCHLOOM_COLORS: kept the default for {}",
                     unread.join(", ")
@@ -349,44 +382,55 @@ impl Output {
         }
     }
 
-    /// the warnings told so far, for tests.
+    /// the warnings told so far, each as a person reads it, for tests.
     #[cfg(test)]
     pub(crate) fn told(&self) -> Vec<String> {
-        self.warnings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.warned()
     }
 
-    pub(crate) fn warn(&self, text: &str) {
-        self.warnings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(text.to_owned());
-        // a warning is about the data, as a kept edit is, so -q keeps it as it keeps errors
-        if self.tells(Level::Quiet) {
-            let yellow = toned(self.style.color, Tone::Warn);
-            self.line(&format!(
-                "{yellow}warning:{yellow:#} {}",
-                accented(&plain(text), Paint::new(), self.style.color)
-            ));
-        }
+    /// a warning of `kind`, which `--json` names so a script can tell it from the others.
+    pub(crate) fn warn(&self, kind: Warning, text: &str) {
+        self.warn_detailed(kind, text, None, std::iter::empty::<&str>());
     }
 
     /// a warning and what to do about it, the help on a line of its own as an error's is, so
-    /// neither runs long. `--json` and the python package get them as one sentence.
-    pub(crate) fn warn_with(&self, text: &str, help: &str) {
+    /// neither runs long. `--json` gives the help a field of its own.
+    pub(crate) fn warn_with(&self, kind: Warning, text: &str, help: &str) {
+        self.warn_detailed(kind, text, Some(help), std::iter::empty::<&str>());
+    }
+
+    /// a warning with the paths or names it is about, which `--json` lists in its `details`. a
+    /// person reads them, if at all, in the lines its caller tells under it.
+    pub(crate) fn warn_detailed(
+        &self,
+        kind: Warning,
+        text: &str,
+        help: Option<&str>,
+        details: impl IntoIterator<Item = impl std::fmt::Display>,
+    ) {
         self.warnings
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(format!("{text}; {help}"));
+            .push(Warned {
+                kind: kind.name(),
+                message: text.to_owned(),
+                details: details
+                    .into_iter()
+                    .map(|detail| detail.to_string())
+                    .collect(),
+                help: help.map(str::to_owned),
+            });
+        // a warning is about the data, as a kept edit is, so -q keeps it as it keeps errors
         if self.tells(Level::Quiet) {
             let yellow = toned(self.style.color, Tone::Warn);
-            self.line(&format!(
-                "{yellow}warning:{yellow:#} {}\n{}",
-                accented(&plain(text), Paint::new(), self.style.color),
-                help_line(help, self.style.color)
-            ));
+            let said = accented(&plain(text), Paint::new(), self.style.color);
+            self.line(&match help {
+                Some(help) => format!(
+                    "{yellow}warning:{yellow:#} {said}\n{}",
+                    help_line(help, self.style.color)
+                ),
+                None => format!("{yellow}warning:{yellow:#} {said}"),
+            });
         }
     }
 
@@ -409,6 +453,7 @@ impl Output {
             interactive: false,
             watched: false,
             links: false,
+            accessible: false,
         };
         let mut output = Output::new(style, Level::Normal, false, false);
         output.bars = Some(MultiProgress::with_draw_target(
@@ -418,13 +463,15 @@ impl Output {
         output
     }
 
-    /// the warnings told so far, as `--json` lists them.
+    /// the warnings told so far, each as a person reads it, for tests.
     #[cfg(test)]
     pub(crate) fn warned(&self) -> Vec<String> {
         self.warnings
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .iter()
+            .map(Warned::said)
+            .collect()
     }
 
     /// the closing line of a run that worked.
@@ -737,11 +784,18 @@ impl Output {
         let color = self.style.color;
         let unicode = self.style.unicode;
         let columns = self.columns;
+        let held = Arc::clone(&self.held);
         Ticker::start(verb, what, known, moment, move |verb, text| {
             let line = verb_line(verb, text, Tone::Work, color);
             let line = shown(&line, unicode);
-            match columns {
-                Some(columns) => write_line(color, &fit::fit(&line, columns)),
+            let line = match columns {
+                Some(columns) => fit::fit(&line, columns),
+                None => line.into_owned(),
+            };
+            // a question holds the lines told meanwhile, as [`Output::asking`] says
+            let mut waiting = held.lock().unwrap_or_else(PoisonError::into_inner);
+            match waiting.as_mut() {
+                Some(lines) => lines.push(line),
                 None => write_line(color, &line),
             }
         })
@@ -758,9 +812,11 @@ impl Output {
     }
 
     /// whether a person can answer a question here: stderr and stdin are terminals, outside CI,
-    /// and `--json` was not asked for.
+    /// and `--json` was not asked for. `FETCHLOOM_ACCESSIBLE` asks at a dumb terminal too.
     pub(crate) fn can_ask(&self) -> bool {
-        !self.json && self.style.interactive && std::io::stdin().is_terminal()
+        !self.json
+            && (self.style.interactive || self.style.accessible)
+            && std::io::stdin().is_terminal()
     }
 
     /// a yes or no question whose enter key means `default`, or none when nobody can answer. an
@@ -784,7 +840,7 @@ impl Output {
                             Edit::Typed(_) => shown += 1,
                             Edit::Erased(_) => shown -= 1,
                         }
-                        echo(&terminal, edit);
+                        echo(&terminal, edit, self.style.interactive);
                     },
                     default,
                 );
@@ -821,7 +877,7 @@ impl Output {
                     || terminal.read_key_raw(),
                     |edit| {
                         if !hidden {
-                            echo(&terminal, edit);
+                            echo(&terminal, edit, self.style.interactive);
                         }
                     },
                 );
@@ -840,7 +896,10 @@ impl Output {
                 };
                 let blank = text.trim().is_empty();
                 if hidden && !blank {
-                    let _ = terminal.clear_last_lines(1);
+                    // a terminal that reads no escape codes keeps the empty line it showed
+                    if self.style.interactive {
+                        let _ = terminal.clear_last_lines(1);
+                    }
                     let _ = terminal.write_line(&format!("{label}{}", masked(&text)));
                 }
                 if !blank {
@@ -880,7 +939,8 @@ impl Output {
         }
     }
 
-    /// asks which option to use, or returns none when nobody can answer.
+    /// asks which option to use, or returns none when nobody can answer. accessible output lists
+    /// the options once, numbered, and reads the number typed.
     pub(crate) fn choose(
         &self,
         question: &str,
@@ -890,7 +950,13 @@ impl Output {
         if !self.can_ask() {
             return Ok(None);
         }
-        let ask = || picker::choose(question, options, footer, self.style);
+        let ask = || {
+            if self.style.accessible {
+                picker::numbered(question, options, footer, self.style)
+            } else {
+                picker::choose(question, options, footer, self.style)
+            }
+        };
         self.asking(ask)
     }
 
@@ -950,7 +1016,12 @@ impl Output {
             },
         };
         // encoding can fail on a non-unicode path; stdout cannot retract a partial document.
-        let bytes = match serde_json::to_vec(&document) {
+        let encoded = if self.indented {
+            serde_json::to_vec_pretty(&document)
+        } else {
+            serde_json::to_vec(&document)
+        };
+        let bytes = match encoded {
             Ok(bytes) => bytes,
             Err(cause) => {
                 let error = Error::new(
@@ -984,17 +1055,19 @@ impl Output {
 
     /// runs `ask`, a question to a person, with the bars cleared and hidden but free to move.
     /// holding their lock until a person answers, as suspending them does, would stop every
-    /// download that reports progress meanwhile. lines told meanwhile wait for the answer.
+    /// download that reports progress meanwhile. lines told meanwhile wait for the answer, with
+    /// bars or without, as in accessible output.
     fn asking<R>(&self, ask: impl FnOnce() -> R) -> R {
-        let Some(bars) = &self.bars else {
-            return ask();
-        };
         let _alone = self.question.lock().unwrap_or_else(PoisonError::into_inner);
         *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some(Vec::new());
-        let _ = bars.clear();
-        bars.set_draw_target(ProgressDrawTarget::hidden());
+        if let Some(bars) = &self.bars {
+            let _ = bars.clear();
+            bars.set_draw_target(ProgressDrawTarget::hidden());
+        }
         let answer = ask();
-        bars.set_draw_target(progress::terminal());
+        if let Some(bars) = &self.bars {
+            bars.set_draw_target(progress::terminal());
+        }
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         let lines = held.take().unwrap_or_default();
         self.write_lines(&lines);
@@ -1787,13 +1860,20 @@ fn answer(
     }
 }
 
-/// shows on `terminal` a change to an answer as it is typed.
-fn echo(terminal: &console::Term, edit: Edit) {
+/// shows on `terminal` a change to an answer as it is typed. a terminal that reads no escape
+/// codes, as under `TERM=dumb`, has an erased character written over with backspaces.
+fn echo(terminal: &console::Term, edit: Edit, escapes: bool) {
     let mut bytes = [0; 4];
     let _ = match edit {
         Edit::Typed(typed) => terminal.write_str(typed.encode_utf8(&mut bytes)),
         Edit::Erased(erased) => {
-            terminal.clear_chars(console::measure_text_width(erased.encode_utf8(&mut bytes)))
+            let width = console::measure_text_width(erased.encode_utf8(&mut bytes));
+            if escapes {
+                terminal.clear_chars(width)
+            } else {
+                let back = "\u{8}".repeat(width);
+                terminal.write_str(&format!("{back}{}{back}", " ".repeat(width)))
+            }
         }
     };
 }
@@ -2186,6 +2266,166 @@ mod tests {
         );
     }
 
+    /// a command that deletes, overwrites or repins what a person keeps, runs the project's code
+    /// or says yes for them is never a fix, and a help that names one first has none: an agent
+    /// ran the fix of an add whose name data.toml had, and the dataset was gone. a dry run of one
+    /// only shows.
+    #[test]
+    fn a_fix_never_deletes_overwrites_repins_or_runs_code() {
+        for help in [
+            "give this one another name with --as <name>, or run `fetchloom remove notes` first",
+            "to sign them out as well, run `fetchloom auth logout hf --yes`",
+            "restore data.lock from git, or run `fetchloom lock --upgrade iris`, which resolves it again and may pin newer data",
+            "`fetchloom lock --upgrade` looks for newer data, then `fetchloom sync`",
+            "run `fetchloom push --yes` once everyone who reads the mirror may have the files",
+        ] {
+            assert_eq!(super::fix(help, false), None, "{help}");
+        }
+        assert_eq!(
+            super::fix(
+                "run `fetchloom remove notes --dry-run` to see what it takes out",
+                false
+            ),
+            Some("fetchloom remove notes --dry-run")
+        );
+    }
+
+    /// every command, alone and with each option of its own, is a fix exactly when this table
+    /// says so, so a command or an option added later is no fix until someone decides here that
+    /// a script may run it without asking a person.
+    #[test]
+    fn a_fix_is_only_a_command_the_table_allows() {
+        // each command, whether it is a fix alone, and the options it stays one with
+        let table: &[(&str, bool, &[&str])] = &[
+            (
+                "add",
+                true,
+                &[
+                    "--as",
+                    "--input-file",
+                    "--select",
+                    "--exclude",
+                    "--no-extract",
+                    "--dry-run",
+                ],
+            ),
+            ("remove", false, &["--dry-run"]),
+            ("drop", false, &["--dry-run"]),
+            ("sync", true, &["--locked", "--strict", "--dry-run"]),
+            ("lock", true, &["--check", "--dry-run"]),
+            ("build", false, &["--dry-run"]),
+            ("status", true, &["--verify", "--check"]),
+            ("list", true, &[]),
+            ("export", true, &["--format", "--output"]),
+            ("push", true, &["--to", "--inputs", "--dry-run"]),
+            ("path", true, &["--locked"]),
+            ("cache", true, &[]),
+            ("cache gc", false, &["--dry-run"]),
+            ("cache verify", true, &[]),
+            ("settings", true, &[]),
+            (
+                "get",
+                true,
+                &[
+                    "--output",
+                    "--dir",
+                    "--input-file",
+                    "--sha256",
+                    "--select",
+                    "--exclude",
+                    "--no-extract",
+                    "--dry-run",
+                ],
+            ),
+            ("search", true, &["--source", "--limit"]),
+            ("auth", true, &[]),
+            ("auth login", true, &["--host", "--with-token"]),
+            ("auth logout", false, &[]),
+            ("completions", true, &["--names"]),
+            ("help", true, &[]),
+        ];
+        let mut walked = Vec::new();
+        commands(&crate::cli::definition(), "", &mut walked);
+        let named: Vec<&str> = table.iter().map(|(name, _, _)| *name).collect();
+        let found: Vec<&str> = walked.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(found, named, "the table names every command, in order");
+        for ((name, command), (_, alone, options)) in walked.iter().zip(table) {
+            for (line, option) in lines(name, command) {
+                let fixed = super::fix(&format!("run `{line}`"), false).is_some();
+                let allowed = option.map_or(*alone, |option| options.contains(&option.as_str()));
+                assert_eq!(fixed, allowed, "{line}");
+            }
+        }
+    }
+
+    /// every command under `parent`, named by its words, in the order help lists them.
+    fn commands(parent: &clap::Command, path: &str, found: &mut Vec<(String, clap::Command)>) {
+        for command in parent.get_subcommands() {
+            let name = format!("{path} {}", command.get_name()).trim().to_owned();
+            found.push((name.clone(), command.clone()));
+            commands(command, &name, found);
+        }
+    }
+
+    /// command lines fetchloom takes for the command `name`: alone, then with each option of its
+    /// own, beside the option each adds. an option gets a value where it takes one, and another
+    /// option where it needs one, as `export --force` needs `--output`.
+    fn lines(name: &str, command: &clap::Command) -> Vec<(String, Option<String>)> {
+        let values = |arg: &clap::Arg| -> Vec<String> {
+            if !arg.get_action().takes_values() {
+                return vec![String::new()];
+            }
+            match arg.get_possible_values().first() {
+                Some(value) => vec![value.get_name().to_owned()],
+                // a word, a number or a SHA-256, whichever the option reads
+                None => vec!["x".to_owned(), "1".to_owned(), "0".repeat(64)],
+            }
+        };
+        let options: Vec<&clap::Arg> = command
+            .get_arguments()
+            .filter(|arg| !arg.is_global_set())
+            .filter(|arg| arg.get_long().is_some_and(|long| long != "help"))
+            .collect();
+        let flag = |arg: &clap::Arg| format!("--{}", arg.get_long().unwrap_or_default());
+        // a positional only `--` reaches, as the words `completions --names` reads, would follow
+        // every option, and no command needs one
+        let positionals: Vec<String> = command
+            .get_positionals()
+            .filter(|arg| !arg.is_last_set())
+            .map(|arg| values(arg).swap_remove(0))
+            .collect();
+        let mut companions = vec![String::new()];
+        companions.extend(
+            options
+                .iter()
+                .map(|other| format!("{} {}", flag(other), values(other).swap_remove(0))),
+        );
+        let mut tried = vec![(None, vec![String::new()])];
+        tried.extend(options.iter().map(|arg| (Some(flag(arg)), values(arg))));
+        tried
+            .into_iter()
+            .map(|(option, given)| {
+                let mut candidates = Vec::new();
+                for value in &given {
+                    for words in [positionals.join(" "), String::new()] {
+                        for companion in &companions {
+                            let option = option.clone().unwrap_or_default();
+                            let line =
+                                format!("fetchloom {name} {words} {option} {value} {companion}");
+                            candidates.push(line.split_whitespace().collect::<Vec<_>>().join(" "));
+                        }
+                    }
+                }
+                let line = candidates
+                    .iter()
+                    .find(|line| crate::cli::runs(line))
+                    .unwrap_or_else(|| panic!("no line of {candidates:?} runs"))
+                    .clone();
+                (line, option)
+            })
+            .collect()
+    }
+
     /// a report row is a verb line for stdout, colored as stdout decides apart from stderr, and
     /// quiet or `--json` print none.
     #[test]
@@ -2196,6 +2436,7 @@ mod tests {
             interactive: false,
             watched: false,
             links: false,
+            accessible: false,
         };
         let mut colored_story = Output::new(style(true), Level::Normal, false, false);
         colored_story.report_color = false;
@@ -2606,6 +2847,7 @@ mod tests {
             interactive: false,
             watched,
             links: false,
+            accessible: false,
         };
         let shows =
             |watched, level, json| Output::new(style(watched), level, json, false).shows_next();
@@ -2633,6 +2875,7 @@ mod tests {
             interactive: true,
             watched: true,
             links: false,
+            accessible: false,
         };
         let output = Output::new(style, Level::Normal, false, false);
         let bars = output.bars.as_ref().unwrap();
@@ -2771,10 +3014,32 @@ mod tests {
             interactive,
             watched: interactive,
             links: false,
+            accessible: false,
         };
         let mut output = Output::new(style, Level::Normal, false, false);
         output.bars = None;
         output
+    }
+
+    /// lines told while a person answers a question wait for the answer, a batch's plain lines
+    /// too, so none is written over the question where no bars hide behind it, as in accessible
+    /// output.
+    #[test]
+    fn lines_told_during_a_question_wait_for_the_answer() {
+        let output = telling(false);
+        output.asking(|| {
+            output.step("Resolving", "iris");
+            let _batch = output.ticker("Downloading", "iris.csv".to_owned(), [Some(81)]);
+            assert_eq!(
+                output.said(),
+                Vec::<String>::new(),
+                "nothing before the answer"
+            );
+        });
+        let said = output.said();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].contains("Resolving iris"), "{said:?}");
+        assert!(said[1].contains("Downloading iris.csv"), "{said:?}");
     }
 
     /// a terminal drops what a program wrote but had not yet shown when a ctrl-c comes, so a
@@ -2888,6 +3153,7 @@ mod tests {
             interactive: false,
             watched: false,
             links: false,
+            accessible: false,
         };
         let mut output = Output::new(style, Level::Normal, false, false);
         let screen = Screen::default();

@@ -10,7 +10,7 @@ use crate::project::{partial_bytes, told_a_stop};
 use crate::support::wait_until;
 use crate::support::{
     Part, Result, Routes, Running, Sandbox, Server, delete_folder, file, json, reply, sha256_hex,
-    text, without_copy_warning,
+    text, warned, without_copy_warning,
 };
 
 #[test]
@@ -33,9 +33,12 @@ fn an_automatic_name_that_is_taken_gets_a_number() -> Result {
     let document = json(&sandbox.run(&["add", &third.url, "--dry-run", "--json"])?)?;
     assert_eq!(
         document["warnings"],
-        serde_json::json!([
-            "iris was taken, so this one is iris-3; choose a name with --as <name>"
-        ])
+        serde_json::json!([{
+            "kind": "name.taken",
+            "message": "iris was taken, so this one is iris-3",
+            "details": [],
+            "help": "choose a name with --as <name>"
+        }])
     );
     Ok(())
 }
@@ -100,21 +103,63 @@ fn no_hints_keeps_the_story_and_drops_the_hints() -> Result {
     Ok(())
 }
 
+/// the same add again, with or without the name it gave, as a script run twice does, changes
+/// nothing and asks no server.
 #[test]
 fn adding_the_same_dataset_again_changes_nothing() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
     added(&sandbox, &server)?;
     let before = fs::read(sandbox.work().join("data.toml"))?;
-    let output = sandbox.run(&["add", &server.url])?;
-    let stderr = text(&output.stderr)?;
-    assert_eq!(output.status.code(), Some(0), "{stderr}");
-    assert_eq!(
-        stderr,
-        "         Ok iris is already in data.toml, its files are in data/iris\n"
-    );
-    assert_eq!(fs::read(sandbox.work().join("data.toml"))?, before);
+    let lock = fs::read(sandbox.work().join("data.lock"))?;
+    for args in [
+        &["add", &server.url][..],
+        &["add", &server.url, "--as", "iris"],
+    ] {
+        let output = sandbox.run(args)?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+        assert_eq!(
+            stderr,
+            "         Ok iris is already in data.toml, its files are in data/iris\n"
+        );
+        assert_eq!(fs::read(sandbox.work().join("data.toml"))?, before);
+        assert_eq!(fs::read(sandbox.work().join("data.lock"))?, lock);
+    }
     assert_eq!(server.requests().len(), 1, "nothing is downloaded twice");
+    Ok(())
+}
+
+/// a name data.toml has refuses another link, or the same link with other patterns, which only
+/// a person can choose between, so json hands no command to run: the one an agent once ran
+/// removed the dataset that had the name.
+#[test]
+fn a_name_data_toml_has_refuses_another_dataset_with_no_fix() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let before = fs::read(sandbox.work().join("data.toml"))?;
+    let other = server.url.replace("iris.csv", "wine.csv");
+    for args in [
+        &["--json", "add", &other, "--as", "iris"][..],
+        &[
+            "--json",
+            "add",
+            &server.url,
+            "--as",
+            "iris",
+            "--select",
+            "*.csv",
+        ],
+    ] {
+        let output = sandbox.run(args)?;
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let error = &json(&output)?["errors"][0];
+        assert_eq!(error["kind"], "usage", "{args:?}");
+        assert_eq!(error["fix"], serde_json::Value::Null, "{args:?}: {error}");
+        assert_eq!(fs::read(sandbox.work().join("data.toml"))?, before);
+    }
+    assert_eq!(server.requests().len(), 1, "a refused name asks nothing");
     Ok(())
 }
 
@@ -899,6 +944,48 @@ fn a_cancel_at_a_question_is_no_error() -> Result {
     Ok(())
 }
 
+/// with `FETCHLOOM_ACCESSIBLE=1`, the datasets a search finds are a numbered list drawn once,
+/// without an escape code to move the cursor, and the number typed picks one: a number out of
+/// range asks again, and q cancels as at the picker.
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+fn an_accessible_terminal_picks_a_dataset_by_its_number() -> Result {
+    let sandbox = Sandbox::new()?;
+    let mut catalogs = Vec::new();
+    let mut command = sandbox.command(&["add", "iris", "--dry-run"]);
+    for (variable, body) in SEARCHED {
+        let json = || reply("200 OK", &[("Content-Type", "application/json")], body);
+        let catalog = Server::start("/", (0..4).map(|_| json()).collect())?;
+        command.env(variable, &catalog.url);
+        catalogs.push(catalog);
+    }
+    command.env("FETCHLOOM_ACCESSIBLE", "1");
+    let asked = "or q to cancel: ";
+    let Some((_, screen)) = crate::support::typed(&sandbox.work(), &command, "", asked, "12\r2\r")?
+    else {
+        return Ok(());
+    };
+    assert_eq!(screen.matches(asked).count(), 2, "{screen}");
+    let second = screen
+        .lines()
+        .find_map(|line| line.strip_prefix("    2 "))
+        .and_then(|row| row.split_whitespace().next())
+        .ok_or_else(|| format!("no second row: {screen}"))?;
+    assert!(screen.contains(&format!("  Chose {second}\n")), "{screen}");
+    assert!(!screen.contains('\u{1b}'), "{screen:?}");
+    let Some((code, screen)) = crate::support::typed(&sandbox.work(), &command, "", asked, "q\r")?
+    else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(2), "{screen}");
+    assert!(
+        screen.contains("  Cancelled the choice of a dataset, so nothing changed\n"),
+        "{screen}"
+    );
+    assert_eq!(listed(&sandbox.work())?, Vec::<String>::new(), "{screen}");
+    Ok(())
+}
+
 /// no or ctrl-c at the question about a large download an add needs is a cancel, and the add has
 /// changed nothing by then: it writes data.toml and data.lock only once every file is in.
 #[cfg(target_os = "linux")]
@@ -1098,15 +1185,15 @@ fn a_list_line_whose_name_is_taken_says_how_to_rename_it() -> Result {
     fs::write(sandbox.work().join("links.txt"), links)?;
     let output = sandbox.run(&["--json", "add", "-i", "links.txt"])?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
-    let mut warnings = json(&output)?["warnings"].clone();
-    warnings.as_array_mut().unwrap().retain(|warning| {
-        warning.as_str() != Some("the drive holding data cannot link files, so files were copied")
+    let mut warnings = warned(&json(&output)?);
+    warnings.retain(|warning| {
+        warning != "the drive holding data cannot link files, so files were copied"
     });
     assert_eq!(
         warnings,
-        serde_json::json!([
+        [
             "iris was taken, so this one is iris-2; to name it yourself, rename its table in data.toml, and the next sync moves its pin to the new name"
-        ])
+        ]
     );
     Ok(())
 }

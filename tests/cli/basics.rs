@@ -15,6 +15,28 @@ fn version_prints_the_package_version() -> Result {
     Ok(())
 }
 
+/// `--version -v` names the commit the build came from, as a bug report needs, and the json of
+/// `--version` does too, with or without -v. a test build comes from a git checkout.
+#[test]
+fn the_version_names_the_commit_it_was_built_from() -> Result {
+    let sandbox = Sandbox::new()?;
+    let said = text(&sandbox.run(&["--version", "-v"])?.stdout)?;
+    let commit = said
+        .split(" \u{b7} commit ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .ok_or("no commit")?;
+    assert!(
+        matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "{said}"
+    );
+    for args in [&["--version", "--json"][..], &["--version", "-v", "--json"]] {
+        let document: Value = serde_json::from_slice(&sandbox.run(args)?.stdout)?;
+        assert_eq!(document["result"]["commit"], commit, "{args:?}");
+    }
+    Ok(())
+}
+
 /// `--help` lists every command and the options every command takes. the introduction above
 /// them is the welcome's, which `a_bare_run_prints_a_short_welcome_with_a_first_command` holds
 /// and `help_opens_like_the_first_run` finds here.
@@ -203,6 +225,17 @@ fn a_palette_recolors_output_and_a_typo_only_warns() -> Result {
         stderr.contains("FETCHLOOM_COLORS: kept the default for done=teal\n"),
         "{stderr}"
     );
+    let document: Value = serde_json::from_slice(
+        &sandbox
+            .command(&["help", "--json"])
+            .env("FETCHLOOM_COLORS", "unknown=red")
+            .output()?
+            .stdout,
+    )?;
+    assert_eq!(
+        document["warnings"][0]["kind"], "settings.colors_unread",
+        "{document}"
+    );
     Ok(())
 }
 
@@ -314,6 +347,7 @@ fn the_options_scope_names_are_the_ones_add_and_get_take() -> Result {
         (
             &[
                 &["add"][..],
+                &["get"],
                 &["remove"],
                 &["drop"],
                 &["sync"],
@@ -322,7 +356,7 @@ fn the_options_scope_names_are_the_ones_add_and_get_take() -> Result {
                 &["push"],
                 &["cache", "gc"],
             ][..],
-            "`add`, `remove`, `drop`, `sync`, `lock`, `build`, `push` and `cache gc` also take ",
+            "`add`, `get`, `remove`, `drop`, `sync`, `lock`, `build`, `push` and `cache gc` also take ",
         ),
         (&[&["add"][..], &["get"]], "`add` and `get` also take "),
         (&[&["add"][..]], "`add` takes "),
@@ -647,6 +681,32 @@ fn json_gets_one_document_whatever_the_command_line() -> Result {
     Ok(())
 }
 
+/// `--json` at a terminal is indented for a person to read, and in a pipe stays on one line for
+/// a program; both are the same one document, with no color and no progress.
+#[cfg(target_os = "linux")]
+#[test]
+fn json_is_indented_at_a_terminal_and_one_line_in_a_pipe() -> Result {
+    let sandbox = Sandbox::new()?;
+    let piped = text(&sandbox.run(&["--json", "--version"])?.stdout)?;
+    assert_eq!(piped.lines().count(), 1, "{piped}");
+    let version = sandbox.command(&["--json", "--version"]);
+    let Some((code, screen)) = crate::support::typed(&sandbox.work(), &version, "", "", "")? else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(0), "{screen}");
+    assert!(screen.starts_with("{\n  \"schema\": 1,\n"), "{screen}");
+    assert!(!screen.contains('\u{1b}'), "{screen}");
+    let mut documents = [
+        serde_json::from_str::<Value>(&screen)?,
+        serde_json::from_str::<Value>(&piped)?,
+    ];
+    for document in &mut documents {
+        document["work"]["elapsed_ms"] = 0.into();
+    }
+    assert_eq!(documents[0], documents[1]);
+    Ok(())
+}
+
 /// a mistyped command, option or dataset name exits 2, changes nothing and suggests the line
 /// typed with that one word fixed. `cli::usage::tests` guesses each word and
 /// `cli::tests::a_guess_keeps_every_other_word_of_the_command_line` rebuilds more lines; these
@@ -732,7 +792,7 @@ fn cli_output_non_unicode_paths_return_error_documents() -> Result {
         assert!(
             document["warnings"]
                 .as_array()
-                .is_some_and(|warnings| warnings.iter().any(|warning| warning
+                .is_some_and(|warnings| warnings.iter().any(|warning| warning["message"]
                     .as_str()
                     .is_some_and(|text| text.contains("done=teal"))))
         );

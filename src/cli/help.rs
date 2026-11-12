@@ -65,6 +65,9 @@ const ENVIRONMENT: &str = "fetchloom environment
 
   FETCHLOOM_CACHE      the cache folder, instead of the system's cache folder
   FETCHLOOM_OFFLINE    1 works offline, as --offline does
+  FETCHLOOM_RESOURCES  lean, default or max: lean spends less memory and runs
+                       fewer downloads at once, max runs more; FETCHLOOM_JOBS,
+                       FETCHLOOM_MEMORY and the like still win over it
   FETCHLOOM_JOBS       how many files download at once, 1 to 256; 8 by default
   FETCHLOOM_HOST_JOBS  how many of those one site gets at once, 1 to 256;
                        4 by default
@@ -108,6 +111,8 @@ const ENVIRONMENT: &str = "fetchloom environment
   FETCHLOOM_TRACE      a file to write a timeline of the run to, for profiling
   FETCHLOOM_COLORS     other colors, as done=blue:accent=#d787ff
   FETCHLOOM_NO_HINTS   1 drops the hint: and next: lines
+  FETCHLOOM_ACCESSIBLE 1 asks on plain lines, takes a choice by its number and
+                       draws no live progress, for screen readers
   FETCHLOOM_KEYRING    0 keeps keys out of the system's credential store
   FETCHLOOM_BUILDING   set by fetchloom build for its steps: the project
                        a fetchloom inside a step may not lock
@@ -142,7 +147,8 @@ more: https://nikhil-yn-aix.github.io/fetchloom/user/reference/environment.html"
 const EXIT_CODES: &str = "fetchloom exit codes
 
     0  success, even when sync kept edited files; status shows them
-    1  unconfirmed or lock.outdated: say yes with --yes, or run fetchloom lock
+    1  unconfirmed or lock.outdated: say yes with --yes, or run fetchloom lock.
+       data.not_ready: sync --strict or status --check found data not ready
     2  usage: a mistake on the command line
    10  reference.*, source.invalid: the link or id is wrong, or names nothing
    20  network.*, offline.missing: retry later, or go online

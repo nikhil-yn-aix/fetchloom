@@ -549,10 +549,10 @@ fn an_archive_saved_under_another_kind_of_name_gets_a_warning() -> Result {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
     assert_eq!(fs::read(sandbox.work().join("iris_uci.csv"))?, zipped);
     assert_eq!(
-        json(&output)?["warnings"],
-        serde_json::json!([
+        crate::support::warned(&json(&output)?),
+        [
             "iris_uci.csv holds the archive iris.zip, kept packed as it came; use `--dir iris` to unpack it into a folder"
-        ])
+        ]
     );
     let named = sandbox.run(&["get", &server.url, "-o", "iris.zip"])?;
     let stderr = text(&named.stderr)?;
@@ -1021,6 +1021,52 @@ fn fetchloom_retries_sets_how_often_a_request_is_tried_again() -> Result {
     Ok(())
 }
 
+/// a server still refusing at the last try is named in json by whose side the trouble is on,
+/// as scripts match it: a busy server's 503 as `network.status`, a 429 as `network.rate_limited`.
+/// neither answer says when to come back, so each spends a try.
+#[test]
+fn giving_up_names_a_busy_or_limiting_server_by_its_kind() -> Result {
+    for (status, kind, help) in [
+        (
+            "503 Service Unavailable",
+            "network.status",
+            "127.0.0.1 is having trouble",
+        ),
+        (
+            "429 Too Many Requests",
+            "network.rate_limited",
+            "127.0.0.1 is limiting requests",
+        ),
+    ] {
+        let sandbox = Sandbox::new()?;
+        let refused = || reply(status, &[("Content-Length", "0")], b"");
+        let server = Server::start(PATH, vec![refused(), refused()])?;
+        let output = sandbox
+            .command(&["--json", "get", &server.url])
+            .env("FETCHLOOM_RETRIES", "1")
+            .output()?;
+        assert_eq!(output.status.code(), Some(20), "{}", text(&output.stdout)?);
+        let error = &json(&output)?["errors"][0];
+        assert_eq!(error["kind"], kind);
+        assert_eq!(
+            error["message"],
+            format!(
+                "gave up on 127.0.0.1 after 2 tries: 127.0.0.1 answered {}",
+                &status[..3]
+            )
+        );
+        assert_eq!(
+            error["help"],
+            format!(
+                "{help}; run `fetchloom --json get {}` again later",
+                server.url
+            )
+        );
+        assert_eq!(server.requests().len(), 2);
+    }
+    Ok(())
+}
+
 /// zenodo's answer once its limit is used up: a 429 that says when the limit resets, by the
 /// host's clock in `Date`, which is fixed here so the machine's own clock decides nothing.
 fn rate_limited(reset: u64, retry_after: u64) -> Vec<Part> {
@@ -1292,6 +1338,58 @@ fn a_large_download_cancelled_at_its_question_is_no_error() -> Result {
             "{keys:?}"
         );
     }
+    Ok(())
+}
+
+/// with `FETCHLOOM_ACCESSIBLE=1`, a terminal that cannot redraw, as under `TERM=dumb`, still
+/// gets the question about a large download, on plain lines without one escape code, and yes
+/// downloads it. CI, a coding agent and --json still never ask.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_accessible_terminal_asks_on_plain_lines_and_ci_never_does() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, (0..8).map(|_| file(IRIS, "\"v1\"")).collect())?;
+    let get = |args: &[&str], unattended: Option<(&str, &str)>| {
+        let mut command =
+            sandbox.command(&[&["get", &server.url, "-o", "iris.csv"], args].concat());
+        // the plain line that tells the download begins comes as its size is known, as the
+        // question does, and never inside it
+        command
+            .env("FETCHLOOM_ASK_ABOVE", "1")
+            .env("FETCHLOOM_ACCESSIBLE", "1")
+            .env("FETCHLOOM_TEST_TICKER", "on")
+            .env("TERM", "dumb");
+        if let Some((name, value)) = unattended {
+            command.env(name, value);
+        }
+        command
+    };
+    for (args, unattended) in [
+        (&[][..], Some(("CI", "true"))),
+        (&[][..], Some(("CLAUDECODE", "1"))),
+        (&["--json"][..], None),
+    ] {
+        let Some((code, screen)) =
+            crate::support::typed(&sandbox.work(), &get(args, unattended), "", "", "")?
+        else {
+            return Ok(());
+        };
+        assert_eq!(code, Some(1), "{args:?} {unattended:?}: {screen}");
+        assert!(
+            !screen.contains("[y/N]"),
+            "{args:?} {unattended:?}: {screen}"
+        );
+    }
+    let Some((code, screen)) =
+        crate::support::typed(&sandbox.work(), &get(&[], None), "", "[y/N] ", "y\r")?
+    else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(0), "{screen}");
+    let asked = format!("download iris.csv ({} B)? [y/N] y\n", IRIS.len());
+    assert!(screen.contains(&asked), "{screen}");
+    assert!(!screen.contains('\u{1b}'), "{screen:?}");
+    assert_eq!(fs::read(sandbox.work().join("iris.csv"))?, IRIS);
     Ok(())
 }
 

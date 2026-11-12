@@ -26,7 +26,7 @@ use crate::digest::{self, Sha256};
 use crate::error::{Error, Kind};
 use crate::name;
 use crate::net::Net;
-use crate::output::Output;
+use crate::output::{Output, Warning};
 use crate::plan;
 use crate::project::lock::{self, Lock};
 use crate::project::manifest::{self, Manifest, Source};
@@ -463,9 +463,10 @@ fn stopped(context: &Context, error: Error, restored: bool) -> Error {
     }
     if !restored {
         // the error's details give the steps that put them back
-        context
-            .output
-            .warn("stopped, but data.toml and data.lock could not be put back as they were");
+        context.output.warn(
+            Warning::ProjectNotRestored,
+            "stopped, but data.toml and data.lock could not be put back as they were",
+        );
         return error;
     }
     // what a stopped download kept stays in the details, so the same add continues from there.
@@ -566,10 +567,12 @@ async fn add_held(
         open_cache()?
     };
     let mut addition = resolve_typed(context, &net, &args, (link, &parsed), manifest).await?;
-    if args.name.is_none()
-        && let Some(name) =
-            Sources::new(manifest, old.as_ref()).present(&addition.entry, &addition.listing)
-    {
+    // a name --as gives that data.toml has got this far only for the same link
+    let present = match &args.name {
+        Some(asked) => manifest.datasets.contains_key(asked).then(|| asked.clone()),
+        None => Sources::new(manifest, old.as_ref()).present(&addition.entry, &addition.listing),
+    };
+    if let Some(name) = present {
         let work = Loop::new(context, project, net, cache);
         let present = Present {
             name: &name,
@@ -723,6 +726,9 @@ async fn import_held(
         units::count(walked.files.len() as u64, "file", "files"),
         units::size(walked.bytes())
     );
+    // the walk's list of files is read for the last time above; freed here, it stays out of the
+    // peak of placing them
+    drop(walked);
     if let Some(name) = supplied {
         let work = Loop::new(context, project, net, cache).telling(&name);
         let imported = Imported {
@@ -1094,16 +1100,21 @@ fn walk_import(
 
 /// warns about the links and special files below `shown` that an import left out.
 fn tell_skipped(output: &Output, shown: &str, skipped: &[String]) {
-    match skipped {
-        [] => {}
-        [one] => output.warn(&format!(
+    let said = match skipped {
+        [] => return,
+        [one] => format!(
             "left out {one} in {shown}, a link or a special file, which fetchloom never follows or imports"
-        )),
-        [first, ..] => output.warn(&format!(
+        ),
+        [first, ..] => format!(
             "left out {} in {shown}, such as {first}, which fetchloom never follows or imports",
-            units::count(skipped.len() as u64, "link or special file", "links and special files")
-        )),
-    }
+            units::count(
+                skipped.len() as u64,
+                "link or special file",
+                "links and special files"
+            )
+        ),
+    };
+    output.warn_detailed(Warning::ImportSkipped, &said, None, skipped);
 }
 
 /// says what an import left out as the system's own, such as finder's `.DS_Store`.
@@ -1747,8 +1758,15 @@ fn validate_add(
     let parsed = Reference::parse(link)?;
     engine::tell_raw(&context.output, link, &parsed.reference);
     parsed.check_shareable()?;
-    // no answer from the source changes whether the name --as gives is usable
-    if let Some(asked) = args.name.as_deref() {
+    // no answer from the source changes whether the name --as gives is usable. the dataset of
+    // that name added again from the same link is a repeat, which `again` checks
+    if let Some(asked) = args.name.as_deref()
+        && manifest
+            .datasets
+            .get(asked)
+            .and_then(manifest::Entry::source)
+            .is_none_or(|source| source.reference != stored_reference(link, &parsed))
+    {
         usable(asked, manifest)?;
     }
     // the origin the person typed, such as a dataverse install on a university network
@@ -2075,12 +2093,14 @@ fn close(work: &Loop<'_>, private: &[url::Origin]) {
         allowed
             .origins
             .extend(rest.iter().map(|origin| (*origin).clone()));
-        context.output.warn_with(
+        context.output.warn_detailed(
+            Warning::NetworkPrivateOrigin,
             &format!(
                 "a later run downloads from {}, {what}, only once allowed_origins lists {them}",
                 units::listed(&named, "and")
             ),
-            &allowed.remedy(last),
+            Some(&allowed.remedy(last)),
+            &named,
         );
     }
     let committed = committed(work.project);
@@ -2491,6 +2511,7 @@ fn free_name(
         return Err(taken(&name));
     };
     output.warn_with(
+        Warning::NameTaken,
         &format!("{name} was taken, so this one is {numbered}"),
         rename,
     );
@@ -2708,6 +2729,7 @@ mod tests {
             interactive: false,
             watched: false,
             links: false,
+            accessible: false,
         };
         let mut context = Context::new(Output::new(style, Level::Quiet, false, false));
         let root = std::path::Path::new(std::path::MAIN_SEPARATOR_STR);
@@ -2735,6 +2757,7 @@ mod tests {
             interactive: false,
             watched: false,
             links: false,
+            accessible: false,
         };
         let output = Output::new(style, Level::Normal, false, false);
         let system: Vec<String> = (0..1001).map(|n| format!("f{n}/.DS_Store")).collect();

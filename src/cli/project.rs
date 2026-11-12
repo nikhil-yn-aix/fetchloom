@@ -21,7 +21,7 @@ use super::{Context, open_cache, peek_cache};
 use crate::digest;
 use crate::error::{Error, Kind};
 use crate::name;
-use crate::output::Output;
+use crate::output::{Output, Warning};
 use crate::plan;
 use crate::project::lock::merge;
 use crate::project::lock::{self, Drift, Lock};
@@ -129,9 +129,11 @@ pub(super) fn remind_lists(context: &Context) {
             "run `git add data.lock.d` before you commit: git does not have {named}{since}"
         ));
     } else {
-        output.warn_with(
+        output.warn_detailed(
+            Warning::GitLockPartUntracked,
             &format!("git does not have {named}{since}"),
-            "run `git add data.lock.d` before you commit, since `git commit -a` leaves new files out",
+            Some("run `git add data.lock.d` before you commit, since `git commit -a` leaves new files out"),
+            &missing,
         );
     }
 }
@@ -248,7 +250,12 @@ pub(super) fn warn_recipe_code(output: &Output, project: &Project, manifest: &Ma
         let Some((said, help)) = uncommitted(&files, ignored) else {
             continue;
         };
-        output.warn_with(&said, &help);
+        output.warn_detailed(
+            Warning::GitCodeUntracked,
+            &said,
+            Some(&help),
+            files.iter().map(|file| &file.file),
+        );
         if files.len() > 1 {
             for file in &files {
                 output.detail(&file.file);
@@ -322,7 +329,28 @@ fn uncommitted(files: &[Uncommitted<'_>], ignored: bool) -> Option<(String, Stri
     ))
 }
 
+/// `sync`, and with `--strict` the `data.not_ready` error, keeping what the sync did, when the
+/// data it was asked for is not ready to use once it is done.
 pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, Error> {
+    let strict = args.strict.then(|| args.names.clone());
+    let report = sync_as_asked(context, args).await?;
+    let (Some(names), Some(placement)) = (strict, &report.placement) else {
+        return Ok(report);
+    };
+    let project = Project {
+        root: report.project.clone(),
+    };
+    let scope = if names.is_empty() {
+        Scope::All
+    } else {
+        Scope::Only(names.into_iter().collect())
+    };
+    let unready = super::status::ready::after_sync(&project, &scope, placement)?;
+    super::status::ready::ready(&unready).map_err(|error| error.with_report(&report))?;
+    Ok(report)
+}
+
+async fn sync_as_asked(context: &Context, args: args::Sync) -> Result<Report, Error> {
     let project = find(&context.output)?;
     let dry_run = args.dry.dry_run;
     // a dry run changes nothing, so like `lock --check` it needs no hold
@@ -1457,6 +1485,7 @@ pub(super) fn dry_run_done(output: &Output, nothing_to_do: Option<&str>) {
 pub(super) fn register(work: &Loop<'_>) {
     if let Err(err) = work.cache.register(&work.project.root) {
         work.context.output.warn_with(
+            Warning::CacheUnregistered,
             &format!(
                 "could not add this project to the cache's list of projects in {}: {err}. `fetchloom cache gc` may then delete files this project needs",
                 work.cache.root().display()
@@ -1668,6 +1697,7 @@ pub(crate) mod tests {
             interactive: false,
             watched: false,
             links: false,
+            accessible: false,
         };
         let context = Context::new(Output::new(style, Level::Quiet, false, false));
         (dir, project, context)
@@ -1752,6 +1782,7 @@ pub(crate) mod tests {
             interactive: false,
             watched: false,
             links: false,
+            accessible: false,
         };
         let mut context = Context::new(Output::new(style, Level::Quiet, false, false));
         context.offline = crate::net::Offline::Flag;

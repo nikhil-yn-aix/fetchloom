@@ -24,6 +24,7 @@ every change measured with the current harness, one row each: what it gained whe
 | flushing | a waiting group of finished downloads named after at most 1 s | a second project on a shared cache 26.4 to 12.9 s | kept | [shared cache](#a-second-run-on-a-shared-cache-2026-11-12) |
 | flushing | one flush per file instead of one `syncfs` a batch | ext4 s3 1.567 | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | flushing | the first 64 files of every batch flushed on their own | ext4 s1 1.078, peak memory 1.151 | dropped | [busy disk](#flushing-a-few-files-on-a-busy-disk-2026-11-09) |
+| archives | budget an explicit thread cap only for pending readers | xfs time 0.689 glibc / 0.703 musl; small musl +2.03 MiB, within the default budget | kept, reported memory cost | [reader budgets](#pending-archive-reader-budgets-2026-11-12) |
 | archives | archive staging spread over 16 folders | ext4 s4 0.798, xfs s4 0.830 | kept | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | archives | no-replace rename for new objects | ext4 s4 1.090 | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | archives | xfs staging through `O_TMPFILE` | xfs s4 0.955 [0.914, 1.026] | dropped, no win | [lab](#ab-passes-on-the-linux-lab-2026-11) |
@@ -32,8 +33,11 @@ every change measured with the current harness, one row each: what it gained whe
 | placement | a hardlink's details taken from its object | xfs s4 0.933 | kept | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | placement | placement work per file cut | 100,000 files 0.840 | kept | [placement](#ab-passes-on-placement-and-startup-2026-11) |
 | placement | each dataset's folder found with one lookup | sync of 40,000 datasets 9.68 to 6.33 s | kept | [list of links](#adding-a-list-of-links-2026-11-12) |
+| placement | an import's list of walked files freed before its files are placed | import of 100,000 files peak memory 0.890 on glibc, 0.908 on musl; wall flat | kept | [import](#an-import-of-100000-files-2026-11-12) |
 | placement | small copies instead of reflinks on xfs | xfs s4 1.245 | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | placement | parent folder handles kept between batches | s5 1.268 and 1.297 | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
+| placement | stop the copy loop after a short completed block | ext4 primitive 0.941; tmpfs noisy; no whole-command win established | dropped, below the bar | [short copies](#short-copy-eof-dispatch-2026-11-12) |
+| project state | reuse an intact racy hash within one survey | `status --verify` of 32 MiB: musl 0.544, glibc 0.563; controls and memory within noise | kept | [racy hashes](#reusing-racy-hashes-within-a-survey-2026-11-12) |
 | project state | project scan in bounded parallel batches | status at 100,000 files 0.600 to 0.442 s | kept | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | project state | one pool of scan workers for the whole walk | settled sync of 100,000 files 0.902, but of 10,000 1.052 | dropped | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
 | project state | the state's map built in one pass | settled sync of 100,000 files 0.784, but peak memory 1.148 | dropped | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
@@ -45,6 +49,9 @@ every change measured with the current harness, one row each: what it gained whe
 | lock and names | `path` and `sync <name>` read only the named folder, state records, pins and lock lines (five changes) | `path` of 3 files beside 100,000 415 to 29 ms, peak memory 0.305; `sync` 392 to 30 ms | kept | [named commands](#commands-that-name-a-dataset-2026-11-12) |
 | lock and names | the number of processors read once a run | 0.997 | dropped, no win | [named commands](#commands-that-name-a-dataset-2026-11-12) |
 | lock and names | waiting `path` calls finish once the project is ready | 32 waiters 3.24 to 0.25 s | kept | [lab](#ab-passes-on-the-linux-lab-2026-11) |
+| lock and names | a merge's data.toml edits made on one reading of each side | merge of 2,000 datasets 18.0 to 0.33 s, of 1,000 4.0 to 0.10 s; 1 and 10 flat | kept | [merge](#a-merge-of-many-datasets-2026-11-12) |
+| lock and names | a drop across datasets written in one edit, its planned files counted once | drop of a file from each of 2,000 datasets 8.8 to 0.07 s; 1 and 10 flat | kept | [drop](#a-drop-across-many-datasets-2026-11-12) |
+| lock and names | `list` builds only the view it shows | `--json list <name>` of 100,000 files 0.815, peak memory 0.746; `list` of them 0.899; 1 and 10 flat | kept | [list](#listing-only-what-is-shown-2026-11-12) |
 | cache | the cache report's copies pass on parallel workers | 100,000 placed files 0.82 to 0.60 s, same peak memory | kept | [cache report](#the-cache-report-on-100000-placed-files-2026-11-11) |
 | push | files written, flushed by the batch rule, then read back | first push of 10,000 small files 36.7 to 2.7 s | kept | [folder mirror](#pushing-into-a-folder-mirror-2026-11-11) |
 | push | a push's unfinished files spread over 16 folders | 100,000 files 0.729, but 50 files 1.046 | dropped | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
@@ -357,6 +364,153 @@ a stopped run pays the whole bound when a blocking task outlives it: `status --v
 | 1 s | 1,001.12 ms | 1,001.12 ms |
 
 a second SIGINT sent as `Stopped` showed did not shorten the wait at 100 ms or 1 s, since the run's listener goes with the runtime; a second ctrl-c while the command still runs exits 130 from a runtime thread without the wait.
+
+## pending archive reader budgets, 2026-11-12
+
+with 12 available CPUs and an explicit cap of eight threads, unpacking asked for three archive readers and budgeted one writer for each. when only one archive needed reading, two reader reservations went unused. the change clamps that explicit reader count to the archives still pending after cache reuse, leaving one reader and seven writers for this case. the unset default keeps the same budget as before; no flush, publication or placement policy changes.
+
+one switched release build per libc, from d0176dd7, compared fresh `sync --locked` runs with `FETCHLOOM_THREADS=8`. each arm used the same project and cache paths, a new empty cache, the same loopback HTTP source and an independently checked zip. the larger fixture held 10,000 distinct 4 KiB files; the small control held 32. the table gives 12 clean interleaved pairs per row, after warmups, with paired bootstrap intervals. ext4 was on nvme; xfs, btrfs and FAT32 were mounted images on that storage. only bounded wall-time batches held the shared lock, on cores 12–23. flagged load bursts stay in the raw records, not in these time estimates.
+
+| files and filesystem | build | before s [range] | after s [range] | time ratio [95%] | peak RSS MiB, before to after | peak RSS ratio [95%] |
+|---|---|---|---|---|---|---|
+| 10,000 × 4 KiB, xfs | glibc | 2.152 [2.084, 2.332] | 1.493 [1.408, 1.541] | 0.689 [0.672, 0.700] | 36.26 to 37.62 | 1.019 [0.904, 1.211] |
+| 10,000 × 4 KiB, xfs | musl | 2.200 [2.084, 2.285] | 1.557 [1.417, 1.606] | 0.703 [0.682, 0.715] | 127.84 to 127.63 | 0.991 [0.951, 1.057] |
+| 10,000 × 4 KiB, ext4 | glibc | 1.296 [1.252, 1.352] | 0.710 [0.655, 0.741] | 0.545 [0.533, 0.552] | 36.61 to 36.18 | 0.891 [0.852, 1.135] |
+| 10,000 × 4 KiB, ext4 | musl | 1.325 [1.286, 1.511] | 0.717 [0.660, 0.764] | 0.538 [0.501, 0.547] | 119.80 to 127.78 | 1.049 [0.993, 1.109] |
+| 10,000 × 4 KiB, btrfs | glibc | 2.120 [2.031, 2.321] | 1.956 [1.880, 2.071] | 0.926 [0.902, 0.935] | 31.45 to 30.80 | 0.978 [0.918, 1.013] |
+| 10,000 × 4 KiB, btrfs | musl | 2.080 [1.987, 2.281] | 2.011 [1.881, 2.161] | 0.959 [0.936, 0.978] | 121.61 to 109.91 | 0.909 [0.872, 0.951] |
+| 32 × 4 KiB, ext4 | glibc | 0.026 [0.025, 0.028] | 0.022 [0.021, 0.023] | 0.843 [0.797, 0.859] | 13.35 to 13.52 | 1.010 [0.989, 1.027] |
+| 32 × 4 KiB, ext4 | musl | 0.028 [0.026, 0.033] | 0.023 [0.022, 0.028] | 0.829 [0.803, 0.846] | 30.69 to 32.72 | 1.066 [1.064, 1.071] |
+| 32 × 4 KiB, FAT32 | glibc | 0.044 [0.043, 0.047] | 0.038 [0.037, 0.046] | 0.860 [0.835, 0.873] | 13.43 to 13.61 | 1.021 [0.996, 1.032] |
+| 32 × 4 KiB, FAT32 | musl | 0.045 [0.044, 0.046] | 0.039 [0.038, 0.042] | 0.875 [0.866, 0.887] | 30.70 to 32.71 | 1.066 [0.996, 1.066] |
+
+more of the requested threads now do useful work, at a measured memory cost. on musl, the small ext4 case added 2.03 MiB at the median, 6.6% [6.4%, 7.1%]; the 10,000-file ext4 case added 7.99 MiB, though its paired RSS interval was wide. the largest candidate peak in these cap-eight cases was 138.70 MiB (145.4 MB). these costs fit the owner's default memory budget of about 150 MB; they are not described as memory-neutral. peak RSS came from GNU time's child `wait4`, not the python harness's inherited RSS floor. a separate unlocked 12-pair memory counter also found growth on the small musl case, 1.036 [1.003, 1.148]; its wall samples are not qualification evidence.
+
+| control | build | pairs | before s [range] | after s [range] | time ratio [95%] | peak RSS ratio [95%] |
+|---|---|---|---|---|---|---|
+| 10,000 files, ext4, unset cap | glibc | 12 | 0.707 [0.681, 0.717] | 0.704 [0.680, 0.766] | 0.996 [0.990, 1.022] | 1.150 [0.898, 1.219] |
+| 10,000 files, ext4, unset cap | musl | 12 | 0.717 [0.670, 0.762] | 0.712 [0.677, 0.757] | 1.000 [0.988, 1.011] | 0.993 [0.930, 1.041] |
+| 10,000 files, xfs, unset cap | glibc | 12 | 1.460 [1.416, 1.517] | 1.479 [1.429, 1.619] | 1.005 [0.991, 1.035] | 1.001 [0.869, 1.051] |
+| 10,000 files, xfs, unset cap | musl | 12 | 1.503 [1.448, 1.599] | 1.497 [1.411, 1.748] | 0.991 [0.982, 1.038] | 1.022 [0.962, 1.047] |
+| 32 files, xfs, cap 1 | glibc | 12 | 0.034 [0.032, 0.037] | 0.033 [0.033, 0.036] | 0.984 [0.978, 1.024] | 0.995 [0.985, 0.998] |
+| 32 files, xfs, cap 1 | musl | 12 | 0.035 [0.032, 0.045] | 0.034 [0.032, 0.036] | 0.987 [0.949, 1.013] | 1.000 [0.995, 1.000] |
+| 3 archives × 1,000 files, xfs, cap 8 | glibc | 12 | 0.459 [0.429, 0.466] | 0.458 [0.432, 0.489] | 1.000 [0.982, 1.048] | 0.988 [0.947, 1.003] |
+| 3 archives × 1,000 files, xfs, cap 8 | musl | 12 | 0.453 [0.427, 0.477] | 0.461 [0.428, 0.622] | 1.010 [0.970, 1.093] | 0.986 [0.904, 1.047] |
+| 1 × 64 MiB member, xfs, cap 8 | glibc | 12 | 0.260 [0.246, 0.429] | 0.265 [0.247, 0.360] | 1.005 [0.958, 1.030] | 0.954 [0.884, 1.133] |
+| 1 × 64 MiB member, xfs, cap 8 | musl | 24 | 0.329 [0.234, 0.361] | 0.344 [0.238, 0.367] | 1.016 [0.994, 1.035] | 0.990 [0.975, 1.029] |
+
+the one-thread lean control keeps its inline, zero-writer path and showed no memory increase. this does not introduce resource levels or promise that any larger lean preset has been qualified. default, one-thread and three-archive controls keep the same effective budgets. the musl single-large-member control first gave 1.029 [1.014, 1.058]; an independent 12-pair confirmation, retaining the first pairs, gave the pooled result above. no control crossed the earlier lab's time-regression guard, a lower 95% bound above 1.02. that is not proof of exact equivalence: the large-member control still leaves a small effect unresolved.
+
+the combined settled-sync control, 10,000 files and 12 pairs, gave time ratios 1.007 [0.989, 1.019] on glibc and 0.998 [0.982, 1.013] on musl, with RSS ratios 1.001 and 1.000. startup had 60 pairs per build, ratios 1.004 [0.998, 1.014] and 0.982 [0.976, 0.995], with unchanged median RSS; startup takes neither changed path, so that fluctuation is not a speedup claim. every completed command's result and placed bytes were checked. exact commands, binary and harness hashes, samples, excluded rounds and the one intentionally cancelled window remain with the sweep outside the repository.
+
+the fixed-input budget regression expected one reader and seven writers for requested readers = 3, pending archives = 1 and cap = 8. the old calculation returned three readers and one writer. removing the clamp after the green run reproduced that failure. the cap-budget invariant also covers fewer pending readers.
+
+the change meets the 10% time-gain rule on ext4 and xfs, and the reported memory cost fits the updated budget rule. it is kept with the switch removed. this fixes an explicit-cap underutilization, not the default xfs gap against curl plus unzip.
+
+## reusing racy hashes within a survey, 2026-11-12
+
+`status --verify` and `sync --verify` hashed an intact file twice when its recorded time was as new as the state file's time: the racy check read it first, then verification read it again. the change keeps that first result on the in-memory placed record, without another set of paths. it leaves edited-versus-damaged handling and cache-doubt checks alone. the proof is never serialized or accepted from a state file; the record stayed 88 bytes on both sides of the layout check.
+
+one release experiment from d0176dd7 per libc ran both arms through a read-once switch, every arm once per seeded shuffled round. the following `status --verify` cases have 12 clean pairs each after warmups, on ext4 over nvme and an owned FAT32 image. state times were fixed to the files' recorded tick to exercise racy reads without sleeps. every fixture's bytes were independently checked; every command's JSON was checked. the shared machine's load bursts remain in the raw records, excluded by the predeclared rule and repeated. timed windows held the measurement lock on cores 12–23, for less than five minutes each.
+
+| files | build | before s [range] | after s [range] | time ratio [95%] | peak RSS ratio [95%] |
+|---|---|---|---|---|---|
+| 2 × 16 MiB, ext4 | glibc | 0.058 [0.056, 0.063] | 0.033 [0.032, 0.036] | 0.563 [0.558, 0.565] | 1.000 [0.985, 1.013] |
+| 2 × 16 MiB, ext4 | musl | 0.055 [0.054, 0.059] | 0.030 [0.029, 0.033] | 0.544 [0.540, 0.553] | 0.987 [0.987, 0.987] |
+| 2 × 16 MiB, FAT32 | glibc | 0.060 [0.058, 0.062] | 0.034 [0.032, 0.035] | 0.560 [0.552, 0.568] | 1.005 [0.998, 1.011] |
+| 2 × 16 MiB, FAT32 | musl | 0.059 [0.057, 0.061] | 0.032 [0.031, 0.037] | 0.543 [0.535, 0.553] | 0.991 [0.990, 0.996] |
+| 10,000 × 4 KiB, ext4 | glibc | 0.077 [0.072, 0.087] | 0.064 [0.063, 0.080] | 0.827 [0.803, 0.840] | 0.981 [0.975, 0.990] |
+| 10,000 × 4 KiB, ext4 | musl | 0.074 [0.073, 0.081] | 0.061 [0.060, 0.066] | 0.821 [0.813, 0.830] | 0.933 [0.929, 0.947] |
+| 100,000 × 32 B, ext4 | glibc | 0.670 [0.653, 0.693] | 0.562 [0.549, 0.606] | 0.837 [0.826, 0.857] | 1.001 [1.000, 1.003] |
+| 100,000 × 32 B, ext4 | musl | 0.652 [0.636, 0.682] | 0.549 [0.532, 0.599] | 0.840 [0.827, 0.882] | 0.953 [0.952, 0.955] |
+
+`sync --locked --verify` of the two 16 MiB files took 0.572 [0.564, 0.577] of its time on glibc and 0.564 [0.554, 0.568] on musl, with peak RSS ratios 1.000 [0.985, 1.011] and 1.000 [1.000, 1.000]. ordinary racy status, non-racy verification, settled status of 10,000 files and settled sync of 100,000 files stayed within noise on both builds; none of their time or memory intervals ended above 1.02. the 100,000-file verification peaked at median 79.0 MiB on glibc both ways and 135.2 to 128.9 MiB on musl.
+
+wall and CPU came from the interleaved harness. peak RSS came from GNU time's child `wait4`, not the python parent's inherited RSS floor; the original harness value is retained beside it. a separate syscall check of the two large files counted 142 to 100 reads on glibc and 137 to 95 on musl. full commands, samples, excluded rounds and build hashes remain with the sweep outside the repository. no native windows or macos performance claim is made.
+
+the fixed-input regression makes a file unavailable after its racy hash, then verifies that it is not reopened, an unchecked changed file is still found, and a racy edit stays an edit. the old code failed on the second open. disabling the new proof reproduced that failure. state round-trip checks reject a forged persisted proof, and the alias regression carries the proof with the record; these checks also passed on FAT32.
+
+the change meets the 10% keep rule without a measured control regression. it is kept, with the switch removed and the state format unchanged.
+
+## short-copy EOF dispatch, 2026-11-12
+
+the operating-system sweep of a8f9dad7 found that `copy_stoppable` calls `io::copy` again after a short completed 1 MiB block has already reached EOF. an optimized standalone Rust reproduction of that loop copied 10,000 distinct 4 KiB files, one binary with a runtime switch, each arm once per seeded shuffled round after a warmup. every output was checked outside the clock. these are primitive measurements, not timings of a changed fetchloom command.
+
+| filesystem | rounds | current loop, median and range | short-block stop, median and range | new/old [95%] |
+|---|---:|---|---|---|
+| ext4 over nvme | 10 | 0.454 s, 0.449 to 0.464 s | 0.429 s, 0.421 to 0.438 s | 0.941 [0.932, 0.949] |
+
+strace counted one fewer `copy_file_range`, one fewer `sendfile` and two fewer `statx` calls per file, 40,000 calls across this fixture. tmpfs medians suggested about 11% less time, but the first batch and its repeat both contained unrelated-load bursts, so neither supplied a clean acceptance result. the memory fields of those early runs also inherited the harness parent's RSS floor and are not memory-regression evidence.
+
+the ext4 gain is below the 10% keep rule, and there is no checked whole-command win. the change is dropped; the copy loop and its 1 MiB cancellation boundary stay unchanged. raw commands, counts and both noisy batches remain with the sweep outside the repository.
+
+## a merge of many datasets, 2026-11-12
+
+`lock` resolving a merge wrote data.toml's merged text one dataset at a time: each dataset taken from the other side read the merged text and the other side's text whole, copied the dataset in or took it out, and wrote the text again, so its time grew with the square of the datasets. it now reads each text once and makes every edit on one document, giving each new table the place reading the text again would give it. a layout it cannot follow alike, as dotted keys, a `[datasets]` header, datasets written inline, tables written out of the order their keys hold, or a copied dataset with tables of its own, takes the old way; a test compares the two over 3,000 generated layouts, and another counts that a merge of 200 datasets reads data.toml as often as one of 2.
+
+the fixtures are the scale map's: data.toml and data.lock in git's conflict lines, each side adding n datasets of one file to an empty base, run as `--json --offline lock --dry-run`. one release build of 7dc24bb chose the old or new way by `FETCHLOOM_EXP_MERGE_BATCH`; abh.py ran the two in interleaved rounds, seeded shuffled order, with the measure lock held, on cores 12-23 of the shared 24-core machine, 30 rounds at 1 and 10 datasets and 10 at 1,000 and 2,000. a ratio is the median of new over old with its 95% paired bootstrap interval from `bench/ab.py`.
+
+| datasets | glibc, old to new | new/old | musl, old to new | new/old |
+|---:|---|---|---|---|
+| 1 | 6.1 to 6.0 ms | 0.995 [0.979, 1.001] | 6.0 to 6.1 ms | 1.005 [0.996, 1.016] |
+| 10 | 7.1 to 6.7 ms | 0.956 [0.938, 0.972] | 6.9 to 6.5 ms | 0.952 [0.944, 0.961] |
+| 1,000 | 4.02 to 0.101 s | 0.0250 [0.0247, 0.0254] | 3.74 to 0.094 s | 0.0251 [0.0247, 0.0255] |
+| 2,000 | 17.99 to 0.326 s | 0.0179 [0.0176, 0.0183] | 15.02 to 0.286 s | 0.0191 [0.0188, 0.0193] |
+
+peak memory stayed the same at 1 and 10 datasets, fell to 0.947 and 0.925 at 1,000, and was 0.969 on glibc and 1.019 [1.014, 1.021] on musl at 2,000, 59.3 to 60.2 MiB. the merged text and everything `--json` printed matched byte for byte at every size. kept.
+
+what is left still grows with the square of the datasets, at a much smaller cost: each new table looks for the dataset it goes before and shifts the places after it by walking every table once, which is most of the 0.33 s at 2,000, and choosing which side's layout to keep takes each side's datasets out one at a time. going further needs an index of names and places kept beside the document's tables.
+
+## a drop across many datasets, 2026-11-12
+
+`drop` of files in many datasets wrote data.toml again for each dataset it changed, reading and writing the whole text once for each exclusion, each copied members table and each members table it took out, and before that counted each dataset's planned files by going through every planned file of the project. both grew with the square of the datasets. it now collects the changes, makes them on one reading of data.toml, and counts the planned files once. a layout reading data.toml again would change the order of, as dotted keys mixed with tables, takes the old way; a test compares the two over 5,000 generated layouts and changes, errors included, another counts that a drop across 60 datasets reads data.toml as often as one across 3, and two more hold the text a drop across four datasets writes and the refusal of the first dataset in name order left with no file.
+
+the fixtures are the scale map's: n datasets of two files each, `keep.bin` and `remove.bin`, run as `--json --offline drop --dry-run` of every `remove.bin`. one release build of 7dc24bb chose the old or new way by `FETCHLOOM_EXP_DROP_BATCH`, measured as in [a merge of many datasets](#a-merge-of-many-datasets-2026-11-12): 30 rounds at 1 and 10 datasets, 10 at 1,000 and 2,000.
+
+| datasets | glibc, old to new | new/old | musl, old to new | new/old |
+|---:|---|---|---|---|
+| 1 | 3.8 to 3.8 ms | 0.996 [0.985, 1.020] | 3.2 to 3.2 ms | 1.006 [0.987, 1.035] |
+| 10 | 4.1 to 3.9 ms | 0.936 [0.926, 0.951] | 3.7 to 3.6 ms | 0.962 [0.933, 0.973] |
+| 1,000 | 2.30 to 0.036 s | 0.0157 [0.0155, 0.0159] | 2.06 to 0.031 s | 0.0149 [0.0147, 0.0150] |
+| 2,000 | 8.83 to 0.070 s | 0.0080 [0.0077, 0.0083] | 8.31 to 0.056 s | 0.0067 [0.0067, 0.0068] |
+
+peak memory stayed the same at 1 and 10 datasets and within 1% at 1,000 and 2,000, the most 1.008 on musl at 2,000, 0.4 MiB, for the changes held until data.toml is written. what `--json` printed matched byte for byte at every size. kept.
+
+## listing only what is shown, 2026-11-12
+
+`list` built every view of every dataset whatever it showed: each file's path in its folder, sorted, and a list of sizes only summed, for a table that needs only counts; each pinned file with its link, which only `--json` prints; and every dataset's row for `list <name>`, which then kept one, still formatting its files under `--json`, which prints none of them. it now builds the view asked for: counts for the table and `--json`, paths for `list <name>` at a terminal, pinned files for `--json`, and the named dataset alone. a test holds what each of the four views shows for six kinds of dataset, among them an archive this machine recorded with a members table and one it never unpacked.
+
+the fixtures are the scale map's datasets-n, n datasets of one file, and files-n, one dataset of n files in data.lock.d, with their caches, run as `list` and `list <name>`, with and without `--json`. one release build of 7dc24bb chose the old or new way by `FETCHLOOM_EXP_LIST_VIEW`, measured as in [a merge of many datasets](#a-merge-of-many-datasets-2026-11-12): 30 rounds at 1 and 10, 15 at 40,000 datasets and 100,000 files.
+
+| case | glibc, old to new | new/old, peak memory | musl, old to new | new/old, peak memory |
+|---|---|---|---|---|
+| `--json list`, 40,000 datasets | 501 to 486 ms | 0.976 [0.964, 0.990], 0.952 | 322 to 313 ms | 0.982 [0.933, 0.988], 0.975 |
+| `--json list <name>`, 40,000 datasets | 320 to 301 ms | 0.939 [0.923, 0.961], 1.001 | 183 to 168 ms | 0.901 [0.889, 0.926], 1.000 |
+| `list`, 40,000 datasets | 482 to 457 ms | 0.950 [0.932, 0.962], 0.913 | 285 to 276 ms | 0.971 [0.960, 0.989], 0.963 |
+| `list <name>`, 40,000 datasets | 317 to 296 ms | 0.935 [0.920, 0.939], 1.001 | 182 to 168 ms | 0.924 [0.912, 0.931], 1.000 |
+| `--json list`, 100,000 files | 196 to 189 ms | 0.953 [0.948, 0.962], 0.915 | 161 to 154 ms | 0.948 [0.933, 0.975], 0.931 |
+| `--json list <name>`, 100,000 files | 238 to 192 ms | 0.815 [0.808, 0.824], 0.746 | 182 to 150 ms | 0.823 [0.819, 0.841], 0.931 |
+| `list`, 100,000 files | 169 to 151 ms | 0.899 [0.884, 0.906], 0.923 | 126 to 115 ms | 0.917 [0.909, 0.921], 0.899 |
+| `list <name>`, 100,000 files | 203 to 188 ms | 0.930 [0.907, 0.946], 0.851 | 153 to 149 ms | 0.973 [0.966, 0.989], 0.997 |
+
+at 1 and 10, the 32 cases on both builds came out between 0.99 and 1.05 at the median of 30 rounds. three intervals started above 1: `list <name>` of one dataset on glibc, `--json list` of 10 datasets and `list <name>` of 10 files on musl. 100 more rounds of each gave 1.003 [0.997, 1.012], 1.006 [0.996, 1.014] and 1.017 [0.998, 1.035]. peak memory at 1 and 10 stayed the same, or fell to 0.984 for the table on musl. every view printed the same bytes as before at every size. kept: what is left of a list's time is mostly reading data.toml and data.lock.
+
+## an import of 100,000 files, 2026-11-12
+
+`add <folder>` kept the list of files its walk found, each with its absolute path in the folder, until the end of the command, though the line telling what it copied was its last use: the list stayed alive while the import was pinned and its files placed, which is where the peak of a large import falls. the scale map's replay of 100,000 files found 12.4 MB of those paths and 7.3 MB of the list's spare room still live at the peak. the list is now freed once that line is written. the import tests hold the lines, warnings and pins it gives.
+
+the fixtures are the scale map's files-n folders, hardlinked into a folder of their own, run as `--json --offline --yes add <folder> --as imported` into an empty project with an empty cache of its own on ext4 over nvme, both made again before each run and deleted after it, outside the clock. one release build chose the old or new way by `FETCHLOOM_EXP_IMPORT_DROP`, measured as in [a merge of many datasets](#a-merge-of-many-datasets-2026-11-12): 30 rounds at 1 and 10 files, 30 and 20 at 10,000 on glibc and musl, 16 at 100,000. peak memory is the run's maximum RSS, from wait4.
+
+| files | build | wall, old to new | new/old | peak memory, old to new | new/old |
+|---:|---|---|---|---|---|
+| 1 and 10 | glibc | 8 and 13 ms, the same | 1.002 [0.989, 1.018], 1.010 [0.975, 1.024] | 14.0 MiB, the same | 1.000 |
+| 1 and 10 | musl | 13 and 12 ms, the same | 0.979 [0.974, 1.012], 0.999 [0.990, 1.014] | 18.6 MiB, the same | 1.000 |
+| 10,000 | glibc | 0.427 to 0.428 s | 1.002 [0.990, 1.013] | 31.9 to 30.4 MiB | 0.955 [0.948, 0.961] |
+| 10,000 | musl | 0.433 to 0.437 s | 1.007 [0.992, 1.026] | 118.5 to 120.7 MiB | 0.974 [0.953, 1.017] |
+| 100,000 | glibc | 4.61 to 4.64 s | 0.986 [0.979, 1.011] | 180.9 to 160.7 MiB | 0.890 [0.887, 0.890] |
+| 100,000 | musl | 4.30 to 4.34 s | 1.001 [0.988, 1.020] | 216.3 to 194.6 MiB | 0.908 [0.898, 0.927] |
+
+kept: 11% less peak memory for 100,000 files on glibc and 9% on musl, below the replay's 17% of heap, with no time interval away from 1. the import's time is mostly copying the files into the cache.
 
 ## evidence limits
 

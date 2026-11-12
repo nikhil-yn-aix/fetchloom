@@ -5,6 +5,7 @@
 ```sh
 fetchloom status
 fetchloom status --verify
+fetchloom status --check
 fetchloom status --json
 ```
 
@@ -17,6 +18,7 @@ fetchloom status [options]
 | option | effect |
 |---|---|
 | `--verify` | check the SHA-256 of every placed file, so a change that kept its size and time shows too |
+| `--check` | fail with `data.not_ready`, exit 1, when the data is not ready to use, naming each file or dataset with what makes it ready, as `sync --strict` does after a sync. it still changes nothing |
 
 [global options](README.md#global-options) also apply.
 
@@ -27,7 +29,7 @@ fetchloom status [options]
 3. report changed manifest entries, missing or different files, extra paths, unavailable archive trees and recipe results nothing here holds, one row on stdout for each, so `fetchloom status | grep Missing` or `fetchloom status > status.txt` gets them. the closing line, hints and warnings go to stderr; `-q` prints no rows.
 4. in a git repository, warn of each file git does not have that a clone needs: a list in [`data.lock.d`](../reference/data-lock.md#big-datasets) that data.lock names, and a file of a [recipe](../recipes.md)'s `code`, each with the `git add` that adds it. a code file `.gitignore` leaves out gets its own warning. with or without git, warn of each list in `data.lock.d` that data.lock no longer names, as after `git checkout -- data.lock` put an older one back, with the command that deletes it; status itself deletes nothing.
 
-status changes nothing. without `--verify` it is not a full integrity check: when nothing differs, its last line says what it compared, `Ok everything matches data.lock by size and time`. `--verify` hashes every placed file, lists the ones whose bytes changed as damaged, and ends with `Ok everything matches data.lock, checked byte for byte` when none did; `fetchloom sync --verify` puts them back. a project still as the last complete sync left it is settled, as `sync` finds it, and status lists only files fetchloom did not place.
+status changes nothing. without `--verify` it is not a full integrity check: when nothing differs, its last line says what it compared, `Ok everything matches data.lock by size and time`. `--verify` checks the hash of every placed file, reusing a hash this scan already checked, lists the ones whose bytes changed as damaged, and ends with `Ok everything matches data.lock, checked byte for byte` when none did; `fetchloom sync --verify` puts them back. a project still as the last complete sync left it is settled, as `sync` finds it, and status lists only files fetchloom did not place.
 
 when `iris.csv` is missing and `notes.txt` is extra, stdout holds the rows:
 
@@ -108,13 +110,13 @@ datasets and archives are never cut short, and JSON includes every difference.
 
 ## exit codes
 
-0 means status completed, even when it found differences. scripts must inspect every array. invalid usage exits 2; local and project errors use 50. see [exit codes](../reference/exit-codes.md) for all failure kinds.
+0 means status completed, even when it found differences. scripts must inspect every array, or ask for `--check`, which exits 1 with `data.not_ready` while the data is not ready to use: a dataset data.lock does not pin as data.toml asks, or no data.lock at all, a recipe that needs a build or whose result is not here, or a file data.lock places that is missing, outdated, damaged, edited, blocked or held by a file fetchloom did not place. extra files, those no dataset needs and datasets with `place = false` leave the data ready. invalid usage exits 2; local and project errors use 50. see [exit codes](../reference/exit-codes.md) for all failure kinds.
 
 ## common mistakes
 
 | symptom | cause | fix |
 |---|---|---|
-| exit 0 despite missing files | differences are results, not command failures | inspect arrays in JSON |
+| exit 0 despite missing files | differences are results, not command failures | inspect arrays in JSON, or use `status --check` |
 | a file shows as damaged that you did not touch | an edit through another project's link changed the cache's copy you share | run `fetchloom sync`; use `copy = true` on datasets you edit |
 | fewer paths appear in the terminal | a terminal shows 20 rows of each kind, and a gone folder as one row | run `fetchloom status \| less`, or use `--json` |
 | an unchanged file is outdated after `copy = true` | it still needs writable placement | run `fetchloom sync` |
