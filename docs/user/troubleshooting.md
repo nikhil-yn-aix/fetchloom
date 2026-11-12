@@ -20,7 +20,7 @@ fetchloom --version -v >> fetchloom-debug.txt
 
 the version line names the commit fetchloom was built from, or says `commit unknown, built outside git`. on windows, run these lines in cmd or powershell 7, since windows powershell 5.1 rewrites redirected stderr. attach `fetchloom-debug.txt`, the exit code, and the `data.toml` and `data.lock` entries for the dataset. the debug lines say where each file came from, why a file was hashed again, how it was placed, which host a key was sent to, and each retry and redirect.
 
-keys are never logged, and logins and known secret fields in links show as `***`, but a secret under a name fetchloom does not know can show. the log also names local paths and every link fetchloom asked for, search words included, so read the file before sharing it. `FETCHLOOM_LOG=fetchloom::net=debug` limits the log to one part of fetchloom when the full log is too long.
+keys are never logged. a link shows its login as `***`, and each value in its query or fragment too, unless the value's name is known to be harmless, such as `dl`, `version` or dropbox's `rlkey`, so a token under a name fetchloom does not know stays out of the log. the log also names local paths and every link fetchloom asked for, search words included, so read the file before sharing it. `FETCHLOOM_LOG=fetchloom::net=debug` limits the log to one part of fetchloom when the full log is too long.
 
 ## errors
 
@@ -91,7 +91,7 @@ fetchloom places nothing it cannot check, so the clone stays without the file. t
 | `error: the archive is cut short: a zip lists its files at its end, and that list is missing` | the zip the source serves ends early, as an upload stopped part way leaves one | ask the dataset's authors for a whole copy; until then `extract = false` on the dataset, or `--no-extract`, keeps the bytes as they are |
 | `error: the archive is damaged: it ends in the middle of a file` | a tar, compressed or not, ends early, as an upload stopped part way leaves one | ask the dataset's authors for a whole copy; until then `extract = false` on the dataset, or `--no-extract`, keeps the bytes as they are |
 | an archive has no dataset folder | it contains no regular files | use `extract = false` and sync to keep the packed archive |
-| a source returns an access refusal | access is unavailable or unsupported | check the source's [credentials and limits](sources/README.md) |
+| a source returns an access refusal | access is unavailable or unsupported | [sign in](signing-in.md) where the source takes a key, or check its page under [sources](sources/README.md) |
 | sync warns it could not add the project to the cache's list of projects | the cache folder could not be written | fix the cache folder's permissions and sync again before relying on `cache gc` to keep the project's files |
 | `cache gc` exits 50 after partial cleanup | some paths could not be removed or inspected | inspect `result.not_removed` causes; fix access or storage before retrying |
 | `cache verify` exits 30 | cached bytes changed | allow a later online sync to replace damaged objects, then sync affected projects |

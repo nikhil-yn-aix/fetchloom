@@ -45,12 +45,15 @@ every change measured with the current harness, one row each: what it gained whe
 | placement | small copies instead of reflinks on xfs | xfs s4 1.245 | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | placement | parent folder handles kept between batches | s5 1.268 and 1.297 | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | placement | stop the copy loop after a short completed block | ext4 primitive 0.941; tmpfs noisy; no whole-command win established | dropped, below the bar | [short copies](#short-copy-eof-dispatch-2026-11-12) |
+| project state | indexed selected-folder ranges | 40,000 named datasets: ratios 0.1312 glibc and 0.0687 musl; musl stress peak +0.75 MiB | kept | [folder ranges](#searching-selected-folder-ranges-2026-11-12) |
 | project state | reuse an intact racy hash within one survey | `status --verify` of 32 MiB: musl 0.544, glibc 0.563; controls and memory within noise | kept | [racy hashes](#reusing-racy-hashes-within-a-survey-2026-11-12) |
 | project state | project scan in bounded parallel batches | status at 100,000 files 0.600 to 0.442 s | kept | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | project state | one pool of scan workers for the whole walk | settled sync of 100,000 files 0.902, but of 10,000 1.052 | dropped | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
 | project state | the state's map built in one pass | settled sync of 100,000 files 0.784, but peak memory 1.148 | dropped | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
 | project state | the same map built in merged chunks | 0.85, but on musl peak memory 1.05 to 1.06 | dropped | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
 | project state | project state written as a stream | no measured win | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
+| lock and names | indexed pin membership and unique rename signatures | status at 40,000 0.146/0.254; 1,000 renames 0.0044/0.0031, musl +7.1 MiB | kept | [rename indexes](#indexing-pin-membership-and-renames-2026-11-12) |
+| lock and names | indexed export selection | 40,000 names wall 0.0367/0.0275, but musl peak 137.6–144.4 to 184.2–184.4 MiB | dropped, memory | [export selection](#indexing-export-selection-2026-11-12) |
 | lock and names | fast lock reader for commented locks | list at 100,000 files 0.213 to 0.100 s; peak memory 334 to 78 MB | kept | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | lock and names | `add -i` writes data.toml once for the whole list | 10,000 links 415 to 4.6 s | kept | [list of links](#adding-a-list-of-links-2026-11-12) |
 | lock and names | relocking looks datasets up in sets and maps | 40,000 links 31.7 to 21.6 s | kept | [list of links](#adding-a-list-of-links-2026-11-12) |
@@ -63,6 +66,7 @@ every change measured with the current harness, one row each: what it gained whe
 | cache | the cache report's copies pass on parallel workers | 100,000 placed files 0.82 to 0.60 s, same peak memory | kept | [cache report](#the-cache-report-on-100000-placed-files-2026-11-11) |
 | push | files written, flushed by the batch rule, then read back | first push of 10,000 small files 36.7 to 2.7 s | kept | [folder mirror](#pushing-into-a-folder-mirror-2026-11-11) |
 | push | a push's unfinished files spread over 16 folders | 100,000 files 0.729, but 50 files 1.046 | dropped | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
+| build | memoized immutable recipe-input contents, three versions | 4,000-recipe status ratios 0.0140 glibc and 0.0092 musl, but no-reuse controls slowed about 1% | dropped, control time | [recipe inputs](#memoizing-recipe-input-contents-2026-11-12) |
 | build | a step's exit wakes the build's watch | a 10,000-file recipe 0.889, but on musl peak memory 1.061 | dropped | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
 | process | transparent huge pages turned off | peak memory 0.33 to 0.73, but a no-op sync and placing slower. left on: 100,000 files 0.884 and the no-op 0.918, for peak memory 1.17 to 2.47 | dropped, huge pages stay on | [lab](#ab-passes-on-the-linux-lab-2026-11), [placement](#ab-passes-on-placement-and-startup-2026-11) |
 | process | mimalloc for libc's own allocations on musl | no-op sync 0.833 | kept | [placement](#ab-passes-on-placement-and-startup-2026-11) |
@@ -798,3 +802,255 @@ a local host allowed two successful requests per second, ten distinct 4 KiB file
 dropped. none of the comparisons reduced 429s by the required 20%; time differed by about 0.1%. one successful probe did not reveal the remaining quota, so widening immediately recreated the refusal burst. ordinary-file controls also ran on both libc targets and showed no established time or RSS regression. the proposed narrowing, its state and its switch are not shipped. red and mutation checks for serialization, old in-flight responses, widening and the `Retry-After` floor remain with the prototype evidence.
 
 raw evidence: `net2/results/quota-*-v3-1`, the frozen v3 source and executables, and `results/tests`. these are local HTTP fixtures, not a claim about every provider or HTTPS/HTTP/2 profile.
+
+## indexing pin membership and renames, 2026-11-12
+
+kept. pin membership now searches the already name-sorted pin vectors. rename matching groups each source's spec and `extract`, or each recipe's input names, run words, code paths and variables, once. a signature must belong to exactly one old and one eligible new name. moved pins are moved rather than cloned; named runs still copy out-of-scope pins. no persisted state changes.
+
+one release executable per libc, built from 27811da3 with `FETCHLOOM_EXP_PIN_INDEX` read once, compared the old and new paths. the flag and old paths were then removed. rustc 1.99.1, glibc 2.39 and the default musl allocator, ext4 nvme, offline JSON commands with warm data: `status` and settled `lock` at 1, 10, 1,000 and 40,000 datasets, unique rename forecasts at 1, 10, 600 and 1,000, and a 100,000-file ordinary status control. every row uses the same binary and input on both sides. output equality was checked separately.
+
+`abh.py` shuffled each pair on cores 12–23 at nice 0 under the measurement lock, released between bounded groups. load-burst pairs were retained but excluded as whole pairs, then replaced. the initial tiny rename batches were repeated: a 0.5 s pre-batch load probe without another warmup had made their first arms slower. the reported tiny runs warm up after each acquisition. times are medians, with 95% percentile bootstrap intervals; ratios bootstrap paired log ratios through `bench/ab.py` with 20,000 resamples. these intervals do not establish exact equality or correct for checking several workloads.
+
+RSS is a separate GNU-time child measurement on cores 0–11 at nice 10, without the wall lock: median [minimum, maximum] of per-process peaks, not the Python-parent floor in `abh.py`'s wait4 field. there are five native observations per arm through 1,000 entries and three above it. small-n RSS stays within its observed spread. the 1,000-rename musl stress case spends 7.1 MiB more, reaching 36.0 MiB; this is a reported memory cost, not a memory-neutral claim. the ordinary 100,000-file control remains below the 150 MB budget. the 40,000-dataset musl status and lock cases already exceeded that ordinary-workload target; their additional peaks are under 1 MiB. MB is decimal and MiB is binary.
+
+a later independent native-RSS check used 32 pairs for each one- and ten-dataset status, lock and rename case. no interval established an RSS increase: every glibc interval included 1, and each musl interval either included 1 or favored lower RSS. the one-dataset musl rename used about 2 MiB less. those observations are retained separately; the table below still shows the original native sample, rather than silently replacing it.
+
+an allocator diagnostic changed only `MIMALLOC_PURGE_DELAY` to 0: the 1,000-rename musl peaks became 20.4/20.1 MiB, versus 28.9/36.0 MiB at the shipped 1,000 ms delay. that supports a retention explanation, but neither an allocator change nor the diagnostic's lower memory is part of this keep decision. all tables below use the default allocator policy.
+
+| libc | workload | n | before ms [95%] | after ms [95%] | paired ratio [95%] | peak RSS MiB, before → after |
+|---|---|---:|---|---|---|---|
+| glibc | status, datasets | 1 | 3.763 [3.721, 3.803] | 3.768 [3.737, 3.833] | 1.0032 [0.9929, 1.0113] | 10.36 [10.09, 10.56] → 10.37 [10.12, 10.76] |
+| musl | status, datasets | 1 | 3.847 [3.814, 3.924] | 3.864 [3.792, 3.927] | 0.9944 [0.9832, 1.0181] | 14.95 [14.95, 14.95] → 14.95 [14.94, 14.95] |
+| glibc | lock, datasets | 1 | 4.350 [4.271, 4.418] | 4.427 [4.345, 4.567] | 1.0064 [0.9963, 1.0244] | 11.70 [11.25, 11.80] → 11.76 [11.60, 11.79] |
+| musl | lock, datasets | 1 | 3.908 [3.825, 4.014] | 3.991 [3.936, 4.073] | 1.0090 [0.9879, 1.0436] | 14.93 [14.93, 14.93] → 14.93 [14.80, 14.93] |
+| glibc | status, datasets | 10 | 4.381 [4.245, 4.492] | 4.378 [4.268, 4.423] | 0.9925 [0.9740, 1.0237] | 10.51 [10.43, 10.67] → 10.64 [9.68, 10.76] |
+| musl | status, datasets | 10 | 4.039 [4.010, 4.110] | 4.016 [3.965, 4.094] | 0.9891 [0.9792, 1.0023] | 14.95 [14.95, 14.95] → 14.94 [14.87, 14.95] |
+| glibc | lock, datasets | 10 | 4.451 [4.385, 4.532] | 4.544 [4.442, 4.733] | 1.0171 [0.9971, 1.0345] | 12.00 [11.83, 12.07] → 11.82 [11.57, 11.99] |
+| musl | lock, datasets | 10 | 3.684 [3.661, 3.748] | 3.690 [3.647, 3.816] | 0.9962 [0.9870, 1.0093] | 14.93 [14.80, 14.93] → 14.93 [14.80, 14.93] |
+| glibc | status, datasets | 1,000 | 27.710 [27.489, 27.813] | 25.647 [25.160, 26.444] | 0.9269 [0.9159, 0.9487] | 13.30 [13.12, 13.34] → 13.37 [12.90, 13.73] |
+| musl | status, datasets | 1,000 | 27.027 [26.215, 28.016] | 25.398 [24.375, 25.745] | 0.9246 [0.9153, 0.9478] | 25.38 [25.20, 25.39] → 25.38 [25.31, 25.39] |
+| glibc | lock, datasets | 1,000 | 14.598 [14.281, 14.840] | 12.376 [12.090, 12.635] | 0.8422 [0.8328, 0.8608] | 14.10 [13.93, 14.41] → 14.22 [14.12, 14.47] |
+| musl | lock, datasets | 1,000 | 13.995 [13.565, 14.193] | 11.816 [11.491, 12.207] | 0.8353 [0.8269, 0.8655] | 31.11 [31.11, 31.11] → 31.11 [30.93, 31.11] |
+| glibc | status, datasets | 40,000 | 7593.403 [7290.038, 7822.390] | 1104.601 [1084.080, 1124.374] | 0.1455 [0.1404, 0.1505] | 116.12 [115.20, 116.25] → 116.16 [116.14, 116.18] |
+| musl | status, datasets | 40,000 | 3457.476 [3449.533, 3466.505] | 875.585 [864.818, 883.389] | 0.2536 [0.2485, 0.2554] | 154.71 [154.53, 154.77] → 155.40 [155.22, 155.41] |
+| glibc | lock, datasets | 40,000 | 7408.789 [7305.159, 7529.643] | 439.115 [436.297, 448.144] | 0.0599 [0.0588, 0.0608] | 116.55 [116.30, 116.68] → 116.44 [115.86, 116.45] |
+| musl | lock, datasets | 40,000 | 2863.722 [2856.372, 2866.920] | 285.986 [284.816, 287.958] | 0.0999 [0.0994, 0.1006] | 186.08 [186.08, 186.25] → 186.95 [186.95, 187.13] |
+| glibc | unique renames | 1 | 4.602 [4.550, 4.680] | 4.630 [4.557, 4.775] | 1.0027 [0.9918, 1.0311] | 10.96 [10.66, 11.39] → 11.14 [11.12, 11.43] |
+| musl | unique renames | 1 | 4.434 [4.392, 4.503] | 4.285 [4.212, 4.338] | 0.9685 [0.9584, 0.9787] | 17.60 [17.48, 17.61] → 15.57 [15.57, 15.57] |
+| glibc | unique renames | 10 | 4.881 [4.802, 5.010] | 4.616 [4.548, 4.701] | 0.9496 [0.9222, 0.9684] | 11.08 [10.57, 11.51] → 11.10 [10.87, 11.23] |
+| musl | unique renames | 10 | 4.413 [4.382, 4.458] | 4.324 [4.284, 4.347] | 0.9773 [0.9633, 0.9898] | 17.61 [17.35, 17.61] → 17.60 [17.48, 17.61] |
+| glibc | unique renames | 600 | 1335.849 [1280.093, 1342.686] | 15.836 [15.450, 15.935] | 0.0119 [0.0116, 0.0123] | 12.97 [12.92, 13.04] → 12.85 [12.64, 12.92] |
+| musl | unique renames | 600 | 1649.760 [1646.830, 1651.957] | 14.560 [14.471, 14.932] | 0.0088 [0.0088, 0.0091] | 24.88 [24.88, 24.89] → 26.02 [26.01, 26.02] |
+| glibc | unique renames | 1,000 | 5472.140 [5400.593, 5495.236] | 23.760 [22.958, 24.773] | 0.0044 [0.0042, 0.0045] | 14.20 [13.71, 14.52] → 14.38 [14.11, 14.55] |
+| musl | unique renames | 1,000 | 6838.609 [6829.122, 6847.039] | 21.511 [21.101, 21.947] | 0.0031 [0.0031, 0.0032] | 28.89 [28.88, 28.89] → 36.01 [35.82, 36.02] |
+| glibc | status, files control | 100,000 | 447.400 [429.189, 463.357] | 429.063 [423.937, 448.631] | 0.9597 [0.9312, 1.0064] | 78.49 [78.38, 78.58] → 78.38 [78.00, 78.63] |
+| musl | status, files control | 100,000 | 385.965 [369.276, 392.810] | 381.148 [370.645, 390.603] | 1.0021 [0.9912, 1.0105] | 97.39 [85.35, 99.14] → 95.44 [85.21, 100.99] |
+
+| libc | workload | n | instructions M, before → after | clean pairs | excluded burst pairs |
+|---|---|---:|---:|---:|---:|
+| glibc | status, datasets | 1 | 3.173 → 3.173 | 64 | 0 |
+| musl | status, datasets | 1 | 2.526 → 2.527 | 64 | 0 |
+| glibc | lock, datasets | 1 | 3.152 → 3.155 | 64 | 0 |
+| musl | lock, datasets | 1 | 2.483 → 2.486 | 64 | 0 |
+| glibc | status, datasets | 10 | 3.997 → 3.999 | 64 | 0 |
+| musl | status, datasets | 10 | 3.244 → 3.239 | 64 | 0 |
+| glibc | lock, datasets | 10 | 3.579 → 3.579 | 60 | 4 |
+| musl | lock, datasets | 10 | 2.875 → 2.875 | 64 | 0 |
+| glibc | status, datasets | 1,000 | 115.099 → 98.731 | 10 | 0 |
+| musl | status, datasets | 1,000 | 110.030 → 88.277 | 12 | 0 |
+| glibc | lock, datasets | 1,000 | 68.819 → 52.409 | 10 | 0 |
+| musl | lock, datasets | 1,000 | 71.600 → 49.852 | 12 | 0 |
+| glibc | status, datasets | 40,000 | 30972.136 → 4036.744 | 10 | 2 |
+| musl | status, datasets | 40,000 | 29174.134 → 3655.827 | 10 | 0 |
+| glibc | lock, datasets | 40,000 | 29038.889 → 2126.822 | 10 | 0 |
+| musl | lock, datasets | 40,000 | 27560.992 → 2042.746 | 11 | 17 |
+| glibc | unique renames | 1 | 4.239 → 4.236 | 61 | 3 |
+| musl | unique renames | 1 | 3.195 → 3.187 | 64 | 0 |
+| glibc | unique renames | 10 | 6.141 → 5.362 | 64 | 0 |
+| musl | unique renames | 10 | 4.886 → 4.191 | 64 | 0 |
+| glibc | unique renames | 600 | 10758.294 → 84.639 | 10 | 5 |
+| musl | unique renames | 600 | 15987.157 → 77.303 | 12 | 0 |
+| glibc | unique renames | 1,000 | 43479.296 → 138.707 | 10 | 2 |
+| musl | unique renames | 1,000 | 68013.643 → 127.642 | 12 | 0 |
+| glibc | status, files control | 100,000 | 2000.476 → 2000.509 | 10 | 5 |
+| musl | status, files control | 100,000 | 2474.830 → 2475.101 | 12 | 0 |
+
+characterizations passed before the rewrite. the new cases are `fetched_renames_keep_bytes_and_report_new_name_order`, `named_rename_copies_the_pin_and_excludes_other_new_names`, `fetched_matches_require_unique_specs_and_the_same_extraction`, `given_and_upgraded_names_are_not_rename_candidates`, `recipe_renames_match_the_ordered_recipe_not_its_old_hashes` and `recipe_renames_refuse_ambiguous_old_or_new_shapes`. disabling the duplicate-new guard made the ambiguity cases fail; restoring it passed. the existing real-CLI fetched and recipe rename cases also passed. fixtures, experiment binaries, raw rounds, native RSS and mutation evidence remain with the sweep outside the repository.
+
+## indexing export selection, 2026-11-12
+
+dropped under the default-policy memory gate. one sorted, deduplicated vector of borrowed names removed repeated linear membership checks from named export's lock reader, inventory and left-out reporting. validation still preceded sorting, preserving the first unknown-name error; output order, duplicate arguments and stale-pin omission stayed unchanged.
+
+the build, paired analysis, noise filter and independent native-RSS method are those of [the rename comparison](#indexing-pin-membership-and-renames-2026-11-12). `FETCHLOOM_EXP_EXPORT_INDEX` selected the two paths in one executable per libc. `export` named every dataset at 1, 10, 1,000 and 40,000; an unnamed export of one 100,000-file dataset was the control. all commands used offline JSON output. RSS below is median [minimum, maximum] of per-process peaks in MiB, not the harness's parent floor.
+
+wall time improved substantially at 40,000 names and the small cases showed no established slowdown, but native musl RSS rose from 137.6–144.4 MiB to 184.2–184.4 MiB. that is much more than the modest memory allowance, so the change did not stay. the unnamed 100,000-file export already misses the 150 MB target and is unchanged; it does not excuse a new increase elsewhere. no production code or allocator setting was retained for this proposal.
+
+| libc | workload | n | before ms [95%] | after ms [95%] | paired ratio [95%] | peak RSS MiB, before → after |
+|---|---|---:|---|---|---|---|
+| glibc | all named exports | 1 | 3.830 [3.753, 3.925] | 3.762 [3.685, 3.931] | 0.9916 [0.9728, 1.0106] | 10.99 [10.85, 11.14] → 10.78 [10.18, 10.98] |
+| musl | all named exports | 1 | 3.596 [3.567, 3.619] | 3.579 [3.560, 3.621] | 0.9935 [0.9859, 1.0026] | 15.56 [15.56, 15.57] → 15.56 [15.55, 15.57] |
+| glibc | all named exports | 10 | 3.964 [3.825, 4.026] | 3.802 [3.776, 3.950] | 0.9824 [0.9586, 1.0136] | 10.68 [10.22, 10.99] → 10.73 [10.35, 11.14] |
+| musl | all named exports | 10 | 4.129 [4.049, 4.251] | 4.162 [4.022, 4.229] | 0.9935 [0.9858, 1.0203] | 15.57 [15.56, 15.57] → 15.56 [15.56, 15.61] |
+| glibc | all named exports | 1,000 | 27.275 [26.833, 27.860] | 16.389 [16.146, 17.001] | 0.6045 [0.5944, 0.6177] | 14.16 [13.61, 14.23] → 14.14 [13.43, 14.16] |
+| musl | all named exports | 1,000 | 26.128 [25.391, 26.518] | 14.756 [14.343, 15.112] | 0.5659 [0.5560, 0.5823] | 35.82 [35.77, 35.82] → 35.82 [35.82, 35.83] |
+| glibc | all named exports | 40,000 | 17657.924 [17186.672, 17752.020] | 636.157 [625.705, 643.062] | 0.0367 [0.0356, 0.0374] | 144.78 [144.77, 144.92] → 146.40 [145.85, 146.91] |
+| musl | all named exports | 40,000 | 14356.194 [14332.797, 14361.045] | 394.845 [394.072, 397.699] | 0.0275 [0.0275, 0.0277] | 143.02 [137.62, 144.43] → 184.27 [184.15, 184.35] |
+| glibc | unnamed export, files control | 100,000 | 334.756 [327.599, 337.032] | 334.278 [331.241, 335.977] | 1.0023 [0.9901, 1.0134] | 105.09 [104.79, 105.33] → 104.91 [104.89, 105.16] |
+| musl | unnamed export, files control | 100,000 | 264.906 [263.350, 268.155] | 265.317 [263.419, 266.273] | 1.0006 [0.9926, 1.0022] | 177.88 [177.88, 177.89] → 177.88 [177.88, 177.88] |
+
+| libc | workload | n | instructions M, before → after | clean pairs | excluded burst pairs |
+|---|---|---:|---:|---:|---:|
+| glibc | all named exports | 1 | 3.126 → 3.127 | 32 | 34 |
+| musl | all named exports | 1 | 2.493 → 2.490 | 64 | 0 |
+| glibc | all named exports | 10 | 3.755 → 3.757 | 32 | 54 |
+| musl | all named exports | 10 | 3.047 → 3.051 | 64 | 0 |
+| glibc | all named exports | 1,000 | 158.972 → 76.988 | 10 | 0 |
+| musl | all named exports | 1,000 | 176.873 → 68.485 | 12 | 0 |
+| glibc | all named exports | 40,000 | 137582.837 → 3183.745 | 10 | 0 |
+| musl | all named exports | 40,000 | 130462.786 → 2889.036 | 12 | 0 |
+| glibc | unnamed export, files control | 100,000 | 2522.494 → 2523.609 | 10 | 12 |
+| musl | unnamed export, files control | 100,000 | 2314.885 → 2314.957 | 12 | 0 |
+
+the borrowed vector itself occupies about 0.61 MiB at 40,000 names. the shipped mimalloc 3.3.2 reports a 1,000 ms purge delay. a separate causal probe changed only that option, once per arm, and obtained:
+
+| purge policy | old peak MiB | indexed peak MiB |
+|---|---:|---:|
+| default, 1,000 ms | 144.5 | 184.2 |
+| 0 ms, diagnostic only | 133.5 | 134.2 |
+
+this supports delayed reclamation as the main source of the RSS gap. the override is not part of the gate: the default peak is real, and a global allocator change would need its own all-command checks. no inferred retained pages were subtracted from the cost.
+
+the CLI characterization `selection_keeps_error_order_deduplicates_and_omits_stale_pins` passed on the old and experimental paths. deliberately sorting before validation made its error-order assertion fail. the test and prototype remain in the saved experiment patch, not as unused product code or a new test for unchanged behavior. all five workload pairs produced identical JSON on both libc builds. raw rounds, binaries, counters and the separate purge probe remain with the sweep outside the repository.
+
+## memoizing recipe input contents, 2026-11-12
+
+dropped after three bounded versions. the prototype remembered fetched recipe-input content by both the pin object's identity and its member-filter object's identity. read-only passes borrowed those objects; a build froze fetched-input hashes after relocking, without caching code hashes or derived trees. the checks before and after executing a recipe remained live. no recipe-key encoding changed.
+
+v1 used a B-tree memo. the fan-out case improved sharply, but independent 32-pair controls confirmed about 0.5–0.8% extra time when every recipe had a different one-file input. v2 used hash lookup, reserved the single-file canonical-line buffer from its format bounds, and built the frozen-input map without a second memo. its glibc 1,000-distinct-input control still slowed by about 1%, with roughly 260 more minor faults and higher system time. an independent repeat reproduced that cost. v3 reserved the complete recipe pass before its per-step allocations and pre-sized the frozen-input map from the selected iterator's bound. the last control pass still slowed, so no version stayed.
+
+v1 used the earlier 27811da3 build; v2 and v3 include c3438f1c's CPU changes and the kept rename index. each version has one release executable per libc with `FETCHLOOM_EXP_RECIPE_CONTENT` read once, not separately compiled arms. the paired wall, noise and bootstrap method follows [the rename comparison](#indexing-pin-membership-and-renames-2026-11-12). v2 used at least 64 clean pairs for one and ten recipes, 32 for protected controls, and 10 for large fan-out gains. native RSS was measured outside the wall lock with GNU time: 32 pairs at small n, five through 1,000 and three above it, with elapsed time retained separately because allocator purging depends on time.
+
+in a fan-out fixture, n recipes share one input of n files; the commands are offline JSON `status` and `build --dry-run`. no-reuse controls give each recipe its own one-file input. the named control previews one recipe among 1,000, and the ordinary 100,000-file status control has no recipes. all v2 output pairs matched. the complete v2 matrix follows; times are medians with 95% intervals, and RSS is median [minimum, maximum] of per-process peaks in MiB.
+
+| libc | workload | n | before ms [95%] | after ms [95%] | paired ratio [95%] | peak RSS MiB, before → after |
+|---|---|---:|---|---|---|---|
+| glibc | shared-input status | 1 | 4.432 [4.404, 4.457] | 4.458 [4.410, 4.496] | 1.0035 [1.0005, 1.0118] | 11.69 [11.14, 12.25] → 11.73 [10.85, 12.36] |
+| musl | shared-input status | 1 | 4.111 [4.085, 4.152] | 4.109 [4.080, 4.150] | 1.0037 [0.9950, 1.0148] | 18.05 [18.05, 18.30] → 18.05 [18.05, 18.05] |
+| glibc | shared-input dry run | 1 | 3.858 [3.842, 3.919] | 3.850 [3.825, 3.877] | 0.9957 [0.9828, 1.0084] | 11.60 [11.08, 11.92] → 11.58 [10.87, 12.00] |
+| musl | shared-input dry run | 1 | 3.371 [3.305, 3.408] | 3.391 [3.332, 3.458] | 1.0093 [0.9953, 1.0198] | 16.25 [16.25, 16.26] → 16.25 [16.25, 16.26] |
+| glibc | shared-input status | 10 | 4.470 [4.441, 4.499] | 4.452 [4.420, 4.499] | 0.9939 [0.9882, 1.0000] | 11.84 [11.05, 12.12] → 11.82 [10.89, 12.16] |
+| musl | shared-input status | 10 | 4.392 [4.361, 4.421] | 4.349 [4.326, 4.364] | 0.9926 [0.9798, 0.9965] | 18.30 [18.30, 18.31] → 18.30 [18.30, 18.31] |
+| glibc | shared-input dry run | 10 | 4.181 [4.109, 4.273] | 4.126 [4.005, 4.241] | 0.9827 [0.9796, 0.9895] | 11.77 [11.05, 12.31] → 11.78 [11.09, 12.07] |
+| musl | shared-input dry run | 10 | 3.607 [3.551, 3.736] | 3.530 [3.480, 3.591] | 0.9776 [0.9683, 0.9905] | 16.50 [16.25, 16.51] → 16.50 [16.25, 16.51] |
+| glibc | shared-input status | 1,000 | 447.475 [445.695, 448.513] | 25.185 [25.050, 25.782] | 0.0565 [0.0562, 0.0569] | 16.84 [16.55, 17.33] → 16.95 [16.71, 17.14] |
+| musl | shared-input status | 1,000 | 463.236 [462.403, 465.187] | 19.448 [19.311, 19.622] | 0.0419 [0.0417, 0.0422] | 34.27 [34.27, 34.28] → 30.27 [30.27, 30.28] |
+| glibc | shared-input dry run | 1,000 | 1163.073 [1155.403, 1172.514] | 739.067 [730.816, 749.855] | 0.6308 [0.6269, 0.6486] | 16.36 [15.79, 16.71] → 16.19 [16.04, 16.43] |
+| musl | shared-input dry run | 1,000 | 1159.120 [1155.832, 1161.063] | 709.471 [707.390, 711.157] | 0.6119 [0.6098, 0.6143] | 32.35 [32.35, 32.36] → 32.60 [32.35, 32.60] |
+| glibc | shared-input status | 4,000 | 6875.321 [6837.000, 7035.020] | 97.247 [95.045, 101.165] | 0.0140 [0.0139, 0.0144] | 33.42 [33.02, 33.68] → 32.33 [32.03, 33.43] |
+| musl | shared-input status | 4,000 | 7186.068 [7175.918, 7197.408] | 66.039 [65.833, 67.124] | 0.0092 [0.0092, 0.0093] | 53.53 [53.52, 53.53] → 70.27 [70.27, 70.28] |
+| glibc | status, no recipes | 100,000 | 426.502 [424.685, 430.796] | 427.475 [425.807, 431.293] | 1.0003 [0.9956, 1.0115] | 79.11 [79.02, 79.47] → 79.10 [78.98, 79.20] |
+| musl | status, no recipes | 100,000 | 367.862 [365.961, 370.291] | 368.748 [367.061, 370.699] | 1.0024 [0.9971, 1.0107] | 95.80 [85.65, 95.90] → 86.14 [85.65, 95.98] |
+| glibc | distinct-input status | 1,000 | 46.029 [45.616, 46.266] | 46.585 [46.367, 47.022] | 1.0111 [1.0015, 1.0199] | 19.53 [19.32, 19.96] → 20.61 [20.48, 20.67] |
+| musl | distinct-input status | 1,000 | 35.438 [35.332, 35.568] | 35.516 [35.293, 35.607] | 1.0010 [0.9950, 1.0050] | 42.27 [42.27, 42.28] → 44.28 [44.27, 44.52] |
+| glibc | distinct-input status | 4,000 | 190.867 [189.802, 191.724] | 191.076 [189.779, 192.440] | 0.9985 [0.9932, 1.0064] | 47.23 [46.85, 47.38] → 46.98 [46.67, 47.03] |
+| musl | distinct-input status | 4,000 | 132.682 [132.340, 133.029] | 132.696 [132.229, 132.942] | 1.0018 [0.9961, 1.0064] | 82.28 [82.03, 82.28] → 82.28 [82.28, 82.28] |
+| glibc | one named dry run | 1,000 | 18.454 [18.283, 19.108] | 18.490 [18.265, 18.976] | 1.0036 [0.9924, 1.0106] | 16.11 [15.94, 16.67] → 16.39 [16.02, 16.52] |
+| musl | one named dry run | 1,000 | 16.722 [16.662, 16.851] | 16.832 [16.631, 16.923] | 1.0065 [0.9966, 1.0138] | 26.36 [26.35, 26.60] → 26.35 [26.34, 26.60] |
+
+| libc | workload | n | instructions M, before → after | clean pairs | excluded burst pairs |
+|---|---|---:|---:|---:|---:|
+| glibc | shared-input status | 1 | 4.518 → 4.520 | 64 | 0 |
+| musl | shared-input status | 1 | 3.360 → 3.359 | 64 | 0 |
+| glibc | shared-input dry run | 1 | 3.361 → 3.357 | 64 | 0 |
+| musl | shared-input dry run | 1 | 2.577 → 2.579 | 76 | 4 |
+| glibc | shared-input status | 10 | 6.109 → 5.686 | 64 | 0 |
+| musl | shared-input status | 10 | 4.690 → 4.313 | 64 | 0 |
+| glibc | shared-input dry run | 10 | 5.723 → 5.292 | 78 | 2 |
+| musl | shared-input dry run | 10 | 4.562 → 4.190 | 64 | 0 |
+| glibc | shared-input status | 1,000 | 4522.578 → 142.146 | 13 | 1 |
+| musl | shared-input status | 1,000 | 4221.601 → 120.446 | 10 | 0 |
+| glibc | shared-input dry run | 1,000 | 12663.174 → 8307.728 | 10 | 4 |
+| musl | shared-input dry run | 1,000 | 11497.636 → 7398.191 | 10 | 8 |
+| glibc | shared-input status | 4,000 | 71331.961 → 570.015 | 10 | 0 |
+| musl | shared-input status | 4,000 | 66207.897 → 488.600 | 13 | 1 |
+| glibc | status, no recipes | 100,000 | 2001.309 → 2001.387 | 32 | 14 |
+| musl | status, no recipes | 100,000 | 2476.139 → 2476.324 | 32 | 0 |
+| glibc | distinct-input status | 1,000 | 261.836 → 261.132 | 32 | 0 |
+| musl | distinct-input status | 1,000 | 224.904 → 224.978 | 32 | 0 |
+| glibc | distinct-input status | 4,000 | 1064.742 → 1061.451 | 32 | 0 |
+| musl | distinct-input status | 4,000 | 922.276 → 922.487 | 32 | 0 |
+| glibc | one named dry run | 1,000 | 80.328 → 80.331 | 35 | 1 |
+| musl | one named dry run | 1,000 | 67.910 → 67.911 | 32 | 0 |
+
+v2's default musl 4,000-recipe peak rose from 53.5 to 70.3 MiB. it remains below 150 MB, but is not memory-neutral. the earlier purge-delay diagnostic reduced the v1 before/after peaks to about 39.6 MiB each; that override was not used for a keep decision. the ordinary and small measurements remain visible rather than subtracting inferred retained allocator pages.
+
+the fixed independent v2 confirmation again found the glibc 1,000-input slowdown: ratio 1.0106 [1.0031, 1.0179] over 32 clean pairs. its other no-reuse, named and single-dataset checks did not establish a slowdown. the final v3 control results were:
+
+| libc | control | before ms [95%] | after ms [95%] | paired ratio [95%] | peak RSS MiB, before → after |
+|---|---|---|---|---|---|
+| glibc | 1,000 distinct inputs | 46.151 [45.753, 46.668] | 46.485 [46.221, 46.941] | 1.0092 [1.0019, 1.0156] | 20.06 [18.94, 20.16] → 20.70 [20.61, 21.13] |
+| glibc | 4,000 distinct inputs | 188.578 [187.127, 190.354] | 189.115 [188.569, 189.920] | 1.0003 [0.9959, 1.0063] | 46.81 [46.66, 46.91] → 46.82 [46.12, 47.02] |
+| glibc | one named recipe among 1,000 | 18.157 [18.123, 18.216] | 18.207 [18.133, 18.251] | 1.0014 [0.9988, 1.0058] | 16.25 [16.05, 16.36] → 16.23 [16.17, 16.55] |
+| musl | 1,000 distinct inputs | 35.250 [35.183, 35.416] | 35.575 [35.426, 35.766] | 1.0086 [1.0050, 1.0113] | 42.28 [42.27, 42.59] → 46.27 [42.27, 46.28] |
+| musl | 4,000 distinct inputs | 131.481 [131.191, 131.764] | 131.161 [130.878, 131.657] | 0.9987 [0.9934, 1.0036] | 82.28 [82.27, 82.28] → 82.28 [82.28, 82.28] |
+| musl | one named recipe among 1,000 | 16.827 [16.716, 16.946] | 16.950 [16.829, 17.087] | 1.0079 [1.0022, 1.0201] | 26.35 [26.35, 26.60] → 26.59 [26.34, 26.60] |
+
+each v3 row has 32 clean wall pairs. the larger fan-out ladder was not repeated for v3 after these controls rejected it. the stated keep rule rejects a reproducible time regression elsewhere, so the large fan-out gain was not enough.
+
+correctness checks passed: `shared_recipe_inputs_are_read_once` first failed with two calculations instead of one, then passed with the memo and failed again when reuse was bypassed. `reading_again_uses_the_current_pin_and_member_filters`, `content_memo_keeps_pin_and_member_identities_apart`, `frozen_inputs_do_not_cross_pin_or_filter_identity` and `frozen_inputs_leave_code_and_derived_trees_live` covered identity changes and live code/derived values. the revised source also integrated the newly landed strict-sync check. v2 and v3 each passed 19 affected unit tests and all-target clippy. these tests, the switches and prototype code were removed from the product with the rejected change; their patches, binaries, full first-pass and independent-control records remain with the sweep outside the repository. no allocator policy was changed.
+
+## searching selected folder ranges, 2026-11-12
+
+kept. `outermost` sorts borrowed folder paths once, removes duplicate and nested roots, and clones only the roots the survey needs. the state predicate uses binary predecessor lookup over those same roots, with direct checks for zero or one root. paths compare as if they ended in `/`: ordinary byte order would put `a-` between `a` and `a/x` and could hide the right ancestor. the comparison allocates no query string. the change is confined to folder normalization and membership in `sync/disk.rs`; verification scheduling, the state format, candidates and flags are unchanged.
+
+the source base includes 066a6416 and the kept rename change. one stock release executable per libc carried `FETCHLOOM_EXP_FOLDER_RANGES`, read once before the survey. both arms used the same binary and settled, offline fixtures. a plain sync established each fixture, then an independent check verified the state's complete marker and both manifest/lock text hashes. every reported JSON answer matched between arms.
+
+`sync` named all datasets at 1, 10, 1,000 and 40,000. a second ladder named 1, 10 or 1,000 within the same 40,000-dataset project. controls named the sole folder of a 100,000-file dataset or ran plain sync of the wide project. n is the selected dataset count, except the ordinary file control, where it counts files. JSON output was discarded only during timing.
+
+`abh.py` shuffled paired arms on cores 12–23 at nice 0, with a warmup after each acquisition. counter-backed window budgets targeted 250 s; the longest observed lock hold was 225.9 s, below five minutes. whole load-burst pairs stayed in the raw records but were excluded and replaced. small cases have at least 64 clean pairs, controls 32, and large-gain cases 10. the median and paired-log-ratio intervals use `bench/ab.py`'s 20,000-resample 95% percentile bootstrap.
+
+native RSS and instructions ran separately on cores 0–11 at nice 10 without the wall lock. small-n RSS has 32 observations per arm, other cases through 1,000 have five, and larger ones three. RSS cells show median [minimum, maximum] of per-process peaks in MiB, not the Python parent's inherited high-water mark. at 40,000 selected datasets glibc's median peak falls by about 1 MiB; musl spends 0.75 MiB more. the wide-manifest musl workloads already exceed the ordinary 150 MB target, a miss still shown here. the ordinary 100,000-file control stays below that target on both libc builds. no protected time interval establishes a slowdown.
+
+| libc | workload | n | before ms [95%] | after ms [95%] | paired ratio [95%] | peak RSS MiB, before → after |
+|---|---|---:|---|---|---|---|
+| glibc | all named datasets | 1 | 4.442 [4.361, 4.546] | 4.400 [4.348, 4.531] | 1.0052 [0.9914, 1.0146] | 13.10 [11.86, 13.38] → 13.04 [11.87, 13.50] |
+| musl | all named datasets | 1 | 4.149 [4.050, 4.235] | 4.080 [4.038, 4.130] | 0.9783 [0.9625, 1.0091] | 17.14 [17.13, 17.14] → 17.14 [17.13, 17.14] |
+| glibc | all named datasets | 10 | 4.370 [4.342, 4.440] | 4.406 [4.320, 4.453] | 0.9946 [0.9835, 1.0103] | 13.23 [12.12, 13.58] → 13.16 [12.05, 13.63] |
+| musl | all named datasets | 10 | 4.032 [3.967, 4.077] | 4.035 [3.962, 4.083] | 0.9970 [0.9862, 1.0231] | 17.14 [17.13, 17.14] → 17.14 [17.13, 17.14] |
+| glibc | all named datasets | 1,000 | 29.208 [28.860, 29.696] | 25.170 [24.981, 25.740] | 0.8683 [0.8483, 0.8832] | 16.23 [16.16, 16.63] → 16.47 [15.91, 16.55] |
+| musl | all named datasets | 1,000 | 31.637 [31.162, 31.874] | 24.002 [23.682, 24.227] | 0.7591 [0.7499, 0.7707] | 25.45 [25.45, 25.46] → 25.45 [25.41, 25.46] |
+| glibc | all named datasets | 40,000 | 7354.738 [7332.877, 7604.208] | 969.291 [963.004, 972.418] | 0.1312 [0.1275, 0.1325] | 137.77 [137.66, 137.79] → 136.75 [136.42, 136.88] |
+| musl | all named datasets | 40,000 | 11742.476 [11683.997, 11879.797] | 812.972 [804.548, 814.583] | 0.0687 [0.0681, 0.0697] | 159.30 [159.30, 159.30] → 160.05 [160.05, 160.05] |
+| glibc | named subset of 40,000 datasets | 1 | 277.834 [276.250, 278.580] | 277.943 [276.465, 278.782] | 0.9995 [0.9980, 1.0033] | 109.40 [108.60, 109.88] → 109.50 [108.60, 109.88] |
+| musl | named subset of 40,000 datasets | 1 | 175.960 [175.762, 176.291] | 176.217 [175.945, 176.473] | 1.0004 [0.9989, 1.0020] | 143.46 [143.16, 143.46] → 143.46 [143.21, 143.46] |
+| glibc | named subset of 40,000 datasets | 10 | 285.787 [285.456, 286.711] | 284.567 [284.087, 285.715] | 0.9958 [0.9941, 0.9996] | 109.52 [108.43, 109.92] → 109.53 [108.79, 109.98] |
+| musl | named subset of 40,000 datasets | 10 | 181.299 [181.104, 181.622] | 180.195 [179.958, 180.607] | 0.9940 [0.9928, 0.9947] | 143.46 [143.16, 145.46] → 143.46 [143.16, 145.45] |
+| glibc | named subset of 40,000 datasets | 1,000 | 481.233 [476.623, 484.055] | 301.272 [299.214, 304.834] | 0.6285 [0.6206, 0.6359] | 109.73 [109.65, 109.88] → 109.88 [109.36, 110.07] |
+| musl | named subset of 40,000 datasets | 1,000 | 465.832 [465.351, 466.473] | 200.341 [199.682, 201.059] | 0.4303 [0.4288, 0.4314] | 147.47 [147.17, 147.47] → 147.48 [147.47, 147.48] |
+| glibc | one folder, files control | 100,000 | 400.094 [397.251, 401.771] | 401.855 [398.962, 405.866] | 1.0025 [0.9966, 1.0121] | 80.98 [80.64, 81.56] → 81.23 [81.18, 81.33] |
+| musl | one folder, files control | 100,000 | 372.510 [370.601, 373.263] | 372.619 [371.055, 374.074] | 1.0012 [0.9939, 1.0051] | 95.55 [95.49, 105.56] → 95.57 [95.49, 101.54] |
+| glibc | plain sync, no selector | 40,000 | 798.946 [792.103, 804.972] | 797.362 [787.379, 806.083] | 0.9985 [0.9955, 1.0046] | 117.61 [117.53, 117.88] → 117.81 [117.76, 117.81] |
+| musl | plain sync, no selector | 40,000 | 649.631 [648.297, 653.055] | 649.089 [647.844, 651.650] | 1.0007 [0.9977, 1.0027] | 156.96 [156.96, 156.96] → 156.96 [156.95, 156.96] |
+
+| libc | workload | n | instructions M, before → after | clean pairs | excluded burst pairs |
+|---|---|---:|---:|---:|---:|
+| glibc | all named datasets | 1 | 3.404 → 3.404 | 64 | 0 |
+| musl | all named datasets | 1 | 2.660 → 2.660 | 64 | 0 |
+| glibc | all named datasets | 10 | 4.002 → 3.995 | 64 | 0 |
+| musl | all named datasets | 10 | 3.161 → 3.160 | 64 | 0 |
+| glibc | all named datasets | 1,000 | 109.356 → 75.193 | 10 | 0 |
+| musl | all named datasets | 1,000 | 147.564 → 67.697 | 10 | 0 |
+| glibc | all named datasets | 40,000 | 58171.889 → 3157.121 | 10 | 0 |
+| musl | all named datasets | 40,000 | 112333.961 → 2900.111 | 10 | 0 |
+| glibc | named subset of 40,000 datasets | 1 | 1475.979 → 1475.714 | 64 | 0 |
+| musl | named subset of 40,000 datasets | 1 | 1312.024 → 1311.786 | 64 | 0 |
+| glibc | named subset of 40,000 datasets | 10 | 1520.715 → 1517.891 | 64 | 0 |
+| musl | named subset of 40,000 datasets | 10 | 1366.942 → 1358.448 | 64 | 0 |
+| glibc | named subset of 40,000 datasets | 1,000 | 2941.925 → 1608.699 | 10 | 8 |
+| musl | named subset of 40,000 datasets | 1,000 | 4131.916 → 1452.009 | 10 | 0 |
+| glibc | one folder, files control | 100,000 | 2017.887 → 2025.549 | 32 | 7 |
+| musl | one folder, files control | 100,000 | 2493.082 → 2493.294 | 32 | 0 |
+| glibc | plain sync, no selector | 40,000 | 2297.916 → 2297.917 | 32 | 0 |
+| musl | plain sync, no selector | 40,000 | 2105.640 → 2105.638 | 32 | 0 |
+
+`selected_folders_keep_separator_boundaries_and_shared_paths` and the extended `a_survey_within_folders_lists_and_keeps_only_them` passed on the old algorithm first. they cover nested roots, shared/duplicate paths, `a` versus `a-` and `ab`, unicode, the data root, empty selection, links, missing folders and a file blocking a folder. `folder_order_matches_a_terminal_separator` independently checks the custom comparison against explicit suffixed strings. replacing it with ordinary string order made the new assertions fail; restoring it passed. the existing partial-state test still verifies that selected records, candidates and sync flags round-trip. after switch removal, the full survey characterization exercises the indexed path itself. the old paths and experiment switch are removed; raw fixtures, binaries, counters, paired runs and mutation logs remain with the sweep outside the repository.
