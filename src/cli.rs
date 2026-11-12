@@ -68,7 +68,7 @@ struct Context {
     /// a key signed in with during this command but not saved, which the run again still uses.
     unsaved: std::sync::Mutex<Vec<net::Credential>>,
     /// whether this run has already warned about keys it cannot use safely or at all.
-    cautioned: std::sync::atomic::AtomicBool,
+    cautioned: Arc<std::sync::atomic::AtomicBool>,
     /// the mirrors asked for pinned files before their sources, and what they answered.
     mirrors: fetch::mirrors::Mirrored,
     /// the project whose `fetchloom build` runs this one inside a step, from
@@ -110,7 +110,7 @@ impl Context {
             stop: Arc::default(),
             needed: std::sync::Mutex::default(),
             unsaved: std::sync::Mutex::default(),
-            cautioned: std::sync::atomic::AtomicBool::default(),
+            cautioned: Arc::default(),
             mirrors: fetch::mirrors::Mirrored::default(),
             building: None,
             lists: std::sync::Mutex::default(),
@@ -125,52 +125,21 @@ impl Context {
             .extend(written.into_iter().map(|part| (root.to_path_buf(), part)));
     }
 
-    /// the network, with credentials from where each source keeps them, and retries reported as
-    /// warnings.
+    /// the network, with credentials from where each source keeps them, looked for when a
+    /// request first needs one, and retries reported as warnings.
     fn net(&self) -> Net {
         let mut credentials = self
             .unsaved
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        credentials.extend(crate::auth::credentials(&crate::auth::env));
-        self.caution(&credentials);
-        self.net_with(credentials)
-    }
-
-    /// warns once per run about a `.netrc` other users can open and about keys no request header
-    /// can carry, so a command that quietly signs in without them says why.
-    fn caution(&self, credentials: &[net::Credential]) {
-        if self
-            .cautioned
-            .swap(true, std::sync::atomic::Ordering::Relaxed)
-        {
-            return;
-        }
-        if let Some(path) = crate::auth::netrc::path(&crate::auth::env)
-            .filter(|path| crate::auth::netrc::too_open(path))
-        {
-            self.output.warn_with(
-                Warning::AuthReadable,
-                &format!(
-                    "other users of this machine can open {}, which holds logins",
-                    path.display()
-                ),
-                &format!("limit it to yourself with `chmod 600 {}`", path.display()),
-            );
-        }
-        for credential in credentials {
-            if reqwest::header::HeaderValue::from_str(&credential.value).is_err() {
-                self.output.warn_with(
-                    Warning::AuthKeyUnsendable,
-                    &format!(
-                        "a key for {} is never sent, since it holds a character no request header can carry, such as a line break",
-                        credential.host
-                    ),
-                    "`fetchloom auth` shows where it is kept",
-                );
-            }
-        }
+        let output = Arc::clone(&self.output);
+        let cautioned = Arc::clone(&self.cautioned);
+        self.net_with(Vec::new()).finding_credentials(move || {
+            credentials.extend(crate::auth::credentials(&crate::auth::env));
+            caution(&output, &cautioned, &credentials);
+            credentials
+        })
     }
 
     /// the `allowed_origins` setting, with where a person changes it.
@@ -252,6 +221,42 @@ impl Context {
         // may be one. each mirror's origin is trusted, and no other port or scheme of its host
         net.trust(self.mirrors.mirrors.web().map(url::Url::origin));
         net
+    }
+}
+
+/// warns once per run about a `.netrc` other users can open and about keys no request header
+/// can carry, so a command that quietly signs in without them says why.
+fn caution(
+    output: &Output,
+    cautioned: &std::sync::atomic::AtomicBool,
+    credentials: &[net::Credential],
+) {
+    if cautioned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if let Some(path) = crate::auth::netrc::path(&crate::auth::env)
+        .filter(|path| crate::auth::netrc::too_open(path))
+    {
+        output.warn_with(
+            Warning::AuthReadable,
+            &format!(
+                "other users of this machine can open {}, which holds logins",
+                path.display()
+            ),
+            &format!("limit it to yourself with `chmod 600 {}`", path.display()),
+        );
+    }
+    for credential in credentials {
+        if reqwest::header::HeaderValue::from_str(&credential.value).is_err() {
+            output.warn_with(
+                Warning::AuthKeyUnsendable,
+                &format!(
+                    "a key for {} is never sent, since it holds a character no request header can carry, such as a line break",
+                    credential.host
+                ),
+                "`fetchloom auth` shows where it is kept",
+            );
+        }
     }
 }
 
@@ -716,19 +721,24 @@ fn execute(context: Context, command: Option<args::Command>, started: Instant) -
     outcome
 }
 
-/// how long the end of a run waits for the runtime's threads to have exited. each of 1,920 normal
-/// and settled runs measured let go of them within 10.1 ms, the slowest on two cores each shared
-/// with three busy loops; a stopped run whose scan still runs, as `status --verify`'s, ends this
-/// much after `Stopped`.
+/// how long the end of a run on windows waits for the runtime's threads to have exited. each of
+/// 1,920 normal and settled runs measured let go of them within 10.1 ms, the slowest on two cores
+/// each shared with three busy loops; a stopped run whose scan still runs, as `status --verify`'s,
+/// ends this much after `Stopped`.
 const EXIT_WAIT: Duration = Duration::from_millis(25);
 
-/// ends `runtime`, waiting at most `wait` until its threads have exited, their thread-local
-/// destructors included. on windows, returning from main ends every other thread wherever it is
-/// and then runs main's destructors, which take the same locks as theirs, as `-vv`'s logging does,
-/// so a runtime thread ended inside one left the run hanging after its last line. a blocking task
-/// still running after `wait`, as a scan a stop left behind, ends with the process.
+/// ends `runtime`. on windows it waits at most `wait` until the runtime's threads have exited,
+/// their thread-local destructors included: returning from main there ends every other thread
+/// wherever it is and then runs main's destructors, which take the same locks as theirs, as
+/// `-vv`'s logging does, so a runtime thread ended inside one left the run hanging after its last
+/// line. linux and macos end the other threads only after main's destructors have run, so there
+/// the run ends at once, as a blocking task still running after `wait` does on windows.
 fn end_runtime(runtime: tokio::runtime::Runtime, wait: Duration) {
-    runtime.shutdown_timeout(wait);
+    if cfg!(windows) {
+        runtime.shutdown_timeout(wait);
+    } else {
+        runtime.shutdown_background();
+    }
 }
 
 /// whether `command`, as help quotes it, is a whole command line fetchloom would accept, so a
@@ -1093,14 +1103,21 @@ fn command_runtime(context: &Arc<Context>) -> Result<tokio::runtime::Runtime, Er
     }
     let late = Arc::clone(&context.output);
     context.stop.on_late(move || late.finishing());
+    let (heard, interrupted) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(unix)]
+    listen_for_terminate(&runtime, heard.clone());
+    runtime.spawn(pass_on_ctrl_c(signal, already_stopped, heard));
     let stopping = Arc::clone(context);
     let quitting = Arc::clone(context);
     runtime.spawn(interrupts(
-        signal,
-        already_stopped,
-        tokio::signal::ctrl_c(),
-        move || {
-            heard_first(&stopping.stop, &stopping.output, Interrupt::CtrlC);
+        interrupted,
+        move |interrupt| {
+            let heard = heard_first(&stopping.stop, &stopping.output, interrupt);
+            // ctrl-c at a terminal reaches a step's process group too, while a SIGTERM reaches
+            // fetchloom alone, and the SIGKILL a scheduler sends after it would leave the step
+            if interrupt == Interrupt::Terminate && heard == Heard::Stop {
+                crate::build::step::end_running();
+            }
         },
         move || {
             // a step's process group ends with fetchloom, so nothing it started runs on
@@ -1111,6 +1128,39 @@ fn command_runtime(context: &Arc<Context>) -> Result<tokio::runtime::Runtime, Er
         },
     ));
     Ok(runtime)
+}
+
+/// passes each ctrl-c on to `heard`: the first, which `first` listens for from before the work
+/// started, or at once when it came `already`, then each one after it.
+async fn pass_on_ctrl_c(
+    first: impl Future<Output = std::io::Result<()>>,
+    already: bool,
+    heard: tokio::sync::mpsc::UnboundedSender<Interrupt>,
+) {
+    if already || first.await.is_ok() {
+        while heard.send(Interrupt::CtrlC).is_ok() && tokio::signal::ctrl_c().await.is_ok() {}
+    }
+}
+
+/// passes each SIGTERM, which a scheduler sends a job it ends, on to `heard`, listening from
+/// before the work starts. tokio keeps the handler for the rest of the process, so a SIGTERM no
+/// longer ends it at once: the work stops as at a ctrl-c instead.
+#[cfg(unix)]
+fn listen_for_terminate(
+    runtime: &tokio::runtime::Runtime,
+    heard: tokio::sync::mpsc::UnboundedSender<Interrupt>,
+) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let _entered = runtime.enter();
+    match signal(SignalKind::terminate()) {
+        Ok(mut terminate) => {
+            runtime.spawn(async move {
+                while terminate.recv().await.is_some() && heard.send(Interrupt::Terminate).is_ok() {
+                }
+            });
+        }
+        Err(err) => tracing::debug!(%err, "could not listen for SIGTERM"),
+    }
 }
 
 /// what a first ctrl-c does: stops the run, or lets it finish where it has marked its work as
@@ -1134,18 +1184,16 @@ fn heard_first(stop: &Stop, output: &Output, interrupt: Interrupt) -> Heard {
     })
 }
 
-/// what ctrl-c does: at the first press, or at once when one came `already`, `stopping` asks the
-/// work to wind down; at the `next`, `quitting` ends the run now.
+/// what ctrl-c and SIGTERM do: at the first interrupt `heard`, `stopping` asks the work to wind
+/// down, told as that interrupt; at the next of either, `quitting` ends the run now.
 async fn interrupts(
-    first: impl Future<Output = std::io::Result<()>>,
-    already: bool,
-    next: impl Future<Output = std::io::Result<()>>,
-    stopping: impl FnOnce(),
+    mut heard: tokio::sync::mpsc::UnboundedReceiver<Interrupt>,
+    stopping: impl FnOnce(Interrupt),
     quitting: impl FnOnce(),
 ) {
-    if already || first.await.is_ok() {
-        stopping();
-        if next.await.is_ok() {
+    if let Some(first) = heard.recv().await {
+        stopping(first);
+        if heard.recv().await.is_some() {
             quitting();
         }
     }
@@ -1273,11 +1321,15 @@ fn finish<T: Serialize>(
 }
 
 /// `error`, a stop that the SIGTERM a scheduler sends asked, saying so rather than that a person
-/// asked it. any other error stays as it is.
+/// asked it, as in `stopped by a SIGTERM while talking to zenodo.org`. any other error stays as
+/// it is.
 fn stop_named(mut error: Error, by: Option<Interrupt>) -> Error {
     if error.kind == Kind::Interrupted
         && by == Some(Interrupt::Terminate)
-        && let Some(rest) = error.message.strip_prefix("stopped at your request")
+        && let Some(rest) = error
+            .message
+            .strip_prefix("stopped at your request")
+            .or_else(|| error.message.strip_prefix("stopped"))
     {
         error.message = format!("stopped by a SIGTERM{rest}");
     }
@@ -1591,10 +1643,11 @@ mod tests {
         assert_eq!(outcome.unwrap_err().kind, Kind::Interrupted);
     }
 
-    /// the end of a run waits until the runtime's threads have exited, their thread-local
-    /// destructors included. on windows, returning from main ends every other thread wherever it
-    /// is, then runs main's destructors, which take the same locks as theirs: a runtime thread
-    /// ended inside one left the run hanging after its last line.
+    /// on windows the end of a run waits until the runtime's threads have exited, their
+    /// thread-local destructors included. returning from main there ends every other thread
+    /// wherever it is, then runs main's destructors, which take the same locks as theirs: a
+    /// runtime thread ended inside one left the run hanging after its last line.
+    #[cfg(windows)]
     #[test]
     fn ending_the_runtime_waits_until_its_threads_have_exited() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1626,6 +1679,52 @@ mod tests {
             EXITED.load(Ordering::SeqCst),
             2,
             "the run ended while a runtime thread was still exiting"
+        );
+    }
+
+    /// on linux and macos the end of a run leaves the runtime's threads to exit with the process,
+    /// since waiting for them cost commands such as `path` most of a millisecond after their answer.
+    #[cfg(not(windows))]
+    #[test]
+    fn the_run_ends_without_waiting_for_threads_still_exiting() {
+        use std::sync::Mutex;
+        use std::sync::mpsc::{Receiver, channel};
+        static HELD: Mutex<Option<Receiver<()>>> = Mutex::new(None);
+        struct Exiting;
+        impl Drop for Exiting {
+            fn drop(&mut self) {
+                let held = HELD
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(held) = held {
+                    let _ = held.recv();
+                }
+            }
+        }
+        thread_local! {
+            static EXITING: Exiting = const { Exiting };
+        }
+        let (release, held) = channel::<()>();
+        *HELD.lock().unwrap() = Some(held);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::spawn(async { EXITING.with(|_| ()) }).await.unwrap();
+        });
+        let (ended, end) = channel();
+        std::thread::spawn(move || {
+            end_runtime(runtime, Duration::from_secs(600));
+            let _ = ended.send(());
+        });
+        let waited = end.recv_timeout(Duration::from_secs(60));
+        drop(release);
+        assert!(
+            waited.is_ok(),
+            "the run waited for a runtime thread still exiting"
         );
     }
 
@@ -1731,8 +1830,8 @@ mod tests {
             value: "Bearer abc\ndef".to_owned(),
             every_hop: false,
         });
-        let _ = context.net();
-        let _ = context.net();
+        let _ = context.net().credential_hosts();
+        let _ = context.net().credential_hosts();
         let told = context.output.told();
         let about = told
             .iter()
@@ -1742,45 +1841,98 @@ mod tests {
         assert!(!told.iter().any(|text| text.contains("abc")), "{told:?}");
     }
 
+    /// keys are looked for when a request first needs one, so a run that sends none, as a settled
+    /// sync, reads no key files and asks no credential store.
     #[test]
-    fn the_first_ctrl_c_stops_the_work_and_the_second_quits() {
+    fn a_network_that_sends_nothing_looks_for_no_keys() {
+        let context = Context::new(Output::new(
+            crate::output::Style {
+                color: false,
+                unicode: false,
+                interactive: false,
+                watched: false,
+                links: false,
+                accessible: false,
+            },
+            Level::Quiet,
+            true,
+            false,
+        ));
+        context.unsaved.lock().unwrap().push(net::Credential {
+            host: "lab.example.org".to_owned(),
+            header: "authorization",
+            value: "Bearer abc\ndef".to_owned(),
+            every_hop: false,
+        });
+        let net = context.net();
+        let about = |told: Vec<String>| {
+            told.iter()
+                .filter(|text| text.contains("a key for lab.example.org is never sent"))
+                .count()
+        };
+        assert_eq!(about(context.output.told()), 0);
+        let _ = net.credential_hosts();
+        assert_eq!(about(context.output.told()), 1);
+    }
+
+    /// the first interrupt, ctrl-c or SIGTERM, stops the work, told as the one it was, and the
+    /// next of either quits.
+    #[test]
+    fn the_first_interrupt_stops_the_work_and_the_second_quits() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let wait = Duration::from_millis(20);
-        let told = std::sync::Mutex::new(Vec::new());
-        let tell = |what: &'static str| told.lock().unwrap().push(what);
-        runtime.block_on(async {
-            let (first, pressed_first) = tokio::sync::oneshot::channel::<()>();
-            let (next, pressed_next) = tokio::sync::oneshot::channel::<()>();
-            let listening = interrupts(
-                async { pressed_first.await.map_err(std::io::Error::other) },
-                false,
-                async { pressed_next.await.map_err(std::io::Error::other) },
-                || tell("stopping"),
-                || tell("quitting"),
+        for (first, next) in [
+            (Interrupt::CtrlC, Interrupt::CtrlC),
+            (Interrupt::Terminate, Interrupt::CtrlC),
+        ] {
+            let told = std::sync::Mutex::new(Vec::new());
+            runtime.block_on(async {
+                let (heard, interrupted) = tokio::sync::mpsc::unbounded_channel();
+                let listening = interrupts(
+                    interrupted,
+                    |interrupt| told.lock().unwrap().push(format!("stopping {interrupt:?}")),
+                    || told.lock().unwrap().push("quitting".to_owned()),
+                );
+                tokio::pin!(listening);
+                assert!(tokio::time::timeout(wait, &mut listening).await.is_err());
+                assert!(told.lock().unwrap().is_empty());
+                heard.send(first).unwrap();
+                assert!(tokio::time::timeout(wait, &mut listening).await.is_err());
+                assert_eq!(*told.lock().unwrap(), [format!("stopping {first:?}")]);
+                heard.send(next).unwrap();
+                listening.await;
+            });
+            assert_eq!(
+                *told.lock().unwrap(),
+                [format!("stopping {first:?}"), "quitting".to_owned()]
             );
-            tokio::pin!(listening);
-            assert!(tokio::time::timeout(wait, &mut listening).await.is_err());
-            assert!(told.lock().unwrap().is_empty());
-            first.send(()).unwrap();
-            assert!(tokio::time::timeout(wait, &mut listening).await.is_err());
-            assert_eq!(*told.lock().unwrap(), ["stopping"]);
-            next.send(()).unwrap();
-            listening.await;
-        });
-        assert_eq!(*told.lock().unwrap(), ["stopping", "quitting"]);
+        }
+    }
 
-        told.lock().unwrap().clear();
-        runtime.block_on(interrupts(
-            std::future::pending(),
-            true,
-            async { Ok(()) },
-            || tell("stopping"),
-            || tell("quitting"),
-        ));
-        assert_eq!(*told.lock().unwrap(), ["stopping", "quitting"]);
+    /// a SIGTERM's stop names it, whatever the work said it stopped doing, since no person asked.
+    #[test]
+    fn a_stop_a_sigterm_asked_names_it() {
+        for (said, named) in [
+            (
+                "stopped at your request, so data.lock and the data folder are as they were",
+                "stopped by a SIGTERM, so data.lock and the data folder are as they were",
+            ),
+            (
+                "stopped while talking to 127.0.0.1, so nothing changed",
+                "stopped by a SIGTERM while talking to 127.0.0.1, so nothing changed",
+            ),
+            ("stopped", "stopped by a SIGTERM"),
+        ] {
+            let stopped = || Error::new(Kind::Interrupted, said);
+            assert_eq!(
+                stop_named(stopped(), Some(Interrupt::Terminate)).message,
+                named
+            );
+            assert_eq!(stop_named(stopped(), Some(Interrupt::CtrlC)).message, said);
+        }
     }
 
     /// a first ctrl-c asks the stop before it tells the person, so once `Stopping` shows, the

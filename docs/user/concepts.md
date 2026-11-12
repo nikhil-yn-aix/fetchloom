@@ -143,7 +143,7 @@ prepare the project online and keep `data.toml` and `data.lock` unchanged before
 
 ## recovery
 
-a [mirror](mirrors.md) you name is asked for a pinned file before its source, so a file whose source is gone can still come from a lab's copy. if a locked download returns 404 or 410, fetchloom asks the recorded source for a new link and checks the new download against the pinned size and hashes, without rewriting the lock.
+a [mirror](mirrors.md) you name is asked for a pinned file before its source, so a file whose source is gone can still come from a lab's copy. if a locked download returns 404 or 410, fetchloom asks the recorded source for a new link and checks the new download against the pinned size and hashes, without rewriting the lock. when no source can give the file again, as for a plain link that died, the error's help says how to get the pinned bytes from someone who has them: they run `fetchloom push --to <folder>`, then you run `fetchloom sync --mirror <folder>`.
 
 when one file fails, the files that downloaded stay cached. a retry continues from the bytes it kept when hashes or server validators show they belong to the same file; otherwise it starts the file over.
 
@@ -179,6 +179,8 @@ during other work, the first ctrl-c asks for a stop. fetchloom prints `Stopping 
 two moments finish instead, since stopping there would throw work away. once every byte is downloaded and only the disk is still writing, a ctrl-c prints `Finishing (the download is complete; ctrl-c again to quit at once)`. once a command is writing its changes or its last lines, a ctrl-c prints `Finishing what it started (ctrl-c again to quit at once)`, and the command ends with its usual closing line, such as `Added iris`, and exit 0.
 
 a second ctrl-c prints `Quit at once` and exits 130 without waiting for the work to wind down. a first `add` quit this way before it wrote anything leaves its folder as it was. on a slow disk, the process can outlast the `Quit` line until the operating system finishes flushing a file.
+
+on linux and macos, SIGTERM, which `kill`, a container's stop and a scheduler such as slurm send, does what a first ctrl-c does in every command, worded for it: `Stopping (a second SIGTERM quits at once)`, then a `Stopped` line that names it, such as `Stopped by a SIGTERM while talking to zenodo.org, so nothing changed`, and exit 130. with `--json`, the run still prints its one document, with an `interrupted` error. a second SIGTERM, or a ctrl-c after it, quits at once.
 
 ## deleting a dataset from a machine
 

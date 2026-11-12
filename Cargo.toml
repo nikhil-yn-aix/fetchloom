@@ -18,8 +18,9 @@ include = [
     "/LICENSE",
     "/NOTICE",
     "/README.md",
-    # help.rs checks its topics against these pages in its tests, and output's warning kinds
-    # against the JSON reference
+    # help.rs checks its topics against these pages in its tests, output's warning kinds against
+    # the JSON reference, and the manual test its page against the help
+    "/docs/man/fetchloom.1",
     "/docs/user/reference/environment.md",
     "/docs/user/reference/exit-codes.md",
     "/docs/user/reference/json-output.md",
@@ -114,7 +115,7 @@ reflink-copy = { version = "0.1", default-features = false }
 tokio = { version = "1.54", features = ["process"] }
 winapi-util = "0.1"
 # safe volume filesystem names for the optional placement worker policy
-sysinfo = { version = "0.37", default-features = false, features = ["disk"] }
+sysinfo = { version = "0.40", default-features = false, features = ["disk"] }
 
 [dev-dependencies]
 # 7z archives for tests, written by the same crate that reads them. aes256 stays off: features
@@ -127,6 +128,9 @@ bolero = "0.13"
 insta = { version = "1.49", features = ["filters"] }
 # the cli sandbox probes clone support on every platform
 reflink-copy = { version = "0.1", default-features = false }
+# docs/man/fetchloom.1, rendered from the command line's definition and checked by a test
+clap_mangen = "0.3.3"
+roff = "1.1"
 
 [lints.rust]
 missing_docs = "warn"

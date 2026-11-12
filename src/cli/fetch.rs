@@ -459,7 +459,6 @@ impl<'a> Watch<'a> {
         if let (Some(cache), Some(total)) = (self.approval.cache.as_deref(), total) {
             crate::space::cache_holds(cache, [(self.job.label.as_str(), total)])?;
         }
-        self.overall.begin(self.output);
         let left = total.map_or(0, |total| total.saturating_sub(resumed));
         let unknown = self.job.fetch.expect.size.is_none();
         let free = self.approval.cache.as_deref().map(crate::space::free);
@@ -483,6 +482,8 @@ impl<'a> Watch<'a> {
                 self.approve(|| super::ask(self.output, self.yes, &self.job.label, &size))?;
             }
         }
+        // only once a person said yes, so a no never follows a line saying the download began
+        self.overall.begin(self.output);
         if unknown {
             if let Some(total) = total
                 && !self.sized.swap(true, Ordering::Relaxed)
@@ -646,7 +647,7 @@ pub(super) async fn all(
     jobs: Vec<Job>,
 ) -> Result<Vec<Fetched>, Error> {
     let labels: Vec<String> = jobs.iter().map(|job| job.label.clone()).collect();
-    let batched = defer(cache, jobs.len());
+    let batched = defer(cache, jobs.len(), context.settings.machine.open_files);
     let results = naming_meanwhile(cache, batched, each(context, net, cache, jobs, false)).await;
     let published = publish(cache, batched);
     collected(results, published, &labels)
@@ -662,7 +663,7 @@ pub(super) async fn prepared(
     make: impl Fn(usize, Url) -> Job,
 ) -> Result<Vec<Fetched>, Error> {
     let count = descriptions.len();
-    let batched = defer(cache, count);
+    let batched = defer(cache, count, context.settings.machine.open_files);
     let overall = Arc::new(Overall::described(context, &descriptions));
     let queue = Queue::grouped(urls, |index, _| {
         std::mem::take(&mut descriptions[index].host)
@@ -712,7 +713,7 @@ pub(super) async fn apart(
     cache: &Cache,
     jobs: Vec<Job>,
 ) -> Result<Vec<Result<Fetched, Error>>, Error> {
-    let batched = defer(cache, jobs.len());
+    let batched = defer(cache, jobs.len(), context.settings.machine.open_files);
     let results = naming_meanwhile(cache, batched, each(context, net, cache, jobs, true)).await;
     let published = publish(cache, batched);
     let results = results?;
@@ -720,11 +721,12 @@ pub(super) async fn apart(
     Ok(results)
 }
 
-/// whether `downloads` wait for the cache's batch flushes. a few, or any without a batch, flush
-/// one by one, since one flush of the filesystem also waits for everything other programs wrote
-/// there.
-fn defer(cache: &Cache, downloads: usize) -> bool {
-    downloads > crate::cache::MOST_FLUSHED_ALONE && cache.defer_downloads().unwrap_or(false)
+/// whether `downloads` wait for the cache's batch flushes, in a process that may hold
+/// `open_files` files open. a few, or any without a batch, flush one by one, since one flush of
+/// the filesystem also waits for everything other programs wrote there.
+fn defer(cache: &Cache, downloads: usize, open_files: Option<u64>) -> bool {
+    downloads > crate::cache::MOST_FLUSHED_ALONE
+        && cache.defer_downloads(open_files).unwrap_or(false)
 }
 
 /// how often finished downloads that waited long enough for their group take their names.
@@ -1194,8 +1196,12 @@ fn cause(message: &str, label: &str) -> String {
 
 /// says which file a failure concerns, and for bytes that changed upstream, the two ways on: the
 /// pinned bytes from a folder mirror someone pushed them to, or the new bytes by an upgrade,
-/// which only a person may choose, so the help offers it in words no fix takes.
+/// which only a person may choose, so the help offers it in words no fix takes. a pinned file
+/// whose link has nothing at it now may still be on such a mirror too.
 fn explain(error: Error, job: &Job) -> Error {
+    if job.again.is_some() && error.help.as_deref() == Some(crate::net::MOVED_HELP) {
+        return error.help(GONE_HELP);
+    }
     // an MD5 mismatch comes with its own help, since the source contradicts itself
     let dataset = job.dataset.as_ref().filter(|_| {
         error.kind == Kind::IntegrityMismatch
@@ -1215,6 +1221,9 @@ fn explain(error: Error, job: &Job) -> Error {
         ..error
     }
 }
+
+/// what to do about a file data.lock pins whose link has nothing at it now.
+const GONE_HELP: &str = "to keep the pinned bytes, someone who has them runs `fetchloom push --to <folder>`, then you run `fetchloom sync --mirror <folder>`. if the file moved, put its new link as ref in data.toml";
 
 /// what to do about pinned bytes of `dataset` that its source no longer serves.
 fn changed_upstream(dataset: &str) -> String {
@@ -1251,8 +1260,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path().join("cache")).unwrap();
 
-        assert!(!defer(&cache, MOST_FLUSHED_ALONE));
-        assert!(defer(&cache, MOST_FLUSHED_ALONE + 1));
+        assert!(!defer(&cache, MOST_FLUSHED_ALONE, None));
+        assert!(defer(&cache, MOST_FLUSHED_ALONE + 1, None));
         cache.publish_downloads().unwrap();
     }
 
@@ -1616,6 +1625,44 @@ mod tests {
         assert!(overall.ticker.get().is_some());
     }
 
+    /// a download its question stops never begins the batch's plain lines, so a person who
+    /// answers no, however long they took, never hears that it started.
+    #[test]
+    fn a_download_its_question_stops_never_says_it_began() {
+        let context = Context::new(Output::new(
+            Style {
+                color: false,
+                unicode: false,
+                interactive: false,
+                watched: false,
+                links: false,
+                accessible: true,
+            },
+            Level::Normal,
+            false,
+            false,
+        ));
+        let job = Job {
+            fetch: Fetch::new(Url::parse("https://example.org/titanic.csv").unwrap()),
+            label: "titanic.csv".to_owned(),
+            dataset: None,
+            again: None,
+        };
+        let overall = Overall::new(&context, std::slice::from_ref(&job));
+        let approval = Approval::new(1024);
+        let held = Held::default();
+        let watch = Watch::new(&job, &context.output, &overall, &approval, false, &held);
+        let refused = watch
+            .on(&Event::Started {
+                total: Some(57_000),
+                resumed: 0,
+                resumable: Resumable::Maybe,
+            })
+            .unwrap_err();
+        assert_eq!(refused.kind, Kind::Unconfirmed);
+        assert!(overall.ticker.get().is_none());
+    }
+
     /// a batch whose sizes are not all known has no total to fill to, so its bar promises no
     /// time left, until the last size is told; each size counts once.
     #[test]
@@ -1812,6 +1859,37 @@ mod tests {
         );
         assert_eq!(error.message, "the file differs");
         assert!(error.help.unwrap().contains("published size or SHA-256"));
+    }
+
+    /// a file data.lock pins whose link has nothing at it now can still come from a folder
+    /// mirror, so its help names that way first. a new link keeps the help its command words.
+    #[test]
+    fn a_pinned_file_with_nothing_at_its_link_names_the_mirror_route() {
+        let gone = || {
+            Error::new(Kind::ReferenceUnresolved, "127.0.0.1 has nothing at it")
+                .help(crate::net::MOVED_HELP)
+        };
+        let mut job = Job {
+            fetch: Fetch::new(Url::parse("https://example.org/data.csv").unwrap()),
+            label: "iris/data.csv".to_owned(),
+            dataset: Some("iris".to_owned()),
+            again: None,
+        };
+        assert_eq!(
+            explain(gone(), &job).help.as_deref(),
+            Some(crate::net::MOVED_HELP)
+        );
+        job.again = Some(Again {
+            resolved: "https://example.org/data.csv".to_owned(),
+            path: "data.csv".to_owned(),
+            alone: true,
+        });
+        assert_eq!(
+            explain(gone(), &job).help.as_deref(),
+            Some(
+                "to keep the pinned bytes, someone who has them runs `fetchloom push --to <folder>`, then you run `fetchloom sync --mirror <folder>`. if the file moved, put its new link as ref in data.toml"
+            )
+        );
     }
 
     /// a stop promises the next run goes on only from bytes their server lets a later run go on

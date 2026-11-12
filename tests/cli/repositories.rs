@@ -1314,6 +1314,33 @@ fn an_openneuro_snapshot_is_pinned_by_its_annex_keys_and_synced_from_the_lock() 
     Ok(())
 }
 
+/// a snapshot nobody can change lists the same bytes when an upgrade asks again, so neither the
+/// dry run nor the upgrade fetches the README, which no checksum pins.
+#[test]
+fn an_upgrade_to_the_snapshot_data_lock_pins_fetches_no_file() -> Result {
+    let sandbox = Sandbox::new()?;
+    let key = format!("SHA256E-s{}--{}.nii.gz", ROWS.len(), sha256_hex(ROWS));
+    let routes = openneuro(&key, ROWS)?;
+    let add = &["add", "openneuro:ds000001@1.0.0", "--as", "bart"];
+    ok(&openneuro_command(&sandbox, &routes, add).output()?)?;
+    let listed = routes.targets().len();
+    let dry = &["--json", "lock", "--upgrade", "--dry-run"];
+    let planned = openneuro_command(&sandbox, &routes, dry).output()?;
+    ok(&planned)?;
+    assert_eq!(
+        json(&planned)?["result"]["changes"]["download"],
+        serde_json::json!([])
+    );
+    ok(&openneuro_command(&sandbox, &routes, &["lock", "--upgrade"]).output()?)?;
+    let fetched: Vec<String> = routes.targets()[listed..]
+        .iter()
+        .filter(|target| !target.starts_with(OPENNEURO))
+        .cloned()
+        .collect();
+    assert_eq!(fetched, Vec::<String>::new());
+    Ok(())
+}
+
 /// bytes whose MD5 is not the one an old dataset's git-annex key states are refused, and
 /// nothing is placed.
 #[test]
@@ -1336,6 +1363,42 @@ fn bytes_that_differ_from_an_openneuro_annex_key_are_refused() -> Result {
             .join("data/bart/sub-01/sub-01_T1w.nii.gz")
             .exists()
     );
+    Ok(())
+}
+
+/// a pattern with no folder in it is answered from the top folder alone, in one query, and the
+/// resolved line says what the listing covers.
+#[test]
+fn a_top_level_pattern_lists_openneuros_top_folder_alone() -> Result {
+    let sandbox = Sandbox::new()?;
+    let key = format!("SHA256E-s{}--{}.nii.gz", ROWS.len(), sha256_hex(ROWS));
+    let routes = openneuro(&key, ROWS)?;
+    let output = openneuro_command(
+        &sandbox,
+        &routes,
+        &[
+            "add",
+            "openneuro:ds000001@1.0.0",
+            "--select",
+            "README",
+            "--as",
+            "bart",
+        ],
+    )
+    .output()?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("Resolved openneuro:ds000001@1.0.0 · Balloon Analog Risk-taking Task · 1 file in the top folder"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(sandbox.work().join("data/bart/README"))?, NOTES);
+    let queries: Vec<String> = routes
+        .targets()
+        .into_iter()
+        .filter(|target| target.starts_with(OPENNEURO))
+        .collect();
+    assert_eq!(queries, [openneuro_top()]);
     Ok(())
 }
 

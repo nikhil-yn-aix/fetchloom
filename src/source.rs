@@ -43,6 +43,7 @@ pub(crate) use drive::DriveId;
 
 use crate::digest::{Md5, Sha256};
 use crate::error::{Error, Kind};
+use crate::glob::Glob;
 use crate::name;
 use crate::net::{self, Api, Fetch, Response};
 
@@ -210,8 +211,10 @@ pub(crate) struct Listing {
     /// what a person should know about the listing, told as warnings once it resolves, such as
     /// files it leaves out.
     pub(crate) warnings: Vec<String>,
-    /// the folders listed when only those were, as they held every file wanted; empty when the
-    /// listing covers the whole dataset.
+    /// the folders listed when only those were, as they held every file wanted, written as
+    /// [`Glob::scope`] writes them, so `sub-*/anat` stands for each folder it matches and an
+    /// empty one for the files at the top alone; empty when the listing covers the whole
+    /// dataset.
     pub(crate) within: Vec<String>,
 }
 
@@ -377,6 +380,18 @@ impl Reference {
         matches!(self, Reference::Bucket(prefix) if prefix.keeps_versions())
     }
 
+    /// whether this reference, as a listing resolved it, names bytes nobody can change: a hugging
+    /// face commit, a version of a kaggle dataset or an openneuro snapshot. resolved to it again,
+    /// a dataset lists the same bytes, even of files no checksum pins.
+    pub(crate) fn fixes_bytes(&self) -> bool {
+        match self {
+            Reference::HuggingFace(repo) => repo.is_at_commit(),
+            Reference::Kaggle(dataset) => dataset.is_versioned(),
+            Reference::OpenNeuro(dataset) => dataset.is_snapshot(),
+            _ => false,
+        }
+    }
+
     /// the reference as messages and logs show it, a secret in a link masked.
     pub(crate) fn shown(&self) -> String {
         match self {
@@ -388,27 +403,27 @@ impl Reference {
     /// asks the source what the dataset holds: at the exact version this reference names, or at
     /// the newest one when it names none.
     pub(crate) async fn resolve(&self, api: &impl Api) -> Result<Listing, Error> {
-        self.resolve_in(api, None).await
+        self.resolve_in(api, &[]).await
     }
 
-    /// [`Reference::resolve`], listing only `folders` where the source can and they hold every
-    /// file wanted, as [`crate::glob::folders`] finds them. the listing names the folders it
-    /// covers.
+    /// [`Reference::resolve`], listing only the folders that may hold a file the `select`
+    /// patterns match, where the source can and they hold a file for each pattern. the listing
+    /// names the folders it covers.
     pub(crate) async fn resolve_in(
         &self,
         api: &impl Api,
-        folders: Option<&[String]>,
+        select: &[Glob],
     ) -> Result<Listing, Error> {
         let span = tracing::debug_span!("resolve", reference = %self.shown());
         let listing = async {
             match self {
                 Reference::Doi(doi) => {
                     let target = doi.locate(api).await?;
-                    let mut listing = target.resolve_direct(api, folders).await?;
+                    let mut listing = target.resolve_direct(api, select).await?;
                     listing.doi.get_or_insert_with(|| doi.name().to_owned());
                     Ok(listing)
                 }
-                other => other.resolve_direct(api, folders).await,
+                other => other.resolve_direct(api, select).await,
             }
         }
         .instrument(span)
@@ -427,11 +442,7 @@ impl Reference {
         check(self, listing)
     }
 
-    async fn resolve_direct(
-        &self,
-        api: &impl Api,
-        folders: Option<&[String]>,
-    ) -> Result<Listing, Error> {
+    async fn resolve_direct(&self, api: &impl Api, select: &[Glob]) -> Result<Listing, Error> {
         match self {
             Reference::Url(url) => Ok(single(url)),
             Reference::Doi(doi) => Err(Error::new(
@@ -447,11 +458,14 @@ impl Reference {
             Reference::Ena(accession) => accession.resolve(api).await,
             Reference::Geo(accession) => accession.resolve(api).await,
             Reference::Dandi(dandiset) => dandiset.resolve(api).await,
-            Reference::OpenNeuro(dataset) => dataset.resolve(api, folders).await,
+            Reference::OpenNeuro(dataset) => dataset.resolve(api, select).await,
             Reference::Figshare(article) => article.resolve(api).await,
             Reference::Dataverse(dataset) => dataset.resolve(api).await,
             Reference::Osf(node) => node.resolve(api).await,
-            Reference::HuggingFace(repo) => repo.resolve(api, folders).await,
+            Reference::HuggingFace(repo) => {
+                repo.resolve(api, crate::glob::folders(select).as_deref())
+                    .await
+            }
             Reference::Kaggle(dataset) => dataset.resolve(api).await,
             Reference::KaggleCompetition(competition) => competition.resolve(api).await,
             Reference::Drive(item) => item.resolve(api).await,
@@ -990,6 +1004,28 @@ mod tests {
                 "leave key out of the link: sign in once with `fetchloom auth login dataverse --host demo.dataverse.org`, and fetchloom sends your key to demo.dataverse.org itself"
             )
         );
+    }
+
+    /// a commit, a dataset's version and a snapshot fix their bytes. a branch, a dataset without
+    /// its version and a link do not.
+    #[test]
+    fn only_a_revision_nobody_can_change_fixes_its_bytes() {
+        for (text, fixed) in [
+            (
+                "hf:datasets/scikit-learn/iris@0123456789abcdef0123456789abcdef01234567",
+                true,
+            ),
+            ("hf:datasets/scikit-learn/iris@main", false),
+            ("hf:datasets/scikit-learn/iris", false),
+            ("kaggle:uciml/iris@2", true),
+            ("kaggle:uciml/iris", false),
+            ("openneuro:ds000001@1.0.0", true),
+            ("openneuro:ds000001", false),
+            ("https://example.org/data.csv", false),
+            ("geo:GSE1000", false),
+        ] {
+            assert_eq!(parse(text).reference.fixes_bytes(), fixed, "{text}");
+        }
     }
 
     #[test]

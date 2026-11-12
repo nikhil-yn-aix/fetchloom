@@ -28,6 +28,7 @@ every change measured with the current harness, one row each: what it gained whe
 | flushing | runs of up to 64 files flushed one by one, larger batches with one `syncfs` | a sync of 4 small files on a busy disk 684 to 185 ms; the lab flat | kept | [busy disk](#flushing-a-few-files-on-a-busy-disk-2026-11-09) |
 | flushing | a waiting group of finished downloads named after at most 1 s | a second project on a shared cache 26.4 to 12.9 s | kept | [shared cache](#a-second-run-on-a-shared-cache-2026-11-12) |
 | flushing | one flush per file instead of one `syncfs` a batch | ext4 s3 1.567 | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
+| flushing | flush groups of finished downloads sized to a quarter of the open-file limit, at most 256 | `add -i` of 1,000 links under a hard limit of 256 open files: exit 50 to 0, at most 117 files open; at the default limit groups of 256 as before, 1.000 glibc, 0.987 musl | kept, for correctness | [low open-file limit](#flush-groups-under-a-low-open-file-limit-2026-11-12) |
 | flushing | the first 64 files of every batch flushed on their own | ext4 s1 1.078, peak memory 1.151 | dropped | [busy disk](#flushing-a-few-files-on-a-busy-disk-2026-11-09) |
 | archives | budget an explicit thread cap only for pending readers | xfs time 0.689 glibc / 0.703 musl; small musl +2.03 MiB, within the default budget | kept, reported memory cost | [reader budgets](#pending-archive-reader-budgets-2026-11-12) |
 | archives | archive staging spread over 16 folders | ext4 s4 0.798, xfs s4 0.830 | kept | [lab](#ab-passes-on-the-linux-lab-2026-11) |
@@ -46,6 +47,8 @@ every change measured with the current harness, one row each: what it gained whe
 | placement | parent folder handles kept between batches | s5 1.268 and 1.297 | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | placement | stop the copy loop after a short completed block | ext4 primitive 0.941; tmpfs noisy; no whole-command win established | dropped, below the bar | [short copies](#short-copy-eof-dispatch-2026-11-12) |
 | project state | indexed selected-folder ranges | 40,000 named datasets: ratios 0.1312 glibc and 0.0687 musl; musl stress peak +0.75 MiB | kept | [folder ranges](#searching-selected-folder-ranges-2026-11-12) |
+| project state | the data folder walk looks at the run's stop before each folder | a stop asked before the walk ends it at once; status of 100,000 files on ext4 0.996 glibc, 1.003 musl, peak memory +0.5 and +0.6 MiB | kept, for stopping | [stop during the walk](#a-stop-during-the-data-folder-walk-2026-11-12) |
+| project state | the state indexed by blocks of records, so a command that names datasets reads only theirs | `path` of 1 file beside 100,000 records 0.090 glibc, 0.144 musl; beside 1,000,000 0.013 and 0.021; peak memory 0.04 to 0.40; whole reads flat, a sync that writes the state +0.7% on musl | kept | [state index](#an-indexed-project-state-2026-11-12) |
 | project state | reuse an intact racy hash within one survey | `status --verify` of 32 MiB: musl 0.544, glibc 0.563; controls and memory within noise | kept | [racy hashes](#reusing-racy-hashes-within-a-survey-2026-11-12) |
 | project state | project scan in bounded parallel batches | status at 100,000 files 0.600 to 0.442 s | kept | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | project state | one pool of scan workers for the whole walk | settled sync of 100,000 files 0.902, but of 10,000 1.052 | dropped | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
@@ -71,7 +74,8 @@ every change measured with the current harness, one row each: what it gained whe
 | process | transparent huge pages turned off | peak memory 0.33 to 0.73, but a no-op sync and placing slower. left on: 100,000 files 0.884 and the no-op 0.918, for peak memory 1.17 to 2.47 | dropped, huge pages stay on | [lab](#ab-passes-on-the-linux-lab-2026-11), [placement](#ab-passes-on-placement-and-startup-2026-11) |
 | process | mimalloc for libc's own allocations on musl | no-op sync 0.833 | kept | [placement](#ab-passes-on-placement-and-startup-2026-11) |
 | process | `panic = unwind` for a clean thread error | no faster anywhere; binary 14.5% larger | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
-| process | the runtime's threads joined, at most 25 ms, before exit | fixes a rare windows hang under `-vv`; wall within noise; a stopped run waits up to the bound | kept, for correctness | [end of a run](#the-end-of-a-run-2026-11-12) |
+| process | the runtime's threads joined, at most 25 ms, before exit | fixes a rare windows hang under `-vv`; wall within noise; a stopped run waits up to the bound | kept on windows, for correctness | [end of a run](#the-end-of-a-run-2026-11-12) |
+| process | linux and macos runs end without waiting for the runtime's threads; keys looked for at the first request that needs one, their index read once | settled sync of 3 files 0.929 to 0.981 glibc and musl, back within 1.02 of a8f9dad7; `path` beside 100,000 0.981 to 1.004, still 1.019 to 1.025 of a8f9dad7 on glibc | kept | [tiny commands](#tiny-commands-2026-11-12) |
 
 ## final benchmark on the linux lab, 2026-11-09
 
@@ -344,6 +348,39 @@ all of them, b3b182a against the changes, median times:
 
 no peak memory interval started above 1.001. beside 100,000 files, `path` of 3 still reads all of the state's 24 MB of json to pass over its records: 25 ms on musl and 45 ms on glibc, nearly all of what is left. going further needs a state that keeps each dataset's records apart.
 
+## an indexed project state, 2026-11-12
+
+the state is now one json document whose records are cut into blocks of 64 KiB, each block's first path and byte range listed after them, and where the records end written in its first 48 bytes ([state reading](../architecture/project.md#state-reading)). a read within the named folders, as a ready `path` and a settled `sync <name>` make, reads those 48 bytes, what follows the records and the blocks that can hold paths in the folders: 81,422 of 24,719,656 bytes for `path tiny` beside 100,000 records, in the `read_state` span of a trace, where the release before read all 24,700,438. whole reads parse the document as before. the version went to 2, so a version 1 state counts as empty.
+
+builds: the release builds of efbf3adf and of the change, glibc and musl, one build per arm. each arm had its own copy of every fixture: the base's state in version 1, the change's the same records rewritten into version 2 by a script that rewrote a 3,000-file project's state byte for byte as the change's own writer did, both states with the same modification time. on tmpfs: scale `named-100000`, a 1-file dataset beside 100,000 records of a dataset whose files are not on disk, and `files-100000` with its cache. on ext4: hardlinked trees of scale `files-1000001` with the 1-file dataset added. every batch held the measure lock on cores 12-23, ran a warmup round and then rounds with every arm once in a seeded shuffled order; peak memory is gnu time's `%M`; a ratio is the median of change over base with its 95% paired bootstrap interval from `bench/ab.py`. the change stays if its target intervals end below 0.90 and no other interval starts above 1.02.
+
+| case | libc | n | median, base to change | time ratio [95%] | peak memory, base to change | memory ratio [95%] |
+|---|---|---:|---|---|---|---|
+| `path tiny` beside 100,000 records | glibc | 30 | 55.8 to 5.1 ms | 0.090 [0.089, 0.091] | 32.2 to 8.9 MiB | 0.279 [0.276, 0.281] |
+| | musl | 30 | 34.6 to 5.0 ms | 0.144 [0.138, 0.147] | 36.5 to 14.5 MiB | 0.396 [0.395, 0.398] |
+| settled `sync tiny` beside 100,000 records | glibc | 30 | 56.7 to 5.4 ms | 0.094 [0.093, 0.097] | 32.4 to 9.8 MiB | 0.302 [0.301, 0.304] |
+| | musl | 30 | 34.8 to 5.2 ms | 0.148 [0.144, 0.153] | 37.1 to 15.1 MiB | 0.406 [0.405, 0.408] |
+| `path tiny` beside 1,000,001 records | glibc | 20 | 464.3 to 5.9 ms | 0.013 [0.013, 0.013] | 243.3 to 9.2 MiB | 0.038 [0.037, 0.038] |
+| | musl | 20 | 258.6 to 5.4 ms | 0.021 [0.020, 0.022] | 248.5 to 16.5 MiB | 0.066 [0.066, 0.067] |
+| settled `sync tiny` beside 1,000,001 records | glibc | 20 | 468.0 to 7.0 ms | 0.015 [0.014, 0.016] | 243.7 to 9.8 MiB | 0.040 [0.040, 0.040] |
+| | musl | 20 | 261.6 to 6.5 ms | 0.024 [0.023, 0.026] | 251.1 to 17.1 MiB | 0.068 [0.068, 0.069] |
+| `--json status`, 100,000 files | glibc | 20 | 432.4 to 436.0 ms | 1.004 [0.983, 1.050] | 76.8 to 76.7 MiB | 0.999 [0.997, 1.000] |
+| | musl | 20 | 376.9 to 378.5 ms | 0.999 [0.961, 1.027] | 94.5 to 94.2 MiB | 0.997 [0.981, 0.999] |
+| settled sync, 100,000 files | glibc | 20 | 409.9 to 417.0 ms | 1.010 [0.997, 1.038] | 77.0 to 77.0 MiB | 1.000 [0.999, 1.001] |
+| | musl | 20 | 369.9 to 374.5 ms | 0.995 [0.987, 1.013] | 92.9 to 92.9 MiB | 1.001 [0.999, 1.001] |
+| a sync that places one deleted file and writes the 100,000-record state | glibc | 25 | 773.3 to 766.7 ms | 0.992 [0.976, 1.002] | 132.9 to 132.9 MiB | 0.999 [0.997, 1.002] |
+| | musl | 25 | 730.5 to 736.1 ms | 1.007 [1.002, 1.013] | 153.9 to 154.0 MiB | 1.000 [0.999, 1.001] |
+| sync of 40,000 one-file datasets into an empty folder | glibc | 10 | 1.219 to 1.209 s | 0.993 [0.973, 1.007] | 140.5 to 140.2 MiB | 1.000 [0.997, 1.001] |
+| | musl | 10 | 988.2 to 994.2 ms | 1.005 [0.998, 1.016] | 200.4 to 201.4 MiB | 1.000 [0.990, 1.011] |
+| settled sync of 3 files | glibc | 40 | 4.8 to 4.8 ms | 1.006 [0.997, 1.013] | 9.3 to 9.3 MiB | 1.006 [0.996, 1.014] |
+| | musl | 40 | 4.5 to 4.5 ms | 0.990 [0.966, 1.001] | 14.7 to 14.7 MiB | 1.002 [0.999, 1.004] |
+| `--json status`, 1,000,001 files | glibc | 15 | 5.943 to 5.780 s | 0.961 [0.953, 1.004] | 690.4 to 690.5 MiB | 1.000 [1.000, 1.000] |
+| | musl | 15 | 4.553 to 4.580 s | 1.001 [0.989, 1.011] | 668.2 to 668.3 MiB | 1.000 [1.000, 1.000] |
+| settled sync, 1,000,001 files | glibc | 15 | 5.404 to 5.464 s | 0.998 [0.989, 1.022] | 690.7 to 690.8 MiB | 1.000 [1.000, 1.000] |
+| | musl | 15 | 4.488 to 4.455 s | 0.998 [0.966, 1.005] | 668.8 to 668.8 MiB | 1.000 [1.000, 1.000] |
+
+the first build of the change started its writer's buffer empty, and its doublings ended a 24.7 MB state's buffer at 38 MiB, where serde_json's start of 128 bytes ends at 32. on the sync that writes the 100,000-record state, heaptrack showed peak heap 101.7 to 108.0 MB, and gnu time 1.1 MiB more on glibc, [1.005, 1.021], and 1.9 MiB more on musl, [1.011, 1.015]. the change now starts at 128 bytes (peak heap 101.7 MB again), and the rows above are its build, except the two 1,000,001-file whole reads, which ran on the first build: they never write the state. other load on the machine flagged most rounds of the 100,000-file status (17 of 20) and of the first run of the writing sync, which ran again unflagged for its row. the one cost left is 0.7% on musl for a sync that writes a large state; glibc's interval for it holds 1.
+
 ## the end of a run, 2026-11-12
 
 a run ended its tokio runtime with `shutdown_background`, so `main` returned while the runtime's threads were still exiting: a median of 9 of them at the end of a sync of 32 links. on windows, returning from `main` ends those threads wherever they are and then runs main's thread-local destructors, which under `-vv` take the same process-wide locks the threads take as they exit, and a ci run on fat32 hung after its last line. `end_runtime` now waits for them, at most `EXIT_WAIT`. one experiment build of a8f9dad chose the end at run time, `FETCHLOOM_EXP_EXIT_<ms>=1` for a bound of that many milliseconds and none for `shutdown_background`, and logged how long the end took. abh.py ran the arms in interleaved rounds with the measure lock held, on cores 12-23, or on two of them, alone or each shared with one or three busy loops. tokio joins the threads only when every one lets go within the bound, so an end shorter than the bound joined them all.
@@ -376,6 +413,79 @@ a stopped run pays the whole bound when a blocking task outlives it: `status --v
 | 1 s | 1,001.12 ms | 1,001.12 ms |
 
 a second SIGINT sent as `Stopped` showed did not shorten the wait at 100 ms or 1 s, since the run's listener goes with the runtime; a second ctrl-c while the command still runs exits 130 from a runtime thread without the wait.
+
+since [tiny commands](#tiny-commands-2026-11-12), only windows waits: linux and macos end the runtime with `shutdown_background` again, and a stopped run there ends about 1 ms after `Stopped`, as the first row of the table above.
+
+## tiny commands, 2026-11-12
+
+commands that take a few milliseconds were 0.1 to 1.9 ms slower than at a8f9dad7: `path` of a 3-file dataset beside 100,000 state records 1.035 on glibc, a settled sync of 3 files 1.115. two causes were found. the end of a run waited for the runtime's threads to exit, as [the end of a run](#the-end-of-a-run-2026-11-12) added for windows. and every command that builds the network, as a settled sync does before it finds every file in place, looked for every key on the machine: each source's token file, `.netrc`, kaggle's files and fetchloom's index of saved keys, `accounts.json`, which it read once for each account, seven times. a key in the credential store would also have been asked for over d-bus. three changes, one commit:
+
+- linux and macos end the runtime without waiting, since they run main's destructors before ending the other threads; windows keeps the wait.
+- `Context::net` hands the network the search for keys, which runs when the first HTTPS request needs a key, so a run that sends none reads no key file. the warnings about a `.netrc` others can open and about a key no header can carry come then too.
+- a search for keys reads `accounts.json` once: 7 opens to 1 under strace, on a run that searches.
+
+one experiment release build of each libc, the change with two switches added, chose the old end with `FETCHLOOM_EXP_JOIN=1` and the old search for keys, when the network is built, with `FETCHLOOM_EXP_EAGER=1`. it ran beside the stock release builds of a8f9dad7 (glibc sha256 0ddf803c…, musl 33c84fa9…) and of 89cc7ca6, whose source is the same as efbf3adf's, every arm once a round in a seeded shuffled order after a warmup round, on tmpfs, under the measure lock on cores 12-23. a ratio is the median of paired ratios with its 95% bootstrap interval from `bench/ab.py`; rounds whose other load passed 12 cores were dropped for every arm. the fixtures are the audit's: the scale lab's named-100000 project and a project of 3 imported files of 1 to 8 KiB.
+
+against efbf3adf, five arms a round:
+
+| case | libc | pairs | end without the wait | keys when needed | both, and the index once |
+|---|---|---:|---|---|---|
+| settled sync of 3 files | glibc | 100 | 0.973 [0.962, 0.982] | 0.978 [0.970, 0.984] | 0.958 [0.952, 0.966] |
+| | musl | 100 | 0.966 [0.952, 0.975] | 0.971 [0.962, 0.976] | 0.950 [0.942, 0.958] |
+| `path` beside 100,000 | glibc | 33 | 0.995 [0.990, 1.000] | 0.999 [0.990, 1.001] | 0.997 [0.987, 1.003] |
+| | musl | 33 | 0.997 [0.989, 1.003] | 0.998 [0.991, 1.005] | 0.993 [0.987, 0.996] |
+
+the `path` batch ran beside other agents' builds, and 27 of its 60 rounds were dropped. a second batch of three arms a round:
+
+| case | libc | pairs | a8f9dad7 → efbf3adf | a8f9dad7 → the change | efbf3adf → the change |
+|---|---|---:|---|---|---|
+| `path` beside 100,000 | glibc | 167 | 1.026 [1.023, 1.029] | 1.019 [1.017, 1.022] | 0.992 [0.991, 0.995] |
+| | musl | 167 | 1.014 [1.010, 1.018] | 1.013 [1.009, 1.016] | 0.997 [0.993, 1.002] |
+| settled sync of 3 files | glibc | 150 | 1.038 [1.029, 1.041] | 1.017 [1.012, 1.023] | 0.981 [0.975, 0.987] |
+| | musl | 150 | 1.022 [1.017, 1.031] | 0.991 [0.985, 1.001] | 0.969 [0.962, 0.976] |
+| `--version` | glibc | 150 | 1.006 [1.001, 1.011] | 1.018 [1.008, 1.024] | 1.009 [1.003, 1.017] |
+| | musl | 150 | 0.996 [0.991, 1.004] | 1.002 [0.997, 1.008] | 1.002 [0.996, 1.011] |
+| `help` | glibc | 150 | 1.013 [1.006, 1.018] | 1.026 [1.020, 1.031] | 1.011 [1.005, 1.018] |
+| | musl | 150 | 1.009 [1.000, 1.016] | 1.010 [1.004, 1.015] | 1.007 [0.997, 1.011] |
+
+then the clean release build of the batch this change came in, with the flush groups and the data folder walk's stop that follow it, against the same two, three arms a round:
+
+| case | libc | pairs | a8f9dad7 → efbf3adf | a8f9dad7 → the batch | efbf3adf → the batch |
+|---|---|---:|---|---|---|
+| `path` beside 100,000 | glibc | 147 | 1.020 [1.016, 1.023] | 1.025 [1.021, 1.027] | 1.004 [1.000, 1.007] |
+| | musl | 147 | 1.022 [1.019, 1.025] | 1.003 [1.001, 1.008] | 0.981 [0.977, 0.984] |
+| settled sync of 3 files | glibc | 150 | 1.065 [1.058, 1.073] | 1.014 [1.006, 1.020] | 0.951 [0.946, 0.956] |
+| | musl | 150 | 1.066 [1.056, 1.077] | 0.992 [0.979, 1.005] | 0.929 [0.921, 0.937] |
+| `--version` | glibc | 100 | 1.028 [1.019, 1.040] | 1.012 [1.002, 1.020] | 0.976 [0.969, 0.987] |
+| | musl | 100 | 1.048 [1.028, 1.059] | 1.003 [0.996, 1.013] | 0.960 [0.950, 0.973] |
+| `help` | glibc | 98 | 1.043 [1.030, 1.050] | 1.026 [1.018, 1.033] | 0.981 [0.967, 0.990] |
+| | musl | 98 | 1.041 [1.031, 1.054] | 1.001 [0.985, 1.016] | 0.961 [0.956, 0.976] |
+
+`--version` and `help` run none of the changed code, yet they moved by 1 to 5% between builds and batches: on commands this short, where the binary's code lands and what else the machine does weigh as much as the work. what is left of `path` on glibc is of that kind: a8f9dad7 and the change run the same number of user instructions within 0.5% (288.6 and 289.9 million, `perf stat -r 10`) in the loop that passes over the state's 24 MB, but the binary is 1.2 MB larger, with 15 more page faults and 1.0 MiB more peak memory, and its user time is 1.2 ms longer. the voluntary context switches of `path` fell from 21 to 15, a8f9dad7's 14. the settled sync's peak memory fell 0.1 to 0.3 MiB on glibc; musl's was 16.1 to 16.5 MiB with or without the change, 2.0 to 2.4 MiB above a8f9dad7, which this change did not look into.
+
+the change is kept: it is faster where it aimed, 0.929 to 0.981 on the settled sync, flat on `path`, slower nowhere it runs, and the settled sync is back within 1.02 of a8f9dad7 on both libcs, as is `path` on musl. `path` on glibc is not, at 1.019 to 1.025, for the reason above, which none of the three changes touches. `the_run_ends_without_waiting_for_threads_still_exiting` failed on the old end, and on the new one with `cfg!(unix)` put in place of `cfg!(windows)`; `a_network_that_sends_nothing_looks_for_no_keys` failed on the old search and with the search forced when the network is built.
+
+## flush groups under a low open-file limit, 2026-11-12
+
+a run of more than 64 downloads names its finished downloads in groups after one flush, and each download waiting for its group keeps its claim's file open. groups were 256 whatever the process could open, so under a hard limit of 256 open files `add -i` of 1,000 links failed with exit 50, "could not write to the cache: too many open files", on a8f9dad7 and efbf3adf alike, glibc and musl. a soft limit alone is raised at start, so only a hard one this low fails. a group is now a quarter of `Machine::open_files`, at most 256.
+
+one run each of `add -i` of 1,000 links of 90 to 110 kB from a local server, glibc, on tmpfs, under the measure lock; open files sampled from `/proc/<pid>/fd`, flushes counted with `strace -f -c`:
+
+| build | open-file limit | exit | most files open | `syncfs` | `fsync` |
+|---|---:|---:|---:|---:|---:|
+| efbf3adf | 1,048,576 | 0 | 320 | 4 | 18 |
+| the change | 1,048,576 | 0 | 325 | 4 | 18 |
+| the change | 1,024 | 0 | 329 | 4 | 18 |
+| the change | 256 | 0 | 117 | 16 | 18 |
+| a8f9dad7, efbf3adf, glibc and musl | 256 | 50 | | | |
+
+a limit of 1,024 or more keeps groups of 256, so ordinary runs do what they did: efbf3adf against the clean release build of this batch, 1,000 links in interleaved rounds, 1.000 [0.992, 1.021] on glibc (30 pairs) and 0.987 [0.973, 1.006] on musl (28 pairs), peak memory 1.008 and 1.025 [0.971, 1.049]. under a low limit a run flushes four times as often, which costs a busy disk more; tmpfs could not time that. `downloads_wait_in_groups_a_low_open_file_limit_can_hold` holds 1,000 finished downloads in a batch under a soft limit of 256: with groups of 256 it failed with "too many open files", and again with the quarter taken out.
+
+## a stop during the data folder walk, 2026-11-12
+
+the walk that lists every file under the data folder for a survey looked at no stop, so a first ctrl-c during it waited for the whole listing, which on a network filesystem of a million files can take many seconds. it now looks at the run's stop before each folder it lists, and `Survey::read` ends with `interrupted`. `a_survey_ends_at_a_stop_asked_before_it` lists a data folder with a stop already asked: it failed while the walk ignored the stop, and again with the check taken out.
+
+an atomic load per folder costs nothing measurable: status of 100,000 files in 102 folders, in place on ext4 over nvme, efbf3adf against the clean release build of this batch, 0.996 [0.988, 1.003] on glibc (43 pairs) and 1.003 [0.997, 1.011] on musl (46 pairs), peak memory 79.1 to 79.6 MiB and 95.2 to 95.8 MiB. how long a stop takes on a large slow tree was not timed.
 
 ## pending archive reader budgets, 2026-11-12
 

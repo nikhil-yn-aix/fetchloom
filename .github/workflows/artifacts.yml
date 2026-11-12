@@ -219,6 +219,18 @@ jobs:
           $dlls
           if (-not ($dlls -match '^kernel32\.dll$')) { throw 'could not read the dlls fetchloom.exe imports' }
           if ($dlls -match 'vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw 'fetchloom.exe loads the C runtime from a DLL' }
+      - &about
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-about@0.9.3
+      # the licenses of the crates the six release binaries are built from, which most of them ask
+      # to travel with every copy. --frozen reads only the crates cargo fetched, so every job
+      # writes the same bytes
+      - &licenses
+        name: write the third-party licenses
+        run: |
+          cargo fetch --locked
+          cargo about generate --frozen --fail about.hbs -o THIRD-PARTY-LICENSES
       # the same files pack into the same bytes: entries in a fixed order, every time set to the
       # commit's, owners as numbers and, for gzip, a header that holds no name or time
       - &package
@@ -227,7 +239,7 @@ jobs:
           name="fetchloom-$VERSION-${{ matrix.target }}"
           mkdir -p ".release/$name" dist
           cp "target/${{ matrix.target }}/release/fetchloom${{ matrix.exe }}" \
-            LICENSE NOTICE README.md ".release/$name/"
+            LICENSE NOTICE README.md THIRD-PARTY-LICENSES docs/man/fetchloom.1 ".release/$name/"
           cd .release
           if [ "$RUNNER_OS" = macOS ]; then
             stamp=$(date -u -r "$SOURCE_DATE_EPOCH" +%Y%m%d%H%M.%S)
@@ -259,10 +271,19 @@ jobs:
           ln -s fetchloom "$root/usr/bin/fl"
           install -Dm644 LICENSE "$root/usr/share/doc/fetchloom/copyright"
           install -Dm644 NOTICE "$root/usr/share/doc/fetchloom/NOTICE"
+          install -Dm644 THIRD-PARTY-LICENSES "$root/usr/share/doc/fetchloom/THIRD-PARTY-LICENSES"
+          # debian keeps manual pages compressed; man fl opens the same page
+          install -d "$root/usr/share/man/man1"
+          gzip -9n -c docs/man/fetchloom.1 > "$root/usr/share/man/man1/fetchloom.1.gz"
+          chmod 644 "$root/usr/share/man/man1/fetchloom.1.gz"
+          ln -s fetchloom.1.gz "$root/usr/share/man/man1/fl.1.gz"
           mkdir -p "$root/DEBIAN"
+          # dpkg sorts 0.1.0~rc.1 before 0.1.0 and 0.1.0-rc.1 after it. the file keeps Cargo's
+          # spelling, since a release upload renames a ~ in a file name to a dot
+          debian=$(printf '%s' "$VERSION" | sed 's/-/~/')
           cat > "$root/DEBIAN/control" <<EOF
           Package: fetchloom
-          Version: $VERSION
+          Version: $debian
           Architecture: $arch
           Maintainer: Nikhil Y N <nikhil-yn-aix@users.noreply.github.com>
           Installed-Size: $(du -sk "$root/usr" | cut -f1)
@@ -281,8 +302,21 @@ jobs:
             *' ./usr/bin/fl -> fetchloom'*) ;;
             *) echo "::error::the debian package lacks /usr/bin/fl as a link to fetchloom"; exit 1 ;;
           esac
+          case "$contents" in
+            *' ./usr/share/doc/fetchloom/THIRD-PARTY-LICENSES'*) ;;
+            *) echo "::error::the debian package lacks the third-party licenses"; exit 1 ;;
+          esac
+          case "$contents" in
+            *' ./usr/share/man/man1/fetchloom.1.gz'*) ;;
+            *) echo "::error::the debian package lacks the manual page"; exit 1 ;;
+          esac
+          case "$contents" in
+            *' ./usr/share/man/man1/fl.1.gz -> fetchloom.1.gz'*) ;;
+            *) echo "::error::the debian package lacks fl's manual page link"; exit 1 ;;
+          esac
           sudo dpkg -i "$deb"
           trap 'sudo dpkg -r fetchloom' EXIT
+          test "$(dpkg-query --show --showformat='${Version}' fetchloom)" = "$debian"
           python python/ci_journey.py --binary /usr/bin/fetchloom --version "$VERSION" \
             --commit "$FETCHLOOM_COMMIT" --report "$PROOFS/deb.json"
           short=$(/usr/bin/fl --version)
@@ -435,6 +469,8 @@ jobs:
       - *cache
       - *compile
       - *libraries
+      - *about
+      - *licenses
       - *package
       - *wheel
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -443,6 +479,7 @@ jobs:
           path: |
             dist/*
             target/${{ matrix.target }}/release/fetchloom
+            THIRD-PARTY-LICENSES
           if-no-files-found: error
           retention-days: 1
 
@@ -529,3 +566,15 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
           python3 python/check_artifacts.py inventory dist target/ci-artifacts \
             --version "$version" --commit "$FETCHLOOM_COMMIT"
+      # every wheel holds the cyclonedx sbom maturin wrote of every crate fetchloom depends on, for
+      # any platform; the release attaches the x86_64 linux wheel's and lists it in SHA256SUMS
+      - name: take the release sbom from a wheel
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          python3 python/release_sbom.py dist sbom --version "$version"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: sbom/*
+          if-no-files-found: error
+          retention-days: 7

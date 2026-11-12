@@ -299,7 +299,7 @@ class Errors(unittest.TestCase):
             traceback.format_exception_only(type(raised.exception), raised.exception)[-1],
             "fetchloom.Error: usage: iris has no file or folder called iris.csv\n"
             "  iris holds Iris.csv and README.md\n"
-            "  help: did you mean `fetchloom path iris/Iris.csv`?\n",
+            "  help: did you mean `fetchloom.path(\"iris/Iris.csv\")`?\n",
         )
         self.assertEqual(raised.exception.code, 2)
 
@@ -327,6 +327,79 @@ class Errors(unittest.TestCase):
                             fetchloom.path("iris", project)
                 self.assertEqual(raised.exception.help, shown)
 
+    def test_commands_leave_out_the_folder_and_separator_the_helper_added(self):
+        # what fetchloom says with the -C and the -- the helper gives it, and how python shows it
+        cases = [
+            (
+                lambda: fetchloom.sync(strict=True),
+                "`fetchloom -C /work/study build clean` makes it",
+                "`fetchloom build clean` makes it",
+            ),
+            (
+                lambda: fetchloom.sync("/work/study", strict=True),
+                "`fetchloom -C /work/study build clean` makes it",
+                "`fetchloom -C /work/study build clean` makes it",
+            ),
+            (
+                lambda: fetchloom.sync(names=["irs"]),
+                "did you mean `fetchloom --json --progress -C . sync -- iris`?",
+                "did you mean `fetchloom sync iris`?",
+            ),
+            (
+                lambda: fetchloom.sync(names=["-irs"]),
+                "did you mean `fetchloom --json --progress -C . sync -- -iris`?",
+                "did you mean `fetchloom sync -- -iris`?",
+            ),
+        ]
+        for call, said, shown in cases:
+            answer = {
+                "status": "error",
+                "errors": [{"kind": "usage", "message": "refused", "details": [said], "help": said}],
+                "warnings": [{"kind": "build.unbuilt", "message": "refused", "details": [], "help": said}],
+            }
+            response = subprocess.CompletedProcess([], 2, json.dumps(answer), "")
+            with self.subTest(said=said, shown=shown):
+                with patch.object(fetchloom, "_program", return_value="fetchloom"):
+                    with patch.object(fetchloom, "_call", return_value=response):
+                        with patch.object(fetchloom.os, "getcwd", return_value="/work/study"):
+                            with self.assertWarns(UserWarning) as warned:
+                                with self.assertRaises(fetchloom.Error) as raised:
+                                    call()
+                self.assertEqual((raised.exception.details, raised.exception.help), ([shown], shown))
+                self.assertEqual(str(warned.warning), f"refused; {shown}")
+
+    def test_a_mistyped_name_is_suggested_as_the_call_that_finds_it(self):
+        for call, typed, shown in [
+            (
+                lambda: fetchloom.path("irs"),
+                "fetchloom --json --progress -C . path -- iris",
+                'fetchloom.path("iris")',
+            ),
+            (
+                lambda: fetchloom.path("irs", "study", offline=True),
+                "fetchloom --json --progress -C study path --offline -- iris",
+                'fetchloom.path("iris", project="study", offline=True)',
+            ),
+        ]:
+            answer = {
+                "status": "error",
+                "errors": [{
+                    "kind": "usage",
+                    "message": 'data.toml has no dataset called "irs"',
+                    "details": [],
+                    "help": f"did you mean `{typed}`?",
+                }],
+                "warnings": [],
+            }
+            response = subprocess.CompletedProcess([], 2, json.dumps(answer), "")
+            with self.subTest(typed=typed):
+                with patch.object(fetchloom, "_program", return_value="fetchloom"):
+                    with patch.object(fetchloom, "_call", return_value=response):
+                        with self.assertRaises(fetchloom.Error) as raised:
+                            call()
+                self.assertEqual(raised.exception.help, f"did you mean `{shown}`?")
+                self.assertEqual(raised.exception.args[3], f"did you mean `{shown}`?")
+
     def test_a_script_outside_its_project_is_told_to_pass_project(self):
         missing = "there is no data.toml in this folder or any folder above it"
         start = "run `fetchloom add <link>` to start a project here"
@@ -351,7 +424,7 @@ class Errors(unittest.TestCase):
                 lambda: fetchloom.path("processed", "elsewhere"),
                 "data.toml is not valid TOML: unclosed table, expected `]`",
                 "fix that line, then run `fetchloom --json --progress -C elsewhere path -- processed` again",
-                "fix that line, then run `fetchloom -C elsewhere path -- processed` again",
+                "fix that line, then run `fetchloom -C elsewhere path processed` again",
             ),
         ]:
             answer = {
@@ -403,7 +476,7 @@ class Errors(unittest.TestCase):
             (
                 "get",
                 "check the connection and run `fetchloom get --output=u.csv -- https://example.org/u.csv` again",
-                "check the connection and run `fetchloom get --output=u.csv -- https://example.org/u.csv` again",
+                "check the connection and run `fetchloom get --output=u.csv https://example.org/u.csv` again",
             ),
             (
                 "get",
@@ -614,7 +687,7 @@ class ProgramDiscovery(unittest.TestCase):
         with patch.object(fetchloom, "__file__", str(root / package / "__init__.py")):
             with patch.object(fetchloom.sysconfig, "get_path", side_effect=scripts):
                 with patch.object(Path, "is_file", lambda path: path in available):
-                    with patch.object(fetchloom.shutil, "which", return_value=fallback):
+                    with patch.object(fetchloom, "_on_path", return_value=fallback):
                         return fetchloom._program()
 
     def executable(self, folder):
@@ -654,11 +727,58 @@ class ProgramDiscovery(unittest.TestCase):
             "https://github.com/nikhil-yn-aix/fetchloom#install says, or put it on PATH",
         )
 
+    def test_path_is_searched_in_its_absolute_folders_alone(self):
+        # a cloned project may hold a program called fetchloom, which a search of the working
+        # folder, a relative entry or an empty one would run
+        name = "fetchloom.exe" if fetchloom.sys.platform == "win32" else "fetchloom"
+        with tempfile.TemporaryDirectory() as root:
+            clone, installed = Path(root, "clone"), Path(root, "installed")
+            for folder in [clone, installed]:
+                folder.mkdir()
+                (folder / name).write_text("")
+                (folder / name).chmod(0o755)
+            # a helper with no program beside it, as from a source tree, so only PATH is left
+            # even where an installed wheel bundles one
+            unbundled = str(Path(root, "source", "fetchloom", "__init__.py"))
+            here = os.getcwd()
+            os.chdir(clone)
+            try:
+                for entries, found in [([".", "", str(installed)], str(installed / name)), (["."], None)]:
+                    environment = {"PATH": os.pathsep.join(entries), "PATHEXT": ".exe"}
+                    with self.subTest(entries=entries):
+                        with patch.dict(os.environ, environment), \
+                             patch.object(fetchloom, "__file__", unbundled), \
+                             patch.object(fetchloom.sysconfig, "get_path", return_value=""):
+                            if found is None:
+                                with self.assertRaises(FileNotFoundError):
+                                    fetchloom._program()
+                            else:
+                                self.assertEqual(fetchloom._program(), found)
+            finally:
+                os.chdir(here)
+
+    def test_windows_counts_a_path_folder_absolute_only_with_a_drive_or_share_and_a_root(self):
+        # as rust's Path::is_absolute reads windows paths, which python 3.12 and 3.13 read apart
+        folders = ["\\tools", "C:tools", "tools", "", "C:\\tools", "\\\\lab\\share\\tools", "D:/tools"]
+        tried = []
+
+        def is_file(program):
+            tried.append(program)
+            return False
+
+        with patch.dict(os.environ, {"PATH": ";".join(folders), "PATHEXT": ".EXE"}), \
+             patch.object(fetchloom.os.path, "isfile", side_effect=is_file):
+            self.assertIsNone(fetchloom._on_path(windows=True))
+        self.assertEqual(
+            tried,
+            ["C:\\tools\\fetchloom.EXE", "\\\\lab\\share\\tools\\fetchloom.EXE", "D:/tools\\fetchloom.EXE"],
+        )
+
     def test_user_scripts_follow_the_interpreters_preferred_scheme(self):
         with patch.object(fetchloom.sysconfig, "get_preferred_scheme", return_value="custom_user") as preferred:
             with patch.object(fetchloom.sysconfig, "get_path", return_value="") as get_path:
                 with patch.object(Path, "is_file", return_value=False), \
-                     patch.object(fetchloom.shutil, "which", return_value="from-path"):
+                     patch.object(fetchloom, "_on_path", return_value="from-path"):
                     self.assertEqual(fetchloom._program(), "from-path")
         preferred.assert_called_once_with("user")
         get_path.assert_any_call("scripts", "custom_user")
