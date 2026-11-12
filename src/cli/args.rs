@@ -223,7 +223,7 @@ pub(crate) struct Args {
     #[command(flatten)]
     pub(crate) global: Global,
 
-    /// print help
+    /// print help: -h the common part, --help all of it
     #[arg(short, long, action = ArgAction::Help, global = true, help_heading = "options")]
     help: Option<bool>,
 
@@ -284,20 +284,42 @@ fn json_help(command: &clap::Command, line: &[std::ffi::OsString]) -> Option<Vec
 /// the command a line asking for `-h` or `--help` is about, as `help` takes it, or nothing when
 /// it asks for no help.
 fn help_topic(command: &clap::Command, line: &[std::ffi::OsString]) -> Option<Vec<String>> {
+    help_request(command, line).map(|(topic, _)| topic)
+}
+
+/// the command whose short help `-h` asks for on this run's command line, as `help` takes it,
+/// or nothing when the line asks for none, or for the whole help first, with `--help`.
+pub(super) fn short_help() -> Option<Vec<String>> {
+    let line: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    help_request(&Args::command(), &line)
+        .filter(|(_, short)| *short)
+        .map(|(topic, _)| topic)
+}
+
+/// the command a line asking for help is about, as `help` takes it, and whether the first help
+/// it asks for is `-h`, the short one, as clap takes the first.
+fn help_request(
+    command: &clap::Command,
+    line: &[std::ffi::OsString],
+) -> Option<(Vec<String>, bool)> {
     let mut topic = Vec::new();
     let mut current = command;
-    let mut asked = false;
+    let mut short = None;
     let mut value_next = false;
     let mut names = true;
     for word in line.iter().skip(1).take_while(|word| *word != "--") {
-        asked |= word == "--help" || word == "-h";
+        if word == "--help" || word == "-h" {
+            short.get_or_insert(word == "-h");
+        }
         if std::mem::take(&mut value_next) {
             continue;
         }
         let option = word.to_string_lossy();
         if option.starts_with('-') {
             let (help, value) = help_option(command, current, &option);
-            asked |= help;
+            if help {
+                short.get_or_insert(!option.starts_with("--"));
+            }
             value_next = value;
             continue;
         }
@@ -315,7 +337,7 @@ fn help_topic(command: &clap::Command, line: &[std::ffi::OsString]) -> Option<Ve
             }
         }
     }
-    asked.then_some(topic)
+    short.map(|short| (topic, short))
 }
 
 /// whether an option asks for help or consumes the next word. a value inside a short bundle,
@@ -476,6 +498,10 @@ pub(crate) struct Global {
     /// for more
     #[arg(long, value_name = "url", global = true, help_heading = "options")]
     pub(crate) mirror: Vec<String>,
+
+    /// leave the settings file unread for this run
+    #[arg(long, global = true, help_heading = "options")]
+    pub(crate) no_config: bool,
 }
 
 #[derive(Clone, Debug, Subcommand)]
@@ -1228,7 +1254,9 @@ mod tests {
     }
 
     /// help wraps at the terminal's width between words: no width from 40 to 100 columns, the
-    /// range help uses, splits a word or loses one.
+    /// range help uses, splits a word or loses one. an example goes on after the mark a shell
+    /// continues a command at, its comment on lines that each start with `#`, and those marks
+    /// are all wrapping adds.
     #[test]
     fn help_wraps_between_words_and_never_inside_one() {
         let mut screens = every_help();
@@ -1237,14 +1265,19 @@ mod tests {
             Err(err) => err.render().to_string(),
         };
         screens.push(("fetchloom".to_owned(), top));
+        let words = |text: &str| -> Vec<String> {
+            text.split_whitespace()
+                .filter(|word| !matches!(*word, "\\" | "`" | "#"))
+                .map(str::to_owned)
+                .collect()
+        };
         for (name, help) in screens {
-            let words: Vec<&str> = help.split_whitespace().collect();
-            assert!(words.len() > 20, "{name}\n{help}");
+            assert!(words(&help).len() > 20, "{name}\n{help}");
             for width in 40..=100 {
-                let wrapped = crate::output::wrap_help(&help, width);
+                let wrapped = crate::output::wrap_help(&help, width, true);
                 assert_eq!(
-                    wrapped.split_whitespace().collect::<Vec<_>>(),
-                    words,
+                    words(&wrapped),
+                    words(&help),
                     "{name} at {width} columns\n{wrapped}"
                 );
             }

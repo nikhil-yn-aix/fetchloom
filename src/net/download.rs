@@ -23,7 +23,7 @@ use crate::work::Work;
 
 mod split;
 
-pub(crate) use split::{SLOW, SMALLEST_PIECE, SPLIT_ABOVE, WINDOW};
+pub(crate) use split::starting;
 
 /// how often to look again while another fetchloom downloads the same URL.
 const POLL: Duration = Duration::from_millis(250);
@@ -885,6 +885,11 @@ impl Net {
             && let Some(keyed) = response.extensions().get::<crate::source::Keyed>()
         {
             return Err(Failure::Final(keyed.refusal(from)));
+        }
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            && let Some(authorized) = response.extensions().get::<super::Authorized>()
+        {
+            return Err(Failure::Final(authorized.refusal(from)));
         }
         if let Some(divert) = fetch.divert
             && is_page(status, response.headers())

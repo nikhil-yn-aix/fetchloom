@@ -11,8 +11,9 @@ use url::Url;
 
 pub(crate) use self::competition::Competition;
 pub(super) use self::competition::{may_wrap, refused_download};
+pub(crate) use self::token::{config_folder, locate};
 use super::{Reference, Var, malformed};
-use crate::error::Error;
+use crate::error::{Error, Kind};
 use crate::net::Credential;
 
 /// the host of kaggle's API, and the only host kaggle's credentials go to.
@@ -131,6 +132,15 @@ fn parts(url: &Url) -> Option<Vec<&str>> {
     )
 }
 
+/// the error for a listing of `listed`, a dataset or a competition, that fetchloom cannot use.
+fn unusable(listed: impl fmt::Display, reason: &str) -> Error {
+    Error::new(
+        Kind::SourceInvalid,
+        format!("kaggle sent a listing of {listed} that fetchloom cannot use: {reason}"),
+    )
+    .help("report this response at https://github.com/nikhil-yn-aix/fetchloom/issues")
+}
+
 /// an owner or a dataset name: letters, digits, `-`, `_` and `.`, but not only dots, which would
 /// move the api link to another endpoint.
 fn is_part(text: &str) -> bool {
@@ -152,7 +162,7 @@ impl fmt::Display for Dataset {
 }
 
 /// kaggle's API token or legacy key, sent to kaggle's API and nowhere else.
-pub(super) fn credentials(var: Var<'_>) -> Vec<Credential> {
+pub(crate) fn credentials(var: Var<'_>) -> Vec<Credential> {
     token::find(var)
         .map(|value| Credential {
             host: HOST.to_owned(),
@@ -164,15 +174,8 @@ pub(super) fn credentials(var: Var<'_>) -> Vec<Credential> {
         .collect()
 }
 
-pub(super) fn config_folder(var: Var<'_>) -> Option<std::path::PathBuf> {
-    token::config_folder(var)
-}
-
-pub(super) fn locate(var: Var<'_>) -> Option<crate::auth::Found> {
-    token::locate(var)
-}
-
-pub(super) fn pasted(secret: &str) -> Option<(&'static str, String)> {
+/// the `authorization` value for a kaggle key a person pasted, and the host it goes to.
+pub(crate) fn pasted(secret: &str) -> Option<(&'static str, String)> {
     token::pasted(secret).map(|value| (HOST, value))
 }
 
@@ -186,6 +189,37 @@ mod tests {
     fn link(text: &str) -> Option<(String, Option<String>)> {
         Dataset::from_link(&Url::parse(text).unwrap())
             .map(|(dataset, file)| (dataset.to_string(), file))
+    }
+
+    /// a listing fetchloom cannot use names the dataset or the competition kaggle listed, why,
+    /// and where to report it.
+    #[test]
+    fn an_unusable_listing_names_what_kaggle_listed() {
+        let dataset = Dataset::parse("uciml/iris").unwrap();
+        let competition = Competition::parse("titanic").unwrap();
+        let cases = [
+            (
+                unusable(&dataset, "it sent a page twice"),
+                "kaggle:uciml/iris",
+            ),
+            (
+                unusable(&competition, "it sent a page twice"),
+                "kaggle:competitions/titanic",
+            ),
+        ];
+        for (error, listed) in cases {
+            assert_eq!(error.kind, Kind::SourceInvalid);
+            assert_eq!(
+                error.message,
+                format!(
+                    "kaggle sent a listing of {listed} that fetchloom cannot use: it sent a page twice"
+                )
+            );
+            assert_eq!(
+                error.help.as_deref(),
+                Some("report this response at https://github.com/nikhil-yn-aix/fetchloom/issues")
+            );
+        }
     }
 
     #[test]

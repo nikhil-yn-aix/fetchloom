@@ -10,7 +10,7 @@ mod drive;
 mod dropbox;
 mod figshare;
 mod hf;
-mod kaggle;
+pub(crate) mod kaggle;
 pub(crate) mod local;
 mod osf;
 #[cfg(test)]
@@ -26,12 +26,12 @@ use std::path::PathBuf;
 use tracing::Instrument as _;
 use url::Url;
 
-pub(crate) use bucket::{Bucket, Keyed, Signing, unversioned, with_version};
+pub(crate) use bucket::{Bucket, GcsBucket, Keyed, Signing, unversioned, with_version};
 
 use crate::digest::{Md5, Sha256};
 use crate::error::{Error, Kind};
 use crate::name;
-use crate::net::{self, Api, Credential, Fetch, Response};
+use crate::net::{self, Api, Fetch, Response};
 
 /// the most files one dataset lists when a run says nothing else, and the least it ever allows.
 /// a run sizes its own from its memory with [`set_most_files`].
@@ -57,11 +57,16 @@ pub(crate) fn most_files() -> usize {
 /// the error for `subject`, a dataset that lists more than [`most_files`] files, with `instead`
 /// saying how to need fewer.
 pub(crate) fn too_many(subject: impl fmt::Display, instead: &str) -> Error {
+    too_many_of(subject, most_files(), instead)
+}
+
+/// [`too_many`] for a listing that allows `most` files.
+pub(crate) fn too_many_of(subject: impl fmt::Display, most: usize, instead: &str) -> Error {
     Error::new(
         Kind::SourceInvalid,
         format!(
             "{subject} lists more than {} files, the most this run lists for one dataset",
-            crate::units::grouped(most_files() as u64)
+            crate::units::grouped(most as u64)
         ),
     )
     .help(format!(
@@ -448,26 +453,6 @@ impl Remote {
     }
 }
 
-/// kaggle's key, as an api token or a legacy key, found where the kaggle tools keep it.
-pub(crate) fn kaggle_credentials(var: Var<'_>) -> Vec<Credential> {
-    kaggle::credentials(var)
-}
-
-/// the kaggle key downloads send, and where it was found.
-pub(crate) fn kaggle_key(var: Var<'_>) -> Option<crate::auth::Found> {
-    kaggle::locate(var)
-}
-
-/// where the kaggle CLI keeps `kaggle.json`.
-pub(crate) fn kaggle_folder(var: Var<'_>) -> Option<PathBuf> {
-    kaggle::config_folder(var)
-}
-
-/// the `authorization` value for a kaggle key a person pasted, and the host it goes to.
-pub(crate) fn kaggle_pasted(secret: &str) -> Option<(&'static str, String)> {
-    kaggle::pasted(secret)
-}
-
 /// standard base64 with padding, which basic authentication sends.
 pub(crate) fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -672,17 +657,12 @@ fn check(reference: &Reference, mut listing: Listing) -> Result<Listing, Error> 
         && listing.files.iter().all(|file| is_about(&file.path));
     let reference = reference.shown();
     if only_about {
-        let mut names: Vec<&str> = listing
+        let names: Vec<&str> = listing
             .files
             .iter()
             .map(|file| file.path.as_str())
             .collect();
-        let last = names.pop().unwrap_or_default();
-        let names = if names.is_empty() {
-            last.to_owned()
-        } else {
-            format!("{} and {last}", names.join(", "))
-        };
+        let names = crate::units::listed(&names, "and");
         listing.warnings.push(format!(
             "{reference} holds only {names}, no data files; its README may say where the data went"
         ));
@@ -1158,6 +1138,7 @@ mod tests {
                 next: None,
                 region: None,
                 keyed: None,
+                authorized: None,
                 body: b"not json".to_vec(),
             };
             let error = json::<serde_json::Value>(&reference, &response).unwrap_err();

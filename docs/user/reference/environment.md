@@ -8,7 +8,7 @@ $env:FETCHLOOM_JOBS = '4'
 $env:FETCHLOOM_RATE = '2.5M'
 ```
 
-[CLI options](../commands/README.md#global-options) set per-run behavior. the [settings file](#settings-file) keeps the cache, job, retry, timeout, approval, memory, file-count and archive settings, the allowed origins, the S3 buckets your keys may sign for, the mirrors and the folder `push` writes to, for every run; a variable wins over it. [`fetchloom settings`](../commands/settings.md) shows each value and where it came from.
+[CLI options](../commands/README.md#global-options) set per-run behavior. the [settings file](#settings-file) keeps the cache, job, retry, timeout, approval, memory, file-count and archive settings, the allowed origins, the S3 buckets your keys may sign for, the cloud storage buckets your google credentials may go to, the mirrors and the folder `push` writes to, for every run; a variable wins over it. [`fetchloom settings`](../commands/settings.md) shows each value and where it came from.
 
 a variable one typo from one of these, such as `FETCHLOM_CACHE`, changes nothing, so every command but `help` and `completions` warns about it, naming the variable it is near and never its value. other unknown names are left alone.
 
@@ -28,11 +28,13 @@ a variable one typo from one of these, such as `FETCHLOM_CACHE`, changes nothing
 | `FETCHLOOM_ARCHIVE_RATIO` | integer from 1 to 1,000,000,000; the most bytes one archive may unpack to for each compressed byte read, counted once 4 MiB are out. unset or empty means 1000, which nearly all zip data stays under while compression bombs pass it. these three guard against archives built to fill a disk, so only this environment and the settings file move them, never `data.toml`. an archive past one stops with `source.invalid`, exit 10, naming it |
 | `FETCHLOOM_ALLOWED_ORIGINS` | origins on this machine or its network that a host written in data.toml, data.lock or a `get -i` list may reach, separated by commas, such as `http://lab.local:8080,http://10.0.0.5:9000`: each a scheme, a host and a port when it is not the usual one, without a path. unset or empty allows none. otherwise such a host on a private, loopback or link-local address is refused with `network.refused`, exit 20, before any request, since a cloned project could point it at your network. a link you type or a mirror you name reaches its own origin for that run, and a refusal quotes the value that lets it through |
 | `FETCHLOOM_S3_BUCKETS` | the private S3 buckets your [AWS keys](#aws-keys) may sign requests for, separated by commas: `s3://<bucket>`, or the bare name, for a bucket on AWS, and `s3:https://<host>[:<port>]/<bucket>` for one at another service that speaks S3's API, such as `s3://lab-raw,s3:https://minio.lab.example:9000/scans`. unset or empty signs for none. a request for a listed bucket goes without a key first and is signed once S3 refuses it; a bucket not listed never gets a key, whatever data.toml names. see [private S3 buckets](../sources/buckets.md#private-s3-buckets) |
+| `FETCHLOOM_GCS_BUCKETS` | the private cloud storage buckets your [google application default credentials](#google-application-default-credentials) may sign in to, separated by commas: `gs://<bucket>`, or the bare name, such as `gs://lab-private,lab-scans`. unset or empty sends them to none. a request for a listed bucket goes without credentials first and with a token once cloud storage refused it; a bucket not listed never gets one, whatever data.toml names. see [private cloud storage buckets](../sources/buckets.md#private-cloud-storage-buckets) |
 | `FETCHLOOM_MIRRORS` | [mirrors](../mirrors.md) asked for pinned files before their sources, in order, separated by commas: folders, and `http://` or `https://` addresses, such as `/mnt/lab/fetchloom,https://data.lab.example/fetchloom`. text holding `://` is an address and anything else a folder, so `C:\lab` is a folder. a relative folder is taken from the working folder, after `-C`, and a folder whose name holds a comma goes in the settings file's list. `--mirror` adds mirrors before these. unset or empty names none. another scheme, `file://` included, or an address holding a login, a query or a fragment fails with `usage`, exit 2 |
 | `FETCHLOOM_MIRRORS_ONLY` | `true` or `1` sends requests to the mirrors alone, never to a source, a search site or a key check: [mirror-only mode](../mirrors.md#mirror-only-mode). `false` or `0` turns it off; unset or empty means false. it needs a mirror, from `FETCHLOOM_MIRRORS`, the settings file or `--mirror`; without one every named command fails with `usage`, exit 2. a file no mirror holds fails with `network.refused`, exit 20 |
 | `FETCHLOOM_PUSH_TO` | the folder [`fetchloom push`](../commands/push.md) copies pinned files to when `--to` names none, such as `/mnt/lab/fetchloom`. a relative folder is taken from the working folder, after `-C`. unset or empty names none, and push then needs `--to`. push writes folders only, so a web address, such as `https://data.lab.example/fetchloom`, fails with `usage`, exit 2: copy the folder to a server or a bucket with a tool such as rclone |
 | `FETCHLOOM_BUILD_FLOOR` | a size such as `20G`: the least free space a [recipe](../recipes.md)'s step may leave on the disk holding the cache. `fetchloom build` looks at that disk as the step runs and stops it once less is free, with `local.io`, exit 50, leaving `data.lock` and the data folder as they were. a disk with less free than that before any step runs stops the build there, with `--yes` too. unset or empty means the larger of 1 GiB and 1% of that disk. it is never read from `data.toml` |
 | `FETCHLOOM_SETTINGS` | nonempty path of the [settings file](#settings-file) to read instead of the default one; the file must exist |
+| `FETCHLOOM_NO_CONFIG` | `true` or `1` leaves the [settings file](#settings-file) unread for the run, as `--no-config` does, also one that would stop it. `false` or `0` reads it; unset or empty means false. any other value fails with `usage`, exit 2. data.toml, data.lock and keys are read as always |
 | `FETCHLOOM_RATE` | one shared response-body byte budget for metadata, downloads and retries. positive bytes per second, optionally with an uppercase binary suffix `K`, `M`, `G` or `T`, such as `500K` or `2.5M`; unset or empty means no cap |
 | `FETCHLOOM_THREADS` | integer from 1 to 256; caps [local worker groups and async runtime workers](../../dev/architecture/primitives.md#worker-budgets), not total OS threads. unset or empty keeps the defaults; surrounding whitespace is accepted |
 | `FETCHLOOM_SPLIT` | exactly `0` disables splitting; exactly `1` starts eligible split downloads from the first answer. unset, empty or any other value uses the adaptive trigger: under 1 MB/s over 2 s, with at least 16 MiB left. files must be at least 64 MiB and pass the [range checks](../../dev/architecture/network.md#the-1-mbs-handover). a `FETCHLOOM_RATE` cap turns off the adaptive trigger; `1` and a resumed download whose later ranges are kept still split |
@@ -77,7 +79,7 @@ a settings file keeps settings for every run, so a shared machine or a big scrat
 | macos | `~/Library/Application Support/fetchloom/settings.toml` |
 | windows | `%APPDATA%\fetchloom\settings.toml` |
 
-`FETCHLOOM_SETTINGS` names another file. no file at the default place is fine; a file the variable names must exist.
+`FETCHLOOM_SETTINGS` names another file. no file at the default place is fine; a file the variable names must exist. `--no-config`, or `FETCHLOOM_NO_CONFIG=1`, leaves the file unread for one run, also a file that would stop it, and `fetchloom settings` then says it was bypassed.
 
 ```toml
 cache = "/scratch/lab/fetchloom-cache"
@@ -88,13 +90,14 @@ ask_above = "50G"
 memory = "8G"
 allowed_origins = ["http://lab.local:8080"]
 s3_buckets = ["s3://lab-raw"]
+gcs_buckets = ["gs://lab-private"]
 mirrors = ["/mnt/lab/fetchloom", "https://data.lab.example/fetchloom"]
 push_to = "/mnt/lab/fetchloom"
 ```
 
-the keys are `cache`, `jobs`, `host_jobs`, `retries`, `timeout`, `ask_above`, `memory`, `most_files`, `archive_files`, `archive_size`, `archive_ratio`, `allowed_origins`, `s3_buckets`, `mirrors`, `mirrors_only`, `push_to` and `build_floor`. each takes what its `FETCHLOOM_*` variable takes, as a whole number or text in quotes; `allowed_origins`, `s3_buckets` and `mirrors` also take a list of text, and `mirrors_only` takes `true` or `false`. a relative `cache`, a relative folder in `mirrors` or a relative `push_to` is taken from the settings file's folder. an unknown key, a value of another type or a file that is not TOML fails every named command with kind `usage` and exit 2, naming the file; help, version and completions still run.
+the keys are `cache`, `jobs`, `host_jobs`, `retries`, `timeout`, `ask_above`, `memory`, `most_files`, `archive_files`, `archive_size`, `archive_ratio`, `allowed_origins`, `s3_buckets`, `gcs_buckets`, `mirrors`, `mirrors_only`, `push_to` and `build_floor`. each takes what its `FETCHLOOM_*` variable takes, as a whole number or text in quotes; `allowed_origins`, `s3_buckets`, `gcs_buckets` and `mirrors` also take a list of text, and `mirrors_only` takes `true` or `false`. a relative `cache`, a relative folder in `mirrors` or a relative `push_to` is taken from the settings file's folder. an unknown key, a value of another type or a file that is not TOML fails every named command with kind `usage` and exit 2, naming the file; help, version and completions still run.
 
-each value comes from the first of these that sets it: its variable, the settings file, this machine, fetchloom's default. so `FETCHLOOM_JOBS=4 fetchloom sync` changes one run without editing the file. an empty variable sets nothing, so the file's value stands, but for `FETCHLOOM_ALLOWED_ORIGINS`, `FETCHLOOM_S3_BUCKETS`, `FETCHLOOM_MIRRORS`, `FETCHLOOM_MIRRORS_ONLY` and `FETCHLOOM_PUSH_TO`: an empty one clears what the file names, so one run can turn off an origin, a bucket, a mirror or a push folder the file sets. [`fetchloom settings`](../commands/settings.md) shows each value and where it came from. the other variables on this page have no key in the file.
+each value comes from the first of these that sets it: its variable, the settings file, this machine, fetchloom's default. so `FETCHLOOM_JOBS=4 fetchloom sync` changes one run without editing the file. an empty variable sets nothing, so the file's value stands, but for `FETCHLOOM_ALLOWED_ORIGINS`, `FETCHLOOM_S3_BUCKETS`, `FETCHLOOM_GCS_BUCKETS`, `FETCHLOOM_MIRRORS`, `FETCHLOOM_MIRRORS_ONLY` and `FETCHLOOM_PUSH_TO`: an empty one clears what the file names, so one run can turn off an origin, a bucket, a mirror or a push folder the file sets. [`fetchloom settings`](../commands/settings.md) shows each value and where it came from. the other variables on this page have no key in the file.
 
 ## credentials
 
@@ -128,7 +131,17 @@ AWS keys sign requests only for the S3 buckets `s3_buckets` lists, and only afte
 | `AWS_REGION`, `AWS_DEFAULT_REGION` | the region to sign for when neither the host nor S3 names one, before the profile's `region` |
 | `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL` | the S3-compatible service the keys above sign for, instead of AWS; a profile's `endpoint_url` does the same |
 | `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS` | `true` ignores the endpoint settings |
+| `PATH` | the folders that hold the AWS CLI and a `credential_process` named without its folder; only folders named by their full path are searched |
 
-a profile that gets its keys by a role, IAM identity center, a web identity token or `credential_process` is refused; the help names the `aws configure export-credentials` command that puts its keys in the environment instead. the secret itself is never sent, and no key appears in `data.toml`, `data.lock`, logs or `--json` output.
+a profile with `credential_process` gets its keys from that program, and one that signs in to IAM identity center or takes on a role from the AWS CLI, version 2.9 or later, as [keys from a program](../sources/buckets.md#keys-from-a-program) describes. the secret itself is never sent, and no key appears in `data.toml`, `data.lock`, logs or `--json` output.
 
-google cloud credentials, such as `GOOGLE_APPLICATION_CREDENTIALS`, are not read; [cloud storage buckets](../sources/buckets.md) are listed and downloaded anonymously.
+### google application default credentials
+
+google's application default credentials get a token only for the cloud storage buckets `gcs_buckets` lists, and only after cloud storage refused a request without one; [private cloud storage buckets](../sources/buckets.md#private-cloud-storage-buckets) explains the order. they are read where google's own libraries read them:
+
+| variable | effect |
+|---|---|
+| `GOOGLE_APPLICATION_CREDENTIALS` | a service account's JSON key file, which comes before a login; one that cannot be read fails with `usage` rather than leave fetchloom to use another identity |
+| `CLOUDSDK_CONFIG` | the gcloud folder whose `application_default_credentials.json`, the login `gcloud auth application-default login` saves, is read, `~/.config/gcloud` when unset, or `%APPDATA%\gcloud` on windows |
+
+fetchloom asks only `https://oauth2.googleapis.com/token` for tokens, and refuses a file that names another token endpoint, or credentials for workload identity federation or service account impersonation. it never asks a metadata server. a token goes only to `https://storage.googleapis.com`, and no key, token or login appears in `data.toml`, `data.lock`, the cache, logs or `--json` output.

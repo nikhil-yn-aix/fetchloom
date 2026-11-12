@@ -35,7 +35,7 @@ project commands look for `data.toml` from the current folder up to the top of i
 
 every document has `schema` (1), `command`, `status` (`ok` or `error`), `result`, `warnings` (strings), `errors` and `work` (counters). on failure, `errors[0]` has `kind`, `message`, `details`, `help` and `fix`: a runnable `fetchloom` command, or null when the next step is the user's call. check that a `fix` fits what the user wants before running it.
 
-never parse stderr. `-q`, `-v`, `--color` and `--progress` change only what a person reads there; `--progress` prints a plain line now and then during a long download. `fetchloom help --json` lists every command and option.
+never parse stderr. `-q`, `-v`, `--color` and `--progress` change only what a person reads there; `--progress` prints a plain line as a download or a lookup starts, then now and then during a long one. `fetchloom help --json` lists every command and option.
 
 a `status` that finds differences and a `sync` that keeps edits both exit 0, so read the arrays and `result.placement.kept` before using the data. a successful `path` does not prove the bytes match the lock. `cache gc` and `cache verify` keep partial results in `result.not_removed` and `result.unreadable`, each with a path and its cause.
 
@@ -68,7 +68,7 @@ a `status` that finds differences and a `sync` that keeps edits both exit 0, so 
 - `fetchloom build` runs the project's code as the user, and `fetchloom build --accept` pins a rebuild that differs: show the commands from `fetchloom build --dry-run --json` first.
 - `fetchloom lock --upgrade` pins what the sources serve now, and `fetchloom cache gc --now` frees files less than a day old.
 - signing in: the user runs `fetchloom auth login <source>` in their own terminal. never ask for a key in chat.
-- trust settings are the user's: never set `allowed_origins` or `FETCHLOOM_ALLOWED_ORIGINS` for a server on a private address, `s3_buckets` or `FETCHLOOM_S3_BUCKETS` for a private bucket read with their AWS keys, and never turn off `mirrors_only` or `FETCHLOOM_MIRRORS_ONLY`.
+- trust settings are the user's: never set `allowed_origins` or `FETCHLOOM_ALLOWED_ORIGINS` for a server on a private address, `s3_buckets` or `FETCHLOOM_S3_BUCKETS` for a private bucket read with their AWS keys, `gcs_buckets` or `FETCHLOOM_GCS_BUCKETS` for one read with their google credentials, and never turn off `mirrors_only` or `FETCHLOOM_MIRRORS_ONLY`. never pass `--no-config` or set `FETCHLOOM_NO_CONFIG` unless the user asks: it leaves their whole settings file unread, `mirrors_only` and the cache folder included.
 - `push` puts data where everyone who can read the folder can copy it: never choose the folder yourself.
 
 ## rules that keep data safe

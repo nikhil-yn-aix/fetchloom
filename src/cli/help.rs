@@ -86,11 +86,15 @@ const ENVIRONMENT: &str = "fetchloom environment
   FETCHLOOM_SPLIT      0 never splits a slow download into parts, 1 always does
   FETCHLOOM_SETTINGS   the settings file, instead of settings.toml in
                        fetchloom's folder
+  FETCHLOOM_NO_CONFIG  1 leaves the settings file unread, as --no-config does
   FETCHLOOM_ALLOWED_ORIGINS
                        servers on your network that data.toml may name, as
                        http://lab.local:8080, separated by commas
   FETCHLOOM_S3_BUCKETS private S3 buckets your AWS keys may sign for, as
                        s3://lab-data, separated by commas
+  FETCHLOOM_GCS_BUCKETS
+                       private cloud storage buckets your google credentials
+                       may sign in to, as gs://lab-data, separated by commas
   FETCHLOOM_MIRRORS    folders or web addresses to copy files from before
                        their sources, separated by commas
   FETCHLOOM_MIRRORS_ONLY
@@ -119,15 +123,18 @@ const ENVIRONMENT: &str = "fetchloom environment
 
 a settings file keeps cache, jobs, host_jobs, retries, timeout, ask_above,
 memory, most_files, the archive_ settings, allowed_origins, s3_buckets,
-mirrors, mirrors_only, push_to and build_floor for every run, one per line, as
-jobs = 16. a variable wins over the file.
+gcs_buckets, mirrors, mirrors_only, push_to and build_floor for every run, one
+per line, as jobs = 16. a variable wins over the file.
 fetchloom settings shows each value and where it came from.
 
 keys are read where each source's own tools keep them: HF_TOKEN and the hugging
 face token file, KAGGLE_API_TOKEN and ~/.kaggle, ZENODO_TOKEN, FIGSHARE_TOKEN,
 OSF_TOKEN, DATAVERSE_API_TOKEN with DATAVERSE_URL, .netrc or the file NETRC
-names, and for S3 buckets in s3_buckets, AWS_ACCESS_KEY_ID with
-AWS_SECRET_ACCESS_KEY, or the profile AWS_PROFILE names in ~/.aws.
+names, for S3 buckets in s3_buckets, AWS_ACCESS_KEY_ID with
+AWS_SECRET_ACCESS_KEY, or the profile AWS_PROFILE names in ~/.aws, and for
+cloud storage buckets in gcs_buckets, the key file that
+GOOGLE_APPLICATION_CREDENTIALS names, else the login that
+gcloud auth application-default login saved.
 
 more: https://nikhil-yn-aix.github.io/fetchloom/user/reference/environment.html";
 
@@ -406,6 +413,92 @@ fn unknown(topic: &[String]) -> Error {
             .detail("topics: concepts, recipes, environment, exit-codes")
             .detail("or a command, such as add or cache gc")
             .help("`fetchloom --help` lists the commands"),
+    }
+}
+
+/// the commands `-h` shows of fetchloom's own, the ones used most. `--help` lists them all.
+const COMMON_COMMANDS: [&str; 8] = [
+    "add", "remove", "sync", "status", "list", "path", "get", "search",
+];
+
+/// the options `-h` shows of fetchloom's own, by their ids. a command's `-h` shows only the
+/// options of its own, so none every command takes.
+const COMMON_OPTIONS: [&str; 7] = [
+    "quiet",
+    "verbose",
+    "json",
+    "offline",
+    "yes",
+    "directory",
+    "version",
+];
+
+/// what `-h` shows: for fetchloom itself what it does, the commands and options used most, and
+/// for a command `topic` names its usage, examples and own options, each then saying where the
+/// rest is, which `--help` shows. none when `topic` names no command.
+pub(super) fn short(topic: &[String]) -> Option<String> {
+    let mut root = args::command();
+    let global: Vec<String> = root
+        .get_arguments()
+        .filter(|arg| arg.is_global_set() || arg.get_id() == "version")
+        .map(|arg| arg.get_id().to_string())
+        .filter(|id| !(topic.is_empty() && COMMON_OPTIONS.contains(&id.as_str())))
+        .collect();
+    for id in &global {
+        root = root.mut_arg(id, |arg| arg.hide(true));
+    }
+    let pointer = if topic.is_empty() {
+        let rare: Vec<String> = root
+            .get_subcommands()
+            .map(|command| command.get_name().to_owned())
+            .filter(|name| !COMMON_COMMANDS.contains(&name.as_str()))
+            .collect();
+        for name in &rare {
+            root = root.mut_subcommand(name, |command| command.hide(true));
+        }
+        let about = args::INTRO.lines().next().unwrap_or_default().to_owned();
+        root = root.about(about).after_help("");
+        "`fetchloom --help` shows every command and option".to_owned()
+    } else {
+        // the examples, without what the command leaves on disk or its page
+        root = mut_command(root, topic, &|command| {
+            let after = command
+                .get_after_help()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            let examples = after
+                .split("\n\n")
+                .find(|part| part.starts_with("examples:"))
+                .unwrap_or_default()
+                .to_owned();
+            command.after_help(examples)
+        });
+        format!(
+            "`fetchloom {} --help` also lists the options every command takes",
+            topic.join(" ")
+        )
+    };
+    let line = std::iter::once("fetchloom")
+        .chain(topic.iter().map(String::as_str))
+        .chain(std::iter::once("--help"));
+    match root.try_get_matches_from(line) {
+        Err(help) if help.kind() == ErrorKind::DisplayHelp => {
+            let shown = examples_first(&help.render().to_string());
+            Some(format!("{}\n\n{pointer}", shown.trim_end()))
+        }
+        _ => None,
+    }
+}
+
+/// `root` with `change` made to the command the names in `path` lead to, as `cache gc`.
+fn mut_command(
+    root: clap::Command,
+    path: &[String],
+    change: &dyn Fn(clap::Command) -> clap::Command,
+) -> clap::Command {
+    match path {
+        [] => change(root),
+        [first, rest @ ..] => root.mut_subcommand(first, |inner| mut_command(inner, rest, change)),
     }
 }
 

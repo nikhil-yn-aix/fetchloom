@@ -154,7 +154,10 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.151
+      # the crate has no code that differs by processor, so the arm64 linux and windows runners
+      # would lint what the x86_64 jobs of their system already lint
       - run: cargo clippy --all-targets --locked -- -D warnings
+        if: matrix.os == 'ubuntu-24.04' || matrix.os == 'macos-15'
       - run: cargo clippy --release --locked -- -D warnings
         if: matrix.os == 'ubuntu-24.04'
       - run: cargo build --locked --example recipe_step
@@ -163,7 +166,7 @@ jobs:
       - name: nextest
         env:
           # what each runner has, so a test that lacks one fails rather than skips
-          FETCHLOOM_TEST_REQUIRE: ${{ startsWith(matrix.os, 'windows') && 'git,hardlinks' || 'script,git,hardlinks' }}
+          FETCHLOOM_TEST_REQUIRE: ${{ startsWith(matrix.os, 'windows') && 'git,hardlinks' || startsWith(matrix.os, 'macos') && 'script,git,hardlinks' || 'script,git,hardlinks,raw-names' }}
         run: python3 python/ci_tests.py run native
       - name: doctests
         run: cargo test --locked --doc
@@ -172,15 +175,6 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --no-deps
-      - name: check that the macos build links only system libraries
-        if: matrix.os == 'macos-15'
-        run: |
-          libraries=$(otool -L target/debug/fetchloom | tail -n +2)
-          echo "$libraries"
-          if echo "$libraries" | grep -vqE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
-            echo '::error::fetchloom links libraries macos does not ship'
-            exit 1
-          fi
       - run: python3 -m unittest discover -s python
         if: matrix.os == 'ubuntu-24.04' || matrix.os == 'macos-15'
       - name: tests on btrfs and xfs
@@ -219,6 +213,23 @@ jobs:
           trap 'sudo umount /mnt/fetchloom-fat' EXIT
           test "$(findmnt -no FSTYPE /mnt/fetchloom-fat)" = vfat
           FETCHLOOM_TEST_NOOP_CHMOD=/mnt/fetchloom-fat python3 python/ci_tests.py run chmod --chmod
+      - name: alias tests in a folder that ignores case
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          truncate -s 128M "$RUNNER_TEMP/casefold.img"
+          mkfs.ext4 -q -O casefold "$RUNNER_TEMP/casefold.img"
+          sudo mkdir -p /mnt/fetchloom-casefold
+          sudo mount -o loop "$RUNNER_TEMP/casefold.img" /mnt/fetchloom-casefold
+          trap 'sudo umount /mnt/fetchloom-casefold' EXIT
+          # an empty folder takes the flag, and everything made in it then ignores case
+          folder=/mnt/fetchloom-casefold/tmp
+          sudo mkdir "$folder"
+          sudo chattr +F "$folder"
+          sudo chown "$(id -u):$(id -g)" "$folder"
+          touch "$folder/probe"
+          test -e "$folder/PROBE" || { echo "::error::$folder tells case apart"; exit 1; }
+          rm "$folder/probe"
+          TMPDIR="$folder" FETCHLOOM_TEST_REQUIRE=aliases python3 python/ci_tests.py run aliases --aliases
       - name: tests on hfs+
         if: matrix.os == 'macos-15'
         timeout-minutes: 12

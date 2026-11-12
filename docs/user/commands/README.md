@@ -31,7 +31,7 @@ fetchloom adds, pins, restores and checks research data from one executable.
 
 ## global options
 
-every command takes `-q`, `-v`, `--json`, `--progress`, `--offline`, `--yes`, `--color`, `-C <dir>` and `--mirror <url>`. `add`, `remove`, `drop`, `sync`, `lock`, `build`, `push` and `cache gc` also take `-n`, `--dry-run`. `add` and `get` also take `--select <glob>`, `--exclude <glob>` and `--no-extract`. `add` takes `--as <name>` to name the dataset, and `get` takes `-o <file>` to write one file, `--force` to replace one already there, `-d <folder>` to choose its folder, `-i <file>` to read links from a list, and `--sha256 <hex>` to check a single file. `push` takes `--to <folder>` to name its mirror, and `--inputs` to add what its recipes are made from; `cache gc` takes `--inputs` to free the raw data only builds read where a folder mirror holds it.
+every command takes `-q`, `-v`, `--json`, `--progress`, `--offline`, `--yes`, `--color`, `-C <dir>`, `--mirror <url>` and `--no-config`. `add`, `remove`, `drop`, `sync`, `lock`, `build`, `push` and `cache gc` also take `-n`, `--dry-run`. `add` and `get` also take `--select <glob>`, `--exclude <glob>` and `--no-extract`. `add` takes `--as <name>` to name the dataset, and `get` takes `-o <file>` to write one file, `--force` to replace one already there, `-d <folder>` to choose its folder, `-i <file>` to read links from a list, and `--sha256 <hex>` to check a single file. `push` takes `--to <folder>` to name its mirror, and `--inputs` to add what its recipes are made from; `cache gc` takes `--inputs` to free the raw data only builds read where a folder mirror holds it.
 
 | option | effect |
 |---|---|
@@ -39,14 +39,16 @@ every command takes `-q`, `-v`, `--json`, `--progress`, `--offline`, `--yes`, `-
 | `-v`, `--verbose` | add details, error kinds and work counters |
 | `-vv` | also enable debug logs, which name local paths, dataset references and the queries sent to sources; read them before you share them, as [what leaves your machine](../concepts.md#what-leaves-your-machine) says |
 | `--json` | print one result document on stdout, including failures; never prompt |
-| `--progress` | with `--json`, keep the plain progress lines a long run prints on stderr where no bar shows: what it does after 2 s, then how far it got every 10 s. stdout still holds the one document; `-q` hides the lines |
+| `--progress` | with `--json`, keep the plain progress lines a long run prints on stderr where no bar shows: what it does, at once for a download or a lookup and after 2 s for other work, then how far it got every 10 s. stdout still holds the one document; `-q` hides the lines |
 | `--offline` | prevent HTTP and DNS requests by fetchloom |
 | `-y`, `--yes` | answer yes to questions, but never pick a dataset for you |
 | `--color <when>` | choose `auto` (default), `always` or `never` |
 | `-C <dir>` | change the working directory before running; help, version and completions ignore it |
 | `--mirror <url>` | ask the [mirror](../mirrors.md) at this web address or folder for pinned files before their sources; repeat it for more. these come before the mirrors the settings name |
+| `--no-config` | leave the [settings file](../reference/environment.md#settings-file) unread for this run, also one that would stop it, so its values give way to the variables and defaults; `settings` says the file was bypassed. `FETCHLOOM_NO_CONFIG=1` does the same. data.toml, data.lock and keys are read as always |
 | `-n`, `--dry-run` | with `add`, `remove`, `drop`, `sync`, `lock` and `cache gc`, plan project and cache changes without applying them; sources may still be asked what a link holds. with `build`, show what each step would run, and run nothing. with `push`, say what would be copied to the mirror, and copy nothing. explicit `FETCHLOOM_TRACE` output is still written |
-| `-h`, `--help` | print help, including after a command |
+| `-h` | print the short help, including after a command: the commands and options used most, or a command's usage, examples and own options, then where the rest is |
+| `--help` | print the whole help, including after a command. the first of `-h` and `--help` on a line decides |
 | `-V`, `--version` | print the version; root-level option |
 
 all except `--version` and `--dry-run` apply before or after a subcommand; `--dry-run` goes after its command, as in `fetchloom sync --dry-run`. quiet conflicts with verbosity. [environment](../reference/environment.md) lists persistent shell settings and color precedence. a [settings file](../reference/environment.md#settings-file), `settings.toml`, keeps settings for every run, and [`fetchloom settings`](settings.md) shows each setting and where it came from.
@@ -59,7 +61,7 @@ fetchloom help cache gc
 fetchloom help --json
 ```
 
-`help <command>` matches `<command> --help`. help is text for people. `fetchloom help --json` prints one JSON document describing every command, option and example instead; `<command> --help --json` describes only that command. help and messages always say `fetchloom`, also when you typed `fl`, its short name.
+`help <command>` matches `<command> --help`, the whole help. help is text for people. `fetchloom help --json` prints one JSON document describing every command, option and example instead; `<command> --help --json` describes only that command. help and messages always say `fetchloom`, also when you typed `fl`, its short name.
 
 ## project discovery
 
