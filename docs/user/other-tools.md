@@ -49,15 +49,25 @@ error: "md5:0123456789abcdef0123456789abcdef" on line 2 of links.txt is not a SH
   help: a line is a link, or a link and its SHA-256: 64 hex digits, or sha256: and 64 hex digits. blank lines and lines starting with # are skipped
 ```
 
-so leave such hashes out of the list, take a file's own link where the registry gives one, and check the md5 hashes once the files are in place, so a file that changed since the registry was written is not pinned unseen:
+so leave such hashes out of the list, take a file's own link where the registry gives one, and check the md5 hashes once the files are in place, so a file that changed since the registry was written is not pinned unseen. `add -i` names each dataset and file after its link, not after the registry, so the check looks for each registry md5 among the files `fetchloom export` lists, wherever they were placed:
 
 ```sh
 awk -v base=https://raw.githubusercontent.com/mwaskom/seaborn-data/master/ '!/^#/ && NF {print ($3 != "" ? $3 : base $1), ($2 ~ /^md5:/ ? "" : $2)}' registry.txt > links.txt
 fetchloom add -i links.txt
-awk '!/^#/ && $2 ~ /^md5:/ {d = $1; sub(/\.[^.]*$/, "", d); print substr($2, 5) "  data/" d "/" $1}' registry.txt | md5sum -c
+fetchloom export | cut -c67- | tr '\n' '\0' | xargs -0 md5sum > placed.md5
+awk 'NR == FNR {at[$1] = substr($0, 35); next} !/^#/ && $2 ~ /^md5:/ {md5 = substr($2, 5); if (md5 in at) print $1 ": OK, " at[md5]; else {print $1 ": no file add placed has this md5"; bad = 1}} END {exit bad}' placed.md5 registry.txt
 ```
 
-the last line finds each file where `add -i` puts a link ending in its name, as `data/tips/tips.csv` for `tips.csv`; check a file named otherwise at the path `fetchloom path` gives. a line md5sum calls `FAILED` is a file other than the registry's: run `fetchloom remove <name>` rather than commit `data.lock`, and ask whoever keeps the registry.
+stdout of the last line from a real run against a server on this machine, for a registry naming `sub/measurements.csv`, `Measurements.csv`, `field.csv` with its own link to `elsewhere.csv`, and `tips.csv`, which the server changed after the registry was written:
+
+```text
+sub/measurements.csv: OK, data/measurements/measurements.csv
+Measurements.csv: OK, data/measurements-2/Measurements.csv
+field.csv: OK, data/elsewhere/elsewhere.csv
+tips.csv: no file add placed has this md5
+```
+
+a name with no file is one whose link served other bytes than the registry lists, and the line then exits 1. leave data.lock uncommitted: `fetchloom list` shows the dataset each link made, `fetchloom remove <name>` drops one, and whoever keeps the registry knows which bytes are right. md5sum names on stderr a placed file it cannot read; `fetchloom sync` puts it back. an archive is unpacked as it is added, so no placed file holds its own md5 and it shows as having none too; check one against its link, as `curl -sL <link> | md5sum`.
 
 ### files in one folder
 
@@ -91,7 +101,7 @@ for each file `dvc import-url` brought in, run `fetchloom add` with the link its
 
 | tool | keep it for | with fetchloom |
 |---|---|---|
-| hugging face datasets, torchvision, tfds, webdataset, litdata | loading and streaming | give them the folder `fetchloom path <name>` prints and turn their own download off |
+| hugging face datasets, torchvision, tfds, webdataset, litdata | loading and streaming | give them the folder `fetchloom path <name>` prints and turn their own download off; webdataset reads [packed shards](#webdataset-shards) |
 | make, snakemake, nextflow, airflow, dvc pipelines | running steps | run `fetchloom sync --locked` before the first step, which stops rather than changes a pin, and find inputs with `fetchloom path`. a short step can be a [recipe](recipes.md): `fetchloom build` runs it, pins what it made and places it, and in a job `fetchloom build --locked` makes what no cache or mirror holds, as [CI](ci.md#recipes) shows |
 | git, git lfs, datalad, dvc remotes | versions of files you change | commit data.toml and data.lock with your code, and data.lock.d once a recipe or a big dataset keeps its file list there; `add` keeps `data/` out of git. [dvc, git-lfs and datalad](#dvc-git-lfs-and-datalad) says how each works beside fetchloom |
 | rclone, s5cmd, aws cli | copying files you own to and from storage | fetchloom reads buckets and never writes to one |
@@ -99,6 +109,54 @@ for each file `dvc import-url` brought in, run `fetchloom add` with the link its
 | uv, pixi, conda, docker | environments | data.lock sits beside uv.lock or the environment file; a container keeps the cache on a volume, as [notebooks and containers](notebooks.md) shows |
 
 fetchloom hosts no data and keeps no accounts. [limits](limits.md) lists what else it leaves to other tools.
+
+### webdataset shards
+
+`add` unpacks a `.tar` shard into its dataset's folder, where a [members table](reference/data-toml.md#files-inside-archives) in data.toml keeps only some of its files, one table for each shard. webdataset reads shards packed, as `--no-extract` keeps them, but then nothing is unpacked to choose from, so sync refuses a members table:
+
+```text
+error: members in datasets.speech chooses files inside archives, but extract = false keeps them packed
+  data.toml:5   [datasets.speech.members."shard-000000.tar"]
+  help: remove the members tables, or remove extract = false
+```
+
+to give webdataset packed shards of only some members, unpack them with their members table and `place = false`, and pack the kept files again in a [recipe](recipes.md). from a real run with a shard served from this machine:
+
+```toml
+[datasets.speech]
+ref = "http://127.0.0.1:19357/shard-000000.tar"
+place = false
+
+[datasets.speech.members."shard-000000.tar"]
+select = ["*.flac", "*.txt"]
+
+[datasets.wds]
+from = ["speech"]
+run = ["python3", "repack.py", "{speech}", "{out}"]
+code = ["repack.py"]
+```
+
+`repack.py` packs every file it is given into one tar, with fixed times and owners so the same files make the same bytes:
+
+```python
+import sys, tarfile
+from pathlib import Path
+
+source, out = Path(sys.argv[1]), Path(sys.argv[2])
+
+
+def plain(info):
+    info.mtime, info.uid, info.gid, info.uname, info.gname = 0, 0, 0, "", ""
+    return info
+
+
+with tarfile.open(out / "speech-000000.tar", "w", format=tarfile.USTAR_FORMAT) as tar:
+    for path in sorted(source.rglob("*")):
+        if path.is_file():
+            tar.add(path, path.relative_to(source).as_posix(), filter=plain)
+```
+
+`fetchloom build` placed `data/wds/speech-000000.tar` holding `000000.flac`, `000000.txt`, `000001.flac` and `000001.txt`, retired the unpacked files from `data/speech`, and `fetchloom build --check` made the same bytes again. give webdataset the folder `fetchloom path wds` prints.
 
 ## dvc, git-lfs and datalad
 
@@ -123,13 +181,13 @@ fetchloom export -o data.sha256
 fetchloom export --format aria2 -o sources.aria2
 ```
 
-then, on any machine with aria2c, in an empty folder holding both files, from the project above. `-d data` names the data folder, since `data.sha256` lists paths from the project's folder; give the folder `data_dir` names in data.toml when it is not `data`, as [export](commands/export.md#what-it-writes) says:
+then, on any machine with aria2c, in a folder holding both files. `-d data` names the data folder, since `data.sha256` lists paths from the project's folder; give the folder `data_dir` names in data.toml when it is not `data`, as [export](commands/export.md#what-it-writes) says. from a real run with the two datasets of the project above served from this machine:
 
 ```sh
-$ aria2c -q -i sources.aria2 -d data --check-integrity=true
+$ aria2c -q -i sources.aria2 -d data --check-integrity=true --auto-file-renaming=false
 $ sha256sum -c data.sha256
 data/raw/iris.csv: OK
 data/raw/tips.csv: OK
 ```
 
-an archive arrives packed; unpack it where `data.sha256` lists its files. [export](commands/export.md) says what each form leaves out. data.toml and data.lock are TOML files that [data.lock](reference/data-lock.md) documents, so any TOML reader can use the pins. then [uninstall](getting-started.md#uninstall) the program.
+the two options make a second run keep each file that hashes right, where aria2c alone writes it again as `iris.1.csv` beside `iris.csv`, as [export](commands/export.md#what-it-writes) shows. the `links` form is for `fetchloom add -i` and `get -i`; wget and aria2c cannot read it. an archive arrives packed; unpack it where `data.sha256` lists its files. [export](commands/export.md) says what each form leaves out. data.toml and data.lock are TOML files that [data.lock](reference/data-lock.md) documents, so any TOML reader can use the pins. then [uninstall](getting-started.md#uninstall) the program.
