@@ -16,7 +16,7 @@ pub(super) use accept::again;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -25,7 +25,10 @@ use serde::Serialize;
 use self::preview::{Previewed, preview};
 use super::args;
 use super::fetch::data_folder::DataFolder;
-use super::project::{Run, committed, find, hold, ignore_data, known, locked, register, sync_all};
+use super::project::{
+    Run, committed, find, hold, ignore_data, known, locked, refetched, register, sync_all,
+    warn_recipe_code,
+};
 use super::sync::disk::Survey;
 use super::sync::place::{Placement, Seen};
 use super::sync::{Before, Loop, Scope, Upgrade, repinned};
@@ -145,7 +148,7 @@ pub(super) async fn run(context: &Context, args: &args::Build) -> Result<Report,
     }
     let mut building = Building::start(context, &project, &args.names, current).await?;
     if args.prepare {
-        building.prepare(args.check).await?;
+        building.prepare(args).await?;
         return Ok(Report::Built(Box::new(building.report)));
     }
     building.room(args.check)?;
@@ -231,6 +234,23 @@ fn listed(words: &[&str]) -> String {
         Some((last, [])) => (*last).to_owned(),
         Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
     }
+}
+
+/// the build `--prepare` readied this machine for, as a person types it there: without the
+/// network, with the recipes named and `--check` and `--locked` as `args` gave them.
+fn prepared_for(args: &args::Build) -> String {
+    let mut words = vec!["--offline".to_owned(), "build".to_owned()];
+    for (given, flag) in [(args.check, "--check"), (args.locked, "--locked")] {
+        if given {
+            words.push(flag.to_owned());
+        }
+    }
+    words.extend(
+        args.names
+            .iter()
+            .map(|name| super::shell_word(name).into_owned()),
+    );
+    super::project::command(&words.join(" "))
 }
 
 /// a word of a command as a person reads it among the others: quoted when a space or a quote
@@ -434,9 +454,7 @@ impl<'a> Building<'a> {
             .filter(|read| !read.made)
             .map(|read| read.name.as_str())
             .collect();
-        self.work
-            .ready(&self.manifest, &self.lock, &sources)
-            .await?;
+        self.ready(&sources).await?;
         output.step("Running", &format!("{name} · {}", self.command(name)));
         let made = tokio::task::block_in_place(|| self.make(&step, key, Some(tree)))?;
         let compared = compare(files, &made.members);
@@ -469,12 +487,13 @@ impl<'a> Building<'a> {
         Ok(done)
     }
 
-    /// puts in the cache everything a build of the recipes, or with `check` a check of them,
+    /// puts in the cache everything a build of the recipes, or with `--check` a check of them,
     /// needs, mirrors first, and runs nothing: the datasets each step that would run reads, the
     /// pinned results a build would take as they are and, for a build, what placing its datasets
     /// needs. the sources the build pins anew are written to data.lock, so a later build needs no
-    /// network for them either.
-    async fn prepare(&mut self, check: bool) -> Result<(), Error> {
+    /// network for them either. it ends with that later build, as `args` asks for it.
+    async fn prepare(&mut self, args: &args::Build) -> Result<(), Error> {
+        let check = args.check;
         let output = &self.context.output;
         let mut running: BTreeSet<String> = BTreeSet::new();
         for name in self.recipes.clone() {
@@ -507,9 +526,7 @@ impl<'a> Building<'a> {
                 .filter(|read| !read.made)
                 .map(|read| read.name.as_str())
                 .collect();
-            self.work
-                .ready(&self.manifest, &self.lock, &sources)
-                .await?;
+            self.ready(&sources).await?;
             output.step(
                 "Prepared",
                 &format!("{name} · what it reads is on this machine"),
@@ -548,7 +565,14 @@ impl<'a> Building<'a> {
                 "Ok",
                 "a build of these steps needs only what this machine holds now; nothing ran",
             );
-            output.next("run `fetchloom --offline build` where the steps should run");
+            let build = prepared_for(args);
+            if running.is_empty() {
+                output.next(&format!(
+                    "run `{build}`, which places the results without running a step"
+                ));
+            } else {
+                output.next(&format!("run `{build}` where the steps should run"));
+            }
         }
         Ok(())
     }
@@ -590,8 +614,8 @@ impl<'a> Building<'a> {
     /// builds the recipe `name`: up to date when data.lock pins what building it now would make
     /// and the cache holds it, fetched when a mirror holds what the cache lacks of it, reused
     /// when an earlier build of its key made a result the cache holds whole, and otherwise run. a
-    /// pin whose key is still the recipe's keeps its files: a step that makes others for it is
-    /// not reproducible, and data.lock stays as it is.
+    /// pin whose key is still the recipe's keeps its files: other files a step makes for it are
+    /// kept for a person to choose, and data.lock stays as it is.
     async fn step(&mut self, name: &str) -> Result<Done, Error> {
         let project = self.work.project;
         let output = &self.context.output;
@@ -640,9 +664,7 @@ impl<'a> Building<'a> {
             .filter(|read| !read.made)
             .map(|read| read.name.as_str())
             .collect();
-        self.work
-            .ready(&self.manifest, &self.lock, &sources)
-            .await?;
+        self.ready(&sources).await?;
         output.step("Running", &format!("{name} · {}", self.command(name)));
         let made = tokio::task::block_in_place(|| self.make(&step, key, expected))?;
         if let Some(pinned) = self.lock.result(name).filter(|pinned| pinned.key == key)
@@ -728,6 +750,31 @@ impl<'a> Building<'a> {
         project.write_state(&state)?;
         register(&self.work);
         Ok(())
+    }
+
+    /// puts in the cache the files of `sources`, fetched datasets a step reads, as
+    /// [`Loop::ready`] does. when that fails, the error names each placed file of theirs linked to
+    /// a cache copy someone changed, as a sync's does, since that is why their pinned bytes had to
+    /// be fetched again.
+    async fn ready(&self, sources: &BTreeSet<&str>) -> Result<(), Error> {
+        let Err(error) = self.work.ready(&self.manifest, &self.lock, sources).await else {
+            return Ok(());
+        };
+        if error.kind == Kind::Interrupted {
+            return Err(error);
+        }
+        let project = self.work.project;
+        let mut survey = Survey::read(project, &self.manifest.data_dir, self.context.threads);
+        if survey
+            .check_doubted(&project.root, &self.work.cache)
+            .is_err()
+        {
+            return Err(error);
+        }
+        let scope = Scope::Only(sources.iter().map(|name| (*name).to_owned()).collect());
+        Err(refetched(&survey, &scope)
+            .into_iter()
+            .fold(error, Error::detail))
     }
 
     /// takes the files of `files`, the result data.lock pins for `name`, that the cache lacks
@@ -843,7 +890,7 @@ impl<'a> Building<'a> {
             &self.context.stop,
             &floor,
         )
-        .map_err(|err| cannot_start(name, program, &err))?;
+        .map_err(|err| cannot_start(name, program, &project.root, &err))?;
         let folder = plan::folder(&self.manifest, name);
         match ran.ended {
             Ended::Exited(0) => Ok(ran),
@@ -978,6 +1025,7 @@ impl<'a> Building<'a> {
             .filter(|step| !matches!(step.action, Did::UpToDate | Did::Fetched))
             .map(|step| step.name.as_str())
             .collect();
+        warn_recipe_code(output, self.work.project, &self.manifest);
         output.done("Ok", &closing(&built, &rebuilt));
         if changed {
             output.next(&format!("commit {}", committed(self.work.project)));
@@ -1094,7 +1142,10 @@ fn keyed(step: &Step) -> Result<Sha256, Error> {
             Kind::ProjectInvalid,
             format!("{name} cannot be built: its code {path} is not in the project"),
         )
-        .help("restore it, or take it out of code in data.toml"));
+        .help(format!(
+            "bring {path} back: `git restore {}` if git has it, else ask whoever built {name} to commit it; take it out of code in data.toml only once the step no longer reads it",
+            super::shell_word(path)
+        )));
     }
     let unpinned: Vec<&str> = step
         .inputs
@@ -1270,14 +1321,34 @@ fn unless_stopped(err: &io::Error, doing: impl FnOnce() -> String) -> Error {
     }
 }
 
-/// the error for the step of `name` that could not start `program`.
-fn cannot_start(name: &str, program: &str, err: &io::Error) -> Error {
-    if err.kind() == io::ErrorKind::NotFound {
-        return Error::new(
-            Kind::BuildFailed,
-            format!("{name} cannot start: no program called {program} was found on PATH"),
-        )
-        .help("install it, or give its full path in run in data.toml");
+/// the error for the step of `name` that could not start `program`, run in `folder`. a program
+/// that is not there is told by how run names it: a bare name is looked for on PATH, one with a
+/// folder in it from `folder`, the project's, and a full path names one place on one machine.
+fn cannot_start(name: &str, program: &str, folder: &Path, err: &io::Error) -> Error {
+    let absolute = Path::new(program).is_absolute();
+    let has_folder = program.contains('/') || (cfg!(windows) && program.contains('\\'));
+    // a script there whose interpreter is missing fails to start with NotFound too
+    let there = (absolute || has_folder) && folder.join(program).is_file();
+    if err.kind() == io::ErrorKind::NotFound && !there {
+        let (message, help) = if absolute {
+            (
+                format!("{name} cannot start: there is no program at {program} on this machine"),
+                "install it there, or change run in data.toml to a program PATH finds or a path from the project folder, since a full path works on one machine only".to_owned(),
+            )
+        } else if has_folder {
+            (
+                format!("{name} cannot start: the project folder has no {program}"),
+                format!(
+                    "a program named with a folder in it runs from the project folder, not from PATH: set up the project's environment so that {program} is there, then run the same command again"
+                ),
+            )
+        } else {
+            (
+                format!("{name} cannot start: no program called {program} was found on PATH"),
+                "install it, or add the folder that holds it to PATH".to_owned(),
+            )
+        };
+        return Error::new(Kind::BuildFailed, message).help(help);
     }
     Error::new(
         Kind::BuildFailed,
@@ -1425,11 +1496,11 @@ fn differs(manifest: &Manifest, steps: &[Done]) -> Error {
     let accept = format!("`fetchloom build --accept {}`", names.join(" "));
     error.help(match names.as_slice() {
         [name] => format!(
-            "the step is not reproducible, as one that uses the time or an unseeded random number is; data.lock and {} are as they were. the rebuild is kept: {accept} pins it",
+            "the step made other files from the same inputs, command and code. another version of a program or library it uses can do that, as can the time or an unseeded random number; data.lock and {} are as they were. the rebuild is kept for you to compare; for example, `fetchloom status -v` says where its files are. once you choose it, {accept} pins it",
             plan::folder(manifest, name)
         ),
         _ => format!(
-            "the steps are not reproducible, as ones that use the time or an unseeded random number are; data.lock and the data folder are as they were. the rebuilds are kept: {accept} pins them"
+            "the steps made other files from the same inputs, commands and code. another version of a program or library they use can do that, as can the time or an unseeded random number; data.lock and the data folder are as they were. the rebuilds are kept for you to compare; for example, `fetchloom status -v` says where their files are. once you choose them, {accept} pins them"
         ),
     })
 }
@@ -1471,5 +1542,77 @@ mod tests {
         ] {
             assert_eq!(closing(built, &repinned), said, "{built:?}");
         }
+    }
+
+    /// a step whose program is not there gets help for how run names it: a bare name is looked
+    /// for on PATH, a name with a folder in it in the project folder, which setting up the
+    /// project's environment fills, and a full path on this machine alone. none asks for a full
+    /// path in data.toml, which would build on one machine only.
+    #[test]
+    fn a_missing_program_is_told_by_how_run_names_it() {
+        let absolute = if cfg!(windows) {
+            r"C:\tools\prep.exe"
+        } else {
+            "/opt/tools/prep"
+        };
+        let project = Path::new("/no/project/here");
+        let told = |program: &str| {
+            let missing = io::Error::from(io::ErrorKind::NotFound);
+            let error = cannot_start("clean", program, project, &missing);
+            (error.message, error.help.unwrap_or_default().into_string())
+        };
+        assert_eq!(
+            told("prep"),
+            (
+                "clean cannot start: no program called prep was found on PATH".to_owned(),
+                "install it, or add the folder that holds it to PATH".to_owned()
+            )
+        );
+        assert_eq!(
+            told(".venv/bin/python"),
+            (
+                "clean cannot start: the project folder has no .venv/bin/python".to_owned(),
+                "a program named with a folder in it runs from the project folder, not from PATH: set up the project's environment so that .venv/bin/python is there, then run the same command again".to_owned()
+            )
+        );
+        assert_eq!(
+            told(absolute),
+            (
+                format!("clean cannot start: there is no program at {absolute} on this machine"),
+                "install it there, or change run in data.toml to a program PATH finds or a path from the project folder, since a full path works on one machine only".to_owned()
+            )
+        );
+    }
+
+    /// a rebuild that differs is told without a guess at why: the help names another version of
+    /// what a step uses beside the time and random numbers, then `status -v` to compare the
+    /// files, and `--accept` last, for one step and for several.
+    #[test]
+    fn a_differing_rebuild_is_compared_before_it_is_accepted() {
+        let manifest = Manifest::parse("").unwrap();
+        let differing = |name: &str| {
+            let key = digest::sha256(name.as_bytes());
+            let mut step = done(Did::Ran, name, key, key, &[]);
+            step.check = Some(Compared {
+                changed: vec!["vectors.bin".to_owned()],
+                ..Compared::default()
+            });
+            step.candidate = Some(format!("sha256:{key}"));
+            step
+        };
+        let help = |steps: &[Done]| {
+            differs(&manifest, steps)
+                .help
+                .unwrap_or_default()
+                .into_string()
+        };
+        assert_eq!(
+            help(&[differing("emb")]),
+            "the step made other files from the same inputs, command and code. another version of a program or library it uses can do that, as can the time or an unseeded random number; data.lock and data/emb are as they were. the rebuild is kept for you to compare; for example, `fetchloom status -v` says where its files are. once you choose it, `fetchloom build --accept emb` pins it"
+        );
+        assert_eq!(
+            help(&[differing("emb"), differing("tok")]),
+            "the steps made other files from the same inputs, commands and code. another version of a program or library they use can do that, as can the time or an unseeded random number; data.lock and the data folder are as they were. the rebuilds are kept for you to compare; for example, `fetchloom status -v` says where their files are. once you choose them, `fetchloom build --accept emb tok` pins them"
+        );
     }
 }

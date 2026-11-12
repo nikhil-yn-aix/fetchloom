@@ -171,6 +171,16 @@ pub(crate) enum Event {
     /// fetchloom keeps them as sent, since a hash published for the file matches those.
     Encoded(String),
     Bytes(u64),
+    /// every byte is in, and the disk keeps the file now.
+    Arrived,
+    /// a try failed, and try `next` of at most `of` goes out after `wait`, once the rate limit of
+    /// the host `limit` names resets when it names one.
+    Retrying {
+        next: u32,
+        of: u32,
+        wait: Duration,
+        limit: Option<String>,
+    },
 }
 
 /// whether a later run can go on from the bytes a stopped download keeps. that run asks the
@@ -255,21 +265,20 @@ pub(crate) struct Fetched {
 }
 
 impl Fetched {
-    /// how long the downloads among `fetched` took from `started` until their last byte arrived,
-    /// so the time a slow disk takes to keep them does not count against the link. with nothing
-    /// received, the time since `started`.
+    /// how long the downloads among `fetched` took from `started`: until their last byte
+    /// arrived, so the time a slow disk takes to keep them does not count against the link, and
+    /// until now, which counts it. with nothing received, the time since `started` for both.
     pub(crate) fn transfer<'a>(
         fetched: impl IntoIterator<Item = &'a Fetched>,
         started: Instant,
-    ) -> Duration {
-        fetched
+    ) -> units::Took {
+        let all = started.elapsed();
+        let arrived = fetched
             .into_iter()
             .filter_map(|fetched| fetched.arrived)
             .max()
-            .map_or_else(
-                || started.elapsed(),
-                |arrived| arrived.saturating_duration_since(started),
-            )
+            .map_or(all, |arrived| arrived.saturating_duration_since(started));
+        units::Took { arrived, all }
     }
 }
 
@@ -382,7 +391,12 @@ impl Reach {
                 self.held.fetch_add(*bytes, Ordering::Relaxed);
                 self.moved.fetch_add(*bytes, Ordering::Relaxed);
             }
-            Event::Waiting | Event::Kept { .. } | Event::WebPage { .. } | Event::Encoded(_) => {}
+            Event::Waiting
+            | Event::Kept { .. }
+            | Event::WebPage { .. }
+            | Event::Encoded(_)
+            | Event::Arrived
+            | Event::Retrying { .. } => {}
         }
     }
 
@@ -550,7 +564,7 @@ impl Net {
             split: true,
             permits: Some(self.permit(&fetch.from).await?),
         };
-        let mut retry = Retry::new(self, &fetch.url);
+        let mut retry = Retry::new(self, &fetch.url).telling(on);
         let reach = Reach::default();
         let watched = |event: Event| {
             reach.hear(&event);
@@ -615,8 +629,8 @@ impl Net {
                 }
                 Ok(Answer::Divert(next)) => from = self.divert(fetch, next, &mut diversions)?,
                 Err(Failure::Final(err)) => return Err(err),
-                Err(Failure::Limited { reason }) => {
-                    retry.limited(reason, known.is_some()).await?;
+                Err(Failure::Limited { reason, wait }) => {
+                    retry.limited(reason, wait, known.is_some()).await?;
                 }
                 Err(Failure::Transient {
                     reason,
@@ -778,6 +792,7 @@ impl Net {
                 .await?
             {
                 Run::Whole(writer) => {
+                    on(Event::Arrived).map_err(Failure::Final)?;
                     return Ok(Answer::Stored {
                         received: self.after_body(&mut state.permits, finish(writer)).await?,
                         validators,
@@ -807,6 +822,7 @@ impl Net {
             split::Streamed::Whole { writer, pieced } => (*writer, pieced),
             split::Streamed::StartOver => return Ok(Answer::StartOver),
         };
+        on(Event::Arrived).map_err(Failure::Final)?;
         Ok(Answer::Stored {
             received: self.after_body(&mut state.permits, finish(writer)).await?,
             validators,
@@ -1455,11 +1471,32 @@ struct Received {
 /// soon as the body ends, it takes that moment as when the last byte arrived.
 async fn finish(writer: PartialWriter) -> Result<Received, Failure> {
     let arrived = Instant::now();
-    let stored = tokio::task::spawn_blocking(move || writer.finish())
-        .await
-        .map_err(|err| Failure::Final(local(&io::Error::other(err))))?
-        .map_err(|err| Failure::Final(local(&err)))?;
+    let stored = tokio::task::spawn_blocking(move || {
+        #[cfg(debug_assertions)]
+        held_flush();
+        writer.finish()
+    })
+    .await
+    .map_err(|err| Failure::Final(local(&io::Error::other(err))))?
+    .map_err(|err| Failure::Final(local(&err)))?;
     Ok(Received { stored, arrived })
+}
+
+/// stands in for a flush a slow disk makes long: with `FETCHLOOM_TEST_HOLD_FLUSH` naming a file,
+/// a finished download writes `<file>.held`, then waits, whatever is asked meanwhile, as a thread
+/// inside a kernel flush does, until that file appears. release builds never read it.
+#[cfg(debug_assertions)]
+fn held_flush() {
+    let Some(release) = std::env::var_os("FETCHLOOM_TEST_HOLD_FLUSH").map(std::path::PathBuf::from)
+    else {
+        return;
+    };
+    let mut held = release.clone().into_os_string();
+    held.push(".held");
+    let _ = std::fs::write(held, b"");
+    while !release.exists() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 #[cfg(test)]

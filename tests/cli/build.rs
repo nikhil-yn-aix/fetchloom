@@ -932,6 +932,39 @@ fn a_build_says_its_steps_read_the_pins_not_an_edit() -> Result {
     Ok(())
 }
 
+/// an edit made in place through a hardlink changed the cache's copy a step reads, so the build
+/// must fetch its pinned bytes again. when it cannot, as offline, its error says why it needed
+/// them, as a sync's does, and the edit stays.
+#[test]
+fn a_build_that_cannot_fetch_a_changed_cache_copy_again_says_why() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    sandbox.allow(&server.url);
+    let added = json(&sandbox.run(&["--json", "add", &server.url])?)?;
+    if added["work"]["hardlinks"] != 1 {
+        return Ok(());
+    }
+    let manifest = sandbox.work().join("data.toml");
+    fs::write(
+        &manifest,
+        format!("{}{COPY}", fs::read_to_string(&manifest)?),
+    )?;
+    let edited = placed(&sandbox, "iris", "iris.csv");
+    crate::support::edit(&edited, b"changed in place\n")?;
+    let output = build(&sandbox, &["--json", "--offline", "build"])?;
+    assert_eq!(output.status.code(), Some(20), "{}", text(&output.stdout)?);
+    let document = json(&output)?;
+    let (kind, _, details, _, _) = error(&document);
+    assert_eq!(kind, "offline.missing");
+    assert!(
+        details.contains(&"data/iris/iris.csv is linked to the cache's copy, which was changed, so its pinned bytes must be fetched again"),
+        "{details:?}"
+    );
+    assert_eq!(fs::read(&edited)?, b"changed in place\n");
+    assert_eq!(runs(&sandbox.work())?, 0);
+    Ok(())
+}
+
 /// a rebuild keeps an edit of the result it replaces, which `copy = true` allows, and says the
 /// file holds an earlier version than data.lock pins now. its help names only the recipe whose
 /// file stays, never iris, which has `place = false`.
@@ -1234,6 +1267,81 @@ fn editing_code_makes_build_pin_again() -> Result {
     Ok(())
 }
 
+/// the warnings of the json document `value` about recipe code git does not have.
+fn code_warnings(value: &Value) -> Vec<&str> {
+    value["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|warning| warning.contains(", code of "))
+        .collect()
+}
+
+/// a commit that leaves out a recipe's code leaves a clone unable to build it from the same
+/// code, so every build that succeeds warns of code git does not have: here a new file in a code
+/// folder, after which the step made the same files and no new list joined data.lock.d, and
+/// again in the build after it, which finds the result up to date.
+#[test]
+fn a_build_warns_of_recipe_code_git_does_not_have() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    let lib = "\n[datasets.clean]\nfrom = [\"iris\"]\nrun = [\"recipe-step\", \"copy\", \"{iris}\", \"{out}\"]\ncode = [\"lib\"]\n";
+    with(&sandbox, &server, lib)?;
+    let lib = sandbox.work().join("lib");
+    fs::create_dir(&lib)?;
+    fs::write(lib.join("a.py"), "a = 1\n")?;
+    assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
+    crate::merge::ok(&sandbox, &["add", "."])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "clean"])?;
+    fs::write(lib.join("new.py"), "b = 2\n")?;
+    for action in ["ran", "up_to_date"] {
+        let output = build(&sandbox, &["--json", "build"])?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+        let document = json(&output)?;
+        assert_eq!(document["result"]["steps"][0]["action"], action);
+        assert_eq!(
+            code_warnings(&document),
+            [
+                "git does not have lib/new.py, code of clean; run `git add lib/new.py`, then commit it, since a clone without it cannot build clean from the same code"
+            ]
+        );
+    }
+    assert_eq!(
+        fs::read_dir(sandbox.work().join("data.lock.d"))?.count(),
+        1,
+        "the step made the same files"
+    );
+    Ok(())
+}
+
+/// code a recipe names that the project lacks, as in a clone of a commit that left it out, is
+/// to be brought back: taking it out of the recipe changes the recipe for everyone.
+#[test]
+fn missing_code_is_brought_back_before_it_leaves_the_recipe() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, COPY_CODE)?;
+    let output = build(&sandbox, &["--json", "build"])?;
+    assert_eq!(output.status.code(), Some(50), "{}", text(&output.stdout)?);
+    let document = json(&output)?;
+    let (kind, message, _, help, _) = error(&document);
+    assert_eq!(kind, "project.invalid");
+    assert_eq!(
+        message,
+        "clean cannot be built: its code clean.py is not in the project"
+    );
+    assert_eq!(
+        help,
+        "bring clean.py back: `git restore clean.py` if git has it, else ask whoever built clean to commit it; take it out of code in data.toml only once the step no longer reads it"
+    );
+    assert_eq!(runs(&sandbox.work())?, 0);
+    Ok(())
+}
+
 /// a recipe made from another takes that one's tree, so an upstream rebuild that makes the same
 /// files leaves the downstream pin, and its step, alone.
 #[test]
@@ -1431,38 +1539,33 @@ fn a_build_short_of_room_asks_first() -> Result {
     Ok(())
 }
 
-/// a step stops once the disk holding the cache has less free than `build_floor`, before it can
-/// fill the disk, and data.lock and the data folder stay as they were.
+/// a disk holding the cache with less free than `build_floor` would stop a step at its first
+/// look, so a build refuses before any step runs, with `--yes` too. it names what frees room and
+/// the floor itself, never `--yes`, and data.lock and the data folder stay as they were.
 #[test]
-fn the_floor_stops_the_step_and_keeps_pins() -> Result {
+fn a_build_below_the_floor_stops_before_any_step() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    let hold = sandbox.folder("hold")?;
-    let (marker, release) = (hold.join("started"), hold.join("release"));
-    with(
-        &sandbox,
-        &server,
-        &recipe(&[
-            "hold",
-            &marker.to_string_lossy().replace('\\', "\\\\"),
-            &release.to_string_lossy().replace('\\', "\\\\"),
-        ]),
-    )?;
+    with(&sandbox, &server, COPY)?;
     let pinned = pins(&sandbox.work())?;
     let data = files(&sandbox.work().join("data"))?;
-    let output = building_in(&sandbox, &sandbox.work(), &["--json", "--yes", "build"])?
-        .env("FETCHLOOM_TEST_FREE", "1000")
-        .env("FETCHLOOM_BUILD_FLOOR", "1M")
-        .output()?;
-    assert_eq!(output.status.code(), Some(50), "{}", text(&output.stdout)?);
-    let document = json(&output)?;
-    let (kind, message, _, help, _) = error(&document);
-    assert_eq!(kind, "local.io");
-    assert_eq!(
-        message,
-        "stopped clean: the disk holding the cache has less than 1.0 MiB free; the step had written 0 B"
-    );
-    assert!(help.contains("lower build_floor"), "{help}");
+    for args in [&["--json", "build"][..], &["--json", "--yes", "build"]] {
+        let output = building_in(&sandbox, &sandbox.work(), args)?
+            .env("FETCHLOOM_TEST_FREE", "1000")
+            .env("FETCHLOOM_BUILD_FLOOR", "1M")
+            .output()?;
+        assert_eq!(output.status.code(), Some(50), "{}", text(&output.stdout)?);
+        let document = json(&output)?;
+        let (kind, message, _, help, _) = error(&document);
+        assert_eq!(kind, "local.io");
+        assert_eq!(
+            message,
+            "the disk holding the cache has 1000 B free, less than the 1.0 MiB build_floor keeps free, so no step can run"
+        );
+        assert!(help.contains("lower build_floor"), "{help}");
+        assert!(!help.contains("--yes"), "{help}");
+        assert_eq!(runs(&sandbox.work())?, 0, "{args:?}");
+    }
     assert_eq!(pins(&sandbox.work())?, pinned);
     assert_eq!(files(&sandbox.work().join("data"))?, data);
     Ok(())
@@ -1723,6 +1826,47 @@ fn a_rebuild_with_other_files_keeps_the_pin_and_the_rebuild() -> Result {
     Ok(())
 }
 
+/// a step that reads a file outside its code, as a program or library of the machine it runs on,
+/// makes other files where that file differs, and the same ones each time. the build keeps the
+/// pin and the rebuild, and its help asks for a look at the versions and `status -v` before
+/// `--accept`, rather than calling the step random.
+#[test]
+fn a_rebuild_with_another_tool_version_is_compared_before_it_is_accepted() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let tool = sandbox.work().join("tool");
+    fs::create_dir(&tool)?;
+    fs::write(tool.join("version.txt"), "1.0\n")?;
+    let versioned = "\n[datasets.clean]\nfrom = [\"iris\"]\nrun = [\"recipe-step\", \"copy\", \"tool\", \"{iris}\", \"{out}\"]\n";
+    with(&sandbox, &server, versioned)?;
+    assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
+    fs::write(tool.join("version.txt"), "2.0\n")?;
+    crate::support::delete(&object(&sandbox, b"1.0\n"))?;
+    crate::support::delete(&placed(&sandbox, "clean", "version.txt"))?;
+    let pinned = pins(&sandbox.work())?;
+    let mut kept = Vec::new();
+    for _ in 0..2 {
+        let output = build(&sandbox, &["--json", "build"])?;
+        assert_eq!(output.status.code(), Some(60), "{}", text(&output.stdout)?);
+        let document = json(&output)?;
+        let (kind, _, details, help, _) = error(&document);
+        assert_eq!(kind, "build.differs");
+        assert_eq!(details, ["changed version.txt"]);
+        assert!(!help.contains("not reproducible"), "{help}");
+        assert!(
+            help.contains("another version of a program or library"),
+            "{help}"
+        );
+        let compare = help.find("`fetchloom status -v`").ok_or(help)?;
+        let accept = help.find("`fetchloom build --accept clean`").ok_or(help)?;
+        assert!(compare < accept, "{help}");
+        kept.push(document["result"]["steps"][0]["candidate"].clone());
+    }
+    assert_eq!(kept[0], kept[1], "the step made the same files twice");
+    assert_eq!(pins(&sandbox.work())?, pinned);
+    Ok(())
+}
+
 /// the recipes with a kept rebuild in the `--json` document of a status.
 fn kept_names(status: &Value) -> Vec<&str> {
     status["result"]["candidates"]
@@ -1931,7 +2075,7 @@ fn checks_report_every_step() -> Result {
         ]
     );
     assert!(
-        help.contains("the rebuilds are kept: `fetchloom build --accept clean noise` pins them"),
+        help.contains("once you choose them, `fetchloom build --accept clean noise` pins them"),
         "{help}"
     );
     let status = json(&sandbox.run(&["--json", "status"])?)?;
@@ -2185,6 +2329,46 @@ fn prepare_fetches_what_the_build_places() -> Result {
     assert_eq!(built.status.code(), Some(0), "{}", text(&built.stdout)?);
     assert_eq!(json(&built)?["work"]["requests"], 0);
     assert_eq!(server.requests().len(), 2, "iris came once into each cache");
+    Ok(())
+}
+
+/// `--prepare` ends by naming the build it prepared for, with the recipes named and `--check`
+/// kept, and once data.lock pins every result as building it now would make, it names no step to
+/// run.
+#[cfg(target_os = "linux")]
+#[test]
+fn prepare_names_the_build_it_prepared_for() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, COPY)?;
+    let told = |args: &[&str]| -> Result<Option<String>> {
+        sandbox.on_a_terminal_running(&building_in(&sandbox, &sandbox.work(), args)?)
+    };
+    let Some(unbuilt) = told(&["build", "--prepare", "clean"])? else {
+        return Ok(());
+    };
+    assert!(
+        unbuilt
+            .contains("  next: run `fetchloom --offline build clean` where the steps should run\n"),
+        "{unbuilt}"
+    );
+    assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
+    let checking = told(&["build", "--prepare", "--check", "clean"])?.unwrap_or_default();
+    assert!(
+        checking.contains(
+            "  next: run `fetchloom --offline build --check clean` where the steps should run\n"
+        ),
+        "{checking}"
+    );
+    let built = told(&["build", "--prepare"])?.unwrap_or_default();
+    assert!(built.contains(" Up to date clean\n"), "{built}");
+    assert!(
+        built.contains(
+            "  next: run `fetchloom --offline build`, which places the results without running a step\n"
+        ),
+        "{built}"
+    );
+    assert_eq!(runs(&sandbox.work())?, 1, "only the build ran");
     Ok(())
 }
 
@@ -2503,7 +2687,9 @@ fn a_step_that_edits_its_code_fails() -> Result {
     Ok(())
 }
 
-/// a step whose program is not on PATH cannot start, and the build says which program.
+/// a step whose program is not there cannot start, and the build says where it looked: on PATH
+/// for a bare name, and in the project folder for one with a folder in it, as a clone has none
+/// before its environment is set up. once the project folder holds it, the same recipe builds.
 #[test]
 fn a_missing_program_cannot_start() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2519,6 +2705,34 @@ fn a_missing_program_cannot_start() -> Result {
         ),
         "{stderr}"
     );
+    let manifest = sandbox.work().join("data.toml");
+    let written = fs::read_to_string(&manifest)?;
+    fs::write(
+        &manifest,
+        written.replace("\"no-such-program-here\"", "\"env/bin/step\", \"copy\""),
+    )?;
+    let output = build(&sandbox, &["--json", "build"])?;
+    assert_eq!(output.status.code(), Some(60), "{}", text(&output.stdout)?);
+    let document = json(&output)?;
+    let (kind, message, _, help, _) = error(&document);
+    assert_eq!(kind, "build.failed");
+    assert_eq!(
+        message,
+        "clean cannot start: the project folder has no env/bin/step"
+    );
+    assert!(
+        help.contains("set up the project's environment so that env/bin/step is there"),
+        "{help}"
+    );
+    assert!(!help.contains("full path"), "{help}");
+    let bin = sandbox.work().join("env").join("bin");
+    fs::create_dir_all(&bin)?;
+    fs::copy(
+        crate::support::recipe_step()?,
+        bin.join(format!("step{}", std::env::consts::EXE_SUFFIX)),
+    )?;
+    let output = build(&sandbox, &["build"])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
     Ok(())
 }
 

@@ -1234,11 +1234,10 @@ pub(super) async fn sync_all(
     })
 }
 
-/// what [`sync_all`] would do, told as it is found: the lock it would write when that changes,
 /// the lines a sync that stops before it places adds to its error for the files of `scope` linked
 /// to a cache copy someone changed, whose pinned bytes it must fetch again: why it needed them,
 /// since the error alone may name only the download. at most five, then how many more.
-fn refetched(survey: &Survey, scope: &Scope) -> Vec<String> {
+pub(super) fn refetched(survey: &Survey, scope: &Scope) -> Vec<String> {
     let mut paths: Vec<&String> = survey
         .elsewhere
         .iter()
@@ -1269,6 +1268,7 @@ fn refetched(survey: &Survey, scope: &Scope) -> Vec<String> {
     said
 }
 
+/// what [`sync_all`] would do, told as it is found: the lock it would write when that changes,
 /// the downloads and unpacking it would need, then what placing would change. it stops before
 /// anything [`sync_all`] changes: no download, unpacking, lock, state or registration, and cached
 /// objects are read without being sealed or marked. given `seen`, it takes the settled-sync
@@ -1457,6 +1457,8 @@ pub(super) async fn hold_until<T>(
     }
     let mut told = false;
     let mut told_owner = false;
+    // counts its seconds on a terminal until the hold is taken
+    let mut _waiting = None;
     loop {
         if context.stop.is_asked() {
             return Err(Error::new(
@@ -1471,13 +1473,15 @@ pub(super) async fn hold_until<T>(
             Hold::Held(held) => return Ok(Waited::Held(held)),
             Hold::Busy(holder) if !told => {
                 let who = holder.as_deref().unwrap_or("another fetchloom");
-                context
-                    .output
-                    .step("Waiting", &format!("for {who} working in this project"));
+                _waiting = Some(
+                    context
+                        .output
+                        .waiting("Waiting", &format!("for {who} working in this project")),
+                );
                 told = true;
             }
             Hold::Owner(message) if !told_owner => {
-                context.output.step("Waiting", &message);
+                _waiting = Some(context.output.waiting("Waiting", &message));
                 told = true;
                 told_owner = true;
             }
@@ -1679,6 +1683,7 @@ pub(crate) mod tests {
             md5: None,
             url: url::Url::parse(url).unwrap(),
             named_by_server: false,
+            etag: None,
         }
     }
 
