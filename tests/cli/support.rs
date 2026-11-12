@@ -15,6 +15,10 @@ mod paths;
 mod programs;
 mod running;
 mod server;
+// marked as test code, which clippy lets print
+#[cfg(test)]
+#[path = "../support/skips.rs"]
+mod skips;
 
 pub(crate) use paths::workspace;
 pub(crate) use programs::{executable, recipe_step};
@@ -23,6 +27,16 @@ pub(crate) use running::Running;
 use server::{Connection, ServerTask, Shutdown};
 
 pub(crate) type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// ends a test this machine cannot run, saying why, as [`skips::skip`] does.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a test returns its skip as its result"
+)]
+pub(crate) fn skipped(capability: &str, reason: &str) -> Result {
+    skips::skip(capability, reason);
+    Ok(())
+}
 
 /// a working folder, a cache and a home of its own, so no test sees another's state or the
 /// machine's.
@@ -270,7 +284,10 @@ impl Sandbox {
                     .trim_start_matches('\r')
                     .to_owned(),
             )),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                skipped("script", "no script, so no terminal to run on")?;
+                Ok(None)
+            }
             Err(err) => Err(err.into()),
         }
     }
@@ -288,6 +305,17 @@ impl Sandbox {
         settings.add_filter(r"\d+ min \d+ s|\d+(\.\d)? m?s\b", "[time]");
         settings
     }
+}
+
+/// insta settings for one command's help: the options every command takes show as `[global
+/// options]`, so changing one of them changes `basics::help_lists_every_command` alone.
+pub(crate) fn command_help() -> insta::Settings {
+    let mut settings = insta::Settings::clone_current();
+    settings.add_filter(
+        r"(?ms)^  -q, --quiet .*?^  -h, --help +print help$",
+        "  [global options]",
+    );
+    settings
 }
 
 /// what a person at a terminal sees from `inner`, run in `folder` through a pseudo terminal that
@@ -330,7 +358,10 @@ pub(crate) fn typed(
         .env_remove("BASH_ENV");
     let mut child = match script.spawn() {
         Ok(child) => child,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            skipped("script", "no script, so no terminal to run on")?;
+            return Ok(None);
+        }
         Err(err) => return Err(err.into()),
     };
     // what the screen showed, and whether the terminal closed, as it does once the command ends
@@ -373,6 +404,33 @@ pub(crate) fn typed(
 
 pub(crate) fn text(bytes: &[u8]) -> Result<String> {
     Ok(String::from_utf8(bytes.to_vec())?)
+}
+
+/// fails the test unless `output` exited 0, showing its stderr.
+pub(crate) fn ok(output: &Output) -> Result {
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    Ok(())
+}
+
+/// the SHA-256 of `bytes` in hex, as data.lock and export write it.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+/// a zip of `entries`, each a path and its bytes, with the options most tools write.
+pub(crate) fn zip_of(entries: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+    let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (path, bytes) in entries {
+        archive.start_file(*path, zip::write::SimpleFileOptions::default())?;
+        archive.write_all(bytes)?;
+    }
+    Ok(archive.finish()?.into_inner())
 }
 
 pub(crate) fn json(output: &Output) -> Result<serde_json::Value> {

@@ -9,9 +9,10 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use crate::export::sha256;
 use crate::project::{IRIS, PATH, added};
-use crate::support::{Result, Running, Sandbox, Server, file, json, text, wait_until};
+use crate::support::{
+    Result, Running, Sandbox, Server, file, json, sha256_hex, text, wait_until, zip_of,
+};
 
 /// a recipe that makes `clean` from iris with clean.py.
 const CLEAN: &str = "\n[datasets.clean]\nfrom = [\"iris\"]\nrun = [\"python3\", \"clean.py\", \"{iris}\", \"{out}\"]\ncode = [\"clean.py\"]\n";
@@ -37,22 +38,23 @@ pub(crate) const CODE: &[u8] = b"import sys\nprint(sys.argv)\n";
 /// from fetchloom's own code: the JSON of the scheme, each input's content, the run, each code
 /// file's hash and the variables.
 pub(crate) fn pin_clean(sandbox: &Sandbox, code: &[u8], env: &[(&str, &str)]) -> Result {
-    let content = sha256(format!("iris.csv\t{}\t{}\n", IRIS.len(), sha256(IRIS)).as_bytes());
+    let content =
+        sha256_hex(format!("iris.csv\t{}\t{}\n", IRIS.len(), sha256_hex(IRIS)).as_bytes());
     let pairs: Vec<String> = env
         .iter()
         .map(|(name, value)| format!("[\"{name}\",\"{value}\"]"))
         .collect();
-    let key = sha256(
+    let key = sha256_hex(
         format!(
             "{{\"scheme\":\"fetchloom-recipe-1\",\"from\":[[\"iris\",\"sha256:{content}\"]],\"run\":[\"python3\",\"clean.py\",\"{{iris}}\",\"{{out}}\"],\"code\":[[\"clean.py\",\"sha256:{}\"]],\"env\":[{}]}}",
-            sha256(code),
+            sha256_hex(code),
             pairs.join(",")
         )
         .as_bytes(),
     );
-    let tree = format!("clean.csv\t4\t{}\n", sha256(b"done"));
+    let tree = format!("clean.csv\t4\t{}\n", sha256_hex(b"done"));
     let part_text = format!("path\tsize\tsha256\n{tree}");
-    let listed = sha256(part_text.as_bytes());
+    let listed = sha256_hex(part_text.as_bytes());
     let part = format!("data.lock.d/clean.{}.tsv.zst", &listed[..12]);
     fs::create_dir_all(sandbox.work().join("data.lock.d"))?;
     fs::write(
@@ -70,8 +72,8 @@ pub(crate) fn pin_clean(sandbox: &Sandbox, code: &[u8], env: &[(&str, &str)]) ->
     };
     let table = format!(
         "\n[[dataset]]\nname = \"clean\"\nfrom = [\n  {{ name = \"iris\", content = \"sha256:{content}\" }},\n]\nrun = [\"python3\", \"clean.py\", \"{{iris}}\", \"{{out}}\"]\ncode = [\n  {{ path = \"clean.py\", sha256 = \"{}\" }},\n]\n{env}key = \"sha256:{key}\"\nlocked = \"2026-11-10T00:00:00Z\"\ntree = \"sha256:{}\"\nfiles_in = [\"{part}\"]\nfile_count = 1\nfile_bytes = 4\nfiles_sha256 = \"sha256:{listed}\"\n",
-        sha256(code),
-        sha256(tree.as_bytes()),
+        sha256_hex(code),
+        sha256_hex(tree.as_bytes()),
     );
     let lock = sandbox.work().join("data.lock");
     fs::write(&lock, format!("{}{table}", fs::read_to_string(&lock)?))?;
@@ -574,7 +576,7 @@ fn build_pins_and_places_a_result() -> Result {
     );
     let placed = sandbox.work().join("data").join("clean").join("iris.csv");
     assert_eq!(fs::read(&placed)?, IRIS);
-    let tree = sha256(format!("iris.csv\t{}\t{}\n", IRIS.len(), sha256(IRIS)).as_bytes());
+    let tree = sha256_hex(format!("iris.csv\t{}\t{}\n", IRIS.len(), sha256_hex(IRIS)).as_bytes());
     let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
     assert!(lock.contains("name = \"clean\""), "{lock}");
     assert!(
@@ -656,7 +658,7 @@ fn mirror_holding(root: &Path, bytes: &[&[u8]]) -> Result {
     fs::create_dir_all(root)?;
     fs::write(root.join("fetchloom-mirror"), "fetchloom mirror 1\n")?;
     for bytes in bytes {
-        let hex = sha256(bytes);
+        let hex = sha256_hex(bytes);
         let fan = root.join("objects").join(&hex[..2]);
         fs::create_dir_all(&fan)?;
         fs::write(fan.join(&hex[2..]), bytes)?;
@@ -666,7 +668,7 @@ fn mirror_holding(root: &Path, bytes: &[&[u8]]) -> Result {
 
 /// the object of `bytes` in the sandbox's cache.
 fn object(sandbox: &Sandbox, bytes: &[u8]) -> PathBuf {
-    let hex = sha256(bytes);
+    let hex = sha256_hex(bytes);
     sandbox
         .cache()
         .join("objects")
@@ -1145,13 +1147,7 @@ fn inputs_come_from_pins_not_the_data_folder() -> Result {
 
 /// a zip of two files, with `images/x.png` inside.
 fn zipped() -> Result<Vec<u8>> {
-    use std::io::Write as _;
-    let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    for (path, bytes) in [("images/x.png", &b"x"[..]), ("labels.csv", b"file,label\n")] {
-        archive.start_file(path, zip::write::SimpleFileOptions::default())?;
-        archive.write_all(bytes)?;
-    }
-    Ok(archive.finish()?.into_inner())
+    zip_of(&[("images/x.png", b"x"), ("labels.csv", b"file,label\n")])
 }
 
 /// the paths of the files below `folder`, sorted.
@@ -1615,19 +1611,20 @@ fn a_stopped_step_leaves_no_process_behind() -> Result {
         let (sandbox, _server, lock, marker) = leaving_a_child("leave-child")?;
         let pinned = pins(&sandbox.work())?;
         let data = files(&sandbox.work().join("data"))?;
-        let command = building_in(&sandbox, &sandbox.work(), &["build"])?;
+        let mut command = building_in(&sandbox, &sandbox.work(), &["build"])?;
         #[cfg(windows)]
-        let command = own_console(command);
-        let mut running = crate::project::Background::start(command)?;
+        own_console(&mut command);
+        let mut running = Running::start(&mut command)?;
         wait_until("the step's child to take its lock", || Ok(marker.exists()))?;
         #[cfg(unix)]
-        signal(running.child.id(), stop)?;
+        signal(running.id()?, stop)?;
         #[cfg(windows)]
-        ctrl_c(&sandbox, running.child.id())?;
-        running.child.wait()?;
+        ctrl_c(&sandbox, running.id()?)?;
+        running.wait()?;
         lock_freed(&lock)?;
-        let (code, stderr) = running.finish()?;
-        assert_eq!(code, Some(130), "{stop}: {stderr}");
+        let output = running.finish()?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(130), "{stop}: {stderr}");
         let by = if stop == "-TERM" {
             "by a SIGTERM"
         } else {
@@ -1822,12 +1819,11 @@ fn a_term_during_a_step_is_told_before_the_build_stops() -> Result {
 #[test]
 fn a_finished_step_leaves_no_process_behind() -> Result {
     let (sandbox, _server, lock, _) = leaving_a_child("start-child")?;
-    let mut running =
-        crate::project::Background::start(building_in(&sandbox, &sandbox.work(), &["build"])?)?;
-    running.child.wait()?;
+    let mut running = Running::start(&mut building_in(&sandbox, &sandbox.work(), &["build"])?)?;
+    running.wait()?;
     lock_freed(&lock)?;
-    let (code, stderr) = running.finish()?;
-    assert_eq!(code, Some(0), "{stderr}");
+    let output = running.finish()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
     Ok(())
 }
 
@@ -1837,11 +1833,10 @@ fn a_finished_step_leaves_no_process_behind() -> Result {
 #[test]
 fn a_killed_build_leaves_no_process_behind() -> Result {
     let (sandbox, _server, lock, marker) = leaving_a_child("leave-child")?;
-    let mut running =
-        crate::project::Background::start(building_in(&sandbox, &sandbox.work(), &["build"])?)?;
+    let mut running = Running::start(&mut building_in(&sandbox, &sandbox.work(), &["build"])?)?;
     wait_until("the step's child to take its lock", || Ok(marker.exists()))?;
-    running.child.kill()?;
-    running.child.wait()?;
+    running.kill()?;
+    running.wait()?;
     lock_freed(&lock)?;
     running.finish()?;
     Ok(())
@@ -1870,12 +1865,11 @@ fn word(path: &Path) -> String {
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// `command` with a console of its own, so the ctrl-c [`ctrl_c`] presses there reaches no other
+/// gives `command` a console of its own, so the ctrl-c [`ctrl_c`] presses there reaches no other
 /// process.
 #[cfg(windows)]
-fn own_console(mut command: Command) -> Command {
-    std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
-    command
+fn own_console(command: &mut Command) {
+    std::os::windows::process::CommandExt::creation_flags(command, CREATE_NO_WINDOW);
 }
 
 /// presses ctrl-c in the console of the process `pid`, which needs a console of its own, as
@@ -2796,7 +2790,7 @@ fn a_left_out_result_retires_its_older_files() -> Result {
     assert_eq!(fs::read(&placed)?, b"one");
 
     pin_again(&work, &second)?;
-    let hex = sha256(b"two");
+    let hex = sha256_hex(b"two");
     crate::support::delete(
         &sandbox
             .cache()
@@ -2844,7 +2838,7 @@ fn path_and_export_answer_a_built_result() -> Result {
         text(&exported.stderr)?
     );
     assert!(
-        text(&exported.stdout)?.contains(&format!("{}  data/clean/iris.csv", sha256(IRIS))),
+        text(&exported.stdout)?.contains(&format!("{}  data/clean/iris.csv", sha256_hex(IRIS))),
         "{}",
         text(&exported.stdout)?
     );
@@ -2948,7 +2942,7 @@ fn gc_keeps_a_pinned_result() -> Result {
     assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
     let gc = sandbox.run(&["cache", "gc", "--now"])?;
     assert_eq!(gc.status.code(), Some(0), "{}", text(&gc.stderr)?);
-    let made = sha256(b"made");
+    let made = sha256_hex(b"made");
     let object = sandbox
         .cache()
         .join("objects")

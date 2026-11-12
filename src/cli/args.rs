@@ -1072,20 +1072,6 @@ mod tests {
     use super::Args;
 
     #[test]
-    fn force_help_names_files_fetchloom_did_not_place() -> Result<(), &'static str> {
-        let help = Args::command()
-            .find_subcommand_mut("sync")
-            .ok_or("sync command is missing")?
-            .render_help()
-            .to_string();
-        assert!(
-            help.contains("replace edited files, and files fetchloom did not place"),
-            "{help}"
-        );
-        Ok(())
-    }
-
-    #[test]
     fn cache_verify_and_auth_each_have_one_name() {
         for line in [
             &["fetchloom", "cache", "check"][..],
@@ -1160,49 +1146,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn upgrade_help_keeps_the_versions_data_toml_names() -> Result<(), &'static str> {
-        let help = Args::command()
-            .find_subcommand_mut("lock")
-            .ok_or("lock command is missing")?
-            .render_help()
-            .to_string();
-        assert!(
-            help.contains("check sources again for newer data, keeping any version data.toml"),
-            "{help}"
-        );
-        Ok(())
-    }
-
-    /// cache help says what verify means for a changed file, without the note it leaves inside
-    /// the cache to get there.
-    #[test]
-    fn cache_help_says_a_changed_file_is_downloaded_again() {
-        let help = every_help();
-        let verify = help
-            .iter()
-            .find(|(name, _)| name == "cache verify")
-            .unwrap();
-        assert!(
-            verify
-                .1
-                .contains("check cached files, so a changed one is downloaded again"),
-            "{}",
-            verify.1
-        );
-        assert!(!verify.1.contains("deletes cached files"));
-        let cache = help.iter().find(|(name, _)| name == "cache").unwrap();
-        // help wraps to the terminal's width, so a phrase may cross a line
-        let flat = cache.1.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            flat.contains("`cache verify` notes changed ones, which are downloaded again"),
-            "{flat}"
-        );
-        for (name, text) in [verify, cache] {
-            assert!(!text.contains("mark"), "{name}: {text}");
-        }
-    }
-
     /// the words a shell makes of `line`, where double quotes keep a pattern such as "*.csv"
     /// whole.
     fn words(line: &str) -> Vec<String> {
@@ -1221,6 +1164,33 @@ mod tests {
         }
         words.extend(word);
         words
+    }
+
+    /// `fetchloom --help`.
+    fn top_help() -> String {
+        match Args::command().try_get_matches_from(["fetchloom", "--help"]) {
+            Ok(_) => String::new(),
+            Err(err) => err.render().to_string(),
+        }
+    }
+
+    /// help is lowercase, as all of fetchloom's prose is: capitals belong only to acronyms such
+    /// as JSON and SHA-256, setting names such as `FETCHLOOM_CACHE` and option letters such as
+    /// `-C`. an example keeps what it runs as it is spelled, as `iris/Iris.csv` or `Out-String`.
+    #[test]
+    fn help_screens_are_lowercase_but_for_acronyms_and_option_letters() {
+        let mut screens = every_help();
+        screens.push(("fetchloom".to_owned(), top_help()));
+        for (name, help) in &screens {
+            let prose = help.lines().filter(|line| {
+                !(line.starts_with(' ') && line.trim_start().starts_with("fetchloom "))
+            });
+            for word in prose.flat_map(str::split_whitespace) {
+                let mixed =
+                    word.chars().any(char::is_uppercase) && word.chars().any(char::is_lowercase);
+                assert!(!mixed, "{name} says {word}\n{help}");
+            }
+        }
     }
 
     /// the help of every command and subcommand, as `fetchloom <command> --help` prints it.
@@ -1287,11 +1257,7 @@ mod tests {
     #[test]
     fn help_screens_name_things_plainly() {
         let mut screens = every_help();
-        let top = match Args::command().try_get_matches_from(["fetchloom", "--help"]) {
-            Ok(_) => String::new(),
-            Err(err) => err.render().to_string(),
-        };
-        screens.push(("fetchloom".to_owned(), top));
+        screens.push(("fetchloom".to_owned(), top_help()));
         for (name, help) in &screens {
             let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
             if flat.contains(" pin") {
@@ -1317,18 +1283,18 @@ mod tests {
                 "locked paths",
                 "partial files",
                 "one a line",
+                "mark",
             ] {
                 assert!(!flat.contains(word), "{name} says {word}\n{help}");
             }
         }
-        let top = &screens.last().unwrap().1;
-        let flat = top.split_whitespace().collect::<Vec<_>>().join(" ");
-        for option in [
-            "--json print one JSON document on stdout, not the usual output",
-            "-y, --yes answer yes to questions, but never pick a dataset for you",
-        ] {
-            assert!(flat.contains(option), "{option}\n{top}");
-        }
+        // verify keeps a changed file to download again; only `cache gc` deletes cached files
+        let verify = &screens
+            .iter()
+            .find(|(name, _)| name == "cache verify")
+            .unwrap()
+            .1;
+        assert!(!verify.contains("deletes cached files"), "{verify}");
     }
 
     #[test]

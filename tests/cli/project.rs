@@ -3,10 +3,11 @@
 
 use std::fs;
 
-use crate::export::sha256;
+use crate::support::{
+    Result, Sandbox, Server, delete, edit, file, json, reply, sha256_hex, text, zip_of,
+};
 #[cfg(unix)]
-use crate::support::wait_until;
-use crate::support::{Result, Sandbox, Server, delete, edit, file, json, reply, text};
+use crate::support::{Running, wait_until};
 
 pub(crate) const IRIS: &[u8] = b"sepal_length,species\n5.1,setosa\n";
 pub(crate) const PATH: &str = "/files/iris.csv";
@@ -48,7 +49,7 @@ fn list_shows_each_dataset_with_its_source_and_size() -> Result {
     assert_eq!(dataset["folder"], "data/iris");
     assert_eq!(dataset["locked_files"][0]["path"], "iris.csv");
     assert_eq!(dataset["locked_files"][0]["size"], IRIS.len());
-    assert_eq!(dataset["locked_files"][0]["sha256"], sha256(IRIS));
+    assert_eq!(dataset["locked_files"][0]["sha256"], sha256_hex(IRIS));
     assert_eq!(dataset["locked_files"][0]["url"], server.url.as_str());
     assert!(dataset.get("title").is_some(), "{dataset}");
     assert_eq!(
@@ -1018,7 +1019,7 @@ fn a_renamed_dataset_keeps_its_pin_without_asking_the_source() -> Result {
     };
     let pinned = |name: &str| -> Result<bool> {
         let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
-        Ok(lock.contains(&format!("name = \"{name}\"")) && lock.contains(&sha256(IRIS)))
+        Ok(lock.contains(&format!("name = \"{name}\"")) && lock.contains(&sha256_hex(IRIS)))
     };
 
     rename("iris", "flowers")?;
@@ -1715,7 +1716,10 @@ fn many_differences(sandbox: &Sandbox) -> Result {
     );
     for (path, sha256) in (0..25)
         .map(|index| (format!("a/file{index:02}.csv"), "0".repeat(64)))
-        .chain(std::iter::once(("b/kept.csv".to_owned(), sha256(b"kept"))))
+        .chain(std::iter::once((
+            "b/kept.csv".to_owned(),
+            sha256_hex(b"kept"),
+        )))
         .chain(std::iter::once(("c/only.csv".to_owned(), "1".repeat(64))))
     {
         writeln!(
@@ -1886,7 +1890,7 @@ fn manifest_citations_do_not_echo_reference_secrets() -> Result {
 fn equal_untracked_read_only_files_get_the_requested_writable_copy() -> Result {
     let sandbox = Sandbox::new()?;
     if !sandbox.links()?.hardlink {
-        return Ok(());
+        return crate::support::skipped("hardlinks", "this disk makes no hardlinks");
     }
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
     sandbox.allow(&server.url);
@@ -2305,48 +2309,6 @@ fn lock_dry_run_tells_what_would_change_and_writes_nothing() -> Result {
     Ok(())
 }
 
-/// a command running in the background, with its stderr read as it comes.
-pub(crate) struct Background {
-    pub(crate) child: std::process::Child,
-    stderr: std::thread::JoinHandle<String>,
-}
-
-impl Background {
-    pub(crate) fn start(mut command: std::process::Command) -> Result<Background> {
-        let mut child = command
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()?;
-        let mut stream = child.stderr.take().ok_or("no stderr")?;
-        let stderr = std::thread::spawn(move || {
-            let mut told = String::new();
-            let _ = std::io::Read::read_to_string(&mut stream, &mut told);
-            told
-        });
-        Ok(Background { child, stderr })
-    }
-
-    /// sends SIGINT, as ctrl-c at a terminal does.
-    #[cfg(unix)]
-    pub(crate) fn interrupt(&self) -> Result {
-        let sent = std::process::Command::new("kill")
-            .args(["-INT", &self.child.id().to_string()])
-            .status()?;
-        if sent.success() {
-            Ok(())
-        } else {
-            Err("kill -INT failed".into())
-        }
-    }
-
-    pub(crate) fn finish(mut self) -> Result<(Option<i32>, String)> {
-        let status = self.child.wait()?;
-        let stderr = self.stderr.join().map_err(|_| "reading stderr failed")?;
-        Ok((status.code(), stderr))
-    }
-}
-
 /// the sizes of the partial downloads in `cache`.
 #[cfg(unix)]
 pub(crate) fn partial_bytes(cache: &std::path::Path) -> u64 {
@@ -2398,14 +2360,15 @@ fn a_stopped_sync_says_so_in_a_plain_line() -> Result {
         sandbox.work().join("data.toml"),
         format!("[datasets.cows]\nref = \"{}\"\n", slow.url),
     )?;
-    let running = Background::start(sandbox.command(&["sync"]))?;
+    let running = Running::start(&mut sandbox.command(&["sync"]))?;
     wait_until(
         "bytes to arrive",
         || Ok(partial_bytes(&sandbox.cache()) > 0),
     )?;
     running.interrupt()?;
-    let (code, stderr) = running.finish()?;
-    assert_eq!(code, Some(130), "{stderr}");
+    let output = running.finish()?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(130), "{stderr}");
     let kept = told_a_stop(
         &stderr,
         "    Stopped while talking to 127.0.0.1, so nothing changed",
@@ -2433,7 +2396,7 @@ fn a_stopped_download_of_several_files_says_what_they_all_keep() -> Result {
             cows.url, pigs.url
         ),
     )?;
-    let running = Background::start(sandbox.command(&["sync"]))?;
+    let running = Running::start(&mut sandbox.command(&["sync"]))?;
     wait_until("bytes of both files to arrive", || {
         let started = crate::support::partial_files(&sandbox.cache())
             .iter()
@@ -2446,8 +2409,9 @@ fn a_stopped_download_of_several_files_says_what_they_all_keep() -> Result {
         Ok(started == 2)
     })?;
     running.interrupt()?;
-    let (code, stderr) = running.finish()?;
-    assert_eq!(code, Some(130), "{stderr}");
+    let output = running.finish()?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(130), "{stderr}");
     let kept = told_a_stop(
         &stderr,
         "    Stopped while talking to 127.0.0.1, so nothing changed",
@@ -2540,11 +2504,12 @@ fn a_sync_stopped_while_it_downloads_pinned_files_says_nothing_changed() -> Resu
     let cache = sandbox.folder("another cache")?;
     let mut sync = sandbox.command(&["sync"]);
     sync.env("FETCHLOOM_CACHE", &cache);
-    let running = Background::start(sync)?;
+    let running = Running::start(&mut sync)?;
     wait_until("bytes to arrive", || Ok(partial_bytes(&cache) > 0))?;
     running.interrupt()?;
-    let (code, stderr) = running.finish()?;
-    assert_eq!(code, Some(130), "{stderr}");
+    let output = running.finish()?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(130), "{stderr}");
     told_a_stop(
         &stderr,
         "    Stopped while talking to 127.0.0.1, so nothing changed",
@@ -2573,9 +2538,9 @@ fn a_cancelled_download_of_a_sync_says_nothing_changed_only_when_so() -> Result 
     let pinned = fs::read_to_string(work.join("data.lock"))?;
     let grown = pinned
         .replace("size = 11,", "size = 2147483648,")
-        .replace(&sha256(b"eleven byte"), &sha256(b"two gibibytes"));
+        .replace(&sha256_hex(b"eleven byte"), &sha256_hex(b"two gibibytes"));
     assert_eq!(grown.matches("2147483648").count(), 1, "{grown}");
-    assert!(grown.contains(&sha256(b"two gibibytes")), "{grown}");
+    assert!(grown.contains(&sha256_hex(b"two gibibytes")), "{grown}");
     fs::write(work.join("data.lock"), &grown)?;
     delete(&work.join("data/huge/huge.bin"))?;
     let sync = sandbox.command(&["sync"]);
@@ -2791,10 +2756,7 @@ fn an_exclude_that_left_out_a_listed_file_is_never_called_one_that_missed() -> R
     use crate::support::Routes;
 
     let sandbox = Sandbox::new()?;
-    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    zip.start_file("train.csv", zip::write::SimpleFileOptions::default())?;
-    std::io::Write::write_all(&mut zip, b"id,y\n1,0\n")?;
-    let zipped = zip.finish()?.into_inner();
+    let zipped = zip_of(&[("train.csv", b"id,y\n1,0\n")])?;
     let objects: [(&str, &[u8]); 3] = [
         ("kag/test.csv", b"id\n3\n"),
         ("kag/train.csv", b"id,y\n9,9\n"),
