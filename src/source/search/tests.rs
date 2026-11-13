@@ -1,5 +1,5 @@
-//! captured with Invoke-WebRequest on 2026-10-31, and from ENA, GEO, dandi and openneuro with curl
-//! on 2026-11-12, keeping only fields read by search.
+//! tests on recorded catalog answers, captured with Invoke-WebRequest on 2026-10-31 and, for ENA,
+//! GEO, dandi and openneuro, with curl on 2026-11-12, keeping only the fields search reads.
 
 use super::*;
 use crate::error::Kind;
@@ -42,6 +42,38 @@ fn recorded() -> Recorded {
         .fixture(&openneuro("iris", 3), "search/openneuro.json")
 }
 
+/// a search without `--source` leaves out ENA and dandi, whose specialist archives answer slowly,
+/// and asks each of them once it is named.
+#[test]
+fn ena_and_dandi_are_searched_only_when_named() {
+    let hosts = |catalogs: &[Catalog]| {
+        let recorded = recorded();
+        block_on(search(&recorded, "iris", catalogs, Some(LIMIT))).unwrap();
+        let mut hosts: Vec<String> = recorded
+            .asked()
+            .iter()
+            .map(|asked| Url::parse(asked).unwrap().host_str().unwrap().to_owned())
+            .collect();
+        hosts.sort();
+        hosts.dedup();
+        hosts
+    };
+    assert_eq!(
+        hosts(&[]),
+        [
+            "api.kaggle.com",
+            "eutils.ncbi.nlm.nih.gov",
+            "huggingface.co",
+            "openneuro.org",
+            "zenodo.org"
+        ]
+    );
+    assert_eq!(
+        hosts(&[Catalog::Ena, Catalog::Dandi]),
+        ["api.dandiarchive.org", "www.ebi.ac.uk"]
+    );
+}
+
 #[test]
 fn words_search_but_links_ids_dois_and_punctuation_do_not() {
     for text in [
@@ -71,7 +103,7 @@ fn words_search_but_links_ids_dois_and_punctuation_do_not() {
 
 #[test]
 fn captured_catalogs_interleave_by_rank_and_keep_canonical_references() {
-    let result = block_on(search(&recorded(), "iris", &[], Some(LIMIT))).unwrap();
+    let result = block_on(search(&recorded(), "iris", &Catalog::ALL, Some(LIMIT))).unwrap();
     let references: Vec<_> = result
         .candidates
         .iter()
@@ -167,7 +199,7 @@ fn private_repositories_are_skipped_and_gated_ones_marked() {
 #[test]
 fn a_failed_source_warns_without_discarding_the_others() {
     let api = recorded().on(KAGGLE, 403, b"denied".to_vec());
-    let result = block_on(search(&api, "iris", &[], Some(LIMIT))).unwrap();
+    let result = block_on(search(&api, "iris", &Catalog::ALL, Some(LIMIT))).unwrap();
     assert_eq!(result.candidates.len(), 14);
     assert_eq!(result.candidates[1].source, "zenodo");
     assert_eq!(result.warnings.len(), 1);
@@ -199,7 +231,7 @@ fn empty_success_is_not_an_all_sources_failure() {
         .on(GEO, 403, Vec::new())
         .on(DANDI, 403, Vec::new())
         .on(&openneuro("iris", 3), 403, Vec::new());
-    let result = block_on(search(&api, "iris", &[], Some(LIMIT))).unwrap();
+    let result = block_on(search(&api, "iris", &Catalog::ALL, Some(LIMIT))).unwrap();
     assert!(result.candidates.is_empty());
     assert_eq!(result.warnings.len(), 6);
 }
@@ -207,7 +239,7 @@ fn empty_success_is_not_an_all_sources_failure() {
 #[test]
 fn invalid_json_warns_instead_of_hiding_successful_catalogs() {
     let api = recorded().on(HF, 200, b"not json".to_vec());
-    let result = block_on(search(&api, "iris", &[], Some(LIMIT))).unwrap();
+    let result = block_on(search(&api, "iris", &Catalog::ALL, Some(LIMIT))).unwrap();
     assert_eq!(result.candidates.len(), 14);
     assert!(result.warnings[0].starts_with("hugging face search failed: "));
 }
@@ -223,7 +255,13 @@ fn query_words_are_encoded_and_lucene_syntax_is_removed() {
         .on("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=gds&term=fashion+mnist+AND+gse%5BETYP%5D&retmax=3&retmode=json&tool=fetchloom", 200, br#"{"esearchresult":{"idlist":[]}}"#.to_vec())
         .on("https://api.dandiarchive.org/api/dandisets/?search=fashion+%28mnist%29%3A*%26&page_size=3&ordering=-stars", 200, br#"{"results":[]}"#.to_vec())
         .on(&openneuro("fashion (mnist):*&", 3), 200, br#"{"data":{"advancedSearch":{"edges":[]}}}"#.to_vec());
-    let result = block_on(search(&api, "fashion (mnist):*&", &[], Some(LIMIT))).unwrap();
+    let result = block_on(search(
+        &api,
+        "fashion (mnist):*&",
+        &Catalog::ALL,
+        Some(LIMIT),
+    ))
+    .unwrap();
     assert!(result.candidates.is_empty());
     assert_eq!(result.warnings, Vec::<String>::new());
     // GEO, having found no series, asks for no summaries
@@ -237,13 +275,12 @@ fn oversized_pages_are_limited_to_three_matches_each() {
     let extra = kaggle[0].clone();
     kaggle.as_array_mut().unwrap().push(extra);
     let api = recorded().on(KAGGLE, 200, serde_json::to_vec(&kaggle).unwrap());
-    let result = block_on(search(&api, "iris", &[], Some(LIMIT))).unwrap();
+    let result = block_on(search(&api, "iris", &Catalog::ALL, Some(LIMIT))).unwrap();
     assert_eq!(result.candidates.len(), 17);
 }
 
-/// kaggle lists a dataset it cannot serve as files, such as one kept in bigquery, with no bytes
-/// and no downloads. both are unknown then, not a size of 0 B: the match stays, as a site's own
-/// listing, while a dataset with bytes keeps a count of 0 downloads as kaggle gives it.
+/// kaggle lists a dataset it cannot serve as files, as one kept in bigquery, with no bytes and no
+/// downloads; the match stays, while a dataset with bytes keeps a count of 0 downloads.
 #[test]
 fn kaggle_zero_bytes_are_an_unknown_size_and_count() {
     let mut kaggle: serde_json::Value =
@@ -263,16 +300,15 @@ fn kaggle_zero_bytes_are_an_unknown_size_and_count() {
     assert_eq!(result.candidates.len(), 3);
 }
 
-/// once one catalog has answered, the others get a grace period and no more, so one slow site
-/// cannot hold up the matches the rest found. no grace starts before the first answer, however
+/// once one catalog answered, the others get a grace period and no more: 3 s in a search of every
+/// site, 10 s for sites named with `--source`. no grace starts before the first answer, however
 /// slow every catalog is.
 #[test]
 fn a_slow_catalog_cannot_hold_up_the_others() {
     use std::time::Duration;
 
     /// answers zenodo's first request after `zenodo`, never when none, and each other catalog's
-    /// first after `others`. the requests after a catalog's first, as GEO's for its summaries,
-    /// get their answers at once.
+    /// first after `others`; later requests, as GEO's for its summaries, are answered at once.
     struct Late {
         recorded: Recorded,
         zenodo: Option<Duration>,
@@ -298,11 +334,21 @@ fn a_slow_catalog_cannot_hold_up_the_others() {
         }
     }
     let minute = Duration::from_secs(60);
-    let soon = GRACE.checked_sub(Duration::from_secs(1)).unwrap();
-    for (zenodo, others, found, took) in [
-        (None, Duration::ZERO, 14, GRACE),
-        (Some(soon), Duration::ZERO, 17, soon),
-        (Some(minute), minute, 17, minute),
+    let (every, named) = (Duration::from_secs(3), Duration::from_secs(10));
+    // zenodo's answer a second before each grace ends
+    let (every_soon, named_soon) = (Duration::from_secs(2), Duration::from_secs(9));
+    for (catalogs, zenodo, others, found, took) in [
+        (&[][..], None, Duration::ZERO, 11, every),
+        (&[][..], Some(every_soon), Duration::ZERO, 14, every_soon),
+        (&Catalog::ALL[..], None, Duration::ZERO, 14, named),
+        (
+            &Catalog::ALL[..],
+            Some(named_soon),
+            Duration::ZERO,
+            17,
+            named_soon,
+        ),
+        (&[][..], Some(minute), minute, 14, minute),
     ] {
         let api = Late {
             recorded: recorded(),
@@ -318,7 +364,7 @@ fn a_slow_catalog_cannot_hold_up_the_others() {
         let (result, elapsed) = runtime.block_on(async {
             let start = tokio::time::Instant::now();
             let searched =
-                tokio::time::timeout(minute * 60, search(&api, "iris", &[], Some(LIMIT)));
+                tokio::time::timeout(minute * 60, search(&api, "iris", catalogs, Some(LIMIT)));
             let result = searched
                 .await
                 .expect("the search waited for zenodo")
@@ -329,13 +375,16 @@ fn a_slow_catalog_cannot_hold_up_the_others() {
         assert_eq!(
             (result.candidates.len(), elapsed),
             (found, took),
-            "{zenodo:?}"
+            "{catalogs:?} {zenodo:?}"
         );
-        if found == 14 {
+        if zenodo.is_none() {
             assert_eq!(
                 result.warnings,
-                ["zenodo did not answer within 10 s of the others; \
-                  `fetchloom search \"iris\" --source zenodo` waits for it"]
+                [format!(
+                    "zenodo did not answer within {} s of the others; \
+                     `fetchloom search \"iris\" --source zenodo` waits for it",
+                    took.as_secs()
+                )]
             );
         } else {
             assert!(result.warnings.is_empty(), "{:?}", result.warnings);
@@ -375,7 +424,7 @@ fn sources_are_asked_concurrently() {
         can_answer: AtomicBool::new(false),
     };
     let result = block_on(async {
-        let mut pending = pin!(search(&api, "iris", &[], Some(LIMIT)));
+        let mut pending = pin!(search(&api, "iris", &Catalog::ALL, Some(LIMIT)));
         assert!(
             pending
                 .as_mut()
@@ -436,7 +485,7 @@ fn invalid_catalog_ids_never_become_candidates() {
         200,
         br#"[{"ref":"not a reference","title":"bad"}]"#.to_vec(),
     );
-    let result = block_on(search(&api, "iris", &[], Some(LIMIT))).unwrap();
+    let result = block_on(search(&api, "iris", &Catalog::ALL, Some(LIMIT))).unwrap();
     assert_eq!(result.candidates.len(), 14);
     assert!(result.warnings[0].contains("invalid dataset id"));
 }
@@ -492,7 +541,7 @@ fn a_limit_asks_each_catalog_for_that_many() {
             "search/dandi.json",
         )
         .fixture(&openneuro("iris", 1), "search/openneuro.json");
-    let result = block_on(search(&api, "iris", &[], Some(1))).unwrap();
+    let result = block_on(search(&api, "iris", &Catalog::ALL, Some(1))).unwrap();
     assert_eq!(result.candidates.len(), 7);
 }
 
@@ -586,9 +635,8 @@ fn matches_named_exactly_as_the_words_come_first_in_catalog_order() {
     );
 }
 
-/// dandi's search lists embargoed dandisets, which fetchloom cannot download, and dandisets with
-/// no assets yet; both are left out. one dandi never published is described by its draft, which
-/// is what fetchloom then reads.
+/// fetchloom cannot download an embargoed dandiset, and one with no assets has nothing to give; one
+/// never published is described by its draft, which fetchloom then reads.
 #[test]
 fn dandi_leaves_out_embargoed_and_empty_dandisets_and_reads_a_draft() {
     let mut dandi: serde_json::Value =
@@ -632,9 +680,8 @@ fn dandi_leaves_out_embargoed_and_empty_dandisets_and_reads_a_draft() {
     );
 }
 
-/// openneuro answers a query sent by GET only with the header that guards it against other
-/// sites, and answers a query it cannot run with errors and no data: that fails the catalog,
-/// while errors beside data, as for a private dataset in place of a match, do not.
+/// openneuro answers a GET query only with the header guarding it against other sites; errors with
+/// no data fail the catalog, while errors beside data, as for a private dataset, do not.
 #[test]
 fn openneuro_is_asked_with_its_header_and_fails_on_errors_alone() {
     let url = openneuro("iris", 3);
@@ -656,16 +703,15 @@ fn openneuro_is_asked_with_its_header_and_fails_on_errors_alone() {
     );
 }
 
-/// a search without a limit shows at most [`MOST`] matches: every catalog's best, then those
-/// named as the words, here zenodo's third, then the rest by rank, with the named ones first. it
-/// counts what it left out, and leaves out nothing when fewer were found.
+/// a search without a limit shows at most [`MOST`] matches, here zenodo's third among those named,
+/// and counts what it left out, which is nothing when fewer were found.
 #[test]
 fn a_search_without_a_limit_keeps_each_catalogs_best_then_names_then_ranks() {
     let mut zenodo: serde_json::Value =
         serde_json::from_slice(&fixture_bytes("search/zenodo.json")).unwrap();
     zenodo["hits"]["hits"][2]["metadata"]["title"] = "Iris".into();
     let api = recorded().on(ZENODO, 200, serde_json::to_vec(&zenodo).unwrap());
-    let result = block_on(search(&api, "iris", &[], None)).unwrap();
+    let result = block_on(search(&api, "iris", &Catalog::ALL, None)).unwrap();
     let references: Vec<_> = result
         .candidates
         .iter()
@@ -694,8 +740,7 @@ fn a_search_without_a_limit_keeps_each_catalogs_best_then_names_then_ranks() {
     assert_eq!((result.candidates.len(), result.left_out), (9, 0));
 }
 
-/// however many matches are named as the words, every catalog's best still shows in a search
-/// without a limit: here eight matches past the first are named, and two of them give way.
+/// here eight matches past the first are named as the words, and two of them give way.
 #[test]
 fn every_catalogs_best_stays_however_many_others_are_named_as_the_words() {
     let named = |fixture: &str, edit: &dyn Fn(&mut serde_json::Value)| {
@@ -741,7 +786,7 @@ fn every_catalogs_best_stays_however_many_others_are_named_as_the_words() {
                 }
             }),
         );
-    let result = block_on(search(&api, "iris", &[], None)).unwrap();
+    let result = block_on(search(&api, "iris", &Catalog::ALL, None)).unwrap();
     let references: Vec<_> = result
         .candidates
         .iter()

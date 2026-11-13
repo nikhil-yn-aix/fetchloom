@@ -23,8 +23,10 @@ every change measured with the current harness, one row each: what it gained whe
 | network | an unchanged bucket object reused by its listed ETag and size | `lock --upgrade` of a prefix: 7 to 2 requests, 12.2 to 2.0 MB | kept | [bucket prefix](#upgrading-a-bucket-prefix-2026-11-12) |
 | network | fast large files split into ranges from a link-rate probe | live hugging face 5.6 to 3.7 s, but lan 1 GiB 1.075 and 1.5 to 1.6 times the cpu | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | network | shorter download queues | xfs s1 1.108 | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
+| network | a split download's later streams written in batches, and its read-back buffer kept between ranges | 96 MiB split from a server holding each connection to 0.8 MB/s: 36.8 s for 0.27 s of cpu, 0.7%, hashing every byte and reading three quarters back | dropped: the network sets a split download's pace | [small leftovers](#small-leftovers-from-the-perf-maps-2026-11-13) |
 | network | lean against default: 2 requests at once, 2 to one host | 100 links from a server that waits 50 ms: time 2.006, peak memory 0.998; `add -i` of 1,000 local links 1.081 and 0.887 glibc, 1.085 and 0.679 musl; 1 GiB `get` 0.977 and 0.862 glibc, 0.997 and 0.991 musl | lean's trade, no change | [levels](#resources-levels-against-default-2026-11-13) |
 | network | max against default: 32 requests at once, 16 to one host | 100 links at 50 ms: time 0.281, peak memory 1.077; `add -i` of 1,000 local links 1.046 and 1.274 glibc, 1.040 and 1.141 musl; 1 GiB `get` 1.005 and 1.069 glibc, 0.999 and 1.074 musl | max's trade, no change | [levels](#resources-levels-against-default-2026-11-13) |
+| search | a 3 s grace for the sites still searching once one has answered a search of every site, 10 s when `--source` names them | 12 pairs of new search words: wall 0.307 [0.306, 0.420], 10.08 to 3.08 s at the median; peak memory 1.002 [0.972, 1.033]; dandi left out in 7 of 12, openneuro in 1, ENA in 11 against 8 | kept, a site later than 3 s left out with its warning | [search grace](#a-shorter-search-grace-2026-11-13) |
 | hashing | a hashing read's buffer sized to the file | importing 100,000 files 0.812; `cache verify` of 100,000 objects 0.784 | kept | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
 | hashing | hashing read buffers started at a page | `cache verify` of 8 GiB on glibc 0.697; flat on musl | kept | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
 | hashing | SHA-256 and a required MD5 on separate workers | 512 MiB 0.776 glibc, 0.767 musl; musl median RSS 106.3 to 120.3 MiB, maximum 168.6 to 154.3 MiB | kept | [paired checksums](#overlapping-required-checksums-2026-11-12) |
@@ -87,6 +89,7 @@ every change measured with the current harness, one row each: what it gained whe
 | lock and names | a merge's data.toml edits made on one reading of each side | merge of 2,000 datasets 18.0 to 0.33 s, of 1,000 4.0 to 0.10 s; 1 and 10 flat | kept | [merge](#a-merge-of-many-datasets-2026-11-12) |
 | lock and names | a drop across datasets written in one edit, its planned files counted once | drop of a file from each of 2,000 datasets 8.8 to 0.07 s; 1 and 10 flat | kept | [drop](#a-drop-across-many-datasets-2026-11-12) |
 | lock and names | `list` builds only the view it shows | `--json list <name>` of 100,000 files 0.815, peak memory 0.746; `list` of them 0.899; 1 and 10 flat | kept | [list](#listing-only-what-is-shown-2026-11-12) |
+| lock and names | a `--json` document encoded into pieces of at most 1 MiB, not one buffer that doubles | `--json export` of 100,000 files: peak memory 178.2 to 122.2 MiB on musl, 0.686 [0.685, 0.687], time 0.967; glibc 0.924, time 0.974; `--json list` 0.905 musl, 0.943 glibc; small documents flat | kept | [json pieces](#a-json-document-in-pieces-2026-11-13) |
 | cache | bounded name discovery and checked-open metadata during verification | 100,000 objects up to 22% faster, but retry at 1,000 objects 1.343 ext4 / 1.323 xfs | dropped, control time | [verification pipeline](#pipelining-cache-verification-2026-11-12) |
 | cache | the cache report's copies pass on parallel workers | 100,000 placed files 0.82 to 0.60 s, same peak memory | kept | [cache report](#the-cache-report-on-100000-placed-files-2026-11-11) |
 | cache | a file's details taken from its open's check, a new object's birth read once, a clone hashed through the file that wrote it | import of 10,000 files of 1 to 8 KiB on xfs: 4 of 41 syscalls a file fewer, cpu 0.982 [0.979, 0.986], time 1.021 [0.980, 1.036]; ext4, reflink placement and links flat | dropped, no win | [syscalls a new object costs](#the-syscalls-a-new-object-costs-2026-11-12) |
@@ -662,11 +665,32 @@ a musl release build of df4d2a5b with the switch, interleaved rounds after a war
 
 the speed is the isolation. a reflink shares blocks until either side writes, so an edit to a placed file, after a chmod or by a program that ignores the read-only bit, leaves the cache and every other project as they were. a hardlink is the cache's object, so the same edit changes the object and every project's link to it at once, and fetchloom can only find it on the next run, put the pinned bytes back and keep the changed copy beside them. ext4, which has no reflinks, already works this way, and xfs would join it. the [placement order](../decisions.md) puts reflinks first for that isolation, so a speed rule cannot trade it away: not adopted, a placement decision to make with these numbers.
 
+## a json document in pieces, 2026-11-13
+
+the scale map found `--json export` of 100,000 files holding far more memory than plain `export`. its document, 34.2 MB here, was encoded into one buffer that doubled as it grew, a copy at each doubling, and the musl build's allocator keeps freed memory for its [purge delay](#a-shorter-purge-delay-for-lean-on-musl-2026-11-12), longer than an export runs: on musl `--json export` peaked at 178.2 MiB against 111.9 for plain `export`, on glibc 105.8 against 87.6. the document now goes into pieces of at most 1 MiB, the first 8 KiB, so nothing is copied or freed as it grows. it is still whole before its first byte goes out, since stdout cannot take back half a document when encoding fails.
+
+| run | libc | pairs | time [95%] | peak memory [95%] |
+|---|---|---:|---|---|
+| `--json export` of 100,000 files | musl | 20 | 0.967 [0.961, 0.969] | 0.686 [0.685, 0.687], 178.2 to 122.2 MiB |
+| | glibc | 20 | 0.974 [0.968, 0.978] | 0.924 [0.922, 0.926], 105.8 to 97.8 MiB |
+| `--json list` of 100,000 files | musl | 15 | 0.988 [0.986, 0.990] | 0.905 [0.905, 0.908] |
+| | glibc | 15 | 0.980 [0.974, 0.992] | 0.943 [0.938, 0.947] |
+| `--json status` of 10,000 datasets | musl | 15 | 0.999 [0.989, 1.005] | 1.000 [1.000, 1.000] |
+| | glibc | 15 | 1.001 [0.994, 1.010] | 1.001 [0.988, 1.004] |
+| `--json status` of a project of 3 files | musl | 30 | 1.004 [0.990, 1.016] | 1.000 [1.000, 1.000] |
+| | glibc | 30 | 1.003 [0.986, 1.016] | 1.004 [0.996, 1.013] |
+| plain `export` of 100,000 files, a control | musl | 15 | 1.004 [0.998, 1.008] | 1.000 [1.000, 1.002] |
+
+one experiment build per libc of df4d2a5b chose the encoding at run time, `FETCHLOOM_EXP_JSON_CHUNKS`; interleaved rounds after a warmup under the measure lock on cores 12-23, the projects on tmpfs. the 56 MiB musl saves is about what the freed copies come to: a buffer doubles only when it is full, so the 34.2 MB document left copies of 32, 16, 8 MiB and less behind, nearly 64 MiB in all. a first version, whose writer looped over the pieces on every write, cost time, 1.064 for the export and 1.084 for the list on musl; writing straight into the current piece, with a new piece only on a cold path, made it faster than the one buffer. the final build printed the same bytes as before and peaked at 122.7 MiB, as the experiment did.
+
+`a_document_in_pieces_keeps_its_bytes_and_no_piece_outgrows_its_first_size` writes 3,000 runs of 1 to 4,000 bytes and one of 3 MiB, then checks the bytes and that no piece grew. a writer that ignored a piece's room failed it with a 16 MiB piece, and one that dropped the last piece failed it and `a_document_from_one_buffer_is_that_buffer`.
+
 ## small leftovers from the perf maps, 2026-11-13
 
 ideas the perf maps left open whose a/b took one build, each kept or dropped by the ledger's rule.
 
 - the data folder walk built each file's path with `format!`, which grows the string about twice a file, some 200,000 growth calls at 100,000 files. making it at its final length, one experiment build switched by `FETCHLOOM_EXP_PRESIZE`, gave `--json status` of 100,000 files on tmpfs 0.986 [0.970, 0.998] and the settled sync 0.991 [0.979, 1.004], 19 and 20 pairs on glibc, peak memory flat. dropped, below the bar.
+- a split download writes each chunk of a stream past the file's start as it arrives and hashes it on the way, where the first stream's chunks gather into 1 MiB writes hashed on a worker, and joining a stream's bytes to the start reads them back through a new 1 MiB buffer. a download splits only once one stream of a file over 64 MiB runs below 1 MB/s for 2 s, so the network sets its pace. a 96 MiB file from a local server holding each connection to 0.8 MB/s, with a musl build of df4d2a5b: on one stream 125.8 s; split, 36.8 s for 0.27 s of cpu, 0.7%, which covers hashing every byte and reading back the three quarters the later streams wrote. a cheaper handoff or buffer cannot reach the bar, so neither was built: dropped.
 
 ## pending archive reader budgets, 2026-11-12
 
@@ -1413,3 +1437,20 @@ one bounded retry prefetched at most 64 names on the caller, kept worker-local r
 functional CLI checks compared all errors, totals, changed marks and bytes for a damaged object, a link, a directory and an unreadable fan: eight comparisons in the first version and four glibc comparisons in the retry. the streaming regression failed against the eager scan. deliberately collecting the full name walk and disabling the one-shot total guard then failed both `verification_reads_before_finishing_the_name_walk` and `discovered_total_waits_for_metadata_and_is_reported_once`. after restoration, 91 upkeep, partial and link tests and all-target clippy passed.
 
 reproduction records stay under `/datadisk/fl-perf/io/impl2/`: immutable `bin/p8-*` builds, both source patches and base identities, `results/p8-ab/` and `p8-v2-ab/`, the corresponding analysis JSON, syscall counts, contract outputs and red/restored logs. `scripts/run_p8.py`, `ab_p8.py` and `analyze_p8.py` select `--experiment v1` or `v2`; the unchanged sweep harness's identity is recorded with each batch.
+
+## a shorter search grace, 2026-11-13
+
+kept. a search of every site, as `add iris` makes, gives the sites still searching 3 s once one has answered, down from 10 s; sites named with `--source` keep 10 s, and one named alone is waited for. ENA's search through EBI is slow on words it has not seen of late: of 16 searches of new words with the 10 s grace, 13 waited the whole 10 s for it after the six other sites had answered.
+
+each site's answer, from the `-vv` answer lines of 24 default searches of new words, in seconds from the start: hugging face 0.08–0.15, kaggle 0.14–0.36, GEO 0.09–0.66, openneuro 0.10–1.00, zenodo 0.83–3.08 (median 1.45), dandi 0.44–4.53 (median 2.17), and ENA in 3 of the 24, at 0.57–0.77. figshare, which fetchloom does not search, answered its own search API in 0.54–0.58 s to curl. with words searched before, `iris` and `brain`, every site answered within 1.8 s in 7 of 8 searches, and ENA alone in 0.55–3.5 s.
+
+the a/b ran one glibc release build per arm, 585a2a7b with the 10 s grace against the change: 13 rounds, the first a warmup, each with two new search words, one per arm in a shuffled order, every run under the measurement lock on cores 12–23. `bench/ab.py` with a 10% threshold:
+
+| metric | ratio | 95% interval | wins |
+|---|---|---|---|
+| wall | 0.307 | [0.306, 0.420] | 11/12 |
+| peak memory | 1.002 | [0.972, 1.033] | 6/12 |
+
+the change took 3.08–3.11 s in every round, and the 10 s grace 2.68–10.10 s, 10.08 s at the median. the cost is coverage: the change left out ENA in 11 rounds, dandi in 7 and openneuro in 1, each with the warning that names `--source`, where the 10 s grace left out ENA in 8. dandi answered in 2–4.5 s in these later runs, against 0.4–1.2 s in the first ones that night.
+
+raw evidence: `fix-a-search-grace/` beside the lab notes, with `runs.jsonl` and the per-site timings. these are live sites from one machine on one night, not a claim about every network.

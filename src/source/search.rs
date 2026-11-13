@@ -63,6 +63,21 @@ impl Catalog {
         Catalog::OpenNeuro,
     ];
 
+    /// the sites a search asks, in turn order: those `named` with `--source`, else all but ENA
+    /// and dandi, specialist archives slow to answer, so a search without `--source` stays quick.
+    pub(crate) fn asked(named: &[Catalog]) -> Vec<Catalog> {
+        Catalog::ALL
+            .into_iter()
+            .filter(|catalog| {
+                if named.is_empty() {
+                    !matches!(catalog, Catalog::Ena | Catalog::Dandi)
+                } else {
+                    named.contains(catalog)
+                }
+            })
+            .collect()
+    }
+
     /// the catalog's name in the story and in `source`.
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -118,14 +133,18 @@ pub(crate) const LIMIT: usize = 3;
 /// terminal 24 rows high.
 pub(crate) const MOST: usize = 12;
 
-/// how long the other catalogs may take once one has answered, so one slow site cannot hold up
-/// the matches the rest found. a healthy zenodo answered in 0.7 to 7 s; a failing one retried
-/// for 76 s.
-const GRACE: Duration = Duration::from_secs(10);
+/// how long the other sites may take once one answered a search of every site, so the search ends
+/// in about 3 s: of 24 new search words, five sites answered within 3.1 s and dandi within 4.6 s,
+/// while ENA missed even 10 s in 13 of 16 searches.
+const GRACE: Duration = Duration::from_secs(3);
 
-/// asks the `catalogs` together for `limit` matches each, keeping rank order while giving each
-/// catalog a turn, then moves matches named exactly as the words to the front, in that same
-/// order. with no `limit`, each gives [`LIMIT`] and [`MOST`] of them are shown.
+/// the grace of sites named with `--source`, asked for by name: a healthy zenodo answered in 0.7
+/// to 7 s, and a failing one retried for 76 s.
+const NAMED_GRACE: Duration = Duration::from_secs(10);
+
+/// asks the sites [`Catalog::asked`] picks for `catalogs` together for `limit` matches each,
+/// taking turns in rank order, with exact names moved to the front; with no `limit`, each gives
+/// [`LIMIT`] and [`MOST`] of them are shown.
 pub(crate) async fn search(
     api: &impl Api,
     words: &str,
@@ -133,10 +152,7 @@ pub(crate) async fn search(
     limit: Option<usize>,
 ) -> Result<Search, Error> {
     let (limit, most) = limit.map_or((LIMIT, Some(MOST)), |limit| (limit, None));
-    let asked: Vec<Catalog> = Catalog::ALL
-        .into_iter()
-        .filter(|catalog| catalogs.is_empty() || catalogs.contains(catalog))
-        .collect();
+    let asked = Catalog::asked(catalogs);
     let mut asking: Vec<Asking<'_>> = asked
         .iter()
         .enumerate()
@@ -146,6 +162,11 @@ pub(crate) async fn search(
         .collect();
     let mut answers: Vec<Option<Result<Vec<Candidate>, Error>>> =
         asked.iter().map(|_| None).collect();
+    let grace = if catalogs.is_empty() {
+        GRACE
+    } else {
+        NAMED_GRACE
+    };
     let mut late = None;
     while !asking.is_empty() {
         tokio::select! {
@@ -159,7 +180,7 @@ pub(crate) async fn search(
                 Poll::Pending
             }) => {
                 answers[place] = Some(answer);
-                late.get_or_insert_with(|| Instant::now() + GRACE);
+                late.get_or_insert_with(|| Instant::now() + grace);
             }
             () = tokio::time::sleep_until(late.unwrap_or_else(Instant::now)), if late.is_some() => {
                 break;
@@ -175,7 +196,7 @@ pub(crate) async fn search(
             None => result.warnings.push(format!(
                 "{source} did not answer within {} s of the others; \
                  `fetchloom search \"{words}\" --source {}` waits for it",
-                GRACE.as_secs(),
+                grace.as_secs(),
                 catalog.name()
             )),
             Some(Ok(candidates)) => lists.push(candidates.into_iter()),
@@ -302,9 +323,8 @@ async fn hugging_face(api: &impl Api, words: &str, limit: usize) -> Result<Vec<C
             ("limit", &most),
             ("sort", "downloads"),
             ("direction", "-1"),
-            // asking for any field returns only those asked for. mainSize is the size of the
-            // files at the main revision, what fetchloom downloads; card data would add the
-            // title some repositories set, but runs to hundreds of KB for popular words
+            // asking for any field returns only those asked; mainSize is what fetchloom downloads,
+            // while card data, with titles some set, runs to hundreds of KB for popular words
             ("expand[]", "downloads"),
             ("expand[]", "mainSize"),
             ("expand[]", "gated"),
@@ -399,9 +419,8 @@ struct Published {
 }
 
 /// the public dataset one typo from `reference`, a hugging face or kaggle dataset its source would
-/// not show, among those its owner publishes there, the most downloaded first on hugging face.
-/// one try at one request, and none for any other reference; a request that fails, or that a
-/// rate limit would hold, finds none.
+/// not show, among its owner's others, the most downloaded first on hugging face. it makes one
+/// request, and a failed or rate-limited one finds none.
 pub(crate) async fn near(api: &impl Api, reference: &Reference) -> Option<Near> {
     let (owner, name, prefix, url) = match reference {
         Reference::HuggingFace(repo) => {
