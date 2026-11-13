@@ -13,6 +13,8 @@ use std::time::{Duration, Instant, SystemTime};
 mod command;
 #[path = "../support/paths.rs"]
 mod paths;
+#[path = "../support/ports.rs"]
+mod ports;
 mod programs;
 mod running;
 mod server;
@@ -23,6 +25,7 @@ mod skips;
 
 pub(crate) use command::Fetchloom;
 pub(crate) use paths::workspace;
+pub(crate) use ports::Refusing;
 pub(crate) use programs::{executable, recipe_step};
 pub(crate) use running::Running;
 
@@ -922,25 +925,6 @@ impl Site {
     }
 }
 
-/// an address on this machine nothing answers at while it lives: its socket holds the port without
-/// listening, so each connection is refused, and no other process can take the port meanwhile, as
-/// one could once a dropped listener freed it.
-pub(crate) struct Refusing {
-    pub(crate) address: std::net::SocketAddr,
-    _held: tokio::net::TcpSocket,
-}
-
-impl Refusing {
-    pub(crate) fn new() -> Result<Refusing> {
-        let held = tokio::net::TcpSocket::new_v4()?;
-        held.bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))?;
-        Ok(Refusing {
-            address: held.local_addr()?,
-            _held: held,
-        })
-    }
-}
-
 /// a forward proxy on this machine. it tunnels `CONNECT` and passes a request in absolute form on
 /// to its server, and keeps the first line of each request, lowercased.
 pub(crate) struct Proxy {
@@ -1290,6 +1274,20 @@ fn dropping_a_server_task_closes_the_listener_its_worker_owns() -> Result {
     );
     Ok(())
 }
+/// a connection to a `Refusing` address is refused at once on every system, not left to time out.
+#[test]
+fn a_refusing_address_refuses_each_connection() -> Result {
+    let refusing = Refusing::new()?;
+    let connected = TcpStream::connect_timeout(&refusing.address, Duration::from_secs(10));
+    assert!(
+        connected
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused),
+        "{connected:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn dropping_a_server_closes_a_connection_waiting_for_a_request() -> Result {
     let server = Server::start("/", vec![file(b"ok", "\"v1\"")])?;
