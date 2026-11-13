@@ -313,15 +313,17 @@ impl Listing {
 
     /// whether a generated name may come from the one file the listing holds. a paper is known by
     /// its title, and its file only by an id, as `1706.03762v7.pdf`; an arXiv month and a
-    /// semantic scholar dataset by their reference, and their files by ids and times.
+    /// semantic scholar dataset by their reference, and their files by ids and times; a bucket's
+    /// folder by its path, since folders often hold objects of one name, as `part_0000.gz`.
     pub(crate) fn names_its_file(&self) -> bool {
-        !matches!(
-            self.resolved,
+        match &self.resolved {
             Reference::Arxiv(_)
-                | Reference::ArxivMonth(_)
-                | Reference::S2Paper(_)
-                | Reference::S2Dataset(_)
-        )
+            | Reference::ArxivMonth(_)
+            | Reference::S2Paper(_)
+            | Reference::S2Dataset(_) => false,
+            Reference::Bucket(prefix) => !prefix.names_a_folder(),
+            _ => true,
+        }
     }
 
     /// the paths select and exclude can match, including entries without downloadable bytes.
@@ -470,6 +472,11 @@ impl Reference {
         }
     }
 
+    /// whether this names a paper, as arXiv's and semantic scholar's do, rather than a dataset.
+    pub(crate) fn is_paper(&self) -> bool {
+        matches!(self, Reference::Arxiv(_) | Reference::S2Paper(_))
+    }
+
     /// whether the links of this dataset's files may pin the object version their bytes were,
     /// as S3's may.
     pub(crate) fn keeps_versions(&self) -> bool {
@@ -610,7 +617,9 @@ impl fmt::Display for Reference {
 pub(crate) struct Found {
     pub(crate) reference: Reference,
     pub(crate) title: String,
-    /// what tells it apart, such as its first author and year, `Vaswani et al. 2017`.
+    /// its first author and year, `Vaswani et al. 2017`, which tells it apart.
+    pub(crate) byline: Option<String>,
+    /// what to know before adding it, as `no open-access pdf` for a paper add would refuse.
     pub(crate) note: Option<String>,
 }
 
@@ -825,7 +834,7 @@ fn link(text: &str) -> Result<Parsed, Error> {
                     net::Shown(&url)
                 ),
             )
-            .help("paste the link of the dataset's own page, as in `fetchloom add https://zenodo.org/records/3608990`, or a name to search for"));
+            .help(other_page_help(source)));
         }
         return Ok(parsed(Reference::Url(raw_link(&url).unwrap_or(url)), None));
     };
@@ -938,6 +947,18 @@ fn lfs_link(url: &Url) -> Option<String> {
             ))
         }
         _ => None,
+    }
+}
+
+/// what to give instead of a link to a page of `source` that names no dataset or paper: a paper
+/// site's own forms, else a dataset's page.
+fn other_page_help(source: &str) -> &'static str {
+    match source {
+        "arXiv" => arxiv::PAGES,
+        "semantic scholar" => s2::PAGES,
+        _ => {
+            "paste the link of the dataset's own page, as in `fetchloom add https://zenodo.org/records/3608990`, or a name to search for"
+        }
     }
 }
 
@@ -1762,6 +1783,31 @@ mod tests {
         assert_eq!(
             titled("zenodo:3608990").naming_title(),
             Some("Multi-Genre Natural Language Inference")
+        );
+    }
+
+    /// a bucket's folder is named by its path even when it holds one object, so folders whose
+    /// objects share a name, as openalex's date folders' `part_0000.gz`, stay apart; a reference
+    /// to one object is named after it.
+    #[test]
+    fn a_bucket_folder_is_named_by_its_path_not_its_one_object() {
+        let holding_one = |text: &str| {
+            let mut listing = single(&Url::parse("https://example.org/part_0000.gz").unwrap());
+            listing.resolved = parse(text).reference;
+            listing
+        };
+        for folder in [
+            "s3://openalex/data/jsonl/works/updated_date=2016-06-24/",
+            "gs://lab-data/",
+            "s3:https://minio.lab.example:9000/scans/2026/",
+        ] {
+            assert!(!holding_one(folder).names_its_file(), "{folder}");
+        }
+        assert!(holding_one("s3://openalex/data/jsonl/works/part_0000.gz").names_its_file());
+        assert_eq!(
+            crate::name::reference_name("s3://openalex/data/jsonl/works/updated_date=2016-06-24/")
+                .as_deref(),
+            Some("updated_date-2016-06-24")
         );
     }
 

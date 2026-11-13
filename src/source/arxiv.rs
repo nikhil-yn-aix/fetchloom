@@ -36,6 +36,9 @@ const PACED_AS: &str = "arxiv.org";
 /// what to write for a reference that is no arXiv id, month or category.
 const FORMS: &str = "arxiv:1706.03762, with @v7 to pin a version, arxiv:2401 for a month's papers or arxiv:cs.LG/2401 for one category's";
 
+/// what to give for a page of arXiv's that is no paper's, as its list of a category's month.
+pub(super) const PAGES: &str = "paste a paper's page or its pdf link, as https://arxiv.org/abs/1706.03762, or write arxiv:2401 for a month's papers or arxiv:cs.LG/2401 for one category's";
+
 /// the name a request to `host` is paced under, when it is one of arXiv's.
 pub(super) fn paced_as(host: &str) -> Option<&'static str> {
     (host == PACED_AS || host.ends_with(".arxiv.org")).then_some(PACED_AS)
@@ -261,6 +264,17 @@ impl Paper {
         }
     }
 
+    /// the paper at the version an id names with one, as a citation writes `1706.03762v7`.
+    pub(super) fn at_version(text: &str) -> Option<Paper> {
+        match Id::versioned(text)? {
+            (id, Some(version)) => Some(Paper {
+                id,
+                version: Some(version),
+            }),
+            (_, None) => None,
+        }
+    }
+
     /// its id, without a version.
     pub(super) fn id(&self) -> &Id {
         &self.id
@@ -299,7 +313,8 @@ pub(crate) async fn search(
     Ok(found
         .into_iter()
         .map(|entry| Found {
-            note: entry.byline(),
+            byline: entry.byline(),
+            note: None,
             reference: Reference::Arxiv(Paper::newest(entry.id)),
             title: entry.title,
         })

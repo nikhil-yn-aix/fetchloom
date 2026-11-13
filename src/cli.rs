@@ -271,8 +271,12 @@ struct RetryLines {
 
 impl RetryLines {
     /// whether a retry to `host` at `now` gets a line: the first does, and then one every
-    /// [`RETRY_LINES`] while the trouble lasts.
+    /// [`RETRY_LINES`] while the trouble lasts. a host that takes one request at a time retries
+    /// one request alone, seconds apart, so each of its retries does.
     fn tell(&self, host: &str, now: Instant) -> bool {
+        if crate::source::most_at_once(&crate::source::paced_as(host)) == Some(1) {
+            return true;
+        }
         let mut told = self
             .told
             .lock()
@@ -1277,10 +1281,7 @@ fn with_key_here(error: Error, var: crate::source::Var<'_>) -> Error {
     let Some(found) = account.find(var).filter(|found| account.sendable(found)) else {
         return error;
     };
-    let named = match &found.origin {
-        crate::auth::Origin::Variable(name) => format!("the key in {name}"),
-        origin => format!("the key saved in {}", origin.shown()),
-    };
+    let named = found.origin.named();
     // a detail that names the key already, as one saying it went with the request, is enough
     let key = if error.details.iter().any(|line| line.starts_with(&named)) {
         "the key".to_owned()
@@ -1843,6 +1844,19 @@ mod tests {
             lines.tell("huggingface.co", at(30)),
             "a long outage is told again"
         );
+    }
+
+    /// a host that takes one request at a time retries one request alone, a few seconds apart,
+    /// so each retry gets its line rather than a long silence.
+    #[test]
+    fn each_retry_to_a_host_taking_one_request_at_a_time_gets_a_line() {
+        let lines = RetryLines::default();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        for host in ["api.semanticscholar.org", "export.arxiv.org"] {
+            assert!(lines.tell(host, at(0)), "{host}");
+            assert!(lines.tell(host, at(5)), "{host}");
+        }
     }
 
     #[test]

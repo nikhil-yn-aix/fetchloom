@@ -79,6 +79,21 @@ fn malformed_ids_and_unknown_links_are_refused() {
     }
     let error = Reference::parse("s2:DOI:abc").unwrap_err();
     assert!(error.help.unwrap().contains("s2:DOI:<doi>"));
+    // a citation's arXiv id holds its version, which semantic scholar does not take
+    let error = Reference::parse("s2:arxiv:1706.03762v7").unwrap_err();
+    assert_eq!(
+        error.help.as_deref(),
+        Some(
+            "semantic scholar knows an arXiv paper by its id without a version, as s2:ARXIV:1706.03762; add that version from arXiv as arxiv:1706.03762@v7"
+        )
+    );
+    let error = Reference::parse("https://www.semanticscholar.org/search?q=attention").unwrap_err();
+    assert_eq!(
+        error.help.as_deref(),
+        Some(
+            "paste a paper's page, as https://www.semanticscholar.org/paper/12b056fd90c1300c44c4a8cff9f01f0c7a75cab4, or write its id, as s2:DOI:10.1371/journal.pcbi.1003285"
+        )
+    );
 }
 
 /// semantic scholar links arXiv's pdf of an arXiv paper, which comes through arXiv's own source:
@@ -244,15 +259,11 @@ fn a_search_offers_papers_by_corpus_id_and_tells_those_without_a_pdf() {
     assert_eq!(found.len(), 5);
     assert_eq!(found[0].reference.to_string(), "s2:CorpusId:13756489");
     assert_eq!(found[0].title, "Attention is All you Need");
-    assert_eq!(found[0].note.as_deref(), Some("Vaswani et al. 2017"));
+    assert_eq!(found[0].byline.as_deref(), Some("Vaswani et al. 2017"));
+    assert_eq!(found[0].note, None);
     let refused: Vec<&str> = found
         .iter()
-        .filter(|found| {
-            found
-                .note
-                .as_deref()
-                .is_some_and(|note| note.ends_with("no open-access pdf"))
-        })
+        .filter(|found| found.note.as_deref() == Some("no open-access pdf"))
         .map(|found| found.title.as_str())
         .collect();
     assert_eq!(

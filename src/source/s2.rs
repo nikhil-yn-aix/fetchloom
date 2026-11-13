@@ -24,6 +24,9 @@ const API: &str = "https://api.semanticscholar.org";
 /// what to write for a reference that is no paper or dataset of semantic scholar's.
 const FORMS: &str = "s2:<paper id>, or an id from another index after its prefix: s2:DOI:<doi>, s2:ARXIV:<id>, s2:CorpusId:<number>, s2:PMID:<number>, s2:PMCID:<number>, s2:MAG:<number> or s2:ACL:<id>; or a dataset, as s2:papers, with @<release> to pin one, as s2:papers@2026-11-10";
 
+/// what to give for a page of semantic scholar's that is no paper's, as its search page.
+pub(super) const PAGES: &str = "paste a paper's page, as https://www.semanticscholar.org/paper/12b056fd90c1300c44c4a8cff9f01f0c7a75cab4, or write its id, as s2:DOI:10.1371/journal.pcbi.1003285";
+
 /// how far apart requests paced as `name` start: semantic scholar's API takes one a second from a
 /// key, its documented rate, and fetchloom asks three seconds apart without one, since every
 /// program without a key shares one pool.
@@ -66,11 +69,26 @@ pub(super) fn parse(text: &str) -> Result<Reference, Error> {
         return Ok(Reference::S2Paper(paper));
     }
     if text.contains(':') {
-        return Err(bad());
+        return Err(match arxiv_version(text) {
+            Some(paper) => bad().help(format!(
+                "semantic scholar knows an arXiv paper by its id without a version, as s2:ARXIV:{}; add that version from arXiv as {paper}",
+                paper.id()
+            )),
+            None => bad(),
+        });
     }
     Dataset::parse(text)
         .map(Reference::S2Dataset)
         .ok_or_else(bad)
+}
+
+/// the arXiv paper at a version an `ARXIV:` id names with one, as `ARXIV:1706.03762v7`.
+fn arxiv_version(text: &str) -> Option<super::arxiv::Paper> {
+    let (prefix, rest) = text.split_once(':')?;
+    if !prefix.trim().eq_ignore_ascii_case("ARXIV") {
+        return None;
+    }
+    super::arxiv::Paper::at_version(rest.trim())
 }
 
 /// a pasted link to a paper's page on semanticscholar.org, or to a paper or a release's dataset
@@ -158,21 +176,15 @@ fn answer<T: serde::de::DeserializeOwned>(about: &str, response: &Response) -> R
 /// semantic scholar refused the key from `origin` as old or wrong. no sign-in is offered, since a
 /// variable would win over the key it saves: the help says how to check or replace the key.
 fn refused_key(about: &str, origin: &Origin) -> Error {
-    let (key, help) = match origin {
-        Origin::Variable(name) => (
-            format!("the key in {name}"),
-            format!(
-                "the key may be old or wrong: set {name} to a current key from {S2_KEYS}, or unset {name} to use the key `fetchloom auth login s2` saves"
-            ),
+    let help = match origin {
+        Origin::Variable(name) => format!(
+            "the key may be old or wrong: set {name} to a current key from {S2_KEYS}, or unset {name} to use the key `fetchloom auth login s2` saves"
         ),
-        origin => (
-            format!("the key saved in {}", origin.shown()),
-            "the key may be old or wrong: `fetchloom auth` shows where it comes from".to_owned(),
-        ),
+        _ => "the key may be old or wrong: `fetchloom auth` shows where it comes from".to_owned(),
     };
     Error::new(
         Kind::AuthRequired,
-        format!("{S2_HOST} refused {key} for {about}"),
+        format!("{S2_HOST} refused {} for {about}", origin.named()),
     )
     .help(help)
 }

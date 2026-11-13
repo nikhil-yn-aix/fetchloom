@@ -30,7 +30,7 @@ fetchloom asks hugging face, kaggle, zenodo, GEO and openneuro at once, or only 
 
 without `--limit`, at most 12 matches show, so the list and the picker fit a terminal 24 rows high: each site's best, then matches named as the search words, then each site's next by rank, as interleaved. a hint says when some were left out, and `--limit` shows every match it asks for. JSON keeps the same 12.
 
-each site finds its own kind of dataset. ENA's matches are studies, found through EBI's search, and adding one adds every run in it. each ENA study is offered by the files `add` would take from it, as ENA's report of its first 100 runs tells: `ena:<id>` when one has FASTQ files, `ena:submitted/<id>` when they have only the files their submitter sent, and nothing when they have neither, as a study of sequences or analyses alone, or one whose runs have no files yet or are all under controlled access. the reports are asked for together as ENA answers, one try each, within the grace the sites get, which for ENA named alone starts with its own answer: a study whose report has not come back by then is offered as `ena:<id>`, for `add` to try. GEO's are series, found through NCBI's E-utilities, which take a second request for their titles. dandi leaves out embargoed dandisets and ones with no assets yet, and describes one never published by its draft. openneuro leaves out the private datasets it finds and ones with no snapshot yet. arXiv's are papers, found through arXiv's API by their titles first, then by every field when fewer than the limit hold the words in their title, each with its first author and the year as its note; arXiv states no size, and its requests go 3 s apart, as its [terms](../sources/arxiv.md#arxivs-terms) ask.
+each site finds its own kind of dataset. ENA's matches are studies, found through EBI's search, and adding one adds every run in it. each ENA study is offered by the files `add` would take from it, as ENA's report of its first 100 runs tells: `ena:<id>` when one has FASTQ files, `ena:submitted/<id>` when they have only the files their submitter sent, and nothing when they have neither, as a study of sequences or analyses alone, or one whose runs have no files yet or are all under controlled access. the reports are asked for together as ENA answers, one try each, within the grace the sites get, which for ENA named alone starts with its own answer: a study whose report has not come back by then is offered as `ena:<id>`, for `add` to try. GEO's are series, found through NCBI's E-utilities, which take a second request for their titles. dandi leaves out embargoed dandisets and ones with no assets yet, and describes one never published by its draft. openneuro leaves out the private datasets it finds and ones with no snapshot yet. arXiv's are papers, found through arXiv's API by their titles first, then by every field when fewer than the limit hold the words in their title, each with its first author and the year as its note; arXiv states no size, and its requests go 3 s apart, as its [terms](../sources/arxiv.md#arxivs-terms) ask. semantic scholar's are papers too, found by its relevance search. the `Found` line counts papers apart from datasets, as `Found 3 papers` or `Found 1 dataset and 2 papers`, and a search that found nothing says what it looked for, as `found no paper matching "…"`.
 
 at a terminal, each match is one row with its reference, then title, size, download count and access note in columns, and no number, since `add` takes the reference, not a row's place in the list. a hugging face row has no title, since its title is the repository id the reference already shows. from a real run at a 100-column terminal, shortened:
 
@@ -43,6 +43,18 @@ at a terminal, each match is one row with its reference, then title, size, downl
 ```
 
 the reference is never cut. on a narrow terminal the download count gives way first, then the title; the size and the access note move to a line of their own when they do not fit. a fact the site does not give stays blank, as ENA and GEO give no size or download count, and dandi no download count. sizes are as each site lists them: hugging face gives the size of a dataset's files, while kaggle gives the size of its zipped download, so the files `add` reports can be larger. kaggle lists a dataset it does not serve as files, such as one kept in bigquery, with 0 bytes and 0 downloads, which fetchloom shows as unknown.
+
+a paper keeps its title, which is how people know it: its first author and year give way first, and the title goes on a line under the reference when even it has no room beside it. from a real run at a 40-column terminal, shortened:
+
+```text
+      Found 4 papers for
+            "attention is all you need"
+            arxiv:1706.03762
+            Attention Is All You Need
+            arxiv:2104.04692
+            Not All Attention Is All…
+```
+
 
 with `-q`, a redirected stdout, or no interactive terminal, as under CI or with `TERM=dumb`, stdout gets one match per line: its reference, a tab, its title and, when the site gives a size, a tab and the size, so `cut -f1` reads the references. a control character in a title reads as a space, and a bidi control, which could turn the line around on a terminal, as its escape, such as `\u{202e}`. JSON returns `result.candidates`; [JSON output](../reference/json-output.md#search-candidates) defines the fields. figshare, osf, dataverse and the other sources have no keyword search; pass their links or ids to `add` and `get`.
 

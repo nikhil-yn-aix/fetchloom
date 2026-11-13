@@ -334,13 +334,15 @@ fn distance(a: &str, b: &str) -> usize {
 
 /// the file types a generated name leaves out, in lowercase: data, archives, documents, images,
 /// sound, video and models. any other part after a dot stays, as the dots of `1706.03762v7` do.
-const FILE_TYPES: &str = "7z arrow avi avro bam bed bib bin bmp bz2 cif ckpt cram csv dat \
-    data db dcm djvu doc docx dta edf eps epub fa faa fasta fastq feather fits flac fna fq \
-    geojson gff gguf gif gpkg gtf gz h5 h5ad hdf hdf5 htm html ipynb joblib jpeg jpg json \
-    jsonl lz4 lzma m4a mat md mgz mkv mov mp3 mp4 msgpack mzml nc ndjson nii npy npz odp ods \
-    odt ogg onnx orc parquet pdb pdf pickle pkl png ppt pptx ps pt pth rar rda rdata rds \
-    safetensors sam shp sql sqlite svg tar tex tfrecord tfrecords tgz tif tiff tsv txt \
-    txz vcf wav webm webp xls xlsx xml xz yaml yml zip zst";
+const FILE_TYPES: &str = "7z arrow avi avro bam bdf bed bib bin bmp bz2 cel cif ckpt cram csv \
+    czi dat data db dcm djvu doc docx dta edf eps epub fa faa fasta fastq fdt feather fif fits \
+    flac fna fq geojson gff gguf gif gii gpkg grib grib2 gtf gz h5 h5ad hdf hdf5 htm html idat \
+    ipynb joblib jpeg jpg json jsonl jsonld kml kmz las laz loom lz4 lzma m4a mat md mgz mkv mol \
+    mol2 mov mp3 mp4 mrc msgpack mtx mzml nc nc4 ndjson nii npy npz nwb obj obo odp ods odt \
+    ogg onnx orc owl parquet pdb pdf pickle pkl ply png por ppt pptx ps pt pth rar rda rdata rdf \
+    rds root safetensors sam sas7bdat sav sdf shp snirf sql sqlite stl svg svs tab tar tex \
+    tfrecord tfrecords tgz tif tiff tsv ttl txt txz vcf vhdr vmrk wav webm webp xls xlsx xml xpt \
+    xyz xz yaml yml zip zst";
 
 /// `name` without its last part after a dot, when that is a known file type. a name whose only
 /// dot starts it, as `.hidden`, has none.
@@ -352,17 +354,22 @@ fn without_type(name: &str) -> Option<&str> {
     (known && !stem.trim_start_matches('.').is_empty()).then_some(stem)
 }
 
-/// the folder `get` makes for a file: its name without a known file type, and without a `.tar`
-/// before it, so `iris.csv` gets `iris`, `data.tar.gz` gets `data` and `1706.03762v7` keeps its
-/// dots.
+/// the compression types a file may take after its own, as `.gz` after `.csv`.
+const COMPRESSIONS: [&str; 6] = ["bz2", "gz", "lz4", "lzma", "xz", "zst"];
+
+/// the folder `get` makes for a file: its name without a known file type, and without the known
+/// type before a compression type or a `.tar` before any type, so `iris.csv` gets `iris`,
+/// `x.csv.gz` gets `x`, `data.tar.gz` gets `data` and `1706.03762v7` keeps its dots.
 pub(crate) fn folder_for(file: &str) -> String {
     let stem = match without_type(file) {
-        Some(stem) => match stem.len().checked_sub(4) {
-            Some(at) if stem.is_char_boundary(at) && stem[at..].eq_ignore_ascii_case(".tar") => {
-                &stem[..at]
-            }
-            _ => stem,
-        },
+        Some(stem) => {
+            let compressed = COMPRESSIONS
+                .iter()
+                .any(|kind| file[stem.len() + 1..].eq_ignore_ascii_case(kind));
+            without_type(stem)
+                .filter(|inner| compressed || stem[inner.len() + 1..].eq_ignore_ascii_case("tar"))
+                .unwrap_or(stem)
+        }
         None => file,
     };
     let stem = stem.trim_start_matches('.');
@@ -752,12 +759,39 @@ mod tests {
             ("1706.03762v7", "1706.03762v7", "1706-03762v7"),
             ("1706.03762v7.pdf", "1706.03762v7", "1706-03762v7"),
             ("2024.05.csv", "2024.05", "2024-05"),
+            ("sub-RAT123.nwb", "sub-RAT123", "sub-rat123"),
+            ("manifest.ttl", "manifest", "manifest"),
+            ("events.root", "events", "events"),
+            ("survey.sav", "survey", "survey"),
             ("report.final.pdf", "report.final", "report-final"),
             ("python3.11", "python3.11", "python3-11"),
             ("notes.tar", "notes", "notes"),
             ("README", "README", "readme"),
             (".hidden", "hidden", "hidden"),
             (".csv", "csv", "csv"),
+        ] {
+            assert_eq!(folder_for(file), folder, "{file}");
+            assert_eq!(
+                dataset_name(&folder_for(file)).as_deref(),
+                Some(name),
+                "{file}"
+            );
+        }
+    }
+
+    /// a compressed file keeps its own type before the compression's, which goes too, as `.tar`
+    /// before `.gz` does; any other type, as an archive's, takes no second type with it but `.tar`.
+    #[test]
+    fn a_type_before_a_compression_type_goes_too() {
+        for (file, folder, name) in [
+            ("x.csv.gz", "x", "x"),
+            ("sub-01_T1w.nii.gz", "sub-01_T1w", "sub-01_t1w"),
+            ("reads.FASTQ.bz2", "reads", "reads"),
+            ("2024.05.csv.zst", "2024.05", "2024-05"),
+            ("1706.03762v7.pdf.xz", "1706.03762v7", "1706-03762v7"),
+            ("ids.v2.gz", "ids.v2", "ids-v2"),
+            ("x.csv.zip", "x.csv", "x-csv"),
+            ("x.tar.zip", "x", "x"),
         ] {
             assert_eq!(folder_for(file), folder, "{file}");
             assert_eq!(
