@@ -1,12 +1,12 @@
 # roadmap
 
-pending work covers the features planned for 0.1.0, remaining performance costs and publishing tested releases.
+what is left to do, from features deferred past 0.1.0 to publishing the first release. shipped work is described where it lives, not here.
 
 ## features
 
 every feature planned for 0.1.0 has landed. a new one gets a line here, which goes in the same change that documents it in the [user guide](../user/README.md).
 
-deferred until a need shows: a data root on another disk, a link mode for build inputs, finding results across projects, a cache budget, AWS keys from instance and container metadata or a web identity outside a profile, google credentials from a metadata server, FTP, split archives beyond plain byte splits, adopting the hugging face cache, relinking copies to the cache, and letting `cache gc --inputs` free raw input whose source lists its pinned hash, with no mirror.
+deferred until a need shows: a data root on another disk, a link mode for build inputs, a cache budget, AWS keys from instance and container metadata or a web identity outside a profile, google credentials from a metadata server, FTP, split archives beyond plain byte splits, adopting the hugging face cache, relinking copies to the cache, and letting `cache gc --inputs` free raw input whose source lists its pinned hash, with no mirror.
 
 ## speed after 0.1.0
 
@@ -24,5 +24,5 @@ both were measured and left out of 0.1.0 for a reason other than speed.
 ## publishing
 
 1. check that a source install from the default branch builds the release. exercise binaries, installers and wheels with the maintainer and two or three researchers on real projects before publishing 0.1.0 through the [release workflow](engineering/releasing.md).
-2. after the first crates.io release, replace the `CARGO_REGISTRY_TOKEN` secret with crates.io trusted publishing for [publish.yml](https://github.com/nikhil-yn-aix/fetchloom/blob/main/.github/workflows/publish.yml).
+2. after the first crates.io release, replace the `CARGO_REGISTRY_TOKEN` secret with crates.io trusted publishing for `.github/workflows/publish.yml`.
 3. sign the windows binaries, and sign and notarize the macos ones, which needs the owner's apple developer id and a windows code-signing certificate, as [releasing](engineering/releasing.md) says. defender's ransomware rule blocked an unsigned release executable on a managed windows machine, and a macos binary downloaded in a browser carries the quarantine flag.
