@@ -92,10 +92,10 @@ debug builds read these variables so a CLI test can put a local server where a h
 | `FETCHLOOM_TEST_HOLD_PUSH` | holds each copy of a push once its part is in the mirror's `tmp/`, until a stop or the file it names | `concurrent.rs` |
 | `FETCHLOOM_TEST_HOLD_FLUSH` | a download with every byte in writes `<file>.held`, then holds before its flush until the file appears, whatever is asked | `progress.rs` |
 | `FETCHLOOM_TEST_HOLD_FINISH` | a run writes `<file>.held` right after `Stop::finish`, then holds until the file appears | `build.rs`, and `held_at_its_mark` in `support.rs` for `auth.rs`, `cache.rs`, `export.rs`, `get.rs` and `push.rs` |
-| `FETCHLOOM_TEST_BUCKETS` | sends each request to an `amazonaws.com`, `storage.googleapis.com` or `blob.core.windows.net` host to `/<host><path>` on the local server it names | `buckets.rs`, `azure.rs`, `google.rs`, `archives.rs`, `drop.rs`, `layout.rs`, `project.rs`, `repositories.rs` |
-| `FETCHLOOM_TEST_SOURCES` | the same for the repository hosts `test_source` in `src/net/api.rs` lists | `repositories.rs` |
+| `FETCHLOOM_TEST_BUCKETS` | sends each request to an `amazonaws.com`, `storage.googleapis.com` or `blob.core.windows.net` host to `/<host><path>` on the local server it names | `buckets.rs`, `azure.rs`, `google.rs`, `archives.rs`, `drop.rs`, `layout.rs`, `project.rs`, `repositories.rs`, `papers.rs` |
+| `FETCHLOOM_TEST_SOURCES` | the same for the repository hosts `test_source` in `src/net/api.rs` lists | `repositories.rs`, `papers.rs` |
 | `FETCHLOOM_TEST_DRIVE` | the same for google drive's pages, its download host and its api | `google/drive.rs` |
-| `FETCHLOOM_TEST_HF_API`, `FETCHLOOM_TEST_KAGGLE_API`, `FETCHLOOM_TEST_ZENODO_API`, `FETCHLOOM_TEST_ENA_API`, `FETCHLOOM_TEST_GEO_API`, `FETCHLOOM_TEST_DANDI_API`, `FETCHLOOM_TEST_OPENNEURO_API` | sends each API request to that site's host, searches and listings alike, to the local server it names, with the same path and query | `search.rs`, `add.rs` and `mirrors.rs`; hugging face also `auth.rs`, zenodo also `get.rs` and `secrets.rs` |
+| `FETCHLOOM_TEST_HF_API`, `FETCHLOOM_TEST_KAGGLE_API`, `FETCHLOOM_TEST_ZENODO_API`, `FETCHLOOM_TEST_ENA_API`, `FETCHLOOM_TEST_GEO_API`, `FETCHLOOM_TEST_DANDI_API`, `FETCHLOOM_TEST_OPENNEURO_API`, `FETCHLOOM_TEST_ARXIV_API` | sends each API request to that site's host, searches and listings alike, to the local server it names, with the same path and query | `search.rs`, `add.rs` and `mirrors.rs`; hugging face also `auth.rs`, zenodo also `get.rs` and `secrets.rs`, arXiv `papers.rs` |
 | `FETCHLOOM_TEST_GOOGLE_TOKEN` | stands a local server in for google's token endpoint | `google.rs`, `google/drive.rs` |
 | `FETCHLOOM_TEST_AZURE_IDENTITY` | stands a local server in for the instance metadata service a managed identity asks | `azure.rs` |
 | `FETCHLOOM_TEST_FILESYSTEM` | the format every disk reports, by the name `Filesystem::named` reads, such as `vfat` | `project.rs`, `get.rs`, `buckets.rs` |
@@ -179,7 +179,7 @@ uv run --locked --project docs-site python python/build_site.py
 python3 python/check_site.py
 ```
 
-the first build downloads mermaid from npm into `docs-site/.cache`. `uv run --locked --project docs-site zensical serve` previews the pages as you edit them, without what the builder adds after zensical: transcript colors, the wordmark, mermaid and the pages at old addresses. [CI](ci.md#documentation-site) runs the same build and checks.
+the first build downloads mermaid from npm into `docs-site/.cache`. `uv run --locked --project docs-site zensical serve` previews the pages as you edit them, without what the builder adds after zensical: transcript colors, the twill marks and the favicon, mermaid and the pages at old addresses. [CI](ci.md#documentation-site) runs the same build and checks.
 
 ### installed package checks
 

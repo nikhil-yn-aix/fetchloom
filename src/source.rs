@@ -2,6 +2,7 @@
 //! download and how to check it. file bodies are left to the downloader, but kaggle reads a
 //! competition's smallest file to learn whether its rules were accepted.
 
+mod arxiv;
 mod bucket;
 mod dandi;
 mod dataverse;
@@ -22,7 +23,11 @@ mod openneuro;
 mod osf;
 #[cfg(test)]
 pub(crate) mod recorded;
+mod s2;
 pub(crate) mod search;
+
+pub(crate) use s2::Relink;
+mod xml;
 mod zenodo;
 
 use std::collections::HashSet;
@@ -198,6 +203,14 @@ pub(crate) enum Reference {
     Drive(drive::Item),
     Dropbox(dropbox::Link),
     Bucket(bucket::Prefix),
+    /// one arXiv paper, at a version or its newest.
+    Arxiv(arxiv::Paper),
+    /// the arXiv papers of a month, or of one category in a month.
+    ArxivMonth(arxiv::Month),
+    /// one paper semantic scholar knows, at the open-access pdf it links.
+    S2Paper(s2::Paper),
+    /// a dataset of a semantic scholar release, at that release or the newest.
+    S2Dataset(s2::Dataset),
     /// files imported from a machine with `fetchloom add <path>`, which no source lists: data.lock
     /// pins their bytes, never where they were.
     Local,
@@ -293,9 +306,22 @@ impl Listing {
     /// such as `multi_nli`, more than by its card's title, so its name comes from the id.
     pub(crate) fn naming_title(&self) -> Option<&str> {
         match self.resolved {
-            Reference::HuggingFace(_) => None,
+            Reference::HuggingFace(_) | Reference::ArxivMonth(_) | Reference::S2Dataset(_) => None,
             _ => self.title.as_deref(),
         }
+    }
+
+    /// whether a generated name may come from the one file the listing holds. a paper is known by
+    /// its title, and its file only by an id, as `1706.03762v7.pdf`; an arXiv month and a
+    /// semantic scholar dataset by their reference, and their files by ids and times.
+    pub(crate) fn names_its_file(&self) -> bool {
+        !matches!(
+            self.resolved,
+            Reference::Arxiv(_)
+                | Reference::ArxivMonth(_)
+                | Reference::S2Paper(_)
+                | Reference::S2Dataset(_)
+        )
     }
 
     /// the paths select and exclude can match, including entries without downloadable bytes.
@@ -414,6 +440,8 @@ impl Reference {
             "osf" => whole(Reference::Osf(osf::Node::parse(rest)?)),
             "hf" => whole(Reference::HuggingFace(hf::Repo::parse(rest)?)),
             "kaggle" => whole(kaggle::parse(rest)?),
+            "arxiv" => whole(arxiv::parse(rest)?),
+            "s2" => whole(s2::parse(rest)?),
             "drive" => whole(Reference::Drive(drive::Item::parse(rest)?)),
             "s3" => whole(Reference::Bucket(bucket::Prefix::parse(
                 bucket::Store::S3,
@@ -537,6 +565,10 @@ impl Reference {
             Reference::Drive(item) => item.resolve(api).await,
             Reference::Dropbox(link) => Ok(link.listing()),
             Reference::Bucket(prefix) => prefix.resolve(api).await,
+            Reference::Arxiv(paper) => paper.resolve(api).await,
+            Reference::ArxivMonth(month) => month.resolve(api).await,
+            Reference::S2Paper(paper) => paper.resolve(api).await,
+            Reference::S2Dataset(dataset) => dataset.resolve(api).await,
             Reference::Local => Err(local::unlisted()),
         }
     }
@@ -565,9 +597,38 @@ impl fmt::Display for Reference {
             Reference::Drive(item) => write!(f, "{item}"),
             Reference::Dropbox(link) => write!(f, "{link}"),
             Reference::Bucket(prefix) => write!(f, "{prefix}"),
+            Reference::Arxiv(paper) => write!(f, "{paper}"),
+            Reference::ArxivMonth(month) => write!(f, "{month}"),
+            Reference::S2Paper(paper) => write!(f, "{paper}"),
+            Reference::S2Dataset(dataset) => write!(f, "{dataset}"),
             Reference::Local => f.write_str(local::IMPORTED),
         }
     }
+}
+
+/// a paper or a dataset a search found, with what a person tells it by.
+pub(crate) struct Found {
+    pub(crate) reference: Reference,
+    pub(crate) title: String,
+    /// what tells it apart, such as its first author and year, `Vaswani et al. 2017`.
+    pub(crate) note: Option<String>,
+}
+
+/// a paper's first author's last name and its `year`, as `Vaswani et al. 2017`.
+pub(crate) fn byline(authors: &[String], year: Option<&str>) -> Option<String> {
+    let first = authors.first()?;
+    let surname = first.rsplit(' ').next().unwrap_or(first);
+    let who = if authors.len() > 1 {
+        format!("{surname} et al.")
+    } else {
+        surname.to_owned()
+    };
+    let year =
+        year.filter(|year| year.len() == 4 && year.bytes().all(|byte| byte.is_ascii_digit()));
+    Some(match year {
+        Some(year) => format!("{who} {year}"),
+        None => who,
+    })
 }
 
 /// a download request with the source's response handling.
@@ -578,9 +639,20 @@ pub(crate) fn fetch_plan(url: &Url) -> Fetch {
     Fetch {
         from,
         divert,
-        expired: osf::expiry_check(url),
+        expired: osf::expiry_check(url).or_else(|| s2::expiry_check(url)),
         ..Fetch::new(url.clone())
     }
+}
+
+/// a file of a source's dataset whose download link the source gives only for a while, as
+/// semantic scholar's, by the stable link data.lock keeps: the request for a fresh link to it.
+pub(crate) fn relink(url: &Url) -> Option<Relink> {
+    s2::relink(url)
+}
+
+/// whether a signed link a source gave for a while expires before `now`, or too soon after it.
+pub(crate) fn link_expired(link: &Url, now: std::time::SystemTime) -> bool {
+    s2::link_expired(link, now)
 }
 
 /// whether the source behind `url` may send the file wrapped in a zip, `train.csv` as
@@ -589,9 +661,24 @@ pub(crate) fn may_wrap(url: &Url) -> bool {
     kaggle::may_wrap(url)
 }
 
-/// how far apart requests to `host` start, for a host that asks for that, as NCBI's do.
-pub(crate) fn spacing(host: &str) -> Option<std::time::Duration> {
-    geo::spacing(host)
+/// the name requests to `host` are paced and counted under: the host, or for hosts whose source
+/// limits them together, as arXiv's terms do its hosts, the name they share.
+pub(crate) fn paced_as(host: &str) -> String {
+    arxiv::paced_as(host).map_or_else(|| host.to_owned(), str::to_owned)
+}
+
+/// how far apart requests paced as `name` start, for a host that asks for that, as NCBI's,
+/// arXiv's and semantic scholar's do.
+pub(crate) fn spacing(name: &str) -> Option<std::time::Duration> {
+    geo::spacing(name)
+        .or_else(|| arxiv::spacing(name))
+        .or_else(|| s2::spacing(name))
+}
+
+/// how many requests paced as `name` may run at once, for hosts that ask for fewer than the
+/// network allows, as arXiv's and semantic scholar's ask for one.
+pub(crate) fn most_at_once(name: &str) -> Option<usize> {
+    arxiv::most_at_once(name).or_else(|| s2::most_at_once(name))
 }
 
 /// a source's own error for a download it refused, when it says more than the status.
@@ -720,6 +807,8 @@ fn link(text: &str) -> Result<Parsed, Error> {
             })
         })
         .or_else(|| kaggle::from_link(&url).map(|(reference, file)| parsed(reference, file)))
+        .or_else(|| arxiv::from_link(&url).map(|paper| parsed(Reference::Arxiv(paper), None)))
+        .or_else(|| s2::from_link(&url).map(|(reference, file)| parsed(reference, file)))
         .or_else(|| drive::Item::from_link(&url).map(|item| parsed(Reference::Drive(item), None)))
         .or_else(|| {
             dropbox::Link::from_link(&url).map(|link| parsed(Reference::Dropbox(link), None))
@@ -876,6 +965,10 @@ fn known_host(url: &Url) -> Option<&'static str> {
         "drive.google.com" | "docs.google.com" => "google drive",
         "dropbox.com" | "www.dropbox.com" => "dropbox",
         "doi.org" | "www.doi.org" | "dx.doi.org" => "doi",
+        "arxiv.org" | "www.arxiv.org" | "export.arxiv.org" => "arXiv",
+        "www.semanticscholar.org" | "semanticscholar.org" | "api.semanticscholar.org" => {
+            "semantic scholar"
+        }
         _ => return None,
     })
 }

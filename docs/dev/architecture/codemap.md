@@ -50,7 +50,7 @@ unit tests sit beside their module, in `tests.rs`, `*_tests.rs` or another file 
 | `src/cli/get/preview.rs` | `get --dry-run`: what a get would fetch and where it would land, planned from the listings and the cache, writing nothing, not even the cache folder | `run` |  |
 | `src/cli/get/remembered.rs` | what an earlier `get` kept of a link only its source can list, which stands in for the listing offline | `keep`, `listing` |  |
 | `src/cli/search.rs` | `search`, its candidate rows, and the choice among candidates that `add` and `get` offer | `run`, `pick` | `Report`, `find` |
-| `src/cli/cache.rs` | `cache`, `cache gc` and `cache verify`, the projects that use the cache, the weekly size reminder, and `Readers`, the objects of a project only builds read, for `fetchloom cache` and `cache gc --inputs` | `info`, `gc`, `verify` | `Info`, `Collected`, `needed_with`, `Readers` |
+| `src/cli/cache.rs` | `cache`, `cache gc` and `cache verify`, the projects that use the cache, the weekly size reminder, and `Readers`, the objects of a project only builds read, for `fetchloom cache` and `cache gc --inputs` | `info`, `gc`, `verify` | `Info`, `Collected`, `needed_with`, `needed_for_drop`, `Readers` |
 | `src/cli/cache/inputs.rs` | `cache gc --inputs`: raw data only built recipes read, freed where a folder mirror holds a copy | `gc` |  |
 | `src/cli/auth.rs` | `auth`: signed-in accounts, signing in and out, and the offer to sign in after a refused download | `run`, `offer` | `Report` |
 | `src/cli/settings.rs` | `settings`: each value a run would use and where it came from, the `-v` line of what a run spends, and warnings for misnamed or unread variables | `run` | `Report`, `tell_spending`, `warn_misnamed`, `warn_unread` |
@@ -90,7 +90,7 @@ data.toml holds what a person asked for, data.lock what it resolved to, and `.fe
 | `src/project/lock/lists.rs` | the compressed file lists in `data.lock.d`, never a link, for sources past 50,000 files and every recipe result, each typed by its header line | `Listed`, `read` | `Row`, `texts`, `listed`, `compress`, `is_part`, `inline`, `folder` |
 | `src/project/lock/merge.rs` | data.toml and data.lock merged a dataset at a time after a git merge, with the choices a person made | `merge` | `Merged`, `Summary`, `Side`, `Choices`, `decide`, `decide_removals`, `kept`, `reads` |
 | `src/project/lock/merge/markers.rs` | each side, and the base, read back from git's conflict lines without the tables a conflict cuts, beside the sides whole from git | `split` | `Sides`, `first` |
-| `src/project/state.rs` | `.fetchloom/state`, one JSON document with an index of its records: each placed file's size and time (`Look`), the last sync's inputs (`Synced`), and each rebuild of a recipe that differs from its pin (`State.candidates`) | `State`, `Placed` | `nanos`, `render`, `read_within` |
+| `src/project/state.rs` | `.fetchloom/state`, one JSON document with an index of its records: each placed file's size and time (`Look`), the last sync's inputs (`Synced`), and each rebuild of a recipe that differs from its pin (`State.candidates`) | `State`, `Placed` | `nanos`, `render`, `read_within`, `read_whole` |
 | `src/project/git.rs` | git found and run as a bounded reader with no shell: each side of an unfinished merge whole, with the base, from its index or the commits being merged, and the files git tracks | `stages`, `known` | `find`, `Stages`, `committed`, `tracked`, `Known` |
 
 ## recipe and build
@@ -114,10 +114,11 @@ most adapters have a type with `parse` for an id, `from_link` for a pasted link 
 
 | file | owns | start at | other items |
 |---|---|---|---|
-| `src/source.rs` | `Reference`, a source's identity, routed from what a person typed; `Listing`, what it resolves to, of `Remote` files to download; the checks every listing passes, the guard paged listings share, and per-source transfer rules | `Reference::parse`, `Reference::resolve` | `Parsed`, `Access`, `Unavailable`, `Pages`, `fetch_plan`, `may_wrap`, `refused` |
+| `src/source.rs` | `Reference`, a source's identity, routed from what a person typed; `Listing`, what it resolves to, of `Remote` files to download; the checks every listing passes, the guard paged listings share, and per-source transfer rules | `Reference::parse`, `Reference::resolve` | `Parsed`, `Access`, `Unavailable`, `Pages`, `Found`, `byline`, `fetch_plan`, `may_wrap`, `refused`, `paced_as`, `spacing` |
 | `src/source/search.rs` | `search` across public catalogs, its candidates interleaved, and the public dataset of the same owner one typo from a hugging face or kaggle id the source would not show | `search`, `near` | `Candidate`, `Search`, `is_search`, `Near` |
 | `src/source/local.rs` | text that names something on this machine, never searched for or sent; the ref of imported files | `is_path`, `IMPORTED` | `here`, `refused`, `is_imported`, `unlisted`, `changed`, `unpinned`, `no_newer`, `imported_elsewhere` |
 | `src/source/doi.rs` | DOIs, routed by the host doi.org names, never by their prefix | `Doi::locate` |  |
+| `src/source/xml.rs` | a small XML reader for the answers of S3, azure and arXiv, without attributes, that refuses document type declarations | `parse` | `Element`, `unescape` |
 | `src/source/zenodo.rs` | zenodo records, with the MD5 zenodo states for every file | `Record` | `Record::resolve` |
 | `src/source/figshare.rs` | figshare articles, optionally at a version | `Article` | `Article::resolve` |
 | `src/source/dataverse.rs` | datasets on any dataverse install, by host and persistent id | `Dataset` | `Dataset::resolve` |
@@ -137,6 +138,13 @@ most adapters have a type with `parse` for an id, `from_link` for a pasted link 
 | `src/source/kaggle/token.rs` | kaggle's credentials, where the kaggle CLI keeps them | `find` |  |
 | `src/source/ena.rs` | ENA runs by run, experiment, sample or study accession; one kind of file per reference, FASTQ unless it names submitted or SRA files; the count asked before the report, which has no pages; runs under controlled access left out | `Accession` | `Files`, `Accession::resolve` |
 | `src/source/geo.rs` | GEO series, samples and platforms from the folder indexes of NCBI's file server, read to at most 64 folders, with no stated hash or exact size; the spacing NCBI's hosts ask for, which `source::spacing` gives the network | `Accession` | `Accession::resolve`, `spacing` |
+| `src/source/arxiv.rs` | arXiv papers by id, version and pasted link, months and categories' months; the mirror lookup; the pace arXiv's hosts share | `parse`, `Paper` | `Id`, `search`, `paced_as`, `spacing`, `most_at_once` |
+| `src/source/arxiv/paper.rs` | one paper at its newest version or the one named: its title, license and withdrawal, and its pdf from the mirror or export.arxiv.org | `Paper::resolve` |  |
+| `src/source/arxiv/month.rs` | a month from the mirror's folder, and a category's month paged from the API, joined with the mirror, withdrawals left out | `Month` | `Month::resolve` |
+| `src/source/arxiv/feed.rs` | arXiv's answers: the API's atom feed and the OAI-PMH record of a paper | `ask`, `record` | `Entry`, `Page`, `Record`, `search` |
+| `src/source/s2.rs` | semantic scholar papers by any id its API takes; its search; the pace of its API, with a key or without; refusals naming the key or the account | `parse`, `search`, `spacing`, `most_at_once` | `answer`, `busy` |
+| `src/source/s2/dataset.rs` | a release's dataset: its name, description and license from the release, its files from the links the API gives a key, each kept by its name; a stable link's fresh signed link; S3's word that a link expired | `Dataset`, `Relink` | `expired`, `expired_answer` |
+| `src/source/s2/paper.rs` | one paper's open-access pdf, its license and DOI; an arXiv paper through the arXiv source; a paper without a pdf refused with its page | `Paper` | `Paper::resolve`, `license`, `Answer` |
 | `src/source/dandi.rs` | DANDI dandisets at a published version or the draft, with the SHA-256 DANDI states | `Dandiset` |  |
 | `src/source/openneuro.rs` | OpenNeuro snapshots through its GraphQL API, large files from its S3 bucket | `Dataset` |  |
 | `src/source/github.rs` | github release files at a tag or the newest, with the SHA-256 github states; a rate limit worded by whether a key went, and a missing release told from a private repository | `Release` | `Release::resolve`, `limited`, `hidden` |
@@ -153,7 +161,6 @@ most adapters have a type with `parse` for an id, `from_link` for a pasted link 
 | `src/source/bucket/gcs.rs` | google cloud storage's JSON object list | `list` |  |
 | `src/source/bucket/azure.rs` | azure's `List Blobs`, with a SAS only for a container `azure_containers` lists | `list` |  |
 | `src/source/bucket/signing.rs` | which S3 requests go signed, with which keys and region | `Signing` | `Located`, `Signer`, `Keyed` |
-| `src/source/bucket/xml.rs` | a small XML reader for S3 answers that refuses document type declarations | `parse` | `Element`, `unescape` |
 
 ## auth
 
@@ -185,8 +192,9 @@ a key lives where the source's own tools keep it, so one key serves both. `net` 
 | `src/net/download/split.rs` | one large file over several ranged streams, a stream added only while it makes the whole faster | `split` | `Job`, `Board`, `Share`, `Streamed` |
 | `src/net/headers.rs` | the headers downloads read: lengths, ranges, validators and `Content-Disposition` file names | `file_name`, `validators` | `if_range`, `changed`, `range_start`, `range_end` |
 | `src/net/failure.rs` | which failures get another try, and how long to wait | `classify`, `Failure` | `Retry`, `retry_after` |
-| `src/net/pace.rs` | how often a host lets fetchloom ask, from its rate-limit headers or a spacing such as NCBI's, and which waits get a line | `Paces` | `Limit`, `Hold`, `Ticket`, `admit`, `heard`, `told` |
+| `src/net/pace.rs` | how often a host lets fetchloom ask, from its rate-limit headers or a spacing such as NCBI's, longer after it refuses for load, and which waits get a line | `Paces` | `Limit`, `Hold`, `Ticket`, `admit`, `heard`, `answered`, `pause`, `busy`, `told` |
 | `src/net/rate.rs` | the one byte budget every response in a run shares | `Rate` | `read`, `throttle` |
+| `src/net/relink.rs` | links a source gives only for a while: a fresh one by the stable link data.lock keeps, asked again once when it expired | `Net::relinked` |  |
 | `src/net/address.rs` | where a request may go: private addresses only for origins a person typed, named as a mirror or listed in `allowed_origins`; DNS; and proxies with the variables that name them | `Reach`, `Proxies` | `Typed`, `Resolver`, `is_private`, `named` |
 | `src/net/address/reach.rs` | whether the proxy carrying a request can be reached, so a dead proxy is named within seconds | `Proxies::carrier` | `Carrier`, `unreachable`, `watch`, `reached` |
 | `src/net/shown.rs` | which query names hold secrets, and links as messages and logs show them, every query value masked unless its name is known to be harmless | `Shown`, `mask_query` | `secret`, `depends_on_path` |
@@ -256,7 +264,7 @@ most files here add methods to `Cache`. [cache](cache.md) gives the layout and w
 | file | owns | start at | other items |
 |---|---|---|---|
 | `src/plan.rs` | where every pinned file lands: destinations expanded, clashes found before anything is written, names compared as a disk that ignores case does | `Plan`, `Target` | `Patterns`, `folder`, `from_cache`, `inputs`, `foresee`, `expand`, `unpacked_paths`, `check` |
-| `src/place.rs` | the filesystem work that fills destinations: reflink, else hardlink, else copy, and copies made durable | `Placer`, `Method` | `Order`, `Unlinked`, `place_all`, `relink`, `copy_file`, `move_aside`, `move_back`, `batches_copies`, `flush_copies`, `run_all`, `run_hashes` |
+| `src/place.rs` | the filesystem work that fills destinations: reflink, else hardlink, else copy, and copies made durable | `Placer`, `Method` | `Order`, `Unlinked`, `place_all`, `relink`, `copy_file`, `move_aside`, `move_back`, `batches_copies`, `flush_copies`, `run_all`, `run_coarse`, `run_hashes` |
 | `src/place/parents.rs` | on unix, directory handles that keep later path swaps out of placement | `Parents` |  |
 | `src/place/parents_windows.rs` | the windows twin: folder handles that deny deletion while placement uses their paths | `Parents` |  |
 | `src/place/schedule.rs` | a cap on concurrent changes to one folder's entries, apart from the worker ceiling | `Folders` |  |

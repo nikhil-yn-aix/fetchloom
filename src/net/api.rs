@@ -122,10 +122,10 @@ impl Api for Net {
 
     async fn get_once(&self, url: &Url) -> Result<Response, Error> {
         let url = self.asking(url)?;
-        if self.paces.holds(
-            &host(&url).to_ascii_lowercase(),
-            tokio::time::Instant::now().into_std(),
-        ) {
+        if self
+            .paces
+            .holds(&super::paced(&url), tokio::time::Instant::now().into_std())
+        {
             return Err(Error::new(
                 Kind::NetworkStatus,
                 format!("{} asked for a pause", host(&url)),
@@ -478,6 +478,7 @@ fn test_endpoint(url: &Url) -> Option<Url> {
         "eutils.ncbi.nlm.nih.gov" => "FETCHLOOM_TEST_GEO_API",
         "api.dandiarchive.org" => "FETCHLOOM_TEST_DANDI_API",
         "openneuro.org" => "FETCHLOOM_TEST_OPENNEURO_API",
+        "export.arxiv.org" => "FETCHLOOM_TEST_ARXIV_API",
         _ => return None,
     };
     let mut local = local_test_server(variable)?;
@@ -531,6 +532,9 @@ fn test_source(url: &Url) -> Option<Url> {
             | "ftp.ncbi.nlm.nih.gov"
             | "api.dandiarchive.org"
             | "openneuro.org"
+            | "export.arxiv.org"
+            | "oaipmh.arxiv.org"
+            | "api.semanticscholar.org"
     ) {
         return None;
     }

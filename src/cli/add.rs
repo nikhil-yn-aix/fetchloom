@@ -1575,7 +1575,7 @@ fn choose_name(
     rename: &str,
 ) -> Result<String, Error> {
     let single = match (listing.files.as_slice(), &parsed.file) {
-        ([only], _) => Some(
+        ([only], _) if listing.names_its_file() => Some(
             only.path
                 .rsplit('/')
                 .next()

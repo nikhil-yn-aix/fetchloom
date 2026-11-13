@@ -50,10 +50,12 @@ pub(crate) enum Catalog {
     Dandi,
     #[value(name = "openneuro")]
     OpenNeuro,
+    Arxiv,
+    S2,
 }
 
 impl Catalog {
-    pub(crate) const ALL: [Catalog; 7] = [
+    pub(crate) const ALL: [Catalog; 9] = [
         Catalog::Hf,
         Catalog::Kaggle,
         Catalog::Zenodo,
@@ -61,16 +63,22 @@ impl Catalog {
         Catalog::Geo,
         Catalog::Dandi,
         Catalog::OpenNeuro,
+        Catalog::Arxiv,
+        Catalog::S2,
     ];
 
     /// the sites a search asks, in turn order: those `named` with `--source`, else all but ENA
-    /// and dandi, specialist archives slow to answer, so a search without `--source` stays quick.
+    /// and dandi, specialist archives slow to answer, so a search without `--source` stays quick,
+    /// and arXiv and semantic scholar, whose papers are no datasets.
     pub(crate) fn asked(named: &[Catalog]) -> Vec<Catalog> {
         Catalog::ALL
             .into_iter()
             .filter(|catalog| {
                 if named.is_empty() {
-                    !matches!(catalog, Catalog::Ena | Catalog::Dandi)
+                    !matches!(
+                        catalog,
+                        Catalog::Ena | Catalog::Dandi | Catalog::Arxiv | Catalog::S2
+                    )
                 } else {
                     named.contains(catalog)
                 }
@@ -88,6 +96,8 @@ impl Catalog {
             Catalog::Geo => "GEO",
             Catalog::Dandi => "dandi",
             Catalog::OpenNeuro => "openneuro",
+            Catalog::Arxiv => "arXiv",
+            Catalog::S2 => "semantic scholar",
         }
     }
 
@@ -101,6 +111,8 @@ impl Catalog {
             Catalog::Geo => "geo",
             Catalog::Dandi => "dandi",
             Catalog::OpenNeuro => "openneuro",
+            Catalog::Arxiv => "arxiv",
+            Catalog::S2 => "s2",
         }
     }
 
@@ -119,6 +131,8 @@ impl Catalog {
             Catalog::Geo => geo(api, words, limit).await,
             Catalog::Dandi => dandi(api, words, limit).await,
             Catalog::OpenNeuro => openneuro(api, words, limit).await,
+            Catalog::Arxiv => arxiv(api, words, limit).await,
+            Catalog::S2 => s2(api, words, limit).await,
         }
     }
 }
@@ -583,6 +597,40 @@ fn plain_words(words: &str) -> Vec<String> {
         .filter(|c| c.is_alphanumeric() || c.is_whitespace() || matches!(c, '-' | '_'))
         .collect();
     words.split_whitespace().map(str::to_lowercase).collect()
+}
+
+/// arXiv's papers whose titles hold the words, then those that hold them anywhere, as
+/// `super::arxiv::search` asks; arXiv states no size or downloads.
+async fn arxiv(api: &impl Api, words: &str, limit: usize) -> Result<Vec<Candidate>, Error> {
+    Ok(super::arxiv::search(api, &plain_words(words), limit)
+        .await?
+        .into_iter()
+        .map(|found| Candidate {
+            reference: found.reference,
+            title: found.title,
+            source: Catalog::Arxiv.label(),
+            size: None,
+            downloads: None,
+            note: found.note,
+        })
+        .collect())
+}
+
+/// the papers semantic scholar's relevance search finds, as `super::s2::search` asks; it states
+/// no size or downloads.
+async fn s2(api: &impl Api, words: &str, limit: usize) -> Result<Vec<Candidate>, Error> {
+    Ok(super::s2::search(api, &plain_words(words), limit)
+        .await?
+        .into_iter()
+        .map(|found| Candidate {
+            reference: found.reference,
+            title: found.title,
+            source: Catalog::S2.label(),
+            size: None,
+            downloads: None,
+            note: found.note,
+        })
+        .collect())
 }
 
 async fn zenodo(api: &impl Api, words: &str, limit: usize) -> Result<Vec<Candidate>, Error> {
