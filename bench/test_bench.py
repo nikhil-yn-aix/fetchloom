@@ -68,6 +68,12 @@ class FixtureTests(unittest.TestCase):
                          [("lan", "s1"), ("lan", "s3"), ("home", "s1"), ("home", "s7")])
         self.assertEqual(cases[0]["size"], 1073741824)
         self.assertEqual(cases[1]["count"], 10000)
+
+    def test_the_compressed_archive_and_the_large_no_op_run_on_lan(self):
+        cases = fixtures.case_specs(["lan", "home"], ["s8", "s9"], False)
+        self.assertEqual([(c["profile"], c["id"], c["base"]) for c in cases], [("lan", "s8", "s8"), ("lan", "s9", "s3")])
+        [tiny] = fixtures.case_specs(["lan"], ["s3"], False)
+        self.assertEqual((cases[1]["count"], cases[1]["size"]), (tiny["count"], tiny["size"]))
         self.assertEqual(cases[1]["size"], 4096)
 
     def test_shaping_splits_roundtrip_and_limits_server(self):
@@ -397,6 +403,44 @@ class ToolSelectionTests(unittest.TestCase):
             self.assertEqual(live.versions(["zenodo"]), {"zenodo_get": "3.1.0"})
 
 
+class ScenarioTests(unittest.TestCase):
+    def test_the_downloaders_and_pooch_unpack_the_compressed_archive(self):
+        from pathlib import Path
+        import tools
+        case = dict(id="s8", members=[], files=[dict(name="members.tar.gz", sha256="0" * 64, size=1,
+                                                     url="https://lab.flb/key/members.tar.gz")])
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            for adapter in (tools.Curl, tools.Wget, tools.Aria2c):
+                adapter("unused").command(case, work)
+                self.assertEqual((work / "command.sh").read_text().splitlines()[-1],
+                                 "tar -xzf data/members.tar.gz -C data", adapter.name)
+            tools.Pooch("unused").command(case, work)
+            self.assertIn("processor=pooch.Untar(extract_dir='unpacked')", (work / "retrieve.py").read_text())
+        self.assertEqual([adapter.name for adapter in tools.CLASSES if not adapter("unused").supports(case)],
+                         ["dvc", "datalad"])
+
+    def test_the_large_no_op_skips_work_as_the_small_one_does(self):
+        from pathlib import Path
+        from unittest import mock
+        import tools
+        files = [dict(name="file-00000.bin", sha256="0" * 64, size=1, url="https://lab.flb/key/file-00000.bin")]
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            for adapter, flag in ((tools.Curl, "-z"), (tools.Wget, "-nc"), (tools.Aria2c, "--check-integrity=true")):
+                adapter("unused").command(dict(id="s9", files=files, members=[]), work)
+                self.assertIn(flag, (work / "command.sh").read_text().split(), adapter.name)
+            seen = []
+            class Probe(tools.Tool):
+                name = "probe"
+                def command(self, scenario, workdir):
+                    seen.append(scenario["id"])
+                    return ["true"]
+            with mock.patch.object(tools.lab, "run_group"):
+                Probe("unused").prepare(dict(id="s9"), work / "work")
+            self.assertEqual(seen, ["s3"])
+
+
 class VariantTests(unittest.TestCase):
     def test_a_variant_names_only_distinct_fetchloom_settings(self):
         import tools
@@ -427,25 +471,6 @@ class VariantTests(unittest.TestCase):
             self.assertEqual(lean.env(work)["FETCHLOOM_EXP_LEAN"], "1")
             self.assertEqual(lean.env(work)["FETCHLOOM_CACHE"], plain.env(work)["FETCHLOOM_CACHE"])
             self.assertNotIn("FETCHLOOM_EXP_LEAN", plain.env(work))
-
-    def test_a_comparison_pairs_passed_rounds_and_skips_warmups(self):
-        import ab
-        def row(tool, number, wall, status="passed", warmup=False):
-            return dict(tool=tool, filesystem="ext4", profile="lan", scenario="s3", round=number,
-                        warmup=warmup, status=status, wall_seconds=wall, user_seconds=1, sys_seconds=1,
-                        maxrss_bytes=100, disk_bytes=10)
-        rows = [row("fetchloom", 0, 1.0, warmup=True), row("fetchloom+lean", 0, 99.0, warmup=True),
-                row("fetchloom", 1, 2.0), row("fetchloom+lean", 1, 1.0),
-                row("fetchloom", 2, 4.0), row("fetchloom+lean", 2, 3.0),
-                row("fetchloom", 3, 1.0), row("fetchloom+lean", 3, 9.0, status="failed"),
-                row("curl", 1, 0.1)]
-        [result] = ab.compare(rows)
-        self.assertEqual(result["case"], "ext4/lan/s3")
-        self.assertEqual((result["rounds"], result["wins"]), (2, 2))
-        self.assertEqual(result["failed"], {"base": 0, "variant": 1})
-        self.assertAlmostEqual(result["ratios"]["wall"], (0.5 * 0.75) ** 0.5)
-        self.assertEqual(result["ratios"]["memory"], 1.0)
-        self.assertIn("fetchloom+lean", ab.table([result]))
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
 this suite measures time to checked files, cache reuse, no-op work and interrupted downloads. [the design](../docs/dev/performance/benchmark-design.md) defines the cases and fairness rules.
 
-to compare two fetchloom builds on windows, macos or any other filesystem without this lab, use `native.py` ([native comparison](../docs/dev/performance/native.md)). it records wall time and command success, not independent output hashes; the [native checks](../docs/dev/performance/native-checks.md) add correctness and platform probes.
+to compare two fetchloom builds on windows, macos or any other filesystem without this lab, use `native.py` ([native comparison](../docs/dev/performance/native.md)). it records wall time and command success, not independent output hashes; the [native checks](../docs/dev/performance/native-checks.md) add correctness and platform probes. to check a release candidate against the last release on linux, without the lab, use [`recheck.py`](#release-recheck).
 
 ## requirements
 
@@ -63,7 +63,7 @@ full lab and live runs. ext4 runs every scenario on every profile it applies to.
 
 ```sh
 python3 bench/run.py --fetchloom "$benchmark_binary" \
-  --profiles lan,home,far,poor --scenarios s1,s2,s3,s4,s5,s6,s7 \
+  --profiles lan,home,far,poor --scenarios s1,s2,s3,s4,s5,s6,s7,s8,s9 \
   --fs ext4 --seed 1729 --out "$FL_BENCH_ROOT/results/full/lab-ext4"
 python3 bench/run.py --fetchloom "$benchmark_binary" \
   --profiles lan --scenarios s5,s6 \
@@ -74,7 +74,7 @@ python3 bench/live.py --fetchloom "$benchmark_binary" \
 
 there are 5 measured rounds on lan and home and 7 on far and poor, plus one warmup per case. `--rounds N` overrides that count. the runner prints a planning estimate before fixture preparation, assuming a minute per run, which overstates lan cases; the estimate is for planning, not a promised completion time.
 
-smoke tests use 12 files per set, a 2 MiB large file and one measured round. s7 keeps the 256 MiB home file so it is still downloading when SIGINT arrives at 10 s.
+smoke tests use 12 files per set, csv tables of 64 KiB for s8, a 2 MiB large file and one measured round. s7 keeps the 256 MiB home file so it is still downloading when SIGINT arrives at 10 s.
 
 ```sh
 python3 bench/run.py --fetchloom "$benchmark_binary" --quick \
@@ -85,7 +85,7 @@ python3 bench/live.py --fetchloom "$benchmark_binary" --quick \
 
 - every invocation needs a new output directory. a campaign may run in parts, one `--profiles`/`--scenarios` slice per `--out` folder under one results root; each case draws its own seeded order, and the renderer combines the parts as long as no case is measured twice.
 - `--only-tools fetchloom,curl` narrows the lab clients and `--services zenodo,huggingface` the live services. `curl+sync` is curl followed by a flush of what it wrote, to compare with fetchloom's durable writes. a fetchloom-only run needs no other client or python environment; only selected clients get native preparation and version checks.
-- unsupported combinations are left out: s3 to s6 use lan, and s7 uses home.
+- unsupported combinations are left out: s3 to s6, s8 and s9 use lan, and s7 uses home.
 - each measured command has a 20-minute timeout by default. `--timeout` must be finite and positive, and invalid settings are refused before a client starts. interruption and timeout deadlines include process startup, and a timer that fails to start kills and reaps the started group.
 - a failed command, timeout or wrong hash is a failed record, not a short timing.
 
@@ -101,7 +101,7 @@ python3 bench/ab.py "$FL_BENCH_ROOT/results/ab/split" --threshold .03 \
 
 the bootstrap uses 20,000 resamples and seed 1729 by default; `--resamples` and `--seed` change those analysis settings. seeds are separate per case, variant and metric, so adding a variant does not change another interval. a win requires the entire interval below `1 - threshold`, at least 10 positive pairs (`--min-pairs`), and no failed, unmatched or excluded metric pairs. `--threshold .03` means an upper bound strictly below 0.97. increase `--rounds` to the noise-floor recommendation; bootstrap draws do not replace measured rounds. a quick run cannot establish a win. duplicate round identities and mixed workload sizes, quick modes or CPU masks are rejected; unmatched round numbers remain explicit in the results. intervals are per comparison, without a multiple-comparison correction; confirm selected winners independently.
 
-s5 fills that client's cache from s2 before each run. s6 runs the same s2 workflow once before timing. DVC uses one shared cache directory and pooch returns its shared cached paths. datalad's clone, of the prepared dataset or for s5 of the first project, is made before the clock starts, like DVC's project copy. cache population is outside the clock. prepared download inputs, DVC repositories and URL-registered annex datasets are built once, before the runs. fixture manifests record their dimensions, seed and generator digest; preparation markers record fixture inputs, harness/lock digests and the fetchloom executable digest where applicable. a mismatch or incomplete marker rebuilds the owned preparation outside the clock.
+s5 fills that client's cache from s2 before each run. s6 runs the same s2 workflow once before timing, and s9 the s3 workflow. DVC uses one shared cache directory and pooch returns its shared cached paths. datalad's clone, of the prepared dataset or for s5 of the first project, is made before the clock starts, like DVC's project copy. cache population is outside the clock. prepared download inputs, DVC repositories and URL-registered annex datasets are built once, before the runs. fixture manifests record their dimensions, seed and generator digest; preparation markers record fixture inputs, harness/lock digests and the fetchloom executable digest where applicable. a mismatch or incomplete marker rebuilds the owned preparation outside the clock.
 
 live runs check a separately downloaded reference against the public manifest, then compare the clients' file SHA-256s and layouts. metadata is atomically saved and flushed before each measured command, so interrupted campaigns retain their inputs, orders and command wrappers. preparation and checker exceptions become failed rows rather than disappearing from the record. quick inputs are zenodo's iris record, one hugging face iris CSV, kaggle's iris dataset, the two sub-KiB figshare files and the sub-KiB dataverse file. inaccessible services and anonymous kaggle refusals have recorded skip reasons. the hugging face and kaggle commands include the expected SHA-256 check because their download APIs have no such option. live results have no speed ratios.
 
@@ -111,6 +111,19 @@ the full dataverse TSV/TAB representation difference is reported as a content mi
 
 client processes do not inherit service credentials, native client configuration overrides, Git overrides or Python import/cache-location overrides. Git reads neither system nor global configuration; repository-local settings still apply. curl starts with `-q` to disable curlrc, and wget uses `--no-config`. these controls and the remaining flags are recorded. continue to use a clean dedicated environment; proxy settings for public live services remain intentional inputs.
 
+## release recheck
+
+`recheck.py` times what a release must not slow down, a build against the last release on the machine it runs on: a status, a settled sync and a cache check of 100,000 files, `path` of a small dataset beside them, `status --verify` of 512 MiB, placing 40,000 one-file datasets, `add -i` of 1,000 links, a zip of 10,000 files, a 1 GiB `get`, a merge and a drop across 1,000 datasets, and `--version`, `help` and a settled sync of 3 files. it needs linux, python 3.11 or later and GNU time, but not root or the lab.
+
+each arm runs a fresh copy of its binary and makes its own projects and caches from the same generated files, so the old release never reads the new one's formats. a third arm runs the baseline's bytes again: its intervals are the a/a control, how far this machine's own noise reaches. every arm runs once a round, in a seeded shuffled order after a warmup round, and a local server on `127.0.0.1:19400` (`--port`) serves the links, the zip and the 1 GiB file. the fixtures stay under `--root` for the next run; on ext4 they took 7.7 GB and four minutes to make on a 24-core machine. `--scale 0.01` makes a smoke run.
+
+```sh
+taskset -c 0-11 python3 bench/recheck.py --baseline /path/to/fetchloom-of-the-last-release \
+  --candidate target/release/fetchloom --root /path/to/a/folder --cpus 12-23
+```
+
+`--cpus` pins the measured commands; pinning the script elsewhere keeps its preparation and file server off those CPUs. `--cases` and `--rounds` narrow a run, and `--lock` holds a lock file while each case runs, for a machine whose measurers take turns. the summary gives each case's time and peak memory ratio, arm over baseline, with its 95% bootstrap interval from `ab.py`; `runs.jsonl`, `meta.json` with each binary's SHA-256, and the command logs stay in a dated folder under `--root`/results. read the candidate's interval beside the a/a arm's: a shift both show is the machine.
+
 ## measurement island
 
 on linux, set `FL_BENCH_CPUS=0-7` or pass `--cpus 0-7` to `run.py` or `live.py`. the runner validates the list against its available CPUs, pins nginx's master and worker threads to it, and gives every measured command the mask before it can execute. children inherit it. `lab.py setup --cpus 0-7` also starts nginx on that mask. every run records the effective command and nginx masks. an unset or empty setting uses the runner's available CPUs, including when resetting a server left pinned by an earlier run.
@@ -119,7 +132,16 @@ CPU affinity does not isolate shared cache, memory bandwidth, filesystem flushes
 
 `island.py check` is an operator-only measurement. it runs full-size A/A campaigns first with a quiet island, then with a repeated release build on disjoint cores. `--case filesystem/profile/scenario` is repeatable and selects exactly those cases; the default is ext4/lan s2, s3 and s5. use the unchanged executable from the quiet noise campaign. it compares both paired noise distributions with `noise.json` and reports the loaded/quiet-island wall shift. default acceptance requires 20 complete pairs per case, A/A 95% intervals within 0.97 to 1.03, robust log spread no more than twice the old spread (with a 0.01 log-scale floor), and a central loaded/quiet-island shift within 3%. the loaded interval width must stay within twice the larger quiet/historical width (with a 1-percentage-point floor), and the A/A median bias may shift by at most 1 percentage point. the width and bias floors are one third of `--effect`. these are explicit operational checks, not a proof of independence or an 80% power guarantee.
 
-run the check with nothing else on the machine: it creates its own compiler load on the build CPUs. give it a new target directory used by no other process, because the load worker repeatedly cleans fetchloom in that target before rebuilding. load failure aborts the measurement, and the worker group is stopped on exit. source is read without modification. `--noise` names the paired noise file of an earlier quiet A/A campaign on the same machine and lab. as root, after sourcing the Rust toolchain environment:
+run the check with nothing else on the machine: it creates its own compiler load on the build CPUs. give it a new target directory used by no other process, because the load worker repeatedly cleans fetchloom in that target before rebuilding. load failure aborts the measurement, and the worker group is stopped on exit. source is read without modification. `--noise` names the `ab.py --json` output of an earlier quiet A/A campaign on the same machine and lab, with the same cases, measured like this:
+
+```sh
+python3 bench/run.py --fetchloom "$benchmark_binary" --only-tools fetchloom \
+  --profiles lan --scenarios s2,s3,s5 --fs ext4 --rounds 20 \
+  --variant aa:FETCHLOOM_EXP_NONE=1 --cpus 0-7 --out "$FL_BENCH_ROOT/results/noise"
+python3 bench/ab.py "$FL_BENCH_ROOT/results/noise" --json "$FL_BENCH_ROOT/results/noise.json"
+```
+
+then, as root, after sourcing the Rust toolchain environment:
 
 ```sh
 sudo env PATH="$PATH" \

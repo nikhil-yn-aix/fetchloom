@@ -507,7 +507,7 @@ mod tests {
             .and_then(|found| super::super::object::birth(&object, &found))
             .is_none()
         {
-            return;
+            return crate::test_skips::skip("birth-time", "this disk keeps no birth time");
         }
         let sealed = fs::metadata(&object).unwrap().modified().unwrap();
         rewrite(&object, b"evil");
@@ -538,7 +538,7 @@ mod tests {
             .ok()
             .and_then(|found| super::super::object::birth(&object, &found))
         else {
-            return;
+            return crate::test_skips::skip("birth-time", "this disk keeps no birth time");
         };
         rewrite(&object, b"good");
         fs::File::options()
@@ -572,7 +572,7 @@ mod tests {
             .ok()
             .and_then(|found| super::super::object::birth(&object, &found))
         else {
-            return;
+            return crate::test_skips::skip("birth-time", "this disk keeps no birth time");
         };
         let placed = dir.path().join("placed");
         if fs::hard_link(&object, &placed).is_err() {
@@ -638,7 +638,7 @@ mod tests {
     fn unreadable_marks_never_make_an_object_trusted() {
         use std::os::unix::fs::PermissionsExt;
         if rustix::process::geteuid().is_root() {
-            return;
+            return crate::test_skips::skip("unprivileged", "root ignores file permissions");
         }
         for mode in [Some(0o111), Some(0o000), None] {
             let (_dir, cache) = cache();
