@@ -23,15 +23,20 @@ every change measured with the current harness, one row each: what it gained whe
 | network | an unchanged bucket object reused by its listed ETag and size | `lock --upgrade` of a prefix: 7 to 2 requests, 12.2 to 2.0 MB | kept | [bucket prefix](#upgrading-a-bucket-prefix-2026-11-12) |
 | network | fast large files split into ranges from a link-rate probe | live hugging face 5.6 to 3.7 s, but lan 1 GiB 1.075 and 1.5 to 1.6 times the cpu | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | network | shorter download queues | xfs s1 1.108 | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
+| network | lean against default: 2 requests at once, 2 to one host | 100 links from a server that waits 50 ms: time 2.006, peak memory 0.998; `add -i` of 1,000 local links 1.081 and 0.887 glibc, 1.085 and 0.679 musl; 1 GiB `get` 0.977 and 0.862 glibc, 0.997 and 0.991 musl | lean's trade, no change | [levels](#resources-levels-against-default-2026-11-13) |
+| network | max against default: 32 requests at once, 16 to one host | 100 links at 50 ms: time 0.281, peak memory 1.077; `add -i` of 1,000 local links 1.046 and 1.274 glibc, 1.040 and 1.141 musl; 1 GiB `get` 1.005 and 1.069 glibc, 0.999 and 1.074 musl | max's trade, no change | [levels](#resources-levels-against-default-2026-11-13) |
 | hashing | a hashing read's buffer sized to the file | importing 100,000 files 0.812; `cache verify` of 100,000 objects 0.784 | kept | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
 | hashing | hashing read buffers started at a page | `cache verify` of 8 GiB on glibc 0.697; flat on musl | kept | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
 | hashing | SHA-256 and a required MD5 on separate workers | 512 MiB 0.776 glibc, 0.767 musl; musl median RSS 106.3 to 120.3 MiB, maximum 168.6 to 154.3 MiB | kept | [paired checksums](#overlapping-required-checksums-2026-11-12) |
 | hashing | placed-file verification scheduled by bytes as well as file count | 8 × 64 MiB warm 0.163 glibc, 0.151 musl; cold 0.263 and 0.262; median RSS +6.1 and +10.3 MiB, lean unchanged | kept | [verification](#byte-aware-placed-file-verification-2026-11-12) |
+| hashing | lean against default: 2 local workers | `status --verify` of 8 × 64 MiB: time 6.608, peak memory 0.673; `cache verify` of 100,000 objects 1.961 and 0.985, glibc | lean's trade, no change | [levels](#resources-levels-against-default-2026-11-13) |
+| hashing | max against default: default's workers and memory | `status --verify` of 8 × 64 MiB 0.958 and 0.998; `cache verify` of 100,000 objects 1.010 and 1.006, glibc | max's trade, no change | [levels](#resources-levels-against-default-2026-11-13) |
 | flushing | runs of up to 64 files flushed one by one, larger batches with one `syncfs` | a sync of 4 small files on a busy disk 684 to 185 ms; the lab flat | kept | [busy disk](#flushing-a-few-files-on-a-busy-disk-2026-11-09) |
 | flushing | a waiting group of finished downloads named after at most 1 s | a second project on a shared cache 26.4 to 12.9 s | kept | [shared cache](#a-second-run-on-a-shared-cache-2026-11-12) |
 | flushing | one flush per file instead of one `syncfs` a batch | ext4 s3 1.567 | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | flushing | flush groups of finished downloads sized to a quarter of the open-file limit, at most 256 | `add -i` of 1,000 links under a hard limit of 256 open files: exit 50 to 0, at most 117 files open; at the default limit groups of 256 as before, 1.000 glibc, 0.987 musl | kept, for correctness | [low open-file limit](#flush-groups-under-a-low-open-file-limit-2026-11-12) |
 | flushing | the first 64 files of every batch flushed on their own | ext4 s1 1.078, peak memory 1.151 | dropped | [busy disk](#flushing-a-few-files-on-a-busy-disk-2026-11-09) |
+| flushing | a run of up to 64 files flushed with one `syncfs` while the system holds under 16 MiB of unwritten data | always one `syncfs` on an idle slow device: import of 32 files 0.331, zip of 32 0.820, 32 links 0.947; on the busy os disk 0.647, 1.168 and 2.097; the 16 MiB rule never found this machine quiet, 0.977 to 1.047 | dropped: no signal says which filesystem holds the unwritten data | [slow device](#flush-groups-on-a-slow-device-2026-11-13) |
 | archives | budget an explicit thread cap only for pending readers | xfs time 0.689 glibc / 0.703 musl; small musl +2.03 MiB, within the default budget | kept, reported memory cost | [reader budgets](#pending-archive-reader-budgets-2026-11-12) |
 | archives | archive staging spread over 16 folders | ext4 s4 0.798, xfs s4 0.830 | kept | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | archives | no-replace rename for new objects | ext4 s4 1.090 | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
@@ -40,20 +45,26 @@ every change measured with the current harness, one row each: what it gained whe
 | archives | short memory moves in the musl bzip2 decoder | 64 MiB 2.843 s musl, 2.211 s glibc; 31.47% of musl user samples in `memmove` | upstream note, no change | [bzip2](#musl-bzip2-short-memory-moves-2026-11-12) |
 | archives | stream every member above 1 MiB to an existing writer | large gzip 0.717 glibc, 0.774 musl; 1.0625 MiB-member control 1.021 [1.005, 1.044] on glibc | dropped | [archive handoffs](#overlapping-archive-decoding-and-storage-2026-11-12) |
 | archives | stream declared large members with spare writer budget | large gzip 0.754 glibc, 0.759 musl; 4.0625 MiB-member control 0.856 and 0.885; highest musl RSS 88.6 MiB | kept | [archive handoffs](#overlapping-archive-decoding-and-storage-2026-11-12) |
+| archives | lean against default: 2 local workers | sync of a zip of 10,000 files: time 2.095 glibc, 2.031 musl; peak memory 0.934 glibc, 0.870 musl | lean's trade, no change | [levels](#resources-levels-against-default-2026-11-13) |
+| archives | max against default: default's workers and memory | the same zip: time 1.018 glibc, 0.992 musl; peak memory 0.934 glibc, 1.000 musl | max's trade, no change | [levels](#resources-levels-against-default-2026-11-13) |
 | placement | placement workers limited by parent folder, one on exfat | wall flat; cpu 0.79 to 0.81, on exfat 85% lower | kept | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | placement | a hardlink's details taken from its object | xfs s4 0.933 | kept | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | placement | placement work per file cut | 100,000 files 0.840 | kept | [placement](#ab-passes-on-placement-and-startup-2026-11) |
 | placement | each dataset's folder found with one lookup | sync of 40,000 datasets 9.68 to 6.33 s | kept | [list of links](#adding-a-list-of-links-2026-11-12) |
 | placement | an import's list of walked files freed before its files are placed | import of 100,000 files peak memory 0.890 on glibc, 0.908 on musl; wall flat | kept | [import](#an-import-of-100000-files-2026-11-12) |
 | placement | small copies instead of reflinks on xfs | xfs s4 1.245 | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
+| placement | read-only placements on xfs hardlinked before a reflink is tried | musl: sync of a zip of 10,000 files into a new cache 0.776 [0.751, 0.782], placing 10,000 cached files 0.358 [0.333, 0.469]; memory flat | not adopted: the gain is the isolation reflinks give, a placement decision | [xfs hardlinks](#hardlinks-before-reflinks-on-xfs-2026-11-13) |
 | placement | parent folder handles kept between batches | s5 1.268 and 1.297 | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | placement | stop the copy loop after a short completed block | ext4 primitive 0.941; tmpfs noisy; no whole-command win established | dropped, below the bar | [short copies](#short-copy-eof-dispatch-2026-11-12) |
+| placement | lean against default: 2 local workers | settled sync of 100,000 files: time 1.112, peak memory 0.999, glibc; sync of 40,000 one-file datasets 1.115 and 0.998 glibc, 1.144 and 0.901 musl | lean's trade, no change | [levels](#resources-levels-against-default-2026-11-13) |
+| placement | max against default: default's workers and memory | settled sync of 100,000 files 1.000 and 1.000, glibc; sync of 40,000 datasets 0.999 and 1.001 glibc, 1.000 and 0.990 musl | max's trade, no change | [levels](#resources-levels-against-default-2026-11-13) |
 | project state | indexed selected-folder ranges | 40,000 named datasets: ratios 0.1312 glibc and 0.0687 musl; musl stress peak +0.75 MiB | kept | [folder ranges](#searching-selected-folder-ranges-2026-11-12) |
 | project state | the data folder walk looks at the run's stop before each folder | a stop asked before the walk ends it at once; status of 100,000 files on ext4 0.996 glibc, 1.003 musl, peak memory +0.5 and +0.6 MiB | kept, for stopping | [stop during the walk](#a-stop-during-the-data-folder-walk-2026-11-12) |
 | project state | the state indexed by blocks of records, so a command that names datasets reads only theirs | `path` of 1 file beside 100,000 records 0.090 glibc, 0.144 musl; beside 1,000,000 0.013 and 0.021; peak memory 0.04 to 0.40; whole reads flat, a sync that writes the state +0.7% on musl | kept | [state index](#an-indexed-project-state-2026-11-12) |
 | project state | reuse an intact racy hash within one survey | `status --verify` of 32 MiB: musl 0.544, glibc 0.563; controls and memory within noise | kept | [racy hashes](#reusing-racy-hashes-within-a-survey-2026-11-12) |
 | project state | project scan in bounded parallel batches | status at 100,000 files 0.600 to 0.442 s | kept | [lab](#ab-passes-on-the-linux-lab-2026-11) |
 | project state | one pool of scan workers for the whole walk | settled sync of 100,000 files 0.902, but of 10,000 1.052 | dropped | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
+| project state | each scanned file's path made at its final length rather than grown by `format!` | `--json status` of 100,000 files 0.986 [0.970, 0.998], settled sync 0.991 [0.979, 1.004]; peak memory flat | dropped, below the bar | [small leftovers](#small-leftovers-from-the-perf-maps-2026-11-13) |
 | project state | the state's map built in one pass | settled sync of 100,000 files 0.784, but peak memory 1.148 | dropped | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
 | project state | the same map built in merged chunks | 0.85, but on musl peak memory 1.05 to 1.06 | dropped | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
 | project state | project state written as a stream | no measured win | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
@@ -88,6 +99,7 @@ every change measured with the current harness, one row each: what it gained whe
 | process | mimalloc for libc's own allocations on musl | no-op sync 0.833 | kept | [placement](#ab-passes-on-placement-and-startup-2026-11) |
 | process | a mimalloc purge delay of 10 ms for lean on musl | lean with `MIMALLOC_PURGE_DELAY=10` set before start: peak memory 0.703 to 0.922, time 1.013 to 1.068 | not built: nothing sets it for lean alone without unsafe code | [purge delay](#a-shorter-purge-delay-for-lean-on-musl-2026-11-12) |
 | process | `panic = unwind` for a clean thread error | no faster anywhere; binary 14.5% larger | dropped | [lab](#ab-passes-on-the-linux-lab-2026-11) |
+| process | profile-guided optimization, its training rebalanced toward manifests | musl, 10,000 datasets: `lock --check` 0.901 [0.895, 0.910], `list` 0.910, status 0.934; 100,000 files: status 0.937, settled sync 0.954; nothing slower, binary 14.8% smaller; two trainings of one corpus gave binaries 13.7 million bytes apart | dropped: below the bar, and a reproducible release would need a committed profile for each target | [pgo](#profile-guided-optimization-2026-11-13) |
 | process | the runtime's threads joined, at most 25 ms, before exit | fixes a rare windows hang under `-vv`; wall within noise; a stopped run waits up to the bound | kept on windows, for correctness | [end of a run](#the-end-of-a-run-2026-11-12) |
 | process | linux and macos runs end without waiting for the runtime's threads; keys looked for at the first request that needs one, their index read once | settled sync of 3 files 0.929 to 0.981 glibc and musl, back within 1.02 of a8f9dad7; `path` beside 100,000 0.981 to 1.004, still 1.019 to 1.025 of a8f9dad7 on glibc | kept | [tiny commands](#tiny-commands-2026-11-12) |
 
@@ -567,6 +579,94 @@ the perf-io2 branch left a half-built change that asks the file system less whil
 | `add -i` of 1,000 links of 90 to 110 kB on tmpfs | 20 | 0.997 [0.975, 1.022] | 1.009 [0.986, 1.018] | 1.007 [0.990, 1.018] |
 
 one glibc release build of the [scans](#scans-inside-per-file-loops-2026-11-12) change with this one behind a run-time switch, `FETCHLOOM_EXP_CHECKED_IO`, against itself without it; rounds interleaved after a warmup under the measure lock on cores 12-23, on ext4 over nvme and on xfs loop-mounted there. one xfs import round had a load burst and is left out. nothing nears the 10% bar, so the change and its two tests were dropped; the patch stays outside the repository.
+
+## resources levels against default, 2026-11-13
+
+what each [level](../../user/resources.md) trades, on the eight workloads of the perf audit's level pass, four of them on musl too. lean sets 2 requests at once, 2 to one host, a 128 MiB buffer budget and 2 local workers; max sets 32 and 16 requests and keeps default's workers and memory. every arm ran the same binary with only `FETCHLOOM_RESOURCES` changed. a ratio is level over default, the median of paired rounds with its 95% bootstrap interval.
+
+| workload | libc | pairs | default | lean: time, peak memory | max: time, peak memory |
+|---|---|---:|---|---|---|
+| `add -i` of 100 links of 4 KiB from a server that waits 50 ms an answer | glibc | 12 | 2.264 s, 16.3 MiB | 2.006 [2.005, 2.011], 0.998 [0.971, 1.007] | 0.281 [0.279, 0.284], 1.077 [1.055, 1.087] |
+| `add -i` of 1,000 links of 90 to 110 kB from a local server | glibc | 10 | 343.1 ms, 26.5 MiB | 1.081 [1.027, 1.098], 0.887 [0.869, 0.899] | 1.046 [1.005, 1.073], 1.274 [1.239, 1.294] |
+| | musl | 15 | 342.5 ms, 96.4 MiB | 1.085 [1.022, 1.141], 0.679 [0.652, 0.712] | 1.040 [1.017, 1.130], 1.141 [1.099, 1.227] |
+| `get -o` of 1 GiB from a local server | glibc | 10 | 771.3 ms, 67.9 MiB | 0.977 [0.961, 0.994], 0.862 [0.792, 0.935] | 1.005 [0.995, 1.033], 1.069 [0.967, 1.160] |
+| | musl | 10 | 730.2 ms, 94.7 MiB | 0.997 [0.991, 1.001], 0.991 [0.745, 1.154] | 0.999 [0.993, 1.004], 1.074 [0.991, 1.107] |
+| `status --verify` of 8 × 64 MiB | glibc | 19 | 74.3 ms, 17.7 MiB | 6.608 [5.667, 6.960], 0.673 [0.657, 0.678] | 0.958 [0.870, 0.997], 0.998 [0.990, 1.009] |
+| `cache verify` of 100,000 objects | glibc | 15 | 408.3 ms, 32.1 MiB | 1.961 [1.921, 2.014], 0.985 [0.978, 0.992] | 1.010 [0.981, 1.025], 1.006 [0.988, 1.012] |
+| sync of a zip of 10,000 files | glibc | 12 | 299.3 ms, 39.6 MiB | 2.095 [2.043, 2.145], 0.934 [0.824, 1.137] | 1.018 [0.993, 1.030], 0.934 [0.847, 1.080] |
+| | musl | 15 | 314.0 ms, 128.5 MiB | 2.031 [1.970, 2.051], 0.870 [0.784, 0.894] | 0.992 [0.958, 0.996], 1.000 [0.986, 1.016] |
+| settled sync of 100,000 files | glibc | 8 | 409.8 ms, 79.7 MiB | 1.112 [1.078, 1.167], 0.999 [0.994, 1.004] | 1.000 [0.978, 1.007], 1.000 [0.995, 1.004] |
+| sync of 40,000 one-file datasets into an empty folder | glibc | 10 | 1.208 s, 145.0 MiB | 1.115 [1.102, 1.137], 0.998 [0.997, 1.001] | 0.999 [0.988, 1.007], 1.001 [0.998, 1.002] |
+| | musl | 14 | 1.000 s, 203.6 MiB | 1.144 [1.131, 1.147], 0.901 [0.898, 0.909] | 1.000 [0.987, 1.024], 0.990 [0.981, 1.000] |
+
+so lean pays 1.08 to 1.15 times on most local work and about 2 to 6.6 times where the work spreads over workers: a zip, `cache verify`, the large files' verification and the far server. it saves memory where buffers or workers hold it: big files hashed on fewer workers, 1,000 downloads (0.887 glibc, 0.679 musl), and on musl the zip and the many datasets. max is its target's 0.281 for 7.7% more memory; with 1,000 links from a local server it is 4 to 5% slower for 14 to 27% more, and on local work it changes nothing, since it sets only requests. its 0.958 on the 74 ms `status --verify` has no setting behind it.
+
+glibc and musl release builds of bec45367, interleaved rounds after a warmup under the measure lock on cores 12-23. projects and caches on tmpfs, so flushes cost nothing; links from a local server on tmpfs, the zip and the 1 GiB file from the nvme disk's page cache. the copied 100,000-file and large projects were synced once by this build before the runs, since a state from before the [indexed format](#an-indexed-project-state-2026-11-12) reads as empty, and every file would be hashed. rounds with more than 12 other cores busy are left out; the settled sync and `cache verify` lost most rounds to load, and all 40 of each give the same answer: lean 1.095 [1.062, 1.122] and 1.963 [1.927, 1.987], max 1.003 and 1.009.
+
+every level's folders had names of one length. in a first pass they did not, and a project path five letters longer alone cost 3.3 MiB at the peak of the sync of 40,000 datasets, 1.023 [1.022, 1.026] for the same build without a level, enough to fake a 2 to 3% memory saving for both other levels. against the audit's pass on efbf3adf, whose levels shared one folder, every time ratio here is within its interval or at most 5% from it. the memory ratios overlap its intervals but three: max's on 1,000 local links on glibc, 1.318 then and 1.274 now; lean's on `cache verify`, 1.000 and 0.985; and lean's on the large files' verification, 0.621 and 0.673, where both levels' peaks rose by about 2 MiB. so nothing since has moved what the levels trade by more than that.
+
+## flush groups on a slow device, 2026-11-13
+
+a run of up to 64 files is flushed one file at a time, since one `syncfs` also waits for everything other programs left unwritten on the filesystem ([busy disk](#flushing-a-few-files-on-a-busy-disk-2026-11-09)). on a slow device that holds nothing else, one `syncfs` would be far cheaper. this asked whether a rule can tell the two apart.
+
+one experiment build chose the run size below which files flush alone at run time, `FETCHLOOM_EXP_FLUSH_ALONE`: 64 as now, 0 for one `syncfs` always, or `quiet`, one `syncfs` only when /proc/meminfo's `Dirty` and `Writeback` add up to less than 16 MiB as the run starts. with one `syncfs`, an import of 32 files made 18 fsyncs and one `syncfs` instead of 50 fsyncs, and so did 32 links; a zip of 32 made 21 and two instead of 54. a sync placing 32 files made 3 fsyncs either way, since its placements are links to objects already flushed, so it was not timed.
+
+| run, project and cache on the device | rounds | one `syncfs` [95%] | `quiet` [95%] |
+|---|---:|---|---|
+| import of 32 files of 4 KiB, slow device | 15 | 0.331 [0.307, 0.333], 784 to 212 ms | 0.993 [0.979, 1.005] |
+| `add` of a zip of 32 members of 4 KiB, slow device | 15 | 0.820 [0.813, 0.820] | 0.999 [0.996, 1.005] |
+| `add -i` of 32 links of 90 to 110 kB, slow device | 15 | 0.947 [0.944, 0.957] | 1.001 [0.984, 1.004] |
+| the import, busy os disk | 20 | 0.647 [0.547, 0.759] | 1.024 [0.985, 1.064] |
+| the zip, busy os disk | 20 | 1.168 [1.025, 1.239] | 1.047 [0.915, 1.094] |
+| the links, busy os disk | 20 | 2.097 [1.848, 2.577], 232 to 515 ms | 0.977 [0.869, 1.056] |
+
+the slow device is a 2 GiB ext4 image of mine on dm-delay, 2 ms a read, 2 ms a write and 8 ms a flush, behind a loop device with direct I/O on the nvme disk, with nothing else on it. the os disk is the network disk the earlier busy case came from, which the kernel reports as rotational, with other users writing to it. glibc, interleaved rounds after a warmup under the measure lock on cores 12-23, the sources and the link server on tmpfs. other users' load flagged a quarter of the rounds; these ratios keep them, and the clean rounds alone give the same picture.
+
+so one `syncfs` saves up to two thirds where nothing else waits to be written, and on the busy disk it made the links twice as slow. the `quiet` rule never chose it on the slow device, where none of its 15 imports came near 210 ms: the two runs whose record survives saw 111 and 125 MiB of other users' unwritten data, and sampled every 5 s over a minute that ranged from 5 to 1,294 MiB. a higher bar would choose one `syncfs` on the busy disk too, since nothing unprivileged says which filesystem holds the data: the per-device writeback counts are in debugfs, and ext4's count of delayed blocks covers ext4 alone. dropped; runs of up to 64 files still flush alone.
+
+## profile-guided optimization, 2026-11-13
+
+the cpu map's first pgo corpus sped up reading the state but regressed parsing a 10,000-dataset manifest, 1.079. this trained again with a corpus rebalanced toward manifests and measured what linux ships, the static musl build.
+
+an instrumented build ran 54 commands once each, outside the clock: sync, status, list, export and `lock --check` of 40,000 and of 1,000 datasets; sync, status, `status --verify`, `cache verify`, list and export of 10,000 files; `path` and `sync` of one dataset beside 10,000; `add -i` of 2,000 tiny links; a zip of 2,000 members and a tar.gz, tar.xz and tar.zst of 300; a folder of 2,000 files; a 64 MiB `get -o`; and usage, missing-file and no-project errors. the a/b's cases are other instances of the same work. the merged profile held 9.8 MB for 29,838 functions, and the optimized build found a profile for every function.
+
+| case | pairs | time [95%] | peak memory [95%] |
+|---|---:|---|---|
+| `lock --check` of 10,000 datasets | 20 | 0.901 [0.895, 0.910] | 0.969 [0.969, 0.971] |
+| `--json list` of 10,000 datasets | 20 | 0.910 [0.906, 0.914] | 0.971 [0.970, 0.973] |
+| `--json status` of 10,000 datasets | 20 | 0.934 [0.932, 0.938] | 0.967 [0.967, 0.968] |
+| sync of 10,000 datasets into an empty folder | 12 | 0.949 [0.946, 0.954] | 0.972 [0.964, 0.974] |
+| `--json status` of 100,000 files | 20 | 0.937 [0.928, 0.965] | 0.984 [0.979, 0.987] |
+| settled sync of 100,000 files | 20 | 0.954 [0.947, 0.961] | 0.980 [0.980, 0.981] |
+| `cache verify` of 100,000 objects | 20 | 1.002 [0.985, 1.009] | 0.991 [0.991, 0.995] |
+| `add -i` of 1,000 links from a local server | 13 | 0.945 [0.907, 0.967] | 0.948 [0.913, 1.019] |
+| sync of a zip of 10,000 files | 15 | 0.959 [0.928, 0.974] | 0.961 [0.946, 1.010] |
+| settled sync of 3 files | 40 | 0.973 [0.959, 0.997] | 0.836 [0.836, 0.848] |
+
+so the rebalanced corpus turned the manifest's regression into the largest gain, and nothing slowed. the binary is 14,879,664 bytes against 17,472,432, 14.8% or 2.5 MiB smaller, about what a tiny command's peak memory fell. but no case clears the 10% bar: `lock --check` comes closest, with an interval reaching 0.910.
+
+the release builds each binary so that rebuilding the commit gives the same bytes, and a profile trained in the release job would break that. a second training of the same corpus, by the same binary on the same inputs, merged to another profile, 99.957% of its edge counts overlapping the first, since threads and randomly seeded maps move the counts; the binary built from it differed from the first in 13,666,826 bytes. a committed profile for each of the six release targets, trained on each and redone as the code moves, would be the only way to keep the release reproducible. that was not built: dropped, below the bar, with that cost on top.
+
+three musl release builds of df4d2a5b from one source tree, control, instrumented and optimized, the flags passed through `CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS` as the release workflow passes its own; rustc 1.99.1 with llvm 23.1.1. interleaved rounds after a warmup under the measure lock on cores 12-23, projects and caches on tmpfs, the copied projects synced once by the control build first, so both builds read the indexed state. `lock --check` and `list` lost most rounds to other users' load; their rows keep all 20, and the clean rounds alone give 0.910 for both.
+
+## hardlinks before reflinks on xfs, 2026-11-13
+
+on xfs a reflink of a small file costs far more than a hardlink. read-only placements on windows already try a hardlink first; one experiment build, `FETCHLOOM_EXP_HARDLINK_FIRST`, did the same on linux, for read-only placements outside synced folders as on windows. every placed file then had two names, its own and the cache's object, where with reflinks each had one.
+
+| run on xfs, project and cache there | pairs | time [95%] | cpu [95%] | peak memory [95%] |
+|---|---:|---|---|---|
+| sync of a zip of 10,000 files of 4 KiB into a new cache | 15 | 0.776 [0.751, 0.782], 1.549 to 1.198 s | 0.590 [0.582, 0.599] | 0.981 [0.951, 1.068] |
+| sync placing 10,000 files of 1 to 8 KiB the cache holds | 15 | 0.358 [0.333, 0.469], 461 to 166 ms | 0.259 [0.255, 0.266] | 1.000 [0.979, 1.002] |
+
+a musl release build of df4d2a5b with the switch, interleaved rounds after a warmup under the measure lock on cores 12-23, xfs loop-mounted on the nvme disk and shared with other work, which flagged most rounds as loaded; the clean rounds alone give 0.767 [0.751, 0.781] in 9 pairs and 0.484 [0.409, 0.539] in 6.
+
+the speed is the isolation. a reflink shares blocks until either side writes, so an edit to a placed file, after a chmod or by a program that ignores the read-only bit, leaves the cache and every other project as they were. a hardlink is the cache's object, so the same edit changes the object and every project's link to it at once, and fetchloom can only find it on the next run, put the pinned bytes back and keep the changed copy beside them. ext4, which has no reflinks, already works this way, and xfs would join it. the [placement order](../decisions.md) puts reflinks first for that isolation, so a speed rule cannot trade it away: not adopted, a placement decision to make with these numbers.
+
+## small leftovers from the perf maps, 2026-11-13
+
+ideas the perf maps left open whose a/b took one build, each kept or dropped by the ledger's rule.
+
+- the data folder walk built each file's path with `format!`, which grows the string about twice a file, some 200,000 growth calls at 100,000 files. making it at its final length, one experiment build switched by `FETCHLOOM_EXP_PRESIZE`, gave `--json status` of 100,000 files on tmpfs 0.986 [0.970, 0.998] and the settled sync 0.991 [0.979, 1.004], 19 and 20 pairs on glibc, peak memory flat. dropped, below the bar.
 
 ## pending archive reader budgets, 2026-11-12
 

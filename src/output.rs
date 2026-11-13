@@ -17,6 +17,7 @@ use anstyle::Style as Paint;
 use indicatif::{MultiProgress, ProgressDrawTarget};
 use serde::Serialize;
 
+pub(crate) use picker::lead as picker_lead;
 pub(crate) use progress::{Bar, Setup, Ticker, Wait};
 use style::Tone;
 pub(crate) use style::{ColorChoice, Style};
@@ -231,10 +232,17 @@ struct Problem<'a> {
     failures: Option<&'a [crate::error::FileFailure]>,
 }
 
+/// a quoted command fetchloom takes whole, as cli reads it: whether a script may run it with no
+/// person to ask, and whether it may write data.lock.
+pub(crate) struct Runnable {
+    pub(crate) harmless: bool,
+    pub(crate) changes_lock: bool,
+}
+
 /// the first `fetchloom` command quoted in `help`, without its backticks, when a script may run it
 /// as the next step. json-output.md's `errors[].fix` lists what never is: an example, a guess, a
 /// person's choice, one of the ways offered with `or`, or under `locked` a write to data.lock.
-fn fix(help: &str, locked: bool) -> Option<&str> {
+fn fix(help: &str, locked: bool, judge: fn(&str) -> Option<Runnable>) -> Option<&str> {
     const NOT_A_FIX: [&str; 9] = [
         "as in",
         "such as",
@@ -262,12 +270,12 @@ fn fix(help: &str, locked: bool) -> Option<&str> {
         if !example
             && part.starts_with("fetchloom ")
             && !part.contains(['<', '>'])
-            && crate::cli::runs(part)
+            && let Some(runnable) = judge(part)
         {
-            if !crate::cli::harmless(part) {
+            if !runnable.harmless {
                 return None;
             }
-            if !locked || !crate::cli::changes_lock(part) {
+            if !locked || !runnable.changes_lock {
                 return (!offers_choice(help, at)).then_some(part);
             }
         }
@@ -596,7 +604,12 @@ impl Output {
 
     /// free text from a source, such as a title, cut to fit one line of the story.
     pub(crate) fn clip(&self, text: &str, most: usize) -> String {
-        units::clip(text, most, self.style.more())
+        units::clip(text, most, self.more())
+    }
+
+    /// what ends a text cut short: `…`, or `...` on a terminal that shows only ascii.
+    pub(crate) fn more(&self) -> &'static str {
+        self.style.more()
     }
 
     /// the width of the terminal a person watches the story on, or none for a pipe or a file.
@@ -993,6 +1006,7 @@ impl Output {
         outcome: Result<&T, &Error>,
         counts: Counts,
         elapsed: Duration,
+        judge: fn(&str) -> Option<Runnable>,
     ) -> Result<(), Error> {
         if !self.json {
             return self
@@ -1012,7 +1026,7 @@ impl Output {
                 fix: error
                     .help
                     .as_deref()
-                    .and_then(|help| fix(help, self.locked.load(Ordering::Relaxed))),
+                    .and_then(|help| fix(help, self.locked.load(Ordering::Relaxed), judge)),
                 failures: (!error.failures.is_empty()).then_some(&*error.failures),
             }],
         };
@@ -1054,7 +1068,7 @@ impl Output {
                     previous.append(&mut warnings);
                     *warnings = previous;
                 }
-                self.document::<()>(command, Err(&error), counts, elapsed)?;
+                self.document::<()>(command, Err(&error), counts, elapsed, judge)?;
                 return Err(error);
             }
         };
@@ -1941,6 +1955,7 @@ mod tests {
     use anstyle::Style as Paint;
 
     use super::{Level, Output, Style, accented, masked, plain, subject, write_answer};
+    use crate::cli::judged;
     use crate::work::Counts;
 
     #[test]
@@ -2039,7 +2054,7 @@ mod tests {
         assert_eq!(super::wrap_help(examples, 60, false), examples);
     }
 
-    /// such as a link, which goes on a line of its own.
+    /// a link wider than the terminal gets a line of its own.
     #[test]
     fn help_keeps_a_word_wider_than_the_terminal_whole() {
         let link = "https://huggingface.co/datasets/ILSVRC/imagenet-1k/resolve/main/train.tar";
@@ -2075,8 +2090,8 @@ mod tests {
         );
     }
 
-    /// as a cancel they chose is not: a `Stopped` line in the warning color, its supporting lines
-    /// dim and its help a hint, never `error:`, even with -v.
+    /// a stop the person asked for is no failure: a `Stopped` line in the warning color, its
+    /// supporting lines dim and its help a hint, never `error:`, even with -v.
     #[test]
     fn a_stop_is_a_plain_line_not_an_error() {
         use crate::error::{Error, Kind};
@@ -2175,57 +2190,56 @@ mod tests {
         );
     }
 
-    /// a row for each rule: placeholders, examples, guesses, a person's terminal, hand fixes
-    /// first, builds, "if intended" upgrades and, when locked, lock writers are no fix.
+    /// the fix a run's `--json` finds in `help`, with cli reading each quoted command.
+    fn fix_in(help: &str, locked: bool) -> Option<&str> {
+        super::fix(help, locked, judged)
+    }
+
+    /// each rule in `fix`'s doc has a row: placeholders, examples, guesses, a person's terminal,
+    /// hand fixes first, builds, "if intended" upgrades and, when locked, lock writers are no fix.
     #[test]
     fn a_fix_is_the_first_runnable_command_in_the_help() {
         assert_eq!(
-            super::fix("run `fetchloom add <link>` to start a project here", false),
+            fix_in("run `fetchloom add <link>` to start a project here", false),
             None
         );
         assert_eq!(
-            super::fix("add --yes to download it without being asked", false),
+            fix_in("add --yes to download it without being asked", false),
             None
         );
+        assert_eq!(fix_in("quote it, as in `\"fashion mnist\"`", false), None);
         assert_eq!(
-            super::fix("quote it, as in `\"fashion mnist\"`", false),
-            None
-        );
-        assert_eq!(
-            super::fix(
+            fix_in(
                 "use a link or an id, as in `fetchloom add zenodo:3608990`",
                 false
             ),
             None
         );
-        assert_eq!(
-            super::fix("did you mean `fetchloom remove iris`?", false),
-            None
-        );
+        assert_eq!(fix_in("did you mean `fetchloom remove iris`?", false), None);
         // a command named without what it needs is no fix a script could run
         assert_eq!(
-            super::fix(
+            fix_in(
                 "ask its owner for a public link to pass to `fetchloom add` or `fetchloom get`",
                 false
             ),
             None
         );
         assert_eq!(
-            super::fix(
+            fix_in(
                 "in your own terminal, run `fetchloom auth login hf`. a script can pipe the key in, as in `fetchloom auth login hf --with-token`",
                 false
             ),
             None
         );
         assert_eq!(
-            super::fix(
+            fix_in(
                 "delete git's conflict lines by hand, then run `fetchloom lock`",
                 false
             ),
             None
         );
         assert_eq!(
-            super::fix(
+            fix_in(
                 "downloaded files stay in the cache. fix the errors above, then run `fetchloom sync` again",
                 false
             ),
@@ -2233,7 +2247,7 @@ mod tests {
             "files that failed on their own fail again until someone fixes them"
         );
         assert_eq!(
-            super::fix(
+            fix_in(
                 "run `fetchloom build clean`, then commit data.lock and data.lock.d",
                 false
             ),
@@ -2241,11 +2255,11 @@ mod tests {
             "a build runs the project's code"
         );
         assert_eq!(
-            super::fix("run `fetchloom build -n clean` to see what it runs", false),
+            fix_in("run `fetchloom build -n clean` to see what it runs", false),
             Some("fetchloom build -n clean")
         );
         assert_eq!(
-            super::fix(
+            fix_in(
                 "to keep the pinned bytes, someone who has them runs `fetchloom push --to <folder>`, then you run `fetchloom sync --mirror <folder>`. if the new bytes are intended, run `fetchloom lock --upgrade iris`",
                 false
             ),
@@ -2266,20 +2280,20 @@ mod tests {
                 Some("fetchloom sync --locked"),
             ),
         ] {
-            assert_eq!(super::fix(help, true), fix, "{help}");
+            assert_eq!(fix_in(help, true), fix, "{help}");
         }
         assert_eq!(
-            super::fix("run `fetchloom lock` and commit data.lock", false),
+            fix_in("run `fetchloom lock` and commit data.lock", false),
             Some("fetchloom lock")
         );
     }
 
-    /// it needs a person to paste the key, even as the one command a help names: an agent that
-    /// ran it only failed.
+    /// signing in needs a person to paste the key, even when it is the one command a help names: an
+    /// agent that ran it only failed.
     #[test]
     fn signing_in_is_never_a_fix() {
         assert_eq!(
-            super::fix(
+            fix_in(
                 "if the dataset is private or restricted, sign in with `fetchloom auth login hf`, then run the same command again",
                 false
             ),
@@ -2313,12 +2327,12 @@ mod tests {
                 Some("fetchloom cache verify"),
             ),
         ] {
-            assert_eq!(super::fix(help, false), fix, "{help}");
+            assert_eq!(fix_in(help, false), fix, "{help}");
         }
     }
 
-    /// nor says yes for a person, and a help naming one first has none: an agent ran the fix of an
-    /// add whose name data.toml had, and the dataset was gone. a dry run of one only shows.
+    /// a fix never says yes for a person, and a help naming such a command first has none: an agent
+    /// ran the fix of an add whose name data.toml had and lost the dataset. a dry run only shows.
     #[test]
     fn a_fix_never_deletes_overwrites_repins_or_runs_code() {
         for help in [
@@ -2328,10 +2342,10 @@ mod tests {
             "`fetchloom lock --upgrade` looks for newer data, then `fetchloom sync`",
             "run `fetchloom push --yes` once everyone who reads the mirror may have the files",
         ] {
-            assert_eq!(super::fix(help, false), None, "{help}");
+            assert_eq!(fix_in(help, false), None, "{help}");
         }
         assert_eq!(
-            super::fix(
+            fix_in(
                 "run `fetchloom remove notes --dry-run` to see what it takes out",
                 false
             ),
@@ -2339,8 +2353,8 @@ mod tests {
         );
     }
 
-    /// every command, alone and with each option, so one added later is no fix until someone
-    /// decides here that a script may run it without asking a person.
+    /// the table decides for every command, alone and with each option, so one added later is no
+    /// fix until someone decides here that a script may run it without asking a person.
     #[test]
     fn a_fix_is_only_a_command_the_table_allows() {
         // each command, whether it is a fix alone, and the options it stays one with
@@ -2399,7 +2413,7 @@ mod tests {
         assert_eq!(found, named, "the table names every command, in order");
         for ((name, command), (_, alone, options)) in walked.iter().zip(table) {
             for (line, option) in lines(name, command) {
-                let fixed = super::fix(&format!("run `{line}`"), false).is_some();
+                let fixed = fix_in(&format!("run `{line}`"), false).is_some();
                 let allowed = option.map_or(*alone, |option| options.contains(&option.as_str()));
                 assert_eq!(fixed, allowed, "{line}");
             }
@@ -2465,7 +2479,7 @@ mod tests {
                 }
                 let line = candidates
                     .iter()
-                    .find(|line| crate::cli::runs(line))
+                    .find(|line| judged(line).is_some())
                     .unwrap_or_else(|| panic!("no line of {candidates:?} runs"))
                     .clone();
                 (line, option)
@@ -2473,7 +2487,7 @@ mod tests {
             .collect()
     }
 
-    /// colored as stdout decides apart from stderr; quiet and `--json` print none.
+    /// report rows are colored as stdout decides, apart from stderr; quiet and `--json` print none.
     #[test]
     fn report_rows_follow_stdout_alone() {
         let style = |color| Style {
@@ -2559,8 +2573,8 @@ mod tests {
         );
     }
 
-    /// in 80 columns with its indent: each label leads its hash where both fit, else stands above
-    /// it. a lone hash reads as [`super::hashes_apart`] cuts it.
+    /// a hash comparison fits 80 columns with its indent: each label leads its hash where both fit,
+    /// else stands above it. a lone hash reads as [`super::hashes_apart`] cuts it.
     #[test]
     fn a_hash_comparison_reads_whole_one_value_under_the_other() {
         let wrong = "0".repeat(64);
@@ -2806,7 +2820,7 @@ mod tests {
         }
     }
 
-    /// y, yes, n and no in any case; q typed to quit is asked again, never taken as a yes.
+    /// y, yes, n and no answer in any case; q typed to quit is asked again, never taken as a yes.
     #[test]
     fn an_answer_other_than_yes_or_no_is_asked_again_not_taken_as_the_default() {
         for default in [true, false] {
@@ -2833,7 +2847,7 @@ mod tests {
         }
     }
 
-    /// as at the end of its input.
+    /// a closed terminal counts as the end of the question's input.
     #[test]
     fn a_question_whose_terminal_closed_is_answered_no() {
         let closed = || Err(std::io::ErrorKind::UnexpectedEof.into());
@@ -3082,7 +3096,7 @@ mod tests {
         output
     }
 
-    /// a batch's plain lines too, so none is written over the question, as in accessible output.
+    /// plain batch lines wait for answers too, so none writes over a question in accessible output.
     #[test]
     fn lines_told_during_a_question_wait_for_the_answer() {
         let output = telling(false);
@@ -3101,8 +3115,8 @@ mod tests {
         assert!(said[1].contains("Downloading iris.csv"), "{said:?}");
     }
 
-    /// since a terminal drops what it had not yet shown at a ctrl-c. one told after it, or with no
-    /// ctrl-c, is told once.
+    /// a terminal drops what it had not yet shown at a ctrl-c. a closing line told after one, or
+    /// with no ctrl-c, is told once.
     #[test]
     fn a_closing_line_before_a_finishing_ctrl_c_is_told_again() {
         let added = "      Added iris, its files are in data/iris";
@@ -3123,8 +3137,8 @@ mod tests {
         assert_eq!(calm.said(), [added]);
     }
 
-    /// a terminal echoes `^C` where its cursor waits, so that line clears it first and every line
-    /// starts at its own start, keeping the verb column; a pipe gets the lines alone.
+    /// a terminal echoes `^C` where its cursor waits, so a line told then clears it first and every
+    /// line starts at its own start, keeping the verb column; a pipe gets the lines alone.
     #[test]
     fn a_line_told_at_a_ctrl_c_clears_the_echo() {
         let stopping = "   Stopping (press ctrl-c again to quit at once)";
@@ -3146,7 +3160,7 @@ mod tests {
         assert_eq!(piped.said(), [stopping]);
     }
 
-    /// and a ctrl-c after it is told as a ctrl-c.
+    /// a ctrl-c after a SIGTERM is told as a ctrl-c.
     #[test]
     fn a_line_told_at_a_sigterm_names_a_second_sigterm() {
         let output = telling(false);
@@ -3167,7 +3181,7 @@ mod tests {
         );
     }
 
-    /// where a fixed line once stood still for the whole wait, and is one plain line in a log.
+    /// a fixed line once stood still through a whole wait; a log gets one plain line.
     #[test]
     fn a_wait_for_another_program_counts_on_a_terminal() {
         let text = "for `fetchloom add` (pid 7) working in this project";
@@ -3184,7 +3198,7 @@ mod tests {
         assert_eq!(piped.said(), [format!("    Waiting {text}")]);
     }
 
-    /// it once went untold for seconds after `Imported`.
+    /// placing many files once went untold for seconds after `Imported`.
     #[test]
     fn lasting_work_is_told_once_it_lasts() {
         let mut terminal = telling(false);
