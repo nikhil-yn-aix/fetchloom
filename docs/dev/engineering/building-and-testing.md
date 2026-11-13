@@ -35,7 +35,21 @@ the crate package includes `src`, `build.rs`, `Cargo.toml`, `Cargo.lock`, the li
 
 `tests/cli/main.rs` declares scenario modules; `support.rs` owns the custom `TcpListener` server and sandbox. it creates private work, cache and home folders and removes inherited fetchloom settings, source tokens, proxies and synced-folder settings. normal OS inputs such as `PATH`, `CI` and the filesystem temporary-directory settings remain. children use `LC_ALL=C.UTF-8`, `TERM=xterm` and `CLICOLOR=0` so a contributor's locale or terminal does not change snapshots. they also get `FETCHLOOM_TEST_TICKER=off`, which debug builds read once to skip the lines a long batch prints as time passes, since how busy the machine is decides when those come; a test of those lines sets it to `on`. either value also brings a batch's first line a tenth of a second in rather than two seconds, so a test that waits for that line waits a tenth of a second, and a test that proves the lines stay off pauses for half a second. a large download's split tests set `FETCHLOOM_TEST_SPLIT`, which debug builds read once: a file then splits from 4 MiB rather than 64 MiB, in pieces from 512 KiB, after measuring for a fifth of a second rather than two. a test of another setting overrides it on its own `Command`, without changing the test process environment. [server ownership](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/support/server.rs) closes listeners and active connections and joins workers on drop. a worker panic fails its owning test; cleanup during an existing test panic preserves the original panic instead of aborting on a second one. every command the harness starts goes through [`Fetchloom`](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/cli/support/command.rs), which `Sandbox::command` returns with `Command`'s methods: it reads stdout and stderr as they come and ends a command still running 120 s after it started, below the 180 s at which nextest ends a test and keeps nothing it said, failing the test with the command line, what the command wrote to stderr so far and the last 40 lines of its debug log. debug builds write that log, fetchloom's debug events, an event a write, to the file `FETCHLOOM_TEST_LOG` names, which the sandbox sets to `logs/<n>.log` for each command, so a stall shows where the run waited; `Fetchloom::deadline` sets a shorter deadline, as the deadline's own test does. `Running` drains stdout and stderr independently while a test waits for a stderr event, then returns both byte streams when the child finishes; a child still running a minute after `finish` is asked, or at the deadline while a test waits for it, is killed, and the test fails with what it said and the end of its debug log. race tests wait without polling where something announces the event: `Server::wait_for_requests` wakes at each request and `Running::wait_for` at each stderr line. `wait_until` polls only state nothing announces, such as the partial files another process writes. a test that needs nothing to answer at an address, a unit test too, takes it from `Refusing` in [tests/support/ports.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/tests/support/ports.rs), whose port is the local end of a connection it keeps open: nothing listens there, so each connection is refused, and no other process can take the port, as one could once a dropped listener freed it. a socket bound without listening holds a port too, but macos drops connections to it unanswered, so a test waits out its timeout. a race the code under test would win on a fast disk gets a debug-only hold instead: `FETCHLOOM_TEST_HOLD_PUSH` names a file, and a push holds each copy once its part is in the mirror's `tmp/` until that file appears or a stop is asked, so a stop lands mid-copy even where files clone at once. `FETCHLOOM_TEST_HOLD_FLUSH` names a file too: a download with every byte in writes `<file>.held`, then holds before its flush until that file appears, whatever is asked, as a thread inside a slow disk's flush does, so a ctrl-c lands while the disk keeps the file. `FETCHLOOM_TEST_HOLD_FINISH` holds a run the same way right after it marks its work as finishing with `Stop::finish`, so a stop lands past that mark. their deadlines only keep a broken test from hanging; fixed pauses belong only to timed response behavior. on linux, terminal scenarios use `script` with `/bin/sh`, ignore shell startup-file overrides, and report a nonzero command exit as an error. default tests use local servers or recorded answers. ignored tests cover live repositories.
 
-a test that needs what a machine may lack returns early and says `skipped: <reason>` on stderr: `script` for the terminal scenarios, `git` for merges, `hardlinks`, `aliases`, a disk that takes another case or unicode form of a name for the same file, `distinct-names`, a disk that keeps `Data` and `data` apart, `raw-names`, a disk that keeps a name that is not text as written (apfs refuses one and hfs+ escapes it), `unprivileged`, a run that is not root, since root writes into a read-only folder, and each shell the quoting test pastes a command into, by its name, as `zsh`; the powershell completion test also needs `pwsh`. `FETCHLOOM_TEST_REQUIRE` lists the ones the tests must find, as `script,git,hardlinks`; the shared helper in `tests/support/skips.rs` reads it once, and a test that lacks a listed capability fails instead of skipping. CI's native runs set what each runner has:
+a test that needs what a machine may lack returns early and says `skipped: <reason>` on stderr, naming one of these capabilities:
+
+| capability | what the test needs |
+|---|---|
+| `script` | the `script` program, which gives the terminal scenarios a terminal |
+| `git` | git on `PATH`, for merges and git's reads in `project/git.rs` |
+| `hardlinks` | a disk that makes hardlinks |
+| `placed-hardlinks` | a disk where fetchloom places a read-only file as a hardlink rather than a reflink |
+| `aliases` | a disk that takes another case or unicode form of a name for the same file |
+| `distinct-names` | a disk that keeps `Data` and `data` apart |
+| `raw-names` | a disk that keeps a name that is not text as written (apfs refuses one and hfs+ escapes it) |
+| `unprivileged` | a run that is not root, since root writes into a read-only folder |
+| `bash`, `sh`, `zsh`, `fish`, `pwsh` | each shell the quoting test pastes a command into; the powershell completion test also needs `pwsh` |
+
+`FETCHLOOM_TEST_REQUIRE` lists the ones the tests must find, as `script,git,hardlinks`; the shared helper in `tests/support/skips.rs` reads it once, and a test that lacks a listed capability fails instead of skipping. CI's native runs set what each runner has:
 
 | runner | `FETCHLOOM_TEST_REQUIRE` |
 |---|---|
@@ -50,6 +64,39 @@ the FAT32, exFAT, ReFS, btrfs, xfs and HFS+ passes require none, and the casefol
 the recipe tests in `tests/cli/build.rs` run [examples/recipe_step.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/examples/recipe_step.rs), a step program with the standard library alone whose first argument picks what it does: copy, write, fail, hold until a file appears, and the like. `cargo test` builds it beside the fetchloom binary, and a run of the CLI tests alone refreshes it once with the `cargo` that runs them; CI prebuilds and archives it, so each nextest process reuses it without invoking cargo; each test copies it into the sandbox's `bin` folder as `recipe-step` and puts that folder first on `PATH`, so a recipe names it as any program. every run appends its mode to `runs` in the folder the step runs in, so a test counts runs without sleeping.
 
 snapshot filters normalize sandbox paths, ports, separators and durations and remove variable rates. on a drive that makes no links, `Sandbox::placed_filters` turns the copy wording of a story into the linking wording, so one snapshot covers every filesystem. inspect raw output when changing those fields. JSON work counters and output snapshots check different contracts.
+
+### debug-only hooks
+
+debug builds read these variables so a CLI test can put a local server where a host would be, fake a disk or a machine, or hold a run at a moment that passes too fast to catch. each read sits behind `#[cfg(debug_assertions)]`, so a release build never reads one. the sandbox sets the ticker and the log for every command; a test sets the others on its own `Command`. tests are the files under `tests/cli`.
+
+| variable | what a debug build does with it | tests that set it |
+|---|---|---|
+| `FETCHLOOM_TEST_TICKER` | `off` drops the lines a long batch prints as time passes; any other value brings the first at 0.1 s rather than 2 s | every command, as `off`; `progress.rs`, `cache.rs` and `get.rs` set `on` |
+| `FETCHLOOM_TEST_LOG` | appends the debug log, an event a write, to the file it names | every command, as `logs/<n>.log` |
+| `FETCHLOOM_TEST_SPLIT` | splits a slow download from 4 MiB rather than 64 MiB, in pieces from 512 KiB, after measuring for 0.2 s | `split.rs` |
+| `FETCHLOOM_TEST_HOLD_PUSH` | holds each copy of a push once its part is in the mirror's `tmp/`, until a stop or the file it names | `concurrent.rs` |
+| `FETCHLOOM_TEST_HOLD_FLUSH` | a download with every byte in writes `<file>.held`, then holds before its flush until the file appears, whatever is asked | `progress.rs` |
+| `FETCHLOOM_TEST_HOLD_FINISH` | a run writes `<file>.held` right after `Stop::finish`, then holds until the file appears | `build.rs`, and `held_at_its_mark` in `support.rs` for `auth.rs`, `cache.rs`, `export.rs`, `get.rs` and `push.rs` |
+| `FETCHLOOM_TEST_BUCKETS` | sends each request to an `amazonaws.com`, `storage.googleapis.com` or `blob.core.windows.net` host to `/<host><path>` on the local server it names | `buckets.rs`, `azure.rs`, `google.rs`, `archives.rs`, `drop.rs`, `layout.rs`, `project.rs`, `repositories.rs` |
+| `FETCHLOOM_TEST_SOURCES` | the same for the repository hosts `test_source` in [net/api.rs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/src/net/api.rs) lists | `repositories.rs` |
+| `FETCHLOOM_TEST_DRIVE` | the same for google drive's pages, its download host and its api | `google/drive.rs` |
+| `FETCHLOOM_TEST_HF_API`, `FETCHLOOM_TEST_KAGGLE_API`, `FETCHLOOM_TEST_ZENODO_API`, `FETCHLOOM_TEST_ENA_API`, `FETCHLOOM_TEST_GEO_API`, `FETCHLOOM_TEST_DANDI_API`, `FETCHLOOM_TEST_OPENNEURO_API` | sends each API request to that site's host, searches and listings alike, to the local server it names, with the same path and query | `search.rs`, `add.rs` and `mirrors.rs`; hugging face also `auth.rs`, zenodo also `get.rs` and `secrets.rs` |
+| `FETCHLOOM_TEST_GOOGLE_TOKEN` | stands a local server in for google's token endpoint | `google.rs`, `google/drive.rs` |
+| `FETCHLOOM_TEST_AZURE_IDENTITY` | stands a local server in for the instance metadata service a managed identity asks | `azure.rs` |
+| `FETCHLOOM_TEST_FILESYSTEM` | the format every disk reports, by the name `Filesystem::named` reads, such as `vfat` | `project.rs`, `get.rs`, `buckets.rs` |
+| `FETCHLOOM_TEST_FREE` | the bytes free on every disk | `project.rs`, `import.rs`, `build.rs`, `get.rs` |
+| `FETCHLOOM_TEST_ROOM` | the memory the machine has, as a container's limit leaves it | `caps.rs` |
+| `FETCHLOOM_TEST_INLINE` | the most files a source lists in data.lock itself, rather than 50,000, so a test writes lists to `data.lock.d` with few files | `project.rs`, `import.rs`, `merge.rs`, `buckets.rs` |
+
+the debug binary never reads these, only test processes do:
+
+| variable | what it does |
+|---|---|
+| `FETCHLOOM_TEST_REQUIRE` | the capabilities a test must find, as [above](#test-layers) |
+| `FETCHLOOM_TEST_NOOP_CHMOD` | the fat mount the chmod test places on, as [the xfs loop mount](#xfs-loop-mount) says |
+| `FETCHLOOM_TEST_WRITE_MANUAL` | writes the manual page instead of comparing it, as [update snapshots](#update-snapshots) says |
+| `FETCHLOOM_TEST_LIVE_DRIVE_FOLDER` | the private drive folder a live test reads, as [python and live tests](#python-and-live-tests) says |
+| `FETCHLOOM_TEST_CLI_STOPPED_LIST`, `FETCHLOOM_TEST_SCAN_DESCRIPTOR_LIMIT`, `FETCHLOOM_TEST_LOG_TIMELINE`, `FETCHLOOM_TEST_LOG_MODE`, `FETCHLOOM_TEST_COPY_CHILD`, `FETCHLOOM_TEST_FEW_OPEN_FILES`, `FETCHLOOM_TEST_PIPE_CHILD` | marks a child: the test starts its own test binary again with the variable set, so the body runs alone in a process the test can limit, stop or kill |
 
 ### test directories
 
