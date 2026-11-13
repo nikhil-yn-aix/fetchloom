@@ -1,7 +1,7 @@
 //! `auth`: which accounts are signed in, signing in once with a key shared with each source's own
 //! tools, and asking for that key when a download is refused.
 
-use std::io::Read as _;
+use std::io::{IsTerminal as _, Read as _};
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -110,16 +110,14 @@ async fn status(context: &Arc<Context>) -> Result<Report, Error> {
     }
     for account in auth::listed(&auth::env) {
         let found = account.find(&auth::env);
-        let (user, valid) = match &found {
+        let (user, valid, unanswered) = match &found {
             // asking with a key that is never sent would only say the source refused it
             Some(found) if !account.sendable(found) => {
                 warn_unsendable(output, &account, found);
-                (None, None)
+                (None, None, None)
             }
-            Some(found) if !context.offline.enabled() && !context.mirrors.mirrors.only => {
-                check(context, &account, found).await
-            }
-            _ => (None, None),
+            Some(found) => asked_about(context, &account, found).await,
+            None => (None, None, None),
         };
         let name = login_name(&account);
         match &found {
@@ -132,6 +130,11 @@ async fn status(context: &Arc<Context>) -> Result<Report, Error> {
                     output.mark(
                         "Refused",
                         &format!("{text}; sign in again with `{}`", account.command()),
+                    );
+                } else if let Some(host) = &unanswered {
+                    output.step(
+                        "Signed in",
+                        &format!("{text}, not checked, as {host} gave no answer"),
                     );
                 } else {
                     output.step("Signed in", &text);
@@ -357,7 +360,7 @@ async fn sign_in(
 ) -> Result<Outcome, Error> {
     let output = &context.output;
     let (secret, user_name) = if login.with_token {
-        read_stdin(account)?
+        read_stdin(account, output)?
     } else {
         if !output.can_ask() {
             return Err(Error::new(
@@ -395,11 +398,7 @@ async fn sign_in(
         secret: secret.clone(),
         login: user_name.clone(),
     };
-    let (user, valid) = if context.offline.enabled() || context.mirrors.mirrors.only {
-        (None, None)
-    } else {
-        check(context, account, &found).await
-    };
+    let (user, valid, unanswered) = asked_about(context, account, &found).await;
     if valid == Some(false) {
         return Err(refused(account));
     }
@@ -432,16 +431,12 @@ async fn sign_in(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend(account.credentials(&found));
     }
-    let place = saved_to.as_ref().map_or_else(
-        || "not saved, so it ends with this command".to_owned(),
-        |to| format!("saved to {}", units::path(std::path::Path::new(to))),
-    );
-    let who = user
-        .as_ref()
-        .map_or_else(String::new, |user| format!(" as {user}"));
-    output.done(
-        "Signed in",
-        &format!("to {}{who} \u{b7} {place}", login_name(account)),
+    told_signed_in(
+        output,
+        account,
+        user.as_deref(),
+        saved_to.as_deref(),
+        unanswered.as_deref(),
     );
     if saved_to.is_some()
         && let Some(tools) = account.shared_with()
@@ -453,6 +448,42 @@ async fn sign_in(
         user,
         saved_to,
     })
+}
+
+/// the line that ends a sign-in: who signed in and where the key went, or, when the source was
+/// asked and gave no answer from `unanswered`, that the key was kept without its check.
+fn told_signed_in(
+    output: &crate::output::Output,
+    account: &Account,
+    user: Option<&str>,
+    saved_to: Option<&str>,
+    unanswered: Option<&str>,
+) {
+    if let Some(host) = unanswered {
+        let told = match saved_to {
+            Some(to) => format!(
+                "a key for {} to {}, not checked, as {host} gave no answer",
+                title(account),
+                units::path(std::path::Path::new(to))
+            ),
+            None => format!(
+                "a key for {} for this command alone, not checked, as {host} gave no answer",
+                title(account)
+            ),
+        };
+        output.done(if saved_to.is_some() { "Saved" } else { "Kept" }, &told);
+        output.hint(&format!("`fetchloom auth` checks it once {host} answers"));
+        return;
+    }
+    let place = saved_to.map_or_else(
+        || "not saved, so it ends with this command".to_owned(),
+        |to| format!("saved to {}", units::path(std::path::Path::new(to))),
+    );
+    let who = user.map_or_else(String::new, |user| format!(" as {user}"));
+    output.done(
+        "Signed in",
+        &format!("to {}{who} \u{b7} {place}", login_name(account)),
+    );
 }
 
 /// what a no while signing in leaves: with `rerun` the command goes on with the key it has, while
@@ -540,11 +571,23 @@ fn token_from(account: &Account, pasted: &str) -> (String, Option<String>) {
     (pasted.to_owned(), None)
 }
 
-fn read_stdin(account: &Account) -> Result<(String, Option<String>), Error> {
+fn read_stdin(
+    account: &Account,
+    output: &crate::output::Output,
+) -> Result<(String, Option<String>), Error> {
     let mut text = String::new();
-    std::io::stdin()
-        .read_to_string(&mut text)
-        .map_err(|err| Error::io("could not read the key from stdin", &err))?;
+    if std::io::stdin().is_terminal() {
+        // a key typed or pasted at a terminal stays hidden, as an interactive sign-in keeps it
+        let prompt = match account.secret() {
+            Secret::Password => "login",
+            Secret::Token => "key",
+        };
+        text = output.read_hidden(prompt)?;
+    } else {
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|err| Error::io("could not read the key from stdin", &err))?;
+    }
     // only the line ending a pipe adds goes; a password may start or end with a space
     let text = text.trim_end_matches(['\r', '\n']).to_owned();
     if text.trim().is_empty() {
@@ -567,6 +610,30 @@ fn read_stdin(account: &Account) -> Result<(String, Option<String>), Error> {
         }
         Secret::Token => Ok(token_from(account, &text)),
     }
+}
+
+/// what the source said of `found`: whose key it is and whether it works, as [`check`] tells, and
+/// the host that was asked and said nothing either way, as one this machine cannot reach. an
+/// offline run, or one that may ask only mirrors, asks nothing.
+async fn asked_about(
+    context: &Arc<Context>,
+    account: &Account,
+    found: &Found,
+) -> (Option<String>, Option<bool>, Option<String>) {
+    if context.offline.enabled() || context.mirrors.mirrors.only {
+        return (None, None, None);
+    }
+    let (user, valid) = check(context, account, found).await;
+    let unanswered = valid
+        .is_none()
+        .then(|| {
+            account
+                .check()
+                .filter(|_| account.credential(found).is_some())
+        })
+        .flatten()
+        .and_then(|check| check.url.host_str().map(str::to_owned));
+    (user, valid, unanswered)
 }
 
 /// asks the source who the key belongs to: the name and whether it was accepted, or nothing
@@ -797,8 +864,11 @@ fn sign_out(context: &Context, logout: &Logout) -> Result<Report, Error> {
                     // nobody can be asked, so a file other tools need stays unless --yes says so
                     None => {
                         return Err(Error::new(
-                            Kind::Usage,
-                            format!("{tools} read {} too", path.display()),
+                            Kind::Unconfirmed,
+                            format!(
+                                "{tools} read {} too, and fetchloom cannot ask you here whether to sign them out",
+                                path.display()
+                            ),
                         )
                         .help(format!(
                             "to sign them out as well, run `fetchloom auth logout {} --yes`",

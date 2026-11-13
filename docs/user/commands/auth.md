@@ -37,7 +37,7 @@ save it to ~/.cache/huggingface/token? [Y/n] yes
   hint: the hf command and the hugging face python libraries use this key too
 ```
 
-it asks before replacing a saved key; `--yes` answers both questions yes, and a no to either changes nothing and exits 1, with `Cancelled signing in to hugging face, so nothing changed`. after [a refused download](#when-a-download-is-refused), a key you do not save serves only that command's next try. a key the source refuses is never saved. zenodo, github and earthdata check a key without naming whose it is, and a login for any other host is not checked.
+it asks before replacing a saved key; `--yes` answers both questions yes, and a no to either changes nothing and exits 1, with `Cancelled signing in to hugging face, so nothing changed`. after [a refused download](#when-a-download-is-refused), a key you do not save serves only that command's next try. a key the source refuses is never saved. zenodo, github and earthdata check a key without naming whose it is, and a login for any other host is not checked. a source that gives no answer, as a host this machine cannot reach, leaves a key unchecked: it is saved all the same, and the last line says `Saved a key for <source> to <file>, not checked` instead of `Signed in`, with a hint that `fetchloom auth` checks it once the host answers.
 
 | account | where the key goes | also read by |
 |---|---|---|
@@ -57,7 +57,7 @@ echo "$HF_TOKEN" | fetchloom auth login hf --with-token
 echo "$EARTHDATA_USER:$EARTHDATA_PASSWORD" | fetchloom auth login earthdata --with-token
 ```
 
-`--with-token` reads the key from stdin and saves it without asking; a login reads `username:password`. a source's variable, such as `HF_TOKEN`, works without signing in at all. without a terminal and without `--with-token`, `auth login` fails with `usage` and names the scripted form.
+`--with-token` reads the key from stdin and saves it without asking; a login reads `username:password`. typed or pasted at a terminal, it reads one line, hidden as an interactive sign-in keeps it, and enter ends it. a source's variable, such as `HF_TOKEN`, works without signing in at all. without a terminal and without `--with-token`, `auth login` fails with `usage` and names the scripted form.
 
 ## when a download is refused
 
@@ -123,11 +123,11 @@ keys your AWS settings send to another endpoint are listed for it, as `s3 at htt
   Signed in to none of hf, kaggle, zenodo, figshare, osf, dryad, github, gitlab, earthdata, physionet
 ```
 
-a key the source refuses is marked `Refused` with the command to sign in again. `--offline` skips asking the sources. a key is never printed, in any output. a key that holds a character no request can carry, such as a line break, is never sent, and `auth` and the offer to sign in after a refusal warn about it, naming where the key is. on linux and macos, `auth` also warns when other users can open the `.netrc` it reads.
+a key the source refuses is marked `Refused` with the command to sign in again, and a key whose source gives no answer, as a host this machine cannot reach, ends its line with `not checked, as <host> gave no answer`. `--offline` skips asking the sources. a key is never printed, in any output. a key that holds a character no request can carry, such as a line break, is never sent, and `auth` and the offer to sign in after a refusal warn about it, naming where the key is. on linux and macos, `auth` also warns when other users can open the `.netrc` it reads.
 
 ## signing out
 
-`fetchloom auth logout <account>` removes the saved key. when the source's own tools read the same file, it asks first, since they are signed out too, and a no keeps the key and exits 1. `--yes` answers that question yes, and where nobody can answer, as in a script, the file goes only with `--yes`. a key from an environment variable cannot be removed this way; unset the variable.
+`fetchloom auth logout <account>` removes the saved key. when the source's own tools read the same file, it asks first, since they are signed out too, and a no keeps the key and exits 1. `--yes` answers that question yes. where nobody can answer, as in a script, the key stays and the run exits 1 with `unconfirmed`, as any unanswered question does, so the file goes only with `--yes`. a key from an environment variable cannot be removed this way; unset the variable.
 
 ## JSON
 

@@ -3,7 +3,9 @@
 
 use std::process::Output;
 
-use crate::support::{Fetchloom, Result, Routes, Sandbox, Server, json, reply, text, workspace};
+use crate::support::{
+    Fetchloom, Refusing, Result, Routes, Sandbox, Server, json, reply, text, workspace,
+};
 
 pub(crate) fn with_stdin(mut command: Fetchloom, input: &str) -> Result<Output> {
     Ok(command.output_with(Some(input.as_bytes()))?)
@@ -116,11 +118,12 @@ fn a_hugging_face_key_goes_where_the_hf_tools_read_it_and_back_out() -> Result {
     assert_eq!(hf["signed_in"], true);
     assert_eq!(hf["from"], token.display().to_string());
 
-    // the hf tools read the same file, so nobody at a terminal means it stays without --yes,
-    // and signing them out too is a choice no script is handed
+    // the hf tools read the same file, so nobody at a terminal means it stays without --yes, a
+    // question no one answered, as every other one is, which a script asks the person about
     let refused = sandbox.run(&["auth", "logout", "hf", "--json"])?;
-    assert_eq!(refused.status.code(), Some(2), "{}", text(&refused.stderr)?);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused.stderr)?);
     let error = &json(&refused)?["errors"][0];
+    assert_eq!(error["kind"], "unconfirmed", "{error}");
     assert_eq!(error["fix"], serde_json::Value::Null);
     assert!(
         error["help"]
@@ -248,6 +251,53 @@ fn signing_in_without_a_terminal_names_the_scripted_way() -> Result {
     Ok(())
 }
 
+/// a key whose source cannot be reached is saved without its check, and the last line says so
+/// rather than that it signed in, as `auth` does while the source still gives no answer.
+#[test]
+fn a_key_no_source_answered_for_is_saved_as_not_checked() -> Result {
+    let sandbox = Sandbox::new()?;
+    let refusing = Refusing::new()?;
+    let mut command = sandbox.command(&["auth", "login", "hf", "--with-token"]);
+    command
+        .env(
+            "FETCHLOOM_TEST_HF_API",
+            format!("http://{}", refusing.address),
+        )
+        .env("FETCHLOOM_RETRIES", "0");
+    let output = with_stdin(command, "hf_example\n")?;
+    let told = text(&output.stderr)?;
+    let token = ["~", ".cache", "huggingface", "token"].join(std::path::MAIN_SEPARATOR_STR);
+    assert_eq!(output.status.code(), Some(0), "{told}");
+    assert!(!told.contains("Signed in"), "{told}");
+    assert!(
+        told.contains(&format!(
+            "Saved a key for hugging face to {token}, not checked, as huggingface.co gave no answer"
+        )),
+        "{told}"
+    );
+    assert!(
+        told.contains("hint: `fetchloom auth` checks it once huggingface.co answers"),
+        "{told}"
+    );
+    assert!(home(&sandbox).join(".cache/huggingface/token").exists());
+
+    let mut listing = sandbox.command(&["auth"]);
+    listing
+        .env(
+            "FETCHLOOM_TEST_HF_API",
+            format!("http://{}", refusing.address),
+        )
+        .env("FETCHLOOM_RETRIES", "0");
+    let listed = text(&listing.output()?.stderr)?;
+    assert!(
+        listed.contains(&format!(
+            "Signed in to hf · {token}, not checked, as huggingface.co gave no answer"
+        )),
+        "{listed}"
+    );
+    Ok(())
+}
+
 #[test]
 fn a_key_the_source_refuses_is_not_saved() -> Result {
     let sandbox = Sandbox::new()?;
@@ -332,6 +382,86 @@ fn yes_answers_the_question_to_save_a_key() -> Result {
         "{screen}"
     );
     assert!(!screen.contains("[Y/n]"), "{screen}");
+    Ok(())
+}
+
+/// a screen reader reads a line again once it is drawn over, so with `FETCHLOOM_ACCESSIBLE` the
+/// masked key comes on a line of its own below the prompt.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_accessible_terminal_shows_the_masked_key_without_drawing_over_the_prompt() -> Result {
+    let sandbox = Sandbox::new()?;
+    let mut login = sandbox.command(&["auth", "login", "hf", "--offline", "--yes"]);
+    login.env("FETCHLOOM_ACCESSIBLE", "1");
+    let Some((code, screen)) = crate::support::typed(
+        &sandbox.work(),
+        &login,
+        "",
+        "        key ",
+        "hf_test1234567890\r",
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(0), "{screen}");
+    assert!(
+        screen.contains("        key ************ · 17 characters\n"),
+        "{screen:?}"
+    );
+    assert!(!screen.contains('\u{1b}'), "{screen:?}");
+    Ok(())
+}
+
+/// a question at a narrow terminal wraps between words, as the story's own lines there do.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_question_wraps_between_words_at_a_narrow_terminal() -> Result {
+    let sandbox = Sandbox::new()?;
+    let token = home(&sandbox).join(".cache/huggingface/token");
+    std::fs::create_dir_all(token.parent().ok_or("no folder")?)?;
+    std::fs::write(&token, "hf_old\n")?;
+    let logout = sandbox.command(&["auth", "logout", "hf"]);
+    let Some((code, screen)) =
+        crate::support::typed(&sandbox.work(), &logout, "rows 30 cols 40", "[y/N] ", "n\r")?
+    else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(1), "{screen}");
+    assert!(
+        screen.contains("remove it from\n~/.cache/huggingface/token? [y/N] n\n"),
+        "{screen}"
+    );
+    assert!(
+        screen.lines().all(|line| line.chars().count() <= 40),
+        "{screen}"
+    );
+    assert_eq!(std::fs::read_to_string(&token)?, "hf_old\n");
+    Ok(())
+}
+
+/// a key typed at a terminal for `--with-token` stays hidden, as an interactive sign-in keeps it;
+/// a piped one is read as it comes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_key_typed_for_with_token_at_a_terminal_stays_hidden() -> Result {
+    let sandbox = Sandbox::new()?;
+    let login = sandbox.command(&["auth", "login", "hf", "--with-token", "--offline"]);
+    let Some((code, screen)) = crate::support::typed(
+        &sandbox.work(),
+        &login,
+        "",
+        "        key ",
+        "hf_test1234567890\r",
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(0), "{screen}");
+    assert!(!screen.contains("hf_test1234567890"), "{screen}");
+    assert_eq!(
+        std::fs::read_to_string(home(&sandbox).join(".cache/huggingface/token"))?,
+        "hf_test1234567890\n"
+    );
     Ok(())
 }
 

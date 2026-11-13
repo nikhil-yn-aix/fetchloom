@@ -11,6 +11,8 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 mod command;
+#[path = "../support/links.rs"]
+mod links;
 #[path = "../support/paths.rs"]
 mod paths;
 #[path = "../support/ports.rs"]
@@ -24,6 +26,7 @@ mod server;
 mod skips;
 
 pub(crate) use command::Fetchloom;
+pub(crate) use links::link_folder;
 pub(crate) use paths::workspace;
 pub(crate) use ports::Refusing;
 pub(crate) use programs::{executable, recipe_step};
@@ -553,21 +556,6 @@ pub(crate) fn delete_folder(path: &Path) -> Result {
     Ok(std::fs::remove_dir(path)?)
 }
 
-/// makes `link` name the folder `target` the way a user can without admin: a junction on
-/// windows, a symlink elsewhere. says whether the filesystem allowed it.
-pub(crate) fn link_folder(target: &Path, link: &Path) -> bool {
-    #[cfg(windows)]
-    let made = Command::new("cmd")
-        .args(["/c", "mklink", "/J"])
-        .arg(link)
-        .arg(target)
-        .output()
-        .is_ok_and(|output| output.status.success());
-    #[cfg(unix)]
-    let made = std::os::unix::fs::symlink(target, link).is_ok();
-    made
-}
-
 /// whether a variable of the machine running the tests could change what fetchloom does.
 fn leaks(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
@@ -700,7 +688,9 @@ impl Server {
     }
 
     /// [`Server::slow_file`], except that the first connection holds back its last 64 KiB until
-    /// its client hangs up, so a stop lands inside the body however busy the machine is.
+    /// its client hangs up, so a stop lands inside the body however busy the machine is. a download
+    /// puts its first bytes on disk at its first checkpoint, a second in, so a test waiting for
+    /// them waits that long.
     #[cfg(unix)]
     pub(crate) fn held_file(path: &str, body: Vec<u8>) -> Result<Server> {
         Server::file_twice(path, body, true)
@@ -1369,7 +1359,8 @@ fn no_aws_setting_of_the_machine_reaches_a_command() -> Result {
 }
 
 /// the command is ended, and the end of its debug log shows where it waited, here on a server
-/// that never answers; a command a test spawned keeps the deadline while the test waits.
+/// that never answers; a command a test spawned keeps the deadline while the test waits. each of
+/// the two runs waits out its deadline of 2 s.
 #[test]
 fn a_command_past_its_deadline_fails_with_its_stderr_and_debug_log() -> Result {
     let sandbox = Sandbox::new()?;

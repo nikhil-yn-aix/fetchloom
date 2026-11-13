@@ -3,6 +3,8 @@
 mod fit;
 mod picker;
 mod progress;
+#[cfg(test)]
+pub(crate) mod screen;
 mod style;
 mod warning;
 
@@ -612,6 +614,11 @@ impl Output {
         self.style.more()
     }
 
+    /// what parts the facts on a line: `·`, or `-` on a terminal that shows only ascii.
+    pub(crate) fn dot(&self) -> &'static str {
+        self.style.dot()
+    }
+
     /// the width of the terminal a person watches the story on, or none for a pipe or a file.
     pub(crate) fn width(&self) -> Option<usize> {
         self.style
@@ -862,8 +869,14 @@ impl Output {
         let ask = || {
             let terminal = console::Term::stderr();
             let choices = if default { "[Y/n]" } else { "[y/N]" };
+            // wrapped between words at the terminal's width, as the story's lines are
+            let asked = format!("{question} {choices}");
+            let asked = match self.columns {
+                Some(columns) => fit::fit(&asked, columns),
+                None => asked,
+            };
             loop {
-                let _ = terminal.write_str(&format!("{question} {choices} "));
+                let _ = terminal.write_str(&format!("{asked} "));
                 let mut shown = 0_usize;
                 // read ctrl-c as a key on both platforms instead of leaving a blocking read
                 // waiting after the signal handler asks network tasks to stop
@@ -892,6 +905,37 @@ impl Output {
             }
         };
         self.asking(ask)
+    }
+
+    /// a line typed at the terminal stdin is, shown as nothing: a key `--with-token` reads where
+    /// no pipe brings it. a person sees `prompt`, then the masked key once enter ends it; `--json`
+    /// writes nothing on stderr.
+    pub(crate) fn read_hidden(&self, prompt: &str) -> Result<String, Error> {
+        let terminal = console::Term::stderr();
+        let tone = paint(self.style.color, accent().bold());
+        let label = format!("{tone}{prompt:>11}{tone:#} ");
+        if !self.json {
+            let _ = terminal.write_str(&label);
+        }
+        let text = match typed_line(|| terminal.read_key_raw(), |_| {}) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                return Err(Error::new(crate::error::Kind::Interrupted, "stopped")
+                    .cancelled("the question"));
+            }
+            Err(err) => return Err(Error::io("could not read from the terminal", &err)),
+        };
+        if !self.json {
+            // keys read one by one bring no line break of their own
+            let _ = terminal.write_line("");
+            if !text.trim().is_empty() {
+                if self.style.interactive && !self.style.accessible {
+                    let _ = terminal.clear_last_lines(1);
+                }
+                let _ = terminal.write_line(&format!("{label}{}", masked(&text)));
+            }
+        }
+        Ok(text)
     }
 
     /// asks for a line of text, such as a username, or none when nobody can answer. `hidden` shows
@@ -929,8 +973,9 @@ impl Output {
                 };
                 let blank = text.trim().is_empty();
                 if hidden && !blank {
-                    // a terminal that reads no escape codes keeps the empty line it showed
-                    if self.style.interactive {
+                    // a terminal that reads no escape codes keeps the empty line it showed, and so
+                    // does a screen reader's, which would read the line again
+                    if self.style.interactive && !self.style.accessible {
                         let _ = terminal.clear_last_lines(1);
                     }
                     let _ = terminal.write_line(&format!("{label}{}", masked(&text)));
