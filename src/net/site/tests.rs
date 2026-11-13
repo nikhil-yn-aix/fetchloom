@@ -244,13 +244,70 @@ fn the_runs_own_cookies_join_the_saved_ones_and_win_by_name() {
         cookie("pref", "/data", false, None),
     ];
     let saved: Vec<&Cookie> = saved.iter().collect();
-    let alone = cookie_header(&saved, None).unwrap();
+    let alone = cookie_header(&saved, &[]).unwrap();
     assert!(alone.is_sensitive());
     assert_eq!(alone, "pref=pref-value; session=session-value");
-    let jar = HeaderValue::from_static("session=renewed; csrf=1");
+    let kept = HeaderValue::from_static("session=renewed; csrf=1");
     assert_eq!(
-        cookie_header(&saved, Some(&jar)).unwrap(),
+        cookie_header(&saved, &[&kept]).unwrap(),
         "pref=pref-value; session=renewed; csrf=1"
+    );
+    // the site's own jar wins over the run's shared one, which another host filled
+    let shared = HeaderValue::from_static("csrf=2; region=eu");
+    assert_eq!(
+        cookie_header(&saved, &[&kept, &shared]).unwrap(),
+        "pref=pref-value; session=renewed; csrf=1; region=eu"
+    );
+}
+
+/// a cookie a signed-in site sets, a renewed session among them, stays in a jar of the site's
+/// own: the site's own requests send it in place of the saved cookie of its name, and the run's
+/// shared jar, which reqwest adds to any request without a cookie header, never holds it.
+#[test]
+fn a_cookie_a_signed_in_site_sets_stays_with_the_site() {
+    use reqwest::cookie::CookieStore as _;
+
+    let saved = Site::new(
+        "data.lab",
+        Vec::new(),
+        vec![cookie("session", "/", false, None)],
+        "the cookies".to_owned(),
+        String::new(),
+    )
+    .unwrap();
+    let net = net(vec![saved, token("api.lab", "t-1")]);
+    let cookies = &net.wire().unwrap().cookies;
+    let set = |cookie: &'static str, url: &str| {
+        let value = HeaderValue::from_static(cookie);
+        cookies.set_cookies(&mut std::iter::once(&value), &Url::parse(url).unwrap());
+    };
+    set(
+        "session=s-new; Domain=data.lab; Path=/",
+        "https://data.lab/files/1",
+    );
+    set("lb=a; Path=/", "https://api.lab/x");
+    set("pref=1; Path=/", "https://mirror.lab/x");
+    for url in [
+        "https://data.lab/files/2",
+        "http://data.lab/files/2",
+        "https://data.lab:8443/x",
+        "https://files.data.lab/x",
+        "https://api.lab/y",
+    ] {
+        assert_eq!(cookies.cookies(&Url::parse(url).unwrap()), None, "{url}");
+    }
+    assert_eq!(
+        cookies.cookies(&Url::parse("https://mirror.lab/y").unwrap()),
+        Some(HeaderValue::from_static("pref=1"))
+    );
+    assert_eq!(
+        sent(&net, "https://data.lab/files/2", &header::COOKIE).as_deref(),
+        Some("session=s-new")
+    );
+    // a site with no saved cookie sends the ones it set
+    assert_eq!(
+        sent(&net, "https://api.lab/y", &header::COOKIE).as_deref(),
+        Some("lb=a")
     );
 }
 
@@ -327,6 +384,20 @@ fn a_refusal_names_what_was_saved_and_how_to_save_it_again() {
 
 /// a web page where a file was expected, once a saved credential went, is the site's sign-in
 /// page, unless the person asked for a page or the link names one.
+/// the refusal, if any, of a web page of `kind` that came from `from` for `link` once `net`
+/// sent its saved credential, the person having `asked` for a page or not.
+fn judged(net: &Net, link: &str, from: &str, kind: &str, asked: bool) -> Option<Error> {
+    let link = Url::parse(link).unwrap();
+    let mut response = reqwest::Response::from(
+        http::Response::builder()
+            .header(header::CONTENT_TYPE, kind)
+            .body(Vec::<u8>::new())
+            .unwrap(),
+    );
+    net.mark_site(&mut response, &link, true, &mut None);
+    sign_in_page(&response, &Url::parse(from).unwrap(), &link, asked)
+}
+
 #[test]
 fn a_web_page_after_a_saved_credential_went_is_its_sign_in_page() {
     let net = net(vec![
@@ -345,17 +416,9 @@ fn a_web_page_after_a_saved_credential_went_is_its_sign_in_page() {
         )
         .unwrap(),
     ]);
-    let answer = |link: &str, kind: &str, asked: bool| {
-        let link = Url::parse(link).unwrap();
-        let mut response = reqwest::Response::from(
-            http::Response::builder()
-                .header(header::CONTENT_TYPE, kind)
-                .body(Vec::<u8>::new())
-                .unwrap(),
-        );
-        net.mark_site(&mut response, &link, true, &mut None);
-        sign_in_page(&response, &link, asked)
-    };
+    let answered =
+        |link: &str, from: &str, kind: &str, asked: bool| judged(&net, link, from, kind, asked);
+    let answer = |link: &str, kind: &str, asked: bool| answered(link, link, kind, asked);
     let error = answer(
         "https://data.lab/files/1",
         "text/html; charset=utf-8",
@@ -387,6 +450,100 @@ fn a_web_page_after_a_saved_credential_went_is_its_sign_in_page() {
     ] {
         assert!(answer(link, kind, asked).is_none(), "{link} {kind} {asked}");
     }
+    // a `.html` name counts for the page the answer came from, not the link
+    assert!(
+        answered(
+            "https://data.lab/report.html",
+            "https://data.lab/report.html/",
+            "text/html",
+            false
+        )
+        .is_some()
+    );
+}
+
+/// a page a redirect led the link to, as a site's `www.` or a release's latest version does,
+/// is the data when asked for, on the same site, at a link that names no sign-in page; anywhere
+/// else it is refused, asked or not, and the help names the link the page is at.
+#[test]
+fn a_page_a_redirect_led_to_is_the_data_on_its_own_site_alone() {
+    let net = net(vec![token("data.lab", "t-1"), token("www.data.lab", "t-1")]);
+    // a page the link was sent on to, asked for, counts when it stays on the site and is no
+    // sign-in page by its path or its way back; anywhere else it is refused whatever was asked
+    for (link, from, refused) in [
+        ("https://data.lab/files/1", "https://data.lab/login", true),
+        (
+            "https://data.lab/report.html",
+            "https://data.lab/login",
+            true,
+        ),
+        (
+            "https://data.lab/report.html",
+            "https://sso.lab/report.html",
+            true,
+        ),
+        ("https://data.lab/docs", "https://data.lab/docs/", false),
+        (
+            "https://data.lab/docs?v=1",
+            "https://data.lab/docs?v=2",
+            false,
+        ),
+        ("https://data.lab/latest", "https://data.lab/v3/", false),
+        (
+            "https://data.lab/report",
+            "https://www.data.lab/report",
+            false,
+        ),
+        (
+            "https://www.data.lab/report",
+            "https://data.lab/report",
+            false,
+        ),
+        (
+            "https://data.lab/files/1",
+            "https://data.lab/SignIn.aspx?ReturnUrl=%2Ffiles%2F1",
+            true,
+        ),
+        (
+            "https://data.lab/files/1",
+            "https://data.lab/portal?next=%2Ffiles%2F1",
+            true,
+        ),
+        (
+            "https://data.lab/files/1",
+            "https://data.lab/idp/profile/SAML2/Redirect/SSO",
+            true,
+        ),
+        ("https://data.lab/files/1", "http://data.lab/files/2", true),
+        (
+            "https://data.lab/files/1",
+            "https://data.lab:8443/v3/",
+            true,
+        ),
+        ("https://data.lab/files/1", "https://lab/files/2", true),
+    ] {
+        assert_eq!(
+            judged(&net, link, from, "text/html", true).is_some(),
+            refused,
+            "{link} from {from}"
+        );
+    }
+    // unasked, a page the link was sent on to is refused on the site too, and the help points
+    // at the link the page is at rather than at --web-page alone
+    let moved = judged(
+        &net,
+        "https://data.lab/latest",
+        "https://data.lab/v3/?token=t-secret",
+        "text/html",
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        moved.help.as_deref(),
+        Some(
+            "sign in again with `fetchloom auth login data.lab --token`, then run the same command again. if that page itself is the data, ask for it by the link it is at, https://data.lab/v3/?token=***, with --web-page"
+        )
+    );
 }
 
 /// a website's 401 or 403, with no key of its own sent, offers a sign-in for its host and port:

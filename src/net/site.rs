@@ -2,7 +2,7 @@
 //! and port. it goes over https, or over plain http only to this machine or an origin
 //! `allowed_origins` lists, and only while a request stays on its first origin.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::SystemTime;
 
 use reqwest::StatusCode;
@@ -109,12 +109,26 @@ fn path_matches(cookie: &str, request: &str) -> bool {
             && (cookie.ends_with('/') || request[cookie.len()..].starts_with('/'))
 }
 
+/// how a run finds the saved credentials, once the first request needs them.
+type Find = Box<dyn FnOnce() -> Vec<Site> + Send>;
+
 /// every website's saved credential, looked for when the first request needs one.
-pub(crate) struct Sites(LazyLock<Vec<Site>, Box<dyn FnOnce() -> Vec<Site> + Send>>);
+pub(crate) struct Sites(Arc<LazyLock<Vec<Site>, Find>>);
 
 impl Default for Sites {
     fn default() -> Sites {
-        Sites(LazyLock::new(Box::new(Vec::new)))
+        Sites(Arc::new(LazyLock::new(Box::new(Vec::new))))
+    }
+}
+
+impl Sites {
+    /// the run's cookie store, which keeps the cookies a site with a saved credential sets in a
+    /// jar of that site's own.
+    pub(super) fn cookies(&self) -> super::cookies::Cookies {
+        let sites = Arc::clone(&self.0);
+        super::cookies::Cookies::by_site(move |url| {
+            sites.iter().find(|site| site.is_for(url)).map(Site::named)
+        })
     }
 }
 
@@ -173,19 +187,110 @@ impl Sent {
             ))
     }
 
+    /// the error for a web page that came back from `url`, where a redirect led the link, which
+    /// counts as a sign-in page: its help names the page's own link, since asking for a page by
+    /// the link that was moved would be refused again.
+    fn moved_out(&self, url: &Url) -> Error {
+        self.signed_out(url).help(format!(
+            "{}, then run the same command again. if that page itself is the data, ask for it by the link it is at, {}, with --web-page",
+            self.again,
+            Shown(url)
+        ))
+    }
+
     /// whether the hop that answered carried the credential.
     pub(crate) fn answered(&self) -> bool {
         self.answered
     }
 }
 
-/// the refusal of `response`, a web page where a file was expected after a saved credential went
-/// for `link`, as a site sends its sign-in page once a session ends. none when the person `asked`
-/// for a page or the link's name says it is one.
-pub(super) fn sign_in_page(response: &reqwest::Response, link: &Url, asked: bool) -> Option<Error> {
+/// the refusal of `response`, a web page from `answered` where a file was expected after a saved
+/// credential went for `link`, as a site sends its sign-in page once a session ends. a page the
+/// link itself answered with is the data when the person `asked` for a page or its own name
+/// says it is one; a page a redirect led to, at another origin or path, only when asked for, on
+/// the same site, at a link that names no sign-in page.
+pub(super) fn sign_in_page(
+    response: &reqwest::Response,
+    answered: &Url,
+    link: &Url,
+    asked: bool,
+) -> Option<Error> {
     let sent = response.extensions().get::<Sent>()?;
-    let page = response.status().is_success() && super::headers::is_html(response.headers());
-    (page && !asked && !names_a_page(link)).then(|| sent.signed_out(response.url()))
+    if !response.status().is_success() || !super::headers::is_html(response.headers()) {
+        return None;
+    }
+    let moved = answered.origin() != link.origin()
+        || answered.path().trim_end_matches('/') != link.path().trim_end_matches('/');
+    if !moved {
+        return (!(asked || names_a_page(answered))).then(|| sent.signed_out(answered));
+    }
+    let kept = asked && same_site(link, answered) && !names_a_sign_in(answered);
+    (!kept).then(|| sent.moved_out(answered))
+}
+
+/// whether `answered` is on `link`'s site: its host, but for a leading `www.`, on the same port,
+/// over https or the link's own scheme.
+fn same_site(link: &Url, answered: &Url) -> bool {
+    let host = |url: &Url| {
+        let host = url.host_str()?.to_ascii_lowercase();
+        Some(host.strip_prefix("www.").map(str::to_owned).unwrap_or(host))
+    };
+    host(link).is_some()
+        && host(link) == host(answered)
+        && link.port() == answered.port()
+        && (answered.scheme() == link.scheme() || answered.scheme() == "https")
+}
+
+/// the parts of a path, without an extension, that sites name a sign-in page by.
+const SIGN_IN: [&str; 19] = [
+    "login",
+    "log-in",
+    "log_in",
+    "logon",
+    "signin",
+    "sign-in",
+    "sign_in",
+    "sso",
+    "saml",
+    "saml2",
+    "oauth",
+    "oauth2",
+    "authorize",
+    "auth",
+    "cas",
+    "idp",
+    "shibboleth",
+    "session",
+    "sessions",
+];
+
+/// the query keys a sign-in page keeps its way back to the link under.
+const WAY_BACK: [&str; 16] = [
+    "next",
+    "return",
+    "returnto",
+    "return_to",
+    "returnurl",
+    "redirect",
+    "redirect_uri",
+    "redirect_url",
+    "redirect_to",
+    "continue",
+    "service",
+    "relaystate",
+    "samlrequest",
+    "came_from",
+    "goto",
+    "callback",
+];
+
+/// whether `url` names a sign-in page: a part of its path, as `/login` or `/SignIn.aspx`, or a
+/// way back to the link in its query, as `?next=`.
+fn names_a_sign_in(url: &Url) -> bool {
+    let known = |word: &str, list: &[&str]| list.iter().any(|name| word.eq_ignore_ascii_case(name));
+    url.path_segments().is_some_and(|mut parts| {
+        parts.any(|part| known(part.split('.').next().unwrap_or(part), &SIGN_IN))
+    }) || url.query_pairs().any(|(key, _)| known(&key, &WAY_BACK))
 }
 
 /// whether the last part of `link`'s path ends in a web page's extension.
@@ -207,6 +312,14 @@ fn challenge(headers: &HeaderMap) -> Option<String> {
     Some(scheme.trim_end_matches(',').to_ascii_lowercase())
 }
 
+/// the host of `url` as `NO_PROXY` lists it, an IPv6 address without its brackets.
+fn bare_host(url: &Url) -> String {
+    match url.host() {
+        Some(Host::Ipv6(ip)) => ip.to_string(),
+        _ => url.host_str().unwrap_or_default().to_owned(),
+    }
+}
+
 /// whether `url` names this machine: a loopback address, or `localhost`.
 fn is_loopback(url: &Url) -> bool {
     match url.host() {
@@ -219,22 +332,30 @@ fn is_loopback(url: &Url) -> bool {
     }
 }
 
-/// the cookie header for `cookies` with the run's own `jar` cookies for the same link, which
-/// win over a saved one of the same name since the site set them since. none when the result
-/// cannot be a header.
-fn cookie_header(cookies: &[&Cookie], jar: Option<&HeaderValue>) -> Option<HeaderValue> {
-    let jar = jar
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    let set: Vec<&str> = jar
-        .split(';')
-        .map(str::trim)
-        .filter(|pair| !pair.is_empty())
-        .collect();
-    let named = |name: &str| {
-        set.iter()
-            .any(|pair| pair.split_once('=').map_or(*pair, |(first, _)| first) == name)
+/// the cookie header for `cookies` with the run's own cookies for the same link, `run`: each
+/// header's cookies win by name over those of the headers after it, and all of them over a
+/// saved one, since the site set them since. none when the result cannot be a header.
+fn cookie_header(cookies: &[&Cookie], run: &[&HeaderValue]) -> Option<HeaderValue> {
+    let name = |pair: &str| {
+        pair.split_once('=')
+            .map_or(pair, |(first, _)| first)
+            .to_owned()
     };
+    let mut set: Vec<&str> = Vec::new();
+    for value in run {
+        for pair in value
+            .to_str()
+            .unwrap_or_default()
+            .split(';')
+            .map(str::trim)
+            .filter(|pair| !pair.is_empty())
+        {
+            if !set.iter().any(|kept| name(kept) == name(pair)) {
+                set.push(pair);
+            }
+        }
+    }
+    let named = |wanted: &str| set.iter().any(|pair| name(pair) == wanted);
     let mut ordered: Vec<&&Cookie> = cookies.iter().collect();
     // longer paths first, as RFC 6265 orders them
     ordered.sort_by_key(|cookie| std::cmp::Reverse(cookie.path.len()));
@@ -256,19 +377,30 @@ impl Net {
         mut self,
         find: impl FnOnce() -> Vec<Site> + Send + 'static,
     ) -> Net {
-        self.sites = Sites(LazyLock::new(Box::new(find)));
+        self.sites = Sites(Arc::new(LazyLock::new(Box::new(find))));
         self
     }
 
     /// whether a saved credential may go with a request for `url`: over https, or over plain
     /// http to this machine or to an origin `allowed_origins` lists, a network a person vouched
-    /// for. anywhere else plain http would show the credential to everyone on the way.
+    /// for, when no proxy carries it. anywhere else plain http would show the credential to
+    /// everyone on the way, and a proxy reads a plain http request whole.
     pub(super) fn carries(&self, url: &Url) -> bool {
         match url.scheme() {
             "https" => true,
-            "http" => is_loopback(url) || self.typed.allows(url),
+            "http" => {
+                self.vouched(url)
+                    && self
+                        .wire()
+                        .is_ok_and(|wire| wire.proxies.carrier(url).is_none())
+            }
             _ => false,
         }
+    }
+
+    /// whether `url` is on this machine or an origin `allowed_origins` lists.
+    fn vouched(&self, url: &Url) -> bool {
+        is_loopback(url) || self.typed.allows(url)
     }
 
     /// the saved credential for the host and port of `url`, when one may go with a request on
@@ -281,8 +413,8 @@ impl Net {
     }
 
     /// the headers a website's saved credential adds to a request for `url` on its
-    /// `first_origin`: its own, and a cookie header with its cookies that apply and the run's
-    /// own cookies for the link.
+    /// `first_origin`: its own, and a cookie header with its cookies that apply, the ones the
+    /// site set this run, which go nowhere else, and the run's shared ones for the link.
     pub(super) fn site_headers(
         &self,
         url: &Url,
@@ -298,12 +430,12 @@ impl Net {
             .iter()
             .filter(|cookie| cookie.applies(url, now))
             .collect();
-        if !cookies.is_empty() {
-            let jar = self
-                .wire()
-                .ok()
-                .and_then(|wire| wire.cookies.snapshot(url).0);
-            if let Some(value) = cookie_header(&cookies, jar.as_ref()) {
+        let jar = self.wire().ok().map(|wire| &wire.cookies);
+        let kept = jar.and_then(|jar| jar.kept(&site.named(), url));
+        if !cookies.is_empty() || kept.is_some() {
+            let shared = jar.and_then(|jar| jar.snapshot(url).0);
+            let run: Vec<&HeaderValue> = kept.iter().chain(&shared).collect();
+            if let Some(value) = cookie_header(&cookies, &run) {
                 headers.push((header::COOKIE, value));
             }
         }
@@ -381,9 +513,17 @@ impl Net {
             ),
         );
         if !self.carries(url) {
-            return Some(error.help(
-                "fetchloom sends a key over plain http only to this machine or to an origin allowed_origins lists, since anyone on the way could read it there: ask the site for an https link",
-            ));
+            let proxy = self
+                .vouched(url)
+                .then(|| self.wire().ok()?.proxies.carrier(url));
+            return Some(error.help(match proxy.flatten() {
+                Some(proxy) => format!(
+                    "a proxy, here {}, reads a plain http request whole, so fetchloom sends no key through one: add {} to NO_PROXY to send the request straight there, or ask the site for an https link",
+                    proxy.shown,
+                    bare_host(url)
+                ),
+                None => "fetchloom sends a key over plain http only to this machine or to an origin allowed_origins lists, since anyone on the way could read it there: ask the site for an https link".to_owned(),
+            }));
         }
         let way = challenge(headers);
         let account = Account::Login(named.clone());

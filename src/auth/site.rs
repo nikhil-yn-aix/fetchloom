@@ -79,9 +79,18 @@ pub(crate) struct Cookie {
     pub(crate) expires: Option<i64>,
 }
 
-/// the moment `seconds` after 1970 is, or 1970 itself for a time before it.
-fn at(seconds: i64) -> SystemTime {
-    UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).unwrap_or(0))
+/// the last second of year 9999, which every system's clock can hold, while a later moment, as
+/// one past year 30828 on windows, overflows it.
+const LATEST: u64 = 253_402_300_799;
+
+/// the moment `seconds` after 1970 is: 1970 itself for a time before it, and the last second of
+/// year 9999 for one past that, so a cookie set to last for ever does.
+pub(crate) fn moment(seconds: i64) -> SystemTime {
+    let seconds = u64::try_from(seconds).unwrap_or(0);
+    UNIX_EPOCH
+        .checked_add(Duration::from_secs(seconds))
+        .filter(|_| seconds <= LATEST)
+        .unwrap_or_else(|| UNIX_EPOCH + Duration::from_secs(LATEST))
 }
 
 /// `host` without the `:port` a site's host may end with.
@@ -188,7 +197,7 @@ impl Saved {
                         value: cookie.value.clone(),
                         path: cookie.path.clone(),
                         secure: cookie.secure,
-                        expires: cookie.expires.map(at),
+                        expires: cookie.expires.map(moment),
                     })
                     .collect(),
             ),
@@ -214,15 +223,13 @@ pub(crate) fn host(typed: &str) -> Option<String> {
 
 /// the header a saved key goes in, from the name a person typed, or why no key may go in it.
 pub(crate) fn header_name(typed: &str) -> Result<HeaderName, Error> {
+    // what was typed may hold the key itself, as `X-API-Key: sk_…` does, so none of it is told
     let name = HeaderName::from_bytes(typed.trim().as_bytes()).map_err(|_| {
         Error::new(
             Kind::Usage,
-            format!(
-                "\"{}\" is not a header name",
-                crate::net::mask_query(typed).escape_debug()
-            ),
+            "--header takes a header's name alone, which holds no `:`, space or other character a name cannot",
         )
-        .help("give the name alone, such as `--header X-API-Key`, and type its value when asked")
+        .help("give the name, as `--header X-API-Key`, and type its value when asked, where it stays hidden; a script pipes it in with --with-token")
     })?;
     if name.as_str() == "cookie" {
         return Err(
@@ -273,6 +280,16 @@ fn origin(var: Var<'_>, place: store::Place) -> Origin {
                 .join("credentials.json"),
         ),
     }
+}
+
+/// the most bytes windows' credential store keeps for an entry, `CRED_MAX_CREDENTIAL_BLOB_SIZE`.
+const WINDOWS_ENTRY: usize = 2_560;
+
+/// whether `saved` outgrows windows' credential store, which keeps [`WINDOWS_ENTRY`] bytes an
+/// entry and takes the saved text as UTF-16, two bytes a unit.
+pub(crate) fn too_big_for_windows(saved: &Saved) -> bool {
+    serde_json::to_string(saved)
+        .is_ok_and(|text| text.encode_utf16().count().saturating_mul(2) > WINDOWS_ENTRY)
 }
 
 /// saves `saved` for `host` in `place`, in place of what was saved for it before. returns

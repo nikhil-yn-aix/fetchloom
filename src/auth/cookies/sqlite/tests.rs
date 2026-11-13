@@ -2,6 +2,9 @@ use rusqlite::Connection;
 
 use super::*;
 
+#[cfg(test)]
+mod built;
+
 /// a database SQLite writes at `path` with pages of `page_size` bytes, in `journal` mode.
 fn written(path: &Path, page_size: u32, journal: &str) -> Connection {
     let db = Connection::open(path).unwrap();
@@ -44,9 +47,12 @@ fn row(at: i64) -> (String, String, Vec<u8>, i64, f64) {
         value,
         at.to_be_bytes().to_vec(),
         number,
-        // a whole number in a REAL column is stored as an integer, which SQLite's affinity reads
-        // back as REAL; cookie tables keep no reals, so the reader takes values as stored
-        (f64::from(u32::try_from(at).unwrap()) + 0.5) / 3.0,
+        // SQLite keeps a whole number in a REAL column as an integer, and reads it as a real
+        if at % 4 == 0 {
+            f64::from(u32::try_from(at).unwrap())
+        } else {
+            (f64::from(u32::try_from(at).unwrap()) + 0.5) / 3.0
+        },
     )
 }
 
@@ -177,43 +183,402 @@ fn what_is_no_database_is_refused_and_a_missing_table_named() {
 
 #[test]
 fn columns_are_read_from_the_statement_that_made_the_table() {
+    let read: Vec<_> = columns(
+        "CREATE TABLE moz_cookies (id INTEGER PRIMARY KEY, originAttributes TEXT NOT NULL DEFAULT '', \
+         name TEXT, \"value\" TEXT, [host] TEXT, expiry INTEGER DEFAULT (1 + 2), \
+         CONSTRAINT moz_uniqueid UNIQUE (name, host, path, originAttributes))",
+    )
+    .into_iter()
+    .map(|column| (column.name, column.rowid, column.default))
+    .collect();
+    let text = |text: &str| Some(Value::Text(text.to_owned()));
     assert_eq!(
-        columns(
-            "CREATE TABLE moz_cookies (id INTEGER PRIMARY KEY, originAttributes TEXT NOT NULL DEFAULT '', \
-             name TEXT, \"value\" TEXT, [host] TEXT, expiry INTEGER DEFAULT (1 + 2), \
-             CONSTRAINT moz_uniqueid UNIQUE (name, host, path, originAttributes))"
-        ),
+        read,
         [
-            ("id".to_owned(), true),
-            ("originAttributes".to_owned(), false),
-            ("name".to_owned(), false),
-            ("value".to_owned(), false),
-            ("host".to_owned(), false),
-            ("expiry".to_owned(), false),
+            ("id".to_owned(), true, Some(Value::Null)),
+            ("originAttributes".to_owned(), false, text("")),
+            ("name".to_owned(), false, Some(Value::Null)),
+            ("value".to_owned(), false, Some(Value::Null)),
+            ("host".to_owned(), false, Some(Value::Null)),
+            // an expression SQLite works out, which ALTER TABLE never adds a column with
+            ("expiry".to_owned(), false, None),
         ]
     );
 }
 
-/// a database with any of its bytes changed, and any log beside it, never panics the reader:
-/// it reads, or refuses.
+/// a row written before `ALTER TABLE ADD COLUMN` lacks the columns added since, which SQLite
+/// reads as their defaults, by the affinity each column's type gives it, and a REAL column's whole
+/// numbers, which SQLite keeps as integers, read as reals.
 #[test]
-fn fuzz_cookie_databases() {
+fn a_row_older_than_a_column_reads_its_default() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("cookies.sqlite");
-    let db = written(&path, 512, "DELETE");
-    insert(&db, 0..40);
-    drop(db);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, kept TEXT); INSERT INTO t (kept) VALUES ('old');",
+    )
+    .unwrap();
+    let added = [
+        ("a", "INTEGER DEFAULT 0"),
+        ("b", "TEXT DEFAULT ''"),
+        ("c", "TEXT DEFAULT 7"),
+        ("d", "INTEGER DEFAULT '7'"),
+        ("e", "INTEGER DEFAULT 'x'"),
+        ("f", "REAL DEFAULT 2"),
+        ("g", "REAL DEFAULT 1.5"),
+        ("h", "INTEGER DEFAULT 2.0"),
+        ("i", "NUMERIC DEFAULT '3.5'"),
+        ("j", "DEFAULT 'abc'"),
+        ("k", "BLOB DEFAULT X'00fF'"),
+        ("l", "INTEGER DEFAULT -3"),
+        ("m", "INTEGER DEFAULT 0x10"),
+        ("n", "TEXT DEFAULT NULL"),
+        ("o", "INTEGER DEFAULT TRUE"),
+        ("p", "INTEGER"),
+        ("q", "VARCHAR(20) DEFAULT 'it''s'"),
+        ("r", "DOUBLE PRECISION DEFAULT +4"),
+        ("s", "INTEGER NOT NULL DEFAULT 5"),
+        ("t u", "TEXT COLLATE NOCASE DEFAULT 'v'"),
+    ];
+    for (name, definition) in added {
+        db.execute_batch(&format!("ALTER TABLE t ADD \"{name}\" {definition}"))
+            .unwrap();
+    }
+    db.execute_batch("INSERT INTO t (kept, f, g) VALUES ('new', 9, 2.5)")
+        .unwrap();
+    let names: Vec<&str> = ["id", "kept"]
+        .into_iter()
+        .chain(added.iter().map(|(name, _)| *name))
+        .collect();
+    let ours = Database::open(&path).unwrap().rows("t", &names).unwrap();
+    let mut statement = db.prepare("SELECT * FROM t ORDER BY rowid").unwrap();
+    let theirs: Vec<Vec<Value>> = statement
+        .query_map([], |row| {
+            (0..names.len())
+                .map(|at| {
+                    Ok(match row.get_ref(at)? {
+                        rusqlite::types::ValueRef::Null => Value::Null,
+                        rusqlite::types::ValueRef::Integer(integer) => Value::Integer(integer),
+                        rusqlite::types::ValueRef::Real(real) => Value::Real(real),
+                        rusqlite::types::ValueRef::Text(text) => {
+                            Value::Text(String::from_utf8(text.to_vec()).unwrap())
+                        }
+                        rusqlite::types::ValueRef::Blob(blob) => Value::Blob(blob.to_vec()),
+                    })
+                })
+                .collect()
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for (row, (ours, theirs)) in ours.iter().zip(&theirs).enumerate() {
+        for (name, (a, b)) in names.iter().zip(ours.iter().zip(theirs)) {
+            assert_eq!(a, b, "row {row}, column {name}");
+        }
+    }
+    assert_eq!(ours.len(), 2);
+}
+
+/// a statement whose last `)` comes before its `(`, and a row whose header claims more than
+/// memory, are refused rather than panic.
+#[test]
+fn a_broken_statement_or_row_is_refused_without_a_panic() {
+    for sql in [")(", "CREATE TABLE t ) (", ")x(a TEXT", "CREATE TABLE t(a"] {
+        let read: Vec<String> = columns(sql).into_iter().map(|column| column.name).collect();
+        let expected: &[&str] = if sql.ends_with("(a") || sql.ends_with("TEXT") {
+            &["a"]
+        } else {
+            &[]
+        };
+        assert_eq!(read, expected, "{sql}");
+    }
+    // a header of the largest length a varint gives, then a value of one byte
+    let record = [[0xff; 9].as_slice(), &[1]].concat();
+    assert!(decode(&record).is_err());
+}
+
+/// a default in parentheses of any depth, as a crafted statement nests one a hundred thousand
+/// deep, reads in a loop rather than a call for each, so it never runs out of stack; one whose
+/// parentheses never close is no constant.
+#[test]
+fn a_default_in_parentheses_of_any_depth_reads_without_running_out_of_stack() {
+    let deep = 100_000;
+    let nested = format!(
+        "CREATE TABLE t(a INTEGER DEFAULT {}7 {}, b)",
+        "( ".repeat(deep),
+        ") ".repeat(deep)
+    );
+    let read = columns(&nested);
+    assert_eq!(read.len(), 2);
+    assert_eq!(read[0].default, Some(Value::Integer(7)));
+    let unclosed = format!("CREATE TABLE t(a INTEGER DEFAULT {}7)", "(".repeat(deep));
+    assert_eq!(columns(&unclosed)[0].default, None);
+}
+
+/// SQLite's variable-length integer for `value`, as `varint` reads it.
+fn put_varint(value: u64) -> Vec<u8> {
+    if value > 0x00ff_ffff_ffff_ffff {
+        let mut bytes: Vec<u8> = (0..8)
+            .rev()
+            .map(|at| 0x80 | u8::try_from((value >> (8 + 7 * at)) & 0x7f).unwrap())
+            .collect();
+        bytes.push(u8::try_from(value & 0xff).unwrap());
+        return bytes;
+    }
+    let mut groups = vec![u8::try_from(value & 0x7f).unwrap()];
+    let mut rest = value >> 7;
+    while rest > 0 {
+        groups.push(0x80 | u8::try_from(rest & 0x7f).unwrap());
+        rest >>= 7;
+    }
+    groups.reverse();
+    groups
+}
+
+/// a record of text values, as a table's row holds them.
+fn texts(values: &[&str]) -> Vec<u8> {
+    let kinds: Vec<u8> = values
+        .iter()
+        .flat_map(|value| put_varint(13 + 2 * value.len() as u64))
+        .collect();
+    let mut record = put_varint(1 + kinds.len() as u64);
+    record.extend(kinds);
+    for value in values {
+        record.extend_from_slice(value.as_bytes());
+    }
+    record
+}
+
+/// a table leaf page of `page_size` bytes holding `cells`, each a rowid and its record, with
+/// the cell pointers `order` gives, by index, or each once in turn.
+fn leaf(
+    page_size: usize,
+    head: usize,
+    cells: &[(i64, Vec<u8>)],
+    order: Option<&[usize]>,
+) -> Vec<u8> {
+    let mut page = vec![0; page_size];
+    let mut end = page_size;
+    let mut offsets = Vec::new();
+    for (rowid, record) in cells {
+        let mut cell = put_varint(record.len() as u64);
+        cell.extend(put_varint(rowid.cast_unsigned()));
+        cell.extend_from_slice(record);
+        end -= cell.len();
+        page[end..end + cell.len()].copy_from_slice(&cell);
+        offsets.push(u16::try_from(end).unwrap());
+    }
+    let order: Vec<usize> = order.map_or_else(|| (0..cells.len()).collect(), <[usize]>::to_vec);
+    page[head] = 0x0d;
+    page[head + 3..head + 5].copy_from_slice(&u16::try_from(order.len()).unwrap().to_be_bytes());
+    page[head + 5..head + 7].copy_from_slice(&u16::try_from(end).unwrap().to_be_bytes());
+    for (at, index) in order.iter().enumerate() {
+        let pointer = head + 8 + 2 * at;
+        page[pointer..pointer + 2].copy_from_slice(&offsets[*index].to_be_bytes());
+    }
+    page
+}
+
+/// a table interior page whose cells point at `children`, then at `right`.
+fn interior(page_size: usize, children: &[u32], right: u32) -> Vec<u8> {
+    let mut page = vec![0; page_size];
+    let mut end = page_size;
+    page[0] = 0x05;
+    page[3..5].copy_from_slice(&u16::try_from(children.len()).unwrap().to_be_bytes());
+    page[8..12].copy_from_slice(&right.to_be_bytes());
+    for (at, child) in children.iter().enumerate() {
+        let mut cell = child.to_be_bytes().to_vec();
+        cell.extend(put_varint(at as u64 + 1));
+        end -= cell.len();
+        page[end..end + cell.len()].copy_from_slice(&cell);
+        page[12 + 2 * at..14 + 2 * at].copy_from_slice(&u16::try_from(end).unwrap().to_be_bytes());
+    }
+    page[5..7].copy_from_slice(&u16::try_from(end).unwrap().to_be_bytes());
+    page
+}
+
+/// a database laid out page by page: page 1 holds the schema, whose one table `t` has one
+/// text column and its tree at page 2, then `pages` from page 2 on.
+fn laid_out(page_size: usize, pages: &[Vec<u8>]) -> Vec<u8> {
+    let schema = [(1, {
+        let mut record = texts(&["table", "t", "t"]);
+        // the root page, an integer of one byte, then the statement
+        let sql = "CREATE TABLE t(a)";
+        let header = record[0];
+        record.insert(usize::from(header), 1);
+        record.insert(
+            usize::from(header) + 1,
+            u8::try_from(13 + 2 * sql.len()).unwrap(),
+        );
+        record[0] = header + 2;
+        record.push(2);
+        record.extend_from_slice(sql.as_bytes());
+        record
+    })];
+    let mut first = leaf(page_size, 100, &schema, None);
+    first[..16].copy_from_slice(b"SQLite format 3\0");
+    let size = if page_size == 65_536 {
+        1
+    } else {
+        u16::try_from(page_size).unwrap()
+    };
+    first[16..18].copy_from_slice(&size.to_be_bytes());
+    first[18] = 1;
+    first[19] = 1;
+    first[21..24].copy_from_slice(&[64, 32, 32]);
+    first[28..32].copy_from_slice(&u32::try_from(pages.len() + 1).unwrap().to_be_bytes());
+    first[44..48].copy_from_slice(&4_u32.to_be_bytes());
+    first[56..60].copy_from_slice(&1_u32.to_be_bytes());
+    [vec![first], pages.to_vec()].concat().concat()
+}
+
+/// a table whose tree reaches a page more than once, by two cells, a cell and the last
+/// pointer, or a cell pointer listed twice, is refused rather than walked once a path: a tree of
+/// a dozen such pages would otherwise give 3 to the 12th power rows.
+#[test]
+fn a_page_reached_twice_is_refused() {
+    let size = 512;
+    let row = |rowid| (rowid, texts(&["a cookie"]));
+    let one = leaf(size, 0, &[row(1)], None);
+    let shared = laid_out(size, &[interior(size, &[3, 3], 3), one.clone()]);
+    let mut levels: Vec<Vec<u8>> = (0..12)
+        .map(|level| interior(size, &[3 + level, 3 + level], 3 + level))
+        .collect();
+    levels.push(one);
+    let deep = laid_out(size, &levels);
+    let listed_twice = laid_out(size, &[leaf(size, 0, &[row(1), row(2)], Some(&[0, 1, 0]))]);
+    for (case, bytes) in [
+        ("shared", shared),
+        ("deep", deep),
+        ("listed twice", listed_twice),
+    ] {
+        let read = Database::parse(bytes, None).unwrap().rows("t", &["a"]);
+        assert!(
+            read.as_ref()
+                .is_err_and(|Broken(why)| why.contains("twice")),
+            "{case}: {:?}",
+            read.map(|rows| rows.len())
+        );
+    }
+    // a row longer than its page, whose overflow chain runs back into the page that holds it
+    let record = texts(&["x".repeat(2_000).as_str()]);
+    let local = Database::parse(laid_out(size, &[leaf(size, 0, &[row(1)], None)]), None)
+        .unwrap()
+        .local(record.len());
+    let mut cell = put_varint(record.len() as u64);
+    cell.extend(put_varint(1));
+    cell.extend_from_slice(&record[..local]);
+    cell.extend_from_slice(&2_u32.to_be_bytes());
+    let mut spilled = vec![0; size];
+    let start = size - cell.len();
+    spilled[0] = 0x0d;
+    spilled[3..5].copy_from_slice(&1_u16.to_be_bytes());
+    spilled[5..7].copy_from_slice(&u16::try_from(start).unwrap().to_be_bytes());
+    spilled[8..10].copy_from_slice(&u16::try_from(start).unwrap().to_be_bytes());
+    spilled[start..].copy_from_slice(&cell);
+    let read = Database::parse(laid_out(size, &[spilled]), None)
+        .unwrap()
+        .rows("t", &["a"]);
+    assert!(
+        read.as_ref()
+            .is_err_and(|Broken(why)| why.contains("twice")),
+        "{read:?}"
+    );
+}
+
+/// a log's commit may claim more pages than the file and the log hold, as a crafted one does
+/// to make a loop of overflow pages run for ever; the reader counts only those it holds. and a
+/// table of more bytes than the reader's budget is refused.
+#[test]
+fn pages_and_bytes_are_kept_to_what_the_files_hold() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("cookies.sqlite");
+    let db = written(&path, 1024, "WAL");
+    insert(&db, 0..30);
     let file = std::fs::read(&path).unwrap();
-    bolero::check!()
-        .with_type::<(Vec<(u16, u8)>, Vec<u8>)>()
-        .for_each(|(changes, log)| {
-            let mut bytes = file.clone();
-            for (at, byte) in changes {
-                let at = usize::from(*at) % bytes.len();
-                bytes[at] = *byte;
-            }
-            if let Ok(database) = Database::parse(bytes, Some(log)) {
-                let _ = database.rows("cookies", &["name", "value", "number"]);
-            }
-        });
+    let mut log = std::fs::read(folder.path().join("cookies.sqlite-wal")).unwrap();
+    // the last frame commits; claim the most pages there are, and sum the frames again
+    let frame = 24 + 1024;
+    let last = 32 + (log.len() - 32) / frame * frame - frame;
+    log[last + 4..last + 8].copy_from_slice(&u32::MAX.to_be_bytes());
+    let mut sums = checksum((0, 0), &log[..24], false);
+    for at in (32..log.len()).step_by(frame) {
+        sums = checksum(
+            checksum(sums, &log[at..at + 8], false),
+            &log[at + 24..at + frame],
+            false,
+        );
+        log[at + 16..at + 20].copy_from_slice(&sums.0.to_be_bytes());
+        log[at + 20..at + 24].copy_from_slice(&sums.1.to_be_bytes());
+    }
+    let held = u32::try_from(file.len() / 1024 + (log.len() - 32) / frame).unwrap();
+    let database = Database::parse(file.clone(), Some(&log)).unwrap();
+    assert!(database.pages <= held, "{} pages", database.pages);
+    let mut database = Database::parse(file, Some(&log)).unwrap();
+    database.budget = 1_000;
+    let read = database.rows("cookies", &["name", "value"]);
+    assert!(read.is_err_and(|Broken(why)| why.contains("larger than")));
+}
+
+/// cells that share bytes, as a run of 01 bytes is a cell at every offset, are refused: one leaf
+/// of 64 KiB would otherwise give 21,800 rows.
+#[test]
+fn cells_that_overlap_are_refused() {
+    let size = 65_536;
+    let count = 21_800;
+    let start = 8 + 2 * count;
+    let mut page = vec![0; size];
+    page[0] = 0x0d;
+    page[3..5].copy_from_slice(&u16::try_from(count).unwrap().to_be_bytes());
+    page[5..7].copy_from_slice(&u16::try_from(start).unwrap().to_be_bytes());
+    for at in 0..count {
+        let offset = u16::try_from(start + at).unwrap().to_be_bytes();
+        page[8 + 2 * at..10 + 2 * at].copy_from_slice(&offset);
+    }
+    page[start..].fill(1);
+    let read = Database::parse(laid_out(size, &[page]), None)
+        .unwrap()
+        .rows("t", &["a"]);
+    assert!(
+        read.as_ref()
+            .is_err_and(|Broken(why)| why.contains("overlap")),
+        "{:?}",
+        read.map(|rows| rows.len())
+    );
+}
+
+/// the budget counts what a read builds, not only the bytes it reads: a value for each byte of
+/// a row's header, so a header of nothing but nulls is refused before it is decoded, and each
+/// row handed back with each column asked for.
+#[test]
+fn the_budget_counts_the_values_a_read_builds() {
+    let size = 65_536;
+    // one row whose header holds 60,000 nulls, in 60 KB of the file
+    let mut record = put_varint(60_003);
+    record.extend(vec![0; 60_000]);
+    let nulls = laid_out(size, &[leaf(size, 0, &[(1, record)], None)]);
+    // 5,000 rows of no values, each read for nine columns
+    let empty: Vec<(i64, Vec<u8>)> = (1..=5_000).map(|rowid| (rowid, texts(&[]))).collect();
+    let many = laid_out(size, &[leaf(size, 0, &empty, None)]);
+    let wanted = ["a"; 9];
+    for (case, bytes, stored) in [("nulls", nulls, 60_003), ("rows", many, 5_000)] {
+        assert!(bytes.len() < 1 << 20, "{case}: {stored}");
+        let mut database = Database::parse(bytes, None).unwrap();
+        database.budget = 1 << 20;
+        let read = database.rows("t", &wanted);
+        assert!(
+            read.as_ref()
+                .is_err_and(|Broken(why)| why.contains("larger than")),
+            "{case}: {:?}",
+            read.map(|rows| rows.len())
+        );
+    }
+}
+
+/// a database a fuzzer plans, built as SQLite writes one and then bent as a crafted file would
+/// be, never panics the reader or the browsers' readers over it, nor makes them give more rows
+/// than its pages hold; unbent, it reads as it was built.
+#[test]
+fn fuzz_cookie_databases() {
+    bolero::check!().for_each(built::exercise);
 }

@@ -4,7 +4,9 @@
 #![cfg(debug_assertions)]
 
 use crate::auth::with_stdin;
-use crate::support::{Part, Result, Routes, Running, Sandbox, Server, file, json, reply, text};
+use crate::support::{
+    Part, Proxy, Result, Routes, Running, Sandbox, Server, file, json, reply, text,
+};
 
 /// the host and port of a server on this machine, as `auth login` takes it.
 fn host_of(server: &Routes) -> String {
@@ -93,6 +95,75 @@ fn a_token_goes_to_its_own_host_and_never_after_a_redirect_leaves_it() -> Result
     Ok(())
 }
 
+/// a proxy reads a plain http request whole, so neither a saved token nor a `.netrc` login goes
+/// to a site on this machine through one; `NO_PROXY` sends the request straight there.
+#[test]
+fn no_key_goes_over_plain_http_through_a_proxy() -> Result {
+    let sandbox = Sandbox::new()?;
+    let proxy = Proxy::start()?;
+    let csv = || file(b"a,b\n", "\"v1\"");
+    let site = Routes::start(vec![("/data.csv".to_owned(), csv())])?;
+    let lab = Routes::start(vec![("/data.csv".to_owned(), csv())])?;
+    let refused = |challenge: &str| {
+        reply(
+            "401 Unauthorized",
+            &[("WWW-Authenticate", challenge), ("Content-Length", "0")],
+            b"",
+        )
+    };
+    site.turns("/data.csv", vec![refused("Bearer realm=\"lab\"")]);
+    lab.turns("/data.csv", vec![refused("Basic realm=\"lab\"")]);
+    sign_in_with_token(&sandbox, &host_of(&site), "t-proxied")?;
+    let login = with_stdin(
+        sandbox.command(&["auth", "login", &host_of(&lab), "--with-token"]),
+        "ada:pw-proxied\n",
+    )?;
+    assert!(login.status.success(), "{}", text(&login.stderr)?);
+    let mut asked = Vec::new();
+    for (server, dir) in [(&site, "one"), (&lab, "two")] {
+        let link = format!("{}/data.csv", server.url);
+        let proxied = sandbox
+            .command(&["--json", "get", &link, "--dir", "proxied"])
+            .env("HTTP_PROXY", &proxy.url)
+            .env("NO_PROXY", "")
+            .env("no_proxy", "")
+            .output()?;
+        assert_eq!(
+            proxied.status.code(),
+            Some(40),
+            "{}",
+            text(&proxied.stdout)?
+        );
+        let error = &json(&proxied)?["errors"][0];
+        assert_eq!(error["kind"], "auth.required");
+        assert_eq!(
+            error["help"],
+            format!(
+                "a proxy, here {}, reads a plain http request whole, so fetchloom sends no key through one: add 127.0.0.1 to NO_PROXY to send the request straight there, or ask the site for an https link",
+                proxy.url
+            )
+        );
+        asked.push(format!("get {link} http/1.1"));
+        assert_eq!(proxy.asked(), asked);
+        let straight = sandbox
+            .command(&["get", &link, "--dir", dir])
+            .env("HTTP_PROXY", &proxy.url)
+            .env("NO_PROXY", "127.0.0.1")
+            .output()?;
+        assert!(straight.status.success(), "{}", text(&straight.stderr)?);
+        assert_eq!(proxy.asked(), asked);
+    }
+    assert_eq!(
+        heard(&site, "authorization"),
+        [None, Some("bearer t-proxied".to_owned())]
+    );
+    assert_eq!(
+        heard(&lab, "authorization"),
+        [None, Some("basic ywrhonb3lxbyb3hpzwq=".to_owned())]
+    );
+    Ok(())
+}
+
 #[test]
 fn a_refused_token_is_named_with_the_command_that_saves_a_new_one() -> Result {
     let sandbox = Sandbox::new()?;
@@ -136,14 +207,30 @@ fn a_sign_in_page_after_a_saved_token_names_the_command_that_saves_a_new_one() -
             page,
         ),
     )])?;
-    site.change(vec![(
-        "/data".to_owned(),
+    let to_login = || {
         reply(
             "302 Found",
             &[("Location", "/login"), ("Content-Length", "0")],
             b"",
+        )
+    };
+    let notes = b"<html><body>the notes</body></html>";
+    let notes_length = notes.len().to_string();
+    site.change(vec![
+        ("/data".to_owned(), to_login()),
+        ("/report.html".to_owned(), to_login()),
+        (
+            "/notes".to_owned(),
+            reply(
+                "200 OK",
+                &[
+                    ("Content-Type", "text/html"),
+                    ("Content-Length", &notes_length),
+                ],
+                notes,
+            ),
         ),
-    )]);
+    ]);
     let host = host_of(&site);
     sign_in_with_token(&sandbox, &host, "t-old")?;
     let link = format!("{}/data", site.url);
@@ -164,23 +251,102 @@ fn a_sign_in_page_after_a_saved_token_names_the_command_that_saves_a_new_one() -
     );
     assert!(!stderr.contains("t-old"), "{stderr}");
     assert!(!sandbox.work().join("data.csv").exists());
-    let asked = sandbox.run(&["get", &link, "-o", "login.html", "--web-page"])?;
+    // a page the link moved to is no page the person asked for, nor one a `.html` link named
+    for (moved, asked) in [
+        (link.clone(), true),
+        (format!("{}/report.html", site.url), false),
+    ] {
+        let mut args = vec!["get", moved.as_str(), "-o", "moved.html"];
+        if asked {
+            args.push("--web-page");
+        }
+        let refused = sandbox.run(&args)?;
+        let stderr = text(&refused.stderr)?;
+        assert_eq!(refused.status.code(), Some(40), "{moved}: {stderr}");
+        assert!(stderr.contains("such as its sign-in page"), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "if that page itself is the data, ask for it by the link it is at, {}/login, with --web-page",
+                site.url
+            )),
+            "{stderr}"
+        );
+        assert!(!sandbox.work().join("moved.html").exists());
+    }
+    let notes_link = format!("{}/notes", site.url);
+    let asked = sandbox.run(&["get", &notes_link, "-o", "notes.html", "--web-page"])?;
     assert!(asked.status.success(), "{}", text(&asked.stderr)?);
-    assert_eq!(std::fs::read(sandbox.work().join("login.html"))?, page);
+    assert_eq!(std::fs::read(sandbox.work().join("notes.html"))?, notes);
     // a page data.toml asks for is the data when its pin is fetched again, as in a clone
-    let added = sandbox.run(&["add", &link, "--web-page", "--as", "notes"])?;
+    let added = sandbox.run(&["add", &notes_link, "--web-page", "--as", "notes"])?;
     assert!(added.status.success(), "{}", text(&added.stderr)?);
     crate::support::delete_folder(&sandbox.cache())?;
     crate::support::delete_folder(&sandbox.work().join("data"))?;
     sandbox.allow(&site.url);
     let synced = sandbox.run(&["sync"])?;
     assert!(synced.status.success(), "{}", text(&synced.stderr)?);
-    assert_eq!(std::fs::read(sandbox.work().join("data/notes/data"))?, page);
+    assert_eq!(
+        std::fs::read(sandbox.work().join("data/notes/notes"))?,
+        notes
+    );
     Ok(())
 }
 
 /// a website that refuses a link and names no way in is offered each way to sign in: in its
 /// help, and at a terminal as a choice that saves the key and runs the command again.
+/// a page the site moved the link to, as a release's latest notes are, is the data when asked
+/// for, though a saved token went; unasked, the help names the link the page is at.
+#[test]
+fn a_page_a_signed_in_site_moved_the_link_to_is_the_data_when_asked() -> Result {
+    let sandbox = Sandbox::new()?;
+    let notes = b"<html><body>the v3 notes</body></html>";
+    let length = notes.len().to_string();
+    let site = Routes::start(vec![
+        (
+            "/latest".to_owned(),
+            reply(
+                "302 Found",
+                &[("Location", "/v3/"), ("Content-Length", "0")],
+                b"",
+            ),
+        ),
+        (
+            "/v3/".to_owned(),
+            reply(
+                "200 OK",
+                &[("Content-Type", "text/html"), ("Content-Length", &length)],
+                notes,
+            ),
+        ),
+    ])?;
+    sign_in_with_token(&sandbox, &host_of(&site), "t-1")?;
+    let latest = format!("{}/latest", site.url);
+    let unasked = sandbox.run(&["get", &latest, "-o", "v3.html"])?;
+    let stderr = text(&unasked.stderr)?;
+    assert_eq!(unasked.status.code(), Some(40), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "if that page itself is the data, ask for it by the link it is at, {}/v3/, with --web-page",
+            site.url
+        )),
+        "{stderr}"
+    );
+    assert!(!sandbox.work().join("v3.html").exists());
+    let asked = sandbox.run(&["get", &latest, "-o", "v3.html", "--web-page"])?;
+    assert!(asked.status.success(), "{}", text(&asked.stderr)?);
+    assert_eq!(std::fs::read(sandbox.work().join("v3.html"))?, notes);
+    assert_eq!(
+        heard(&site, "authorization"),
+        [
+            Some("bearer t-1".to_owned()),
+            Some("bearer t-1".to_owned()),
+            Some("bearer t-1".to_owned()),
+            Some("bearer t-1".to_owned())
+        ]
+    );
+    Ok(())
+}
+
 #[test]
 fn a_website_that_refuses_is_offered_each_way_in() -> Result {
     let sandbox = Sandbox::new()?;
@@ -298,7 +464,10 @@ fn a_header_goes_to_its_own_host_by_the_name_the_site_reads() -> Result {
             "--header does not take Transfer-Encoding, which fetchloom or HTTP itself sets on each request",
         ),
         ("Cookie", "--header does not take Cookie"),
-        ("X API", "\"X API\" is not a header name"),
+        (
+            "X-API-Key: sk_live_secret",
+            "--header takes a header's name alone, which holds no `:`, space or other character a name cannot",
+        ),
     ] {
         let refused = with_stdin(
             sandbox.command(&[
@@ -314,6 +483,8 @@ fn a_header_goes_to_its_own_host_by_the_name_the_site_reads() -> Result {
         )?;
         assert_eq!(refused.status.code(), Some(2), "{name}");
         assert_eq!(json(&refused)?["errors"][0]["message"], said);
+        let told = [refused.stdout, refused.stderr].concat();
+        assert!(!text(&told)?.contains("sk_live_secret"), "{}", text(&told)?);
     }
     let login = with_stdin(
         sandbox.command(&[
@@ -405,6 +576,30 @@ fn cookies_from_a_file_go_to_their_host_by_path_and_secure_flag() -> Result {
     Ok(())
 }
 
+/// a cookie set to last longer than any clock can count, as a broken export may write it, is
+/// kept and told as lasting to year 9999, rather than crashing the sign-in or the listing.
+#[test]
+fn a_cookie_that_never_ends_is_kept_without_a_crash() -> Result {
+    let sandbox = Sandbox::new()?;
+    let site = Routes::start(vec![("/data.csv".to_owned(), file(b"a,b\n", "\"v1\""))])?;
+    let host = host_of(&site);
+    let cookies = line("127.0.0.1", "/", false, i64::MAX, "forever", "f-value");
+    std::fs::write(sandbox.work().join("cookies.txt"), cookies)?;
+    let login = sandbox.run(&["auth", "login", &host, "--cookies", "cookies.txt", "--yes"])?;
+    let stderr = text(&login.stderr)?;
+    assert!(login.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("forever · 127.0.0.1 · expires 9999-12-31"),
+        "{stderr}"
+    );
+    let listed = sandbox.run(&["auth", "--offline"])?;
+    assert!(listed.status.success(), "{}", text(&listed.stderr)?);
+    let output = sandbox.run(&["get", &format!("{}/data.csv", site.url)])?;
+    assert!(output.status.success(), "{}", text(&output.stderr)?);
+    assert_eq!(heard(&site, "cookie"), [Some("forever=f-value".to_owned())]);
+    Ok(())
+}
+
 /// a website's cookies saved in the sandbox's key file as `auth login` writes them, with
 /// `expires` for each.
 fn saved_cookies(sandbox: &Sandbox, host: &str, expires: i64) -> Result {
@@ -434,6 +629,99 @@ fn saved_cookies(sandbox: &Sandbox, host: &str, expires: i64) -> Result {
         folder.join("credentials.json"),
         serde_json::json!({ &id: saved.to_string() }).to_string(),
     )?;
+    Ok(())
+}
+
+/// the target and cookie of each request `server` took, a check that asks nothing left out.
+fn cookies_by_target(server: &Routes) -> Vec<(String, Option<String>)> {
+    server
+        .requests()
+        .iter()
+        .filter_map(|head| {
+            let target = head.lines().next()?.split(' ').nth(1)?.to_owned();
+            let cookie = head.lines().find_map(|line| {
+                let (field, value) = line.split_once(':')?;
+                (field == "cookie").then(|| value.trim().to_owned())
+            });
+            Some((target, cookie))
+        })
+        .collect()
+}
+
+/// a cookie a signed-in site sets, as a renewed session, goes back to the site where its saved
+/// credential may go and nowhere else: not to another port of its host, which plain http
+/// reaches, nor through a proxy to a host its domain covers.
+#[test]
+fn a_cookie_a_signed_in_site_sets_goes_only_where_its_credential_may() -> Result {
+    let sandbox = Sandbox::new()?;
+    let moved = |location: &str, cookie: Option<&str>| {
+        let mut headers = vec![("Location", location), ("Content-Length", "0")];
+        headers.extend(cookie.map(|cookie| ("Set-Cookie", cookie)));
+        reply("302 Found", &headers, b"")
+    };
+    let other = Routes::start(vec![("/file.csv".to_owned(), file(b"a,b\n", "\"v1\""))])?;
+    let elsewhere = format!("{}/file.csv", other.url);
+    let site = Routes::start(vec![
+        (
+            "/renew".to_owned(),
+            moved("/again", Some("session=s-new; Path=/")),
+        ),
+        ("/again".to_owned(), moved(&elsewhere, None)),
+    ])?;
+    saved_cookies(&sandbox, &host_of(&site), 4_000_000_000)?;
+    sandbox.allow(&other.url);
+    let output = sandbox.run(&["get", &format!("{}/renew", site.url), "-o", "one.csv"])?;
+    assert!(output.status.success(), "{}", text(&output.stderr)?);
+    assert_eq!(
+        cookies_by_target(&site),
+        [
+            ("/renew".to_owned(), Some("session=s-old".to_owned())),
+            ("/again".to_owned(), Some("session=s-new".to_owned()))
+        ]
+    );
+    assert_eq!(cookies_by_target(&other), [("/file.csv".to_owned(), None)]);
+    let proxy = Routes::start(vec![
+        (
+            "http://data.lab/renew".to_owned(),
+            moved(
+                "http://files.data.lab/file.csv",
+                Some("session=s-new; Domain=data.lab; Path=/"),
+            ),
+        ),
+        (
+            "http://files.data.lab/file.csv".to_owned(),
+            file(b"c,d\n", "\"v2\""),
+        ),
+    ])?;
+    let cookies = [
+        "# Netscape HTTP Cookie File\n".to_owned(),
+        line("data.lab", "/", false, 4_000_000_000, "session", "s-old"),
+    ]
+    .concat();
+    std::fs::write(sandbox.work().join("cookies.txt"), cookies)?;
+    let login = sandbox.run(&[
+        "auth",
+        "login",
+        "data.lab:80",
+        "--cookies",
+        "cookies.txt",
+        "--yes",
+    ])?;
+    assert!(login.status.success(), "{}", text(&login.stderr)?);
+    let proxied = sandbox
+        .command(&["get", "http://data.lab/renew", "-o", "two.csv"])
+        .env("HTTP_PROXY", &proxy.url)
+        .env("NO_PROXY", "")
+        .env("no_proxy", "")
+        .output()?;
+    assert!(proxied.status.success(), "{}", text(&proxied.stderr)?);
+    assert_eq!(
+        cookies_by_target(&proxy),
+        [
+            ("http://data.lab/renew".to_owned(), None),
+            ("http://files.data.lab/file.csv".to_owned(), None)
+        ]
+    );
     Ok(())
 }
 
@@ -483,8 +771,12 @@ fn firefox_profile(sandbox: &Sandbox, rows: &[(&str, &str, i64, &str)]) -> Resul
     } else {
         home.join(".mozilla/firefox")
     };
-    let folder = root.join("Profiles/q1w2e3r4.default-release");
-    std::fs::create_dir_all(&folder)?;
+    firefox_cookies(&root.join("Profiles/q1w2e3r4.default-release"), rows)
+}
+
+/// firefox's `cookies.sqlite` in `folder`, holding `rows` as [`firefox_profile`] does.
+fn firefox_cookies(folder: &std::path::Path, rows: &[(&str, &str, i64, &str)]) -> Result {
+    std::fs::create_dir_all(folder)?;
     let db = rusqlite::Connection::open(folder.join("cookies.sqlite"))?;
     db.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA user_version = 17; \
@@ -572,6 +864,18 @@ fn cookies_from_firefox_are_shown_and_saved_only_with_a_yes() -> Result {
 /// chromium's fixed key, after the SHA-256 of its domain.
 #[cfg(target_os = "linux")]
 fn chrome_profile(sandbox: &Sandbox, domain: &str, name: &str, value: &str) -> Result {
+    let folder = sandbox
+        .work()
+        .parent()
+        .ok_or("no sandbox")?
+        .join("home/.config/google-chrome/Default");
+    chrome_cookies(&folder, &[(domain, name, value, true)])
+}
+
+/// chrome's cookie database in the profile `folder`, holding `rows` of domain, name, value and
+/// whether chrome sealed it, as [`chrome_profile`] does; an unsealed row keeps its value plain.
+#[cfg(target_os = "linux")]
+fn chrome_cookies(folder: &std::path::Path, rows: &[(&str, &str, &str, bool)]) -> Result {
     use aes::cipher::block_padding::Pkcs7;
     use aes::cipher::{BlockModeEncrypt as _, KeyIvInit as _};
     use sha2::Digest as _;
@@ -581,18 +885,7 @@ fn chrome_profile(sandbox: &Sandbox, domain: &str, name: &str, value: &str) -> R
         0xfd, 0x62, 0x1f, 0xe5, 0xa2, 0xb4, 0x02, 0x53, 0x9d, 0xfa, 0x14, 0x7c, 0xa9, 0x27, 0x27,
         0x78,
     ];
-    let plain = [
-        sha2::Sha256::digest(domain.as_bytes()).as_slice(),
-        value.as_bytes(),
-    ]
-    .concat();
-    let sealed = cbc::Encryptor::<aes::Aes128>::new(&key.into(), &[b' '; 16].into())
-        .encrypt_padded_vec::<Pkcs7>(&plain);
-    let folder = sandbox
-        .work()
-        .parent()
-        .ok_or("no sandbox")?
-        .join("home/.config/google-chrome/Default/Network");
+    let folder = folder.join("Network");
     std::fs::create_dir_all(&folder)?;
     let db = rusqlite::Connection::open(folder.join("Cookies"))?;
     db.execute_batch(
@@ -606,11 +899,128 @@ fn chrome_profile(sandbox: &Sandbox, domain: &str, name: &str, value: &str) -> R
          source_port INTEGER NOT NULL,last_update_utc INTEGER NOT NULL,source_type INTEGER NOT NULL,\
          has_cross_site_ancestor INTEGER NOT NULL);",
     )?;
-    let sealed = [b"v10".as_slice(), &sealed].concat();
-    db.execute(
-        "INSERT INTO cookies VALUES (0, ?1, '', ?2, '', ?3, '/', 0, 0, 1, 0, 0, 0, 1, 0, 1, 80, 0, 0, 0)",
-        rusqlite::params![domain, name, sealed],
+    for (domain, name, value, sealed) in rows {
+        let (plain, sealed) = if *sealed {
+            let plain = [
+                sha2::Sha256::digest(domain.as_bytes()).as_slice(),
+                value.as_bytes(),
+            ]
+            .concat();
+            let sealed = cbc::Encryptor::<aes::Aes128>::new(&key.into(), &[b' '; 16].into())
+                .encrypt_padded_vec::<Pkcs7>(&plain);
+            (String::new(), [b"v10".as_slice(), &sealed].concat())
+        } else {
+            ((*value).to_owned(), Vec::new())
+        };
+        db.execute(
+            "INSERT INTO cookies VALUES (0, ?1, '', ?2, ?3, ?4, '/', 0, 0, 1, 0, 0, 0, 1, 0, 1, 80, 0, 0, 0)",
+            rusqlite::params![domain, name, plain, sealed],
+        )?;
+    }
+    Ok(())
+}
+
+/// a project folder holding a folder named as a profile, as a cloned repo may, is never read for
+/// it: a profile's name is looked up under firefox's own folders, and only an absolute path names
+/// a folder of its own.
+#[test]
+fn a_profile_name_never_reads_the_project_folder() -> Result {
+    let sandbox = Sandbox::new()?;
+    let site = Routes::start(vec![("/data.csv".to_owned(), file(b"a,b\n", "\"v1\""))])?;
+    let host = host_of(&site);
+    let later = 4_000_000_000_000;
+    firefox_profile(&sandbox, &[("session", "127.0.0.1", later, "")])?;
+    let planted = sandbox.work().join("default-release");
+    firefox_cookies(&planted, &[("planted", "127.0.0.1", later, "")])?;
+    let login = |profile: &str| {
+        sandbox.run(&[
+            "auth",
+            "login",
+            &host,
+            "--browser",
+            &format!("firefox:{profile}"),
+            "--yes",
+        ])
+    };
+    let named = login("default-release")?;
+    let stderr = text(&named.stderr)?;
+    assert!(named.status.success(), "{stderr}");
+    assert!(stderr.contains("session · 127.0.0.1"), "{stderr}");
+    assert!(!stderr.contains("planted"), "{stderr}");
+    let output = sandbox.run(&["get", &format!("{}/data.csv", site.url)])?;
+    assert!(output.status.success(), "{}", text(&output.stderr)?);
+    assert_eq!(
+        heard(&site, "cookie"),
+        [Some("session=session-value".to_owned())]
+    );
+    for relative in ["./default-release", "default-release/../default-release"] {
+        let refused = login(relative)?;
+        let stderr = text(&refused.stderr)?;
+        assert_eq!(refused.status.code(), Some(2), "{relative}: {stderr}");
+        assert!(
+            stderr.contains("found no firefox profile with cookies"),
+            "{stderr}"
+        );
+    }
+    let absolute = login(&planted.display().to_string())?;
+    let stderr = text(&absolute.stderr)?;
+    assert!(absolute.status.success(), "{stderr}");
+    assert!(stderr.contains("planted · 127.0.0.1"), "{stderr}");
+    Ok(())
+}
+
+/// chrome's profile names go by its own folder too, and a cookie chrome left unsealed, which it
+/// never does, is left out: it was put there by someone else.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chrome_profile_name_never_reads_the_project_folder() -> Result {
+    let sandbox = Sandbox::new()?;
+    let site = Routes::start(vec![("/data.csv".to_owned(), file(b"a,b\n", "\"v1\""))])?;
+    let host = host_of(&site);
+    let home = sandbox.work().parent().ok_or("no sandbox")?.join("home");
+    chrome_cookies(
+        &home.join(".config/google-chrome/Default"),
+        &[
+            ("127.0.0.1", "sid", "sealed-value", true),
+            ("127.0.0.1", "plain", "plain-value", false),
+        ],
     )?;
+    chrome_cookies(
+        &sandbox.work().join("Default"),
+        &[("127.0.0.1", "planted", "planted-value", true)],
+    )?;
+    let login = sandbox.run(&[
+        "auth",
+        "login",
+        &host,
+        "--browser",
+        "chrome:Default",
+        "--yes",
+    ])?;
+    let stderr = text(&login.stderr)?;
+    assert!(login.status.success(), "{stderr}");
+    assert!(!stderr.contains("planted"), "{stderr}");
+    assert!(
+        stderr.contains(
+            "Left out 1 cookie kept unsealed, which chromium never does: plain of 127.0.0.1"
+        ),
+        "{stderr}"
+    );
+    let output = sandbox.run(&["get", &format!("{}/data.csv", site.url)])?;
+    assert!(output.status.success(), "{}", text(&output.stderr)?);
+    assert_eq!(
+        heard(&site, "cookie"),
+        [Some("sid=sealed-value".to_owned())]
+    );
+    let refused = sandbox.run(&[
+        "auth",
+        "login",
+        &host,
+        "--browser",
+        "chrome:./Default",
+        "--yes",
+    ])?;
+    assert_eq!(refused.status.code(), Some(2), "{}", text(&refused.stderr)?);
     Ok(())
 }
 
@@ -804,6 +1214,55 @@ fn an_offline_add_takes_a_kept_page_only_when_asked() -> Result {
     assert!(asked.status.success(), "{}", text(&asked.stderr)?);
     assert_eq!(std::fs::read(other.join("data/notes/notes"))?, page);
     assert_eq!(server.requests().len(), 1);
+    Ok(())
+}
+
+/// a pin made while data.toml asked for a page is never carried once it no longer asks, though
+/// an exclude changed with it: the link is asked again, and the page refused.
+#[test]
+fn a_page_pin_is_never_carried_once_web_page_goes() -> Result {
+    let sandbox = Sandbox::new()?;
+    let page = b"<html><body>the notes</body></html>";
+    let length = page.len().to_string();
+    let server = Server::start(
+        "/notes",
+        vec![
+            reply(
+                "200 OK",
+                &[
+                    ("Content-Type", "text/html"),
+                    ("ETag", "\"n1\""),
+                    ("Content-Length", &length),
+                ],
+                page,
+            ),
+            reply("304 Not Modified", &[("ETag", "\"n1\"")], b""),
+        ],
+    )?;
+    let added = sandbox.run(&["add", &server.url, "--web-page"])?;
+    assert!(added.status.success(), "{}", text(&added.stderr)?);
+    sandbox.allow(&server.url);
+    let manifest = sandbox.work().join("data.toml");
+    let asked = std::fs::read_to_string(&manifest)?;
+    assert!(asked.contains("web_page = true\n"), "{asked}");
+    std::fs::write(
+        &manifest,
+        asked.replace("web_page = true\n", "exclude = \"*.csv\"\n"),
+    )?;
+    let refused = sandbox.run(&["sync"])?;
+    let stderr = text(&refused.stderr)?;
+    assert_eq!(refused.status.code(), Some(10), "{stderr}");
+    assert!(
+        stderr.contains("add web_page = true to [datasets.notes] in data.toml"),
+        "{stderr}"
+    );
+    let heads = server.requests();
+    assert!(
+        heads
+            .get(1)
+            .is_some_and(|head| head.contains("if-none-match")),
+        "{heads:?}"
+    );
     Ok(())
 }
 

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io::{IsTerminal as _, Read as _};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use super::{Outcome, Report, State, agree, answered_no};
 use crate::auth::cookies::{self, Picked, Why};
@@ -381,6 +381,7 @@ fn tell(output: &Output, host: &str, picked: &Picked, from: &str) {
             "the browser keeps apart, for a container, a private window or another site's frames",
         ),
         (Why::Locked, "no key fetchloom could read opens"),
+        (Why::Unsealed, "kept unsealed, which chromium never does"),
     ] {
         let mut domains: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         let mut order: Vec<&str> = Vec::new();
@@ -531,10 +532,9 @@ fn keep(context: &Context, host: &str, saved: &Saved, told: bool) -> Result<Orig
             agrees(context, host, saved, &question, true)?;
         }
         return site::save(var, host, saved, store::Place::Keyring).map_err(|err| {
-            // windows' store keeps 2,560 bytes an entry, which a site's cookies often pass
             let error = failed(err);
-            if matches!(saved, Saved::Cookies { .. }) {
-                error.help("set FETCHLOOM_KEYRING=false to keep them in fetchloom's own file, readable only by you, then run it again")
+            if site::too_big_for_windows(saved) {
+                error.help(format!("set FETCHLOOM_KEYRING=false to keep {it} in fetchloom's own file, readable only by you, then run it again"))
             } else {
                 error
             }
@@ -578,10 +578,7 @@ fn described(saved: &Saved) -> String {
     }
 }
 
-/// the moment `seconds` after 1970 is.
-fn moment(seconds: i64) -> SystemTime {
-    UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).unwrap_or(0))
-}
+use crate::auth::site::moment;
 
 /// the date `seconds` after 1970 is, as `2026-12-01`.
 fn date(seconds: i64) -> String {

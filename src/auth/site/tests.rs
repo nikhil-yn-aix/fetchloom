@@ -24,6 +24,47 @@ fn cookie(name: &str, domain: &str, expires: Option<i64>) -> Cookie {
     }
 }
 
+/// windows' credential store keeps 2,560 bytes an entry and takes the saved text as UTF-16, two
+/// bytes a unit, so a long token or header outgrows it as cookies do, at half its UTF-8 length.
+#[test]
+fn any_credential_past_windows_store_is_too_big_for_it() {
+    let token = |token: String| Saved::Token { token };
+    let overhead = serde_json::to_string(&token(String::new())).unwrap().len();
+    assert!(!too_big_for_windows(&token("t".repeat(1_280 - overhead))));
+    assert!(too_big_for_windows(&token("t".repeat(1_281 - overhead))));
+    assert!(too_big_for_windows(&token("t".repeat(1_500))));
+    // a unit past the basic plane takes two
+    assert!(too_big_for_windows(&token("\u{1f600}".repeat(640))));
+    let header = |value: &str| Saved::Header {
+        name: "X-API-Key".to_owned(),
+        value: value.to_owned(),
+    };
+    assert!(!too_big_for_windows(&header("sk_live_short")));
+    assert!(too_big_for_windows(&header(&"k".repeat(1_300))));
+    let cookies = |count: usize| Saved::Cookies {
+        from: Taken::File(PathBuf::from("/home/ada/cookies.txt")),
+        cookies: (0..count)
+            .map(|at| cookie(&format!("c{at}"), "data.lab", None))
+            .collect(),
+    };
+    assert!(!too_big_for_windows(&cookies(2)));
+    assert!(too_big_for_windows(&cookies(40)));
+}
+
+/// a time past what a clock can hold, as a cookie set to last for ever has, is the last second
+/// of year 9999, and one before 1970 is 1970, so neither panics.
+#[test]
+fn a_moment_past_any_clock_is_the_end_of_year_9999() {
+    let latest = UNIX_EPOCH + Duration::from_secs(253_402_300_799);
+    assert_eq!(moment(i64::MAX), latest);
+    assert_eq!(moment(253_402_300_800), latest);
+    assert_eq!(
+        moment(1_700_000_000),
+        UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    );
+    assert_eq!(moment(-5), UNIX_EPOCH);
+}
+
 #[test]
 fn a_site_is_a_host_with_its_port_and_nothing_more() {
     for (typed, expected) in [
@@ -86,11 +127,31 @@ fn a_header_that_frames_a_request_or_its_connection_carries_no_key() {
             .is_some_and(|help| help.contains("--cookies")),
         "{cookie:?}"
     );
-    for typed in ["X API", "X:Key", "", "Key\nX-Other"] {
+    // what was typed may hold the key itself, as `X-API-Key: sk_…` does, so none of it is told
+    for typed in [
+        "X API",
+        "X:Key",
+        "",
+        "Key\nX-Other",
+        "X-API-Key: sk_live_secret",
+        "Authorization: Bearer tok-secret",
+    ] {
         let error = header_name(typed).unwrap_err();
         assert_eq!(
             error.message,
-            format!("\"{}\" is not a header name", typed.escape_debug())
+            "--header takes a header's name alone, which holds no `:`, space or other character a name cannot"
+        );
+        let told = format!("{error:?}");
+        assert!(
+            !told.contains("secret") && !told.contains("X API"),
+            "{told}"
+        );
+        assert!(
+            error
+                .help
+                .as_deref()
+                .is_some_and(|help| help.contains("stays hidden")),
+            "{told}"
         );
     }
 }
