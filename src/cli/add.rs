@@ -1,26 +1,26 @@
 //! `fetchloom add`: a dataset into data.toml, pinned in data.lock and placed. every byte is cached
 //! before either file is written, and a failure after that puts back what the add wrote.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+mod list;
+
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tokio::task::JoinSet;
 use tracing::Instrument as _;
 
 use super::args::Add;
-use super::import::{self, Walked};
+use super::import::import_held;
 use super::links::{self, Line};
 use super::project::{
     Outcome, Report, committed, dry_run_done, hold, ignore_data, preview_all, preview_ignore,
     register,
 };
 use super::sync::disk::{self, Survey};
-use super::sync::place::{Changes, Placement};
+use super::sync::place::Placement;
 use super::sync::{self as engine, Given, Loop, Upgrade};
 use super::{Context, fetch, open_cache, peek_cache};
-use crate::archive;
 use crate::digest::{self, Sha256};
 use crate::error::{Error, Kind};
 use crate::name;
@@ -33,16 +33,17 @@ use crate::project::state::Synced;
 use crate::project::{Held, Project};
 use crate::source::{Listing, Parsed, Reference, Remote, local};
 use crate::units;
+use list::add_list_held;
 
-struct AddProject {
-    project: Project,
+pub(super) struct AddProject {
+    pub(super) project: Project,
     /// none for a dry run, which changes nothing and so needs no hold.
     held: Option<Held>,
     /// data.toml as read, or none when there was none.
-    text: Option<String>,
-    manifest: Manifest,
+    pub(super) text: Option<String>,
+    pub(super) manifest: Manifest,
     /// data.lock as read, until the add takes it to lock again.
-    old: Option<Lock>,
+    pub(super) old: Option<Lock>,
     lock_text: Option<String>,
     /// a failed add could not put back what it changed in data.toml or data.lock, so its error
     /// holds the steps that do.
@@ -638,825 +639,6 @@ async fn add_held(
     })
 }
 
-/// `add <path>`: a folder's files, or one file, read and pinned by their bytes. with `--as` naming
-/// an import data.toml has, they must be the files data.lock pins, and only fill the data folder.
-async fn import_held(
-    context: &Context,
-    adding: &mut AddProject,
-    args: &Add,
-    typed: &str,
-    here: &Path,
-    starting: bool,
-) -> Result<Report, Error> {
-    let dry_run = args.dry.dry_run;
-    let shown = typed.trim();
-    let old = adding.old.take();
-    let adding = &*adding;
-    let project = &adding.project;
-    let manifest = &adding.manifest;
-    let start = import::located(shown, here, std::env::home_dir().as_deref())?;
-    if !dry_run {
-        project.check_writable()?;
-    }
-    let cache = if dry_run {
-        peek_cache()?
-    } else {
-        open_cache()?
-    };
-    import::refuse_overlap(
-        &start,
-        shown,
-        &project.root,
-        &project.root.join(&manifest.data_dir),
-        cache.root(),
-    )?;
-    let (supplied, source, walked) = walk_import(context, manifest, args, &start, shown)?;
-    let pinned = supplied
-        .as_ref()
-        .and_then(|name| current(old.as_ref(), name, &manifest.datasets[name.as_str()]));
-    if let (Some(name), Some(pinned)) = (&supplied, pinned)
-        && let Some(difference) = import::first_difference(&walked.files, &pinned.files)
-    {
-        return Err(other_files(shown, name, difference));
-    }
-    let own = match (&supplied, args.name.as_deref()) {
-        (Some(name), _) => name.clone(),
-        (None, Some(asked)) => asked.to_owned(),
-        (None, None) => {
-            import::dataset_name(&start, start.is_file()).unwrap_or_else(|| "dataset".to_owned())
-        }
-    };
-    let net = Arc::new(context.net());
-    if dry_run {
-        let supplying = supplied.is_some();
-        let name = if supplying || args.name.is_some() {
-            own
-        } else {
-            free_name(
-                &context.output,
-                own,
-                &|name| manifest.datasets.contains_key(name),
-                AS,
-            )?
-        };
-        let work = Loop::new(context, project, net, cache).telling(&name);
-        let found = (&walked, shown, supplying);
-        return Ok(preview_import(&work, manifest, found, &name, here));
-    }
-    import::room(context, &cache, &walked, shown)?;
-    let copied = import::into_cache(context, &cache, &walked)?;
-    let how = if copied.cloned { "cloned" } else { "copied" };
-    let told = format!(
-        "{} · {}, {how} into the cache; {shown} is unchanged",
-        units::count(walked.files.len() as u64, "file", "files"),
-        units::size(walked.bytes())
-    );
-    // the walk's list of files is read for the last time above; freed here, it stays out of the
-    // peak of placing them
-    drop(walked);
-    if let Some(name) = supplied {
-        let work = Loop::new(context, project, net, cache).telling(&name);
-        let imported = Imported {
-            name: &name,
-            source: &source,
-            files: copied.files,
-        };
-        return supply(&work, adding, old, imported, (shown, &told), here).await;
-    }
-    // the same files imported again under their own name change nothing, as the same link does
-    if args.name.is_none() && same_import(manifest, old.as_ref(), &own, &source, &copied.files) {
-        let work = Loop::new(context, project, net, cache).telling(&own);
-        context.output.step("Imported", &format!("{own} · {told}"));
-        return already_imported(&work, adding, old, &own, here).await;
-    }
-    let name = if args.name.is_some() {
-        own
-    } else {
-        free_name(
-            &context.output,
-            own,
-            &|name| manifest.datasets.contains_key(name),
-            AS,
-        )?
-    };
-    context.output.step("Imported", &format!("{name} · {told}"));
-    let work = Loop::new(context, project, net, cache).telling(&name);
-    let imported = Imported {
-        name: &name,
-        source: &source,
-        files: copied.files,
-    };
-    import_new(&work, adding, old, imported, here, starting).await
-}
-
-/// files of a folder copied into the cache, pinned for the dataset `name` as data.toml's `source`
-/// would have them.
-struct Imported<'a> {
-    name: &'a str,
-    source: &'a Source,
-    files: Vec<lock::LockedFile>,
-}
-
-/// the source of data.toml's `entry` of `name`, which an import has and a recipe does not.
-fn import_source<'e>(entry: &'e manifest::Entry, name: &str) -> Result<&'e Source, Error> {
-    entry.source().ok_or_else(|| {
-        Error::new(
-            Kind::Usage,
-            format!("{name} is made by a recipe in data.toml, so no files are imported for it"),
-        )
-    })
-}
-
-/// the source an import is checked against: data.toml's for `supplied`, an import `--as` names, or
-/// else one made from `args`, once `--as` gives a usable name.
-fn import_entry(manifest: &Manifest, supplied: Option<&str>, args: &Add) -> Result<Source, Error> {
-    if let Some(name) = supplied {
-        return supplied_entry(manifest, name, args);
-    }
-    if let Some(asked) = args.name.as_deref() {
-        usable(asked, manifest)?;
-    }
-    let text = manifest::with_dataset(
-        "",
-        "new",
-        local::IMPORTED,
-        &args.filter.select,
-        &args.filter.exclude,
-        !args.no_extract,
-    )?;
-    import_source(&Manifest::parse(&text)?.datasets["new"], "new").cloned()
-}
-
-/// data.lock's pin of `name`, when `old` has one that still answers data.toml's `entry`.
-fn current<'a>(
-    old: Option<&'a Lock>,
-    name: &str,
-    entry: &manifest::Entry,
-) -> Option<&'a lock::Locked> {
-    old.and_then(|lock| lock.get(name))
-        .filter(|locked| locked.drift(entry).is_none())
-}
-
-/// whether data.toml has `name` as an import with the settings of `source`, pinned in `old` to
-/// exactly the files `copied` holds.
-fn same_import(
-    manifest: &Manifest,
-    old: Option<&Lock>,
-    name: &str,
-    source: &Source,
-    copied: &[lock::LockedFile],
-) -> bool {
-    let Some(existing) = manifest.datasets.get(name) else {
-        return false;
-    };
-    let Some(had) = existing.source() else {
-        return false;
-    };
-    let pin = |file: &lock::LockedFile| (file.path.clone(), file.size, file.sha256);
-    local::is_imported(&had.reference)
-        && had.select == source.select
-        && had.exclude == source.exclude
-        && had.extract == source.extract
-        && current(old, name, existing)
-            .is_some_and(|locked| locked.files.iter().map(pin).eq(copied.iter().map(pin)))
-}
-
-/// an import whose files data.toml and data.lock pin already: it syncs, and says so.
-async fn already_imported(
-    work: &Loop<'_>,
-    adding: &AddProject,
-    old: Option<Lock>,
-    name: &str,
-    here: &Path,
-) -> Result<Report, Error> {
-    let manifest = &adding.manifest;
-    let names = [name.to_owned()];
-    let outcome = sync_add(work, adding, manifest, None, old, (&names, Vec::new()), &[]).await?;
-    ignore_data(work, manifest)?;
-    let folder = from_here(work.project, here, &plan::folder(manifest, name));
-    work.context.output.done(
-        "Ok",
-        &format!("{name} is already in data.toml, its files are in {folder}"),
-    );
-    Ok(Report {
-        project: work.project.root.clone(),
-        datasets: Vec::new(),
-        lock_changed: outcome.lock_changed,
-        placement: Some(outcome.placed),
-        ..Report::default()
-    })
-}
-
-/// adds `imported` to data.toml and pins it in data.lock, then places it, as any add does.
-async fn import_new(
-    work: &Loop<'_>,
-    adding: &AddProject,
-    old: Option<Lock>,
-    imported: Imported<'_>,
-    here: &Path,
-    starting: bool,
-) -> Result<Report, Error> {
-    let Imported {
-        name,
-        source,
-        files,
-    } = imported;
-    let text = adding.text.as_deref().unwrap_or_default();
-    let patterns = |globs: &[crate::glob::Glob]| -> Vec<String> {
-        globs.iter().map(|glob| glob.as_str().to_owned()).collect()
-    };
-    let updated = manifest::with_dataset(
-        text,
-        name,
-        local::IMPORTED,
-        &patterns(&source.select),
-        &patterns(&source.exclude),
-        source.extract,
-    )?;
-    let manifest = Manifest::parse(&updated)?;
-    let pinned = import::pinned(name, import_source(&manifest.datasets[name], name)?, files);
-    let names = [name.to_owned()];
-    let outcome = sync_add(
-        work,
-        adding,
-        &manifest,
-        Some(&updated),
-        old,
-        (&names, vec![Given::Locked(pinned)]),
-        &[],
-    )
-    .await?;
-    let has_files = outcome.placed.planned.contains(name);
-    render_add(work, &manifest, (name, has_files), here, starting, &[])?;
-    Ok(Report {
-        project: work.project.root.clone(),
-        datasets: names.to_vec(),
-        lock_changed: outcome.lock_changed,
-        placement: Some(outcome.placed),
-        ..Report::default()
-    })
-}
-
-/// the source of `name`, an import in data.toml that `add <path> --as <name>` supplies. its
-/// patterns and extract setting stay as data.toml has them.
-fn supplied_entry(manifest: &Manifest, name: &str, args: &Add) -> Result<Source, Error> {
-    if !args.filter.select.is_empty() || !args.filter.exclude.is_empty() || args.no_extract {
-        return Err(Error::new(
-            Kind::Usage,
-            format!("{name} is in data.toml already, so its patterns and extract setting come from there"),
-        )
-        .help(format!(
-            "leave out --select, --exclude and --no-extract, or change datasets.{name} in data.toml"
-        )));
-    }
-    import_source(&manifest.datasets[name], name).cloned()
-}
-
-/// a supply whose folder, `shown`, holds other files than data.lock pins for `name`.
-fn other_files(shown: &str, name: &str, difference: String) -> Error {
-    Error::new(
-        Kind::LocalIo,
-        format!("{shown} does not hold the files data.lock pins for {name}"),
-    )
-    .detail(difference)
-    .help(format!(
-        "supply the files {name} was imported from, or run `{}` and add these as a new import",
-        super::project::command(&format!("remove {name}"))
-    ))
-}
-
-/// supplies an import from its files copied into the cache: when data.lock pins them only the data
-/// folder changes, and with no pin they are pinned as data.toml asks. other bytes are refused.
-async fn supply(
-    work: &Loop<'_>,
-    adding: &AddProject,
-    old: Option<Lock>,
-    imported: Imported<'_>,
-    (shown, told): (&str, &str),
-    here: &Path,
-) -> Result<Report, Error> {
-    let Imported {
-        name,
-        source,
-        files,
-    } = imported;
-    let manifest = &adding.manifest;
-    let given = match current(old.as_ref(), name, &manifest.datasets[name]) {
-        Some(pinned) => {
-            if let Some(difference) = import::first_other_bytes(&files, &pinned.files) {
-                return Err(other_files(shown, name, difference));
-            }
-            Vec::new()
-        }
-        None => vec![Given::Locked(import::pinned(name, source, files))],
-    };
-    let pins = !given.is_empty();
-    let output = &work.context.output;
-    output.step("Supplied", &format!("{name} · {told}"));
-    let names = [name.to_owned()];
-    let outcome = sync_add(work, adding, manifest, None, old, (&names, given), &[]).await?;
-    ignore_data(work, manifest)?;
-    let folder = from_here(work.project, here, &plan::folder(manifest, name));
-    if pins {
-        output.done(
-            "Pinned",
-            &format!("{name} in data.lock, its files are in {folder}"),
-        );
-    } else {
-        output.done(
-            "Ok",
-            &format!("{name} is in data.toml and data.lock as it was, its files are in {folder}"),
-        );
-    }
-    Ok(Report {
-        project: work.project.root.clone(),
-        datasets: if pins { names.to_vec() } else { Vec::new() },
-        lock_changed: outcome.lock_changed,
-        placement: Some(outcome.placed),
-        ..Report::default()
-    })
-}
-
-/// `add <path> --dry-run`: what importing the files `walked` found in `shown` as `name`, or
-/// supplying them, would change, found without reading a byte of them.
-fn preview_import(
-    work: &Loop<'_>,
-    manifest: &Manifest,
-    (walked, shown, supplying): (&Walked, &str, bool),
-    name: &str,
-    here: &Path,
-) -> Report {
-    let output = &work.context.output;
-    let folder = plan::folder(manifest, name);
-    let files = units::count(walked.files.len() as u64, "file", "files");
-    let size = units::size(walked.bytes());
-    if supplying {
-        output.step(
-            "Would supply",
-            &format!("{name} · {files} · {size} into the cache; {shown} stays unchanged"),
-        );
-    } else {
-        output.step(
-            "Would import",
-            &format!("{name} · {files} · {size} into the cache; {shown} stays unchanged"),
-        );
-        output.step(
-            "Would add",
-            &format!(
-                "{name} to data.toml, its files in {}",
-                from_here(work.project, here, &folder)
-            ),
-        );
-    }
-    dry_run_done(output, None);
-    Report {
-        project: work.project.root.clone(),
-        selected: None,
-        datasets: if supplying {
-            Vec::new()
-        } else {
-            vec![name.to_owned()]
-        },
-        lock_changed: !supplying,
-        placement: None,
-        dry_run: true,
-        changes: Some(Changes {
-            place: walked
-                .files
-                .iter()
-                .map(|file| format!("{folder}/{}", file.path))
-                .collect(),
-            ..Changes::default()
-        }),
-        merge: None,
-    }
-}
-
-/// the import `--as` names that `start`'s files supply, if any, their source and the walk's files.
-/// before any copy it says what the walk left out, and may hint keeping numbered tar shards packed.
-fn walk_import(
-    context: &Context,
-    manifest: &Manifest,
-    args: &Add,
-    start: &Path,
-    shown: &str,
-) -> Result<(Option<String>, Source, Walked), Error> {
-    let supplied = args
-        .name
-        .as_deref()
-        .filter(|name| {
-            manifest
-                .datasets
-                .get(*name)
-                .is_some_and(manifest::Entry::is_import)
-        })
-        .map(str::to_owned);
-    let source = import_entry(manifest, supplied.as_deref(), args)?;
-    let walked = import::walk(start, shown, &source, &context.stop)?;
-    let output = &context.output;
-    tell_skipped(output, shown, &walked.skipped);
-    tell_system(output, shown, &walked.system);
-    if supplied.is_none()
-        && source.extract
-        && output.shows_hints()
-        && let Some(shards) = archive::shards(walked.files.iter().map(|file| file.path.as_str()))
-    {
-        // a name data.toml has already takes a number once the files are in, so it is not told
-        let named = args.name.clone().unwrap_or_else(|| {
-            import::dataset_name(start, start.is_file()).unwrap_or_else(|| "dataset".to_owned())
-        });
-        let dataset = if args.name.is_none() && manifest.datasets.contains_key(&named) {
-            "<name>"
-        } else {
-            named.as_str()
-        };
-        let keep = "--no-extract, or extract = false in data.toml";
-        output.hint(&shards.hint(shown, keep, Some(dataset)));
-    }
-    Ok((supplied, source, walked))
-}
-
-/// warns about the links and special files below `shown` that an import left out.
-fn tell_skipped(output: &Output, shown: &str, skipped: &[String]) {
-    let said = match skipped {
-        [] => return,
-        [one] => format!(
-            "left out {one} in {shown}, a link or a special file, which fetchloom never follows or imports"
-        ),
-        [first, ..] => format!(
-            "left out {} in {shown}, such as {first}, which fetchloom never follows or imports",
-            units::count(
-                skipped.len() as u64,
-                "link or special file",
-                "links and special files"
-            )
-        ),
-    };
-    output.warn_detailed(Warning::ImportSkipped, &said, None, skipped);
-}
-
-/// says what an import left out as the system's own, such as finder's `.DS_Store`.
-fn tell_system(output: &Output, shown: &str, system: &[String]) {
-    match system {
-        [] => {}
-        [one] => output.step(
-            "Skipped",
-            &format!("{one} in {shown}, which the system makes"),
-        ),
-        [first, rest @ ..] => output.step(
-            "Skipped",
-            &format!(
-                "{first} and {} more the system makes in {shown}",
-                units::grouped(rest.len() as u64)
-            ),
-        ),
-    }
-}
-
-/// `add -i`, or several links typed: a dataset for each, resolved, downloaded and placed together,
-/// with data.toml and data.lock each written once. a link data.toml has stays as it is.
-async fn add_list_held(
-    context: &Context,
-    adding: &mut AddProject,
-    args: &Add,
-    list: List,
-    here: &Path,
-    starting: bool,
-) -> Result<Report, Error> {
-    let dry_run = args.dry.dry_run;
-    let old = adding.old.take();
-    let adding = &*adding;
-    let project = &adding.project;
-    if !dry_run {
-        project.check_writable()?;
-    }
-    let extract = !args.no_extract;
-    let net = Arc::new(context.net());
-    list.trust_typed(&net);
-    let cache = if dry_run {
-        peek_cache()?
-    } else {
-        open_cache()?
-    };
-    let mut listings = resolve_lines(context, &net, &list).await?;
-    let entries = list
-        .lines
-        .iter()
-        .zip(&listings)
-        .map(|((line, parsed), listing)| {
-            listed_entry(list.at(line).as_deref(), line, parsed, listing, extract)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut lines = FromLine::each(&list);
-    if !dry_run {
-        learn_names(
-            context,
-            &net,
-            &cache,
-            listings.iter_mut().collect(),
-            extract,
-        )
-        .await
-        .map_err(|error| on_lines(error, list.name.as_deref(), &lines))?;
-    }
-    let found = listings.into_iter().zip(entries).collect();
-    let NewDatasets {
-        text,
-        manifest,
-        names,
-        given,
-        promised,
-        already,
-    } = new_datasets(
-        &context.output,
-        adding,
-        old.as_ref(),
-        &list,
-        found,
-        &mut lines,
-        extract,
-    )?;
-    // each dataset added gets one last line, so what it pinned and placed is told only with -v
-    let work = names
-        .iter()
-        .fold(Loop::new(context, project, net, cache), |work, name| {
-            work.telling(name)
-        });
-    if dry_run {
-        let nothing = list.nothing_new();
-        return preview_add(&work, &manifest, old, (names, given), here, Some(&nothing)).await;
-    }
-    let updated = (!names.is_empty()).then_some(text.as_str());
-    let outcome = sync_add(
-        &work,
-        adding,
-        &manifest,
-        updated,
-        old,
-        (&names, given),
-        &promised,
-    )
-    .await
-    .map_err(|error| on_lines(error, list.name.as_deref(), &lines))?;
-    tell_started(&work, starting);
-    ignore_data(&work, &manifest)?;
-    let private = private_origins(
-        &work,
-        list.lines
-            .iter()
-            .zip(&lines)
-            .filter(|(_, from)| from.dataset.is_some())
-            .map(|((_, parsed), _)| &parsed.reference),
-    );
-    let added = (names.as_slice(), &outcome.placed.planned);
-    tell_list(&work, &manifest, added, &already, here, &private);
-    Ok(Report {
-        project: project.root.clone(),
-        datasets: names,
-        lock_changed: outcome.lock_changed,
-        placement: Some(outcome.placed),
-        ..Report::default()
-    })
-}
-
-/// what the lines of a list add to data.toml: its text and datasets with them, each new dataset
-/// with its listing and any SHA-256 its line gave, and the datasets it has already.
-struct NewDatasets {
-    text: String,
-    manifest: Manifest,
-    names: Vec<String>,
-    given: Vec<Given>,
-    promised: Vec<Promised>,
-    already: Vec<String>,
-}
-
-/// the datasets the lines of `list` add: one data.toml has stays, and each other gets a name apart
-/// from every other, noted in `lines`. data.toml's text is written once however long the list.
-fn new_datasets(
-    output: &Output,
-    adding: &AddProject,
-    old: Option<&Lock>,
-    list: &List,
-    found: Vec<(Listing, Listed)>,
-    lines: &mut [FromLine],
-    extract: bool,
-) -> Result<NewDatasets, Error> {
-    let sources = Sources::new(&adding.manifest, old);
-    let mut taken: HashSet<String> = adding.manifest.datasets.keys().cloned().collect();
-    let mut written = Vec::new();
-    let (mut names, mut given, mut promised, mut already) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for (((line, parsed), (listing, listed)), from) in list.lines.iter().zip(found).zip(lines) {
-        let at = list.subject(line);
-        if let Some(name) = sources.present(&listed.entry, &listing) {
-            same_settings(&adding.manifest.datasets[&name], &listed.entry, &name, &at)?;
-            already.push(name);
-            continue;
-        }
-        let name = choose_name(
-            output,
-            &listing,
-            parsed,
-            &|name| taken.contains(name),
-            RENAME,
-        )?;
-        taken.insert(name.clone());
-        if let Some(sha256) = line.sha256 {
-            promised.push(Promised {
-                dataset: name.clone(),
-                sha256,
-                line: at,
-            });
-        }
-        written.push((name.clone(), listed));
-        given.push(Given::Listing(name.clone(), listing));
-        from.dataset = Some(name.clone());
-        names.push(name);
-    }
-    let text = adding.text.clone().unwrap_or_default();
-    let (text, manifest) = if written.is_empty() {
-        (text, adding.manifest.clone())
-    } else {
-        let added: Vec<manifest::NewDataset<'_>> = written
-            .iter()
-            .map(|(name, listed)| manifest::NewDataset {
-                name,
-                reference: &listed.reference,
-                select: &listed.select,
-                exclude: &[],
-                extract,
-            })
-            .collect();
-        let text = manifest::with_datasets(&text, &added)?;
-        let manifest = Manifest::parse(&text)?;
-        (text, manifest)
-    };
-    Ok(NewDatasets {
-        text,
-        manifest,
-        names,
-        given,
-        promised,
-        already,
-    })
-}
-
-/// a dataset a line of a list names, as data.toml records it.
-struct Listed {
-    reference: String,
-    select: Vec<String>,
-    /// the entry as data.toml reads it back.
-    entry: manifest::Entry,
-}
-
-/// how data.toml records what `line`, `at` in its list, names: the file or folder its link points
-/// at is selected, and a SHA-256 on the line needs one file left, whose stated hash must match.
-fn listed_entry(
-    at: Option<&str>,
-    line: &Line,
-    parsed: &Parsed,
-    listing: &Listing,
-    extract: bool,
-) -> Result<Listed, Error> {
-    let select = parsed.select();
-    let reference = stored_reference(&line.link, parsed);
-    let alone = Manifest::parse(&manifest::with_dataset(
-        "",
-        "new",
-        &reference,
-        &select,
-        &[],
-        extract,
-    )?)?;
-    let mut entry = alone.datasets["new"].clone();
-    entry.lines.clear();
-    let files = match entry.source() {
-        Some(source) => engine::filter(&parsed.reference.shown(), &entry, source, listing),
-        None => Ok(listing.files.clone()),
-    }
-    .map_err(|error| match at {
-        Some(at) => links::on_line(error, at),
-        None => error,
-    })?;
-    if let (Some(sha256), Some(at)) = (line.sha256, at) {
-        let [file] = files.as_slice() else {
-            return Err(Error::new(
-                Kind::Usage,
-                format!(
-                    "the SHA-256 on {at} checks one file, and {} has {}",
-                    parsed.reference.shown(),
-                    units::count(files.len() as u64, "file", "files")
-                ),
-            )
-            .help("list a link to one file there, or leave its SHA-256 off"));
-        };
-        if let Some(stated) = file.sha256.filter(|stated| *stated != sha256) {
-            return Err(Error::new(
-                Kind::IntegrityMismatch,
-                format!("{} is not the file the SHA-256 on {at} names", file.path),
-            )
-            .detail(format!(
-                "expected sha256 {}, the source states {}",
-                sha256.hex(),
-                stated.hex()
-            ))
-            .help(format!(
-                "check the hash on {at}, or ask the file's owner which bytes are right"
-            )));
-        }
-    }
-    Ok(Listed {
-        reference,
-        select,
-        entry,
-    })
-}
-
-/// refuses a line of a list, `at`, that names `name`, a dataset data.toml has already, with other
-/// settings than the line's own: adding it again would place the same data twice.
-fn same_settings(
-    existing: &manifest::Entry,
-    wanted: &manifest::Entry,
-    name: &str,
-    at: &str,
-) -> Result<(), Error> {
-    let alike = existing
-        .source()
-        .zip(wanted.source())
-        .is_some_and(|(existing, wanted)| {
-            existing.select == wanted.select
-                && existing.exclude == wanted.exclude
-                && existing.extract == wanted.extract
-        });
-    if alike {
-        return Ok(());
-    }
-    Err(Error::new(
-        Kind::Usage,
-        format!("{at} names {name}, which data.toml has already with other settings"),
-    )
-    .help("leave it out, or add its link on its own with --as <name> to have it twice"))
-}
-
-/// resolves every line of `list` at once, within the network's limits, in the lines' order. the
-/// first line that fails stops the add, so a list adds all its datasets or none.
-async fn resolve_lines(
-    context: &Context,
-    net: &Arc<Net>,
-    list: &List,
-) -> Result<Vec<Listing>, Error> {
-    let mut tasks = JoinSet::new();
-    let mut asked = 0_u64;
-    for (index, (line, parsed)) in list.lines.iter().enumerate() {
-        engine::tell_raw(&context.output, &line.link, &parsed.reference);
-        if !engine::resolves_locally(&parsed.reference) {
-            asked += 1;
-        }
-        let reference = parsed.reference.clone();
-        let select = crate::glob::patterns_of(&parsed.select());
-        let net = net.clone();
-        tasks.spawn(async move {
-            let listing = reference.resolve_in(&*net, &select).await;
-            (index, listing)
-        });
-    }
-    let _waiting = (asked > 0).then(|| {
-        context
-            .output
-            .wait("Resolving", units::count(asked, "link", "links"))
-    });
-    let mut listings: Vec<Option<Listing>> = list.lines.iter().map(|_| None).collect();
-    let mut failed: Option<(usize, Error)> = None;
-    while let Some(joined) = tasks.join_next().await {
-        let (index, listing) = joined.map_err(|err| {
-            Error::new(
-                Kind::LocalIo,
-                format!("resolving stopped unexpectedly: {err}"),
-            )
-        })?;
-        match listing {
-            Ok(listing) => {
-                engine::tell_resolved(&context.output, &listing);
-                listings[index] = Some(listing);
-            }
-            Err(error) if error.kind == Kind::Interrupted => {
-                tasks.abort_all();
-                return Err(error);
-            }
-            Err(error) => {
-                if failed.as_ref().is_none_or(|(first, _)| index < *first) {
-                    failed = Some((index, error));
-                }
-            }
-        }
-    }
-    if let Some((index, error)) = failed {
-        let at = list.at(&list.lines[index].0);
-        return Err(on_line(error, at.as_deref(), true));
-    }
-    Ok(listings.into_iter().flatten().collect())
-}
-
 /// where a line of a list or a typed link came from, as messages name it, and the dataset it
 /// became, so a failure met later says which line or link to fix.
 struct FromLine {
@@ -1629,7 +811,7 @@ fn on_lines(mut error: Error, list_name: Option<&str>, lines: &[FromLine]) -> Er
 
 /// a SHA-256 a line of a list gave for its dataset's one file, checked once relocking knows the
 /// bytes and before anything is written.
-struct Promised {
+pub(super) struct Promised {
     dataset: String,
     sha256: Sha256,
     /// the line that gave it, as `line 2 of links.txt`.
@@ -1672,45 +854,6 @@ impl Promised {
             .help("list a link to one file there, or leave its SHA-256 off")),
         }
     }
-}
-
-/// the last lines of `add -i`: each added dataset and where its files are, or that it has none,
-/// then each one data.toml had already, then the closing lines naming the `private` origins.
-fn tell_list(
-    work: &Loop<'_>,
-    manifest: &Manifest,
-    (names, placed): (&[String], &std::collections::BTreeSet<String>),
-    already: &[String],
-    here: &Path,
-    private: &[url::Origin],
-) {
-    let output = &work.context.output;
-    for name in names {
-        if placed.contains(name) {
-            let folder = from_here(work.project, here, &plan::folder(manifest, name));
-            output.done("Added", &format!("{name}, its files are in {folder}"));
-        } else {
-            output.done(
-                "Added",
-                &format!("{name}, its archives contain no regular files"),
-            );
-        }
-    }
-    for name in already {
-        output.done("Ok", &format!("{name} is already in data.toml"));
-    }
-    match names {
-        [] => return,
-        [name] => output.hint(&format!(
-            "scripts can find it with `{}`",
-            super::project::command(&format!("path {name}"))
-        )),
-        _ => output.hint(&format!(
-            "scripts can find each with `{}`",
-            super::project::command("path <name>")
-        )),
-    }
-    close(work, private);
 }
 
 fn validate_add(
@@ -1831,7 +974,7 @@ async fn preview_add(
 /// brings the project in line with `manifest`, the add's data.toml, `updated` its text when the add
 /// changes it. every byte goes into the cache before data.toml or data.lock is written, so an add
 /// cut off while it downloads has changed nothing; a later failure or stop puts both back.
-async fn sync_add(
+pub(super) async fn sync_add(
     work: &Loop<'_>,
     adding: &AddProject,
     manifest: &Manifest,
@@ -1984,7 +1127,7 @@ fn lock_changed_meanwhile() -> Error {
 }
 
 /// the last lines of an add of the dataset `added`, a name and whether it has files.
-fn render_add(
+pub(super) fn render_add(
     work: &Loop<'_>,
     manifest: &Manifest,
     added: (&str, bool),
@@ -2314,7 +1457,7 @@ fn tell_added(
 }
 
 /// `path`, relative to the project's folder, as it reads from `here`, a folder inside it.
-fn from_here(project: &Project, here: &Path, path: &str) -> String {
+pub(super) fn from_here(project: &Project, here: &Path, path: &str) -> String {
     format!("{}{path}", super::up_to(&project.root, here))
 }
 
@@ -2374,7 +1517,7 @@ async fn learn_names(
 
 /// refuses a name that is not a valid dataset name or that data.toml already has, as `--as`
 /// gives it, saying why and suggesting one the next run accepts.
-fn usable(asked: &str, manifest: &Manifest) -> Result<(), Error> {
+pub(super) fn usable(asked: &str, manifest: &Manifest) -> Result<(), Error> {
     if let Some(problem) = name::dataset_name_problem(asked) {
         // a name long enough to be refused for its length would fill the screen
         let shown = if units::columns(asked) > 40 {
@@ -2404,7 +1547,7 @@ fn usable(asked: &str, manifest: &Manifest) -> Result<(), Error> {
 }
 
 /// how to name a dataset of one add yourself.
-const AS: &str = "choose a name with --as <name>";
+pub(super) const AS: &str = "choose a name with --as <name>";
 
 /// how to name a dataset of a list yourself, which takes no `--as`.
 const RENAME: &str = "to name it yourself, rename its table in data.toml, and the next sync moves its pin to the new name";
@@ -2439,7 +1582,7 @@ fn choose_name(
 
 /// `name`, which fetchloom chose, with the next number when `is_taken` says it is taken, told with
 /// `rename`. it never names a windows device, as [`name::dataset_name`] made it.
-fn free_name(
+pub(super) fn free_name(
     output: &Output,
     name: String,
     is_taken: &dyn Fn(&str) -> bool,
@@ -2503,10 +1646,9 @@ mod tests {
         );
     }
 
-    use std::fmt::Write as _;
-
     use super::*;
     use crate::cache::Cache;
+    use crate::cli::import::tell_system;
     use crate::cli::project::tests::{listed, offline_context, pinned, pinned_file, stated};
     use crate::output::{Level, Output, Style};
     use crate::source::recorded::block_on;
@@ -2753,73 +1895,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// `count` links in links.txt, each to one file whose hash its source states, as `add -i` has
-    /// them once every line resolved.
-    fn resolved_list(count: usize) -> (List, Vec<(Listing, Listed)>) {
-        let text = (0..count).fold(String::new(), |mut text, index| {
-            let _ = writeln!(text, "https://example.org/f{index:05}.bin");
-            text
-        });
-        let lines = links::parse("links.txt", &text).unwrap();
-        let list = List {
-            name: Some("links.txt".to_owned()),
-            lines: links::checked("links.txt", lines, true).unwrap(),
-        };
-        let found = list
-            .lines
-            .iter()
-            .map(|(line, parsed)| {
-                let file = line.link.rsplit('/').next().unwrap();
-                let listing = listed(
-                    &line.link,
-                    vec![stated(file, &line.link, line.link.as_bytes())],
-                );
-                let entry =
-                    listed_entry(list.at(line).as_deref(), line, parsed, &listing, true).unwrap();
-                (listing, entry)
-            })
-            .collect();
-        (list, found)
-    }
-
-    /// reading data.toml again for each link made 4,000 links take a minute.
-    #[test]
-    fn a_list_reads_data_toml_as_often_however_many_links_it_holds() {
-        let dir = tempfile::tempdir().unwrap();
-        let adding = AddProject {
-            project: Project {
-                root: dir.path().to_path_buf(),
-            },
-            held: None,
-            text: None,
-            manifest: Manifest::parse("").unwrap(),
-            old: None,
-            lock_text: None,
-            unrestored: AtomicBool::new(false),
-        };
-        let context = offline_context();
-        let reads = |count| {
-            let (list, found) = resolved_list(count);
-            let mut lines = FromLine::each(&list);
-            let before = manifest::tests::reads();
-            let new = new_datasets(
-                &context.output,
-                &adding,
-                None,
-                &list,
-                found,
-                &mut lines,
-                true,
-            )
-            .unwrap();
-            let reads = manifest::tests::reads() - before;
-            assert_eq!(new.manifest.datasets.len(), count);
-            assert_eq!(new.names.len(), count);
-            reads
-        };
-        assert_eq!(reads(30), reads(3), "data.toml is read again for each link");
     }
 
     /// a project whose data.toml and data.lock pin dataset a, as an add of dataset b holds and
