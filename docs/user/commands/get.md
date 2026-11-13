@@ -29,6 +29,7 @@ fetchloom get [options] <link>...
 | `--select <glob>` | keep files matching any supplied pattern; repeat for more |
 | `--exclude <glob>` | drop matching files; repeat for more |
 | `--no-extract` | keep archives packed; webdataset loaders read `.tar` shards packed |
+| `--web-page` | keep the web page a link answers with as the file; without it such a page is refused, see [web pages as data](../sources/urls-and-dois.md#web-pages-as-data) |
 | `-n`, `--dry-run` | tell what would be fetched and where it would land without downloading a file's bytes or writing anything; see [dry run](#dry-run) |
 
 [global options](README.md#global-options) also apply. plain words [search](search.md#choosing-a-dataset) as with `add`; several are one search, quoted or not, as in `fetchloom get fashion mnist`, when none is a link, an id, a DOI or a path. quote patterns too: they match the files a source lists, not the files inside an archive, and each select pattern must match at least one. a link to one file its site does not list is a usage error before any download, and its help names the file the link likely meant, as hugging face's `Iris.csv` for a typed `iris.csv`.
@@ -154,7 +155,7 @@ error: 4 of 4 links could not be fetched
     http://127.0.0.1:[port]/gone/d.csv
   help: check the link in a browser. if it moved, run get with the new link
   127.0.0.1 refused access to http://127.0.0.1:[port]/denied.csv (403)
-  help: check that the link opens in a browser. if it needs a login, ask its owner for a public link to pass to `fetchloom add` or `fetchloom get`
+  help: if it needs a sign-in, save it with `fetchloom auth login 127.0.0.1:[port]` and --browser <name> to take the cookies of a browser signed in there, --cookies <file>, --token or --header <name>, then run the same command again
   help: fetched links stay in place and downloaded files stay in the cache. fix the errors above, then run `fetchloom get -i links.txt` again
 ```
 
@@ -175,6 +176,8 @@ zenodo:3608990
 ```sh
 fetchloom get -i - < links.txt
 ```
+
+at a terminal, it says so on stderr before it waits: `reading links from stdin, one per line; ctrl-d ends`. on windows, ctrl-z, then enter, ends the list.
 
 a list always runs as several links, even when it holds one, so `--dir` names the folder that holds each link's folder. the whole list is checked before any request: a line of search words, a path on this machine, a line naming the same data as an earlier one, a line that is no link, or a list with no links, stops the run naming the line. a line whose hash names other bytes fails that link alone with `integrity.mismatch`, naming the line, as `wine.csv does not match the SHA-256 on line 2 of links.txt`.
 

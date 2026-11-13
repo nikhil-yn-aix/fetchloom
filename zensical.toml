@@ -28,14 +28,12 @@ nav_file = "SUMMARY.md"
 custom_dir = "docs-site/theme"
 language = "en"
 font = false
-# the twill of src/output.rs, which python/build_site.py draws there after zensical
+# the pin of src/output.rs, which python/build_site.py draws there after zensical
 favicon = "assets/images/favicon.svg"
 features = [
-  "content.action.edit",
   "content.code.copy",
   "navigation.footer",
   "navigation.indexes",
-  "navigation.path",
   "navigation.tabs",
   "search.highlight",
 ]
@@ -60,3 +58,5 @@ tables = {}
 toc = { permalink = true, slugify = { object = "pymdownx.slugs.slugify", kwds = { case = "lower" } } }
 "pymdownx.highlight" = { pygments_lang_class = true }
 "pymdownx.superfences" = { custom_fences = [{ name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" }] }
+# the home page's grid, whose blocks hold markdown
+md_in_html = {}

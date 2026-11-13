@@ -375,7 +375,7 @@ fn hints_after_a_run_with_c_name_the_project_and_the_dataset_placed() -> Result 
     let alone = on_a_terminal(&["-C", &typed])?.unwrap_or_default();
     assert!(
         alone.contains(&format!(
-            "hint: `fetchloom -C {typed} status` lists what differs"
+            "hint: `fetchloom -C {typed} sync` puts the pinned files in data/; `fetchloom -C {typed} status` lists them"
         )),
         "{alone}"
     );
@@ -1259,9 +1259,17 @@ fn status_lists_what_differs() -> Result {
         text(&output.stderr)?
     );
     sandbox.filters().bind(|| insta::assert_snapshot!(streams));
+    // the rows are the answer -q keeps; the closing line and hints are what it drops
     let quiet = sandbox.run(&["-q", "status"])?;
     assert_eq!(quiet.status.code(), Some(0));
-    assert!(quiet.stdout.is_empty(), "{}", text(&quiet.stdout)?);
+    assert_eq!(
+        text(&quiet.stdout)?,
+        "    Missing data/iris/iris.csv\n      Extra data/iris/notes.txt\n"
+    );
+    assert_eq!(
+        crate::support::without_copy_warning(&text(&quiet.stderr)?),
+        ""
+    );
     let document = json(&sandbox.run(&["--json", "status"])?)?;
     assert_eq!(document["result"]["missing"][0], "data/iris/iris.csv");
     assert_eq!(document["result"]["extra"][0], "data/iris/notes.txt");
@@ -1316,7 +1324,7 @@ fn fetchloom_alone_in_a_project_sums_up_its_status() -> Result {
     let missing = sandbox.run(&[])?;
     assert_eq!(
         text(&missing.stderr)?,
-        "      Found 1 difference from data.lock\n  hint: `fetchloom status` lists what differs\n"
+        "      Found 1 difference from data.lock\n  hint: `fetchloom sync` puts the pinned files in data/; `fetchloom status` lists them\n"
     );
     let document = json(&sandbox.run(&["--json"])?)?;
     assert_eq!(document["command"], "status");

@@ -67,6 +67,10 @@ impl Expect {
 }
 
 #[derive(Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each says one thing of the download apart from the others"
+)]
 pub(crate) struct Fetch {
     /// the URL the file is known by. it names the unfinished download and what the URL served.
     pub(crate) url: Url,
@@ -87,6 +91,8 @@ pub(crate) struct Fetch {
     pub(crate) unpack: bool,
     /// the bytes are a mirror's copy, which mirror-only mode lets the request ask for.
     pub(crate) mirror: bool,
+    /// the person asked for the web page itself, so one is the file rather than a mistake.
+    pub(crate) page: bool,
 }
 
 impl Fetch {
@@ -134,6 +140,7 @@ impl Fetch {
             held: None,
             unpack: false,
             mirror: false,
+            page: false,
         }
     }
 
@@ -308,7 +315,7 @@ enum Answer {
     Stored {
         received: Received,
         validators: Validators,
-        name: Option<String>,
+        told: Told,
         resumed: bool,
     },
     /// the earlier download cannot be continued, by the server or from the bytes kept, so it
@@ -318,6 +325,13 @@ enum Answer {
     Divert(Url),
     /// the link the source gave only for a while expired, so the source is asked for a fresh one.
     Relink(Box<crate::source::Relink>),
+}
+
+/// what an answer said of the bytes it brought: the file name it gave, and whether they came as
+/// a web page.
+struct Told {
+    name: Option<String>,
+    page: bool,
 }
 
 /// what an answer asks for in place of being read as the file.
@@ -477,14 +491,13 @@ impl Net {
             None
         };
         if self.offline.enabled() {
-            return known
-                .map(|record| fetched(record, Origin::Cache))
-                .ok_or_else(|| {
-                    // a link fetched before has a record, so its bytes are the ones missing
-                    let pinned = fetch.expect.sha256.is_some()
-                        || cache.url_record(fetch.url.as_str()).is_some();
-                    failure::offline(&fetch.url, self.offline, pinned)
-                });
+            let Some(record) = known else {
+                // a link fetched before has a record, so its bytes are the ones missing
+                let pinned =
+                    fetch.expect.sha256.is_some() || cache.url_record(fetch.url.as_str()).is_some();
+                return Err(failure::offline(&fetch.url, self.offline, pinned));
+            };
+            return recalled(record, Origin::Cache, on);
         }
         // a link the source gives only for a while is asked for afresh by the stable one
         let relinked;
@@ -520,6 +533,7 @@ impl Net {
             held: None,
             unpack: fetch.unpack,
             mirror: fetch.mirror,
+            page: fetch.page,
         };
         let bucket = crate::source::Bucket::holding(&fetch.from);
         if bucket
@@ -581,7 +595,7 @@ impl Net {
         }
         if waited && let Some(record) = fetch.revalidate.then(|| fetch.remembered(cache)).flatten()
         {
-            return Ok(fetched(record, Origin::Cache));
+            return recalled(record, Origin::Cache, on);
         }
         let done = self.transfer(fetch, cache, &partial, known, on).await;
         if done.is_err() {
@@ -641,28 +655,27 @@ impl Net {
             }
             match answer {
                 Ok(Answer::NotModified) => {
-                    return known
-                        .map(|record| fetched(record, Origin::NotModified))
-                        .ok_or_else(|| {
-                            Error::new(
-                                Kind::NetworkStatus,
-                                format!(
-                                    "{} answered 304 to a request that did not ask for it",
-                                    host(&from)
-                                ),
-                            )
-                        });
+                    let Some(record) = known else {
+                        return Err(Error::new(
+                            Kind::NetworkStatus,
+                            format!(
+                                "{} answered 304 to a request that did not ask for it",
+                                host(&from)
+                            ),
+                        ));
+                    };
+                    return recalled(record, Origin::NotModified, on);
                 }
                 Ok(Answer::Stored {
                     received: Received { stored, arrived },
                     validators,
-                    name,
+                    told,
                     resumed,
                 }) => match verify(&fetch.url, &fetch.expect, &stored) {
                     Ok(()) => {
                         let moved = reach.moved.load(Ordering::Relaxed);
                         let mut fetched =
-                            self.remember(fetch, cache, &stored, validators, name, moved);
+                            self.remember(fetch, cache, &stored, validators, told, moved);
                         fetched.arrived = Some(arrived);
                         return Ok(fetched);
                     }
@@ -819,7 +832,10 @@ impl Net {
             return Ok(Answer::StartOver);
         };
         let total = headers::total_length(&head, status);
-        let name = describe_response(&response, &fetch.url, on)?;
+        let told = Told {
+            name: describe_response(&response, &fetch.url, on)?,
+            page: headers::is_html(&head),
+        };
         refuse_other_length(fetch, total)?;
         let proven = fetch.expect.proves() || if_range(&validators).is_some();
         let splits = state.split && self.may_split(total, status, &head, proven);
@@ -874,7 +890,7 @@ impl Net {
                     return Ok(Answer::Stored {
                         received: self.after_body(&mut state.permits, finish(writer)).await?,
                         validators,
-                        name,
+                        told,
                         resumed: offset + kept > 0,
                     });
                 }
@@ -907,7 +923,7 @@ impl Net {
         Ok(Answer::Stored {
             received: self.after_body(&mut state.permits, finish(writer)).await?,
             validators,
-            name,
+            told,
             resumed: offset + kept > 0 || pieced,
         })
     }
@@ -964,6 +980,12 @@ impl Net {
             return Err(Failure::Final(keyed.refusal(from)));
         }
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            && let Some(sent) = response.extensions().get::<super::site::Sent>()
+            && sent.answered()
+        {
+            return Err(Failure::Final(sent.refusal(response.url(), status)));
+        }
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
             && let Some(authorized) = response.extensions().get::<super::Authorized>()
         {
             return Err(Failure::Final(authorized.refusal(from)));
@@ -985,6 +1007,9 @@ impl Net {
                 .map(|next| Err(Instead::Divert(next)))
                 .map_err(Failure::Final);
         }
+        if let Some(error) = super::site::sign_in_page(&response, &fetch.url, fetch.page) {
+            return Err(Failure::Final(error));
+        }
         if let Some(expired) = fetch.expired
             && matches!(status, StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST)
             && headers::is_xml(response.headers())
@@ -1000,6 +1025,11 @@ impl Net {
                 )));
             }
             return Err(failure::refusal(from, status, &head));
+        }
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            && let Some(error) = self.refused(from, response.url(), status, response.headers())
+        {
+            return Err(Failure::Final(error));
         }
         Ok(Ok(response))
     }
@@ -1235,7 +1265,7 @@ impl Net {
         cache: &Cache,
         stored: &Stored,
         validators: Validators,
-        name: Option<String>,
+        told: Told,
         moved: u64,
     ) -> Fetched {
         if stored.new {
@@ -1259,8 +1289,9 @@ impl Net {
                 url: fetch.url.as_str().to_owned(),
                 sha256: stored.digest,
                 size: stored.size,
-                name: name.clone(),
+                name: told.name.clone(),
                 validators,
+                page: told.page,
             };
             if let Err(err) = cache.save_url_record(&record) {
                 tracing::debug!(%err, "could not record what the URL served");
@@ -1270,7 +1301,7 @@ impl Net {
             digest: stored.digest,
             size: stored.size,
             moved,
-            name,
+            name: told.name,
             origin: Origin::Network,
             version,
             arrived: None,
@@ -1503,6 +1534,18 @@ fn unread(error: Error, refused: Error, version: &str) -> Error {
 /// every file it unpacked to.
 fn holds(cache: &Cache, fetch: &Fetch, digest: &Sha256, size: Option<u64>) -> bool {
     cache.find(digest, size).is_some() || fetch.unpack && cache.holds_unpacked(digest, None)
+}
+
+/// the bytes `record` says the URL served, which `origin` brings back without a new answer.
+/// bytes that came as a web page are told as one again, so the rule that took or refused them
+/// then decides now.
+fn recalled(record: UrlRecord, origin: Origin, on: Listener<'_>) -> Result<Fetched, Error> {
+    if record.page {
+        on(Event::WebPage {
+            name: record.name.clone(),
+        })?;
+    }
+    Ok(fetched(record, origin))
 }
 
 fn fetched(record: UrlRecord, origin: Origin) -> Fetched {

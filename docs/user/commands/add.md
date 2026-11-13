@@ -26,6 +26,7 @@ fetchloom add [options] -i <file>
 | `--select <glob>` | keep files matching any supplied pattern; repeat for more patterns |
 | `--exclude <glob>` | drop matching files; repeat for more exclusions |
 | `--no-extract` | keep archives packed and record `extract = false`; webdataset loaders read `.tar` shards packed |
+| `--web-page` | pin the web page a link answers with as the data and record `web_page = true`; without it such a page is refused, see [web pages as data](../sources/urls-and-dois.md#web-pages-as-data) |
 | `-i <file>`, `--input-file <file>` | add a dataset for each link in a file, one per line, each with an optional SHA-256, or in stdin for `-`; `--as`, `--select` and `--exclude` do not apply |
 | `-n`, `--dry-run` | plan the addition without applying project or cache changes |
 
@@ -158,6 +159,8 @@ a supply takes the patterns and `extract` data.toml gives, so `--select`, `--exc
 https://example.org/iris.csv sha256:d144ff83495e88cf892b8415db97343ff575bf11e47b6d08727499c4f32ffa9d
 zenodo:3608990
 ```
+
+`-i -` reads the list from stdin. at a terminal, it says so on stderr before it waits: `reading links from stdin, one per line; ctrl-d ends`. on windows, ctrl-z, then enter, ends the list.
 
 the whole list is checked before any request. a line of search words, a path on this machine, a line naming the same data as an earlier one, a link fetchloom cannot read, or a link carrying a secret data.toml would keep, stops the add, naming the line with the secret masked. then the links resolve and download together, and each dataset gets a name as a single add would. a line with a SHA-256 must keep one file with that hash, or the add stops with `integrity.mismatch`, exit 30. a link data.toml has already stays as it is.
 

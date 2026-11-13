@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import build_site
-from build_site import add_mermaid, add_twill, export_agents, page_url, redirects, write_redirects
+from build_site import add_home, add_mermaid, add_pin, export_agents, page_url, redirects, write_redirects
 import check_site
 
 PAGES = "https://nikhil-yn-aix.github.io/fetchloom/"
@@ -165,46 +165,95 @@ class Mermaid(Folder):
         self.assertFalse((site / "assets/javascripts/mermaid.tiny.js").exists())
 
 
-class Twill(Folder):
-    def source(self):
-        """a repository with a twill three cells wide and two tall, and the site's two accents."""
+class Pin(Folder):
+    def source(self, lines='("\u25cf", "o"), ("\u2502", "|"), ("\u2575", "\'")'):
+        """a repository whose src/output.rs draws a pin of ``lines``, with the site's two accents."""
         root = self.folder()
-        self.write(root / "src/output.rs", 'const TWILL: [&str; 2] = ["#..", ".#."];\n')
+        self.write(root / "src/output.rs", f"const PIN: [(&str, &str); 3] = [{lines}];\n")
         self.write(root / "docs-site/theme/assets/stylesheets/fetchloom.css",
-                   '[data-md-color-scheme="default"] {\n  --fl-accent: #2e3f9c;\n}\n'
-                   '[data-md-color-scheme="slate"] {\n  --fl-accent: #9ea9f2;\n}\n')
+                   '[data-md-color-scheme="default"] {\n  --fl-accent: #1b6a54;\n}\n'
+                   '[data-md-color-scheme="slate"] {\n  --fl-accent: #79c9ae;\n}\n')
         return root
 
-    def test_the_home_page_favicon_and_headings_draw_the_twill_the_cli_draws(self):
+    def test_the_site_and_its_favicon_draw_the_pin_the_cli_draws(self):
         root, site = self.source(), self.folder()
-        self.write(site / "index.html", f"<article>{build_site.WORDMARK}<h1>docs</h1></article>")
-        add_twill(root, site)
-        twice = ("M0 0h1v1h-1zM3 0h1v1h-1zM1 1h1v1h-1zM4 1h1v1h-1z"
-                 "M0 2h1v1h-1zM3 2h1v1h-1zM1 3h1v1h-1zM4 3h1v1h-1z")
-        self.assertEqual((site / "index.html").read_text(encoding="utf-8"),
-                         '<article><div class="fl-wordmark"><svg xmlns="http://www.w3.org/2000/svg" '
-                         'viewBox="0 0 6 4" shape-rendering="crispEdges" fill="currentColor" aria-hidden="true">'
-                         f'<path d="{twice}"/></svg>fetchloom</div><h1>docs</h1></article>')
+        add_pin(root, site)
+        shaft = "M4.2 10h1.6v10h-1.6zM4.2 20h1.6v20h-1.6zM4.2 40h1.6L5 50z"
+        self.assertEqual((site / "assets/images/pin.svg").read_text(encoding="utf-8"),
+                         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 5.5 10 44.5">'
+                         f'<path d="M0.5 10a4.5 4.5 0 1 1 9 0a4.5 4.5 0 1 1 -9 0z{shaft}"/></svg>\n')
         self.assertEqual((site / "assets/images/favicon.svg").read_text(encoding="utf-8"),
-                         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 6 4" shape-rendering="crispEdges">'
-                         '<style>path{fill:#2e3f9c}@media (prefers-color-scheme:dark){path{fill:#9ea9f2}}</style>'
-                         f'<path d="{twice}"/></svg>\n')
-        self.assertEqual((site / "assets/images/twill.svg").read_text(encoding="utf-8"),
-                         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 3 2" shape-rendering="crispEdges">'
-                         '<path d="M0 0h1v1h-1zM1 1h1v1h-1z"/></svg>\n')
+                         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-19.5 1 49 49">'
+                         '<style>path{fill:#1b6a54}@media (prefers-color-scheme:dark){path{fill:#79c9ae}}</style>'
+                         '<path d="M-4 10a9 9 0 1 1 18 0a9 9 0 1 1 -18 0zM2.8 10h4.4v10h-4.4z'
+                         'M2.8 20h4.4v20h-4.4zM2.8 40h4.4L5 50z"/></svg>\n')
 
-    def test_a_home_page_without_its_place_is_refused(self):
-        root, site = self.source(), self.folder()
-        self.write(site / "index.html", "<h1>docs</h1>")
-        with self.assertRaisesRegex(ValueError, "no place for the wordmark"):
-            add_twill(root, site)
+    def test_a_longer_shaft_in_the_terminal_is_a_longer_pin_on_the_site(self):
+        root, site = self.source('("\u25cf", "o"), ("\u2502", "|"), ("\u2502", "|"), ("\u2575", "\'")'), self.folder()
+        add_pin(root, site)
+        self.assertIn('viewBox="0 5.5 10 64.5"', (site / "assets/images/pin.svg").read_text(encoding="utf-8"))
 
-    def test_a_source_without_a_twill_is_refused(self):
+    def test_a_source_without_a_pin_is_refused(self):
+        for lines in ('("\u2502", "|"), ("\u25cf", "o")', '("\u25cf", "o"), ("#", "#")'):
+            with self.subTest(lines=lines), self.assertRaisesRegex(ValueError, "src/output.rs has no PIN"):
+                add_pin(self.source(lines), self.folder())
+
+    def test_the_repository_draws_a_pin_the_site_can_draw(self):
+        self.assertEqual(build_site.pin(build_site.ROOT)[0], "\u25cf")
+
+
+class Home(Folder):
+    LOCK = """version = 1
+
+[[dataset]]
+name = "iris"
+ref = "hf:datasets/scikit-learn/iris"
+resolved = "hf:datasets/scikit-learn/iris@0bda0ce801be0fa2f464ff845a9d5ceae99aad7d"
+license = "cc0-1.0"
+locked = "2026-11-03T20:44:29Z"
+files = [
+  { path = "README.md", size = 1660, sha256 = "6926d2afbdc9e1f695f22f33a9351c3bd302ebbac6e7f66f066d013a8b0e713d", url = "https://x/README.md" },
+  { path = "Iris.csv", size = 5107, sha256 = "600ac44f23c2e6e0ae37daac8ceb2baba4df963efa580eb31b3b576b28e34c55", url = "https://x/Iris.csv" },
+]
+"""
+
+    def source(self):
+        """a repository with a recorded add and sync, and the data.lock the add wrote."""
+        root = self.folder()
+        self.write(root / "docs-site/home/data.lock", self.LOCK)
+        self.write(root / "docs-site/home/add.txt",
+                   "$ fetchloom add iris\n  Resolving iris\n   Resolved iris · 2 files\n      Added iris, its files are in data/iris\n")
+        self.write(root / "docs-site/home/sync.txt", "$ fetchloom sync\n     Synced 1 dataset into data\n")
+        return root
+
+    def page(self, site, label='<figure class="fl-label" data-file="Iris.csv">'):
+        block = '<div class="language-text highlight"><pre><span></span><code>{}\n</code></pre></div>'
+        self.write(site / "index.html", f"{label}<figcaption>pinned</figcaption></figure>"
+                                        + block.format("$ fetchloom add iris") + block.format("$ fetchloom sync")
+                                        + block.format("$ fetchloom status"))
+
+    def test_the_label_and_transcripts_come_from_the_recorded_run(self):
         root, site = self.source(), self.folder()
-        self.write(root / "src/output.rs", 'const TWILL: [&str; 2] = ["#..", ".#"];\n')
-        self.write(site / "index.html", build_site.WORDMARK)
-        with self.assertRaisesRegex(ValueError, "src/output.rs has no TWILL"):
-            add_twill(root, site)
+        self.page(site)
+        add_home(root, site)
+        page = (site / "index.html").read_text(encoding="utf-8")
+        for shown in ('<p class="fl-label-name">iris</p>', "<dd>Iris.csv, 5,107 bytes</dd>",
+                      "<dd>hf:datasets/scikit-learn/iris at 0bda0ce</dd>", "<dd>3 November 2026</dd>",
+                      "<dd>cc0-1.0</dd>", "<span>600ac44f</span><span>23c2e6e0</span>",
+                      "<figcaption>pinned</figcaption>", '<span class="fl-done">Synced</span>',
+                      '<span class="fl-line">   <span class="fl-done">Resolved</span>'):
+            self.assertIn(shown, page)
+        self.assertNotIn("Resolving", page)
+        self.assertNotIn("README.md", page)
+        self.assertIn("$ fetchloom status\n</code>", page, "a command the run did not record stays as written")
+
+    def test_a_home_page_without_its_label_or_runs_is_refused(self):
+        root = self.source()
+        for label in ("<figure>", '<figure class="fl-label" data-file="missing.csv">'):
+            site = self.folder()
+            self.page(site, label)
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                add_home(root, site)
 
 
 def luminance(color):
@@ -214,24 +263,46 @@ def luminance(color):
     return .2126 * red + .7152 * green + .0722 * blue
 
 
+def schemes():
+    """the site's light colors and its dark ones, by name, from its stylesheet."""
+    css = (build_site.ROOT / build_site.STYLESHEET).read_text(encoding="utf-8")
+    found = {}
+    for scheme in ("default", "slate"):
+        block = re.search(r'\[data-md-color-scheme="' + scheme + r'"\] \{([^}]*)\}', css)[1]
+        found[scheme] = dict(re.findall(r"--fl-(\w+): (#[0-9a-f]{6});", block))
+    return found
+
+
 class Colors(unittest.TestCase):
     def test_every_text_color_of_the_site_reads_on_its_paper(self):
-        """WCAG AA for small text, 4.5 to 1, in the light colors and the dark ones."""
-        css = (build_site.ROOT / build_site.STYLESHEET).read_text(encoding="utf-8")
-        for scheme in ("default", "slate"):
-            block = re.search(r'\[data-md-color-scheme="' + scheme + r'"\] \{([^}]*)\}', css)[1]
-            colors = dict(re.findall(r"--fl-(\w+): (#[0-9a-f]{6});", block))
-            paper = luminance(colors["paper"])
-            for name in ("ink", "muted", "accent", "done", "warn", "fail"):
-                with self.subTest(scheme=scheme, name=name):
-                    lighter, darker = sorted((luminance(colors[name]), paper), reverse=True)
+        """WCAG AA for small text, 4.5 to 1, in the light colors and the dark ones, on the paper, on
+        the surface of labels, code and tables, and on the band of a table's head."""
+        for scheme, colors in schemes().items():
+            grounds = [("paper", name) for name in ("ink", "muted", "accent", "done", "warn", "fail")]
+            grounds += [("surface", name) for name in ("ink", "muted", "accent", "done", "warn", "fail")]
+            grounds += [("band", "ink")]
+            for ground, name in grounds:
+                with self.subTest(scheme=scheme, ground=ground, name=name):
+                    lighter, darker = sorted((luminance(colors[name]), luminance(colors[ground])), reverse=True)
                     self.assertGreaterEqual((lighter + .05) / (darker + .05), 4.5)
+
+    def test_the_cli_themes_take_the_site_colors(self):
+        """src/output/style.rs's light and dark themes are the site's colors: work and accent its
+        accent, done, warn and fail its own."""
+        style = (build_site.ROOT / "src/output/style.rs").read_text(encoding="utf-8")
+        for theme, scheme in (("Light", "default"), ("Dark", "slate")):
+            block = re.search(r"Theme::" + theme + r" => Palette \{(.*?)\}", style, re.S)[1]
+            tones = {name: f"#{red}{green}{blue}" for name, red, green, blue
+                     in re.findall(r"(\w+): rgb\(0x(\w\w), 0x(\w\w), 0x(\w\w)\)", block)}
+            colors = schemes()[scheme]
+            self.assertEqual(tones, {"done": colors["done"], "work": colors["accent"], "warn": colors["warn"],
+                                     "fail": colors["fail"], "accent": colors["accent"]}, theme)
 
 
 class Build(unittest.TestCase):
     def test_zensical_builds_the_site_before_the_steps_that_finish_it(self):
         steps = []
-        names = ("color_transcripts", "add_twill", "add_mermaid", "write_redirects", "export_agents")
+        names = ("add_home", "color_transcripts", "add_pin", "add_mermaid", "write_redirects", "export_agents")
         with patch.object(build_site.subprocess, "run", side_effect=lambda *a, **k: steps.append("zensical")) as run, \
              patch.object(build_site.shutil, "rmtree", side_effect=lambda *a, **k: steps.append("clean")), \
              patch.object(build_site, "redirects", return_value=[]), \
