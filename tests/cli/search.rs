@@ -1,8 +1,7 @@
 //! catalog discovery and safe unattended behavior against local catalog responses.
 #![cfg(debug_assertions)]
 
-use crate::support::{Result, Sandbox, Server, command_help, json, reply, text};
-use std::process::Command;
+use crate::support::{Fetchloom, Result, Sandbox, Server, command_help, json, reply, text};
 
 const HF: &[u8] = include_bytes!("../fixtures/sources/search/hf.json");
 const KAGGLE: &[u8] = include_bytes!("../fixtures/sources/search/kaggle.json");
@@ -66,7 +65,7 @@ impl Catalogs {
         })
     }
 
-    fn command(&self, sandbox: &Sandbox, args: &[&str]) -> Command {
+    fn command(&self, sandbox: &Sandbox, args: &[&str]) -> Fetchloom {
         let mut command = sandbox.command(args);
         command
             .env("FETCHLOOM_TEST_HF_API", &self.hf.url)
@@ -441,6 +440,63 @@ fn source_names_ena_geo_dandi_and_openneuro_alone() -> Result {
     for catalog in [&catalogs.hf, &catalogs.kaggle, &catalogs.zenodo] {
         assert_eq!(catalog.requests(), Vec::<String>::new());
     }
+    Ok(())
+}
+
+/// a search without `--limit` shows at most 12 matches, so its list fits a terminal of 24 rows:
+/// each site's best first, by rank, then the next best of each in turn. `--limit` asks each site
+/// for that many, and shows them all.
+#[test]
+fn a_search_without_a_limit_shows_twelve_matches_and_each_sites_best() -> Result {
+    let sandbox = Sandbox::new()?;
+    let every = || -> Result<Catalogs> {
+        Ok(Catalogs {
+            others: finding()?,
+            ..Catalogs::new(HF, KAGGLE, ZENODO)?
+        })
+    };
+    let found = |args: &[&str]| -> Result<Vec<String>> {
+        let output = every()?.command(&sandbox, args).output()?;
+        assert!(output.status.success(), "{}", text(&output.stderr)?);
+        let document = json(&output)?;
+        let candidates = document["result"]["candidates"].as_array().cloned();
+        Ok(candidates
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|candidate| candidate["reference"].as_str().map(str::to_owned))
+            .collect())
+    };
+    assert_eq!(
+        found(&["search", "iris", "--json"])?,
+        [
+            "hf:datasets/scikit-learn/iris",
+            "kaggle:uciml/iris",
+            "zenodo:23233774",
+            "ena:SRP455996",
+            "geo:GSE318345",
+            "dandi:000623",
+            "openneuro:ds001037",
+            "hf:datasets/fatdove/Iris_Database",
+            "kaggle:himanshunakrani/iris-dataset",
+            "zenodo:1319069",
+            "ena:SRP630995",
+            "geo:GSE311178",
+        ]
+    );
+    assert_eq!(
+        found(&["search", "iris", "--limit", "3", "--json"])?.len(),
+        20
+    );
+    let output = every()?.command(&sandbox, &["search", "iris"]).output()?;
+    let stderr = text(&output.stderr)?;
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(text(&output.stdout)?.lines().count(), 12, "{stderr}");
+    assert!(
+        stderr.contains(
+            "each site's best matches are shown, 12 in all; `--limit 20` shows up to 20 from each"
+        ),
+        "{stderr}"
+    );
     Ok(())
 }
 
