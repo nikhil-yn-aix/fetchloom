@@ -29,6 +29,9 @@ every change measured with the current harness, one row each: what it gained whe
 | network | a cold sync asks the cache about each pinned file once, on the workers, where it asked four times in turn | 10,000 small files 0.877 [0.868, 0.905], 100,000 0.876 [0.841, 0.883], beside a/a arms at 1.005 and 0.990; on ext4 0.947 [0.934, 0.971]; `add`, no-op and zip flat; peak memory flat | kept | [pinnacle pass](#a-cold-syncs-questions-to-the-cache) |
 | network | a download's request slot freed once its body is read, and its partial record read once | cold sync of 10,000 small files 0.892 [0.878, 0.901], over the ask-once change 0.872 [0.819, 0.913]; `add` 0.919; ext4 1.002; 512 MiB `get` flat | dropped, below the bar | [pinnacle pass](#a-downloads-slot) |
 | network | no URL record for a link `add` learns from a listing, or the record written in place | `add` of 100,000 small files on ext4 writes 1,083 MB, 409.6 MB of it these records, a 4 KiB block each; without them 0.622 of the bytes and time 0.849, but `lock --upgrade` and another project's `add` then download every unchanged object again; written in place, the same bytes | not changed: the records keep the ETag data.lock lacks | [pinnacle pass](#what-add-writes) |
+| network | URL records as lines appended to 16 shard files, each with an index of 12-byte entries a run reads once per shard and groups by key, where each record was a file of its own | `add` of 100,000 links on ext4 writes 0.749 of the bytes, 1,083 to 811 MB, in 0.845 [0.790, 0.861] of the time beside an a/a arm at 1.034; 10,000 links 0.746 and 0.810; beside a store of a million records, `add` of 10,000 links 0.839, of 100,000 0.826, `lock --upgrade` of them 0.739 and 0.729, a `get` of one link 0.747; 1.59 million records take 32 files and 0.60 GB, where they took 1.59 million files and 6.70 GB; gc over a million 3.5 to 5 times faster; peak memory up to 1.095, 9 to 10 bytes a record in each shard a run reads | kept | [pinnacle pass](#url-records-in-shards) |
+| network | the same store with 256 shards, each run checking and indexing every line of each shard it reads | cold `add` 0.811 and 0.837, 0.92 of the bytes; beside a million records `lock --upgrade` of 10,000 links 4.302 [4.227, 4.411], peak memory 1.59 | dropped, slower beside a large store | [pinnacle pass](#url-records-in-shards) |
+| network | 16 shards whose index of 16-byte entries a run sorts on its first read | cold `add` 0.819 and 0.825, 0.75 of the bytes; beside a million records `lock --upgrade` of 10,000 links 1.095 [1.088, 1.101] beside an a/a arm at 1.006, peak memory 1.14 | dropped for the grouped index | [pinnacle pass](#url-records-in-shards) |
 | search | a 3 s grace for the sites still searching once one has answered a search of every site, 10 s when `--source` names them | 12 pairs of new search words: wall 0.307 [0.306, 0.420], 10.08 to 3.08 s at the median; peak memory 1.002 [0.972, 1.033]; dandi left out in 7 of 12, openneuro in 1, ENA in 11 against 8 | kept, a site later than 3 s left out with its warning | [search grace](#a-shorter-search-grace-2026-11-13) |
 | hashing | a hashing read's buffer sized to the file | importing 100,000 files 0.812; `cache verify` of 100,000 objects 0.784 | kept | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
 | hashing | hashing read buffers started at a page | `cache verify` of 8 GiB on glibc 0.697; flat on musl | kept | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
@@ -82,6 +85,7 @@ every change measured with the current harness, one row each: what it gained whe
 | project state | a whole read of the state goes through its index a block at a time into one list, which builds the map at once, not the whole document held and parsed into a map one record at a time | settled sync of 100,000 files 0.839 [0.817, 0.849], peak memory 0.834; status 0.838, peak 0.904; `status --verify` 0.882; 10,000 files 0.899 and 0.894, a no-op's peak 2 MiB more | kept | [pinnacle pass](#reading-the-whole-state) |
 | project state | a state of one block, at most 64 KiB, read in one read again, not through its index | the block-wise read had cost a settled sync of 3 files 8 system calls, 1.009 on both libcs: 3 seeks and 2 reads of its 966-byte state, plus a futex, a signal mask and an munmap that vary between runs of either build. one read now, 3 calls fewer than before the pass: 300 interleaved pairs against 5e18256c, musl 0.996 [0.988, 1.003] beside 6ace5b2d at 0.993 and an a/a arm at 1.002; glibc 0.976 [0.972, 0.980], 6ace5b2d 0.996, a/a 1.002; status and settled sync of 100,000 files flat | kept | [a small state](#reading-a-small-state) |
 | project state | the whole state read on a thread of its own beside the data folder walk, and status's data.lock beside both | over the block-wise read below: settled sync of 100,000 files 0.671 against 0.839, status 0.669, 0.501 with data.lock; but 10,000 files' peak memory 1.55 for the no-op and 1.45 for status, the reading thread's own huge pages | dropped, memory | [pinnacle pass](#the-state-beside-the-folder-walk) |
+| project state | a state of 16 MiB or more, some 65,000 files, read on a thread of its own beside the data folder walk, unless a run keeps to one worker or is lean; smaller ones read before the walk as before | settled sync of 100,000 files 0.794 [0.788, 0.820], status 0.812, beside a/a arms at 0.994 and 1.001; 1,000,000 files 0.826 and 0.842; 10,000 to 50,000 files the parent's path, 0.999 to 1.027; peak memory at 10,000 files unchanged, at 100,000 2.0 to 3.7 MiB more, 1.035, at 1,000,000 35 to 40 MiB more, 1.059 to 1.072 | kept | [pinnacle pass](#a-large-state-beside-the-walk) |
 | placement | whether a folder in a file's way holds anything, from the folders the scan found something in | the same status: 7.26 to 1.54 s, with the other scans gone | kept | [scans](#scans-inside-per-file-loops-2026-11-12) |
 | placement | what removing a run's unneeded files frees, worked out once for every blocker | 40,000 folders holding a file where files belong: status 10.45 to 1.75 s, `sync --dry-run` 10.22 to 1.55 s | kept | [scans](#scans-inside-per-file-loops-2026-11-12) |
 | placement | a changed copy's name checked against a set of the target paths | `sync --verify --dry-run` of 10,000 files edited through other links beside 100,000: 0.403 | kept | [scans](#scans-inside-per-file-loops-2026-11-12) |
@@ -104,10 +108,13 @@ every change measured with the current harness, one row each: what it gained whe
 | cache | a file's details taken from its open's check, a new object's birth read once, a clone hashed through the file that wrote it | import of 10,000 files of 1 to 8 KiB on xfs: 4 of 41 syscalls a file fewer, cpu 0.982 [0.979, 0.986], time 1.021 [0.980, 1.036]; ext4, reflink placement and links flat | dropped, no win | [syscalls a new object costs](#the-syscalls-a-new-object-costs-2026-11-12) |
 | cache | the cache's 256 fan folders read on up to 8 workers, each object's path made after, on one thread | `cache verify` of 100,000 objects 0.371 [0.367, 0.379], of 10,000 0.471; the cache report beside 100,000 files 0.644; peak memory 0.93 to 0.97 | kept | [pinnacle pass](#reading-the-caches-folders-on-workers) |
 | cache | more readers than the 8 hashing workers when checking files, for a deeper disk queue | cold ext4: `cache verify` of 100,000 objects 0.631 with 32, `status --verify` 0.534; warm 0.955 to 1.023; peak memory 1.17 to 1.71 | dropped, memory | [pinnacle pass](#more-readers-for-a-cold-disk) |
+| cache | `cache verify` and `status --verify` ask the kernel, from their workers, to read up to 256 files ahead, when a probe finds the files out of memory | cold ext4: `status --verify` of 100,000 small files 0.316 [0.304, 0.317], of 10,000 0.371; `cache verify` 0.351 and 0.529, 0.408 in an earlier pass; a/a arms 0.976 to 0.999; in memory on tmpfs and ext4 0.992 to 1.009 beside a/a arms at 0.990 to 1.005; peak memory within its a/a spread or, cold `cache verify` of 100,000, 0.5 MiB past it; cold cpu 1.05 to 1.09 | kept | [pinnacle pass](#reading-ahead-of-the-workers) |
+| cache | the same from a reader thread of its own, from the workers without the probe, or for push's read-back | thread: cold `cache verify` 0.861, `status --verify` 0.568, in memory 1.047 to 1.061; no probe: tmpfs `cache verify` 1.43, `status --verify` 1.12; push 0.888 to 0.996 at cpu 1.16 to 1.29 | dropped | [pinnacle pass](#reading-ahead-of-the-workers) |
 | push | files written, flushed by the batch rule, then read back | first push of 10,000 small files 36.7 to 2.7 s | kept | [folder mirror](#pushing-into-a-folder-mirror-2026-11-11) |
 | push | staging shards only for large pushes, with compact-name retry | musl 100,000 files: time 0.732, peak RSS 1.042 [1.024, 1.050] | dropped, memory regression | [conditional shards](#conditional-mirror-staging-shards-2026-11-12) |
 | push | a push's unfinished files spread over 16 folders | 100,000 files 0.729, but 50 files 1.046 | dropped | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
 | push | push's files made in `tmp/` and renamed out of it by one thread each, behind a lock, or by fewer workers, to stop the kernel spinning on those folders' locks | cpu 0.42 to 0.97, wall 1.07 to 2.65 | dropped, wall time | [pinnacle pass](#pushs-spinning) |
+| push | a push of 500 files or more writes them in 16 folders below the mirror's `tmp/`, by the first digit of their hash, measured this time on cpu | ext4: 100,000 files cpu 0.543 and wall 0.743 [0.708, 0.779] beside an a/a arm at 1.046; 10,000 cpu 0.526, wall 0.770; 1,000 cpu 0.517, wall 0.852; 500 cpu 0.615, wall 0.868; tmpfs cpu 0.83 to 0.87, wall 0.905 to 0.974; peak memory flat on ext4, 1.03 to 1.04 on tmpfs at 100,000 files, mimalloc's huge pages, 0.974 without them; under 500 files unchanged, where the folders cost 2 to 7% | kept | [pinnacle pass](#folders-below-a-mirrors-tmp) |
 | build | memoized immutable recipe-input contents, three versions | 4,000-recipe status ratios 0.0140 glibc and 0.0092 musl, but no-reuse controls slowed about 1% | dropped, control time | [recipe inputs](#memoizing-recipe-input-contents-2026-11-12) |
 | build | a step's exit wakes the build's watch | a 10,000-file recipe 0.889, but on musl peak memory 1.061 | dropped | [nine jobs](#ab-passes-from-a-profile-of-nine-jobs-2026-11-12) |
 | process | transparent huge pages turned off | peak memory 0.33 to 0.73, but a no-op sync and placing slower. left on: 100,000 files 0.884 and the no-op 0.918, for peak memory 1.17 to 2.47 | dropped, huge pages stay on | [lab](#ab-passes-on-the-linux-lab-2026-11), [placement](#ab-passes-on-placement-and-startup-2026-11) |
@@ -120,6 +127,7 @@ every change measured with the current harness, one row each: what it gained whe
 | process | linux and macos runs end without waiting for the runtime's threads; keys looked for at the first request that needs one, their index read once | settled sync of 3 files 0.929 to 0.981 glibc and musl, back within 1.02 of a8f9dad7; `path` beside 100,000 0.981 to 1.004, still 1.019 to 1.025 of a8f9dad7 on glibc | kept | [tiny commands](#tiny-commands-2026-11-12) |
 | process | none: the release candidate 7daf4747 against a8f9dad7 on commands of a few milliseconds | glibc `help` 1.030 and 1.036 [1.032, 1.041] in a second batch, `--version` 1.020 and 1.016 [1.011, 1.021], a settled sync of 3 files 1.010 and 1.017 [1.011, 1.022], 0.04 to 0.1 ms; a copy of a8f9dad7 against itself 1.000 to 1.005; musl flat | recorded, not chased: glibc only, 4 to 8% more startup instructions in a binary 1.5 MB larger | [tiny commands at the release](#tiny-commands-at-the-release-candidate-2026-11-13) |
 | process | none: the pinnacle pass's four kept changes together, its last commit against 8580a81e | cold sync of 10,000 small files 0.881, of 100,000 0.906; zip 0.804, tar.gz 0.830, a zip 20 projects share 0.086; no-op of 100,000 files 0.823, status 0.839, `status --verify` 0.895; `cache verify` 0.377, cold on ext4 0.793; cache report 0.399; `add`, `get`, `path`, push and a few large files within 0.97 to 1.02; peak memory 0.84 to 1.09 | recorded | [the whole branch](#the-whole-branch) |
+| process | none: part four's changes together, 6a580e98 against f03ffccd, on the release recheck's cases | musl: the 3-file sync 0.994, `version` 0.990, `help` 0.996, drop 0.995, merge 1.011 beside an a/a arm at 1.007, placing 40,000 datasets 1.011 beside 1.004; against the a/a arm directly merge 1.002 and placing 1.003; glibc: the 3-file sync 1.006 beside 1.005, `version` 0.994, `help` 0.999; peak memory 0.992 to 1.016 | recorded | [pinnacle pass](#the-release-recheck-after-part-four) |
 
 ## final benchmark on the linux lab, 2026-11-09
 
@@ -1697,3 +1705,129 @@ against 5e18256c, each arm a binary of its own, 300 pairs interleaved in a seede
 | glibc | 0.976 [0.972, 0.980] | 0.996 [0.994, 1.001] | 1.002 [0.999, 1.006] |
 
 `bench/recheck.py` with its own fixtures per arm, 100 pairs for the 3-file sync and 20 for the status and settled sync of 100,000 files, against 5e18256c: musl 1.008 [0.995, 1.016] beside an a/a arm at 1.010 [0.994, 1.031], status 1.013 beside 1.013, sync 1.005 beside 0.996; glibc 0.996 [0.988, 1.005] beside 0.995. kept: the sync is back to 6ace5b2d's time on musl and below it on glibc, and the large states, which still go through the index, are flat.
+
+### URL records in shards
+
+[what `add` writes](#what-add-writes) found each link's URL record taking a 4 KiB block and an inode for about 380 bytes of json: 409.6 MB of 4 KiB blocks for 100,000 links, and 4 GB and a million inodes for a million. the records now go as lines into 16 files in `urls/`, by the first digit of the SHA-256 of their link, each line its json after a check of it, the first 16 digits of its SHA-256, so a line a killed run cut short is passed over. beside each shard, an index file holds a 12-byte entry for each line: the first 8 bytes of the link's SHA-256 and where the line starts. a save appends both under a file lock on the shard, so two runs writing at once lose nothing. a run reads a shard's index on its first lookup there, then the lines it asks for, through a handle it keeps; a lookup that misses reads on through what other runs appended meanwhile. gc writes each shard again with the last record of each link it keeps. records in the old one-file form are not read: 0.1.0 is unreleased, and a missing record only costs a download.
+
+reading a shard's index once costs a run time and memory in proportion to the store, where the files cost nothing until asked for, so each design was measured beside a store of a million records from other listings, then `add` of a listing of 10,000 and of 100,000 new links, `lock --upgrade` of each and a `get` of one of their links. two designs failed there:
+
+- 256 shards, with an index of every line built by reading and checking each shard on its first lookup: `lock --upgrade` of 10,000 links was 4.302 [4.227, 4.411] times slower, peak memory 1.59, since 10,000 links touch every shard and so checked a million lines.
+- 16 shards with an index of 16-byte entries, the line's length among them, sorted on the first read: `lock --upgrade` of 10,000 links 1.095 [1.088, 1.101] beside an a/a arm at 1.006 [0.996, 1.017], and 13 MiB more peak memory. sorting each shard's 62,500 entries on its first read took the time, user cpu 0.11 to 0.15 s, and the 16-byte entries the memory.
+
+the kept index groups each shard's entries by the bits of their key after the shard's, some four to a group, in one counting pass and one placing pass that keep the file's order within a group, so a link's last entry is its latest; it holds each entry as 8 bytes, the key's last 4 and the line's start, and reads a line up to its newline, 1 KiB at a time. a lookup scans its group, then reads the line with one positional read.
+
+setup: a musl release build of ea549486 with the switch, measured beside 4 busy training processes as above; each arm its own cache on ext4 over nvme. cold: a fresh cache each round, 8 pairs. beside the store: each arm's cache kept its store from round to round and took each round's new links, from 1.00 to 1.09 million records over the 10,000-link rounds, then to 1.59 million over the 100,000-link ones, 8 and 4 pairs; the page cache held the stores.
+
+| case | wall | a/a wall | bytes written | cpu | peak memory |
+|---|---|---|---|---|---|
+| cold `add`, 100,000 links | 0.845 [0.790, 0.861] | 1.034 [0.923, 1.163] | 0.749, 1,083.4 to 811.3 MB | 0.906 | 1.019 [0.990, 1.081], 323 to 329 MiB |
+| cold `add`, 10,000 links | 0.810 [0.629, 0.934] | 1.043 [0.724, 1.389] | 0.746, 109.7 to 81.9 MB | 0.907 | 0.994 [0.951, 1.071] |
+| `add` of 10,000 links beside the store | 0.839 [0.788, 0.850] | 1.012 [0.974, 1.061] | 0.754 | 0.897 | 1.030 [0.987, 1.076], 178 to 183 MiB |
+| `lock --upgrade` of them | 0.739 [0.721, 0.759] | 0.994 [0.973, 1.020] | | 0.735 | 1.095 [1.039, 1.131], 93 to 101 MiB |
+| `get` of one of them | 0.747 [0.716, 0.786], 17.3 to 13.0 ms | 0.989 [0.969, 1.104] | | | 1.088, 21.0 to 22.9 MiB |
+| `add` of 100,000 links beside the store | 0.826 [0.806, 0.887] | 1.000 [0.885, 1.072] | 0.750 | 0.893 | 1.065 [1.033, 1.136], 336 to 359 MiB |
+| `lock --upgrade` of them | 0.729 [0.712, 0.773] | 0.995 [0.981, 1.007] | | 0.723 | 1.037 [1.013, 1.065], 263 to 272 MiB |
+| `get` of one of them | 0.270 [0.254, 0.289], 51.1 to 13.6 ms | 1.005 [0.914, 1.113] | | | 1.094 |
+
+after those rounds, the per-file store held 1,590,000 files taking 6.70 GB, the shards 32 files taking 0.60 GB. `cache gc --now` over a million records beside the 10,000-file cache, 2 runs each: when every record's file is held, 15.7 s per file and 4.4 to 4.6 s in shards, which find nothing to rewrite; when none is, 56.0 to 57.5 s per file, removing each, and 11.1 s in shards, removing them, 8.4 s of it system time, about what two failed lookups a record, its file and its unpacked tree, cost.
+
+kept: bytes 0.75 of the per-file store's at every size, 32 files for any number of links, and every case faster. the memory is the index, 9 to 10 bytes a record, 8 for its entry and 1 to 2 for its group, in each shard a run reads, which a run touching 10,000 links beside a million reads whole. an `add` still writes 137 MB more than a cold sync of the same 100,000 files for 37 MB of records: each flush during the download writes the shards' last pages again.
+
+### folders below a mirror's `tmp/`
+
+[push's spinning](#pushs-spinning) found a push of 100,000 small files to a folder mirror on ext4 spending 30.2 of its 32.7 s of cpu in the kernel, its workers spinning on the lock of `tmp/`, where each made its file. spreading those files over 16 folders below `tmp/` was tried twice before and dropped, for 50-file pushes 1.046 and for peak memory 1.042, its cpu never recorded. measured on cpu, as asked this time, with each item's temporary file in `tmp/<the first digit of its hash>/`, the 16 folders checked by `prepare` as the others are, and the sweep looking in them without following a link:
+
+| push | filesystem | pairs | cpu | wall | a/a wall | peak memory |
+|---|---|---:|---|---|---|---|
+| 100,000 files | ext4 | 8 | 0.543 [0.524, 0.558] | 0.743 [0.708, 0.779] | 1.046 [0.977, 1.112] | 0.999 [0.967, 1.038] |
+| 10,000 | ext4 | 8 | 0.526 | 0.770 [0.763, 0.778] | 0.999 [0.994, 1.010] | 0.997 |
+| 1,000 | ext4 | 8 | 0.517 | 0.852 [0.797, 0.895] | 1.007 [0.961, 1.030] | 1.005 |
+| 500 | ext4 | 12 | 0.615 | 0.868 [0.843, 0.897] | 1.003 [0.943, 1.013] | 1.005 |
+| 100 | ext4 | 12 | | 1.027 [1.017, 1.044] | 1.020 [1.000, 1.035] | 1.000 |
+| 50 | ext4 | 12 | | 1.031 [1.020, 1.037] | 0.993 [0.985, 1.002] | 1.002 |
+| 10 | ext4 | 12 | | 1.074 [1.060, 1.086] | 1.007 [1.001, 1.013] | 0.998 |
+| 100,000 files | tmpfs | 12 | 0.869 [0.867, 0.878] | 0.905 [0.900, 0.909] | 0.995 [0.994, 1.007] | 1.038 [1.011, 1.068] |
+| 10,000 | tmpfs | 10 | 0.871 | 0.911 [0.895, 0.923] | 1.001 [0.990, 1.011] | 1.001 |
+| 1,000 | tmpfs | 10 | 0.870 | 0.963 [0.942, 0.981] | 1.009 [0.975, 1.031] | 1.001 |
+| 500 | tmpfs | 12 | 0.833 | 0.974 [0.967, 0.986] | 0.994 [0.985, 1.001] | 1.000 |
+| 100 | tmpfs | 12 | | 1.024 [1.003, 1.044] | 1.001 [0.983, 1.018] | 0.993 |
+| 50 | tmpfs | 12 | | 1.008 [0.971, 1.053] | 0.968 [0.945, 1.008] | 0.999 |
+| 10 | tmpfs | 12 | | 1.043 [1.015, 1.073] | 1.001 [0.961, 1.032] | 1.000 |
+
+the small pushes' cpu is below the 10 ms the kernel counts in. making the 16 folders costs a push of 100 files or fewer 2 to 7%, so a push of fewer than 500 files, `SHARD_FROM`, keeps the one folder and is unchanged; 500 was the smallest size measured to gain on both filesystems. the memory on tmpfs is mimalloc's huge pages: with `MIMALLOC_ALLOW_THP=0` in both arms, 8 pairs, the folders' peak memory was 0.974 of the one folder's, and with them 1.030 [0.981, 1.070]; the arms without huge pages took 0.857 and 0.835 of the base's peak.
+
+setup: musl release builds of ea549486 and 7b2248cb with the switch on, measured beside 4 busy training processes as above, a fresh mirror each run in the filesystem's run folder. made plain with the 500-file threshold, against its parent, 6 pairs each: ext4 100,000 files 0.755 [0.741, 0.763], cpu 0.535; 500 files 0.877, cpu 0.615; 10 files 1.002 beside an a/a arm at 1.006; tmpfs 100,000 files 0.917, cpu 0.878, and 10 files 1.029 beside an a/a arm at 1.066. kept: on ext4, where the spinning was found, cpu 0.52 to 0.62 with every wall time faster, past the bar of cpu 0.80 at wall 1.02; on tmpfs cpu 0.83 to 0.87, short of 0.80, with wall 0.905 to 0.974.
+
+### reading ahead of the workers
+
+[more readers for a cold disk](#more-readers-for-a-cold-disk) found nvme reads of small files faster the more of them wait at once, but 32 reader threads cost up to 1.71 of the peak memory. the kernel can hold the waiting reads instead: `posix_fadvise(WILLNEED)` on a file starts reading it and returns. each worker checking files, as it takes one, now asks for those up to 256 past it not asked for yet, through an open that follows no link and waits on no fifo, so no thread is added and nothing is read into the process. three versions led there:
+
+- a reader thread ahead of the workers, waking as they took files: cold `status --verify` of 100,000 files 0.568 [0.474, 0.651] but `cache verify` 0.861 [0.692, 0.949] beside an a/a arm at 1.040 [0.815, 1.202], and with the files in memory `cache verify` 1.047 to 1.061; for push's read-back, which drops each file's pages first, 0.888 to 0.996 at cpu 1.16 to 1.29, so push reads back as before.
+- the workers asking, always: cold 0.322 to 0.408 with a window of 256 and 0.405 to 0.457 with 64, but with the files in memory on tmpfs `cache verify` 1.431 to 1.440 and `status --verify` 1.101 to 1.126: an open and a hint for each file the check reads anyway. so a probe now reads one byte of up to 8 files spread through the list with `preadv2(RWF_NOWAIT)`, which fails with `EAGAIN` when the byte is not in memory, and the workers ask only when a quarter of them are out; tmpfs, which cannot say, counts as in memory.
+- the probe with each path copied for its hint: cold `cache verify` of 10,000 objects at peak memory 1.088 [1.084, 1.097], 23.4 to 25.5 MiB, beside an a/a arm at 1.001. mimalloc's statistics put its peak commit 1.0 MiB higher, a page of another size for each worker, which its huge pages made 2 MiB; without them 0.406 against 0.399 of the base's peak with them. the hint now borrows the object's path, and the peak commit is the base's, 17.7 MiB.
+
+the kept version, 12 pairs a case, a musl release build of 7b2248cb with the switch, measured beside 4 busy training processes as above; cold cases dropped each object's pages before each run:
+
+| case | filesystem | wall | a/a wall | cpu | peak memory | a/a peak memory |
+|---|---|---|---|---|---|---|
+| `status --verify`, 100,000 files, cold | ext4 | 0.316 [0.304, 0.317] | 0.995 [0.951, 1.001] | 1.052 | 0.987 [0.972, 0.991] | 1.000 [0.993, 1.001] |
+| `status --verify`, 10,000 files, cold | ext4 | 0.371 [0.367, 0.373] | 0.999 [0.994, 1.003] | 1.069 | 0.999 [0.997, 1.003] | 0.999 [0.968, 1.002] |
+| `cache verify`, 100,000 objects, cold | ext4 | 0.351 [0.351, 0.354] | 0.999 [0.998, 1.004] | 1.090 | 1.007 [0.985, 1.011] | 0.998 [0.979, 1.000] |
+| `cache verify`, 10,000 objects, cold | ext4 | 0.529 [0.412, 0.618] | 0.976 [0.914, 1.022] | 1.000 | 1.001 [0.996, 1.004] | 0.998 [0.994, 1.001] |
+| `status --verify`, 100,000 files | tmpfs | 0.992 [0.989, 1.000] | 0.990 [0.967, 1.020] | 1.000 | 0.998 | 1.000 |
+| `status --verify`, 10,000 files | tmpfs | 1.009 [0.999, 1.018] | 1.001 [0.994, 1.013] | 1.000 | 0.997 | 1.001 |
+| `cache verify`, 100,000 objects | tmpfs | 1.003 [0.995, 1.009] | 1.005 [0.994, 1.009] | 1.006 | 1.000 | 1.001 |
+| `cache verify`, 10,000 objects | tmpfs | 0.996 [0.972, 1.001] | 0.997 [0.983, 1.008] | 1.000 | 0.998 | 0.998 |
+| `status --verify`, 100,000 files, in memory | ext4 | 0.994 [0.968, 1.004] | 1.000 [0.983, 1.010] | 0.997 | 0.998 | 1.000 |
+| `status --verify`, 10,000 files, in memory | ext4 | 1.003 [0.998, 1.024] | 1.004 [1.001, 1.016] | 1.059 | 0.999 | 0.998 |
+| `cache verify`, 100,000 objects, in memory | ext4 | 1.002 [0.993, 1.005] | 1.001 [0.995, 1.008] | 1.000 | 1.003 | 1.000 |
+| `cache verify`, 10,000 objects, in memory | ext4 | 1.007 [0.989, 1.016] | 0.997 [0.982, 1.027] | 1.000 | 1.006 | 0.997 |
+
+the cold `cache verify` of 10,000 objects shared its rounds with about 6 busy cores of other work; the pass before, with the copied paths, measured it at 0.408 [0.400, 0.413] beside an a/a arm at 0.999. kept: every cold case clears its a/a spread by far, and with the files in memory every case and every peak memory sits within its a/a spread. cold, the peak memory of `cache verify` of 100,000 objects, 1.007 [0.985, 1.011] beside 0.998 [0.979, 1.000], is 0.5 MiB more at the medians, its interval overlapping the a/a arm's.
+
+### a large state beside the walk
+
+[the state beside the folder walk](#the-state-beside-the-folder-walk) was dropped for the memory a project of 10,000 files lost to the reading thread's own heap. read on its own thread from some size up, it can keep a large project's gain while a small one keeps its memory. always on, a musl release build of 7b2248cb with the switch, tmpfs, 10 pairs, 5 at 1,000,000 files, measured beside 4 busy training processes as above:
+
+| files | state | no-op sync | its peak memory | status | its peak memory |
+|---:|---:|---|---|---|---|
+| 10,000 | 2.4 MB | 0.862 [0.841, 0.882], a/a 1.020 | 39.3 to 57.3 MiB, 1.459 | 0.875 [0.861, 0.883], a/a 0.998 | 40.6 to 58.7 MiB, 1.447 |
+| 30,000 | 7.2 MB | 0.816 [0.797, 0.822], a/a 1.000 | 55.3 to 69.2 MiB, 1.251 | 0.852 [0.833, 0.860], a/a 1.001 | 62.8 to 76.7 MiB, 1.224 |
+| 50,000 | 12.1 MB | 0.792 [0.789, 0.798], a/a 0.997 | 81.1 to 66.9 MiB, 0.827 | 0.834 [0.826, 0.853], a/a 0.999 | 68.5 to 79.7 MiB, 1.164 |
+| 100,000 | 24.5 MB | 0.793 [0.778, 0.814], a/a 0.998 | 85.2 to 87.2 MiB, 1.014 | 0.801 [0.797, 0.824], a/a 1.008 | 86.6 to 87.8 MiB, 1.012 |
+| 1,000,000 | 242 MB | 0.825 [0.786, 0.897], a/a 1.001 | 554.9 to 595.9 MiB, 1.063 | 0.866 [0.843, 0.876], a/a 1.016 | 566.4 to 598.9 MiB, 1.064 |
+
+the 30,000 and 50,000-file projects are three and five 10,000-file listings. up to 12.1 MB the thread cost 11 to 18 MiB, as much as a state of 2.4 MB, whatever it saved; the 50,000-file no-op came out lower, but its base peaked above both neighbours, as the 2 MiB pages of mimalloc's huge pages can make a peak, so that one is not read as a saving. from 24.5 MB the cost is small beside the run's own. so a survey of the whole data folder now opens the state and reads one of 16 MiB or more, `BESIDE_FROM`, on a thread of its own, through the run's thread helper, so a refused thread reads it after the walk; a run kept to one worker, as `FETCHLOOM_THREADS=1` or the lean level keeps it, starts no thread. a read within named folders and a smaller state go as before. against its parent, 10 pairs, 14 at 30,000 and the second 50,000 pass, 5 at 1,000,000 files:
+
+| case | wall | a/a wall | peak memory | a/a peak memory |
+|---|---|---|---|---|
+| no-op sync, 10,000 files | 0.999 [0.981, 1.018] | 0.986 [0.968, 1.008] | 0.997, 39.4 MiB both | 0.997 |
+| status, 10,000 files | 1.004 [0.995, 1.012] | 0.994 [0.986, 1.010] | 0.999, 40.7 MiB both | 1.004 |
+| no-op sync, 30,000 files | 1.005 [0.996, 1.010] | 1.006 [0.994, 1.011] | 1.000 | 1.001 |
+| no-op sync, 50,000 files | 1.027 [1.002, 1.050]; again 1.016 [1.006, 1.025] | 1.005 [0.994, 1.017]; 1.001 [0.996, 1.018] | 0.998, 1.003 | 0.999, 1.001 |
+| status, 50,000 files | 1.002 [0.997, 1.014] | 0.992 [0.987, 0.998] | 0.997 | 0.999 |
+| no-op sync, 100,000 files | 0.794 [0.788, 0.820] | 0.994 [0.979, 1.006] | 1.036 [1.022, 1.049], 83.4 to 87.1 MiB | 1.025 [1.000, 1.028] |
+| status, 100,000 files | 0.812 [0.799, 0.827] | 1.001 [0.993, 1.030] | 1.035 [1.014, 1.067], 84.8 to 86.8 MiB | 1.000 [0.997, 1.005] |
+| no-op sync, 1,000,000 files | 0.826 [0.805, 0.845] | 0.991 [0.989, 1.012] | 1.072 [1.042, 1.103], 560.0 to 600.4 MiB | 0.999 [0.989, 1.011] |
+| status, 1,000,000 files | 0.842 [0.826, 0.846] | 1.002 [0.994, 1.005] | 1.059 [1.045, 1.075], 567.2 to 602.6 MiB | 1.003 [0.995, 1.006] |
+
+below 16 MiB the survey takes the parent's path, the same reads in the same order. the 50,000-file no-op's 1.6 to 2.7% is not work: `perf stat` over 15 runs of each build twice counted 1,027.94 million user instructions against 1,027.71 million, 0.02% more, and cycles of 371 to 379 million against 369 to 383 million. kept: 100,000 files and more 0.79 to 0.84 of their time, with 2.0 to 3.7 MiB more peak memory at 100,000 files and 35 to 40 MiB, 6 to 7%, at 1,000,000. `resources = lean` keeps the read before the walk at any size, since lean spends memory before time; a run there takes the parent's path, as below 16 MiB, and starts no thread, which a test of the decision over sizes, worker caps and levels holds.
+
+### the release recheck after part four
+
+`bench/recheck.py` with its own fixtures for each arm on tmpfs, release builds of 6a580e98, the last of part four, against f03ffccd, the commit before it, musl and glibc, a byte-identical copy of f03ffccd's at another path as the a/a arm in the same rounds, the measured commands on cores 12–23 under the measure lock, beside 4 busy training processes as above:
+
+| case | libc | pairs | base | against the base | a/a arm | against the a/a arm | peak memory | a/a peak memory |
+|---|---|---:|---|---|---|---|---|---|
+| the 3-file settled sync | musl | 100 | 4.2 ms | 0.994 [0.986, 1.008] | 1.002 [0.991, 1.008] | 0.997 [0.991, 1.002] | 0.998 | 0.999 |
+| `version` | musl | 100 | 2.6 ms | 0.990 [0.984, 1.004] | 0.997 [0.981, 1.007] | 0.994 [0.984, 1.006] | 0.996 | 1.000 |
+| `help` | musl | 100 | 2.8 ms | 0.996 [0.982, 1.008] | 0.988 [0.975, 1.006] | 0.998 [0.985, 1.006] | 1.002 [1.000, 1.006] | 1.000 [0.998, 1.000] |
+| placing 40,000 datasets | musl | 10 | 1,099.8 ms | 1.011 [1.003, 1.013] | 1.004 [0.998, 1.013] | 1.003 [0.997, 1.011] | 1.016 [1.000, 1.050] | 1.027 [0.973, 1.036] |
+| merge across 1,000 datasets | musl | 15 | 98.8 ms | 1.011 [1.008, 1.018] | 1.007 [1.001, 1.012] | 1.002 [0.999, 1.015] | 1.001 | 1.001 |
+| drop across 1,000 datasets | musl | 15 | 45.8 ms | 0.995 [0.987, 1.000] | 1.005 [0.999, 1.009] | 0.989 [0.983, 0.995] | 0.999 | 1.000 |
+| the 3-file settled sync | glibc | 100 | 4.3 ms | 1.006 [1.000, 1.010] | 1.005 [1.001, 1.014] | 0.999 [0.991, 1.005] | 0.997 | 1.005 |
+| `version` | glibc | 100 | 2.8 ms | 0.994 [0.990, 1.002] | 0.995 [0.989, 1.001] | 1.001 [0.995, 1.005] | 1.001 | 1.000 |
+| `help` | glibc | 100 | 3.1 ms | 0.999 [0.991, 1.001] | 1.006 [1.001, 1.013] | 0.991 [0.983, 0.996] | 0.992 | 1.001 |
+
+"against the a/a arm" is each round's candidate over the same round's copy of the base, with a bootstrap interval of the median. nothing is slower than its a/a arm: merge and placing moved with theirs, which a copy of the base cannot do by its code, and against it they are 1.002 and 1.003, intervals across 1. none of part four's changes is on those paths: under strace the 40,000-dataset sync looks at `urls/` once, as every run that opens the cache does, and reads no record, its state missing before the run and 9.6 MB after; merge touches neither.

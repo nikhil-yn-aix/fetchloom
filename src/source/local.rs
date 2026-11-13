@@ -87,6 +87,28 @@ pub(crate) fn imported_elsewhere(name: &str, folder: &str, mirrored: bool) -> Er
     ))
 }
 
+/// [`imported_elsewhere`] for several imports, `names`, whose files this machine lacks, in one
+/// error, so a teammate supplies them all in one round rather than learn of one a run.
+pub(crate) fn several_imported_elsewhere(names: &[&str], mirrored: bool) -> Error {
+    let lacking = if mirrored {
+        "neither this machine's cache nor a mirror holds them"
+    } else {
+        "this machine's cache does not hold them"
+    };
+    Error::new(
+        Kind::ReferenceUnresolved,
+        format!(
+            "{} were imported from files, and {lacking}",
+            crate::units::listed(names, "and")
+        ),
+    )
+    .help(format!(
+        "copy each one's files to its folder by hand, then run `{}`, or run `{}` where they are",
+        crate::suggested::command("sync"),
+        crate::suggested::command("add <folder> --as <name>")
+    ))
+}
+
 /// whether `text` is written as a path on this machine, from the root, `.`, `..`, `~`, a drive
 /// or `file:`. it reads the text alone, never the disk, so data.toml means the same everywhere.
 pub(crate) fn is_path(text: &str) -> bool {
@@ -103,6 +125,20 @@ pub(crate) fn is_path(text: &str) -> bool {
         || text
             .get(..5)
             .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+}
+
+/// whether `word`, though [`is_path`] does not read it as a path, is still written as one: it ends
+/// with `/`, holds two `/` or a `\`, or its last name ends with a file type, as `visits.csv` does.
+/// a link, an id and a DOI are none of these, and such a word is never sent off as search words.
+pub(crate) fn reads_as_path(word: &str) -> bool {
+    let word = word.trim();
+    let last = word.rsplit(['/', '\\']).next().unwrap_or_default();
+    !word.contains(':')
+        && super::doi::Doi::bare(word).is_none()
+        && (word.ends_with('/')
+            || word.matches('/').count() > 1
+            || word.contains('\\')
+            || crate::name::has_file_type(last))
 }
 
 /// what `word` names in `folder`, `file` or `folder`, when it names something there, so a local

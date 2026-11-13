@@ -22,6 +22,7 @@ use crate::error::{Error, Kind};
 use crate::glob::Glob;
 use crate::output::{Output, Warning};
 use crate::plan;
+use crate::project::Project;
 use crate::project::lock::{self, Lock, Locked, LockedFile};
 use crate::project::manifest::{self, Manifest, Source};
 use crate::source::{self, Access, local};
@@ -55,11 +56,11 @@ pub(super) async fn import_held(
         open_cache()?
     };
     refuse_overlap(
-        &start,
-        shown,
+        (&start, shown),
         &project.root,
-        &project.root.join(&manifest.data_dir),
+        &manifest.data_dir,
         cache.root(),
+        here,
     )?;
     let (supplied, source, walked) = walk_import(context, manifest, args, &start, shown)?;
     let pinned = supplied
@@ -77,18 +78,18 @@ pub(super) async fn import_held(
             dataset_name(&start, start.is_file()).unwrap_or_else(|| "dataset".to_owned())
         }
     };
+    let retaken = if supplied.is_none() && args.name.is_none() {
+        retaken(manifest, old.as_ref(), (&own, shown), &walked.files)?
+    } else {
+        None
+    };
     let net = Arc::new(context.net());
     if dry_run {
-        let supplying = supplied.is_some();
-        let name = if supplying || args.name.is_some() {
+        let supplying = supplied.is_some() || retaken.is_some();
+        let name = if supplying {
             own
         } else {
-            free_name(
-                &context.output,
-                own,
-                &|name| manifest.datasets.contains_key(name),
-                AS,
-            )?
+            new_name(&context.output, manifest, args, own)?
         };
         let work = Loop::new(context, project, net, cache).telling(&name);
         let found = (&walked, shown, supplying);
@@ -105,39 +106,177 @@ pub(super) async fn import_held(
     // the walk's list of files is read for the last time above; freed here, it stays out of the
     // peak of placing them
     drop(walked);
-    if let Some(name) = supplied {
+    let report = if let Some(name) = supplied {
         let work = Loop::new(context, project, net, cache).telling(&name);
         let imported = Imported {
             name: &name,
             source: &source,
             files: copied.files,
         };
-        return supply(&work, adding, old, imported, (shown, &told), here).await;
-    }
-    // the same files imported again under their own name change nothing, as the same link does
-    if args.name.is_none() && same_import(manifest, old.as_ref(), &own, &source, &copied.files) {
+        supply(&work, adding, old, imported, (shown, &told), here).await
+    } else if args.name.is_none()
+        && same_import(manifest, old.as_ref(), &own, &source, &copied.files)
+    {
+        // the same files imported again under their own name change nothing, as the same link does
         let work = Loop::new(context, project, net, cache).telling(&own);
         context.output.step("Imported", &format!("{own} · {told}"));
-        return already_imported(&work, adding, old, &own, here).await;
-    }
-    let name = if args.name.is_some() {
-        own
+        already_imported(&work, adding, old, &own, here).await
     } else {
-        free_name(
-            &context.output,
-            own,
-            &|name| manifest.datasets.contains_key(name),
-            AS,
-        )?
+        if let Some(entry) = retaken {
+            let difference = current(old.as_ref(), &own, entry)
+                .and_then(|pinned| first_other_bytes(&copied.files, &pinned.files));
+            return Err(other_import(manifest, &own, shown, difference));
+        }
+        let name = new_name(&context.output, manifest, args, own)?;
+        context.output.step("Imported", &format!("{name} · {told}"));
+        let work = Loop::new(context, project, net, cache).telling(&name);
+        let imported = Imported {
+            name: &name,
+            source: &source,
+            files: copied.files,
+        };
+        import_new(&work, adding, old, imported, here, starting).await
+    }?;
+    warn_in_git(&context.output, &project.root, (&start, shown));
+    Ok(report)
+}
+
+/// the import data.toml has under `own`, the name the files `found` in `shown` would take, which
+/// is theirs only when they are its pinned files: other paths or sizes are refused before a byte
+/// is copied, and other bytes once they are.
+fn retaken<'m>(
+    manifest: &'m Manifest,
+    old: Option<&Lock>,
+    (own, shown): (&str, &str),
+    found: &[Found],
+) -> Result<Option<&'m manifest::Entry>, Error> {
+    let Some(entry) = manifest.datasets.get(own).filter(|entry| entry.is_import()) else {
+        return Ok(None);
     };
-    context.output.step("Imported", &format!("{name} · {told}"));
-    let work = Loop::new(context, project, net, cache).telling(&name);
-    let imported = Imported {
-        name: &name,
-        source: &source,
-        files: copied.files,
+    let difference = current(old, own, entry).map_or_else(
+        || Some("data.lock holds no pin of it".to_owned()),
+        |pinned| first_difference(found, &pinned.files),
+    );
+    match difference {
+        Some(difference) => Err(other_import(manifest, own, shown, Some(difference))),
+        None => Ok(Some(entry)),
+    }
+}
+
+/// the refusal of the files `shown` holds, other than those data.toml's import `name` pins, as
+/// `difference` says: a number would leave the scripts that read its folder on the old files, so
+/// the person chooses whether these replace them or join them under another name.
+fn other_import(manifest: &Manifest, name: &str, shown: &str, difference: Option<String>) -> Error {
+    let difference =
+        difference.unwrap_or_else(|| "data.toml chooses its files with other patterns".to_owned());
+    let free = (2..100)
+        .map(|number| format!("{name}-{number}"))
+        .find(|numbered| !manifest.datasets.contains_key(numbered))
+        .unwrap_or_else(|| "<name>".to_owned());
+    let path = super::shell_word(shown);
+    let keep = super::meant(
+        &[shown],
+        &[shown, "--as", &free],
+        super::project::command(&format!("add {path} --as {free}")),
+    );
+    Error::new(
+        Kind::Usage,
+        format!("{name} pins other files than {shown} holds"),
+    )
+    .detail(difference)
+    .help(format!(
+        "to pin these instead, run `{}`, then `{}`; to keep both, run `{keep}`",
+        super::project::command(&format!("remove {name}")),
+        super::project::command(&format!("add {path}"))
+    ))
+}
+
+/// the name a new import takes: the one `--as` gives, or `own`, with the next number when
+/// data.toml has it.
+fn new_name(
+    output: &Output,
+    manifest: &Manifest,
+    args: &Add,
+    own: String,
+) -> Result<String, Error> {
+    if args.name.is_some() {
+        return Ok(own);
+    }
+    free_name(
+        output,
+        own,
+        &|name| manifest.datasets.contains_key(name),
+        AS,
+    )
+}
+
+/// warns when `start`, the files an import read, is in the git work tree the project at `root` is
+/// in, where `git add .` takes raw data into the repository, or git has it already.
+fn warn_in_git(output: &Output, root: &Path, (start, shown): (&Path, &str)) {
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    let Some((top, root)) = Project::repository(root).and_then(real).zip(real(root)) else {
+        return;
     };
-    import_new(&work, adding, old, imported, here, starting).await
+    // a path below `folder`, with `/` between its names, as git writes one
+    let slashed = |folder: &Path| {
+        let names: Option<Vec<&str>> = start
+            .strip_prefix(folder)
+            .ok()?
+            .iter()
+            .map(std::ffi::OsStr::to_str)
+            .collect();
+        names
+            .filter(|names| !names.is_empty())
+            .map(|names| names.join("/"))
+    };
+    let Some(inside) = slashed(&top) else {
+        return;
+    };
+    let Some(known) = std::env::var_os("PATH")
+        .and_then(|path| crate::project::git::find(Some(&path), &top))
+        .and_then(|git| crate::project::git::known(&git, &top, &[&inside]))
+    else {
+        return;
+    };
+    // .gitignore beside data.toml, or at the top for a folder outside the project
+    let (holder, place) = match slashed(&root) {
+        Some(below) => (below, "the project"),
+        None => (inside, "the repository"),
+    };
+    let mut pattern = String::from("/");
+    for c in holder.chars() {
+        // a pattern reads these as wildcards or an escape
+        if matches!(c, '*' | '?' | '[' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    if start.is_dir() {
+        pattern.push('/');
+    }
+    let ignore = format!("add {pattern} to .gitignore");
+    let (said, help) = if !known.tracked.is_empty() {
+        let named = if shown.starts_with('~') || shown.contains(':') {
+            start.display().to_string()
+        } else {
+            shown.to_owned()
+        };
+        (
+            format!("git tracks {shown}, so a commit keeps its files in the repository"),
+            format!(
+                "run `git rm -r --cached {}`, then delete it or {ignore}",
+                super::shell_word(&named)
+            ),
+        )
+    } else if !known.untracked.is_empty() {
+        (
+            format!("{shown} is still in {place}, and git will take it"),
+            format!("delete it, or {ignore}"),
+        )
+    } else {
+        return;
+    };
+    output.warn_with(Warning::GitImportInTree, &said, &help);
 }
 
 /// files of a folder copied into the cache, pinned for the dataset `name` as data.toml's `source`
@@ -552,11 +691,15 @@ pub(super) fn located(typed: &str, here: &Path, home: Option<&Path>) -> Result<P
         here.join(typed)
     };
     std::fs::canonicalize(&path).map_err(|err| {
-        let error = Error::io(format_args!("could not find {typed}"), &err);
-        let guess = (err.kind() == std::io::ErrorKind::NotFound)
-            .then(|| near(typed, &path))
-            .flatten();
-        match guess {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Error::io(format_args!("could not find {typed}"), &err);
+        }
+        // a path typed wrong is a mistake on the command line, not a fault of the disk
+        let error = Error::new(
+            Kind::Usage,
+            format!("there is no file or folder \"{typed}\""),
+        );
+        match near(typed, &path) {
             Some(guess) => {
                 let shown = super::meant(
                     &[typed],
@@ -565,7 +708,13 @@ pub(super) fn located(typed: &str, here: &Path, home: Option<&Path>) -> Result<P
                 );
                 error.help(format!("did you mean `{shown}`?"))
             }
-            None => error,
+            None if Path::new(typed).is_relative() && !typed.starts_with('~') => {
+                error.help(format!(
+                    "check the path: fetchloom reads {typed} from {}",
+                    units::path(here)
+                ))
+            }
+            None => error.help("check the path"),
         }
     })
 }
@@ -575,7 +724,7 @@ const MOST_NAMES: usize = 10_000;
 
 /// `typed` with its last name changed to the one name in its folder a typo away from it, when
 /// exactly one is. `path` is where `typed` leads, and only its folder is read.
-fn near(typed: &str, path: &Path) -> Option<String> {
+pub(super) fn near(typed: &str, path: &Path) -> Option<String> {
     if typed
         .get(..5)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
@@ -583,7 +732,7 @@ fn near(typed: &str, path: &Path) -> Option<String> {
         return None;
     }
     let kept = typed.trim_end_matches(['/', '\\']);
-    let (folder, last) = kept.split_at(kept.rfind(['/', '\\'])? + 1);
+    let (folder, last) = kept.split_at(kept.rfind(['/', '\\']).map_or(0, |at| at + 1));
     if matches!(last, "" | "." | "..") {
         return None;
     }
@@ -604,19 +753,20 @@ fn near(typed: &str, path: &Path) -> Option<String> {
 }
 
 /// refuses to import `start`, a path with no link in it, where it overlaps what fetchloom keeps:
-/// a folder holding the project, anything in the data folder, which placing writes, or the cache.
+/// a folder holding the project, anything in its data folder `data_dir`, which placing writes, or
+/// the cache. `here` is the folder the command runs in.
 pub(super) fn refuse_overlap(
-    start: &Path,
-    shown: &str,
+    (start, shown): (&Path, &str),
     root: &Path,
-    data: &Path,
+    data_dir: &str,
     cache: &Path,
+    here: &Path,
 ) -> Result<(), Error> {
     let real = |path: &Path| std::fs::canonicalize(path).ok();
     let overlap = if real(root).is_some_and(|root| root.starts_with(start)) {
         Some("holds this project")
-    } else if real(data).is_some_and(|data| start.starts_with(data)) {
-        Some("is in the data folder, where fetchloom places what data.lock pins")
+    } else if real(&root.join(data_dir)).is_some_and(|data| start.starts_with(data)) {
+        return Err(in_data_folder((start, shown), root, data_dir, here));
     } else if let Some(cache) = real(cache) {
         if start.starts_with(&cache) {
             Some("is in fetchloom's cache")
@@ -637,6 +787,75 @@ pub(super) fn refuse_overlap(
             )),
         ),
     }
+}
+
+/// the refusal of `typed`, a word naming something in the folder `here`, when that is in the data
+/// folder of the project there, or of the one an add would start there.
+pub(super) fn word_in_data_folder(typed: &str, here: &Path) -> Option<Error> {
+    let project = Project::find(here).unwrap_or_else(|| Project {
+        root: here.to_path_buf(),
+    });
+    let data_dir = project
+        .manifest()
+        .map_or_else(|_| manifest::DATA_DIR.to_owned(), |(_, read)| read.data_dir);
+    let start = std::fs::canonicalize(here.join(typed)).ok()?;
+    let data = std::fs::canonicalize(project.root.join(&data_dir)).ok()?;
+    start
+        .starts_with(data)
+        .then(|| in_data_folder((&start, typed), &project.root, &data_dir, here))
+}
+
+/// the refusal of `shown`, which names `start` inside `data_dir`, the data folder of the project
+/// at `root`, seen from `here`. placing writes there, so the help gives the commands that move it
+/// out and add it back, and the `data_dir` that keeps the folder as it is.
+fn in_data_folder(
+    (start, shown): (&Path, &str),
+    root: &Path,
+    data_dir: &str,
+    here: &Path,
+) -> Error {
+    let error = Error::new(
+        Kind::Usage,
+        format!("{shown} is in the data folder, where fetchloom places what data.lock pins"),
+    );
+    let keep = format!(
+        "keep {data_dir}/ as it is by setting data_dir under [project] in data.toml to another folder"
+    );
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let named = start
+        .file_name()
+        .and_then(|own| own.to_str())
+        .zip(dataset_name(start, start.is_file()));
+    let Some((own, name)) = named.filter(|_| start != root.join(data_dir)) else {
+        return error.help(format!("move what you keep there out of it, or {keep}"));
+    };
+    // a name the project's folder holds already would take the files in rather than be theirs
+    let Some(out) = (1..100)
+        .map(|number| match number {
+            1 => own.to_owned(),
+            _ => format!("{own}-{number}"),
+        })
+        .find(|out| std::fs::symlink_metadata(root.join(out)).is_err())
+    else {
+        return error.help(format!("move it out of {data_dir}/ first, or {keep}"));
+    };
+    let up = super::up_to(&root, here);
+    let moved = if up.is_empty() {
+        format!("./{out}")
+    } else {
+        format!("{up}{out}")
+    };
+    let renamed = if dataset_name(&root.join(&out), start.is_file()).as_deref() == Some(&name) {
+        String::new()
+    } else {
+        format!(" --as {name}")
+    };
+    error.help(format!(
+        "move it out first, with `mv {} {}`, then run `{}` to place its files in {up}{data_dir}/{name}, or {keep}",
+        super::shell_word(shown.trim()),
+        super::shell_word(moved.strip_prefix("./").unwrap_or(&moved)),
+        super::project::command(&format!("add {}{renamed}", super::shell_word(&moved)))
+    ))
 }
 
 /// the name a dataset imported from `start` takes without `--as`: the folder's, or the file's
@@ -990,6 +1209,10 @@ pub(super) fn into_cache(
             unpacks_to: None,
         });
     }
+    let digests: Vec<_> = files.iter().map(|file| file.sha256).collect();
+    cache
+        .mark_imported(&digests)
+        .map_err(|err| Error::io("could not record the imported files in the cache", &err))?;
     Ok(Copied { files, cloned })
 }
 
@@ -1238,12 +1461,18 @@ mod tests {
         }
         let help = |typed: &str| {
             let error = located(typed, here, Some(here)).unwrap_err();
-            assert_eq!(error.kind, Kind::LocalIo, "{typed}");
+            assert_eq!(error.kind, Kind::Usage, "{typed}");
             assert_eq!(
                 error.message,
-                format!("could not find {typed}: it does not exist")
+                format!("there is no file or folder \"{typed}\"")
             );
-            error.help
+            error.help.map(String::from)
+        };
+        let unguessed = |typed: &str| {
+            Some(format!(
+                "check the path: fetchloom reads {typed} from {}",
+                units::path(here)
+            ))
         };
         assert_eq!(
             help("./my data/flower.csv").as_deref(),
@@ -1253,11 +1482,19 @@ mod tests {
             help("~/my dta/").as_deref(),
             Some("did you mean `fetchloom add \"~/my data/\"`?")
         );
-        assert_eq!(help("./iris-c.csv"), None, "two names are as near");
-        assert_eq!(help("./nowhere/flowers.csv"), None, "its folder is missing");
+        assert_eq!(
+            help("./iris-c.csv"),
+            unguessed("./iris-c.csv"),
+            "two names are as near"
+        );
+        assert_eq!(
+            help("./nowhere/flowers.csv"),
+            unguessed("./nowhere/flowers.csv"),
+            "its folder is missing"
+        );
         assert_eq!(
             help("./my data/deeper/flowers.csv"),
-            None,
+            unguessed("./my data/deeper/flowers.csv"),
             "no folder above is read"
         );
         #[cfg(unix)]
@@ -1266,7 +1503,7 @@ mod tests {
             std::fs::write(here.join("notes.tx"), b"x").unwrap();
             assert_eq!(
                 help("./notes.txt"),
-                None,
+                unguessed("./notes.txt"),
                 "the name is there, as a broken link"
             );
         }

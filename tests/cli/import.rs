@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use crate::support::{Result, Sandbox, json, text, zip_of};
+use crate::support::{Result, Sandbox, json, text, warned, zip_of};
 
 /// a folder of two files, one of them in a folder of its own.
 fn flowers(sandbox: &Sandbox) -> Result<std::path::PathBuf> {
@@ -155,6 +155,54 @@ fn a_clone_without_the_bytes_recovers_by_copying_them() -> Result {
         fs::read(data.join("sepals.csv"))?,
         fs::read(folder.join("sepals.csv"))?
     );
+    Ok(())
+}
+
+/// a clone lacking the files of several imports hears of every one in one error, with the command
+/// that places, meanwhile, what this machine has.
+#[test]
+fn a_clone_lacking_several_imports_names_each_and_what_it_can_place() -> Result {
+    let sandbox = Sandbox::new()?;
+    let folder = flowers(&sandbox)?;
+    let tiny = sandbox.folder("tiny")?;
+    fs::write(tiny.join("t.csv"), b"t\n1\n")?;
+    let wide = sandbox.folder("wide")?;
+    fs::write(wide.join("w.csv"), b"w\n2\n")?;
+    for path in ["../flowers", "../tiny", "../wide"] {
+        let added = sandbox.run(&["add", path])?;
+        assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    }
+    let clone = clone_of(&sandbox)?;
+    // flowers reaches the clone as a copy of its folder would bring it
+    let data = clone.join("data/flowers");
+    fs::create_dir_all(data.join("petals"))?;
+    fs::copy(folder.join("sepals.csv"), data.join("sepals.csv"))?;
+    fs::copy(folder.join("petals/red.csv"), data.join("petals/red.csv"))?;
+    let elsewhere = sandbox.folder("another-cache")?;
+    let sync = |args: &[&str]| {
+        sandbox
+            .command_in(&clone, args)
+            .env("FETCHLOOM_CACHE", &elsewhere)
+            .output()
+    };
+    let output = sync(&["--json", "sync"])?;
+    assert_eq!(output.status.code(), Some(10), "{}", text(&output.stdout)?);
+    let error = &json(&output)?["errors"][0];
+    assert_eq!(
+        error["message"],
+        "tiny and wide were imported from files, and this machine's cache does not hold them"
+    );
+    assert_eq!(
+        error["details"],
+        serde_json::json!(["tiny/t.csv", "wide/w.csv"])
+    );
+    assert_eq!(
+        error["help"],
+        "copy each one's files to its folder by hand, then run `fetchloom sync`, or run `fetchloom add <folder> --as <name>` where they are, or run `fetchloom sync flowers`, which places what this machine has"
+    );
+    assert_eq!(error["fix"], serde_json::Value::Null);
+    let named = sync(&["sync", "flowers"])?;
+    assert_eq!(named.status.code(), Some(0), "{}", text(&named.stderr)?);
     Ok(())
 }
 
@@ -437,6 +485,155 @@ fn a_folder_that_holds_the_project_or_sits_in_its_data_folder_is_refused() -> Re
     Ok(())
 }
 
+/// data a project keeps in data/ already, as cookiecutter's data/raw, is moved out first: both
+/// ways of naming it get the same commands, and those commands put its files back in data/raw.
+#[test]
+fn data_already_in_the_data_folder_is_moved_out_first() -> Result {
+    let sandbox = Sandbox::new()?;
+    let work = sandbox.work();
+    fs::create_dir_all(work.join("data/raw"))?;
+    fs::write(work.join("data/raw/visits.csv"), b"id\n1\n")?;
+    for typed in ["data/raw", "./data/raw"] {
+        let output = sandbox.run(&["--json", "add", typed])?;
+        assert_eq!(output.status.code(), Some(2), "{}", text(&output.stdout)?);
+        let error = &json(&output)?["errors"][0];
+        assert_eq!(
+            error["message"],
+            format!("{typed} is in the data folder, where fetchloom places what data.lock pins")
+        );
+        assert_eq!(
+            error["help"],
+            format!(
+                "move it out first, with `mv {typed} raw`, then run `fetchloom add ./raw` to place its files in data/raw, or keep data/ as it is by setting data_dir under [project] in data.toml to another folder"
+            )
+        );
+        assert_eq!(error["fix"], serde_json::Value::Null, "{typed}");
+    }
+    assert!(!work.join("data.toml").exists());
+    fs::rename(work.join("data/raw"), work.join("raw"))?;
+    let added = sandbox.run(&["add", "./raw"])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    assert_eq!(fs::read(work.join("data/raw/visits.csv"))?, b"id\n1\n");
+    Ok(())
+}
+
+/// raw data imported from inside the git work tree stays where `git add .` takes it into the
+/// repository, so the import says so, names the commands that keep it out, and says nothing once
+/// .gitignore leaves it out.
+#[test]
+fn an_import_from_inside_the_work_tree_says_git_takes_it() -> Result {
+    let sandbox = Sandbox::new()?;
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    let work = sandbox.work();
+    fs::create_dir_all(work.join("flowers"))?;
+    fs::write(work.join("flowers/sepals.csv"), b"length\n5.1\n")?;
+    fs::create_dir_all(work.join("tracked"))?;
+    fs::write(work.join("tracked/petals.csv"), b"length\n1.4\n")?;
+    crate::merge::ok(&sandbox, &["add", "tracked"])?;
+    let run = |args: &[&str]| -> Result<serde_json::Value> {
+        let mut command = sandbox.command(args);
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("GIT_") {
+                command.env_remove(name);
+            }
+        }
+        let output = command.output()?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+        json(&output)
+    };
+    let untracked = run(&["--json", "add", "./flowers"])?;
+    assert_eq!(untracked["warnings"][0]["kind"], "git.import_in_tree");
+    assert_eq!(
+        warned(&untracked),
+        [
+            "./flowers is still in the project, and git will take it; delete it, or add /flowers/ to .gitignore"
+        ]
+    );
+    let tracked = run(&["--json", "add", "./tracked"])?;
+    assert_eq!(
+        warned(&tracked),
+        [
+            "git tracks ./tracked, so a commit keeps its files in the repository; run `git rm -r --cached ./tracked`, then delete it or add /tracked/ to .gitignore"
+        ]
+    );
+    let mut ignore = fs::read_to_string(work.join(".gitignore"))?;
+    ignore.push_str("/flowers/\n");
+    fs::write(work.join(".gitignore"), ignore)?;
+    let ignored = run(&["--json", "add", "./flowers"])?;
+    assert_eq!(warned(&ignored), Vec::<String>::new());
+    Ok(())
+}
+
+/// a folder imported again with other files, under the name its import has, is refused with both
+/// ways on: a number would leave data/flowers-2 beside the data/flowers scripts read.
+#[test]
+fn a_changed_folder_imported_again_keeps_its_name_and_says_how_to_go_on() -> Result {
+    let sandbox = Sandbox::new()?;
+    let folder = flowers(&sandbox)?;
+    let added = sandbox.run(&["add", "../flowers"])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let work = sandbox.work();
+    let before = [
+        fs::read(work.join("data.toml"))?,
+        fs::read(work.join("data.lock"))?,
+    ];
+    let help = |keep: &str| {
+        format!(
+            "to pin these instead, run `fetchloom remove flowers`, then `fetchloom add ../flowers`; to keep both, run `{keep}`"
+        )
+    };
+    fs::write(folder.join("petals/white.csv"), b"length\n1.6\n")?;
+    for (args, keep) in [
+        (
+            &["--json", "add", "../flowers"][..],
+            "fetchloom --json add ../flowers --as flowers-2",
+        ),
+        (
+            &["--json", "add", "../flowers", "--dry-run"],
+            "fetchloom --json add ../flowers --as flowers-2 --dry-run",
+        ),
+    ] {
+        let output = sandbox.run(args)?;
+        assert_eq!(output.status.code(), Some(2), "{}", text(&output.stdout)?);
+        let error = &json(&output)?["errors"][0];
+        assert_eq!(
+            error["message"],
+            "flowers pins other files than ../flowers holds"
+        );
+        assert_eq!(
+            error["details"],
+            serde_json::json!(["petals/white.csv is not in data.lock"])
+        );
+        assert_eq!(error["help"], help(keep));
+        assert_eq!(error["fix"], serde_json::Value::Null);
+    }
+    // the same paths and sizes holding other bytes are refused once they are read
+    fs::remove_file(folder.join("petals/white.csv"))?;
+    fs::write(folder.join("petals/red.csv"), b"length\n9.9\n")?;
+    let output = sandbox.run(&["--json", "add", "../flowers"])?;
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output.stdout)?);
+    let error = &json(&output)?["errors"][0];
+    assert_eq!(
+        error["details"],
+        serde_json::json!(["petals/red.csv holds other bytes than data.lock pins"])
+    );
+    assert_eq!(
+        error["help"],
+        help("fetchloom --json add ../flowers --as flowers-2")
+    );
+    assert_eq!(
+        before,
+        [
+            fs::read(work.join("data.toml"))?,
+            fs::read(work.join("data.lock"))?
+        ]
+    );
+    assert!(!work.join("data/flowers-2").exists());
+    Ok(())
+}
+
 /// the help retypes the command with the near name from the same folder, quoted for a shell.
 #[test]
 fn a_mistyped_path_suggests_the_near_name_and_asks_no_server() -> Result {
@@ -445,12 +642,13 @@ fn a_mistyped_path_suggests_the_near_name_and_asks_no_server() -> Result {
     fs::create_dir_all(&folder)?;
     fs::write(folder.join("sepals.csv"), b"length\n5.1\n")?;
     let output = sandbox.run(&["--json", "add", "./my flowrs", "--as", "sepals"])?;
-    assert_eq!(output.status.code(), Some(50), "{}", text(&output.stdout)?);
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output.stdout)?);
     let document = json(&output)?;
     let error = &document["errors"][0];
+    assert_eq!(error["kind"], "usage");
     assert_eq!(
         error["message"],
-        "could not find ./my flowrs: it does not exist"
+        "there is no file or folder \"./my flowrs\""
     );
     assert_eq!(
         error["help"],
@@ -458,6 +656,16 @@ fn a_mistyped_path_suggests_the_near_name_and_asks_no_server() -> Result {
     );
     assert_eq!(document["work"]["requests"], 0);
     assert!(!sandbox.work().join("data.toml").exists());
+    // with no near name, the help says where a relative path is read from
+    let output = sandbox.run(&["--json", "add", "./stuff"])?;
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output.stdout)?);
+    assert_eq!(
+        json(&output)?["errors"][0]["help"],
+        format!(
+            "check the path: fetchloom reads ./stuff from {}",
+            sandbox.work().display()
+        )
+    );
     Ok(())
 }
 

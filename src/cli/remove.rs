@@ -6,51 +6,50 @@ use super::project::{Outcome, Report, committed, dry_run_done, find, hold, known
 use super::sync::disk::Survey;
 use super::sync::{Scope, place};
 use super::{Context, open_cache, peek_cache};
+use crate::digest::Sha256;
 use crate::error::{Error, Kind};
+use crate::project::Project;
 use crate::project::lock;
-use crate::project::manifest::{self, Manifest};
+use crate::project::manifest::{self, Entry, Manifest};
 
 pub(super) async fn remove(context: &Context, args: Remove) -> Result<Report, Error> {
-    let Some(name) = args.name else {
+    if args.names.is_empty() {
         return Err(unnamed(context));
-    };
+    }
+    let names = distinct(args.names);
     let project = find(&context.output)?;
     let dry_run = args.dry.dry_run;
+    if !dry_run {
+        // asked before the project is held, so other runs never wait on the answer
+        ask_import(context, &project, &names)?;
+    }
     let _held = if dry_run {
         None
     } else {
         Some(hold(context, &project, "remove").await?)
     };
     let (text, manifest) = project.manifest()?;
-    known(&manifest, &name, "remove")?;
-    let readers: Vec<&str> = manifest
-        .datasets
-        .iter()
-        .filter(|(_, entry)| {
-            entry
-                .recipe()
-                .is_some_and(|recipe| recipe.from.contains(&name))
-        })
-        .map(|(name, _)| name.as_str())
-        .collect();
-    if !readers.is_empty() {
-        let them = crate::units::listed(&readers, "and");
-        let (are, their) = if readers.len() == 1 {
-            ("is", "its")
-        } else {
-            ("are", "their")
-        };
-        return Err(
-            Error::new(Kind::Usage, format!("{them} {are} made from {name}")).help(format!(
-                "remove {them} first, or take {name} out of {their} from in data.toml"
-            )),
-        );
+    for name in &names {
+        known(&manifest, name, "remove")?;
     }
-    let updated = manifest::without_dataset(&text, &name)?;
+    for name in &names {
+        unread(&manifest, name, &names)?;
+    }
+    let updated = names
+        .iter()
+        .try_fold(text, |text, name| manifest::without_dataset(&text, name))?;
     let new_manifest = Manifest::parse(&updated)?;
     let mut lock = project.lock()?.unwrap_or_default();
-    lock.datasets.retain(|dataset| dataset.name != name);
-    lock.derived.retain(|result| result.name != name);
+    let imported: Vec<Sha256> = names
+        .iter()
+        .filter(|name| manifest.datasets[name.as_str()].is_import())
+        .filter_map(|name| lock.get(name))
+        .flat_map(|locked| locked.files.iter().map(|file| file.sha256))
+        .collect();
+    lock.datasets
+        .retain(|dataset| !names.contains(&dataset.name));
+    lock.derived.retain(|result| !names.contains(&result.name));
+    let listed = crate::units::listed(&names, "and");
     let cache = if dry_run {
         peek_cache()?
     } else {
@@ -71,7 +70,7 @@ pub(super) async fn remove(context: &Context, args: Remove) -> Result<Report, Er
         let preview = placing.preview_removal();
         context.output.step(
             "Would remove",
-            &format!("{name} from data.toml and data.lock"),
+            &format!("{listed} from data.toml and data.lock"),
         );
         place::tell_preview(&context.output, &new_manifest, &Scope::All, &preview);
         dry_run_done(&context.output, None);
@@ -80,11 +79,15 @@ pub(super) async fn remove(context: &Context, args: Remove) -> Result<Report, Er
             pins: Vec::new(),
             placed: preview,
         };
-        return Ok(Report::dry(project.root, vec![name], outcome));
+        return Ok(Report::dry(project.root, names, outcome));
     }
     // a stop asked while the data folder was read leaves the project as it was; once the files
     // change, the removal runs to its end
     context.stop.check()?;
+    // gc then asks before it frees these files, even if they reached the cache from data/
+    cache
+        .mark_imported(&imported)
+        .map_err(|err| Error::io("could not record the imported files in the cache", &err))?;
     context.stop.finish();
     project.write(manifest::FILE, updated.as_bytes())?;
     context.wrote_lists(&project.root, project.write_lists(&lock)?);
@@ -96,18 +99,116 @@ pub(super) async fn remove(context: &Context, args: Remove) -> Result<Report, Er
             super::project::command("sync")
         ))
     })?;
-    context.output.done("Removed", &name);
+    context.output.done("Removed", &listed);
     context.output.next(&format!(
         "commit {}; after pulling, other clones remove unchanged files with `fetchloom sync`",
         committed(&project)
     ));
     Ok(Report {
         project: project.root,
-        datasets: vec![name],
+        datasets: names,
         lock_changed: true,
         placement: Some(placement),
         ..Report::default()
     })
+}
+
+/// `asked` without the names given twice, in the order given.
+fn distinct(asked: Vec<String>) -> Vec<String> {
+    let mut names: Vec<String> = Vec::with_capacity(asked.len());
+    for name in asked {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// refuses to remove `name` while a recipe in `manifest` other than those `removed` is made from it.
+fn unread(manifest: &Manifest, name: &str, removed: &[String]) -> Result<(), Error> {
+    let readers: Vec<&str> = manifest
+        .datasets
+        .iter()
+        .filter(|(reader, entry)| {
+            !removed.contains(reader)
+                && entry
+                    .recipe()
+                    .is_some_and(|recipe| recipe.from.iter().any(|from| from == name))
+        })
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if readers.is_empty() {
+        return Ok(());
+    }
+    let them = crate::units::listed(&readers, "and");
+    let (are, their) = if readers.len() == 1 {
+        ("is", "its")
+    } else {
+        ("are", "their")
+    };
+    Err(
+        Error::new(Kind::Usage, format!("{them} {are} made from {name}")).help(format!(
+            "remove {them} first, or take {name} out of {their} from in data.toml"
+        )),
+    )
+}
+
+/// asks before removing the imports among `names`: no source can give their files back, so once
+/// they leave the data folder only the cache keeps them, until gc frees them. with nobody to ask it
+/// refuses, unless `--yes`.
+fn ask_import(context: &Context, project: &Project, names: &[String]) -> Result<(), Error> {
+    let Ok((_, manifest)) = project.manifest() else {
+        return Ok(());
+    };
+    let imports: Vec<&str> = names
+        .iter()
+        .filter(|name| {
+            manifest
+                .datasets
+                .get(name.as_str())
+                .is_some_and(Entry::is_import)
+        })
+        .map(String::as_str)
+        .collect();
+    if context.yes || imports.is_empty() {
+        return Ok(());
+    }
+    let name = crate::units::listed(&imports, "and");
+    let (was, it, its) = if imports.len() == 1 {
+        ("was", "it", "its")
+    } else {
+        ("were", "them", "their")
+    };
+    let folders: Vec<String> = imports
+        .iter()
+        .map(|import| crate::plan::folder(&manifest, import))
+        .collect();
+    let why = format!("{name} {was} imported from files, and no source can give them back");
+    let cancel = format!("the removal of {name}");
+    let question = format!(
+        "{why} once {} and the cache's copy are gone. remove {it} anyway?",
+        crate::units::listed(&folders, "and")
+    );
+    match context
+        .output
+        .confirm(&question)
+        .map_err(|error| error.cancelling(&cancel))?
+    {
+        Some(true) => Ok(()),
+        Some(false) => Err(
+            Error::new(Kind::Unconfirmed, format!("did not remove {name}"))
+                .cancelled(cancel)
+                .unchanged(),
+        ),
+        None => Err(Error::new(
+            Kind::Unconfirmed,
+            format!("{why}, so removing {it} needs a yes"),
+        )
+        .help(format!(
+            "answer yes at a terminal, or run `{}` once you keep {its} files elsewhere",
+            super::project::command(&format!("remove {} --yes", names.join(" ")))
+        ))),
+    }
 }
 
 /// the error for `remove` given no name, listing the datasets, since only a person knows which.

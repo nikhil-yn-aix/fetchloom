@@ -320,6 +320,9 @@ async fn request(context: &Context, args: &mut Add) -> Result<Request, Error> {
         }));
     }
     let mut typed = std::mem::take(&mut args.links);
+    if let Some(words) = one_search(&typed, true)? {
+        return Ok(Request::Link(words));
+    }
     if typed.len() > 1 {
         return several(args, typed).map(Request::List);
     }
@@ -337,6 +340,23 @@ async fn request(context: &Context, args: &mut Add) -> Result<Request, Error> {
     }
     super::search::refuse_local(&link, true)?;
     Ok(Request::Link(link))
+}
+
+/// the words of one search, when `typed` holds several and each is plain words, with no link, id,
+/// DOI or path among them, which could then mean nothing else. none of them may name something
+/// here, so a local name never goes out; `pins` says the command can import it, as add can.
+pub(super) fn one_search(typed: &[String], pins: bool) -> Result<Option<String>, Error> {
+    if typed.len() < 2
+        || !typed
+            .iter()
+            .all(|word| crate::source::search::is_search(word))
+    {
+        return Ok(None);
+    }
+    for word in typed {
+        super::search::refuse_local(word, pins)?;
+    }
+    Ok(Some(typed.join(" ")))
 }
 
 /// the links typed for one add, `links`, which add a dataset each, as the lines of a list do:
@@ -408,7 +428,14 @@ fn start_here(context: &Context, root: &Path, home: Option<&Path>) -> Result<(),
         "{} is {what}, and a project there takes in every folder below it",
         root.display()
     );
-    let elsewhere = "make a folder for the project and go into it, such as with `mkdir my-project` and `cd my-project`, then run the command again";
+    // the command runs again from that new folder, so a relative path in it starts one further up
+    let again = super::typed::one_folder_down().map_or_else(
+        || "run the command again".to_owned(),
+        |line| format!("run `{line}` again"),
+    );
+    let elsewhere = format!(
+        "make a folder for the project and go into it, such as with `mkdir my-project` and `cd my-project`, then {again}"
+    );
     let cancel = format!(
         "starting a project in {}, so nothing changed",
         root.display()
@@ -876,7 +903,8 @@ fn validate_add(
     args: &Add,
     link: &str,
 ) -> Result<Parsed, Error> {
-    let parsed = Reference::parse(link)?;
+    let parsed =
+        Reference::parse(link).map_err(|error| super::typed::scheme_meant(error, link, "add"))?;
     engine::tell_raw(&context.output, link, &parsed.reference);
     parsed.check_shareable()?;
     // no answer from the source changes whether the name --as gives is usable. the dataset of

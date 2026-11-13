@@ -120,6 +120,111 @@ fn two_spellings_both_listed_are_two_files() {
     ));
 }
 
+/// a project of four recorded files and one new one, its state written.
+fn recorded_project(dir: &Path) -> Project {
+    let project = Project {
+        root: dir.to_path_buf(),
+    };
+    let root = &project.root;
+    let mut state = State::default();
+    for path in ["data/a/x", "data/a/y", "data/b/z", "data/c"] {
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), path).unwrap();
+        let placed = record(root, path, path.as_bytes(), Method::Copy);
+        state.files.insert(path.to_owned(), placed);
+    }
+    fs::write(root.join("data/new"), b"new").unwrap();
+    project.write_state(&state).unwrap();
+    project
+}
+
+/// a state read on a thread of its own while the data folder is walked gives the survey a read
+/// before the walk gives, and so does one whose thread the system refused.
+#[test]
+fn a_state_read_beside_the_walk_is_the_same_survey() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = recorded_project(dir.path());
+    let survey = |beside_from| {
+        let stop = Stop::default();
+        let threads = Threads::default();
+        Survey::surveyed_from(
+            &project,
+            "data",
+            None,
+            threads,
+            &stop,
+            beside_from,
+            Level::Default,
+        )
+        .unwrap()
+    };
+    let before = survey(u64::MAX);
+    assert_eq!(before.state.files.len(), 4);
+    assert_eq!(before.disk.len(), 5);
+    let counting = crate::threads::refuse_after(usize::MAX);
+    let beside = survey(0);
+    assert_eq!(crate::threads::spawns_left(), Some(usize::MAX - 1));
+    drop(counting);
+    let _refusing = crate::threads::refuse_after(0);
+    let refused = survey(0);
+    for survey in [beside, refused] {
+        assert_eq!(survey.state.files, before.state.files);
+        assert_eq!(survey.disk, before.disk);
+        assert_eq!(survey.entries, before.entries);
+    }
+}
+
+/// the run's cap on workers, as `FETCHLOOM_THREADS` sets it, or none.
+fn capped(cap: &str) -> Threads {
+    Threads::read(&|_| (!cap.is_empty()).then(|| cap.into())).unwrap()
+}
+
+/// a run kept to one worker, and a lean run, which spends memory before time, read the state on
+/// their own thread, however large.
+#[test]
+fn one_worker_or_lean_reads_the_state_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = recorded_project(dir.path());
+    for (cap, level) in [("1", Level::Default), ("", Level::Lean), ("2", Level::Lean)] {
+        let _counting = crate::threads::refuse_after(usize::MAX);
+        let stop = Stop::default();
+        let survey =
+            Survey::surveyed_from(&project, "data", None, capped(cap), &stop, 0, level).unwrap();
+        assert_eq!(survey.state.files.len(), 4);
+        assert_eq!(
+            crate::threads::spawns_left(),
+            Some(usize::MAX),
+            "{cap:?} {level}"
+        );
+    }
+}
+
+/// a whole state is read beside the walk from its size on, with two workers or more, at the
+/// default and max levels, never at lean.
+#[test]
+fn a_state_is_read_beside_the_walk_unless_lean_or_one_worker() {
+    let from = 16 << 20;
+    for (size, cap, level, read_beside) in [
+        (0, "", Level::Max, false),
+        (from - 1, "", Level::Default, false),
+        (from, "", Level::Default, true),
+        (from, "", Level::Max, true),
+        (u64::MAX, "8", Level::Max, true),
+        (from, "2", Level::Default, true),
+        (from, "1", Level::Default, false),
+        (from, "1", Level::Max, false),
+        (from, "", Level::Lean, false),
+        (from, "2", Level::Lean, false),
+        (u64::MAX, "8", Level::Lean, false),
+    ] {
+        assert_eq!(
+            beside(size, from, capped(cap), level),
+            read_beside,
+            "{size} bytes, cap {cap:?}, {level}"
+        );
+    }
+}
+
 fn record(root: &Path, path: &str, bytes: &[u8], method: Method) -> crate::project::state::Placed {
     crate::project::state::Placed {
         dataset: "set".to_owned(),

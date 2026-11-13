@@ -550,6 +550,44 @@ fn search_json_carries_metadata_and_joins_words() -> Result {
     Ok(())
 }
 
+/// plain words with no link, id, DOI or path among them can only be one search, quoted or not. a
+/// word that names something here, or a mix with a link, is refused as before, asking nobody.
+#[test]
+fn unquoted_words_are_one_search() -> Result {
+    let sandbox = Sandbox::new()?;
+    for command in ["add", "get"] {
+        let catalogs = Catalogs::new(HF, KAGGLE, ZENODO)?;
+        let output = catalogs
+            .command(&sandbox, &["--json", command, "fashion", "mnist"])
+            .output()?;
+        assert_eq!(output.status.code(), Some(10), "{}", text(&output.stdout)?);
+        let document = json(&output)?;
+        assert_eq!(
+            document["errors"][0]["kind"], "reference.ambiguous",
+            "{command}"
+        );
+        assert!(
+            catalogs.hf.requests()[0].contains("search=fashion+mnist"),
+            "{command}"
+        );
+    }
+    let catalogs = Catalogs::new(HF, KAGGLE, ZENODO)?;
+    std::fs::create_dir(sandbox.work().join("flowers"))?;
+    for args in [
+        &["add", "fashion", "zenodo:1"][..],
+        &["add", "flowers", "iris"],
+        &["get", "iris", "flowers"],
+    ] {
+        let output = catalogs
+            .command(&sandbox, &[&["--json"], args].concat())
+            .output()?;
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(json(&output)?["work"]["requests"], 0, "{args:?}");
+    }
+    assert_eq!(catalogs.hf.requests(), Vec::<String>::new());
+    Ok(())
+}
+
 #[test]
 fn zenodo_preserves_whitespace_in_quoted_words() -> Result {
     let sandbox = Sandbox::new()?;
@@ -765,8 +803,8 @@ fn a_local_path_or_name_is_refused_without_a_request() -> Result {
     let absolute = sandbox.work().join("flowers.csv").display().to_string();
     // add imports what a path names, and finds nothing at these
     for (args, code, kind) in [
-        (["add", "~/flowers.csv"], 50, "local.io"),
-        (["add", "C:\\data\\flowers.csv"], 50, "local.io"),
+        (["add", "~/flowers.csv"], 2, "usage"),
+        (["add", "C:\\data\\flowers.csv"], 2, "usage"),
         (["get", absolute.as_str()], 10, "reference.invalid"),
         (["get", "./flowers.csv"], 10, "reference.invalid"),
         (["get", "file:///etc/hostname"], 10, "reference.invalid"),
@@ -817,5 +855,76 @@ fn a_local_path_or_name_is_refused_without_a_request() -> Result {
     }
     assert!(!sandbox.work().join("data.toml").exists());
     assert!(!sandbox.work().join(".fetchloom").exists());
+    Ok(())
+}
+
+/// a word written as a path that names nothing here, such as a typo of a folder, is refused on
+/// this machine with the near name, and `search` stays the way to look such words up on purpose.
+#[test]
+fn a_mistyped_path_never_reaches_a_catalog() -> Result {
+    let sandbox = Sandbox::new()?;
+    let catalogs = Catalogs::new(HF, KAGGLE, ZENODO)?;
+    std::fs::create_dir_all(sandbox.work().join("flowers"))?;
+    std::fs::create_dir_all(sandbox.work().join("patients"))?;
+    std::fs::write(sandbox.work().join("patients/visit.csv"), b"id\n1\n")?;
+    let search = |words: &str| format!("run `fetchloom search {words}` to search for these words");
+    for (args, help) in [
+        (
+            &["add", "flowerz/", "--offline"][..],
+            format!(
+                "did you mean `fetchloom --json add ./flowers --offline`? or {}",
+                search("flowerz/")
+            ),
+        ),
+        (
+            &["add", "patients/visits.csv"],
+            format!(
+                "did you mean `fetchloom --json add ./patients/visit.csv`? or {}",
+                search("patients/visits.csv")
+            ),
+        ),
+        (
+            &["add", "nonexistent.csv"],
+            format!("check the path, or {}", search("nonexistent.csv")),
+        ),
+        (
+            &["get", "nonexistent.csv"],
+            format!(
+                "give a link, a DOI or an id, or {}",
+                search("nonexistent.csv")
+            ),
+        ),
+    ] {
+        let output = catalogs
+            .command(&sandbox, &[&["--json"], args].concat())
+            .output()?;
+        let document = json(&output)?;
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {document}");
+        let error = &document["errors"][0];
+        assert_eq!(
+            error["message"],
+            format!("there is no file or folder \"{}\" here", args[1]),
+            "{args:?}"
+        );
+        assert_eq!(error["help"], help, "{args:?}");
+        assert_eq!(error["fix"], serde_json::Value::Null, "{args:?}");
+        assert_eq!(document["work"]["requests"], 0, "{args:?}");
+    }
+    for catalog in [&catalogs.hf, &catalogs.kaggle, &catalogs.zenodo]
+        .into_iter()
+        .chain(catalogs.others.iter().map(|(_, catalog)| catalog))
+    {
+        assert_eq!(catalog.requests(), Vec::<String>::new());
+    }
+    let searched = catalogs
+        .command(&sandbox, &["--json", "search", "nonexistent.csv"])
+        .output()?;
+    assert_eq!(
+        searched.status.code(),
+        Some(0),
+        "{}",
+        text(&searched.stdout)?
+    );
+    assert_eq!(catalogs.hf.requests().len(), 1);
     Ok(())
 }

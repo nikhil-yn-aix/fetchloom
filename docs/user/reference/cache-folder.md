@@ -27,11 +27,14 @@ nonempty `FETCHLOOM_CACHE` overrides the root and may be relative to the working
   partial/<first sha256 digit>/<sha256 of URL>.part
   partial/<first sha256 digit>/<sha256 of URL>.json
   partial/<first sha256 digit>/<sha256 of URL>.lock
-  urls/<sha256 of URL>.json
+  urls/<first sha256 digit of URL>.log
+  urls/<first sha256 digit of URL>.idx
+  urls/<first sha256 digit of URL>.lock
   stated/md5/<first 2 md5 digits>/<remaining 30 digits>-<sha256 of URL>
   unpacked/<archive sha256, or the key a split archive's parts give>
   projects/<sha256 of project root>.json
   changed/<object sha256>
+  imported/<sha256 of the list>
   builds/<key sha256>/<tree sha256>
   builds/<key sha256>/lock
   tmp/<random>.stage/lock
@@ -48,11 +51,11 @@ nonempty `FETCHLOOM_CACHE` overrides the root and may be relative to the working
 
 ## URL and partial records
 
-`urls/` records what a link served last, so a later run can ask the server only whether it changed, and an offline `get` can do without a site's listing. gc removes a record once neither its file nor what it unpacked to is left:
+`urls/` records what a link served last, so a later run can ask the server only whether it changed, and an offline `get` can do without a site's listing. a record is one line of JSON in one of 16 `.log` files, picked by the first digit of the SHA-256 of the link, after the first 16 digits of the SHA-256 of the JSON and a space; a line that does not match its digits, as one a killed run cut short, is passed over. beside each `.log`, its `.idx` holds a 12-byte entry for each line: the first 8 bytes of the link's SHA-256, then where the line starts, both little-endian. a new record for a link is appended, and the last one counts. a run appending holds a lock on the shard's empty `.lock` file, never on the records, so other runs read them meanwhile even on windows, whose locks keep every other reader off what they cover; where the filesystem cannot lock, runs append without it, and two at once may lose a record but never mix one up, since each names its link. gc writes each file again with only the last record of each link, and drops a record once neither its file nor what it unpacked to is left:
 
 | field | value |
 |---|---|
-| `url` | `sha256:` followed by the SHA-256 of the original URL's UTF-8 bytes; the same digest names the file |
+| `url` | `sha256:` followed by the SHA-256 of the original URL's UTF-8 bytes |
 | `sha256` | full object hash |
 | `size` | total bytes |
 | `name` | server-supplied file name, or null; for a link a `get` kept one file from, that file's path in the listing |
@@ -69,6 +72,7 @@ a link is named by a fingerprint, the SHA-256 of its text, so a secret in a sign
 - `unpacked/` holds what each archive unpacked to, in the [tree encoding](data-lock.md#the-tree-hash), checked against the `unpacks_to` data.lock pins.
 - `builds/<key>/<tree>` records what a recipe's step made, in the same encoding, under its key, so a later build can reuse it. on linux and macos a build reuses only records you wrote and no one else may change.
 - `projects/` registers each project a sync placed files for, as JSON naming its folder, so `cache gc` knows what it needs.
+- `imported/` lists the cached files an import or the removal of an import put or found there, one SHA-256 a line, one list a run. no source can give them back, so `cache gc` counts them apart and asks before `--now` frees them, as [gc](../commands/cache.md#gc) says. gc drops a list once none of its files is left.
 - `changed/` holds a mark for each cached file found changed, as by an edit through a hardlink, naming the copies found changed, so sync can put each project's link back. [changed hardlinks and aliases](../../dev/architecture/placing.md#changed-hardlinks-and-aliases) explains how they are used.
 
 an archive's own bytes leave the cache once its files are in, unless a registered project needs it packed. [cache commands](../commands/cache.md) explain retention and gc.
