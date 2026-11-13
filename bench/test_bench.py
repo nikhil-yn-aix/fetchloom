@@ -1,9 +1,20 @@
+import argparse
+import contextlib
+import errno
+import io
+import json
 import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import fixtures
 import lab
+import tools
 
 
 class LabPathTests(unittest.TestCase):
@@ -471,6 +482,311 @@ class VariantTests(unittest.TestCase):
             self.assertEqual(lean.env(work)["FETCHLOOM_EXP_LEAN"], "1")
             self.assertEqual(lean.env(work)["FETCHLOOM_CACHE"], plain.env(work)["FETCHLOOM_CACHE"])
             self.assertNotIn("FETCHLOOM_EXP_LEAN", plain.env(work))
+
+
+def stand_in(path, program):
+    """``path`` as an executable python script running ``program``."""
+    path.write_text(f"#!{sys.executable}\n{program}")
+    path.chmod(0o755)
+    return path
+
+
+class ToolTests(unittest.TestCase):
+    FILES = [dict(name=f"file-0000{index}.bin", sha256="0" * 64, size=1, url=f"https://lab.flb/key/file-0000{index}.bin")
+             for index in range(2)]
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.work = Path(folder.name)
+
+    def lines(self, adapter, scenario, files=None, members=()):
+        adapter("unused").command(dict(id=scenario, files=files or self.FILES[:1], members=list(members)), self.work)
+        return (self.work / "command.sh").read_text().splitlines()
+
+    def test_a_version_the_tool_cannot_give_is_the_reason_why(self):
+        class Missing(tools.Tool):
+            name = "no-such-benchmark-tool"
+
+        self.assertEqual(Missing("unused").version(), "[Errno 2] No such file or directory: 'no-such-benchmark-tool'")
+        failing = stand_in(self.work / "failing", "raise SystemExit(3)\n")
+
+        class Failing(tools.Tool):
+            name = str(failing)
+
+        self.assertEqual(Failing("unused").version(), f"Command '['{failing}', '--version']' returned non-zero exit status 3.")
+        fetchloom = stand_in(self.work / "fetchloom", "print('fetchloom 0.1.0')\n")
+        self.assertEqual(tools.Fetchloom(fetchloom).version(), "fetchloom 0.1.0")
+        (self.work / "bin").mkdir()
+        stand_in(self.work / "bin/python", "print(' 1.8.2 ')\n")
+        with mock.patch.object(lab, "VENV", self.work):
+            self.assertEqual(tools.Pooch("unused").version(), "1.8.2")
+
+    def test_each_downloader_fetches_every_file_and_resumes_the_interrupted_one(self):
+        curl = self.lines(tools.Curl, "s1", self.FILES)[2].split()
+        # one transfer each, one after another in a single parallel curl
+        self.assertEqual(curl.count("--next"), 1)
+        self.assertEqual(curl.count("--output"), 2)
+        # each continues the file the interrupted first attempt left, and only then
+        resumed = self.lines(tools.Curl, "s7")[2].split()
+        self.assertEqual(resumed[resumed.index("-C") + 1], "-")
+        self.assertIn("-c", self.lines(tools.Wget, "s7")[2].split())
+        for adapter, flag in [(tools.Curl, "-C"), (tools.Wget, "-c")]:
+            with self.subTest(adapter.name):
+                self.assertNotIn(flag, self.lines(adapter, "s1")[2].split())
+
+    def test_the_zip_is_unpacked_and_each_member_checked_where_its_tool_puts_it(self):
+        zipped = [dict(name="members.zip", sha256="0" * 64, size=1, url="https://lab.flb/key/members.zip")]
+        members = [dict(name="file-00000.bin", sha256="1" * 64)]
+        for adapter in (tools.Curl, tools.Wget, tools.Aria2c):
+            with self.subTest(adapter.name):
+                self.assertEqual(self.lines(adapter, "s4", zipped, members)[-1], "unzip -q data/members.zip -d data")
+        case = dict(id="s4", files=zipped, members=members)
+        self.assertEqual(tools.Fetchloom("unused").outputs(case, self.work),
+                         [(self.work / "project/data/f00000/file-00000.bin", "1" * 64)])
+        self.assertEqual(tools.Pooch("unused").outputs(case, self.work),
+                         [(self.work / "cache/pooch/unpacked/file-00000.bin", "1" * 64)])
+        plain = dict(id="s1", files=self.FILES, members=[])
+        self.assertEqual(tools.Pooch("unused").outputs(plain, self.work),
+                         [(self.work / "cache/pooch" / item["name"], item["sha256"]) for item in self.FILES])
+        self.assertEqual(tools.Curl("unused").outputs(plain, self.work),
+                         [(self.work / "project/data" / item["name"], item["sha256"]) for item in self.FILES])
+
+    def test_a_second_project_is_set_up_after_the_untimed_first(self):
+        populated = []
+
+        class Probe(tools.Tool):
+            name = "probe"
+
+            def populate(self, scenario, workdir):
+                populated.append(scenario["id"])
+                (workdir / "project" / scenario["id"]).write_text("")
+
+            def command(self, scenario, workdir):
+                return ["true"]
+
+        with mock.patch.object(tools.lab, "run_group") as run:
+            Probe("unused").prepare(dict(id="s5"), self.work)
+        # the cache comes from an untimed run of s2, then a project of its own takes s5's files
+        self.assertEqual(populated, ["s2", "s5"])
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(sorted(path.name for path in (self.work / "first-project").iterdir()), ["s2"])
+        self.assertEqual(sorted(path.name for path in (self.work / "project").iterdir()), ["s5"])
+
+    def test_dvc_pulls_into_a_copy_of_its_prepared_project_with_its_cache_in_the_work_folder(self):
+        prepared = self.work / "prepared"
+        (prepared / "dvc" / ".dvc").mkdir(parents=True)
+        (prepared / "dvc" / "data.dvc").write_text("outs: []\n")
+        workdir = self.work / "run"
+        dvc = tools.Dvc("unused")
+        with mock.patch.object(tools.subprocess, "run") as configured:
+            dvc.prepare(dict(id="s1", prepared=str(prepared)), workdir)
+        self.assertEqual((workdir / "project/data.dvc").read_text(), "outs: []\n")
+        # the cache is in the measured folder, so its disk use counts as fetchloom's does
+        self.assertEqual(configured.call_args.args[0], ["dvc", "config", "cache.dir", str(workdir / "cache/dvc")])
+        self.assertEqual((configured.call_args.kwargs["cwd"], configured.call_args.kwargs["check"]), (workdir / "project", True))
+        self.assertEqual(dvc.cwd(workdir), workdir / "project")
+        self.assertEqual(dvc.command(dict(id="s1"), workdir), ["dvc", "pull", "-j", "4"])
+
+
+class LabHelperTests(unittest.TestCase):
+    def test_cpu_lists_name_available_cpus(self):
+        self.assertEqual(lab.cpu_list(" ", available=[3, 1]), (1, 3))
+        with self.assertRaisesRegex(ValueError, "no CPUs are available"):
+            lab.cpu_list("", available=[])
+        with mock.patch.object(lab.os, "sched_getaffinity", return_value={0, 1}):
+            self.assertEqual(lab.cpu_choice("0-1"), (0, 1))
+            with self.assertRaisesRegex(argparse.ArgumentTypeError, r"CPUs are not available: \[5\]"):
+                lab.cpu_choice("1,5")
+
+    def test_a_group_left_behind_is_killed_then_given_up_on(self):
+        clock = iter(range(0, 100))
+        with mock.patch.object(lab.time, "monotonic", side_effect=lambda: next(clock)), \
+             mock.patch.object(lab.time, "sleep"), mock.patch.object(lab.os, "killpg") as kill:
+            lab.end_group(4242)
+        # probed until the deadline, killed, then probed for five seconds more
+        self.assertEqual(kill.call_args_list[1], mock.call(4242, lab.signal.SIGKILL))
+        self.assertTrue(all(call == mock.call(4242, 0) for call in kill.call_args_list[2:]))
+        with mock.patch.object(lab.os, "killpg", side_effect=[None, ProcessLookupError]) as kill, \
+             mock.patch.object(lab.time, "sleep"):
+            lab.end_group(4242)
+        self.assertEqual(kill.call_args_list, [mock.call(4242, 0), mock.call(4242, lab.signal.SIGKILL)])
+
+    def test_a_group_whose_command_ran_past_its_time_is_still_reaped(self):
+        # the group is gone by the time it is killed, as when its command ended on its own
+        with mock.patch.object(lab.os, "killpg", side_effect=ProcessLookupError), self.assertRaises(subprocess.TimeoutExpired):
+            lab.run_group([sys.executable, "-c", "import time; time.sleep(.3)"], timeout=.05)
+
+    def test_commands_write_scratch_files_under_the_lab_once_it_has_a_scratch_folder(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(lab, "ROOT", Path(folder)), \
+             mock.patch.object(lab.subprocess, "run") as run:
+            lab.call(["ip", "link"])
+            self.assertNotIn("env", run.call_args.kwargs)
+            (Path(folder) / "scratch").mkdir()
+            lab.call(["ip", "link"])
+            self.assertEqual(run.call_args.kwargs["env"]["TMPDIR"], str(Path(folder) / "scratch"))
+            self.assertEqual(run.call_args.args[0], ["ip", "link"])
+
+    def test_the_lab_refuses_to_run_without_root(self):
+        with mock.patch.object(lab.os, "geteuid", return_value=1000), \
+             self.assertRaisesRegex(SystemExit, "the lab needs root for namespaces, mounts and drop_caches"):
+            lab.require_root()
+        with mock.patch.object(lab.os, "geteuid", return_value=0):
+            self.assertIsNone(lab.require_root())
+
+    def test_the_lab_writes_out_its_root_and_the_test_filesystems_mounted_under_it(self):
+        root = Path("/srv/fl-bench")
+        with mock.patch.object(lab, "ROOT", root), mock.patch.object(lab.os.path, "ismount", side_effect=lambda path: path.name == "xfs"):
+            self.assertEqual(lab.filesystems(), [root, root / "fs" / "xfs"])
+        # syncfs of no file fails as the kernel says, and touches no filesystem
+        with self.assertRaises(OSError) as raised:
+            lab._syncfs(-1)
+        self.assertEqual(raised.exception.errno, errno.EBADF)
+        with tempfile.TemporaryFile() as written:
+            self.assertIsNone(lab._syncfs(written.fileno()))
+
+    def test_dropping_caches_writes_out_the_lab_first_then_reads_the_given_files_back(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            drop, served = root / "drop_caches", root / "served.bin"
+            served.write_bytes(b"abc")
+            flushed = []
+            with mock.patch.object(lab, "require_root"), mock.patch.object(lab, "DROP", drop), \
+                 mock.patch.object(lab, "filesystems", return_value=[root]), \
+                 mock.patch.object(lab, "flush", side_effect=lambda *paths: flushed.append((paths, drop.exists()))):
+                lab.drop_caches([served])
+                # the kernel drops only clean pages, so the writes go out before the drop
+                self.assertEqual((flushed, drop.read_text()), ([((root,), False)], "3\n"))
+                with self.assertRaises(FileNotFoundError):
+                    lab.drop_caches([root / "gone.bin"])
+
+
+class LabLifecycleTests(unittest.TestCase):
+    """setup, teardown and profiles, with the machine paths moved to a scratch folder and ip and tc
+    stood in."""
+
+    def setUp(self):
+        self.fresh()
+
+    def fresh(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root, self.ca, self.hosts = Path(folder.name) / "lab", Path(folder.name) / "fl-bench.crt", Path(folder.name) / "hosts"
+        self.hosts.write_text("127.0.0.1 localhost\n")
+
+    @contextlib.contextmanager
+    def machine(self, networks="", link=1, shown=None):
+        """the lab's paths in the scratch folder; ip lists ``networks``, ``link`` is the exit of a
+        look for the client link, and tc shows ``shown`` for each device."""
+        def show(argv, **_):
+            return shown[argv[-2]] if argv[-5:-2] == ["qdisc", "show", "dev"] else networks
+        with mock.patch.object(lab, "ROOT", self.root), mock.patch.object(lab, "CA", self.ca), \
+             mock.patch.object(lab, "HOSTS", self.hosts), mock.patch.object(lab, "require_root"), \
+             mock.patch.object(lab.subprocess, "check_output", side_effect=show), \
+             mock.patch.object(lab.subprocess, "run", return_value=subprocess.CompletedProcess([], link, "", "")):
+            yield
+
+    def test_setup_refuses_to_replace_what_it_did_not_make(self):
+        for name, made, networks, link, said in [
+            ("a folder with files", lambda: (self.root / "results").mkdir(parents=True), "", 1, "refusing to overwrite unowned {root}$"),
+            ("a ca", lambda: self.ca.write_text("ca"), "", 1, "lab.flb or its CA already exists without an ownership marker"),
+            ("a hosts line", lambda: self.hosts.write_text(lab.HOST_LINE), "", 1, "lab.flb or its CA already exists"),
+            ("a namespace", lambda: None, f"{lab.NS} (id: 0)\n", 1, "unowned benchmark network already exists"),
+            ("a link", lambda: None, "", 0, "unowned benchmark network already exists"),
+        ]:
+            with self.subTest(name):
+                self.fresh()
+                made()
+                with self.machine(networks, link), mock.patch.object(lab, "call") as call, \
+                     self.assertRaisesRegex(SystemExit, said.format(root=self.root)):
+                    lab.setup()
+                call.assert_not_called()
+                self.assertFalse((self.root / "owned.json").exists())
+
+    def test_a_setup_step_that_fails_tears_down_the_lab_it_replaced_and_what_it_made(self):
+        self.root.mkdir()
+        (self.root / "owned.json").write_text("{}")
+        seen = []
+
+        def teardown():
+            seen.append(json.loads((self.root / "owned.json").read_text()))
+            shutil.rmtree(self.root)
+
+        with self.machine(), mock.patch.object(lab, "teardown", side_effect=teardown), \
+             mock.patch.object(lab, "call", side_effect=subprocess.CalledProcessError(1, "openssl")) as call, \
+             self.assertRaises(subprocess.CalledProcessError):
+            lab.setup(image_gib=3)
+        # the old lab first, then the new one, whose marker lets teardown know it is the lab's
+        self.assertEqual(seen, [{}, {"image_gib": 3}])
+        self.assertEqual(call.call_args.args[0][:2], ["openssl", "req"])
+        self.assertEqual(self.hosts.read_text(), "127.0.0.1 localhost\n")
+
+    def test_teardown_removes_what_setup_made_and_leaves_the_rest_of_the_machine(self):
+        with self.machine(), contextlib.redirect_stdout(io.StringIO()) as said:
+            lab.teardown()
+        self.assertEqual(said.getvalue(), "lab is already absent\n")
+        (self.root / "fs/ext4").mkdir(parents=True)
+        (self.root / "owned.json").write_text("{}")
+        self.ca.write_text("ca")
+        self.hosts.write_text("127.0.0.1 localhost\n" + lab.HOST_LINE + "10.0.0.9 other\n")
+        steps = []
+
+        def ran(argv, **_):
+            steps.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "4242 4243\n" if argv[:3] == ["ip", "netns", "pids"] else "", "")
+
+        with self.machine(), mock.patch.object(lab.subprocess, "run", side_effect=ran), \
+             mock.patch.object(lab, "call", side_effect=lambda argv, **_: steps.append(argv)), \
+             mock.patch.object(lab.os.path, "ismount", side_effect=lambda path: Path(path).name == "ext4"), \
+             mock.patch.object(lab.os, "kill", side_effect=[None, ProcessLookupError]) as kill, \
+             mock.patch.object(lab.time, "sleep"), contextlib.redirect_stdout(io.StringIO()) as said:
+            lab.teardown()
+        self.assertEqual(steps, [["umount", self.root / "fs/ext4"], ["ip", "netns", "pids", lab.NS], ["ip", "netns", "del", lab.NS],
+                                 ["ip", "link", "del", lab.CLIENT], ["update-ca-certificates"]])
+        self.assertEqual(kill.call_args_list, [mock.call(4242, 15), mock.call(4243, 15)])
+        self.assertEqual(self.hosts.read_text(), "127.0.0.1 localhost\n10.0.0.9 other\n")
+        self.assertEqual((self.ca.exists(), self.root.exists()), (False, False))
+        self.assertEqual(said.getvalue(), "lab removed, including its results; copy wanted results before teardown\n")
+
+    def test_a_profile_starts_from_no_shaping_and_must_take_at_both_ends(self):
+        with self.machine(), mock.patch.object(lab, "call") as call, \
+             self.assertRaisesRegex(RuntimeError, "run lab.py setup before changing a profile"):
+            lab.profile("far")
+        call.assert_not_called()
+        self.root.mkdir()
+        (self.root / "owned.json").write_text("{}")
+        server = ["ip", "netns", "exec", lab.NS]
+        plain = "qdisc netem 8001: root refcnt 2 limit 1000 delay 75ms loss 1%"
+        for name, shown, said in [("far", {lab.CLIENT: plain, lab.SERVER: plain + " rate 50Mbit"}, None),
+                                  ("far", {lab.CLIENT: plain, lab.SERVER: plain}, f"{lab.SERVER} did not take the far profile: {plain}"),
+                                  # a cap the last profile set and this one leaves out
+                                  ("lan", {lab.CLIENT: plain, lab.SERVER: plain + " rate 50Mbit"}, f"{lab.SERVER} did not take the lan profile")]:
+            steps = []
+            with self.subTest(name=name, said=said), self.machine(shown=shown), \
+                 mock.patch.object(lab.subprocess, "run", side_effect=lambda argv, **_: steps.append(argv)), \
+                 mock.patch.object(lab, "call", side_effect=lambda argv, **_: steps.append(argv)):
+                if said:
+                    with self.assertRaisesRegex(RuntimeError, said):
+                        lab.profile(name)
+                else:
+                    lab.profile(name)
+                    self.assertEqual(steps, [["tc", "qdisc", "del", "dev", lab.CLIENT, "root"],
+                                             ["tc", "qdisc", "add", "dev", lab.CLIENT, "root", "netem", "delay", "75ms", "loss", "1%"],
+                                             [*server, "tc", "qdisc", "del", "dev", lab.SERVER, "root"],
+                                             [*server, "tc", "qdisc", "add", "dev", lab.SERVER, "root", "netem", "delay", "75ms",
+                                              "loss", "1%", "rate", "50mbit"]])
+
+    def test_the_command_sets_up_tears_down_or_changes_the_profile_under_the_lock(self):
+        for argv, calls in [(["setup", "--image-gib", "3"], [mock.call.setup(3, (1,))]),
+                            (["teardown"], [mock.call.teardown()]),
+                            (["profile", "--profile", "far"], [mock.call.exclusive(), mock.call.exclusive().__enter__(),
+                                                               mock.call.profile("far"), mock.call.exclusive().__exit__(None, None, None)])]:
+            stood = mock.MagicMock()
+            with self.subTest(argv[0]), mock.patch.object(sys, "argv", ["lab.py", *argv, "--cpus", "1"]), \
+                 mock.patch.object(lab.os, "sched_getaffinity", return_value={0, 1}), \
+                 mock.patch.multiple(lab, setup=stood.setup, teardown=stood.teardown, profile=stood.profile, exclusive=stood.exclusive):
+                lab.main()
+            self.assertEqual(stood.mock_calls, calls)
 
 
 if __name__ == "__main__":

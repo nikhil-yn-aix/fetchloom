@@ -65,10 +65,10 @@ keys come from where the AWS tools keep them, in this order:
 
 1. `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, with `AWS_SESSION_TOKEN` for temporary keys.
 2. the profile `AWS_PROFILE` names, else `default`, in `~/.aws/credentials` and `~/.aws/config`, or the files `AWS_SHARED_CREDENTIALS_FILE` and `AWS_CONFIG_FILE` name. the first of these the profile has gives its keys, as the AWS tools take them:
-   1. a role or a sign-in: `role_arn`, `source_profile`, `web_identity_token_file` or any `sso_` setting, such as `sso_session`. fetchloom leaves these to the AWS CLI, version 2.9 or later, and runs `aws configure export-credentials --profile <name> --format process` for the keys.
-   2. `aws_access_key_id` and `aws_secret_access_key` in `~/.aws/credentials`.
-   3. `credential_process`, a program that prints the keys.
-   4. `aws_access_key_id` and `aws_secret_access_key` in `~/.aws/config`.
+    1. a role or a sign-in: `role_arn`, `source_profile`, `web_identity_token_file` or any `sso_` setting, such as `sso_session`. fetchloom leaves these to the AWS CLI, version 2.9 or later, and runs `aws configure export-credentials --profile <name> --format process` for the keys.
+    2. `aws_access_key_id` and `aws_secret_access_key` in `~/.aws/credentials`.
+    3. `credential_process`, a program that prints the keys.
+    4. `aws_access_key_id` and `aws_secret_access_key` in `~/.aws/config`.
 
 a profile is never passed over for another identity: one that signs in or takes on a role on a machine without the AWS CLI fails with `auth.required`, exit 40, and says to install it. an `AWS_PROFILE` neither file has fails with `usage`, exit 2.
 
@@ -111,6 +111,8 @@ the credentials are google's [application default credentials](../reference/envi
 the same credentials read the [private google drive folders and files](google-drive.md#private-files-and-folders) that `drive_folders` lists, with a scope of their own.
 
 ## access and limits
+
+a bucket that S3 or cloud storage lists only once a key or token goes with the request records `access = "login"` in [data.lock](../reference/data-lock.md), since a teammate needs one too, and [`push`](../commands/push.md#data-you-may-not-share) asks before copying it into a mirror. a bucket either lists to anyone records no `access`.
 
 a refused listing (401 or 403, such as S3's `AccessDenied`) fails with `auth.required` and exit code 40, saying whether a key went with the request and what to do. a bucket `s3_buckets` does not list:
 
