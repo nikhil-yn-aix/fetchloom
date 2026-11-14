@@ -1631,6 +1631,19 @@ pub(crate) mod tests {
             existing(&missing, 3, hashed(Ok(digest)), &digest),
             Existing::Gone
         ));
+        // something is there that cannot be read, so it is judged rather than replaced
+        for refused in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::NotADirectory,
+        ] {
+            assert!(
+                matches!(
+                    existing(&Err(refused.into()), 3, hashed(Ok(digest)), &digest),
+                    Existing::Changed
+                ),
+                "{refused:?}"
+            );
+        }
     }
 
     #[test]
@@ -1648,6 +1661,14 @@ pub(crate) mod tests {
         let holds = fs::read(&object).unwrap() == b"abc";
         assert_eq!(published.is_ok(), holds, "{published:?}");
         assert!(fs::metadata(&object).unwrap().permissions().readonly());
+    }
+
+    /// an object another process took away verifies as gone, not as an error that stops the run.
+    #[test]
+    fn verifying_a_missing_object_reports_it_gone() {
+        let (_dir, cache) = cache();
+        let digest = crate::digest::sha256(b"never stored");
+        assert!(matches!(cache.verify(&digest), Ok(false)));
     }
 
     #[test]

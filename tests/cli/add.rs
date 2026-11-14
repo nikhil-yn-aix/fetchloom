@@ -799,25 +799,28 @@ const SEARCHED: [(&str, &[u8]); 7] = [
     ),
 ];
 
+/// one server for each catalog `add iris` searches, set on `command`, each answering `answers`
+/// times with its body; they serve as long as what this returns lives.
+#[cfg(debug_assertions)]
+fn searched(command: &mut crate::support::Fetchloom, answers: usize) -> Result<Vec<Server>> {
+    SEARCHED
+        .iter()
+        .map(|(variable, body)| {
+            let json = || reply("200 OK", &[("Content-Type", "application/json")], body);
+            let catalog = Server::start("/", (0..answers).map(|_| json()).collect())?;
+            command.env(variable, &catalog.url);
+            Ok(catalog)
+        })
+        .collect()
+}
+
 /// the search ends with nobody here to choose one, or with a ctrl-c.
 #[cfg(debug_assertions)]
 #[test]
 fn a_first_add_whose_search_ends_without_a_choice_leaves_nothing() -> Result {
     let sandbox = Sandbox::new()?;
-    let mut catalogs = Vec::new();
     let mut command = sandbox.command(&["add", "iris"]);
-    for (variable, body) in SEARCHED {
-        let catalog = Server::start(
-            "/",
-            vec![reply(
-                "200 OK",
-                &[("Content-Type", "application/json")],
-                body,
-            )],
-        )?;
-        command.env(variable, &catalog.url);
-        catalogs.push(catalog);
-    }
+    let _catalogs = searched(&mut command, 1)?;
     let output = command.output()?;
     assert_eq!(output.status.code(), Some(10), "{}", text(&output.stderr)?);
     assert_eq!(listed(&sandbox.work())?, Vec::<String>::new());
@@ -981,20 +984,8 @@ fn an_add_from_a_subfolder_names_the_project_and_shows_paths_from_there() -> Res
 #[test]
 fn a_first_add_cancelled_at_a_terminal_leaves_nothing() -> Result {
     let sandbox = Sandbox::new()?;
-    let mut catalogs = Vec::new();
     let mut command = sandbox.command(&["add", "iris"]);
-    for (variable, body) in SEARCHED {
-        let catalog = Server::start(
-            "/",
-            vec![reply(
-                "200 OK",
-                &[("Content-Type", "application/json")],
-                body,
-            )],
-        )?;
-        command.env(variable, &catalog.url);
-        catalogs.push(catalog);
-    }
+    let _catalogs = searched(&mut command, 1)?;
     let Some((code, screen)) = crate::support::typed(&sandbox.work(), &command, "", "", "q")?
     else {
         return Ok(());
@@ -1021,19 +1012,8 @@ fn a_first_add_cancelled_at_a_terminal_leaves_nothing() -> Result {
 #[test]
 fn a_cancel_at_a_question_is_no_error() -> Result {
     let sandbox = Sandbox::new()?;
-    let mut catalogs = Vec::new();
     let mut command = sandbox.command(&["add", "iris"]);
-    for (variable, body) in SEARCHED {
-        let catalog = Server::start(
-            "/",
-            vec![
-                reply("200 OK", &[("Content-Type", "application/json")], body),
-                reply("200 OK", &[("Content-Type", "application/json")], body),
-            ],
-        )?;
-        command.env(variable, &catalog.url);
-        catalogs.push(catalog);
-    }
+    let _catalogs = searched(&mut command, 2)?;
     for (keys, code) in [("q", 2), ("\u{3}", 130)] {
         // -isig lets ctrl-c reach the list as the key it reads, whenever it is typed
         let Some((exit, screen)) =
@@ -1081,14 +1061,8 @@ fn a_cancel_at_a_question_is_no_error() -> Result {
 #[test]
 fn an_accessible_terminal_picks_a_dataset_by_its_number() -> Result {
     let sandbox = Sandbox::new()?;
-    let mut catalogs = Vec::new();
     let mut command = sandbox.command(&["add", "iris", "--dry-run"]);
-    for (variable, body) in SEARCHED {
-        let json = || reply("200 OK", &[("Content-Type", "application/json")], body);
-        let catalog = Server::start("/", (0..4).map(|_| json()).collect())?;
-        command.env(variable, &catalog.url);
-        catalogs.push(catalog);
-    }
+    let _catalogs = searched(&mut command, 4)?;
     command.env("FETCHLOOM_ACCESSIBLE", "1");
     let asked = "or q to cancel: ";
     let Some((_, screen)) = crate::support::typed(&sandbox.work(), &command, "", asked, "12\r2\r")?
@@ -1973,5 +1947,41 @@ fn a_run_that_learns_hashes_tells_one_total_with_what_it_places() -> Result {
     let clone = sandbox.folder("clone")?;
     fs::copy(sandbox.work().join("data.toml"), clone.join("data.toml"))?;
     run(&clone, &["sync"], &sandbox.folder("cold")?)?;
+    Ok(())
+}
+
+/// a dry run of links data.toml has already says so, naming the list they came from, if any.
+#[test]
+fn a_dry_run_add_of_links_already_there_says_so() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Routes::start(vec![
+        (PATH.to_owned(), file(IRIS, "\"v1\"")),
+        ("/files/wine.csv".to_owned(), file(WINE, "\"w1\"")),
+    ])?;
+    sandbox.allow(&server.url);
+    let (iris, wine) = (
+        format!("{}{PATH}", server.url),
+        format!("{}/files/wine.csv", server.url),
+    );
+    fs::write(
+        sandbox.work().join("links.txt"),
+        format!("{iris}\n{wine}\n"),
+    )?;
+    ok(&sandbox.run(&["add", "-i", "links.txt"])?)?;
+    for (args, said) in [
+        (
+            &["add", "-i", "links.txt", "--dry-run"][..],
+            "Ok each link of links.txt is in data.toml already; dry run, nothing was changed",
+        ),
+        (
+            &["add", &iris, &wine, "--dry-run"],
+            "Ok each link is in data.toml already; dry run, nothing was changed",
+        ),
+    ] {
+        let output = sandbox.run(args)?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(stderr.contains(said), "{args:?}: {stderr}");
+    }
     Ok(())
 }

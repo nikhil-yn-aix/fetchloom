@@ -1,5 +1,5 @@
 [files]
-extend-exclude = ["tests/fixtures/**", "tests/cli/snapshots/**", "bench/results/**", "bench/fonts/**", "Cargo.lock", "bench/uv.lock"]
+extend-exclude = ["tests/fixtures/**", "tests/cli/snapshots/**", "bench/fonts/**", "Cargo.lock", "bench/uv.lock"]
 
 [default]
 # exact invalid inputs, byte samples and encoded names whose spelling is the test.
@@ -12,7 +12,6 @@ extend-ignore-re = [
     '"(?:abd|ond|fo|ba)"',
     '(?i)caf(?:\\u\{e9\}|\\xe9|%c3%a9|%e9)',
     '"mesures_e\\u\{301\}chantillon\.csv"',
-    '"[A-Za-z0-9_+/=-]{64,}"',
     'cursor=[A-Za-z0-9_+/=-]{64,}',
 ]
 
