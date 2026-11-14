@@ -2,6 +2,7 @@
 //! and port. it goes over https, or over plain http only to this machine or an origin
 //! `allowed_origins` lists, and only while a request stays on its first origin.
 
+use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 use std::time::SystemTime;
 
@@ -190,12 +191,16 @@ impl Sent {
 
     /// the error for a web page that came back from `url`, where a redirect led the link, which
     /// counts as a sign-in page: its help names the page's own link, since asking for a page by
-    /// the link that was moved would be refused again.
+    /// the link that was moved would be refused again, unless showing it masks a part, which
+    /// could not be typed then.
     fn moved_out(&self, url: &Url) -> Error {
+        let ask = match super::mask_query(url.as_str()) {
+            Cow::Borrowed(link) => format!("ask for it by the link it is at, {link}, with --web-page"),
+            Cow::Owned(_) => "open the link in a browser, then ask for the page by the link the browser shows, with --web-page".to_owned(),
+        };
         self.signed_out(url).help(format!(
-            "{}, then run the same command again. if that page itself is the data, ask for it by the link it is at, {}, with --web-page",
-            self.again,
-            Shown(url)
+            "{}, then run the same command again. if that page itself is the data, {ask}",
+            self.again
         ))
     }
 
@@ -360,38 +365,53 @@ fn is_loopback(url: &Url) -> bool {
     }
 }
 
-/// the cookie header for `cookies` with the run's own cookies for the same link, `run`: each
-/// header's cookies win by name over those of the headers after it, and all of them over a
-/// saved one, since the site set them since. none when the result cannot be a header.
-fn cookie_header(cookies: &[&Cookie], run: &[&HeaderValue]) -> Option<HeaderValue> {
+/// the cookie header for a request: the saved cookies that go with it, `sent`, and the run's own
+/// for its link. those the site set this run, `kept`, win by name over saved ones, since the site
+/// set them since; those of the run's shared jar, `shared`, only add a name that neither they nor
+/// any of the site's `saved` cookies have, since another host's answer may have set them. none
+/// when the result cannot be a header.
+fn cookie_header(
+    sent: &[&Cookie],
+    saved: &[Cookie],
+    kept: Option<&HeaderValue>,
+    shared: Option<&HeaderValue>,
+) -> Option<HeaderValue> {
+    fn pairs(value: Option<&HeaderValue>) -> impl Iterator<Item = &str> {
+        value
+            .map(|value| value.to_str().unwrap_or_default())
+            .unwrap_or_default()
+            .split(';')
+            .map(str::trim)
+            .filter(|pair| !pair.is_empty())
+    }
     let name = |pair: &str| {
         pair.split_once('=')
             .map_or(pair, |(first, _)| first)
             .to_owned()
     };
-    let mut set: Vec<&str> = Vec::new();
-    for value in run {
-        for pair in value
-            .to_str()
-            .unwrap_or_default()
-            .split(';')
-            .map(str::trim)
-            .filter(|pair| !pair.is_empty())
-        {
-            if !set.iter().any(|kept| name(kept) == name(pair)) {
-                set.push(pair);
-            }
+    let mut run: Vec<&str> = Vec::new();
+    for pair in pairs(kept) {
+        if !run.iter().any(|held| name(held) == name(pair)) {
+            run.push(pair);
         }
     }
-    let named = |wanted: &str| set.iter().any(|pair| name(pair) == wanted);
-    let mut ordered: Vec<&&Cookie> = cookies.iter().collect();
+    let from_site = run.len();
+    for pair in pairs(shared) {
+        let taken = run.iter().any(|held| name(held) == name(pair))
+            || saved.iter().any(|cookie| cookie.name == name(pair));
+        if !taken {
+            run.push(pair);
+        }
+    }
+    let named = |wanted: &str| run[..from_site].iter().any(|pair| name(pair) == wanted);
+    let mut ordered: Vec<&&Cookie> = sent.iter().collect();
     // longer paths first, as RFC 6265 orders them
     ordered.sort_by_key(|cookie| std::cmp::Reverse(cookie.path.len()));
     let pairs: Vec<String> = ordered
         .into_iter()
         .filter(|cookie| !named(&cookie.name))
         .map(|cookie| format!("{}={}", cookie.name, cookie.value))
-        .chain(set.iter().map(|pair| (*pair).to_owned()))
+        .chain(run.iter().map(|pair| (*pair).to_owned()))
         .collect();
     let mut value = HeaderValue::from_str(&pairs.join("; ")).ok()?;
     value.set_sensitive(true);
@@ -443,7 +463,8 @@ impl Net {
     /// the headers a website with a saved credential adds to a request for `url`: on its
     /// `first_origin`, its own and a cookie header with its saved cookies that apply; on any hop,
     /// as on the way back from another origin, the cookies the site set this run that apply,
-    /// which go nowhere else, with the run's shared ones for the link.
+    /// which go nowhere else, with the run's shared ones for the link that take no saved or kept
+    /// cookie's name.
     pub(super) fn site_headers(
         &self,
         url: &Url,
@@ -467,8 +488,9 @@ impl Net {
         let kept = jar.and_then(|jar| jar.kept(&site.named(), url));
         if !cookies.is_empty() || kept.is_some() {
             let shared = jar.and_then(|jar| jar.snapshot(url).0);
-            let run: Vec<&HeaderValue> = kept.iter().chain(&shared).collect();
-            if let Some(value) = cookie_header(&cookies, &run) {
+            if let Some(value) =
+                cookie_header(&cookies, &site.cookies, kept.as_ref(), shared.as_ref())
+            {
                 headers.push((header::COOKIE, value));
             }
         }
@@ -484,8 +506,8 @@ impl Net {
         headers
     }
 
-    /// marks `response`, the answer to `hop`, with what a website's saved credential sent: on this
-    /// hop, or kept in `carried` from an earlier one.
+    /// marks `response`, the answer to `hop`, with what a website's saved credential or `.netrc`
+    /// login sent: on this hop, or kept in `carried` from an earlier one.
     pub(super) fn mark_site(
         &self,
         response: &mut reqwest::Response,
@@ -493,19 +515,22 @@ impl Net {
         first_origin: bool,
         carried: &mut Option<Sent>,
     ) {
-        let here = self.site(hop, first_origin).and_then(|site| {
-            let now = SystemTime::now();
-            let sent = !site.headers.is_empty()
-                || site.cookies.iter().any(|cookie| cookie.applies(hop, now));
-            let expired = !sent && site.cookies.iter().any(|cookie| cookie.on_path(hop));
-            (sent || expired).then(|| Sent {
-                host: site.named(),
-                what: site.what.clone(),
-                again: site.again.clone(),
-                answered: true,
-                expired,
+        let here = self
+            .site(hop, first_origin)
+            .and_then(|site| {
+                let now = SystemTime::now();
+                let sent = !site.headers.is_empty()
+                    || site.cookies.iter().any(|cookie| cookie.applies(hop, now));
+                let expired = !sent && site.cookies.iter().any(|cookie| cookie.on_path(hop));
+                (sent || expired).then(|| Sent {
+                    host: site.named(),
+                    what: site.what.clone(),
+                    again: site.again.clone(),
+                    answered: true,
+                    expired,
+                })
             })
-        });
+            .or_else(|| self.login_sent(hop));
         let marked = here.or_else(|| {
             carried.clone().map(|earlier| Sent {
                 answered: false,
@@ -516,6 +541,35 @@ impl Net {
             response.extensions_mut().insert(sent.clone());
             *carried = Some(sent);
         }
+    }
+
+    /// what a `.netrc` login for the host and port of `hop` sent with it, as [`Net::request`]
+    /// sends one on every hop that reaches its host. a website's own credential for the same
+    /// header goes in its place, and [`Net::mark_site`] names that first.
+    fn login_sent(&self, hop: &Url) -> Option<Sent> {
+        let host = hop.host_str()?;
+        let port = hop.port_or_known_default()?;
+        if !self.carries(hop) {
+            return None;
+        }
+        let key = self.credentials.iter().find(|key| {
+            key.every_hop && key.port == port && host.eq_ignore_ascii_case(&key.host)
+        })?;
+        let named = if port == 443 {
+            key.host.clone()
+        } else {
+            format!("{}:{port}", key.host)
+        };
+        Some(Sent {
+            again: format!(
+                "sign in again with `{}`",
+                Account::Login(named.clone()).command()
+            ),
+            host: named,
+            what: "the login".to_owned(),
+            answered: true,
+            expired: false,
+        })
     }
 
     /// the refusal of a 401 or 403 from `url`, a website no source speaks for, when a request for

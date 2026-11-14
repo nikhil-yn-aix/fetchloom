@@ -273,6 +273,21 @@ pub(crate) fn refuses_links(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::Unsupported || err.raw_os_error().is_some_and(refusal_code)
 }
 
+/// whether the filesystem holding `path` is mounted read-only. false when the system cannot tell,
+/// and on windows.
+pub(crate) fn read_only(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        rustix::fs::statvfs(path)
+            .is_ok_and(|vfs| vfs.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// whether `err` says the two files sit on different volumes, as a link from a cache on another
 /// drive does.
 pub(crate) fn crosses_volumes(err: &io::Error) -> bool {
@@ -468,8 +483,8 @@ fn open_plain(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     }
 }
 
-/// flushes directory entries on unix, where flushing a file does not publish its name durably.
-/// other platforms keep their own publication behavior.
+/// flushes the entries of the folder `path` on unix, where flushing a file does not make its name
+/// last. elsewhere it does nothing.
 #[cfg_attr(
     not(unix),
     expect(

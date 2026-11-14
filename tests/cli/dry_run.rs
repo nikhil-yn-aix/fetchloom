@@ -30,8 +30,10 @@ fn tree(root: &Path) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
     Ok(found)
 }
 
-/// a project with iris added from `server`, whose first response serves it.
+/// a project with iris added from `server`, whose first response serves it, and whose later
+/// runs may reach it, as `allowed_origins` lets them.
 fn added(sandbox: &Sandbox, server: &Server) -> Result {
+    sandbox.allow(&server.url);
     let output = sandbox.run(&["add", &server.url])?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
     Ok(())
@@ -134,6 +136,7 @@ fn sync_dry_run_tells_the_lock_a_new_dataset_would_get() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
     let other = Server::start("/files/cows.csv", vec![file(b"cow\nbess\n", "\"c1\"")])?;
+    sandbox.allow(&other.url);
     added(&sandbox, &server)?;
     let manifest = sandbox.work().join("data.toml");
     let updated = format!(
@@ -696,14 +699,14 @@ fn a_dry_run_times_its_downloads_once_a_host_is_known() -> Result {
     };
     let unknown = text(&run(&["sync", "-n"])?.stderr)?;
     assert!(
-        unknown.contains("Would download 2 files · 2.0 MiB · the time shows once it starts\n"),
+        unknown.contains("Would download 2 files · 2.0 MiB\n"),
         "{unknown}"
     );
     let first = run(&["sync", "a"])?;
     let stderr = text(&first.stderr)?;
     assert_eq!(first.status.code(), Some(0), "{stderr}");
     assert!(
-        stderr.contains("Downloading a/a.bin · 1.0 MiB · the time shows once it starts\n"),
+        stderr.contains("Downloading a/a.bin · 1.0 MiB\n"),
         "{stderr}"
     );
     let later = text(&run(&["sync", "-n"])?.stderr)?;
@@ -725,5 +728,77 @@ fn a_dry_run_times_its_downloads_once_a_host_is_known() -> Result {
     assert_eq!(total["sizes_unknown"], 0, "{document}");
     assert_eq!(total["time"]["bound"], "about", "{document}");
     assert!(total["time"]["seconds"].is_u64(), "{document}");
+    Ok(())
+}
+
+/// a download with no time to give says one shows once it starts only where a bar shows it: at a
+/// terminal, never in a pipe or a log.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_a_terminal_hears_that_the_time_shows_once_it_starts() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Routes::start(vec![("/a.bin".to_owned(), file(&[b'a'; 1 << 20], "\"a\""))])?;
+    sandbox.allow(&server.url);
+    crate::support::ok(&sandbox.run(&["add", &format!("{}/a.bin", server.url)])?)?;
+    let later = "the time shows once it starts";
+    crate::support::delete(&sandbox.speeds())?;
+    let (piped, cache) = crate::mirrors::cold(&sandbox, "piped")?;
+    let mut sync = sandbox.command_in(&piped, &["sync"]);
+    sync.env("FETCHLOOM_CACHE", &cache);
+    let stderr = text(&sync.output()?.stderr)?;
+    assert!(
+        stderr.contains("Downloading a/a.bin · 1.0 MiB\n"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(later), "{stderr}");
+    crate::support::delete(&sandbox.speeds())?;
+    let (shown, cache) = crate::mirrors::cold(&sandbox, "shown")?;
+    let shown = shown.to_string_lossy();
+    let mut sync = sandbox.command(&["-C", &shown, "sync"]);
+    sync.env("FETCHLOOM_CACHE", &cache);
+    let Some(screen) = sandbox.on_a_terminal_running(&sync)? else {
+        return Ok(());
+    };
+    assert!(screen.contains(later), "{screen}");
+    Ok(())
+}
+
+/// a clone's link to a private address that `allowed_origins` does not list: status warns that a
+/// sync will not follow it and counts no download, a dry run stops where the sync stops, and the
+/// sync refuses before it says it downloads anything.
+#[test]
+fn a_link_a_sync_refuses_is_never_announced_as_a_download() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    crate::support::ok(&sandbox.run(&["add", &server.url])?)?;
+    let speeds = sandbox.speeds();
+    fs::write(
+        &speeds,
+        r#"{"hosts":{"127.0.0.1":{"rate":1048576.0,"overhead":0.1,"heard":1}}}"#,
+    )?;
+    let (clone, cache) = crate::mirrors::cold(&sandbox, "clone")?;
+    let run = |args: &[&str]| {
+        sandbox
+            .command_in(&clone, args)
+            .env("FETCHLOOM_CACHE", &cache)
+            .output()
+    };
+    let refusal = format!("will not follow {}", server.url);
+    let announced = |told: &str| {
+        ["Would download", "Would fetch", "Downloading"]
+            .iter()
+            .any(|line| told.contains(line))
+    };
+    let status = text(&run(&["status"])?.stderr)?;
+    assert!(status.contains(&refusal), "{status}");
+    assert!(!announced(&status), "{status}");
+    for args in [&["sync", "--dry-run"][..], &["sync"]] {
+        let output = run(args)?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(20), "{args:?}: {stderr}");
+        assert!(stderr.contains(&refusal), "{args:?}: {stderr}");
+        assert!(!announced(&stderr), "{args:?}: {stderr}");
+    }
+    assert_eq!(server.requests().len(), 1, "the clone asked nothing");
     Ok(())
 }
