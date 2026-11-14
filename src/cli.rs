@@ -300,9 +300,8 @@ struct RetryLines {
 }
 
 impl RetryLines {
-    /// whether a retry to `host` at `now` gets a line: the first does, and then one every
-    /// [`RETRY_LINES`] while the trouble lasts. a host that takes one request at a time retries
-    /// one request alone, seconds apart, so each of its retries does.
+    /// whether a retry to `host` at `now` gets a line: the first, then one every [`RETRY_LINES`]
+    /// while trouble lasts, and each of a host taking one request at a time, seconds apart.
     fn tell(&self, host: &str, now: Instant) -> bool {
         if crate::source::most_at_once(&crate::source::paced_as(host)) == Some(1) {
             return true;
@@ -331,9 +330,8 @@ pub(crate) fn up_to(root: &std::path::Path, here: &std::path::Path) -> String {
     "../".repeat(depth)
 }
 
-/// a warning that `what` goes out again after `wait`, as try `next` of `of`: `127.0.0.1 answered
-/// 503. trying iris.csv again in 1.2 s (try 2 of 5)`. tries that `waited` for a rate limit were
-/// told as waits, so a count that starts past them says so.
+/// the warning that `what` goes again after `wait`, as try `next` of `of`: `trying iris.csv again
+/// in 1.2 s (try 2 of 5)`. a count past tries that `waited` for a rate limit says so.
 fn retry_line(
     what: &str,
     reason: &str,
@@ -586,6 +584,10 @@ fn peek_cache() -> Result<Cache, Error> {
 
 /// the cache folder: `FETCHLOOM_CACHE`, else the settings file's `cache`, else the platform's.
 fn cache_folder() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(folder) = tests::CACHE.with_borrow(Clone::clone) {
+        return Some(folder);
+    }
     let filed = SETTINGS_FILE.get().and_then(File::cache);
     Cache::locate(&|name| std::env::var_os(name), filed.as_deref())
 }
@@ -1065,20 +1067,37 @@ fn ask_room(
     free: u64,
     cache: &std::path::Path,
 ) -> Result<(), Error> {
+    ask_room_on(
+        output,
+        doing,
+        (needed, free),
+        &format!("the cache at {}", units::path(cache)),
+        "free space on that disk, or set FETCHLOOM_CACHE to a folder on a bigger one, then run the same command again. add --yes to go on anyway, as on a disk that compresses what it stores",
+    )
+}
+
+/// [`ask_room`] on the disk holding `place`, as `the cache at ~/.cache/fetchloom` names it, with
+/// `help` for a run no one can answer.
+fn ask_room_on(
+    output: &Output,
+    doing: &str,
+    (needed, free): (u64, u64),
+    place: &str,
+    help: &str,
+) -> Result<(), Error> {
     let (needs, has) = (units::size(needed), units::size(free));
     let cancel = format!("{doing} ({needs})");
-    let shortage = format!(
-        "{doing} needs at least {needs} on the disk holding the cache at {}, which has {has} free",
-        units::path(cache)
-    );
+    let shortage =
+        format!("{doing} needs at least {needs} on the disk holding {place}, which has {has} free");
     match output
         .confirm(&format!("{shortage}. go on anyway?"))
         .map_err(|error| error.cancelling(&cancel))?
     {
         Some(true) => Ok(()),
-        Some(false) => Err(Error::new(Kind::Unconfirmed, format!("did not start {doing}")).cancelled(cancel)),
-        None => Err(Error::new(Kind::Unconfirmed, shortage)
-        .help("free space on that disk, or set FETCHLOOM_CACHE to a folder on a bigger one, then run the same command again. add --yes to go on anyway, as on a disk that compresses what it stores")),
+        Some(false) => {
+            Err(Error::new(Kind::Unconfirmed, format!("did not start {doing}")).cancelled(cancel))
+        }
+        None => Err(Error::new(Kind::Unconfirmed, shortage).help(help.to_owned())),
     }
 }
 
@@ -1417,6 +1436,13 @@ fn level(quiet: bool, verbose: u8) -> Level {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// the cache a unit test's commands open, set by the test, so none reaches the cache of
+        /// the machine running it, which other runs hold and which would list the test's project.
+        pub(super) static CACHE: std::cell::RefCell<Option<std::path::PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
 
     /// a stop asked before the command marks its work finished ends it as stopped.
     #[test]

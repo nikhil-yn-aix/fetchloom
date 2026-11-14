@@ -460,9 +460,8 @@ fn unbuilt_locked(stops: bool, report: Report) -> Result<Report, Error> {
     Err(engine::unbuilt_here(unbuilt).with_report(&report))
 }
 
-/// data.toml as [`manifest::read_plain`] reads its `text`, with the text's SHA-256, for a sync of
-/// every dataset that only checks and places, when the state says the last complete sync read the
-/// same text; none otherwise, and data.toml is parsed.
+/// data.toml's `text` as [`manifest::read_plain`] reads it, with its SHA-256, for a plain sync of
+/// every dataset when the last complete sync read the same text; none, so it is parsed, otherwise.
 fn settled_plain(
     project: &Project,
     text: &str,
@@ -1048,24 +1047,13 @@ async fn preview_lock(
             size: job.fetch.expect.size,
         })
         .collect();
-    for download in &download {
-        let size = download
-            .size
-            .map_or_else(|| "size unknown".to_owned(), units::size);
-        output.step("Would fetch", &format!("{} · {size}", download.path));
-    }
     let to_download = super::fetch::planned(
         context,
         dry.jobs
             .iter()
             .map(|job| (super::fetch::host_of(job), job.fetch.expect.size)),
     );
-    let labels = download.iter().map(|download| download.path.as_str());
-    super::fetch::tell_would(
-        output,
-        &super::fetch::called(labels, to_download.files),
-        &to_download,
-    );
+    super::fetch::tell_would_fetch(output, &download, &to_download);
     for archive in &dry.unpack {
         output.step("Would open", archive);
     }
@@ -1552,19 +1540,8 @@ pub(super) async fn preview_all(
         );
     }
     let preview = work.preview(manifest, &lock, force, survey, jobs, &damaged, &guessed)?;
-    for download in &preview.changes.download {
-        let size = download
-            .size
-            .map_or_else(|| "size unknown".to_owned(), units::size);
-        output.step("Would fetch", &format!("{} · {size}", download.path));
-    }
     if let Some(total) = &preview.changes.to_download {
-        let labels = preview
-            .changes
-            .download
-            .iter()
-            .map(|download| download.path.as_str());
-        super::fetch::tell_would(output, &super::fetch::called(labels, total.files), total);
+        super::fetch::tell_would_fetch(output, &preview.changes.download, total);
     }
     for archive in &preview.changes.unpack {
         output.step("Would open", archive);
@@ -2245,9 +2222,8 @@ pub(crate) mod tests {
         assert_eq!(stopped, [None, Some(Kind::Interrupted)]);
     }
 
-    /// a sync of every dataset in a project the last complete sync left as it is, with data.toml
-    /// as `add` writes it, finds the project settled without parsing data.toml; with data.lock
-    /// changed since, it parses data.toml once and syncs from the survey it made.
+    /// a settled project whose data.toml is as `add` writes it syncs without parsing it, and once
+    /// data.lock changed parses it once, from its own cache, never the one other runs hold.
     #[test]
     fn a_settled_sync_of_a_plain_data_toml_parses_none() {
         let dir = tempfile::tempdir().unwrap();
@@ -2284,6 +2260,9 @@ pub(crate) mod tests {
         let work = Loop::new(&first, &project, Arc::new(first.net()), cache.clone());
         let synced = sync_all(&work, &manifest, Some(lock), None, Run::planned(&seen));
         super::super::block_on(&first, synced).unwrap();
+        let own = Cache::open(dir.path().join("own")).unwrap();
+        crate::cache::tests::store(&own, bytes);
+        super::super::tests::CACHE.set(Some(own.root().to_path_buf()));
         let args = args::Sync {
             names: Vec::new(),
             force: false,
@@ -2308,6 +2287,11 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(sync(), (1, 0, 1));
         assert_eq!(sync(), (1, 0, 0));
+        assert_eq!(
+            own.registered_projects(&crate::stop::Stop::default())
+                .unwrap(),
+            [root]
+        );
     }
 
     /// a sync of every dataset counts only those it placed, not `place = false` or unbuilt ones.

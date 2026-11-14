@@ -102,6 +102,67 @@ fn search_at_a_terminal_says_how_to_add_a_match() -> Result {
     Ok(())
 }
 
+/// a list taller than the terminal scrolls in place: a draw that climbed past the top of the
+/// screen could not reach its own first row again, and each key would add another copy below.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_list_taller_than_the_terminal_scrolls_in_place() -> Result {
+    let sandbox = Sandbox::new()?;
+    let catalogs = Catalogs::new(HF, KAGGLE, ZENODO)?;
+    let command = catalogs.command(&sandbox, &["add", "iris"]);
+    let Some((code, screen)) = crate::support::typed(
+        &sandbox.work(),
+        &command,
+        "rows 8 cols 60",
+        "which one?",
+        "jjjjjjjq",
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(2), "{screen}");
+    let climbs: Vec<usize> = screen
+        .split("\x1b[")
+        .filter_map(|escape| {
+            let digits = escape.find(|c: char| !c.is_ascii_digit())?;
+            escape[digits..]
+                .starts_with('A')
+                .then(|| escape[..digits].parse().ok())
+                .flatten()
+        })
+        .collect();
+    assert!(climbs.iter().all(|rows| *rows < 8), "{climbs:?}\n{screen}");
+    // the last list drawn, which q wiped, has the cursor on the eighth match
+    let frames: Vec<&str> = screen.split("\r\x1b[0J").collect();
+    let last = frames
+        .len()
+        .checked_sub(2)
+        .map(|index| frames[index])
+        .unwrap_or_default();
+    assert!(
+        last.lines()
+            .any(|line| line.contains("› 8 ") || line.contains("> 8 ")),
+        "{last}"
+    );
+    // too short for even one match between the question and the footer, the list is drawn once,
+    // numbered, as a screen reader's is
+    let catalogs = Catalogs::new(HF, KAGGLE, ZENODO)?;
+    let command = catalogs.command(&sandbox, &["add", "iris"]);
+    let Some((code, screen)) = crate::support::typed(
+        &sandbox.work(),
+        &command,
+        "rows 4 cols 60",
+        "type a number",
+        "q\r",
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(2), "{screen}");
+    assert_eq!(screen.matches("zenodo:4135078").count(), 1, "{screen}");
+    Ok(())
+}
+
 /// `TERM=dumb` is how a screen reader's user runs fetchloom; the error comes after the list.
 #[cfg(target_os = "linux")]
 #[test]
@@ -553,7 +614,7 @@ fn search_json_carries_metadata_and_joins_words() -> Result {
 }
 
 /// plain words with no link, id, DOI or path among them can only be one search, quoted or not. a
-/// word that names something here, or a mix with a link, is refused as before, asking nobody.
+/// word that names something here, or a mix with a link, is refused, asking nobody.
 #[test]
 fn unquoted_words_are_one_search() -> Result {
     let sandbox = Sandbox::new()?;
@@ -653,12 +714,12 @@ fn a_failed_catalog_is_a_warning_in_json() -> Result {
         "{document}"
     );
     assert!(
-        document["warnings"][0]["message"]
+        crate::support::warning(&document, "search.partial")["message"]
             .as_str()
             .unwrap_or_default()
-            .starts_with("kaggle search failed:")
+            .starts_with("kaggle search failed:"),
+        "{document}"
     );
-    assert_eq!(document["warnings"][0]["kind"], "search.partial");
     Ok(())
 }
 
@@ -860,6 +921,47 @@ fn a_local_path_or_name_is_refused_without_a_request() -> Result {
     Ok(())
 }
 
+/// a name of a folder here never goes out as search words in the quotes a shell kept, and, where `\`
+/// is no separator, a windows-style path to it gets the near name with `/`.
+#[test]
+fn a_folder_here_in_quotes_or_backslashes_never_reaches_a_catalog() -> Result {
+    let sandbox = Sandbox::new()?;
+    let catalogs = Catalogs::new(HF, KAGGLE, ZENODO)?;
+    std::fs::create_dir_all(sandbox.work().join("flowers"))?;
+    let mut cases = vec![(
+        "\"flowers\"",
+        "\"flowers\" is a folder here, so fetchloom did not search for it",
+        "run `fetchloom add ./flowers` to pin it, or `fetchloom search flowers` to search",
+    )];
+    if cfg!(not(windows)) {
+        cases.extend([
+            (
+                ".\\flowers",
+                "there is no file or folder \".\\flowers\"",
+                "did you mean `fetchloom --json add ./flowers`?",
+            ),
+            (
+                "flowers\\",
+                "there is no file or folder \"flowers\\\" here",
+                "did you mean `fetchloom --json add ./flowers`? or run `fetchloom search flowers` to search for these words",
+            ),
+        ]);
+    }
+    for (typed, message, help) in cases {
+        let output = catalogs
+            .command(&sandbox, &["--json", "add", typed])
+            .output()?;
+        let document = json(&output)?;
+        assert_eq!(output.status.code(), Some(2), "{typed}: {document}");
+        let error = &document["errors"][0];
+        assert_eq!(error["message"], message, "{typed}");
+        assert_eq!(error["help"], help, "{typed}");
+        assert_eq!(document["work"]["requests"], 0, "{typed}");
+    }
+    assert_eq!(catalogs.hf.requests(), Vec::<String>::new());
+    Ok(())
+}
+
 /// a word written as a path that names nothing here, such as a typo of a folder, is refused on
 /// this machine with the near name, and `search` stays the way to look such words up on purpose.
 #[test]
@@ -931,10 +1033,8 @@ fn a_mistyped_path_never_reaches_a_catalog() -> Result {
     Ok(())
 }
 
-/// a match's time counts its files as the plan before its downloads does. zenodo lists a
-/// record's files, so 23233774's two take as long as the larger alone at 1 MiB/s, half a second
-/// to answer: 1074.6 s. hugging face gives no count, so `fatdove/Iris_Database`'s 81.7 GiB
-/// spread over the host's 4 downloads at once: 20925.8 s, not 83701.7 s as one file.
+/// a match's time counts files as a download plan does: zenodo's 23233774 lists two, as long as the
+/// larger alone, 1074.6 s; hugging face counts none, so 81.7 GiB spreads over 4 streams, 20925.8 s.
 #[test]
 fn a_match_without_a_file_count_spreads_over_the_hosts_downloads() -> Result {
     let sandbox = Sandbox::new()?;
@@ -965,9 +1065,8 @@ fn a_match_without_a_file_count_spreads_over_the_hosts_downloads() -> Result {
     Ok(())
 }
 
-/// on a fresh machine no match has a time. once this machine remembers hugging face's host, its
-/// matches with a size say about how long they take, at a terminal and in `--json`, while every
-/// other site's stay blank; the rows still fit 80 columns.
+/// a match has a time once this machine remembers its host's speed, at a terminal and in
+/// `--json`, other sites' staying blank, and the rows still fit 80 columns.
 #[test]
 fn a_remembered_host_times_its_sites_matches() -> Result {
     let sandbox = Sandbox::new()?;

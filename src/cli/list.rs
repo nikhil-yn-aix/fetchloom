@@ -10,6 +10,7 @@ use super::Context;
 use crate::cache::Cache;
 use crate::digest::Sha256;
 use crate::error::Error;
+use crate::output::plain;
 use crate::plan;
 use crate::project::lock::archives::{self, Archive, Pinned};
 use crate::project::lock::{Lock, Locked};
@@ -392,8 +393,7 @@ fn license_shown(license: &str) -> Cow<'_, str> {
 }
 
 /// the id of the creative commons license `link` names, as `CC-BY-SA-3.0-US` for
-/// `http://creativecommons.org/licenses/by-sa/3.0/us/`, or `CC0-1.0` for its public domain
-/// dedication. none for any other text.
+/// `http://creativecommons.org/licenses/by-sa/3.0/us/` or `CC0-1.0`; none for other text.
 fn creative_commons(link: &str) -> Option<String> {
     let url = url::Url::parse(link.trim()).ok()?;
     let host = url.host_str()?;
@@ -462,11 +462,8 @@ enum Folders {
     None,
 }
 
-/// the datasets as aligned columns, one per line for `grep`. on a terminal too narrow for them all,
-/// a folder that is the usual `data/<name>` gives way first, then the source is cut in the middle,
-/// down to [`SOURCE`] columns, then the license gives way, since `--json` and `list <name>` keep
-/// it, then every folder, and only then the source. a row still too wide goes on below, as
-/// [`folded`] lays it out.
+/// the datasets in aligned columns, a line each for `grep`. a narrow terminal drops usual folders,
+/// cuts the source to [`SOURCE`], drops the license, folders, the source, then [`folded`] lays it.
 fn table(datasets: &[Listed], width: Option<usize>, marks: Marks) -> String {
     let widest = |text: &str| text.lines().map(units::columns).max().unwrap_or_default();
     let full = columns(datasets, Some(usize::MAX), (Folders::All, true), marks);
@@ -502,16 +499,14 @@ fn table(datasets: &[Listed], width: Option<usize>, marks: Marks) -> String {
     folded(datasets, width, marks)
 }
 
-/// the datasets for a terminal `width` columns wide, as search puts facts that do not fit below:
-/// each name beside its contents, aligned, and a folder other than the usual one beside them
-/// where the row fits, else on an indented line of its own. a name too wide to stand beside the
-/// contents takes a line of its own, whole, with the rest below it.
+/// the datasets at a terminal `width`, as search folds rows: each name beside its contents, and an
+/// unusual folder beside them or indented below; a name too wide takes a line, the rest below.
 fn folded(datasets: &[Listed], width: usize, marks: Marks) -> String {
-    let rows: Vec<(&str, String, String)> = datasets
+    let rows: Vec<(Cow<'_, str>, String, String)> = datasets
         .iter()
         .map(|dataset| {
             (
-                dataset.name.as_str(),
+                plain(&dataset.name),
                 contents(dataset, marks),
                 folder(dataset, Folders::Unusual),
             )
@@ -546,7 +541,7 @@ fn folded(datasets: &[Listed], width: usize, marks: Marks) -> String {
                 lines.extend([head, format!("  {folder}")]);
             }
         } else {
-            lines.push((*name).to_owned());
+            lines.push(name.clone().into_owned());
             let rest = format!("  {contents}  {folder}");
             if folder.is_empty() {
                 lines.push(format!("  {contents}"));
@@ -579,7 +574,7 @@ fn folder(dataset: &Listed, folders: Folders) -> String {
     if !dataset.placed {
         "not placed".to_owned()
     } else if folders == Folders::All || (folders == Folders::Unusual && !dataset.usual_folder) {
-        dataset.folder.clone()
+        plain(&dataset.folder).into_owned()
     } else {
         String::new()
     }
@@ -587,11 +582,12 @@ fn folder(dataset: &Listed, folders: Folders) -> String {
 
 /// where a dataset comes from: its reference, what a recipe makes it from, or nothing.
 fn source(dataset: &Listed) -> String {
-    match (&dataset.reference, &dataset.from) {
+    let source = match (&dataset.reference, &dataset.from) {
         (Some(reference), _) => reference.clone(),
         (None, Some(from)) => format!("made from {}", from.join(", ")),
         (None, None) => String::new(),
-    }
+    };
+    plain(&source).into_owned()
 }
 
 /// the rows, aligned: the source cut in the middle to `source` columns, or left out with none,
@@ -606,14 +602,18 @@ fn columns(
     let mut rows: Vec<Vec<String>> = datasets
         .iter()
         .map(|dataset| {
-            let mut row = vec![dataset.name.clone()];
+            let mut row = vec![plain(&dataset.name).into_owned()];
             if let Some(most) = source {
                 row.push(units::clip_middle(&self::source(dataset), most, marks.more));
             }
             row.extend([contents(dataset, marks), folder(dataset, folders)]);
             if licensed {
                 let license = dataset.license.as_deref().unwrap_or_default();
-                row.push(units::clip(&license_shown(license), LICENSE, marks.more));
+                row.push(units::clip(
+                    &plain(&license_shown(license)),
+                    LICENSE,
+                    marks.more,
+                ));
             }
             row
         })
@@ -895,9 +895,8 @@ mod tests {
         );
     }
 
-    /// arXiv states a paper's license as creative commons' link, which `list` shows by its id,
-    /// whole, piped or not, as its heading does; other licenses show as data.lock has them, and
-    /// `--json` keeps the link.
+    /// arXiv's creative commons license links show by their id, whole, piped or not, and in the
+    /// heading; other licenses show as data.lock has them, and `--json` keeps the link.
     #[test]
     fn a_creative_commons_link_shows_as_its_id() {
         let listed = |name: &str, license: &str| Listed {
@@ -951,6 +950,43 @@ mod tests {
             value["license"],
             "http://creativecommons.org/licenses/by-nc-nd/4.0/"
         );
+    }
+
+    /// a license a cloned data.lock or a server gives cannot steer the terminal: every cell from
+    /// the project shows its control characters as escapes, in the table and the folded one.
+    #[test]
+    fn every_cell_shows_its_control_characters_escaped() {
+        let dataset = Listed {
+            name: "iris".to_owned(),
+            reference: Some("https://lab.example/x\u{1b}[2J".to_owned()),
+            from: None,
+            resolved: None,
+            files: Some(1),
+            bytes: Some(4551),
+            folder: "data/ir\u{9b}is".to_owned(),
+            placed: true,
+            usual_folder: false,
+            title: None,
+            license: Some("\u{1b}]0;TITLE\u{7}\u{9b}31m".to_owned()),
+            doi: None,
+            access: Some(Access::Public),
+            locked_files: None,
+            held: None,
+        };
+        let full = table(std::slice::from_ref(&dataset), None, UNICODE);
+        assert!(
+            full.ends_with("  \\u{1b}]0;TITLE\\u{7}\\u{9b}31m"),
+            "{full:?}"
+        );
+        for width in [None, Some(60), Some(24)] {
+            let shown = table(std::slice::from_ref(&dataset), width, UNICODE);
+            assert!(
+                shown
+                    .lines()
+                    .all(|line| !line.contains(crate::name::is_control)),
+                "{shown:?}"
+            );
+        }
     }
 
     /// a row still wider than the terminal once the source and the license gave way puts its

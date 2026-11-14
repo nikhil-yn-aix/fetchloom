@@ -751,9 +751,8 @@ fn a_refusal_with_a_key_here_says_how_to_check_it() -> Result {
     Ok(())
 }
 
-/// a server on this machine that asks for a username and password is offered a login for its
-/// host and port, as `.netrc` keeps it, which then goes with the request over plain http, since
-/// nothing leaves the machine.
+/// a server on this machine that asks for a username and password is offered a `.netrc` login
+/// for its host and port, sent over plain http, since nothing leaves the machine.
 #[test]
 fn a_login_this_machine_asks_for_is_offered_with_its_port() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1164,11 +1163,10 @@ fn auth_warns_of_aws_settings_it_cannot_use() -> Result {
         .output()?;
     assert!(output.status.success(), "{}", text(&output.stderr)?);
     let document = json(&output)?;
-    let warning = &document["warnings"][0];
-    assert_eq!(warning["kind"], "auth.unusable", "{document}");
     assert_eq!(
-        warning["message"],
-        "AWS_PROFILE names the profile nope, which the AWS credentials and config files do not have"
+        crate::support::warning(&document, "auth.unusable")["message"],
+        "AWS_PROFILE names the profile nope, which the AWS credentials and config files do not have",
+        "{document}"
     );
     let aws = document["result"]["accounts"]
         .as_array()
@@ -1409,9 +1407,11 @@ fn auth_warns_of_azure_settings_it_cannot_use() -> Result {
             .output()?;
         assert!(output.status.success(), "{}", text(&output.stderr)?);
         let document = json(&output)?;
-        let warning = &document["warnings"][0];
-        assert_eq!(warning["kind"], "auth.unusable", "{document}");
-        assert_eq!(warning["message"], warned, "{document}");
+        assert_eq!(
+            crate::support::warning(&document, "auth.unusable")["message"],
+            warned,
+            "{document}"
+        );
         let accounts = document["result"]["accounts"]
             .as_array()
             .cloned()
