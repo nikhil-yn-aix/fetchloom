@@ -9,12 +9,13 @@ use std::sync::Arc;
 
 use icu_normalizer::ComposingNormalizerBorrowed;
 
-use crate::cache::{Cache, Copied, Member, Seen, read_unfollowed};
+use crate::cache::{Cache, Copied, Member, Seen};
 use crate::digest::{Block, Hasher, Sha256};
 use crate::name;
 use crate::place::run_all;
 use crate::stop::Stop;
 use crate::threads::Threads;
+use crate::volume::read_unfollowed;
 use crate::work::Work;
 
 /// what a step wrote that a result cannot hold, by its path in the result folder.
@@ -237,7 +238,7 @@ pub(crate) fn publish(
 ) -> Result<(), Fault> {
     let _span = tracing::debug_span!("publish", files = found.files.len()).entered();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let batch = if found.files.len() > crate::cache::MOST_FLUSHED_ALONE {
+    let batch = if found.files.len() > crate::volume::MOST_FLUSHED_ALONE {
         cache.batch()?
     } else {
         None

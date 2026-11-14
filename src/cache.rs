@@ -12,7 +12,6 @@ mod staging;
 mod unpacked;
 mod upkeep;
 mod urls;
-mod usage;
 
 #[cfg(test)]
 mod link_tests;
@@ -29,26 +28,22 @@ use serde::{Deserialize, Serialize};
 pub(crate) use changed::{Doubt, Identity, may_follow};
 pub(crate) use failure::Failure;
 pub(crate) use held::Access;
-#[cfg(target_os = "linux")]
-pub(crate) use object::syncfs_reports_errors;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use object::{Batch, batch_in};
-pub(crate) use object::{Copied, MOST_FLUSHED_ALONE, NewObject, Sealed, holds_pinned};
-pub(crate) use partial::{
-    Claim, Partial, PartialWriter, names, open_unfollowed, read_unfollowed, set_hash_batches,
-    set_hash_workers,
-};
+pub(crate) use object::{Copied, NewObject, Sealed, holds_pinned};
+pub(crate) use partial::{Claim, Hashing, Partial, PartialWriter, names};
 #[cfg(unix)]
 pub(crate) use results::seal_captured;
 pub(crate) use results::{Built, Seen};
 pub(crate) use staging::{Staging, clear_tree, enterable};
 pub(crate) use unpacked::{Member, parts_key, tree, tree_hash};
-pub(crate) use upkeep::{Checked, Freed, GRACE, Needed, Supply, Use};
-pub(crate) use usage::Usage;
+#[cfg(test)]
+pub(crate) use upkeep::Object;
+pub(crate) use upkeep::{Checked, Freed, GRACE, Needed, Scan, Supply, Use};
 
 use crate::digest::{self, Block, Md5, Sha256};
 use crate::place::{FolderUse, found_folder, real_folder};
-use crate::volume::{Volume, is_plain, refuses_links};
+use crate::volume::{Volume, is_plain, read_unfollowed, refuses_links};
 
 const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# a cache made by fetchloom. backup tools can skip this folder.\n";
 const FOLDERS: [&str; 8] = [
@@ -591,7 +586,7 @@ impl Cache {
                     let written = fs::metadata(source).and_then(|metadata| metadata.modified());
                     match volume.replace(source, path) {
                         Ok(()) => {
-                            sync_publication(source, path, crate::project::sync_directory)?;
+                            sync_publication(source, path, crate::volume::sync_directory)?;
                             // without the replacement's time the object stays in doubt and is
                             // hashed when found, which costs time but trusts nothing changed
                             if found.is_ok()
@@ -702,7 +697,7 @@ fn fill_and_rename(
         durable,
         File::sync_all,
         |from, to| fs::rename(from, to),
-        crate::project::sync_directory,
+        crate::volume::sync_directory,
     )
 }
 

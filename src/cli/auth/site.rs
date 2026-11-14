@@ -8,9 +8,10 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use super::{Outcome, Report, State, agree, answered_no};
+use crate::account::Account;
 use crate::auth::cookies::{self, Picked, Why};
 use crate::auth::site::{self, Saved, Taken};
-use crate::auth::{self, Account, Origin, store};
+use crate::auth::{self, Origin, store};
 use crate::cli::Context;
 use crate::cli::args::{Login, Logout};
 use crate::error::{Error, Kind};
@@ -200,7 +201,7 @@ pub(super) async fn offered(context: &Arc<Context>, account: &Account) -> Result
 /// asks before a sign-in replaces what is saved for `host`, as a person at the terminal may
 /// not know it is there.
 fn replacing(context: &Context, host: &str) -> Result<(), Error> {
-    let Some((before, origin)) = site::find(&auth::env, host) else {
+    let Some((before, origin)) = site::find(&crate::machine::env, host) else {
         return Ok(());
     };
     context.output.step(
@@ -304,7 +305,7 @@ fn none_kept(host: &str, picked: &Picked, place: &str, again: &str) -> Error {
 /// name, domain and expiry, with those left out that a person might have expected.
 fn from_browser(context: &Context, host: &str, typed: &str) -> Result<Saved, Error> {
     let browser = cookies::Browser::parse(typed)?;
-    let (mut picked, profile) = browser.cookies(&auth::env, host, SystemTime::now())?;
+    let (mut picked, profile) = browser.cookies(&crate::machine::env, host, SystemTime::now())?;
     // a profile holds every site's cookies; only those of the host's own site are worth a word
     picked
         .left
@@ -517,7 +518,7 @@ fn agrees(
 /// saves `saved` for `host` once the person agrees, or without asking when `told`: in the
 /// system's credential store, or in fetchloom's own file where the machine has none.
 fn keep(context: &Context, host: &str, saved: &Saved, told: bool) -> Result<Origin, Error> {
-    let var = &auth::env;
+    let var = &crate::machine::env;
     let failed = |err: std::io::Error| {
         Error::io(format!("could not save {} for {host}", saved.what()), &err)
     };
@@ -540,7 +541,7 @@ fn keep(context: &Context, host: &str, saved: &Saved, told: bool) -> Result<Orig
             }
         });
     }
-    let file = store::folder(var)
+    let file = crate::machine::settings_folder(var)
         .unwrap_or_default()
         .join("credentials.json");
     if told || context.yes {
@@ -582,7 +583,7 @@ use crate::auth::site::moment;
 
 /// the date `seconds` after 1970 is, as `2026-12-01`.
 fn date(seconds: i64) -> String {
-    let mut stamp = crate::project::lock::timestamp(moment(seconds));
+    let mut stamp = crate::units::timestamp(moment(seconds));
     stamp.truncate(10);
     stamp
 }
@@ -591,7 +592,7 @@ fn date(seconds: i64) -> String {
 /// for cookies, when the soonest expires; cookies past it are marked expired with how to save
 /// new ones.
 pub(super) fn listed(output: &Output) -> Vec<State> {
-    let var = &auth::env;
+    let var = &crate::machine::env;
     let now = SystemTime::now();
     let mut rows = Vec::new();
     for host in site::hosts(var) {
@@ -628,7 +629,7 @@ pub(super) fn listed(output: &Output) -> Vec<State> {
             user: None,
             valid: None,
             kind: Some(saved.kind()),
-            expires: soonest.map(|soonest| crate::project::lock::timestamp(moment(soonest))),
+            expires: soonest.map(|soonest| crate::units::timestamp(moment(soonest))),
         });
     }
     rows
@@ -645,7 +646,7 @@ pub(super) fn sign_out(context: &Context, logout: &Logout) -> Result<Option<Repo
         Ok(_) => return Ok(None),
         Err(error) => (site::host(&logout.account).ok_or(error)?, false),
     };
-    let var = &auth::env;
+    let var = &crate::machine::env;
     let output = &context.output;
     if !site::hosts(var).contains(&host) {
         if named {

@@ -106,6 +106,8 @@ pub(crate) enum Notice {
         window: Option<Duration>,
         wait: Duration,
     },
+    /// this machine's network is gone, and requests wait up to `longest` for it to come back.
+    NetworkGone { longest: Duration },
 }
 
 pub(crate) type Notify = Arc<dyn Fn(Notice) + Send + Sync>;
@@ -161,6 +163,11 @@ impl Offline {
         )
     }
 }
+
+/// requests running at once to one host, so no server sees fetchloom as a flood.
+pub(crate) const HOST_JOBS: usize = 4;
+/// how long a request may wait for an answer, or a download stay silent, before it is tried again.
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct Options {
     pub(crate) offline: Offline,
@@ -241,6 +248,8 @@ pub(crate) struct Net {
     credentials: LazyLock<Vec<Key>, Box<dyn FnOnce() -> Vec<Key> + Send>>,
     /// the tokens, headers and cookies people saved for websites, looked for as `credentials`.
     sites: site::Sites,
+    /// how each download hashes its bytes, which the run's settings give.
+    hashing: crate::cache::Hashing,
     /// which requests to S3 buckets go signed, and with which keys.
     signing: crate::source::Signing,
     /// which requests to cloud storage buckets carry a google token.
@@ -256,6 +265,8 @@ pub(crate) struct Net {
     jobs: Arc<Semaphore>,
     hosts: Mutex<HashMap<String, Arc<Semaphore>>>,
     paces: pace::Paces,
+    /// what the run heard from any host, which tells a lost network from one host down.
+    outage: failure::Outage,
     rate: Option<Arc<Rate>>,
     split: Split,
     /// how long a request waits for an answer, after its connection opens, and how long an
@@ -273,6 +284,8 @@ pub(crate) struct Net {
     notify: Notify,
     /// what this run's transfers tell of each host's speed, which the run writes as it ends.
     heard: Arc<speeds::Run>,
+    #[cfg(test)]
+    lookups: Option<address::Lookups>,
 }
 
 /// how long an answer took from its request to its headers, every hop of it, without the waits
@@ -348,6 +361,8 @@ struct Wire {
     offline: bool,
     connect: Duration,
     proxies: Arc<address::Proxies>,
+    #[cfg(test)]
+    lookups: Option<address::Lookups>,
 }
 
 /// which client sends a request.
@@ -380,6 +395,8 @@ impl Wire {
             offline,
             connect,
             proxies,
+            #[cfg(test)]
+            lookups: None,
         })
     }
 
@@ -387,11 +404,7 @@ impl Wire {
         let builder = reqwest::Client::builder()
             .user_agent(concat!("fetchloom/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(self.connect)
-            .dns_resolver(Arc::new(address::Resolver::new(
-                self.typed.clone(),
-                self.offline,
-                reach,
-            )))
+            .dns_resolver(Arc::new(self.resolver(reach)))
             // `send` follows redirects itself, so that each hop is checked before it goes out
             .redirect(reqwest::redirect::Policy::none())
             // earthdata's archives sign a person in through a redirect to urs.earthdata.nasa.gov,
@@ -409,6 +422,14 @@ impl Wire {
                 format!("could not start the network client: {}", with_causes(&err)),
             )
         })
+    }
+
+    /// the lookups of a client whose `reach` they keep.
+    fn resolver(&self, reach: address::Reach) -> address::Resolver {
+        let resolver = address::Resolver::new(self.typed.clone(), self.offline, reach);
+        #[cfg(test)]
+        let resolver = resolver.answering(self.lookups.clone());
+        resolver
     }
 
     /// the client of `lane` for a request to `url`: one whose lookups may keep private addresses
@@ -442,10 +463,11 @@ impl Net {
         Net {
             wire: OnceLock::new(),
             offline: options.offline,
-            metadata: api::Memo::new(crate::settings::LEAST_MEMORY / 16),
+            metadata: api::Memo::new(crate::machine::LEAST_MEMORY / 16),
             typed: address::Typed::default(),
             credentials: LazyLock::new(Box::new(move || keys(given))),
             sites: site::Sites::default(),
+            hashing: crate::cache::Hashing::default(),
             signing: crate::source::Signing::default(),
             google: Google::default(),
             azure: Azure::default(),
@@ -454,10 +476,11 @@ impl Net {
             jobs: Arc::new(Semaphore::new(options.jobs.max(1))),
             hosts: Mutex::new(HashMap::new()),
             paces: pace::Paces::default(),
+            outage: failure::Outage::default(),
             rate: None,
-            idle: crate::settings::TIMEOUT,
+            idle: TIMEOUT,
             connect: CONNECT,
-            host_jobs: crate::settings::HOST_JOBS,
+            host_jobs: HOST_JOBS,
             retries: RETRIES,
             first_wait: failure::FIRST_WAIT,
             split: download::starting(options.split),
@@ -465,6 +488,8 @@ impl Net {
             stop,
             notify,
             heard: Arc::default(),
+            #[cfg(test)]
+            lookups: None,
         }
     }
 
@@ -490,7 +515,13 @@ impl Net {
         self.wire
             .get_or_init(|| {
                 let cookies = self.sites.cookies();
-                Wire::new(&self.typed, self.offline.enabled(), self.connect, cookies)
+                let wire = Wire::new(&self.typed, self.offline.enabled(), self.connect, cookies);
+                #[cfg(test)]
+                let wire = wire.map(|wire| Wire {
+                    lookups: self.lookups.clone(),
+                    ..wire
+                });
+                wire
             })
             .as_ref()
             .map_err(Clone::clone)
@@ -507,6 +538,12 @@ impl Net {
     /// each alone: another port or scheme of its host is trusted no more than a host in data.toml.
     pub(crate) fn trust(&self, origins: impl IntoIterator<Item = url::Origin>) {
         self.typed.allow(origins);
+    }
+
+    /// hashes each download as `hashing` says, the run's batches and checksum processors.
+    pub(crate) fn with_hashing(mut self, hashing: crate::cache::Hashing) -> Net {
+        self.hashing = hashing;
+        self
     }
 
     /// signs requests for the S3 buckets `signing` lists, once S3 refused them without a key.
@@ -579,6 +616,16 @@ impl Net {
 
     pub(crate) fn offline(&self) -> Offline {
         self.offline
+    }
+
+    /// answers and bytes this run received from any host: when it has not changed between two
+    /// moments, the network was silent between them.
+    fn heard(&self) -> u64 {
+        self.outage.answers().wrapping_add(
+            self.work
+                .bytes_down
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     /// [`Net::send_on`] for what a source gives, on the shared client.
@@ -798,6 +845,7 @@ impl Net {
             }
             () = self.stop.asked() => return Err(Failure::Final(failure::interrupted(hop))),
         };
+        self.outage.answered();
         if let Some(carrier) = carrier {
             wire.proxies.reached(carrier);
         }
@@ -1165,7 +1213,7 @@ mod tests {
         assert_eq!(
             net.slots(&link("https://zenodo.org/api/records/1"))
                 .available_permits(),
-            crate::settings::HOST_JOBS
+            HOST_JOBS
         );
     }
 
@@ -1311,7 +1359,7 @@ mod tests {
                 Arc::default(),
                 Arc::new(|_| {}),
             );
-            let net = if host_jobs == crate::settings::HOST_JOBS {
+            let net = if host_jobs == HOST_JOBS {
                 net
             } else {
                 net.with_host_jobs(host_jobs)

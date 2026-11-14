@@ -101,7 +101,7 @@ impl Held {
         let owner = Owner {
             os: std::env::consts::OS.to_owned(),
             pid: std::process::id(),
-            started: lock::timestamp(now),
+            started: crate::units::timestamp(now),
             command: command.to_owned(),
         };
         let record = serde_json::to_vec(&owner).map_err(io::Error::other)?;
@@ -199,7 +199,7 @@ fn holder(path: &Path) -> Option<String> {
 
 fn read_owner(path: &Path) -> io::Result<(Vec<u8>, SystemTime)> {
     // a cloned or planted owner could be a link to a device or a fifo, which never ends
-    let file = crate::cache::read_unfollowed(path)?;
+    let file = crate::volume::read_unfollowed(path)?;
     let modified = file.metadata()?.modified()?;
     let mut bytes = Vec::new();
     file.take(OWNER_CAP + 1).read_to_end(&mut bytes)?;
@@ -352,7 +352,7 @@ impl Project {
     /// the state file and how it looks, opened without following a link: a planted link to a
     /// device or a fifo would never end, and reads as no state at all.
     pub(crate) fn open_state(&self) -> io::Result<(fs::File, Look)> {
-        let file = crate::cache::read_unfollowed(&self.root.join(FOLDER).join("state"))?;
+        let file = crate::volume::read_unfollowed(&self.root.join(FOLDER).join("state"))?;
         let found = Look::of(&file.metadata()?);
         Ok((file, found))
     }
@@ -556,7 +556,7 @@ impl Project {
         for _ in 0..TRIES {
             let folder = self.inner()?;
             let path = folder.join("lock");
-            let file = match crate::cache::open_unfollowed(&path, true) {
+            let file = match crate::volume::open_unfollowed(&path, true) {
                 Ok(file) => file,
                 // a command that set out to start this project, and did not, removed the folder
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
@@ -920,27 +920,12 @@ fn write_atomically_with(
     written
 }
 
-/// flushes directory entries on unix, where flushing a file does not publish its name durably.
-/// other platforms keep their own publication behavior.
-#[cfg_attr(
-    not(unix),
-    expect(
-        clippy::unnecessary_wraps,
-        reason = "unix directory flush errors share this platform-independent interface"
-    )
-)]
-pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        #[cfg(test)]
-        tests::syncing_directory(path)?;
-        File::open(path)?.sync_all()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
-    }
+/// flushes the entries of the folder `path`, as [`crate::volume::sync_directory`] does, where
+/// tests watch each flush.
+fn sync_directory(path: &Path) -> io::Result<()> {
+    #[cfg(all(test, unix))]
+    tests::syncing_directory(path)?;
+    crate::volume::sync_directory(path)
 }
 
 /// writes `bytes` into a new file and flushes them to disk.
@@ -1200,7 +1185,7 @@ mod tests {
         let owner: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(owner["os"], std::env::consts::OS);
         assert_eq!(owner["pid"], std::process::id());
-        assert_eq!(owner["started"], lock::timestamp(now));
+        assert_eq!(owner["started"], crate::units::timestamp(now));
         assert_eq!(owner["command"], "remove");
     }
 

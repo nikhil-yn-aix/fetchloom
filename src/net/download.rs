@@ -356,6 +356,7 @@ struct Body {
     md5: bool,
     /// keep the ranges an earlier split download finished past `offset`.
     keep: bool,
+    hashing: crate::cache::Hashing,
 }
 
 trait Chunks: Send {
@@ -446,10 +447,10 @@ impl Reach {
         }
     }
 
-    /// whether the last try reached further than any before.
-    fn further(&self) -> bool {
+    /// how much further than any try before the last one reached.
+    fn further(&self) -> u64 {
         let held = self.held.load(Ordering::Relaxed);
-        self.furthest.fetch_max(held, Ordering::Relaxed) < held
+        held.saturating_sub(self.furthest.fetch_max(held, Ordering::Relaxed))
     }
 }
 
@@ -650,9 +651,7 @@ impl Net {
                     &mut state,
                 )
                 .await;
-            if reach.further() {
-                retry.progressed();
-            }
+            retry.moved(reach.further());
             match answer {
                 Ok(Answer::NotModified) => {
                     let Some(record) = known else {
@@ -708,9 +707,14 @@ impl Net {
                 Err(Failure::Transient {
                     reason,
                     retry_after,
+                    unreachable,
                 }) => {
                     Self::release_for_wait(&mut state.permits);
-                    retry.wait(reason, retry_after, known.is_some()).await?;
+                    if unreachable {
+                        retry.unreachable(reason, known.is_some()).await?;
+                    } else {
+                        retry.wait(reason, retry_after, known.is_some()).await?;
+                    }
                 }
             }
         }
@@ -857,6 +861,7 @@ impl Net {
             validators: validators.clone(),
             md5: fetch.expect.needs_md5(),
             keep: splits && status == StatusCode::PARTIAL_CONTENT && earlier.is_some(),
+            hashing: self.hashing.clone(),
         };
         let Some(writer) = open(partial, body).await? else {
             return Ok(Answer::StartOver);
@@ -1154,11 +1159,16 @@ impl Net {
                         quiet.as_mut().reset(idle);
                         continue;
                     }
-                    break Err(failure::transient(format!(
-                        "{} sent nothing for {} s",
-                        host(url),
-                        self.idle.as_secs()
-                    )));
+                    // a process stopped past its deadline, as a sleeping laptop's is, finds the
+                    // deadline and the server's waiting bytes ready together
+                    match tokio::time::timeout(Duration::ZERO, response.chunk()).await {
+                        Ok(next) => next,
+                        Err(_) => break Err(failure::transient(format!(
+                            "{} sent nothing for {} s",
+                            host(url),
+                            self.idle.as_secs()
+                        ))),
+                    }
                 }
                 () = &mut lap, if watch.is_some() => {
                     let now = Instant::now();
@@ -1610,12 +1620,14 @@ async fn open(partial: &Partial, body: Body) -> Result<Option<PartialWriter>, Fa
         validators,
         md5,
         keep,
+        hashing,
     } = body;
     let partial = partial.clone();
-    let opened =
-        tokio::task::spawn_blocking(move || partial.writer(offset, total, validators, md5, keep))
-            .await
-            .map_err(|err| Failure::Final(local(&io::Error::other(err))))?;
+    let opened = tokio::task::spawn_blocking(move || {
+        partial.writer_with(offset, total, validators, md5, keep, &hashing)
+    })
+    .await
+    .map_err(|err| Failure::Final(local(&io::Error::other(err))))?;
     match opened {
         Ok(writer) => Ok(Some(writer)),
         Err(err) if err.kind() == io::ErrorKind::InvalidData => {

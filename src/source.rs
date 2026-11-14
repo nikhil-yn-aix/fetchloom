@@ -33,7 +33,6 @@ mod zenodo;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt;
-use std::path::PathBuf;
 
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use tracing::Instrument as _;
@@ -60,17 +59,24 @@ pub(crate) const MOST_FILES: usize = 100_000;
 /// which sizes [`most_files`] from the memory a run may use.
 pub(crate) const PER_FILE: u64 = 2 << 10;
 
-/// the most files one dataset may list in this run.
-static MOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MOST_FILES);
+/// the most files one dataset may list in this run. it is the process's own: a share of the
+/// memory the whole process may use, which every listing of the run draws on, set once at start.
+/// unset, as in tests, it is [`MOST_FILES`].
+static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
-/// sets the most files one dataset may list, for every later listing in the run.
+/// sets the most files one dataset may list, for every later listing in the run. set once at
+/// start; a second set is a bug, which debug builds stop at.
 pub(crate) fn set_most_files(most: usize) {
-    MOST.store(most.max(1), std::sync::atomic::Ordering::Relaxed);
+    let first = MOST.set(most.max(1)).is_ok();
+    debug_assert!(
+        first,
+        "the most files a dataset may list is set once, at start"
+    );
 }
 
 /// the most files one dataset may list in this run, so memory stays bounded.
 pub(crate) fn most_files() -> usize {
-    MOST.load(std::sync::atomic::Ordering::Relaxed)
+    MOST.get().copied().unwrap_or(MOST_FILES)
 }
 
 /// the error for `subject`, a dataset that lists more than [`most_files`] files, with `instead`
@@ -167,16 +173,13 @@ pub(crate) fn too_many_of(subject: impl fmt::Display, most: usize, instead: &str
     ))
 }
 
-/// reads the environment, so tests can give each run its own.
-pub(crate) type Var<'a> = &'a dyn Fn(&str) -> Option<OsString>;
-
 /// the environment a source reads to tell whether its requests go signed in. unit tests read an
 /// empty one, so a key saved on the machine running them changes nothing.
 fn env(name: &str) -> Option<OsString> {
     if cfg!(test) {
         None
     } else {
-        crate::auth::env(name)
+        crate::machine::env(name)
     }
 }
 
@@ -276,7 +279,7 @@ fn signing_in(url: &Url) -> Option<String> {
         None => url.host_str()?.to_owned(),
     };
     let host = crate::auth::dataverse_host(&host)?;
-    let command = crate::auth::Account::Dataverse(host.clone()).command();
+    let command = crate::account::Account::Dataverse(host.clone()).command();
     Some(format!(
         "leave key out of the link: sign in once with `{command}`, and fetchloom sends your key to {host} itself"
     ))
@@ -756,42 +759,6 @@ impl Remote {
     }
 }
 
-/// standard base64 with padding, which basic authentication sends.
-pub(crate) fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let [a, b, c] = [0, 1, 2].map(|at| chunk.get(at).copied().unwrap_or(0));
-        let sextets = [
-            a >> 2,
-            ((a & 0b11) << 4) | (b >> 4),
-            ((b & 0b1111) << 2) | (c >> 6),
-            c & 0b11_1111,
-        ];
-        for (at, sextet) in sextets.into_iter().enumerate() {
-            text.push(if at <= chunk.len() {
-                char::from(ALPHABET[usize::from(sextet)])
-            } else {
-                '='
-            });
-        }
-    }
-    text
-}
-
-pub(crate) fn home(var: Var<'_>) -> Option<PathBuf> {
-    let set = |name: &str| {
-        var(name)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
-    if cfg!(windows) {
-        set("USERPROFILE").or_else(|| set("HOME"))
-    } else {
-        set("HOME")
-    }
-}
-
 /// a link pasted from a browser, matched to the source that serves it by its host.
 fn link(text: &str) -> Result<Parsed, Error> {
     let url = Url::parse(text).map_err(|err| {
@@ -1173,7 +1140,7 @@ pub(crate) fn refused(host: &str, reference: &str) -> Error {
         Kind::AuthRequired,
         format!("{host} refused access to {reference}"),
     );
-    match crate::auth::Account::from_host(host) {
+    match crate::account::Account::from_host(host) {
         Some(account) => error
             .help(format!(
                 "if the dataset is private or restricted, sign in with `{}`, then run the same command again",
@@ -1220,7 +1187,7 @@ mod tests {
 
     #[test]
     fn a_refusal_names_the_account_that_lifts_it() {
-        use crate::auth::Account;
+        use crate::account::Account;
         for (host, account, command) in [
             ("zenodo.org", Account::Zenodo, "fetchloom auth login zenodo"),
             (

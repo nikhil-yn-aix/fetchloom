@@ -1,5 +1,7 @@
 //! the volume under a folder fetchloom writes to, such as the cache or a data folder. FAT32 and
 //! exFAT cannot hardlink, and on windows refuse to remove a read-only file, as every object is.
+//! every layer opens, renames and flushes files here: never through a link, never over a file
+//! already named, and flushed so a power cut keeps what was published.
 
 use std::collections::HashSet;
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
@@ -37,7 +39,7 @@ impl Volume {
             scratch,
             hard_link: |original, link| fs::hard_link(original, link),
             rename: |from, to| fs::rename(from, to),
-            rename_new: |from, to| crate::place::rename_new(from, to),
+            rename_new: |from, to| rename_new(from, to),
             remove_file: |path| fs::remove_file(path),
             links: OnceLock::new(),
             pretended: None,
@@ -390,6 +392,200 @@ pub(crate) fn is_plain(metadata: &Metadata) -> bool {
     metadata.file_type().is_file()
 }
 
+/// opens `path` to read and write without following a link at its end, and refuses anything
+/// that is not a plain file. `create` makes a missing file.
+pub(crate) fn open_unfollowed(path: &Path, create: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false);
+    open_plain(path, &mut options)
+}
+
+/// shares the no-follow checks so reading an object never needs write access to its bytes.
+pub(crate) fn read_unfollowed(path: &Path) -> io::Result<File> {
+    open_plain(path, OpenOptions::new().read(true))
+}
+
+/// opens an object to hash it and then date it again: to read, and on windows also to set its
+/// times, which a read-only file allows. unix lets the owner set times through any handle.
+pub(crate) fn open_to_redate(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        open_plain(
+            path,
+            OpenOptions::new().access_mode(GENERIC_READ | FILE_WRITE_ATTRIBUTES),
+        )
+    }
+    #[cfg(not(windows))]
+    read_unfollowed(path)
+}
+
+fn open_plain(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        // a fifo must not block opening before its handle can be refused
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // a link opens as itself rather than as what it points at, and is refused below
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let refused = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} is a link or a special file, which fetchloom never reads or writes",
+                path.display()
+            ),
+        )
+    };
+    let opened = options.open(path);
+    // what unix answers when the name is a link
+    #[cfg(unix)]
+    let opened = opened.map_err(|err| {
+        if err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+            refused()
+        } else {
+            err
+        }
+    });
+    let file = opened?;
+    if is_plain(&file.metadata()?) {
+        Ok(file)
+    } else {
+        Err(refused())
+    }
+}
+
+/// flushes directory entries on unix, where flushing a file does not publish its name durably.
+/// other platforms keep their own publication behavior.
+#[cfg_attr(
+    not(unix),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "unix directory flush errors share this platform-independent interface"
+    )
+)]
+pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(path)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// the most files a run flushes one by one rather than with one flush of their filesystem, which
+/// also waits for everything other programs wrote there. on a busy disk that flush took 0.4 to
+/// 15 s, where 64 small files flushed one by one took 0.2 s. on an idle disk 64 small files cost
+/// 3 to 9 ms more one by one, and one large file the same either way.
+pub(crate) const MOST_FLUSHED_ALONE: usize = 64;
+
+/// whether a linux kernel of `release`, as `uname -r` gives it, reports write-back errors to
+/// syncfs, which it does from 5.8.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn syncfs_reports_errors(release: &str) -> bool {
+    let mut numbers = release.split(['.', '-']).map(str::parse::<u32>);
+    match (numbers.next(), numbers.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= (5, 8),
+        _ => false,
+    }
+}
+
+/// renames `from` to `to`, refusing a taken name with `AlreadyExists`. a disk that can neither
+/// link nor rename that way fails with its refusal of the link.
+#[cfg(unix)]
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    rename_new_at(rustix::fs::CWD, from, rustix::fs::CWD, to, false)
+}
+
+/// renames `from` in `from_parent` to `to` in `to_parent` without replacing anything: by the
+/// rename linux and macos have that refuses a taken name, else, or with `fallback`, by a link to
+/// the new name and the old name's removal.
+#[cfg(unix)]
+pub(crate) fn rename_new_at<P: rustix::path::Arg + Copy, Q: rustix::path::Arg + Copy>(
+    from_parent: std::os::fd::BorrowedFd<'_>,
+    from: P,
+    to_parent: std::os::fd::BorrowedFd<'_>,
+    to: Q,
+    fallback: bool,
+) -> io::Result<()> {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = fallback;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if !fallback {
+        match rustix::fs::renameat_with(
+            from_parent,
+            from,
+            to_parent,
+            to,
+            rustix::fs::RenameFlags::NOREPLACE,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(error) if !lacks_rename_new(error) => return Err(error.into()),
+            Err(_) => {}
+        }
+    }
+    rustix::fs::linkat(
+        from_parent,
+        from,
+        to_parent,
+        to,
+        rustix::fs::AtFlags::empty(),
+    )?;
+    rustix::fs::unlinkat(from_parent, from, rustix::fs::AtFlags::empty()).map_err(Into::into)
+}
+
+/// whether `error`, from a rename asked never to replace, says the system or the filesystem has
+/// no such rename.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn lacks_rename_new(error: rustix::io::Errno) -> bool {
+    use rustix::io::Errno;
+    matches!(
+        error,
+        Errno::NOSYS | Errno::NOTSUP | Errno::INVAL | Errno::NOTDIR
+    )
+}
+
+/// renames `from` to `to`, refusing a taken name with `AlreadyExists`: by a second link and the
+/// old name's removal, since std's rename replaces, or on fat and exfat, which make no links, by
+/// tempfile's rename, which clears attributes, so a read-only file is made read-only again.
+#[cfg(windows)]
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::hard_link(from, to) {
+        Ok(()) => fs::remove_file(from).inspect_err(|_| {
+            let _ = fs::remove_file(to);
+        }),
+        Err(error) if refuses_links(&error) => {
+            let read_only = fs::symlink_metadata(from)?.permissions().readonly();
+            let mut named = tempfile::TempPath::try_from_path(from)?;
+            // the file is someone's, so a failed rename must not delete it
+            named.disable_cleanup(true);
+            let renamed = named.persist_noclobber(to).map_err(|error| error.error);
+            if read_only {
+                let now = if renamed.is_ok() { to } else { from };
+                let _ = set_read_only(now, true);
+            }
+            renamed
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// `permissions` that let the file's owner write it.
 fn writable(mut permissions: Permissions) -> Permissions {
     #[cfg(unix)]
@@ -427,7 +623,7 @@ impl Volume {
                 }
                 fs::rename(from, to)
             },
-            rename_new: |from, to| crate::place::rename_new(from, to),
+            rename_new: |from, to| rename_new(from, to),
             remove_file: |path| {
                 if fs::symlink_metadata(path)?.permissions().readonly() {
                     return Err(io::ErrorKind::PermissionDenied.into());
@@ -450,7 +646,7 @@ impl Volume {
             },
             rename_new: |from, to| {
                 publish_first(from, to)?;
-                crate::place::rename_new(from, to)
+                rename_new(from, to)
             },
             ..self
         }
@@ -621,5 +817,19 @@ mod tests {
         if !removed {
             assert!(fs::metadata(&object).unwrap().permissions().readonly());
         }
+    }
+
+    #[test]
+    fn only_kernels_that_report_write_back_errors_flush_a_batch_at_once() {
+        assert!(syncfs_reports_errors("6.6.87.2-microsoft-standard-WSL2"));
+        assert!(syncfs_reports_errors("5.8.0"));
+        assert!(syncfs_reports_errors("5.15.0-122-generic"));
+        assert!(syncfs_reports_errors("5.14.0-503.el9.aarch64"));
+        assert!(!syncfs_reports_errors("5.7.19"));
+        assert!(!syncfs_reports_errors("4.18.0-553.el8_10.x86_64"));
+        assert!(!syncfs_reports_errors("4.18.0-553.el8_10.aarch64"));
+        assert!(!syncfs_reports_errors("3.10.0-1160.el7.x86_64"));
+        assert!(!syncfs_reports_errors(""));
+        assert!(!syncfs_reports_errors("unknown"));
     }
 }

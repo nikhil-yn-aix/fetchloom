@@ -10,12 +10,12 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use super::{LARGEST_TREE, MARKER, MARKER_LINE, Wanted, below};
-use crate::cache::{Cache, Copied, Stored, read_unfollowed};
+use crate::cache::{Cache, Copied, Stored};
 use crate::digest::{Block, Hasher, Sha256};
 use crate::place::Placer;
 use crate::stop::Stop;
 use crate::threads::Threads;
-use crate::volume::is_plain;
+use crate::volume::{is_plain, read_unfollowed};
 
 /// copies from or to one folder mirror running at once, so a nas is not flooded.
 const COPIES: usize = 8;
@@ -89,7 +89,7 @@ pub(crate) fn copy_all(
     stop: &Stop,
 ) -> io::Result<Vec<Gave>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let batch = if wanted.len() > crate::cache::MOST_FLUSHED_ALONE {
+    let batch = if wanted.len() > crate::volume::MOST_FLUSHED_ALONE {
         cache.batch()?
     } else {
         None
@@ -566,7 +566,7 @@ impl Target {
         if let Some(folder) = tests::failing(tests::Failing::MarkerFlush, &self.root) {
             return flush(&folder);
         }
-        crate::project::sync_directory(&self.root)
+        crate::volume::sync_directory(&self.root)
     }
 
     /// makes `tmp/`, the folders below it when `items` are many, and the folders `items` go in,
@@ -644,7 +644,7 @@ impl Target {
         named: &(dyn Fn(u64) + Sync),
     ) -> Result<Vec<Put>, Failed> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let batch = if items.len() > crate::cache::MOST_FLUSHED_ALONE {
+        let batch = if items.len() > crate::volume::MOST_FLUSHED_ALONE {
             crate::cache::batch_in(&self.root.join(TMP)).map_err(Failed::Flush)?
         } else {
             None
@@ -790,7 +790,7 @@ impl Target {
         }
         folders.insert(self.root.clone());
         for folder in folders {
-            crate::project::sync_directory(&folder)?;
+            crate::volume::sync_directory(&folder)?;
         }
         Ok(())
     }
@@ -1551,7 +1551,7 @@ pub(crate) mod tests {
 
     /// more files than the batch rule flushes one by one, each different.
     fn many() -> Vec<Vec<u8>> {
-        (0..=crate::cache::MOST_FLUSHED_ALONE)
+        (0..=crate::volume::MOST_FLUSHED_ALONE)
             .map(|n| format!("file {n}").into_bytes())
             .collect()
     }

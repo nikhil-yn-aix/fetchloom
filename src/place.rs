@@ -21,13 +21,12 @@ use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::cache::read_unfollowed;
 use crate::space::Filesystem;
 use crate::stop::Stop;
 use crate::threads::Threads;
 #[cfg(windows)]
 use crate::volume::Volume;
-use crate::volume::{crosses_volumes, is_plain, refuses_links};
+use crate::volume::{crosses_volumes, is_plain, read_unfollowed, refuses_links};
 
 /// the most threads that place files or look up objects at once, since each call waits on the
 /// disk and, on windows, the antivirus scanner: placing 10,000 files on windows took 7.5 s on
@@ -342,7 +341,7 @@ impl Placer {
         // on linux a few copies flush one by one, since one flush of the filesystem also waits
         // for everything other programs wrote there
         let batch = this.durable
-            && (cfg!(not(target_os = "linux")) || count > crate::cache::MOST_FLUSHED_ALONE)
+            && (cfg!(not(target_os = "linux")) || count > crate::volume::MOST_FLUSHED_ALONE)
             && this.batches_copies();
         // keeping a whole Metadata for each of 100,000 files cost tens of megabytes
         let put = |index: &usize| {
@@ -467,7 +466,7 @@ impl Placer {
         self.batch
             .get_or_init(|| {
                 let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-                crate::cache::syncfs_reports_errors(&release)
+                crate::volume::syncfs_reports_errors(&release)
                     .then(|| {
                         self.location(&self.root.join(".batch"), false)
                             .and_then(|location| location.flush_handle())
@@ -847,12 +846,6 @@ pub(crate) fn has_other_names(path: &Path) -> bool {
             .and_then(|handle| winapi_util::file::information(&handle))
             .is_ok_and(|information| information.number_of_links() > 1)
     }
-}
-
-/// renames `from` to `to`, refusing a taken name with `AlreadyExists`. a disk that can neither
-/// link nor rename that way fails with its refusal of the link.
-pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-    parents::rename_new_path(from, to)
 }
 
 /// runs `job` on every item, on a few threads when there are many, and returns the results in

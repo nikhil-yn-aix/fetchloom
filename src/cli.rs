@@ -82,6 +82,8 @@ struct Context {
     lists: std::sync::Mutex<Vec<(std::path::PathBuf, String)>>,
     /// what this machine remembers of each host's speed, and what this run's transfers add.
     speeds: net::speeds::Speeds,
+    /// how the run's downloads hash, read from its settings once, shared by every download.
+    hashing: crate::cache::Hashing,
 }
 
 /// a refusal that signing in may lift.
@@ -119,7 +121,22 @@ impl Context {
             building: None,
             lists: std::sync::Mutex::default(),
             speeds: net::speeds::Speeds::default(),
+            hashing: crate::cache::Hashing::default(),
         }
+    }
+
+    /// runs on `settings` from here on: their thread cap, how downloads hash, and what work deep
+    /// inside a run reads.
+    fn take_settings(&mut self, settings: Settings) {
+        if let Some(threads) = settings.threads {
+            self.threads = self.threads.at_most(threads.value);
+        }
+        share(&settings);
+        self.hashing = crate::cache::Hashing::new(
+            settings.hash_batches(),
+            self.threads.limit(settings.hash_workers()),
+        );
+        self.settings = settings;
     }
 
     fn wrote_lists(&self, root: &std::path::Path, written: Vec<String>) {
@@ -141,11 +158,11 @@ impl Context {
         let cautioned = Arc::clone(&self.cautioned);
         self.net_with(Vec::new())
             .finding_credentials(move || {
-                credentials.extend(crate::auth::credentials(&crate::auth::env));
+                credentials.extend(crate::auth::credentials(&crate::machine::env));
                 caution(&output, &cautioned, &credentials);
                 credentials
             })
-            .finding_sites(|| crate::auth::site::sites(&crate::auth::env))
+            .finding_sites(|| crate::auth::site::sites(&crate::machine::env))
     }
 
     /// the `allowed_origins` setting, with where a person changes it.
@@ -186,6 +203,13 @@ impl Context {
                 window,
                 wait,
             } => output.step("Waiting", &rate_wait(&host, quota, window, wait)),
+            Notice::NetworkGone { longest } => output.step(
+                "Waiting",
+                &format!(
+                    "up to {} for this machine's network to come back",
+                    units::at_least(longest)
+                ),
+            ),
         });
         let options = net::Options {
             offline: self.offline,
@@ -195,18 +219,18 @@ impl Context {
         };
         let signing = crate::source::Signing::new(
             self.settings.s3_buckets.value.clone(),
-            Arc::new(crate::auth::env),
+            Arc::new(crate::machine::env),
         );
         let google = net::Google::new(
             self.settings.gcs_buckets.value.clone(),
-            Arc::new(crate::auth::env),
+            Arc::new(crate::machine::env),
         )
         .with_drive(self.settings.drive_folders.value.clone());
         #[cfg(debug_assertions)]
         let google = google.with_token_endpoint(net::test_token_endpoint());
         let azure = net::Azure::new(
             self.settings.azure_containers.value.clone(),
-            Arc::new(crate::auth::env),
+            Arc::new(crate::machine::env),
         );
         #[cfg(debug_assertions)]
         let azure = azure.with_identity_endpoint(net::test_identity_endpoint());
@@ -218,6 +242,7 @@ impl Context {
             .with_signing(signing)
             .with_google(google)
             .with_azure(azure)
+            .with_hashing(self.hashing.clone())
             .with_retries(self.settings.retries.value)
             .with_host_jobs(self.settings.host_jobs.value)
             .with_timeout(self.settings.timeout.value);
@@ -243,7 +268,7 @@ fn caution(
     if cautioned.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    if let Some(path) = crate::auth::netrc::path(&crate::auth::env)
+    if let Some(path) = crate::auth::netrc::path(&crate::machine::env)
         .filter(|path| crate::auth::netrc::too_open(path))
     {
         output.warn_with(
@@ -346,7 +371,7 @@ fn offline(value: Option<&std::ffi::OsStr>) -> Result<bool, Error> {
 fn read_switches(
     context: &mut Context,
     flag: bool,
-    var: crate::settings::Var<'_>,
+    var: crate::machine::Var<'_>,
 ) -> Result<(), Error> {
     let environment = offline(var("FETCHLOOM_OFFLINE").as_deref())?;
     context.offline = net::Offline::from_settings(flag, environment);
@@ -355,7 +380,7 @@ fn read_switches(
 }
 
 /// the settings file, or one left unread when `flag`, `--no-config`, or `FETCHLOOM_NO_CONFIG` asks.
-fn settings_file(flag: bool, var: crate::settings::Var<'_>) -> Result<File, Error> {
+fn settings_file(flag: bool, var: crate::machine::Var<'_>) -> Result<File, Error> {
     match no_config(flag, var("FETCHLOOM_NO_CONFIG").as_deref())? {
         Some(by) => Ok(File::bypassed(var, by)),
         None => File::read(var),
@@ -364,7 +389,7 @@ fn settings_file(flag: bool, var: crate::settings::Var<'_>) -> Result<File, Erro
 
 /// `error`, when it is about the settings file, which every message about it names, with how to
 /// run without the file, since a bad one stops every named command, `settings` included.
-fn bypassable(mut error: Error, var: crate::settings::Var<'_>) -> Error {
+fn bypassable(mut error: Error, var: crate::machine::Var<'_>) -> Error {
     let named = File::bypassed(var, "")
         .path
         .is_some_and(|path| error.message.contains(&path.display().to_string()));
@@ -395,7 +420,7 @@ fn no_config(flag: bool, value: Option<&std::ffi::OsStr>) -> Result<Option<&'sta
 /// the variable `name`'s `value` as true or false, read as every on/off variable is: unset or
 /// empty is false, and anything but true, false, 1 or 0 is a usage error whose help is `help`.
 fn switch(name: &str, value: Option<&std::ffi::OsStr>, help: &str) -> Result<bool, Error> {
-    crate::settings::switched(name, value)
+    crate::machine::switched(name, value)
         .map(|on| on.unwrap_or(false))
         .map_err(|error| error.help(help))
 }
@@ -403,7 +428,7 @@ fn switch(name: &str, value: Option<&std::ffi::OsStr>, help: &str) -> Result<boo
 /// when large downloads split, by `FETCHLOOM_SPLIT`. unset waits until one stream proves slow:
 /// splitting at once lost in the lab on lan and home, and won only on far, where a stream is slow.
 fn splits(value: Option<&std::ffi::OsStr>) -> Result<net::Splitting, Error> {
-    let split = crate::settings::switched("FETCHLOOM_SPLIT", value).map_err(|error| {
+    let split = crate::machine::switched("FETCHLOOM_SPLIT", value).map_err(|error| {
         error.help("set FETCHLOOM_SPLIT to true to split large downloads from the start or false to never split them, or unset it to split one once it proves slow")
     })?;
     Ok(match split {
@@ -587,12 +612,9 @@ fn unusable(folder: &std::path::Path, err: &std::io::Error) -> Error {
 }
 
 /// hands the settings that work deep inside a run reads to it, once a run has read them.
-fn share(settings: &Settings, threads: Threads) {
-    crate::cache::set_hash_batches(settings.hash_batches());
-    crate::cache::set_hash_workers(threads.limit(settings.hash_workers()));
+fn share(settings: &Settings) {
     crate::source::set_most_files(settings.most_files.value);
     crate::project::lock::set_room(settings.machine.container_room());
-    crate::archive::set_limits(settings.archive_limits());
     sync::disk::set_level(settings.resources.value);
 }
 
@@ -609,7 +631,7 @@ pub(crate) fn run() -> ExitCode {
     let style = Style::detect(global.color);
     let logs = logs::start(level, style.color, &var);
     let output = Output::new(style, level, global.json, logs.on_stderr())
-        .without_hints(crate::settings::is_on(&var, "FETCHLOOM_NO_HINTS"))
+        .without_hints(crate::machine::is_on(&var, "FETCHLOOM_NO_HINTS"))
         .with_progress(global.progress)
         .fitted(crate::output::story_columns());
     let mut context = Context::new(output);
@@ -681,13 +703,7 @@ pub(crate) fn run() -> ExitCode {
     };
     let _ = SETTINGS_FILE.set(file.clone());
     match Settings::read(&var, file, Machine::read()) {
-        Ok(settings) => {
-            if let Some(threads) = settings.threads {
-                context.threads = context.threads.at_most(threads.value);
-            }
-            share(&settings, context.threads);
-            context.settings = settings;
-        }
+        Ok(settings) => context.take_settings(settings),
         Err(error) => return finish::<()>(&context, name, Err(bypassable(error, &var)), started),
     }
     match fetch::mirrors::read(&global.mirror, &context.settings) {
@@ -1268,7 +1284,7 @@ fn finish<T: Serialize>(
     });
     let outcome = outcome
         .map_err(|error| stop_named(error, context.output.stopped_by()))
-        .map_err(|error| with_key_here(error, &crate::auth::env));
+        .map_err(|error| with_key_here(error, &crate::machine::env));
     if outcome.is_ok() {
         project::remind_lists(context);
     }
@@ -1324,7 +1340,7 @@ fn stop_named(mut error: Error, by: Option<Interrupt>) -> Error {
 
 /// `error`, a refusal signing in could lift, when `var` gives a key for its account already: since
 /// signing in is no remedy, [`with_key`] says to check that key. any other error stays as it is.
-fn with_key_here(error: Error, var: crate::source::Var<'_>) -> Error {
+fn with_key_here(error: Error, var: crate::machine::Var<'_>) -> Error {
     let Some(need) = error.need.as_deref() else {
         return error;
     };
@@ -1787,7 +1803,7 @@ mod tests {
     /// accept; with no key, it stays as it was.
     #[test]
     fn a_refusal_with_a_key_here_says_to_check_the_key() {
-        use crate::auth::Account;
+        use crate::account::Account;
         let key = |name: &str| (name == "ZENODO_TOKEN").then(|| "z".into());
         let none = |_: &str| None;
         let refused = || Error::new(Kind::AuthRequired, "zenodo:1 is restricted").help("sign in");
