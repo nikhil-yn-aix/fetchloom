@@ -1,11 +1,10 @@
-"""check a built site: every docs address fetchloom prints is a page's own and reaches its heading, every
-heading keeps the id github gives it, no link names a markdown file, and no page loads anything
-from another host."""
+"""check a built site: every docs address fetchloom prints reaches a page and its heading with no
+redirect, every heading keeps the id github gives it, no link names a markdown file, and no page
+loads anything from another host."""
 
 import argparse
 import html.parser
 from pathlib import Path
-import posixpath
 import re
 import sys
 from urllib.parse import urlsplit
@@ -71,9 +70,10 @@ def printed(root):
         except UnicodeDecodeError:
             continue
         found.update(match.rstrip(".,;:") for match in PRINTED.findall(text))
-        if f'const SITE: &str = "{SITE_URL}";' in text:
-            for tail in re.findall(r'\{SITE\}(/[^"\s\\]*)', text):
-                found.update(SITE_URL + tail.replace("{name}", name) for name in commands)
+        site = re.search(r'const SITE: &str = "(' + re.escape(SITE_URL) + r'[^"]*)";', text)
+        if site:
+            for tail in re.findall(r'\{SITE\}([^"\s\\]*)', text):
+                found.update(site[1] + tail.replace("{name}", name) for name in commands)
     return found
 
 
@@ -88,22 +88,17 @@ def page_file(site, path):
     return candidate if candidate.is_file() else None
 
 
-def unreached(site, url, final=False):
-    """what is wrong with a docs address, or none when it reaches a page, through a moved page's
-    address unless ``final`` asks for the page's own, with its #fragment on that page."""
+def unreached(site, url):
+    """what is wrong with a docs address, or none when it reaches a page and its #fragment there
+    with no redirect."""
     path, _, fragment = url[len(SITE_URL):].partition("#")
     address = SITE_URL + path
     file = page_file(site, path.lstrip("/"))
-    if file:
-        moved = re.search(r'<meta http-equiv="refresh" content="0; url=([^"]+)">', file.read_text(encoding="utf-8"))
-        if moved:
-            here = file.parent.relative_to(site).as_posix()
-            target = posixpath.normpath(posixpath.join(here, moved[1]))
-            if final:
-                return f"{address} is an old address of {SITE_URL}/{'' if target == '.' else target + '/'}"
-            file = page_file(site, "" if target == "." else target)
     if not file:
         return f"{address} reaches no page"
+    # github pages answers a folder's address without its closing slash, the root's too, with a 301
+    if not path.endswith("/") and (site / path.lstrip("/")).is_dir():
+        return f"{address} redirects to {address}/"
     if fragment and fragment not in parsed(file).ids:
         return f"{address} has no #{fragment} on {file.relative_to(site).as_posix()}"
     return None
@@ -160,13 +155,13 @@ def main():
     parser.add_argument("site", type=Path, nargs="?", default=ROOT / "site")
     site = parser.parse_args().site.resolve()
     addresses = sorted(printed(ROOT))
-    problems = [problem for problem in (unreached(site, url, final=True) for url in addresses) if problem]
+    problems = [problem for problem in (unreached(site, url) for url in addresses) if problem]
     problems += markdown_links(site) + github_ids(ROOT, site) + external(site)
     for problem in problems:
         print(problem)
     if problems:
         sys.exit(f"{len(problems)} problems in {site}")
-    print(f"{len(addresses)} addresses fetchloom prints reach their pages and headings; "
+    print(f"{len(addresses)} addresses fetchloom prints reach their pages and headings with no redirect; "
           f"{len(pages(site))} html files link no markdown and load nothing from another host")
 
 

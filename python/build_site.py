@@ -1,19 +1,23 @@
 """build the documentation site and its agent exports without deployment credentials."""
 
 import base64
+import collections
 from datetime import datetime
 import hashlib
 import html
+import io
 import json
+import math
 from pathlib import Path
-import posixpath
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
 import tomllib
 import urllib.request
+from urllib.parse import urlsplit
 
 import transcript
 
@@ -26,29 +30,28 @@ BLOB = "https://github.com/nikhil-yn-aix/fetchloom/blob/main/"
 # loads it from unpkg on any page with a diagram unless the page brings it first
 MERMAID = ("https://registry.npmjs.org/@mermaid-js/tiny/-/tiny-12.3.0.tgz",
            "sha512-90BO2kQvmQWj9YjBX2IsLHCw61rN69dPTn5wFfDu+b9aT7qtzfzTA3wpKWeaRAKK85refSo9How5EOeY39DWfA==")
-# the pin of src/output.rs: a line each for its head, its shaft and its point, as a terminal draws
-# them, each beside its ascii
-PIN = re.compile(r"const PIN: \[\(&str, &str\); \d+\] = \[(.*?)\];", re.S)
+# the pin's head src/output.rs prints before the welcome's name, as a pin pushed into a sheet shows
+# from above, and its ascii, which is none; the site's pins are the same pin from the side
+PIN = re.compile(r'const PIN: \(&str, &str\) = \("([^"]*)", "([^"]*)"\);')
+HEAD = "\u2022"
+# the pin from the side, leaning 45 degrees with its head up and to the right, on a grid of 16: its
+# head's middle and radius, its point, its needle's width across, how far before the point the needle
+# narrows, and whether the head shows the glint a glass head catches. the needle runs along
+# x + y = 16, through the middle of each pixel it crosses at 16 and 32 pixels, and the head covers
+# whole pixels at both. as a typeface has optical sizes, each size has its own drawing: one for 16
+# pixels and the header, one for 32, and a finer one that glints, from the label up
+Pin = collections.namedtuple("Pin", "head radius point across narrows glints")
+SIXTEEN = Pin((12, 4), 3, (1.5, 14.5), 1.25 / math.sqrt(2), 4.5, False)
+THIRTY_TWO = Pin((12, 4), 3, (1.25, 14.75), .75 / math.sqrt(2), 5.5, False)
+LARGE = Pin((12, 4), 2.6, (1.1, 14.9), .4, 6.5, True)
+# what the welcome says fetchloom is for, under its name, which a link's card shows under it too
+PURPOSE = re.compile(r'const PURPOSE: &str = "([^"]+)";')
 # a real run the home page shows: each command's transcript, the data.lock the add wrote, and the
 # hub's answers, which tests/cli/docs.rs replays to hold the transcripts to what fetchloom prints
 RECORDED = "docs-site/home"
 # where the home page's label goes: the figure naming the file of data.lock it shows
 LABEL = re.compile(r'<figure class="fl-label" data-file="([^"]+)">')
 STYLESHEET = "docs-site/theme/assets/stylesheets/fetchloom.css"
-MOVED = """<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>fetchloom</title>
-<link rel="canonical" href="{canonical}">
-<script>location.replace({target_js} + location.hash)</script>
-<meta http-equiv="refresh" content="0; url={target}">
-</head>
-<body>
-<p>this page is now at <a href="{target}">{canonical}</a></p>
-</body>
-</html>
-"""
 
 
 def page_url(page):
@@ -93,35 +96,6 @@ def export_agents(root, site):
     print(f"llms-full.txt has {len(pages)} pages")
 
 
-def redirects(root):
-    """the (address, page) rows of docs-site/redirects.txt: each address the site once served and
-    the docs page that answers it now."""
-    rows = []
-    for line in (root / "docs-site/redirects.txt").read_text(encoding="utf-8").splitlines():
-        if line.strip() and not line.startswith("#"):
-            address, page = line.split()
-            rows.append((address, page))
-    return rows
-
-
-def write_redirects(site, rows):
-    """a page at each old address that sends the visitor on to its page's address, with the
-    #fragment they came with."""
-    for address, page in rows:
-        url = page_url(page)
-        if not (site / url / "index.html").is_file():
-            raise ValueError(f"{address} redirects to {page}, which the site does not have")
-        moved = site / address
-        if moved.exists():
-            raise ValueError(f"{address} is a page of the site, so nothing can redirect from it")
-        relative = posixpath.relpath(url or ".", posixpath.dirname(address) or ".")
-        target = "./" if relative == "." else relative + "/"
-        moved.parent.mkdir(parents=True, exist_ok=True)
-        moved.write_text(MOVED.format(canonical=html.escape(SITE_URL + url), target=html.escape(target),
-                                      target_js=json.dumps(target)), encoding="utf-8")
-    print(f"{len(rows)} old addresses redirect")
-
-
 def matches(data, integrity):
     """whether ``data`` has the subresource ``integrity``, such as npm publishes for a package."""
     algorithm, _, digest = integrity.partition("-")
@@ -149,67 +123,237 @@ def add_mermaid(site, cache):
 
 
 def pin(root):
-    """the lines of the pin fetchloom draws as its mark, from src/output.rs: its head, its shaft and
-    its point. ValueError when it has none, or a line the site has no shape for."""
+    """the pin's head src/output.rs prints, which the site's pins draw from the side. ValueError when
+    it prints none, or a head other than the round one the site draws."""
     found = PIN.search((root / "src/output.rs").read_text(encoding="utf-8"))
-    lines = re.findall(r'\("([^"]+)", "[^"]*"\)', found[1]) if found else []
-    if not lines or lines[0] != "\u25cf" or any(line not in ("\u25cf", "\u2502", "\u2575") for line in lines):
+    if not found:
         raise ValueError("src/output.rs has no PIN")
-    return lines
+    if found[1] != HEAD:
+        raise ValueError(f"src/output.rs prints the pin's head as {found[1]!r}, not the {HEAD!r} the site draws")
+    return found[1]
 
 
 def number(value):
     """``value`` as an svg writes it, with no more digits than it needs."""
-    return f"{value:.2f}".rstrip("0").rstrip(".")
+    text = f"{value:.3f}".rstrip("0").rstrip(".")
+    return "0" if text == "-0" else text
 
 
-def drawn(lines, head, shaft, square=False, inside=""):
-    """an svg of the pin a terminal draws as ``lines``, a cell 10 units wide and 20 tall: a head
-    ``head`` units across, on a shaft ``shaft`` wide that ends in a point. ``square`` centers it in
-    a square, as a favicon."""
-    radius, half = number(head / 2), shaft / 2
-    left, width = number(5 - half), number(shaft)
-    parts = []
-    for row, line in enumerate(lines):
-        top, middle = 20 * row, 20 * row + 10
-        if line == "\u25cf":
-            # drawn clockwise, as the shaft is, so where they cross is filled rather than cut out
-            parts.append(f"M{number(5 - head / 2)} {middle}a{radius} {radius} 0 1 1 {number(head)} 0"
-                         f"a{radius} {radius} 0 1 1 {number(-head)} 0z")
-            parts.append(f"M{left} {middle}h{width}v10h-{width}z")
-        elif line == "\u2502":
-            parts.append(f"M{left} {top}h{width}v20h-{width}z")
-        else:
-            parts.append(f"M{left} {top}h{width}L5 {middle}z")
-    top = 10 - head / 2
-    height = 20 * len(lines) - 10 - top
-    across = height if square else max(head, 10)
-    box = " ".join(number(value) for value in (5 - across / 2, top, across, height))
-    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{box}">{inside}'
-            f'<path d="{"".join(parts)}"/></svg>')
+def shapes(drawing):
+    """the polygon of a ``drawing``'s needle and the circles of its head and its glint, if it has
+    one. the needle's sides run from the head's middle along its line, then straight in to the point;
+    it goes round clockwise, as the head does, so the two fill as one shape."""
+    (x, y), radius, point, across, narrows, glints = drawing
+    slant = math.sqrt(.5)
+    side = slant * across / 2
+    neck = (point[0] + narrows * slant, point[1] - narrows * slant)
+    needle = [(x + side, y + side), (neck[0] + side, neck[1] + side), point, (neck[0] - side, neck[1] - side),
+              (x - side, y - side)]
+    circles = [(x, y, radius)] + ([(x - .4 * radius, y - .4 * radius, .27 * radius)] if glints else [])
+    return needle, circles
 
 
-def accents(root):
-    """the accent of the site's light colors and of its dark ones, from its stylesheet."""
+def svg(drawing, colors=None, style=""):
+    """an svg of the pin as ``drawing`` draws it: in one color for a mask or for ``style`` to fill, or
+    in ``colors``, the pin's and its glint's."""
+    needle, circles = shapes(drawing)
+
+    def ring(x, y, r):
+        return (f"M{number(x - r)} {number(y)}a{number(r)} {number(r)} 0 1 1 {number(2 * r)} 0"
+                f"a{number(r)} {number(r)} 0 1 1 {number(-2 * r)} 0z")
+    body = "M" + "L".join(f"{number(x)} {number(y)}" for x, y in needle) + "z" + ring(*circles[0])
+    paths = f'<path d="{body}"/>'
+    if colors:
+        paths = f'<path fill="{colors[0]}" d="{body}"/>' + "".join(
+            f'<path fill="{colors[1]}" d="{ring(*circle)}"/>' for circle in circles[1:])
+    return f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">{style}{paths}</svg>\n'
+
+
+def palette(root):
+    """the site's light colors and its dark ones, by name, from its stylesheet."""
     css = (root / STYLESHEET).read_text(encoding="utf-8")
-    found = [re.search(r'\[data-md-color-scheme="' + scheme + r'"\] \{[^}]*?--fl-accent: (#[0-9a-f]{6});', css)
-             for scheme in ("default", "slate")]
-    if not all(found):
-        raise ValueError(f"{STYLESHEET} has no accent for each color scheme")
-    return [match[1] for match in found]
+    found = {}
+    for scheme in ("default", "slate"):
+        block = re.search(r'\[data-md-color-scheme="' + scheme + r'"\] \{([^}]*)\}', css)
+        found[scheme] = dict(re.findall(r"--fl-(\w+): (#[0-9a-f]{6});", block[1])) if block else {}
+        if not {"paper", "surface", "ink", "muted", "accent"} <= found[scheme].keys():
+            raise ValueError(f"{STYLESHEET} lacks a color the site's pins and icons need")
+    return found
+
+
+def glinted(accent):
+    """the light on a glass head of ``accent``: the accent halfway to white."""
+    return "#" + "".join(f"{(int(accent[i:i + 2], 16) + 255) // 2:02x}" for i in (1, 3, 5))
 
 
 def add_pin(root, site):
-    """the pin src/output.rs hangs beside the welcome's title, drawn from the same lines for the site:
-    pin.svg, which the stylesheet sets beside the name, and the favicon, drawn heavier, as a small
-    size of a typeface is, in the accent of the reader's colors."""
-    lines = pin(root)
-    light, dark = accents(root)
-    colors = f"<style>path{{fill:{light}}}@media (prefers-color-scheme:dark){{path{{fill:{dark}}}}}</style>"
+    """the pin whose head src/output.rs prints before the welcome's name, drawn from the side for the
+    site: pin.svg, the stylesheet's mark beside the site's name, and the favicon, in the accent of
+    the reader's colors, both as 16 pixels draw it; and pin-default.svg and pin-slate.svg, finer and
+    glinting, which pin the home page's label in each color scheme."""
+    pin(root)
+    colors = palette(root)
+    light, dark = colors["default"]["accent"], colors["slate"]["accent"]
+    style = f"<style>path{{fill:{light}}}@media (prefers-color-scheme:dark){{path{{fill:{dark}}}}}</style>"
     images = site / "assets/images"
     images.mkdir(parents=True, exist_ok=True)
-    (images / "pin.svg").write_text(drawn(lines, 9, 1.6) + "\n", encoding="utf-8")
-    (images / "favicon.svg").write_text(drawn(lines, 18, 4.4, square=True, inside=colors) + "\n", encoding="utf-8")
+    (images / "pin.svg").write_text(svg(SIXTEEN), encoding="utf-8")
+    (images / "favicon.svg").write_text(svg(SIXTEEN, style=style), encoding="utf-8")
+    for scheme, named in colors.items():
+        accent = named["accent"]
+        (images / f"pin-{scheme}.svg").write_text(svg(LARGE, colors=(accent, glinted(accent))), encoding="utf-8")
+
+
+def rgb(color):
+    return tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def drawn(drawing, size, color, ground=None, span=1.0, at=None):
+    """a ``size`` pixel square image of the pin as ``drawing`` draws it, in ``color`` on ``ground``
+    or on nothing, its grid of 16 ``span`` of the image across, its middle at ``at`` or the image's,
+    sampled finely, so each pixel takes as much of the color as the pin covers of it."""
+    # pillow comes with the site's toolchain, not with the python the unit tests run under
+    from PIL import Image, ImageDraw
+    needle, circles = shapes(drawing)
+    fine = 16 if size <= 64 else 4
+    across = size * span / 16
+    middle = at or (size / 2, size / 2)
+    origin = (middle[0] - size * span / 2, middle[1] - size * span / 2)
+
+    def point(x, y):
+        return ((origin[0] + x * across) * fine, (origin[1] + y * across) * fine)
+
+    def mask(parts):
+        layer = Image.new("L", (size * fine, size * fine), 0)
+        draw = ImageDraw.Draw(layer)
+        for part in parts:
+            if len(part) == 3:
+                x, y, r = part
+                draw.ellipse([*point(x - r, y - r), *point(x + r, y + r)], fill=255)
+            else:
+                draw.polygon([point(x, y) for x, y in part], fill=255)
+        return layer.resize((size, size), Image.Resampling.BOX)
+    image = Image.new("RGBA", (size, size), (*rgb(ground), 255) if ground else (0, 0, 0, 0))
+    image.paste((*rgb(color), 255), mask=mask([needle, circles[0]]))
+    for glint in circles[1:]:
+        image.paste((*rgb(glinted(color)), 255), mask=mask([glint]))
+    return image
+
+
+def png(image):
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG", optimize=True)
+    return buffer.getvalue()
+
+
+def ico(images):
+    """an icon file holding each of ``images``, a png apiece, as every browser reads them."""
+    head = struct.pack("<HHH", 0, 1, len(images))
+    offset, entries, data = 6 + 16 * len(images), b"", b""
+    for image in images:
+        encoded = png(image)
+        entries += struct.pack("<BBBBHHII", image.width % 256, image.height % 256, 0, 0, 1, 32, len(encoded), offset)
+        offset += len(encoded)
+        data += encoded
+    return head + entries + data
+
+
+def preview(root, colors):
+    """the 1200 by 630 image a link to the site shows: the pin, glinting, beside fetchloom's name in
+    the serif and, under it in the sans, as the site sets them, the one line its welcome says it is
+    for, on the sheet of ``colors``."""
+    from PIL import ImageDraw, ImageFont
+    card = drawn(LARGE, 630, colors["accent"], colors["paper"], span=.42, at=(240, 315))
+    card = card.crop((0, 0, 1200, 630))
+    card.paste((*rgb(colors["paper"]), 255), (630, 0, 1200, 630))
+    fonts = root / "docs-site/theme/assets/fonts"
+    name = ImageFont.truetype(str(fonts / "source-serif-4-latin-opsz-normal.woff2"), 132)
+    name.set_variation_by_axes([600, 60])
+    line = ImageFont.truetype(str(fonts / "source-sans-3-latin-wght-normal.woff2"), 40)
+    line.set_variation_by_axes([400])
+    draw = ImageDraw.Draw(card)
+    draw.text((452, 300), "fetchloom", font=name, fill=colors["ink"], anchor="ls")
+    lines = [""]
+    for word in purpose(root).split():
+        joined = f"{lines[-1]} {word}".strip()
+        if lines[-1] and draw.textlength(joined, font=line) > 1200 - 452 - 96:
+            lines.append(word)
+        else:
+            lines[-1] = joined
+    for index, text in enumerate(lines):
+        draw.text((456, 380 + 58 * index), text, font=line, fill=colors["muted"], anchor="ls")
+    return card.convert("RGB")
+
+
+def add_icons(root, site):
+    """the rest of the browser's set, drawn from the same pin and colors: favicon.ico, the 16 and 32
+    pixel drawings in the light accent, for browsers without svg icons; the 180 pixel icon apple
+    devices take, and the 192 and 512 pixel icons of manifest.webmanifest, the large pin glinting on
+    the dark sheet; and preview.png, which a link to the site shows."""
+    pin(root)
+    colors = palette(root)
+    light, dark = colors["default"], colors["slate"]
+    images = site / "assets/images"
+    images.mkdir(parents=True, exist_ok=True)
+    small = [drawn(SIXTEEN, 16, light["accent"]), drawn(THIRTY_TWO, 32, light["accent"])]
+    (images / "favicon.ico").write_bytes(ico(small))
+    (images / "apple-touch-icon.png").write_bytes(png(drawn(LARGE, 180, dark["accent"], dark["paper"], .62)))
+    for size in (192, 512):
+        (images / f"icon-{size}.png").write_bytes(png(drawn(LARGE, size, dark["accent"], dark["paper"], .62)))
+    (images / "icon-mask.png").write_bytes(png(drawn(LARGE, 512, dark["accent"], dark["paper"], .5)))
+    (images / "preview.png").write_bytes(png(preview(root, dark)))
+    icons = [{"src": f"assets/images/icon-{size}.png", "sizes": f"{size}x{size}", "type": "image/png"} for size in (192, 512)]
+    icons.append({"src": "assets/images/icon-mask.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"})
+    manifest = {"name": "fetchloom", "short_name": "fetchloom", "description": purpose(root), "start_url": "./",
+                "display": "browser", "background_color": dark["paper"], "theme_color": dark["paper"], "icons": icons}
+    (site / "manifest.webmanifest").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+
+def purpose(root):
+    """what fetchloom's welcome says it is for, under its name, from src/cli/args.rs."""
+    found = PURPOSE.search((root / "src/cli/args.rs").read_text(encoding="utf-8"))
+    if not found:
+        raise ValueError("src/cli/args.rs has no PURPOSE")
+    return found[1]
+
+
+def head(root, page, url):
+    """the tags a page of the site adds to its head at ``url``, under the site's address: its icons,
+    the browser's color under each color scheme, and the card a link to it shows."""
+    colors = palette(root)
+    title = re.search(r"<title>([^<]*)</title>", page)
+    description = re.search(r'<meta name="description" content="([^"]*)">', page)
+    image = SITE_URL + "assets/images/preview.png"
+    alt = html.escape(f"fetchloom's pin beside its name and {purpose(root)}")
+    tags = ['<link rel="icon" href="{0}assets/images/favicon.ico" sizes="32x32">',
+            '<link rel="apple-touch-icon" href="{0}assets/images/apple-touch-icon.png">',
+            '<link rel="manifest" href="{0}manifest.webmanifest">',
+            f'<meta name="theme-color" media="(prefers-color-scheme: light)" content="{colors["default"]["paper"]}">',
+            f'<meta name="theme-color" media="(prefers-color-scheme: dark)" content="{colors["slate"]["paper"]}">',
+            '<meta property="og:type" content="website">',
+            '<meta property="og:site_name" content="fetchloom">',
+            f'<meta property="og:title" content="{title[1] if title else "fetchloom"}">',
+            f'<meta property="og:url" content="{SITE_URL}{url}">',
+            f'<meta property="og:image" content="{image}">',
+            '<meta property="og:image:width" content="1200">',
+            '<meta property="og:image:height" content="630">',
+            f'<meta property="og:image:alt" content="{alt}">',
+            '<meta name="twitter:card" content="summary_large_image">']
+    if description:
+        tags.insert(8, f'<meta property="og:description" content="{description[1]}">')
+    # the 404 page answers at any depth, so it names the site's own folder
+    up = urlsplit(SITE_URL).path if url == "404.html" else "../" * url.count("/")
+    return "".join(tag.replace("{0}", up) for tag in tags)
+
+
+def add_head(root, site):
+    """every page's head with its icons, theme colors and link card."""
+    for page in site.rglob("*.html"):
+        text = page.read_text(encoding="utf-8")
+        if "</head>" not in text:
+            continue
+        url = page.relative_to(site).as_posix().removesuffix("index.html")
+        page.write_text(text.replace("</head>", head(root, text, url) + "</head>", 1), encoding="utf-8")
 
 
 def label(recorded, path):
@@ -230,7 +374,7 @@ def label(recorded, path):
             shown = "".join(f"<dt>{name}</dt><dd>{html.escape(value)}</dd>" for name, value in rows)
             return (f'<figure class="fl-label"><p class="fl-label-file">data.lock</p>'
                     f'<p class="fl-label-name">{html.escape(dataset["name"])}</p><dl>{shown}'
-                    f'<dt>SHA&#8209;256</dt><dd class="fl-hash">{groups}</dd></dl>')
+                    f'<dt>SHA-256</dt><dd class="fl-hash">{groups}</dd></dl>')
     raise ValueError(f"{RECORDED}/data.lock pins no {path}")
 
 
@@ -287,8 +431,9 @@ def main():
     add_home(ROOT, SITE)
     color_transcripts(SITE)
     add_pin(ROOT, SITE)
+    add_icons(ROOT, SITE)
+    add_head(ROOT, SITE)
     add_mermaid(SITE, ROOT / "docs-site/.cache")
-    write_redirects(SITE, redirects(ROOT))
     export_agents(ROOT, SITE)
 
 

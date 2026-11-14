@@ -1542,13 +1542,14 @@ pub(crate) fn wrap_help(text: &str, width: usize, terminal: bool) -> String {
     out.join("\n")
 }
 
-/// fetchloom's mark: a pin, a line each for its head, its shaft and its point, beside what a
-/// terminal that shows only ascii draws instead. `python/build_site.py` draws the site's pins and
-/// its favicon from the same lines.
-const PIN: [(&str, &str); 3] = [("●", "o"), ("│", "|"), ("╵", "'")];
+/// fetchloom's mark: the pin's head, as a pin pushed into a sheet shows from above, beside what a
+/// terminal that shows only ascii draws instead, which is nothing. `python/build_site.py` draws
+/// the same pin from the side for the site, and holds its head to this glyph.
+const PIN: (&str, &str) = ("•", "");
 
-/// the welcome's first lines and a blank line: the pin in the accent, hung beside the name in bold,
-/// the version and `purpose`. none when they need `width` columns or more.
+/// the welcome's first lines and a blank line: the pin's head in the accent before the name in bold
+/// and the version, and `purpose` under the name. none when either line needs `width` columns or
+/// more.
 pub(crate) fn pinned_title(
     version: &str,
     purpose: &str,
@@ -1556,30 +1557,27 @@ pub(crate) fn pinned_title(
     color: bool,
     unicode: bool,
 ) -> String {
-    let beside = [format!("fetchloom {version}"), purpose.to_owned()];
-    if beside.iter().any(|line| 5 + units::columns(line) >= width) {
+    let mark = if unicode { PIN.0 } else { PIN.1 };
+    let indent = if mark.is_empty() { 0 } else { 2 };
+    let name = format!("fetchloom {version}");
+    if [name.as_str(), purpose]
+        .iter()
+        .any(|line| indent + units::columns(line) >= width)
+    {
         return String::new();
     }
-    let tint = paint(color, accent());
+    let tint = paint(color, accent().bold());
     let bold = paint(color, Paint::new().bold());
     let dim = paint(color, Paint::new().dimmed());
-    let mut drawn = String::new();
-    for (index, (glyph, ascii)) in PIN.iter().enumerate() {
-        let glyph = if unicode { glyph } else { ascii };
-        let _ = write!(drawn, " {tint}{glyph}{tint:#}");
-        match index {
-            0 => {
-                let _ = write!(drawn, "   {bold}fetchloom{bold:#} {dim}{version}{dim:#}");
-            }
-            1 => {
-                let _ = write!(drawn, "   {purpose}");
-            }
-            _ => {}
-        }
-        drawn.push('\n');
-    }
-    drawn.push('\n');
-    drawn
+    let head = if mark.is_empty() {
+        String::new()
+    } else {
+        format!("{tint}{mark}{tint:#} ")
+    };
+    format!(
+        "{head}{bold}fetchloom{bold:#} {dim}{version}{dim:#}\n{}{purpose}\n\n",
+        " ".repeat(indent)
+    )
 }
 
 pub(crate) fn help_text(text: &str, color: bool) -> String {

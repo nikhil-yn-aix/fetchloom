@@ -29,11 +29,11 @@ each color has one meaning, named by a `Tone` in `src/output/style.rs`:
 
 | tone | meaning | ansi theme | dark theme | light theme |
 |---|---|---|---|---|
-| `done` | finished work | green | `#a6cd6c` | `#3f7317` |
-| `work` | work in progress and its bars | cyan | `#79c9ae` | `#1b6a54` |
+| `done` | finished work | green | `#a6cd6c` | `#367627` |
+| `work` | work in progress and its bars | cyan | `#97cfa8` | `#296a42` |
 | `warn` | attention or a difference | yellow | `#e3b257` | `#895900` |
 | `fail` | failure | red | `#f17886` | `#b2263a` |
-| `accent` | anything the user types, and choice numbers | cyan | `#79c9ae` | `#1b6a54` |
+| `accent` | anything the user types, and choice numbers | cyan | `#97cfa8` | `#296a42` |
 
 the dark and light colors live in one place, the two color schemes at the top of the documentation site's stylesheet, `docs-site/theme/assets/stylesheets/fetchloom.css`: `python/test_site.py` holds the two themes here to them, and `bench/render.py` draws the benchmark charts from them, so changing a color means changing it there and in `Theme::palette`. the site draws the transcripts its pages show with the same tones: `python/transcript.py` follows `verb_color`, `difference` and the setup, ticker, warning, error, hint and next lines here, so a verb or rule that changes here changes there too.
 
@@ -41,7 +41,7 @@ the dark and light colors live in one place, the two color schemes at the top of
 
 subjects are bold and supporting facts are dim. `FETCHLOOM_COLORS` replaces any tone's color for the run. it is read once, when `Output` starts; an entry it cannot read keeps the default and becomes one warning. color code asks for a tone through `toned`, `tinted` or `accent`, never a fixed color.
 
-the welcome outside a project is `args::WELCOME` below fetchloom's name, version and `args::PURPOSE`: where to start, with a first command that needs the network and one that does not, the one command a clone needs, what fetchloom writes and where to read more. where stdout is a terminal wide enough for the name and purpose beside it, with room below for the whole welcome, fetchloom's mark hangs beside them: `PIN` in `src/output.rs`, a pin drawn a line each for its head, shaft and point, `●`, `│` and `╵`, in the accent, or `o`, `|` and `'` where the terminal shows only ascii. elsewhere the name and purpose stand alone and wrap like the rest. `python/build_site.py` draws the site's pin and its favicon from the same lines.
+the welcome outside a project is `args::WELCOME` below fetchloom's name, version and `args::PURPOSE`: where to start, with a first command that needs the network and one that does not, the one command a clone needs, what fetchloom writes and where to read more. where stdout is a terminal wide enough for the name and the purpose under it, with room below for the whole welcome, fetchloom's mark hangs before the name: `PIN` in `src/output.rs`, the pin's head as a pin pushed into a sheet shows from above, a `•` in the bold accent, with the name and the purpose two columns in, where the welcome's commands start. one cell with nothing to join draws the same in every terminal font. where the terminal shows only ascii there is no mark, just the name with the purpose under it. elsewhere the name and purpose stand alone and wrap like the rest. `python/build_site.py` draws the same pin from the side for the site's pins and icons, and refuses a `PIN` whose head is not the `•` it draws.
 
 help is clap's, laid out by `help::examples_first`: what the command does in a line, its usage, its examples, each with a comment where it needs one, its arguments named as the usage names them, its own `options`, then the `global options` every command takes under their own heading, what it changes on disk and its page. `fetchloom --help` and `fetchloom help` open with `args::ABOUT` and the examples a newcomer starts with, never the welcome, and end with the help topics. `-h` keeps the examples and the common part and names `--help` for the rest.
 

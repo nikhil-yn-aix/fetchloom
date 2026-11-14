@@ -3,9 +3,13 @@
 import base64
 import contextlib
 import hashlib
+import importlib.util
 import io
+import json
 from pathlib import Path
 import re
+import shutil
+import struct
 import sys
 import tarfile
 import tempfile
@@ -13,7 +17,7 @@ import unittest
 from unittest.mock import patch
 
 import build_site
-from build_site import add_home, add_mermaid, add_pin, export_agents, page_url, redirects, write_redirects
+from build_site import add_head, add_home, add_icons, add_mermaid, add_pin, export_agents, page_url
 import check_site
 
 PAGES = "https://nikhil-yn-aix.github.io/fetchloom/"
@@ -81,53 +85,6 @@ class Exports(Folder):
         self.assertFalse((site / "llms-full.txt").exists())
 
 
-class Redirects(Folder):
-    def site(self, *urls):
-        site = self.folder()
-        for url in urls:
-            self.write(site / url / "index.html", "page")
-        return site
-
-    def moved(self, site, rows):
-        with contextlib.redirect_stdout(io.StringIO()):
-            write_redirects(site, rows)
-
-    def test_an_old_address_sends_a_visitor_on_with_their_fragment(self):
-        site = self.site("user/commands/add/", "")
-        self.moved(site, [("user/commands/add.html", "user/commands/add.md"), ("print.html", "README.md")])
-        stub = (site / "user/commands/add.html").read_text(encoding="utf-8")
-        self.assertIn(f'<link rel="canonical" href="{PAGES}user/commands/add/">', stub)
-        self.assertIn('<script>location.replace("add/" + location.hash)</script>', stub)
-        self.assertIn('<meta http-equiv="refresh" content="0; url=add/">', stub)
-        self.assertIn('<a href="add/">', stub)
-        self.assertIn('location.replace("./" + location.hash)', (site / "print.html").read_text(encoding="utf-8"))
-
-    def test_a_readme_address_goes_to_its_folder(self):
-        site = self.site("user/commands/", "dev/")
-        self.moved(site, [("user/commands/README.html", "user/commands/README.md"),
-                          ("user/commands/old.html", "dev/README.md")])
-        self.assertIn('url=./"', (site / "user/commands/README.html").read_text(encoding="utf-8"))
-        self.assertIn('url=../../dev/"', (site / "user/commands/old.html").read_text(encoding="utf-8"))
-
-    def test_a_redirect_to_a_page_the_site_lacks_is_refused(self):
-        site = self.site("user/")
-        with self.assertRaisesRegex(ValueError, "user/gone.html redirects to user/gone.md, which the site does not have"):
-            self.moved(site, [("user/gone.html", "user/gone.md")])
-        self.assertFalse((site / "user/gone.html").exists())
-
-    def test_a_redirect_never_replaces_a_page(self):
-        site = self.site("user/")
-        self.write(site / "404.html", "not found")
-        with self.assertRaisesRegex(ValueError, "404.html is a page of the site"):
-            self.moved(site, [("404.html", "user/README.md")])
-        self.assertEqual((site / "404.html").read_text(encoding="utf-8"), "not found")
-
-    def test_the_table_reads_rows_and_skips_notes(self):
-        root = self.folder()
-        self.write(root / "docs-site/redirects.txt", "# a note\n\nprint.html    README.md\nuser/a.html   user/a.md\n")
-        self.assertEqual(redirects(root), [("print.html", "README.md"), ("user/a.html", "user/a.md")])
-
-
 class Mermaid(Folder):
     def package(self, script=b"mermaid"):
         data = io.BytesIO()
@@ -166,40 +123,123 @@ class Mermaid(Folder):
 
 
 class Pin(Folder):
-    def source(self, lines='("\u25cf", "o"), ("\u2502", "|"), ("\u2575", "\'")'):
-        """a repository whose src/output.rs draws a pin of ``lines``, with the site's two accents."""
+    # the 16 pixel drawing: the needle's sides a quarter pixel either side of x + y = 16, narrowing
+    # to its point over the last 4.5, and the head 6 pixels across on whole pixels
+    SIXTEEN = ("M12.312 4.312L4.994 11.631L1.5 14.5L4.369 11.006L11.688 3.688z"
+               "M9 4a3 3 0 1 1 6 0a3 3 0 1 1 -6 0z")
+
+    def source(self, head="\u2022"):
+        """a repository whose src/output.rs prints ``head`` as the pin's, with the site's two schemes
+        and the line fetchloom's welcome says it is for."""
         root = self.folder()
-        self.write(root / "src/output.rs", f"const PIN: [(&str, &str); 3] = [{lines}];\n")
-        self.write(root / "docs-site/theme/assets/stylesheets/fetchloom.css",
-                   '[data-md-color-scheme="default"] {\n  --fl-accent: #1b6a54;\n}\n'
-                   '[data-md-color-scheme="slate"] {\n  --fl-accent: #79c9ae;\n}\n')
+        self.write(root / "src/output.rs", f'const PIN: (&str, &str) = ("{head}", "");\n')
+        self.write(root / "src/cli/args.rs", 'pub(crate) const PURPOSE: &str = "exact research data";\n')
+        self.write(root / build_site.STYLESHEET,
+                   '[data-md-color-scheme="default"] {\n  --fl-paper: #fbfdfc;\n  --fl-surface: #f7f9f8;\n'
+                   '  --fl-ink: #121613;\n  --fl-muted: #4d5650;\n  --fl-accent: #296a42;\n}\n'
+                   '[data-md-color-scheme="slate"] {\n  --fl-paper: #121613;\n  --fl-surface: #1b221d;\n'
+                   '  --fl-ink: #e4e9e4;\n  --fl-muted: #9ba69e;\n  --fl-accent: #97cfa8;\n}\n')
         return root
 
-    def test_the_site_and_its_favicon_draw_the_pin_the_cli_draws(self):
+    def test_the_site_draws_from_the_side_the_pin_whose_head_the_cli_prints(self):
         root, site = self.source(), self.folder()
         add_pin(root, site)
-        shaft = "M4.2 10h1.6v10h-1.6zM4.2 20h1.6v20h-1.6zM4.2 40h1.6L5 50z"
-        self.assertEqual((site / "assets/images/pin.svg").read_text(encoding="utf-8"),
-                         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 5.5 10 44.5">'
-                         f'<path d="M0.5 10a4.5 4.5 0 1 1 9 0a4.5 4.5 0 1 1 -9 0z{shaft}"/></svg>\n')
-        self.assertEqual((site / "assets/images/favicon.svg").read_text(encoding="utf-8"),
-                         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-19.5 1 49 49">'
-                         '<style>path{fill:#1b6a54}@media (prefers-color-scheme:dark){path{fill:#79c9ae}}</style>'
-                         '<path d="M-4 10a9 9 0 1 1 18 0a9 9 0 1 1 -18 0zM2.8 10h4.4v10h-4.4z'
-                         'M2.8 20h4.4v20h-4.4zM2.8 40h4.4L5 50z"/></svg>\n')
+        images = site / "assets/images"
+        box = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">'
+        self.assertEqual((images / "pin.svg").read_text(encoding="utf-8"), f'{box}<path d="{self.SIXTEEN}"/></svg>\n')
+        self.assertEqual((images / "favicon.svg").read_text(encoding="utf-8"),
+                         f'{box}<style>path{{fill:#296a42}}@media (prefers-color-scheme:dark){{path{{fill:#97cfa8}}}}'
+                         f'</style><path d="{self.SIXTEEN}"/></svg>\n')
+        # the label's pin is the finer drawing, with the light its head catches: its accent halfway
+        # to white, up and to the left of the head's middle
+        self.assertEqual((images / "pin-slate.svg").read_text(encoding="utf-8"),
+                         f'{box}<path fill="#97cfa8" d="M12.141 4.141L5.838 10.445L1.1 14.9L5.555 10.162'
+                         'L11.859 3.859zM9.4 4a2.6 2.6 0 1 1 5.2 0a2.6 2.6 0 1 1 -5.2 0z"/>'
+                         '<path fill="#cbe7d3" d="M10.258 2.96a0.702 0.702 0 1 1 1.404 0a0.702 0.702 0 1 1 -1.404 0z"/>'
+                         '</svg>\n')
+        self.assertIn('<path fill="#296a42" d=', (images / "pin-default.svg").read_text(encoding="utf-8"))
+        self.assertIn('<path fill="#94b4a0" d=', (images / "pin-default.svg").read_text(encoding="utf-8"))
 
-    def test_a_longer_shaft_in_the_terminal_is_a_longer_pin_on_the_site(self):
-        root, site = self.source('("\u25cf", "o"), ("\u2502", "|"), ("\u2502", "|"), ("\u2575", "\'")'), self.folder()
-        add_pin(root, site)
-        self.assertIn('viewBox="0 5.5 10 64.5"', (site / "assets/images/pin.svg").read_text(encoding="utf-8"))
+    def test_each_drawing_fills_its_needle_and_head_as_one_and_meets_the_pixels(self):
+        for drawing in (build_site.SIXTEEN, build_site.THIRTY_TWO, build_site.LARGE):
+            with self.subTest(drawing=drawing):
+                needle, circles = build_site.shapes(drawing)
+                # a needle that went round against its head would cut itself out of the head
+                turn = sum(x0 * y1 - x1 * y0 for (x0, y0), (x1, y1) in zip(needle, needle[1:] + needle[:1]))
+                self.assertGreater(turn, 0)
+                # the needle's line, x + y = 16, runs through the middle of each pixel it crosses
+                self.assertEqual((sum(drawing.head), sum(drawing.point)), (16, 16))
+        for drawing in (build_site.SIXTEEN, build_site.THIRTY_TWO):
+            (x, y), radius = drawing.head, drawing.radius
+            self.assertTrue(all(float(edge).is_integer() for edge in (x - radius, x + radius, y - radius, y + radius)))
 
-    def test_a_source_without_a_pin_is_refused(self):
-        for lines in ('("\u2502", "|"), ("\u25cf", "o")', '("\u25cf", "o"), ("#", "#")'):
-            with self.subTest(lines=lines), self.assertRaisesRegex(ValueError, "src/output.rs has no PIN"):
-                add_pin(self.source(lines), self.folder())
+    def test_a_head_the_site_does_not_draw_is_refused(self):
+        for head in ("\u25cf", "o", ""):
+            with self.subTest(head=head), self.assertRaisesRegex(ValueError, "not the"):
+                add_pin(self.source(head), self.folder())
+        root = self.source()
+        self.write(root / "src/output.rs", "const MARK: &str = \"\u2022\";\n")
+        with self.assertRaisesRegex(ValueError, "src/output.rs has no PIN"):
+            add_pin(root, self.folder())
 
-    def test_the_repository_draws_a_pin_the_site_can_draw(self):
-        self.assertEqual(build_site.pin(build_site.ROOT)[0], "\u25cf")
+    def test_the_repository_prints_the_head_the_site_draws(self):
+        self.assertEqual(build_site.pin(build_site.ROOT), "\u2022")
+
+    @unittest.skipUnless(importlib.util.find_spec("PIL"), "pillow comes with the site's toolchain")
+    def test_the_browsers_icons_and_link_card_draw_the_same_pin_in_the_sites_colors(self):
+        from PIL import Image
+        root, site = self.source(), self.folder()
+        fonts = "docs-site/theme/assets/fonts"
+        (root / fonts).mkdir(parents=True)
+        for face in ("source-serif-4-latin-opsz-normal.woff2", "source-sans-3-latin-wght-normal.woff2"):
+            shutil.copy(build_site.ROOT / fonts / face, root / fonts)
+        add_icons(root, site)
+        images = site / "assets/images"
+        icon = (images / "favicon.ico").read_bytes()
+        self.assertEqual(struct.unpack("<HHH", icon[:6]), (0, 1, 2))
+        sizes = []
+        for index in range(2):
+            width, height, *_, length, offset = struct.unpack("<BBBBHHII", icon[6 + 16 * index:22 + 16 * index])
+            drawn = Image.open(io.BytesIO(icon[offset:offset + length])).convert("RGBA")
+            sizes.append((width, height, drawn.size))
+            # inside the head is the light accent, the corners nothing
+            self.assertEqual(drawn.getpixel((width * 11 // 16, height * 3 // 16)), (0x29, 0x6a, 0x42, 255))
+            self.assertEqual(drawn.getpixel((0, 0))[3], 0)
+        self.assertEqual(sizes, [(16, 16, (16, 16)), (32, 32, (32, 32))])
+        for name, size in (("apple-touch-icon.png", (180, 180)), ("icon-192.png", (192, 192)),
+                           ("icon-512.png", (512, 512)), ("icon-mask.png", (512, 512)), ("preview.png", (1200, 630))):
+            with self.subTest(name=name):
+                drawn = Image.open(images / name).convert("RGB")
+                self.assertEqual(drawn.size, size)
+                self.assertEqual(drawn.getpixel((0, 0)), (0x12, 0x16, 0x13))
+                self.assertIn((0x97, 0xcf, 0xa8), {color for _, color in drawn.getcolors(1 << 20)})
+        manifest = json.loads((site / "manifest.webmanifest").read_text(encoding="utf-8"))
+        self.assertEqual((manifest["description"], manifest["theme_color"], manifest["background_color"]),
+                         ("exact research data", "#121613", "#121613"))
+        self.assertEqual([(icon["src"], icon["sizes"], icon.get("purpose")) for icon in manifest["icons"]],
+                         [("assets/images/icon-192.png", "192x192", None), ("assets/images/icon-512.png", "512x512", None),
+                          ("assets/images/icon-mask.png", "512x512", "maskable")])
+
+    def test_every_page_names_its_icons_colors_and_link_card(self):
+        root, site = self.source(), self.folder()
+        page = '<html><head><title>add · fetchloom</title><meta name="description" content="exact data"></head></html>'
+        self.write(site / "user/commands/add/index.html", page)
+        self.write(site / "404.html", "<html><head><title>fetchloom</title></head></html>")
+        add_head(root, site)
+        added = (site / "user/commands/add/index.html").read_text(encoding="utf-8")
+        for tag in ('<link rel="icon" href="../../../assets/images/favicon.ico" sizes="32x32">',
+                    '<link rel="apple-touch-icon" href="../../../assets/images/apple-touch-icon.png">',
+                    '<link rel="manifest" href="../../../manifest.webmanifest">',
+                    '<meta name="theme-color" media="(prefers-color-scheme: light)" content="#fbfdfc">',
+                    '<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#121613">',
+                    '<meta property="og:title" content="add · fetchloom">',
+                    '<meta property="og:description" content="exact data">',
+                    f'<meta property="og:url" content="{PAGES}user/commands/add/">',
+                    f'<meta property="og:image" content="{PAGES}assets/images/preview.png">',
+                    '<meta name="twitter:card" content="summary_large_image">'):
+            self.assertIn(tag, added)
+        self.assertIn('<link rel="manifest" href="/fetchloom/manifest.webmanifest">',
+                      (site / "404.html").read_text(encoding="utf-8"))
 
 
 class Home(Folder):
@@ -264,13 +304,7 @@ def luminance(color):
 
 
 def schemes():
-    """the site's light colors and its dark ones, by name, from its stylesheet."""
-    css = (build_site.ROOT / build_site.STYLESHEET).read_text(encoding="utf-8")
-    found = {}
-    for scheme in ("default", "slate"):
-        block = re.search(r'\[data-md-color-scheme="' + scheme + r'"\] \{([^}]*)\}', css)[1]
-        found[scheme] = dict(re.findall(r"--fl-(\w+): (#[0-9a-f]{6});", block))
-    return found
+    return build_site.palette(build_site.ROOT)
 
 
 class Colors(unittest.TestCase):
@@ -299,13 +333,45 @@ class Colors(unittest.TestCase):
                                      "fail": colors["fail"], "accent": colors["accent"]}, theme)
 
 
+class Fonts(unittest.TestCase):
+    # the characters @fontsource-variable/source-code-pro's latin subset, the site's code face, has
+    LATIN = [(0x0, 0xff), (0x131, 0x131), (0x152, 0x153), (0x2bb, 0x2bc), (0x2c6, 0x2c6), (0x2da, 0x2da),
+             (0x2dc, 0x2dc), (0x304, 0x304), (0x308, 0x308), (0x329, 0x329), (0x2000, 0x206f), (0x20ac, 0x20ac),
+             (0x2122, 0x2122), (0x2191, 0x2191), (0x2193, 0x2193), (0x2212, 0x2212), (0x2215, 0x2215),
+             (0xfeff, 0xfeff), (0xfffd, 0xfffd)]
+
+    def test_code_the_latin_subset_cannot_draw_has_a_code_face_of_its_own(self):
+        """every character of the docs' code outside the latin subset is in the unicode-range of
+        another face of the code family, a file the site ships, so the system's mono never draws it."""
+        css = (build_site.ROOT / build_site.STYLESHEET).read_text(encoding="utf-8")
+        claimed = []
+        for face in re.findall(r"@font-face \{([^}]*)\}", css):
+            if '"Source Code Pro"' not in face or "unicode-range" not in face:
+                continue
+            source = re.search(r'url\("\.\./fonts/([^"]+)"\)', face)[1]
+            self.assertTrue((build_site.ROOT / "docs-site/theme/assets/fonts" / source).is_file(), source)
+            for low, _, high in re.findall(r"U\+([0-9A-F]+)(-([0-9A-F]+))?", re.search(r"unicode-range: ([^;]+);", face)[1]):
+                claimed.append((int(low, 16), int(high or low, 16)))
+        drawn = set()
+        for page in (build_site.ROOT / "docs").rglob("*.md"):
+            text = page.read_text(encoding="utf-8")
+            blocks = re.findall(r"^```[^\n]*\n(.*?)^```", text, re.S | re.M)
+            spans = re.findall(r"`([^`\n]+)`", re.sub(r"^```[^\n]*\n.*?^```", "", text, flags=re.S | re.M))
+            drawn.update(character for code in blocks + spans for character in code)
+        lacking = sorted(character for character in drawn
+                         if not any(low <= ord(character) <= high for low, high in self.LATIN))
+        self.assertTrue(lacking)
+        for character in lacking:
+            with self.subTest(character=f"U+{ord(character):04X}"):
+                self.assertTrue(any(low <= ord(character) <= high for low, high in claimed))
+
+
 class Build(unittest.TestCase):
     def test_zensical_builds_the_site_before_the_steps_that_finish_it(self):
         steps = []
-        names = ("add_home", "color_transcripts", "add_pin", "add_mermaid", "write_redirects", "export_agents")
+        names = ("add_home", "color_transcripts", "add_pin", "add_icons", "add_head", "add_mermaid", "export_agents")
         with patch.object(build_site.subprocess, "run", side_effect=lambda *a, **k: steps.append("zensical")) as run, \
              patch.object(build_site.shutil, "rmtree", side_effect=lambda *a, **k: steps.append("clean")), \
-             patch.object(build_site, "redirects", return_value=[]), \
              contextlib.ExitStack() as stack:
             for name in names:
                 stack.enter_context(patch.object(build_site, name, side_effect=lambda *a, name=name: steps.append(name)))
@@ -321,55 +387,55 @@ class BuiltSite(Folder):
     def page(self, site, path, body="", head=""):
         return self.write(site / path, f"<html><head>{head}</head><body>{body}</body></html>")
 
-    def moved(self, site, address, target):
-        self.write(site / address, f'<link rel="canonical" href="x"><meta http-equiv="refresh" content="0; url={target}">')
-
     def test_the_addresses_fetchloom_prints_are_found_in_its_sources(self):
         root = self.folder()
         self.write(root / "docs/user/commands/add.md")
         self.write(root / "docs/user/commands/sync.md")
         self.write(root / "docs/user/commands/README.md")
-        self.write(root / "src/cli/args.rs", 'const SITE: &str = "https://nikhil-yn-aix.github.io/fetchloom";\n'
-                                             'format!("{SITE}/user/commands/README.html"); format!("{SITE}/user/commands/{name}.html");')
+        self.write(root / "src/cli/args.rs", 'const SITE: &str = "https://nikhil-yn-aix.github.io/fetchloom/";\n'
+                                             'format!("{SITE}user/commands/"); format!("{SITE}user/commands/{name}/");\n'
+                                             'format!("docs: {SITE}\\nreport a bug: {}", ISSUES)')
         self.write(root / "src/source/gitlab.rs", 'const SITE: &str = "https://gitlab.com";\nformat!("{SITE}/api/v4/projects")')
-        self.write(root / "src/place.rs", '"see https://nikhil-yn-aix.github.io/fetchloom/user/hpc.html".to_owned()')
+        self.write(root / "src/place.rs", '"see https://nikhil-yn-aix.github.io/fetchloom/user/guides/clusters/".to_owned()')
         self.write(root / "docs/user/commands/global-options.md")
         self.write(root / "tests/cli/snapshots/help.snap",
-                   "docs: https://nikhil-yn-aix.github.io/fetchloom/user/sources/buckets.html#private-s3-buckets.\n")
+                   "docs: https://nikhil-yn-aix.github.io/fetchloom/user/guides/private-cloud-storage/#private-s3-buckets.\n")
         self.write(root / "README.md", "[install](https://nikhil-yn-aix.github.io/fetchloom/user/start/install/)\n")
         self.write(root / "python/fetchloom/__init__.py",
                    '"""https://nikhil-yn-aix.github.io/fetchloom/user/reference/python-helper/ describes them."""\n')
         self.assertEqual(check_site.printed(root), {
-            "https://nikhil-yn-aix.github.io/fetchloom",
-            "https://nikhil-yn-aix.github.io/fetchloom/user/commands/README.html",
-            "https://nikhil-yn-aix.github.io/fetchloom/user/commands/add.html",
-            "https://nikhil-yn-aix.github.io/fetchloom/user/commands/sync.html",
-            "https://nikhil-yn-aix.github.io/fetchloom/user/hpc.html",
-            "https://nikhil-yn-aix.github.io/fetchloom/user/sources/buckets.html#private-s3-buckets",
+            "https://nikhil-yn-aix.github.io/fetchloom/",
+            "https://nikhil-yn-aix.github.io/fetchloom/user/commands/",
+            "https://nikhil-yn-aix.github.io/fetchloom/user/commands/add/",
+            "https://nikhil-yn-aix.github.io/fetchloom/user/commands/sync/",
+            "https://nikhil-yn-aix.github.io/fetchloom/user/guides/clusters/",
+            "https://nikhil-yn-aix.github.io/fetchloom/user/guides/private-cloud-storage/#private-s3-buckets",
             "https://nikhil-yn-aix.github.io/fetchloom/user/start/install/",
             "https://nikhil-yn-aix.github.io/fetchloom/user/reference/python-helper/",
         })
 
-    def test_an_address_reaches_its_page_and_heading_through_a_moved_page(self):
+    def test_an_address_reaches_its_page_and_heading(self):
         site = self.folder()
         self.page(site, "index.html")
-        self.page(site, "user/hpc/index.html", '<h2 id="scratch">scratch</h2>')
-        self.moved(site, "user/hpc.html", "hpc/")
-        for address in ("", "/", "/user/hpc/", "/user/hpc", "/user/hpc.html", "/user/hpc.html#scratch", "/user/hpc/#scratch"):
+        self.page(site, "user/guides/clusters/index.html", '<h2 id="scratch">scratch</h2>')
+        self.write(site / "llms.txt")
+        for address in ("/", "/user/guides/clusters/", "/user/guides/clusters/#scratch", "/llms.txt"):
             with self.subTest(address=address):
                 self.assertIsNone(check_site.unreached(site, check_site.SITE_URL + address))
-        self.assertEqual(check_site.unreached(site, check_site.SITE_URL + "/user/gone.html"),
-                         f"{check_site.SITE_URL}/user/gone.html reaches no page")
-        self.assertEqual(check_site.unreached(site, check_site.SITE_URL + "/user/hpc.html#nodes"),
-                         f"{check_site.SITE_URL}/user/hpc.html has no #nodes on user/hpc/index.html")
+        self.assertEqual(check_site.unreached(site, check_site.SITE_URL + "/user/gone/"),
+                         f"{check_site.SITE_URL}/user/gone/ reaches no page")
+        self.assertEqual(check_site.unreached(site, check_site.SITE_URL + "/user/guides/clusters/#nodes"),
+                         f"{check_site.SITE_URL}/user/guides/clusters/ has no #nodes on user/guides/clusters/index.html")
 
-    def test_an_address_fetchloom_prints_is_the_page_itself(self):
+    def test_a_folders_address_without_its_slash_is_a_redirect(self):
         site = self.folder()
-        self.page(site, "user/hpc/index.html", '<h2 id="scratch">scratch</h2>')
-        self.moved(site, "user/hpc.html", "hpc/")
-        self.assertIsNone(check_site.unreached(site, check_site.SITE_URL + "/user/hpc/#scratch", final=True))
-        self.assertEqual(check_site.unreached(site, check_site.SITE_URL + "/user/hpc.html#scratch", final=True),
-                         f"{check_site.SITE_URL}/user/hpc.html is an old address of {check_site.SITE_URL}/user/hpc/")
+        self.page(site, "index.html")
+        self.page(site, "user/guides/clusters/index.html", '<h2 id="scratch">scratch</h2>')
+        for address in ("", "/user/guides/clusters", "/user/guides/clusters#scratch"):
+            with self.subTest(address=address):
+                folder = check_site.SITE_URL + address.partition("#")[0]
+                self.assertEqual(check_site.unreached(site, check_site.SITE_URL + address),
+                                 f"{folder} redirects to {folder}/")
 
     def test_a_link_to_a_markdown_file_is_found(self):
         site = self.folder()
