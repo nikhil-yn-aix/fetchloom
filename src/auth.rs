@@ -5,6 +5,7 @@ pub(crate) mod aws;
 pub(crate) mod azure;
 pub(crate) mod cookies;
 pub(crate) mod google;
+pub(crate) mod kaggle;
 pub(crate) mod lease;
 pub(crate) mod netrc;
 pub(crate) mod process;
@@ -20,7 +21,22 @@ use url::Url;
 use crate::account::Account;
 use crate::error::{Error, Kind};
 use crate::machine::Var;
-use crate::net::Credential;
+
+/// a token from where its source keeps it, sent only to its own host and port and only over
+/// https.
+#[derive(Clone)]
+pub(crate) struct Credential {
+    /// the host, with `:port` when the key belongs to another port than 443.
+    pub(crate) host: String,
+    pub(crate) header: &'static str,
+    pub(crate) value: String,
+    /// sent on every hop that reaches its host, as curl sends a `.netrc` login, rather than only
+    /// before a redirect leaves the first origin. only a login a person tied to a host gets this.
+    pub(crate) every_hop: bool,
+    /// sent to every port of its host, as curl, wget and python's requests send the login of a
+    /// `.netrc` line that names no port. a key for the very port a request goes to wins over it.
+    pub(crate) every_port: bool,
+}
 
 /// one step of a sign-in guide.
 #[derive(Debug, PartialEq, Eq)]
@@ -183,7 +199,7 @@ impl Account {
                     Kind::Usage,
                     format!(
                         "fetchloom does not know an account called \"{}\"",
-                        masked(name).escape_debug()
+                        crate::shown::mask_typed(name).escape_debug()
                     ),
                 );
                 return Err(match meant_account(name) {
@@ -371,7 +387,7 @@ impl Account {
                 false,
             ),
             Account::Kaggle => {
-                let (host, value) = crate::source::kaggle::pasted(token)?;
+                let (host, value) = kaggle::pasted(token)?;
                 // a legacy key goes with its username, as downloads send it
                 let value = found
                     .login
@@ -419,9 +435,8 @@ impl Account {
             // the API alone: the links it gives to its files on S3 carry their own signature
             Account::S2 => (S2_HOST.to_owned(), "x-api-key", token.to_owned(), false),
             Account::Dataverse(host) => (host.clone(), "x-dataverse-key", token.to_owned(), false),
-            // a login answers wherever its host is reached, as curl's netrc does: earthdata's
-            // archives send a person to urs.earthdata.nasa.gov and back. a line without a port
-            // answers every port of its host, as curl reads one
+            // a login answers its host on every hop, and every port of it from a line without
+            // one, as curl reads netrc: earthdata sends a person through urs.earthdata.nasa.gov
             Account::Login(host) => {
                 let login = found.login.as_deref()?;
                 (
@@ -564,7 +579,7 @@ impl Account {
         };
         match self {
             Account::HuggingFace => set("HF_TOKEN").or_else(|| hf_file(var).and_then(file)),
-            Account::Kaggle => crate::source::kaggle::locate(var),
+            Account::Kaggle => kaggle::locate(var),
             Account::Zenodo => set("ZENODO_TOKEN").or_else(|| stored(&self.id())),
             Account::Figshare => set("FIGSHARE_TOKEN").or_else(|| stored(&self.id())),
             Account::Osf => set("OSF_TOKEN").or_else(|| stored(&self.id())),
@@ -605,10 +620,8 @@ impl Account {
             Account::HuggingFace => hf_file(var).map_or(Home::Store, Home::File),
             // the kaggle CLI reads kaggle.json from KAGGLE_CONFIG_DIR, but kagglesdk reads
             // access_token only from ~/.kaggle
-            Account::Kaggle if secret.trim_start().starts_with('{') => {
-                crate::source::kaggle::config_folder(var)
-                    .map_or(Home::Store, |folder| Home::File(folder.join("kaggle.json")))
-            }
+            Account::Kaggle if secret.trim_start().starts_with('{') => kaggle::config_folder(var)
+                .map_or(Home::Store, |folder| Home::File(folder.join("kaggle.json"))),
             Account::Kaggle => crate::machine::home(var).map_or(Home::Store, |home| {
                 Home::File(home.join(".kaggle").join("access_token"))
             }),
@@ -663,7 +676,7 @@ pub(crate) fn credentials(var: Var<'_>) -> Vec<Credential> {
             login: Some(entry.login),
         })
     }));
-    found.extend(crate::source::kaggle::credentials(var));
+    found.extend(kaggle::credentials(var));
     found
 }
 
@@ -771,18 +784,6 @@ pub(crate) fn meant_account(typed: &str) -> Option<Account> {
     }
     let name = crate::name::sole_closest(&lowered, TYPED_NAMES)?;
     Account::parse(name, None).ok()
-}
-
-/// `typed` as a refusal shows it: a link's login and query values masked, as
-/// [`crate::net::mask_query`] masks them, and so is whatever comes before an `@` without a link
-/// around it, as the password in `ada:pw@data.example.org`.
-fn masked(typed: &str) -> String {
-    let masked = crate::net::mask_query(typed);
-    let start = masked.find("://").map_or(0, |at| at + 3);
-    match masked[start..].rfind('@') {
-        Some(at) => format!("{}***{}", &masked[..start], &masked[start + at..]),
-        None => masked.into_owned(),
-    }
 }
 
 /// a dataverse installation as its account names it, from what a person typed: the host, with

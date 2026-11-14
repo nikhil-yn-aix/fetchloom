@@ -4,7 +4,8 @@
 use serde::Deserialize;
 use url::Url;
 
-use super::{Dataset, HOST, is_part, unusable};
+use super::{Dataset, is_part, unusable};
+use crate::auth::kaggle::HOST;
 use crate::error::{Error, Kind};
 use crate::net::Api;
 use crate::source::{Access, Listing, Reference, Remote};
@@ -80,7 +81,7 @@ impl Dataset {
         crate::source::json(self, &response).map_err(|err| {
             if err.kind == Kind::AuthRequired {
                 // kaggle answers 403 alike for a private dataset and for one that does not exist
-                let signed_in = super::token::find(&crate::source::env).is_some();
+                let signed_in = crate::auth::kaggle::find(&crate::source::env).is_some();
                 self.hidden(err, signed_in)
             } else {
                 err
@@ -111,7 +112,7 @@ impl Dataset {
     async fn files(&self, api: &impl Api, version: u32, newest: u32) -> Result<Vec<Remote>, Error> {
         let version = version.to_string();
         let mut files = Vec::new();
-        let mut pages = crate::source::Pages::after_first();
+        let mut pages = crate::source::Pages::after_first(api.most_files());
         let mut token = String::new();
         loop {
             let response = api.get(&self.list(&version, &token)?).await?;
@@ -142,9 +143,10 @@ impl Dataset {
             for file in page.dataset_files {
                 files.push(self.remote(&version, file)?);
             }
-            if files.len() > crate::source::most_files() {
+            if files.len() > api.most_files() {
                 return Err(crate::source::too_many(
                     self,
+                    api.most_files(),
                     "select the files you need with --select",
                 ));
             }

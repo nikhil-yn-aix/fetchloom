@@ -112,9 +112,10 @@ impl Release {
                 crate::units::count(assets.count as u64, "asset", "assets")
             )));
         }
-        if assets.links.len() > super::most_files() {
+        if assets.links.len() > api.most_files() {
             return Err(super::too_many(
                 self,
+                api.most_files(),
                 "download the files you need from the release's page one at a time",
             ));
         }
@@ -167,7 +168,7 @@ impl Release {
         let invalid = || {
             self.invalid(&format!(
                 "a download link is not this release's on gitlab.com: {}",
-                crate::net::mask_query(direct)
+                crate::shown::mask_query(direct)
             ))
         };
         let url = Url::parse(direct)
@@ -262,7 +263,9 @@ fn address(link: &str) -> Result<Url, &'static str> {
     if url.scheme() != "https" {
         return Err("its address is not https");
     }
-    if !url.username().is_empty() || url.password().is_some() || crate::net::secret(&url).is_some()
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || crate::shown::secret(&url).is_some()
     {
         return Err("its address holds a secret, which fetchloom does not keep");
     }

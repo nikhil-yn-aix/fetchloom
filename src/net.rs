@@ -31,9 +31,8 @@ use reqwest::header::{self, HeaderName, HeaderValue};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
-pub(crate) use crate::shown::{Shown, depends_on_path, mask_query, secret};
 pub(crate) use address::Allowed;
-pub(crate) use api::{Api, Response};
+pub(crate) use api::{Api, MOST_FILES, Response};
 #[cfg(test)]
 pub(crate) use azure::Given;
 #[cfg(debug_assertions)]
@@ -48,7 +47,9 @@ pub(crate) use rate::Rate;
 pub(crate) use rules::{Relink, Rules};
 
 use self::failure::Failure;
+use crate::auth::Credential;
 use crate::error::{Error, Kind};
+use crate::shown::Shown;
 use crate::stop::Stop;
 use crate::work::Work;
 
@@ -75,22 +76,6 @@ fn with_causes(err: &dyn std::error::Error) -> String {
 
 /// whether the logs already said a key cannot be sent, which they say once a run.
 static UNSENDABLE_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// a token from where its source keeps it, sent only to its own host and port and only over
-/// https.
-#[derive(Clone)]
-pub(crate) struct Credential {
-    /// the host, with `:port` when the key belongs to another port than 443.
-    pub(crate) host: String,
-    pub(crate) header: &'static str,
-    pub(crate) value: String,
-    /// sent on every hop that reaches its host, as curl sends a `.netrc` login, rather than only
-    /// before a redirect leaves the first origin. only a login a person tied to a host gets this.
-    pub(crate) every_hop: bool,
-    /// sent to every port of its host, as curl, wget and python's requests send the login of a
-    /// `.netrc` line that names no port. a key for the very port a request goes to wins over it.
-    pub(crate) every_port: bool,
-}
 
 /// something the person watching should hear about while the network works.
 pub(crate) enum Notice {
@@ -253,7 +238,7 @@ pub(crate) struct Net {
     typed: address::Typed,
     /// the keys requests may carry, looked for when the first request needs one, so a run that
     /// sends none reads no key files and asks no credential store.
-    credentials: LazyLock<Vec<Key>, Box<dyn FnOnce() -> Vec<Key> + Send>>,
+    credentials: Arc<LazyLock<Vec<Key>, FindKeys>>,
     /// the tokens, headers and cookies people saved for websites, looked for as `credentials`.
     sites: site::Sites,
     /// how each download hashes its bytes, which the run's settings give.
@@ -289,6 +274,11 @@ pub(crate) struct Net {
     retries: u32,
     /// the most the wait before a first retry takes, which tests of broken answers set to zero.
     first_wait: Duration,
+    /// how much further a try must take its file to count toward no limit, which tests set
+    /// smaller than a real download moves.
+    moving: u64,
+    /// the most files one dataset may list, which every listing asks through [`Api`].
+    most_files: usize,
     work: Arc<Work>,
     stop: Arc<Stop>,
     notify: Notify,
@@ -302,6 +292,9 @@ pub(crate) struct Net {
 /// for a host's pace before each.
 #[derive(Clone, Copy)]
 struct Answering(Duration);
+
+/// how a run finds the keys requests may carry, once the first request needs them.
+type FindKeys = Box<dyn FnOnce() -> Vec<Key> + Send>;
 
 /// a credential as requests carry it: to one host and port.
 struct Key {
@@ -477,7 +470,7 @@ impl Net {
             offline: options.offline,
             metadata: api::Memo::new(crate::machine::LEAST_MEMORY / 16),
             typed: address::Typed::default(),
-            credentials: LazyLock::new(Box::new(move || keys(given))),
+            credentials: Arc::new(LazyLock::new(Box::new(move || keys(given)))),
             sites: site::Sites::default(),
             hashing: crate::cache::Hashing::default(),
             rules: Rules::default(),
@@ -496,6 +489,8 @@ impl Net {
             host_jobs: HOST_JOBS,
             retries: RETRIES,
             first_wait: failure::FIRST_WAIT,
+            moving: failure::MOVING,
+            most_files: MOST_FILES,
             split: download::starting(options.split),
             work,
             stop,
@@ -518,7 +513,7 @@ impl Net {
         mut self,
         find: impl FnOnce() -> Vec<Credential> + Send + 'static,
     ) -> Net {
-        self.credentials = LazyLock::new(Box::new(move || keys(find())));
+        self.credentials = Arc::new(LazyLock::new(Box::new(move || keys(find()))));
         self
     }
 
@@ -527,7 +522,10 @@ impl Net {
     fn wire(&self) -> Result<&Wire, Error> {
         self.wire
             .get_or_init(|| {
-                let cookies = self.sites.cookies();
+                let keys = Arc::clone(&self.credentials);
+                let cookies = self.sites.cookies(move |host| {
+                    keys.iter().any(|key| host.eq_ignore_ascii_case(&key.host))
+                });
                 let wire = Wire::new(&self.typed, self.offline.enabled(), self.connect, cookies);
                 #[cfg(test)]
                 let wire = wire.map(|wire| Wire {

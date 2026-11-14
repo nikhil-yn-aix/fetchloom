@@ -19,6 +19,10 @@ use crate::work::Work;
 /// the largest answer read whole, so a hostile server cannot fill the memory.
 const LARGEST: usize = 64 * 1024 * 1024;
 
+/// the most files one dataset lists when a run says nothing else, and the least it ever allows.
+/// a run sizes its own from its memory, which its network carries to every listing.
+pub(crate) const MOST_FILES: usize = 100_000;
+
 /// the network as a source sees it: one GET at a time. the network layer retries while a server
 /// says to try again, and every other answer comes back for the source to read.
 pub(crate) trait Api: Sync {
@@ -40,6 +44,11 @@ pub(crate) trait Api: Sync {
     /// rate limit would get past fails at once instead.
     fn get_once(&self, url: &Url) -> impl Future<Output = Result<Response, Error>> + Send {
         self.get(url)
+    }
+
+    /// the most files one dataset may list in this run, so memory stays bounded.
+    fn most_files(&self) -> usize {
+        MOST_FILES
     }
 
     /// tells the network that drive refused item `id` without a token, and asks whether drive's
@@ -94,7 +103,7 @@ impl Response {
                     host(&self.url)
                 ),
             )
-            .detail(format!("from {}", super::Shown(&self.url)))
+            .detail(format!("from {}", crate::shown::Shown(&self.url)))
             .help(crate::error::report_answer())
         })
     }
@@ -105,6 +114,10 @@ impl Response {
 }
 
 impl Api for Net {
+    fn most_files(&self) -> usize {
+        self.most_files
+    }
+
     async fn get(&self, url: &Url) -> Result<Response, Error> {
         Box::pin(self.get_for(url, false, &[])).await
     }
@@ -159,6 +172,12 @@ impl Net {
         self.get_unmemoized(&url, true, false, &[])
             .await
             .map(|(response, _)| response)
+    }
+
+    /// lets each dataset list at most `most` files, the run's own share of its memory.
+    pub(crate) fn with_most_files(mut self, most: usize) -> Self {
+        self.most_files = most.max(1);
+        self
     }
 
     pub(crate) fn with_memory(mut self, bytes: u64) -> Self {
@@ -385,7 +404,7 @@ impl Net {
             )
             .await?;
         let status = response.status();
-        tracing::debug!(url = %super::Shown(url), status = status.as_u16(), "answer");
+        tracing::debug!(url = %crate::shown::Shown(url), status = status.as_u16(), "answer");
         if failure::is_transient(status) {
             return Err(failure::refusal(url, status, response.headers()));
         }
@@ -493,9 +512,8 @@ fn test_endpoint(url: &Url) -> Option<Url> {
     Some(local)
 }
 
-/// the server `FETCHLOOM_TEST_HOSTS` names, which stands in for every host but this machine's
-/// own, so a docs example can run against recorded answers: `https://<host>/<path>` goes to
-/// `/<host>/<path>` there, with `:<port>` after the host when the link names a port.
+/// the server `FETCHLOOM_TEST_HOSTS` names, standing in for every host but this machine's own:
+/// a link to `<host>[:<port>]/<path>` asks it for `/<host>[:<port>]/<path>`.
 #[cfg(debug_assertions)]
 pub(super) fn stand_in(url: &Url) -> Option<Url> {
     let here = match url.host()? {

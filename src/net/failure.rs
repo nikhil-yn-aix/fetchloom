@@ -7,8 +7,9 @@ use reqwest::header::{self, HeaderMap};
 use url::Url;
 
 use super::download::{Event, Listener};
-use super::{Net, Notice, Offline, Shown, address, host, pace};
+use super::{Net, Notice, Offline, address, host, pace};
 use crate::error::{Error, Kind};
+use crate::shown::Shown;
 use crate::units;
 use crate::work::Work;
 
@@ -131,7 +132,7 @@ impl<'a> Retry<'a> {
         if gained > 0 {
             self.attempt = 1;
         }
-        self.moving = gained >= MOVING;
+        self.moving = gained >= self.net.moving;
     }
 
     /// counts the try that just ended, which moved little unless [`Retry::moved`] said so, and
@@ -1004,6 +1005,61 @@ mod tests {
                 "to reach it too, put `allowed_origins = [\"http://lab.local:9090\"]` in the settings file, or set `FETCHLOOM_ALLOWED_ORIGINS=http://lab.local:9090` for one run"
             )
         );
+    }
+
+    /// a 401 or 403 from a known account's host over plain http says keys go only over https and
+    /// offers no sign-in, since no key would go with that link; over https it offers the sign-in.
+    #[test]
+    fn a_known_hosts_refusal_offers_a_sign_in_only_over_https() {
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            let refused = |link: &str| {
+                let url = Url::parse(link).unwrap();
+                let Failure::Final(error) = refusal(&url, status, &HeaderMap::new()) else {
+                    panic!("a {status} to {link} must not be retried");
+                };
+                assert_eq!(error.kind, Kind::AuthRequired, "{link}");
+                error
+            };
+            let plain = refused("http://huggingface.co/datasets/acme/notes/resolve/main/a.csv");
+            assert_eq!(
+                plain.help.as_deref(),
+                Some(
+                    "fetchloom sends a key only over https, so none goes with this http link: ask its owner for an https one"
+                )
+            );
+            assert!(plain.need.is_none(), "{status}");
+            let secure = refused("https://huggingface.co/datasets/acme/notes/resolve/main/a.csv");
+            assert_eq!(
+                secure.help.as_deref(),
+                Some(
+                    "if it needs an account, sign in with `fetchloom auth login hf`, then run the same command again"
+                )
+            );
+            assert!(secure.need.is_some(), "{status}");
+        }
+    }
+
+    /// a try that moved the file on counts the tries from the first again; one that moved nothing
+    /// leaves the count, so a stalled download stops at its retries.
+    #[test]
+    fn a_try_that_moved_nothing_keeps_counting() {
+        use crate::net::{Options, Splitting};
+        use std::sync::Arc;
+
+        let url = Url::parse("https://example.org/file").unwrap();
+        let options = Options {
+            offline: Offline::No,
+            jobs: 1,
+            credentials: Vec::new(),
+            split: Splitting::Never,
+        };
+        let net = Net::new(options, Arc::default(), Arc::default(), Arc::new(|_| {}));
+        let mut retry = Retry::new(&net, &url);
+        retry.attempt = 3;
+        retry.moved(0);
+        assert_eq!(retry.attempt, 3);
+        retry.moved(1);
+        assert_eq!(retry.attempt, 1);
     }
 
     #[test]

@@ -45,6 +45,25 @@ const BASE: u64 = if cfg!(target_env = "musl") {
 /// as in tests, means no limit.
 static ROOM: OnceLock<u64> = OnceLock::new();
 
+/// the most files one dataset may list in this run, which a lock's list may hold no more of. it
+/// is the process's own, set once at start; unset, as in tests, it is [`crate::net::MOST_FILES`].
+static MOST: OnceLock<usize> = OnceLock::new();
+
+/// sets [`MOST`] for every later read of a lock. set once at start; a second set is a bug, which
+/// debug builds stop at.
+pub(crate) fn set_most_files(most: usize) {
+    let first = MOST.set(most.max(1)).is_ok();
+    debug_assert!(
+        first,
+        "the most files a dataset may list is set once, at start"
+    );
+}
+
+/// the most files a lock's list of one dataset may hold in this run.
+pub(super) fn most_files() -> usize {
+    MOST.get().copied().unwrap_or(crate::net::MOST_FILES)
+}
+
 /// sets [`ROOM`] for every later read of a lock; none means no container limit. set once at
 /// start; a second set is a bug, which debug builds stop at.
 pub(crate) fn set_room(room: Option<u64>) {
@@ -874,7 +893,7 @@ fn check_links(dataset: &Locked, is_listed: bool) -> Result<(), Error> {
             let subject = format!("the link data.lock gives {}/{}", dataset.name, file.path);
             return Err(carried.refused(&subject).help(help));
         }
-        if is_plain && !raw_keys(text).any(crate::net::depends_on_path) {
+        if is_plain && !raw_keys(text).any(crate::shown::depends_on_path) {
             cleared = Some(raw_keys(text).collect());
         }
     }
@@ -937,7 +956,7 @@ fn check_resolved(dataset: &Locked) -> Result<(), Error> {
 /// what a link carries that lets anyone holding it in.
 enum Carried {
     Login,
-    /// the key of the query or fragment value [`crate::net::secret`] names, such as `token`.
+    /// the key of the query or fragment value [`crate::shown::secret`] names, such as `token`.
     Secret(String),
 }
 
@@ -946,7 +965,7 @@ impl Carried {
         if !url.username().is_empty() || url.password().is_some() {
             return Some(Carried::Login);
         }
-        crate::net::secret(url).map(Carried::Secret)
+        crate::shown::secret(url).map(Carried::Secret)
     }
 
     /// the error for `subject`, such as "the link data.lock gives x/a.csv", carrying this.

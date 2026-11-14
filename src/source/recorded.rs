@@ -17,9 +17,17 @@ pub(crate) struct Recorded {
     asked: Mutex<Vec<String>>,
     /// what the network says of a drive item drive refused without a token.
     private: Option<crate::net::Private>,
+    /// the most files one dataset may list, when the test sets fewer than a run's least.
+    most: Option<usize>,
 }
 
 impl Recorded {
+    /// lets each dataset list at most `most` files.
+    pub(crate) fn most(mut self, most: usize) -> Recorded {
+        self.most = Some(most);
+        self
+    }
+
     /// answers `url` with `status` and `body`.
     pub(crate) fn on(mut self, url: &str, status: u16, body: impl Into<Vec<u8>>) -> Recorded {
         let parsed = Url::parse(url).unwrap();
@@ -133,6 +141,10 @@ impl Recorded {
 }
 
 impl Api for Recorded {
+    fn most_files(&self) -> usize {
+        self.most.unwrap_or(crate::net::MOST_FILES)
+    }
+
     fn get(&self, url: &Url) -> impl Future<Output = Result<Response, Error>> + Send {
         self.asked.lock().unwrap().push(url.to_string());
         let answer = self
@@ -199,7 +211,7 @@ pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
 /// the real network for a `live_` test, with counters of its own and the `credentials` it
 /// signs in with, none for a service anyone may read.
 pub(crate) fn live(
-    credentials: Vec<crate::net::Credential>,
+    credentials: Vec<crate::auth::Credential>,
 ) -> (crate::net::Net, std::sync::Arc<crate::work::Work>) {
     let work = std::sync::Arc::new(crate::work::Work::default());
     let options = crate::net::Options {
