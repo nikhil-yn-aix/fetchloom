@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use super::*;
-use crate::source::recorded::{Recorded, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
 
 const SET: &str = "https://api.dandiarchive.org/api/dandisets/000027/";
 const VERSION: &str = "https://api.dandiarchive.org/api/dandisets/000027/versions/0.210831.2033";
@@ -12,6 +12,31 @@ fn assets(version: &str) -> String {
 
 fn listed(reference: &str, recorded: &Recorded) -> Result<Listing, Error> {
     block_on(Reference::parse(reference)?.reference.resolve(recorded))
+}
+
+/// a dandiset of more assets than one dataset may list is refused, naming its page to select
+/// folders from.
+#[test]
+fn a_dandiset_of_more_files_than_allowed_is_refused() {
+    let version = "https://api.dandiarchive.org/api/dandisets/001512/versions/0.250624.1820";
+    let second = format!("{version}/assets/?metadata=true&order=path&page=2&page_size=2");
+    let recorded = Recorded::default()
+        .fixture(&format!("{version}/info/"), "dandi/paged-info.json")
+        .fixture(&assets(version), "dandi/page-1.json")
+        .fixture(&second, "dandi/page-2.json")
+        .most(2);
+    let error = listed("dandi:001512@0.250624.1820", &recorded).unwrap_err();
+    assert_eq!(error.kind, crate::error::Kind::SourceInvalid);
+    assert_eq!(
+        error.message,
+        "dandi:001512@0.250624.1820 lists more than 2 files, the most this run lists for one dataset"
+    );
+    assert_eq!(
+        error.help.as_deref(),
+        Some(
+            "select the folders you need with --select, as https://dandiarchive.org/dandiset/001512/0.250624.1820 shows them, or raise FETCHLOOM_MOST_FILES, or most_files in the settings file; each listed file takes about 2 KiB of memory"
+        )
+    );
 }
 
 /// the newest published version, pinned, with each asset's size, the SHA-256 dandi states and
@@ -281,7 +306,7 @@ fn live_dandi() {
         listing.title.as_deref().unwrap_or_default(),
         listing.resolved,
         listing.files.len(),
-        work.counts().requests,
+        asked(&work),
         start.elapsed()
     );
     assert_eq!(listing.files.len(), 1);
@@ -289,5 +314,5 @@ fn live_dandi() {
         listing.files[0].sha256,
         Sha256::from_hex("1a765509384ea96b7b12136353d9c5b94f23d764ad0431e049197f7875eb352c")
     );
-    assert_eq!(work.counts().requests, 3);
+    assert_eq!(asked(&work), 3);
 }

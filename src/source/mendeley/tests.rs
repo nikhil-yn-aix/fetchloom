@@ -4,7 +4,7 @@ use serde_json::json;
 
 use super::*;
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
 use crate::source::{Access, Reference, Remote};
 
 const API: &str = "https://data.mendeley.com/public-api/datasets/rscbjbr9sj";
@@ -56,6 +56,24 @@ fn version_two() -> Recorded {
 
 fn dataset(text: &str) -> Dataset {
     Dataset::parse(text).unwrap()
+}
+
+/// a dataset of more files than one dataset may list is refused, naming its page to download
+/// from.
+#[test]
+fn a_dataset_of_more_files_than_allowed_is_refused() {
+    let error = block_on(dataset("rscbjbr9sj@2").resolve(&version_two().most(2))).unwrap_err();
+    assert_eq!(error.kind, Kind::SourceInvalid);
+    assert_eq!(
+        error.message,
+        "mendeley:rscbjbr9sj@2 lists more than 2 files, the most this run lists for one dataset"
+    );
+    assert_eq!(
+        error.help.as_deref(),
+        Some(
+            "download the files you need from https://data.mendeley.com/datasets/rscbjbr9sj/2, or raise FETCHLOOM_MOST_FILES, or most_files in the settings file; each listed file takes about 2 KiB of memory"
+        )
+    );
 }
 
 #[test]
@@ -440,11 +458,11 @@ fn live_mendeley() {
     eprintln!(
         "mendeley: {} files, {} requests, {:?}",
         listing.files.len(),
-        work.counts().requests,
+        asked(&work),
         start.elapsed()
     );
     assert_eq!(listing.files.len(), 3);
     assert_eq!(listing.resolved.to_string(), "mendeley:rscbjbr9sj@2");
     assert!(listing.files.iter().all(|file| file.sha256.is_some()));
-    assert_eq!(work.counts().requests, 3);
+    assert_eq!(asked(&work), 3);
 }

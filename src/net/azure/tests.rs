@@ -607,3 +607,149 @@ fn a_managed_identity_that_cannot_be_had_says_why() {
     );
     assert_eq!(lines(&asked).len(), 2);
 }
+
+/// a metadata service's answer with no bearer token a header can carry ends the request, in
+/// words that name the service.
+#[test]
+fn a_metadata_answer_without_a_usable_token_says_so() {
+    let (identity, _) = server(|_, count| {
+        let body: &[u8] = match count {
+            0 => br#"{"access_token":"identity-token","token_type":"mac"}"#,
+            1 => br#"{"access_token":"identity token","token_type":"Bearer"}"#,
+            _ => b"<html>not json</html>",
+        };
+        reply("200 OK", &[("Content-Type", "application/json")], body)
+    });
+    let (local, _) = blob_host("never");
+    let endpoint = identity.join("metadata/identity/oauth2/token").unwrap();
+    for sent in [
+        "a token of another kind than bearer",
+        "no token a request can carry",
+        "an answer fetchloom could not read",
+    ] {
+        let net = azure_net_at(
+            &["azure:lab/raw"],
+            &[("AZURE_TOKEN_CREDENTIALS", "ManagedIdentityCredential")],
+            Some(endpoint.clone()),
+        );
+        let error =
+            through(&net, &local, "https://lab.blob.core.windows.net/raw/a.csv").unwrap_err();
+        assert_eq!(error.kind, Kind::SourceInvalid);
+        assert_eq!(
+            error.message,
+            format!("azure's metadata service sent {sent}")
+        );
+        assert_eq!(
+            error.help.as_deref(),
+            Some(crate::error::report_answer().as_str())
+        );
+    }
+}
+
+/// the metadata service's answer cut off partway is asked for again, one of 64 KiB is read whole
+/// and one past it ends the request; none of it counts as the run's bytes down. with no retries,
+/// the cut one ends it.
+#[test]
+fn a_metadata_answer_is_read_whole_up_to_64_kib() {
+    let (identity, identity_asked) = server(|_, count| {
+        let mut body =
+            br#"{"access_token":"identity-token","expires_in":"86399","token_type":"Bearer"}"#
+                .to_vec();
+        body.resize(if count == 2 { (64 << 10) + 1 } else { 64 << 10 }, b' ');
+        let mut answer = reply("200 OK", &[("Content-Type", "application/json")], &body);
+        if count == 0 || count == 3 {
+            // the head promises a body that never comes
+            answer.truncate(answer.len() - body.len());
+        }
+        answer
+    });
+    let (local, _) = server(|head, _| {
+        if head.contains("authorization: bearer identity-token\r\n") {
+            reply("200 OK", &[], b"blob")
+        } else {
+            reply("401 Unauthorized", &[], b"")
+        }
+    });
+    let endpoint = identity.join("metadata/identity/oauth2/token").unwrap();
+    let net = |retries| {
+        let mut net = azure_net_at(
+            &["azure:lab/raw"],
+            &[("AZURE_TOKEN_CREDENTIALS", "ManagedIdentityCredential")],
+            Some(endpoint.clone()),
+        )
+        .with_retries(retries);
+        net.first_wait = Duration::ZERO;
+        net
+    };
+    let link = "https://lab.blob.core.windows.net/raw/a.csv";
+    let read = net(3);
+    assert_eq!(through(&read, &local, link).unwrap().status(), 200);
+    assert_eq!(read.work.counts().bytes_down, 0);
+    let long = through(&net(3), &local, link).unwrap_err();
+    assert_eq!(long.kind, Kind::SourceInvalid);
+    assert_eq!(
+        long.message,
+        "azure's metadata service sent more than 64 KiB where a token was expected"
+    );
+    let cut = through(&net(0), &local, link).unwrap_err();
+    assert_eq!(
+        cut.message,
+        "gave up on 127.0.0.1 after 1 try: azure's metadata service broke off its answer"
+    );
+    assert_eq!(identity_asked.lock().unwrap().len(), 4);
+}
+
+/// azure refusing a key or a token says which went and what lets it in.
+#[test]
+fn azure_refusing_a_key_or_a_token_names_which() {
+    let url = Url::parse("https://lab.blob.core.windows.net/raw/scan.tif").unwrap();
+    let container = "azure:lab/raw";
+    let key = Sent::Key {
+        container: container.to_owned(),
+        account: "lab".to_owned(),
+    }
+    .refusal(&url);
+    assert_eq!(key.kind, Kind::AuthRequired);
+    assert_eq!(
+        key.message,
+        "azure refused the key in AZURE_STORAGE_KEY for https://lab.blob.core.windows.net/raw/scan.tif"
+    );
+    assert_eq!(
+        key.help.as_deref(),
+        Some(
+            "the key must be one of the access keys of the account lab, as the azure portal shows them, and the account must let keys in. otherwise ask the owner of azure:lab/raw for a SAS"
+        )
+    );
+    for (by, who, ask) in [
+        (
+            SignedIn::Cli,
+            "the az cli's login",
+            "ask the container's owner for one, or sign in as another account with `az login`",
+        ),
+        (
+            SignedIn::Managed,
+            "this machine's managed identity",
+            "ask the container's owner to give one to this machine's identity",
+        ),
+    ] {
+        let token = Sent::Token {
+            container: container.to_owned(),
+            by,
+        }
+        .listing_refusal("azure:lab/raw/scans/");
+        assert_eq!(token.kind, Kind::AuthRequired);
+        assert_eq!(
+            token.message,
+            format!("azure refused {who} for azure:lab/raw/scans/")
+        );
+        assert_eq!(
+            token.help.as_deref(),
+            Some(
+                format!(
+                    "it needs a role that reads blobs, such as Storage Blob Data Reader, on azure:lab/raw: {ask}"
+                )
+                .as_str()
+            )
+        );
+    }
+}

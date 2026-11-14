@@ -50,6 +50,19 @@ pub(super) enum Failure {
     },
 }
 
+impl Failure {
+    /// the error a request ends with when it is tried no more: a retryable failure's reason as
+    /// `kind`.
+    pub(super) fn into_error(self, kind: Kind) -> Error {
+        match self {
+            Failure::Final(error) => error,
+            Failure::Transient { reason, .. } | Failure::Limited { reason, .. } => {
+                Error::new(kind, reason)
+            }
+        }
+    }
+}
+
 /// counts the tries of one request and waits between them, as politely as the server asks.
 pub(super) struct Retry<'a> {
     net: &'a Net,
@@ -267,6 +280,25 @@ impl<'a> Retry<'a> {
         tokio::select! {
             () = tokio::time::sleep(wait) => Ok(()),
             () = self.net.stop.asked() => Err(interrupted(self.url)),
+        }
+    }
+
+    /// waits before the next try after `failure`, as [`Retry::limited`], [`Retry::unreachable`]
+    /// or [`Retry::wait`] does for its kind, or ends with its error when it is final.
+    pub(super) async fn after(&mut self, failure: Failure, has_copy: bool) -> Result<(), Error> {
+        match failure {
+            Failure::Final(error) => Err(error),
+            Failure::Limited { reason, wait } => self.limited(reason, wait, has_copy).await,
+            Failure::Transient {
+                reason,
+                unreachable: true,
+                ..
+            } => self.unreachable(reason, has_copy).await,
+            Failure::Transient {
+                reason,
+                retry_after,
+                ..
+            } => self.wait(reason, retry_after, has_copy).await,
         }
     }
 }
