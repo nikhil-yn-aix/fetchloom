@@ -121,7 +121,6 @@ most adapters have a type with `parse` for an id, `from_link` for a pasted link 
 | `src/source/search.rs` | `search` across public catalogs, its candidates interleaved, and the public dataset of the same owner one typo from a hugging face or kaggle id the source would not show | `search`, `near` | `Candidate`, `Search`, `is_search`, `Near` |
 | `src/source/local.rs` | text that names something on this machine, never searched for or sent; the ref of imported files | `is_path`, `IMPORTED` | `reads_as_path`, `here`, `refused`, `is_imported`, `unlisted`, `changed`, `unpinned`, `no_newer`, `imported_elsewhere`, `several_imported_elsewhere` |
 | `src/source/doi.rs` | DOIs, routed by the host doi.org names, never by their prefix | `Doi::locate` |  |
-| `src/source/xml.rs` | a small XML reader for the answers of S3, azure and arXiv, without attributes, that refuses document type declarations | `parse` | `Element`, `unescape` |
 | `src/source/zenodo.rs` | zenodo records, with the MD5 zenodo states for every file | `Record` | `Record::resolve` |
 | `src/source/figshare.rs` | figshare articles, optionally at a version | `Article` | `Article::resolve` |
 | `src/source/dataverse.rs` | datasets on any dataverse install, by host and persistent id | `Dataset` | `Dataset::resolve` |
@@ -163,7 +162,6 @@ most adapters have a type with `parse` for an id, `from_link` for a pasted link 
 | `src/source/bucket/s3.rs` | S3's `ListObjectsV2`, following a bucket to its region | `list` |  |
 | `src/source/bucket/gcs.rs` | google cloud storage's JSON object list | `list` |  |
 | `src/source/bucket/azure.rs` | azure's `List Blobs`, with a SAS only for a container `azure_containers` lists | `list` |  |
-| `src/source/bucket/signing.rs` | which S3 requests go signed, with which keys and region | `Signing` | `Located`, `Signer`, `Keyed` |
 
 ## auth
 
@@ -182,6 +180,7 @@ a key lives where the source's own tools keep it, so one key serves both. `net` 
 | `src/auth/aws.rs` | AWS keys from the environment, the shared profile files or the program a profile names, bound to an endpoint: an S3-compatible one gets them only where the AWS settings say | `find` | `Identity`, `Source` |
 | `src/auth/aws/program.rs` | a profile's `credential_process`, or the AWS CLI's `configure export-credentials`, run by full path without a shell and read as version 1 JSON | `Program` | `Issued`, `words`, `installed` |
 | `src/auth/azure.rs` | azure storage's SAS and account key, where the az cli reads them, kept to one account, or the sign-in `AZURE_TOKEN_CREDENTIALS` chooses: the az cli's token or this machine's managed identity; what `fetchloom auth` lists of them | `find` | `Storage`, `AccountKey`, `SignIn`, `Token`, `cli_token`, `describe` |
+| `src/auth/azure/container.rs` | azure storage's names as the settings write them: accounts, containers and the SAS an entry of `azure_containers` may carry, which never shows | `AzureContainer`, `Sas` | `is_account`, `is_container`, `account_of` |
 | `src/auth/google.rs` | google's application default credentials, where google's own libraries look, the grant a token request sends, and the token in the answer | `find` | `Credentials`, `Token`, `grant`, `answer` |
 | `src/auth/process.rs` | a program that prints a credential: no shell, stdout read up to 64 KiB, stderr never | `printed` | `Ran`, `said` |
 | `src/auth/lease.rs` | a credential that expires, such as a google token or a program's AWS keys, held until shortly before it does, or for the run when it never does, with one fetch for every caller that needs a new one at once | `Lease` | `get`, `forget` |
@@ -206,9 +205,10 @@ a key lives where the source's own tools keep it, so one key serves both. `net` 
 | `src/net/pace.rs` | how often a host lets fetchloom ask, from its rate-limit headers or a spacing such as NCBI's, longer after it refuses for load, and which waits get a line | `Paces` | `Limit`, `Hold`, `Ticket`, `admit`, `heard`, `answered`, `pause`, `busy`, `told` |
 | `src/net/rate.rs` | the one byte budget every response in a run shares | `Rate` | `read`, `throttle` |
 | `src/net/relink.rs` | links a source gives only for a while: a fresh one by the stable link data.lock keeps, asked again once when it expired, and during a download only while it holds no slot | `Net::relinked`, `Net::refreshed` |  |
+| `src/net/rules.rs` | what sources say about requests to their hosts, as hooks the network calls without knowing any source: a source's refusal of a download, and drive's listing and file names | `Rules` | `Asking` |
 | `src/net/address.rs` | where a request may go: private addresses only for origins a person typed, named as a mirror or listed in `allowed_origins`; DNS; and proxies with the variables that name them | `Reach`, `Proxies` | `Typed`, `Resolver`, `is_private`, `named` |
 | `src/net/address/reach.rs` | whether the proxy carrying a request can be reached, so a dead proxy is named within seconds | `Proxies::carrier` | `Carrier`, `unreachable`, `watch`, `reached` |
-| `src/net/shown.rs` | which query names hold secrets, and links as messages and logs show them, every query value masked unless its name is known to be harmless | `Shown`, `mask_query` | `secret`, `depends_on_path` |
+| `src/net/s3.rs` | S3 buckets as the settings and links name them, and which S3 requests go signed, with which keys and region; a refusal's words by how the request went | `Signing`, `Bucket` | `Located`, `Signer`, `Keyed`, `with_version`, `unversioned` |
 | `src/net/sign.rs` | AWS signature version 4: the canonical request and the authorization header, on `hmac` and `sha2`, so the secret itself is never sent | `authorization` | `Keys`, `Scope`, `Request`, `canonical`, `amz_date` |
 | `src/net/google.rs` | which requests carry a google token: listed buckets once refused, and the drive requests `drive` lets through; and the token request | `Google` | `Located`, `Bearer`, `Authorized`, `google_token`, `post_grant` |
 | `src/net/google/drive.rs` | which drive api requests carry a token: items `drive_folders` lists and what google lists inside them | `Drive` |  |
@@ -312,6 +312,8 @@ every layer shares these small types and limits; [primitives](primitives.md) giv
 | `src/machine.rs` | what the machine allows: processors, available memory on linux inside cgroup limits and whether a cgroup holds it, open files, the processors online, and programs on PATH | `Machine` | `read`, `processors_online` |
 | `src/space.rs` | free and total space on the disk holding a folder, statvfs on unix and the volume list on windows, checked before a download starts; what that disk is formatted as, and the 4 GiB less one byte FAT32 holds in one file; the room a build needs | `free`, `Needs` | `short`, `Filesystem`, `cache_holds`, `peak`, `floor` |
 | `src/threads.rs` | the optional ceiling on local worker groups, and the scoped worker helper | `Threads`, `scoped` | `read`, `limit`, `archives` |
+| `src/shown.rs` | which query names hold secrets, and links as messages and logs show them, every query value masked unless its name is known to be harmless | `Shown`, `mask_query` | `secret`, `depends_on_path` |
+| `src/xml.rs` | a small XML reader for the answers of S3, azure and arXiv, without attributes, that refuses document type declarations | `parse` | `Element`, `unescape` |
 | `src/account.rs` | an account at one source, or a login for one host: the plain data a refusal's `Need` names, whose keys `auth` finds, checks and names | `Account` |  |
 | `src/error.rs` | failures with stable kinds, exit codes and advice, for people and scripts: details cut to the first few, a command's report so far, and the help for an answer only a newer fetchloom can read | `Error`, `Kind` | `FileFailure`, `exit_code`, `with_result`, `name`, `advice`, `details_up_to`, `with_report`, `report_answer`, `ISSUES` |
 | `src/stop.rs` | cancellation every task shares, as an `Error` or, for work on files, an `io::Error`; the first ctrl-c asks every task to wind down and keep what it has | `Stop` | `ask`, `asked`, `is_asked`, `check`, `check_io` |

@@ -216,7 +216,7 @@ impl Context {
             credentials,
             split: self.split,
         };
-        let signing = crate::source::Signing::new(
+        let signing = net::s3::Signing::new(
             self.settings.s3_buckets.value.clone(),
             Arc::new(crate::machine::env),
         );
@@ -238,6 +238,7 @@ impl Context {
             .with_memory(self.settings.memory.value)
             .with_rate(self.rate.clone())
             .with_allowed_origins(self.allowed())
+            .with_rules(crate::source::rules())
             .with_signing(signing)
             .with_google(google)
             .with_azure(azure)

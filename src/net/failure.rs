@@ -105,7 +105,7 @@ impl<'a> Retry<'a> {
         };
         let capped = self.tries + MOST_TRIES.saturating_sub(self.spent + 1);
         let mut most = (self.tries + retries + waits).min(capped);
-        if let Some(left) = self.net.paces.refusals_left(&super::paced(self.url)) {
+        if let Some(left) = self.net.paces.refusals_left(&self.net.paced(self.url)) {
             most = most.min(self.tries + left.saturating_sub(1));
         }
         (self.tries, most.max(self.tries))
@@ -240,7 +240,7 @@ impl<'a> Retry<'a> {
             )));
         }
         // a host that refused for load pauses its next request, and the wait says how long
-        let paced = super::paced(self.url);
+        let paced = self.net.paced(self.url);
         if self.net.paces.busy(&paced) {
             return Err(busy(self.url));
         }
@@ -271,6 +271,21 @@ impl<'a> Retry<'a> {
 }
 
 impl Net {
+    /// [`refusal`], in the source's own words for a download it refused.
+    pub(super) fn status_refusal(
+        &self,
+        url: &Url,
+        status: StatusCode,
+        headers: &HeaderMap,
+    ) -> Failure {
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            && let Some(error) = (self.rules.refused_download)(url, status.as_u16())
+        {
+            return Failure::Final(error);
+        }
+        refusal(url, status, headers)
+    }
+
     /// how often a request that stops making progress is tried again, as `FETCHLOOM_RETRIES`
     /// sets it.
     pub(crate) fn with_retries(mut self, retries: u32) -> Net {
@@ -368,11 +383,6 @@ pub(super) fn refusal(url: &Url, status: StatusCode, headers: &HeaderMap) -> Fai
             retry_after: retry_after(headers),
             unreachable: false,
         };
-    }
-    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-        && let Some(error) = crate::source::refused_download(url, code)
-    {
-        return Failure::Final(error);
     }
     let error = match status {
         StatusCode::NOT_FOUND | StatusCode::GONE => Error::new(
@@ -1560,8 +1570,9 @@ mod tests {
                     kept.lock().unwrap().push(wait);
                 }
             }),
-        );
-        let name = super::super::paced(&url);
+        )
+        .with_rules(crate::source::rules());
+        let name = net.paced(&url);
         let now = || tokio::time::Instant::now().into_std();
         let answer = |status, sent, share| pace::Answered {
             status,
@@ -1624,8 +1635,9 @@ mod tests {
                 }
             }),
         )
-        .with_retries(10);
-        let name = super::super::paced(&url);
+        .with_retries(10)
+        .with_rules(crate::source::rules());
+        let name = net.paced(&url);
         let mut retry = Retry::new(&net, &url);
         let refused = loop {
             let sent = net.pace(&url).await.unwrap().sent;

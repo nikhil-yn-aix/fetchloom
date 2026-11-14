@@ -21,6 +21,7 @@ mod plan;
 mod project;
 mod recipe;
 mod settings;
+mod shown;
 mod source;
 mod space;
 mod stop;
@@ -29,6 +30,7 @@ mod threads;
 mod units;
 mod volume;
 mod work;
+mod xml;
 
 #[cfg(test)]
 mod manual;

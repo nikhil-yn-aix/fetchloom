@@ -26,8 +26,6 @@ pub(crate) mod recorded;
 mod s2;
 pub(crate) mod search;
 
-pub(crate) use s2::Relink;
-mod xml;
 mod zenodo;
 
 use std::collections::HashSet;
@@ -37,13 +35,6 @@ use std::fmt;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use tracing::Instrument as _;
 use url::Url;
-
-pub(crate) use bucket::{
-    AzureContainer, Bucket, GcsBucket, Keyed, Sas, Signer, Signing, VERSION as AZURE_VERSION,
-    account_of as azure_account, is_account as is_azure_account,
-    is_container as is_azure_container, unversioned, with_version,
-};
-pub(crate) use drive::DriveId;
 
 use crate::digest::{Md5, Sha256};
 use crate::error::{Error, Kind};
@@ -256,7 +247,7 @@ impl Parsed {
         let without =
             "use a link that works without it, or download the file once with `fetchloom get`";
         Err(match &self.reference {
-            Reference::Url(url) if url.host_str().and_then(bucket::account_of).is_some() => error
+            Reference::Url(url) if url.host_str().and_then(crate::auth::azure::account_of).is_some() => error
                 .help(
                     "keep the SAS out of the link: list the container in azure_containers and set AZURE_STORAGE_SAS_TOKEN to the SAS, or download the file once with `fetchloom get`",
                 ),
@@ -677,6 +668,21 @@ pub(crate) fn byline(authors: &[String], year: Option<&str>) -> Option<String> {
     })
 }
 
+/// what the sources say about requests to their hosts, for the network to follow.
+pub(crate) fn rules() -> net::Rules {
+    net::Rules {
+        paced_as: arxiv::paced_as,
+        spacing,
+        most_at_once,
+        relink,
+        link_expired,
+        refused_download,
+        lfs_link,
+        drive_search: |net, root| Box::pin(drive::search(net, root)),
+        drive_name: |net, id| Box::pin(async move { Ok(drive::file(net, id).await?.name) }),
+    }
+}
+
 /// a download request with the source's response handling.
 pub(crate) fn fetch_plan(url: &Url) -> Fetch {
     let (from, divert) = drive::fetch_plan(url)
@@ -692,12 +698,12 @@ pub(crate) fn fetch_plan(url: &Url) -> Fetch {
 
 /// a file of a source's dataset whose download link the source gives only for a while, as
 /// semantic scholar's, by the stable link data.lock keeps: the request for a fresh link to it.
-pub(crate) fn relink(url: &Url) -> Option<Relink> {
-    s2::relink(url)
+fn relink(url: &Url) -> Option<Box<dyn net::Relink>> {
+    s2::relink(url).map(|relink| Box::new(relink) as Box<dyn net::Relink>)
 }
 
 /// whether a signed link a source gave for a while expires before `now`, or too soon after it.
-pub(crate) fn link_expired(link: &Url, now: std::time::SystemTime) -> bool {
+fn link_expired(link: &Url, now: std::time::SystemTime) -> bool {
     s2::link_expired(link, now)
 }
 
@@ -925,26 +931,6 @@ fn raw_link(url: &Url) -> Option<Url> {
         _ => return None,
     }
     Some(raw)
-}
-
-/// the error for a link that answered with a git-lfs pointer, the few lines a repository keeps
-/// in place of a file git-lfs stores apart, which say nothing of the data itself.
-pub(crate) fn lfs_pointer(url: &Url) -> Error {
-    let error = Error::new(
-        Kind::SourceInvalid,
-        format!(
-            "{} sent a git-lfs pointer, not the file it stands for",
-            net::Shown(url)
-        ),
-    );
-    match lfs_link(url) {
-        Some(link) => error.help(format!(
-            "git-lfs keeps that file apart from the repository: use {link} instead"
-        )),
-        None => error.help(
-            "git-lfs keeps that file apart from the repository: use the link its site gives to download the file itself",
-        ),
-    }
 }
 
 /// the link that serves the file git-lfs keeps for a raw repository link: github's media host,
@@ -1352,27 +1338,28 @@ mod tests {
         }
     }
 
-    /// the help gives the file's own link where the site has one, never repeating the query.
+    /// a raw repository link's file is served by the site's own link to it, never repeating the
+    /// query; another link has none.
     #[test]
     fn a_git_lfs_pointer_is_answered_with_the_link_of_its_file() {
-        for (link, help) in [
+        for (link, served) in [
             (
                 "https://raw.githubusercontent.com/lab/scans/main/data/model.bin?token=abc",
-                "git-lfs keeps that file apart from the repository: use https://media.githubusercontent.com/media/lab/scans/main/data/model.bin instead",
+                Some("https://media.githubusercontent.com/media/lab/scans/main/data/model.bin"),
             ),
             (
                 "https://gitlab.com/lab/vision/scans/-/raw/v1.0/data/model%20one.bin",
-                "git-lfs keeps that file apart from the repository: use https://gitlab.com/api/v4/projects/lab%2Fvision%2Fscans/repository/files/data%2Fmodel%20one%2Ebin/raw?ref=v1%2E0&lfs=true instead",
+                Some(
+                    "https://gitlab.com/api/v4/projects/lab%2Fvision%2Fscans/repository/files/data%2Fmodel%20one%2Ebin/raw?ref=v1%2E0&lfs=true",
+                ),
             ),
-            (
-                "https://example.org/model.bin",
-                "git-lfs keeps that file apart from the repository: use the link its site gives to download the file itself",
-            ),
+            ("https://example.org/model.bin", None),
         ] {
-            let error = lfs_pointer(&Url::parse(link).unwrap());
-            assert_eq!(error.kind, Kind::SourceInvalid, "{link}");
-            assert_eq!(error.help.as_deref(), Some(help), "{link}");
-            assert!(!format!("{error:?}").contains("abc"), "{link}");
+            assert_eq!(
+                lfs_link(&Url::parse(link).unwrap()).as_deref(),
+                served,
+                "{link}"
+            );
         }
     }
 

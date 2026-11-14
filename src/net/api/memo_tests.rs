@@ -319,11 +319,11 @@ fn refused_then_signed_listings_are_never_reused_as_anonymous_or_other_keys() {
         reply("200 OK", &[], b"second account"),
     ]);
     let url = base.join("private-bucket/?list-type=2").unwrap();
-    let bucket = crate::source::Bucket::parse(&format!("s3:{base}private-bucket")).unwrap();
+    let bucket = crate::net::s3::Bucket::parse(&format!("s3:{base}private-bucket")).unwrap();
     let endpoint = base.origin().ascii_serialization();
     let signing = |access: &'static str| {
         let endpoint = endpoint.clone();
-        crate::source::Signing::new(
+        crate::net::s3::Signing::new(
             vec![bucket.clone()],
             Arc::new(move |name: &str| match name {
                 "AWS_ACCESS_KEY_ID" => Some(access.into()),
@@ -339,7 +339,7 @@ fn refused_then_signed_listings_are_never_reused_as_anonymous_or_other_keys() {
     assert_eq!(first.text(), "first account");
     assert!(matches!(
         first.keyed,
-        Some(crate::source::Keyed::Signed { .. })
+        Some(crate::net::s3::Keyed::Signed { .. })
     ));
     assert!(matches!(
         net.metadata.find(anonymous),
@@ -380,13 +380,13 @@ fn refreshed_google_tokens_and_scopes_change_the_metadata_identity() {
         let _told = Told(&asked);
         let named = credentials.into_os_string();
         let google = crate::net::Google::new(
-            vec![crate::source::GcsBucket::parse("private-bucket").unwrap()],
+            vec![crate::net::google::GcsBucket::parse("private-bucket").unwrap()],
             Arc::new(move |name: &str| {
                 (name == "GOOGLE_APPLICATION_CREDENTIALS").then(|| named.clone())
             }),
         )
         .with_drive(vec![
-            crate::source::DriveId::parse("private_folder_123456789").unwrap(),
+            crate::net::google::DriveId::new("private_folder_123456789").unwrap(),
         ])
         .with_token_endpoint(Some(endpoint));
         let url = Url::parse(if drive {
@@ -519,7 +519,7 @@ fn azure_sas_values_and_anonymous_requests_cannot_share_a_metadata_entry() {
         Url::parse("https://lab.blob.core.windows.net/raw?restype=container&comp=list").unwrap();
     let azure = |sas: &'static str| {
         crate::net::Azure::new(
-            vec![crate::source::AzureContainer::parse("azure:lab/raw").unwrap()],
+            vec![crate::auth::azure::AzureContainer::parse("azure:lab/raw").unwrap()],
             Arc::new(move |name: &str| (name == "AZURE_STORAGE_SAS_TOKEN").then(|| sas.into())),
         )
     };

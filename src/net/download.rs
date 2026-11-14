@@ -348,7 +348,7 @@ enum Answer {
     /// the server sent a page, and the page says where the file is.
     Divert(Url),
     /// the link the source gave only for a while expired, so the source is asked for a fresh one.
-    Relink(Box<crate::source::Relink>),
+    Relink(Box<dyn super::Relink>),
 }
 
 /// what an answer said of the bytes it brought: the file name it gave, and whether they came as
@@ -363,7 +363,7 @@ enum Instead {
     /// the link a page points to.
     Divert(Url),
     /// a fresh link from the source, for one that expired.
-    Relink(Box<crate::source::Relink>),
+    Relink(Box<dyn super::Relink>),
 }
 
 /// splitting and request ownership across this file's retries.
@@ -526,10 +526,10 @@ impl Net {
         }
         // a link the source gives only for a while is asked for afresh by the stable one
         let relinked;
-        let fetch = match crate::source::relink(&fetch.from) {
+        let fetch = match (self.rules.relink)(&fetch.from) {
             Some(relink) => {
                 relinked = Fetch {
-                    from: self.relinked(&relink, None).await?,
+                    from: self.relinked(&*relink, None).await?,
                     ..fetch.clone()
                 };
                 &relinked
@@ -544,7 +544,7 @@ impl Net {
         let versioned = fetch
             .expect
             .sha256
-            .and_then(|_| crate::source::unversioned(&fetch.from));
+            .and_then(|_| super::s3::unversioned(&fetch.from));
         let Some((current, version)) = versioned else {
             return self.drive_download(fetch, cache, known, on).await;
         };
@@ -560,7 +560,7 @@ impl Net {
             mirror: fetch.mirror,
             page: fetch.page,
         };
-        let bucket = crate::source::Bucket::holding(&fetch.from);
+        let bucket = super::s3::Bucket::holding(&fetch.from);
         if bucket
             .as_ref()
             .is_some_and(|bucket| self.refuses_versions(bucket))
@@ -599,7 +599,7 @@ impl Net {
     }
 
     /// whether `bucket` refused this run an old version whose object as it is now matched.
-    fn refuses_versions(&self, bucket: &crate::source::Bucket) -> bool {
+    fn refuses_versions(&self, bucket: &super::s3::Bucket) -> bool {
         self.refuse_versions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -722,7 +722,7 @@ impl Net {
                 Ok(Answer::Relink(relink)) => {
                     // asking the source takes slots of its own, which these may be all of
                     Self::release_for_wait(&mut state.permits);
-                    from = self.refreshed(&relink, &from, &mut relinks).await?;
+                    from = self.refreshed(&*relink, &from, &mut relinks).await?;
                 }
                 Err(Failure::Final(err)) => return Err(err),
                 Err(Failure::Limited { reason, wait }) => {
@@ -845,7 +845,7 @@ impl Net {
             .send_body_holding(from, fetch.mirror, shape, holding)
             .await?;
         let answer_at = Instant::now();
-        let host = super::paced(&fetch.from);
+        let host = self.paced(&fetch.from);
         if let Some(super::Answering(waited)) = response.extensions().get() {
             self.heard.answered(&host, *waited);
         }
@@ -861,7 +861,8 @@ impl Net {
         if status == StatusCode::NOT_MODIFIED && earlier.is_none() && known.is_some() {
             return Ok(Answer::NotModified);
         }
-        let Some(offset) = starting_offset(from, status, &head, earlier.as_ref(), &validators)?
+        let Some(offset) =
+            self.starting_offset(from, status, &head, earlier.as_ref(), &validators)?
         else {
             return Ok(Answer::StartOver);
         };
@@ -919,7 +920,10 @@ impl Net {
                                 .map_err(|err| Failure::Final(local(&err)))?,
                         )
                     {
-                        return Err(Failure::Final(crate::source::lfs_pointer(&fetch.url)));
+                        return Err(Failure::Final(lfs_pointer(
+                            &fetch.url,
+                            (self.rules.lfs_link)(&fetch.url),
+                        )));
                     }
                     self.heard.received(
                         &host,
@@ -1015,7 +1019,7 @@ impl Net {
     ) -> Result<Result<reqwest::Response, Instead>, Failure> {
         let status = response.status();
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-            && let Some(keyed) = response.extensions().get::<crate::source::Keyed>()
+            && let Some(keyed) = response.extensions().get::<super::s3::Keyed>()
         {
             return Err(Failure::Final(keyed.refusal(from)));
         }
@@ -1062,15 +1066,15 @@ impl Net {
         {
             let head = response.headers().clone();
             if self.expired_link(from, response, expired).await? {
-                if let Some(relink) = crate::source::relink(&fetch.url) {
-                    return Ok(Err(Instead::Relink(Box::new(relink))));
+                if let Some(relink) = (self.rules.relink)(&fetch.url) {
+                    return Ok(Err(Instead::Relink(relink)));
                 }
                 return Err(failure::transient(format!(
                     "{} supplied an expired download link",
                     host(from)
                 )));
             }
-            return Err(failure::refusal(from, status, &head));
+            return Err(self.status_refusal(from, status, &head));
         }
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
             && let Some(error) = self.refused(from, response.url(), status, response.headers())
@@ -1080,7 +1084,7 @@ impl Net {
         // a source's link keeps its source's own refusal, whatever host refused it
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
             && response.url().origin() != from.origin()
-            && crate::source::refused_download(from, status.as_u16()).is_none()
+            && (self.rules.refused_download)(from, status.as_u16()).is_none()
             && crate::account::Account::from_host(&host(from).to_ascii_lowercase()).is_none()
         {
             let carried = response.extensions().get::<super::site::Sent>().is_some();
@@ -1432,37 +1436,40 @@ fn answered(
     validators
 }
 
-/// accepts a full body or a range that continues the same representation at the saved offset.
-fn starting_offset(
-    from: &Url,
-    status: StatusCode,
-    head: &header::HeaderMap,
-    earlier: Option<&(u64, Validators)>,
-    validators: &Validators,
-) -> Result<Option<u64>, Failure> {
-    match status {
-        StatusCode::OK => Ok(Some(0)),
-        // a server that ignores If-Range sends the rest of whatever version it holds now
-        StatusCode::PARTIAL_CONTENT => match (earlier, headers::range_start(head)) {
-            (Some((received, recorded)), Some(start))
-                if start == *received && !headers::changed(recorded, validators) =>
-            {
-                Ok(Some(*received))
-            }
-            (Some(_), _) => Ok(None),
-            // a range nobody asked for is the file only when it runs from the first byte to the
-            // stated last; anything else would be asked for again and again, or kept short
-            (None, Some(0))
-                if headers::total_length(head, status)
-                    .zip(headers::range_end(head))
-                    .is_some_and(|(total, end)| end.checked_add(1) == Some(total)) =>
-            {
-                Ok(Some(0))
-            }
-            (None, _) => Err(failure::refusal(from, status, head)),
-        },
-        StatusCode::RANGE_NOT_SATISFIABLE if earlier.is_some() => Ok(None),
-        status => Err(failure::refusal(from, status, head)),
+impl Net {
+    /// accepts a full body or a range that continues the same representation at the saved offset.
+    fn starting_offset(
+        &self,
+        from: &Url,
+        status: StatusCode,
+        head: &header::HeaderMap,
+        earlier: Option<&(u64, Validators)>,
+        validators: &Validators,
+    ) -> Result<Option<u64>, Failure> {
+        match status {
+            StatusCode::OK => Ok(Some(0)),
+            // a server that ignores If-Range sends the rest of whatever version it holds now
+            StatusCode::PARTIAL_CONTENT => match (earlier, headers::range_start(head)) {
+                (Some((received, recorded)), Some(start))
+                    if start == *received && !headers::changed(recorded, validators) =>
+                {
+                    Ok(Some(*received))
+                }
+                (Some(_), _) => Ok(None),
+                // a range nobody asked for is the file only when it runs from the first byte to the
+                // stated last; anything else would be asked for again and again, or kept short
+                (None, Some(0))
+                    if headers::total_length(head, status)
+                        .zip(headers::range_end(head))
+                        .is_some_and(|(total, end)| end.checked_add(1) == Some(total)) =>
+                {
+                    Ok(Some(0))
+                }
+                (None, _) => Err(self.status_refusal(from, status, head)),
+            },
+            StatusCode::RANGE_NOT_SATISFIABLE if earlier.is_some() => Ok(None),
+            status => Err(self.status_refusal(from, status, head)),
+        }
     }
 }
 
@@ -1524,6 +1531,26 @@ const LFS_LARGEST: u64 = 1024;
 /// whether a small file whose first bytes are `head` is a git-lfs pointer.
 fn is_lfs_pointer(head: &[u8]) -> bool {
     head.starts_with(LFS_POINTER)
+}
+
+/// the error for `url`, which answered with a git-lfs pointer rather than the file, with `link`,
+/// where its site serves the file itself, when its source knows.
+fn lfs_pointer(url: &Url, link: Option<String>) -> Error {
+    let error = Error::new(
+        Kind::SourceInvalid,
+        format!(
+            "{} sent a git-lfs pointer, not the file it stands for",
+            super::Shown(url)
+        ),
+    );
+    match link {
+        Some(link) => error.help(format!(
+            "git-lfs keeps that file apart from the repository: use {link} instead"
+        )),
+        None => error.help(
+            "git-lfs keeps that file apart from the repository: use the link its site gives to download the file itself",
+        ),
+    }
 }
 
 /// a pinned size bounds the download, so an answer stating another length is refused unread.

@@ -8,14 +8,15 @@ mod cookies;
 mod download;
 pub(crate) mod estimate;
 mod failure;
-mod google;
+pub(crate) mod google;
 mod headers;
 mod pace;
 mod rate;
 mod relink;
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 mod roots;
-mod shown;
+mod rules;
+pub(crate) mod s3;
 pub(crate) mod sign;
 pub(crate) mod site;
 pub(crate) mod speeds;
@@ -30,6 +31,7 @@ use reqwest::header::{self, HeaderName, HeaderValue};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
+pub(crate) use crate::shown::{Shown, depends_on_path, mask_query, secret};
 pub(crate) use address::Allowed;
 pub(crate) use api::{Api, Response};
 #[cfg(test)]
@@ -43,7 +45,7 @@ pub(crate) use failure::{MOST_RETRIES, MOVED_HELP, RETRIES, offline as offline_m
 pub(crate) use google::test_token_endpoint;
 pub(crate) use google::{Authorized, DriveAnswered, Google, Private};
 pub(crate) use rate::Rate;
-pub(crate) use shown::{Shown, depends_on_path, mask_query, secret};
+pub(crate) use rules::{Relink, Rules};
 
 use self::failure::Failure;
 use crate::error::{Error, Kind};
@@ -256,15 +258,17 @@ pub(crate) struct Net {
     sites: site::Sites,
     /// how each download hashes its bytes, which the run's settings give.
     hashing: crate::cache::Hashing,
+    /// what the sources say about requests to their hosts.
+    rules: Rules,
     /// which requests to S3 buckets go signed, and with which keys.
-    signing: crate::source::Signing,
+    signing: s3::Signing,
     /// which requests to cloud storage buckets carry a google token.
     google: Google,
     /// which requests to azure containers carry a SAS.
     azure: Azure,
     /// buckets that refused an old version this run, though the object as it is now matched its
     /// pin: they likely refuse every old version, so their objects are asked for as they are now.
-    refuse_versions: Mutex<std::collections::HashSet<crate::source::Bucket>>,
+    refuse_versions: Mutex<std::collections::HashSet<s3::Bucket>>,
     /// in mirror-only mode, the web mirrors' addresses, each ending in `/`: a request goes only
     /// below one of them, and only as a mirror's request.
     mirrors_only: Option<Vec<Url>>,
@@ -476,7 +480,8 @@ impl Net {
             credentials: LazyLock::new(Box::new(move || keys(given))),
             sites: site::Sites::default(),
             hashing: crate::cache::Hashing::default(),
-            signing: crate::source::Signing::default(),
+            rules: Rules::default(),
+            signing: s3::Signing::default(),
             google: Google::default(),
             azure: Azure::default(),
             refuse_versions: Mutex::default(),
@@ -548,6 +553,19 @@ impl Net {
         self.typed.allow(origins);
     }
 
+    /// follows the sources' `rules` about requests to their hosts.
+    pub(crate) fn with_rules(mut self, rules: Rules) -> Net {
+        self.paces = pace::Paces::spaced_by(rules.spacing);
+        self.rules = rules;
+        self
+    }
+
+    /// the name requests to `url`'s host are paced and counted under, which hosts limited
+    /// together share, as arXiv's do.
+    pub(crate) fn paced(&self, url: &Url) -> String {
+        self.rules.paced(url)
+    }
+
     /// hashes each download as `hashing` says, the run's batches and checksum processors.
     pub(crate) fn with_hashing(mut self, hashing: crate::cache::Hashing) -> Net {
         self.hashing = hashing;
@@ -555,7 +573,7 @@ impl Net {
     }
 
     /// signs requests for the S3 buckets `signing` lists, once S3 refused them without a key.
-    pub(crate) fn with_signing(mut self, signing: crate::source::Signing) -> Net {
+    pub(crate) fn with_signing(mut self, signing: s3::Signing) -> Net {
         self.signing = signing;
         self
     }
@@ -745,7 +763,7 @@ impl Net {
                 at,
                 share: fastrand::f64(),
             };
-            self.paces.answered(&paced(&hop), &answer);
+            self.paces.answered(&self.paced(&hop), &answer);
             pace::Paces::heard(ticket, limits, at);
             self.mark_site(&mut response, &hop, first_origin, &mut site_sent);
             if !renewed
@@ -825,6 +843,10 @@ impl Net {
             .check(&next)
             .map_err(|reason| Failure::Final(failure::refused(&next, &reason)))?;
         tracing::debug!(from = host(hop), to = host(&next), "redirect");
+        #[cfg(debug_assertions)]
+        let next = api::stand_in(&next)
+            .inspect(|local| self.typed(local))
+            .unwrap_or(next);
         Ok(Some(next))
     }
 
@@ -872,7 +894,7 @@ impl Net {
         shape: &impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
         first_origin: bool,
         (signer, tokened, blobbed): (
-            Option<&crate::source::Signer>,
+            Option<&s3::Signer>,
             &google::Tokened<'_>,
             &azure::Blobbed<'_>,
         ),
@@ -897,7 +919,7 @@ impl Net {
     /// are then forgotten. the refusal's body is read to learn why, then put back to read again.
     async fn keys_expired(
         &self,
-        signer: Option<&crate::source::Signer>,
+        signer: Option<&s3::Signer>,
         hop: &Url,
         response: &mut reqwest::Response,
     ) -> Result<bool, Failure> {
@@ -913,7 +935,7 @@ impl Net {
         let taken = std::mem::replace(response, http::Response::new(Vec::new()).into());
         let body;
         (*response, body) = self.read_back(taken, LARGEST_REFUSAL).await?;
-        if !crate::source::Signer::says_expired(response.status().as_u16(), &body) {
+        if !s3::Signer::says_expired(response.status().as_u16(), &body) {
             return Ok(false);
         }
         tracing::debug!(url = %Shown(hop), "S3 said the keys expired, so the request goes again with new ones");
@@ -1023,7 +1045,7 @@ impl Net {
         url: &Url,
         mut holding: Option<&mut Holding<'_>>,
     ) -> Result<pace::Ticket, Error> {
-        let name = paced(url);
+        let name = self.paced(url);
         loop {
             self.stop.check()?;
             if self.paces.busy(&name) {
@@ -1105,8 +1127,8 @@ impl Net {
     }
 
     fn slots(&self, url: &Url) -> Arc<Semaphore> {
-        let name = paced(url);
-        let most = crate::source::most_at_once(&name)
+        let name = self.paced(url);
+        let most = (self.rules.most_at_once)(&name)
             .map_or(self.host_jobs, |most| most.min(self.host_jobs));
         let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
         hosts
@@ -1178,12 +1200,6 @@ pub(crate) fn host(url: &Url) -> &str {
         .map_or("the server", |host| host.trim_end_matches('.'))
 }
 
-/// the name requests to `url`'s host are paced and counted under, which hosts limited together
-/// share, as arXiv's do.
-pub(crate) fn paced(url: &Url) -> String {
-    crate::source::paced_as(&host(url).to_ascii_lowercase())
-}
-
 /// where `response` redirects a request for `from`, when it is a redirect to an http or https
 /// link.
 fn redirect_target(from: &Url, response: &reqwest::Response) -> Option<Url> {
@@ -1219,7 +1235,8 @@ mod tests {
             credentials: Vec::new(),
             split: Splitting::WhenSlow,
         };
-        let net = Net::new(options, Arc::default(), Arc::default(), Arc::new(|_| {}));
+        let net = Net::new(options, Arc::default(), Arc::default(), Arc::new(|_| {}))
+            .with_rules(crate::source::rules());
         let link = |text: &str| Url::parse(text).unwrap();
         let held = net.try_permit(&link("https://export.arxiv.org/api/query"));
         assert!(held.is_some());

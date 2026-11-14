@@ -76,7 +76,7 @@ pub(crate) struct Response {
     /// reached the wrong region.
     pub(crate) region: Option<String>,
     /// how a request for an S3 bucket went out: signed with a key or not, and why.
-    pub(crate) keyed: Option<crate::source::Keyed>,
+    pub(crate) keyed: Option<super::s3::Keyed>,
     /// how a request for a cloud storage bucket went out: with a google token or not, and why.
     pub(crate) authorized: Option<super::Authorized>,
     /// how a request to google drive's api went out: with a google token or not, and whose.
@@ -124,7 +124,7 @@ impl Api for Net {
         let url = self.asking(url)?;
         if self
             .paces
-            .holds(&super::paced(&url), tokio::time::Instant::now().into_std())
+            .holds(&self.paced(&url), tokio::time::Instant::now().into_std())
         {
             return Err(Error::new(
                 Kind::NetworkStatus,
@@ -405,7 +405,7 @@ impl Net {
             .find_map(|link| response.url().join(&link).ok());
         let total = text(header::CONTENT_RANGE).as_deref().and_then(items_total);
         let region = text(header::HeaderName::from_static("x-amz-bucket-region"));
-        let keyed = response.extensions().get::<crate::source::Keyed>().cloned();
+        let keyed = response.extensions().get::<super::s3::Keyed>().cloned();
         let authorized = response.extensions().get::<super::Authorized>().cloned();
         let drive = response.extensions().get::<super::DriveAnswered>().cloned();
         let sent = response
@@ -493,76 +493,26 @@ fn test_endpoint(url: &Url) -> Option<Url> {
     Some(local)
 }
 
-/// the test server a CLI test stands in with for `url`'s host, a bucket's or a repository's, if
-/// it set one.
+/// the server `FETCHLOOM_TEST_HOSTS` names, which stands in for every host but this machine's
+/// own, so a docs example can run against recorded answers: `https://<host>/<path>` goes to
+/// `/<host>/<path>` there, with `:<port>` after the host when the link names a port.
 #[cfg(debug_assertions)]
 pub(super) fn stand_in(url: &Url) -> Option<Url> {
-    test_bucket(url)
-        .or_else(|| test_source(url))
-        .or_else(|| test_drive(url))
-}
-
-/// local object storage for CLI tests: a request to an S3, cloud storage or azure blob host goes
-/// to `/<host><path>` on the test server instead.
-#[cfg(debug_assertions)]
-fn test_bucket(url: &Url) -> Option<Url> {
-    let host = url.host_str()?;
-    let storage = host.ends_with(".amazonaws.com")
-        || host == "storage.googleapis.com"
-        || host.ends_with(".storage.googleapis.com")
-        || host.ends_with(".blob.core.windows.net");
-    if !storage {
+    let here = match url.host()? {
+        url::Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(address) => address.is_loopback(),
+        url::Host::Ipv6(address) => address.is_loopback(),
+    };
+    if here {
         return None;
     }
-    let mut local = local_test_server("FETCHLOOM_TEST_BUCKETS")?;
-    local.set_path(&format!("/{host}{}", url.path()));
-    local.set_query(url.query());
-    local.set_fragment(None);
-    Some(local)
-}
-
-/// a stand-in at `/<host><path>` on the test server for repositories whose CLI tests download.
-#[cfg(debug_assertions)]
-fn test_source(url: &Url) -> Option<Url> {
+    let mut local = local_test_server("FETCHLOOM_TEST_HOSTS")?;
     let host = url.host_str()?;
-    if !matches!(
-        host,
-        "datadryad.org"
-            | "data.mendeley.com"
-            | "huggingface.co"
-            | "api.github.com"
-            | "github.com"
-            | "gitlab.com"
-            | "www.ebi.ac.uk"
-            | "ftp.sra.ebi.ac.uk"
-            | "ftp.ncbi.nlm.nih.gov"
-            | "api.dandiarchive.org"
-            | "openneuro.org"
-            | "export.arxiv.org"
-            | "oaipmh.arxiv.org"
-            | "api.semanticscholar.org"
-    ) {
-        return None;
-    }
-    let mut local = local_test_server("FETCHLOOM_TEST_SOURCES")?;
-    local.set_path(&format!("/{host}{}", url.path()));
-    local.set_query(url.query());
-    local.set_fragment(None);
-    Some(local)
-}
-
-/// a stand-in at `/<host><path>` on the test server for google drive's folder pages, download
-/// host and api.
-#[cfg(debug_assertions)]
-fn test_drive(url: &Url) -> Option<Url> {
-    let host = url.host_str()?;
-    let drive = matches!(host, "drive.google.com" | "drive.usercontent.google.com")
-        || (host == "www.googleapis.com" && url.path().starts_with("/drive/"));
-    if !drive {
-        return None;
-    }
-    let mut local = local_test_server("FETCHLOOM_TEST_DRIVE")?;
-    local.set_path(&format!("/{host}{}", url.path()));
+    let named = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    local.set_path(&format!("/{named}{}", url.path()));
     local.set_query(url.query());
     local.set_fragment(None);
     Some(local)
