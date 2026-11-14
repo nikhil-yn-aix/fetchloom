@@ -158,6 +158,57 @@ fn rows_still_in_the_log_count_up_to_its_last_whole_commit() {
     assert_eq!(count(&other), 10);
 }
 
+/// sums `log`'s header and frames of `page_size` bytes again, as SQLite's writer does.
+fn summed(log: &mut [u8], page_size: usize) {
+    let big = be32(log, 0) == 0x377f_0683;
+    let mut sums = checksum((0, 0), &log[..24], big);
+    log[24..28].copy_from_slice(&sums.0.to_be_bytes());
+    log[28..32].copy_from_slice(&sums.1.to_be_bytes());
+    let frame = 24 + page_size;
+    for at in (32..=log.len() - frame).step_by(frame) {
+        sums = checksum(
+            checksum(sums, &log[at..at + 8], big),
+            &log[at + 24..at + frame],
+            big,
+        );
+        log[at + 16..at + 20].copy_from_slice(&sums.0.to_be_bytes());
+        log[at + 20..at + 24].copy_from_slice(&sums.1.to_be_bytes());
+    }
+}
+
+/// a log whose page size is not the database's adds nothing: one SQLite wrote for a database
+/// of other pages, or this database's own frames under a header that names another size. SQLite
+/// before 3.54.0 read such a pair into memory it had not filled (CVE-2026-119375).
+#[test]
+fn a_log_of_another_page_size_adds_nothing() {
+    let folder = tempfile::tempdir().unwrap();
+    let logged = |name: &str, page_size: u32| {
+        let path = folder.path().join(name);
+        let db = written(&path, page_size, "WAL");
+        insert(&db, 0..10);
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        insert(&db, 10..30);
+        let mut log = path.as_os_str().to_owned();
+        log.push("-wal");
+        (std::fs::read(&path).unwrap(), std::fs::read(log).unwrap())
+    };
+    let (file, log) = logged("small.sqlite", 1024);
+    let (_, larger) = logged("large.sqlite", 4096);
+    let count = |log: &[u8]| {
+        Database::parse(file.clone(), Some(log))
+            .unwrap()
+            .rows("cookies", &["name"])
+            .unwrap()
+            .len()
+    };
+    assert_eq!(count(&log), 30);
+    assert_eq!(count(&larger), 10);
+    let mut renamed = log.clone();
+    renamed[8..12].copy_from_slice(&2048_u32.to_be_bytes());
+    summed(&mut renamed, 1024);
+    assert_eq!(count(&renamed), 10);
+}
+
 #[test]
 fn what_is_no_database_is_refused_and_a_missing_table_named() {
     for bytes in [
@@ -188,6 +239,7 @@ fn columns_are_read_from_the_statement_that_made_the_table() {
          name TEXT, \"value\" TEXT, [host] TEXT, expiry INTEGER DEFAULT (1 + 2), \
          CONSTRAINT moz_uniqueid UNIQUE (name, host, path, originAttributes))",
     )
+    .unwrap()
     .into_iter()
     .map(|column| (column.name, column.rowid, column.default))
     .collect();
@@ -284,7 +336,11 @@ fn a_row_older_than_a_column_reads_its_default() {
 #[test]
 fn a_broken_statement_or_row_is_refused_without_a_panic() {
     for sql in [")(", "CREATE TABLE t ) (", ")x(a TEXT", "CREATE TABLE t(a"] {
-        let read: Vec<String> = columns(sql).into_iter().map(|column| column.name).collect();
+        let read: Vec<String> = columns(sql)
+            .unwrap()
+            .into_iter()
+            .map(|column| column.name)
+            .collect();
         let expected: &[&str] = if sql.ends_with("(a") || sql.ends_with("TEXT") {
             &["a"]
         } else {
@@ -308,11 +364,51 @@ fn a_default_in_parentheses_of_any_depth_reads_without_running_out_of_stack() {
         "( ".repeat(deep),
         ") ".repeat(deep)
     );
-    let read = columns(&nested);
+    let read = columns(&nested).unwrap();
     assert_eq!(read.len(), 2);
     assert_eq!(read[0].default, Some(Value::Integer(7)));
     let unclosed = format!("CREATE TABLE t(a INTEGER DEFAULT {}7)", "(".repeat(deep));
-    assert_eq!(columns(&unclosed)[0].default, None);
+    assert_eq!(columns(&unclosed).unwrap()[0].default, None);
+}
+
+/// a table's statement of more than 1 MiB, or of more columns than SQLite lets a table have,
+/// 32,767 at its highest setting, is refused before it is taken apart: one of 128 MiB would
+/// make some 64 million columns of 6 GB.
+#[test]
+fn a_statement_of_more_bytes_or_columns_than_a_table_takes_is_refused() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("cookies.sqlite");
+    let db = written(&path, 4096, "DELETE");
+    insert(&db, 0..3);
+    let read = |sql: &str| {
+        db.execute_batch("PRAGMA writable_schema = ON").unwrap();
+        db.execute(
+            "UPDATE sqlite_master SET sql = ?1 WHERE name = 'cookies'",
+            [sql],
+        )
+        .unwrap();
+        Database::open(&path)
+            .unwrap()
+            .rows("cookies", &["name"])
+            .map(|rows| rows.len())
+    };
+    let refused = |read: Result<usize, Broken>, why: &str| {
+        assert!(
+            read.as_ref().is_err_and(|Broken(said)| said.contains(why)),
+            "{why}: {read:?}"
+        );
+    };
+    let made = "CREATE TABLE cookies (id INTEGER PRIMARY KEY, name TEXT, value TEXT, raw BLOB, \
+                number INTEGER, ratio REAL";
+    let padded = |length: usize| format!("{made}{})", " ".repeat(length - made.len() - 1));
+    assert_eq!(read(&padded(1 << 20)), Ok(3));
+    refused(read(&padded((1 << 20) + 1)), "longer");
+    let more = |count: usize| {
+        let added: Vec<String> = (0..count).map(|at| format!("c{at}")).collect();
+        format!("{made}, {})", added.join(", "))
+    };
+    assert_eq!(read(&more(32_767 - 6)), Ok(3));
+    refused(read(&more(32_768 - 6)), "columns");
 }
 
 /// SQLite's variable-length integer for `value`, as `varint` reads it.
@@ -501,16 +597,7 @@ fn pages_and_bytes_are_kept_to_what_the_files_hold() {
     let frame = 24 + 1024;
     let last = 32 + (log.len() - 32) / frame * frame - frame;
     log[last + 4..last + 8].copy_from_slice(&u32::MAX.to_be_bytes());
-    let mut sums = checksum((0, 0), &log[..24], false);
-    for at in (32..log.len()).step_by(frame) {
-        sums = checksum(
-            checksum(sums, &log[at..at + 8], false),
-            &log[at + 24..at + frame],
-            false,
-        );
-        log[at + 16..at + 20].copy_from_slice(&sums.0.to_be_bytes());
-        log[at + 20..at + 24].copy_from_slice(&sums.1.to_be_bytes());
-    }
+    summed(&mut log, 1024);
     let held = u32::try_from(file.len() / 1024 + (log.len() - 32) / frame).unwrap();
     let database = Database::parse(file.clone(), Some(&log)).unwrap();
     assert!(database.pages <= held, "{} pages", database.pages);

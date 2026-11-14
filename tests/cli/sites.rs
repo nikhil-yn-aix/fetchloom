@@ -294,55 +294,65 @@ fn a_sign_in_page_after_a_saved_token_names_the_command_that_saves_a_new_one() -
 
 /// a website that refuses a link and names no way in is offered each way to sign in: in its
 /// help, and at a terminal as a choice that saves the key and runs the command again.
-/// a page the site moved the link to, as a release's latest notes are, is the data when asked
-/// for, though a saved token went; unasked, the help names the link the page is at.
+/// a page the site moved the link to, below the link's own path, as a release's notes moved to
+/// their newest version are, is the data when asked for, though a saved token went; unasked, or
+/// moved beside the link, the help names the link the page is at, which works when asked for.
 #[test]
 fn a_page_a_signed_in_site_moved_the_link_to_is_the_data_when_asked() -> Result {
     let sandbox = Sandbox::new()?;
     let notes = b"<html><body>the v3 notes</body></html>";
     let length = notes.len().to_string();
+    let page = || {
+        reply(
+            "200 OK",
+            &[("Content-Type", "text/html"), ("Content-Length", &length)],
+            notes,
+        )
+    };
+    let moved = |location: &str| {
+        reply(
+            "302 Found",
+            &[("Location", location), ("Content-Length", "0")],
+            b"",
+        )
+    };
     let site = Routes::start(vec![
-        (
-            "/latest".to_owned(),
-            reply(
-                "302 Found",
-                &[("Location", "/v3/"), ("Content-Length", "0")],
-                b"",
-            ),
-        ),
-        (
-            "/v3/".to_owned(),
-            reply(
-                "200 OK",
-                &[("Content-Type", "text/html"), ("Content-Length", &length)],
-                notes,
-            ),
-        ),
+        ("/notes".to_owned(), moved("/notes/v3/")),
+        ("/notes/v3/".to_owned(), page()),
+        ("/latest".to_owned(), moved("/v3/")),
+        ("/v3/".to_owned(), page()),
     ])?;
     sign_in_with_token(&sandbox, &host_of(&site), "t-1")?;
-    let latest = format!("{}/latest", site.url);
-    let unasked = sandbox.run(&["get", &latest, "-o", "v3.html"])?;
-    let stderr = text(&unasked.stderr)?;
-    assert_eq!(unasked.status.code(), Some(40), "{stderr}");
-    assert!(
-        stderr.contains(&format!(
-            "if that page itself is the data, ask for it by the link it is at, {}/v3/, with --web-page",
-            site.url
-        )),
-        "{stderr}"
-    );
+    let told = |output: &std::process::Output, at: &str| -> Result {
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(40), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "if that page itself is the data, ask for it by the link it is at, {}{at}, with --web-page",
+                site.url
+            )),
+            "{stderr}"
+        );
+        Ok(())
+    };
+    let link = |path: &str| format!("{}{path}", site.url);
+    told(
+        &sandbox.run(&["get", &link("/notes"), "-o", "v3.html"])?,
+        "/notes/v3/",
+    )?;
     assert!(!sandbox.work().join("v3.html").exists());
-    let asked = sandbox.run(&["get", &latest, "-o", "v3.html", "--web-page"])?;
+    let asked = sandbox.run(&["get", &link("/notes"), "-o", "v3.html", "--web-page"])?;
     assert!(asked.status.success(), "{}", text(&asked.stderr)?);
     assert_eq!(std::fs::read(sandbox.work().join("v3.html"))?, notes);
+    let beside = ["get", &link("/latest"), "-o", "latest.html", "--web-page"];
+    told(&sandbox.run(&beside)?, "/v3/")?;
+    assert!(!sandbox.work().join("latest.html").exists());
+    let at = sandbox.run(&["get", &link("/v3/"), "-o", "latest.html", "--web-page"])?;
+    assert!(at.status.success(), "{}", text(&at.stderr)?);
+    assert_eq!(std::fs::read(sandbox.work().join("latest.html"))?, notes);
     assert_eq!(
         heard(&site, "authorization"),
-        [
-            Some("bearer t-1".to_owned()),
-            Some("bearer t-1".to_owned()),
-            Some("bearer t-1".to_owned()),
-            Some("bearer t-1".to_owned())
-        ]
+        vec![Some("bearer t-1".to_owned()); 7]
     );
     Ok(())
 }
@@ -634,16 +644,21 @@ fn saved_cookies(sandbox: &Sandbox, host: &str, expires: i64) -> Result {
 
 /// the target and cookie of each request `server` took, a check that asks nothing left out.
 fn cookies_by_target(server: &Routes) -> Vec<(String, Option<String>)> {
+    by_target(server, "cookie")
+}
+
+/// the target of each request `server` took, with the value of its field `name`, lowercased.
+fn by_target(server: &Routes, name: &str) -> Vec<(String, Option<String>)> {
     server
         .requests()
         .iter()
         .filter_map(|head| {
             let target = head.lines().next()?.split(' ').nth(1)?.to_owned();
-            let cookie = head.lines().find_map(|line| {
+            let value = head.lines().find_map(|line| {
                 let (field, value) = line.split_once(':')?;
-                (field == "cookie").then(|| value.trim().to_owned())
+                (field == name).then(|| value.trim().to_owned())
             });
-            Some((target, cookie))
+            Some((target, value))
         })
         .collect()
 }
@@ -720,6 +735,105 @@ fn a_cookie_a_signed_in_site_sets_goes_only_where_its_credential_may() -> Result
         [
             ("http://data.lab/renew".to_owned(), None),
             ("http://files.data.lab/file.csv".to_owned(), None)
+        ]
+    );
+    Ok(())
+}
+
+/// the cookies a signed-in site sets go back to it after a redirect through another origin, as
+/// any cookie jar sends them, while its saved token stays on the first origin.
+#[test]
+fn a_signed_in_sites_cookies_go_back_to_it_after_a_redirect_elsewhere() -> Result {
+    let sandbox = Sandbox::new()?;
+    let moved = |location: &str, cookie: Option<&str>| {
+        let mut headers = vec![("Location", location), ("Content-Length", "0")];
+        headers.extend(cookie.map(|cookie| ("Set-Cookie", cookie)));
+        reply("302 Found", &headers, b"")
+    };
+    let site = Routes::start(vec![("/data.csv".to_owned(), file(b"a,b\n", "\"v1\""))])?;
+    let other = Routes::start(vec![])?;
+    site.change(vec![(
+        "/start".to_owned(),
+        moved(
+            &format!("{}/bounce", other.url),
+            Some("session=s-new; Path=/"),
+        ),
+    )]);
+    other.change(vec![(
+        "/bounce".to_owned(),
+        moved(&format!("{}/data.csv", site.url), None),
+    )]);
+    sign_in_with_token(&sandbox, &host_of(&site), "t-secret")?;
+    sandbox.allow(&other.url);
+    let output = sandbox.run(&["get", &format!("{}/start", site.url), "-o", "out.csv"])?;
+    assert!(output.status.success(), "{}", text(&output.stderr)?);
+    assert_eq!(
+        cookies_by_target(&site),
+        [
+            ("/start".to_owned(), None),
+            ("/data.csv".to_owned(), Some("session=s-new".to_owned()))
+        ]
+    );
+    assert_eq!(
+        by_target(&site, "authorization"),
+        [
+            ("/start".to_owned(), Some("bearer t-secret".to_owned())),
+            ("/data.csv".to_owned(), None)
+        ]
+    );
+    assert_eq!(cookies_by_target(&other), [("/bounce".to_owned(), None)]);
+    assert_eq!(
+        by_target(&other, "authorization"),
+        [("/bounce".to_owned(), None)]
+    );
+    Ok(())
+}
+
+/// a cookie the run's shared jar keeps, as a session a host with a `.netrc` login sets, goes
+/// back only where a saved key may go: straight to this machine, but not through a proxy, which
+/// reads a plain http request whole.
+#[test]
+fn the_shared_jar_sends_nothing_where_no_key_may_go() -> Result {
+    let sandbox = Sandbox::new()?;
+    let proxy = Proxy::start()?;
+    let lab = Routes::start(vec![
+        (
+            "/first".to_owned(),
+            reply(
+                "302 Found",
+                &[
+                    ("Location", "/data.csv"),
+                    ("Set-Cookie", "sid=s-lab; Path=/"),
+                    ("Content-Length", "0"),
+                ],
+                b"",
+            ),
+        ),
+        ("/data.csv".to_owned(), file(b"a,b\n", "\"v1\"")),
+    ])?;
+    let login = with_stdin(
+        sandbox.command(&["auth", "login", &host_of(&lab), "--with-token"]),
+        "ada:pw-lab\n",
+    )?;
+    assert!(login.status.success(), "{}", text(&login.stderr)?);
+    let link = format!("{}/first", lab.url);
+    let straight = sandbox.run(&["get", &link, "--dir", "straight"])?;
+    assert!(straight.status.success(), "{}", text(&straight.stderr)?);
+    let proxied = sandbox
+        .command(&["get", &link, "--dir", "proxied"])
+        .env("HTTP_PROXY", &proxy.url)
+        .env("NO_PROXY", "")
+        .env("no_proxy", "")
+        .output()?;
+    assert!(proxied.status.success(), "{}", text(&proxied.stderr)?);
+    assert_eq!(proxy.asked().len(), 2);
+    assert_eq!(
+        cookies_by_target(&lab),
+        [
+            ("/first".to_owned(), None),
+            ("/data.csv".to_owned(), Some("sid=s-lab".to_owned())),
+            ("/first".to_owned(), None),
+            ("/data.csv".to_owned(), None)
         ]
     );
     Ok(())
@@ -813,13 +927,18 @@ fn cookies_from_firefox_are_shown_and_saved_only_with_a_yes() -> Result {
     let asked = sandbox.run(&["auth", "login", &host, "--browser", "firefox"])?;
     let stderr = text(&asked.stderr)?;
     assert_eq!(asked.status.code(), Some(1), "{stderr}");
-    let profile = std::path::Path::new("~").join(if cfg!(windows) {
-        "Mozilla/Firefox/Profiles/q1w2e3r4.default-release"
+    let folder: &[&str] = if cfg!(windows) {
+        &["Mozilla", "Firefox"]
     } else if cfg!(target_os = "macos") {
-        "Library/Application Support/Firefox/Profiles/q1w2e3r4.default-release"
+        &["Library", "Application Support", "Firefox"]
     } else {
-        ".mozilla/firefox/Profiles/q1w2e3r4.default-release"
-    });
+        &[".mozilla", "firefox"]
+    };
+    let profile: std::path::PathBuf = ["~"]
+        .iter()
+        .chain(folder)
+        .chain(&["Profiles", "q1w2e3r4.default-release"])
+        .collect();
     for told in [
         format!(
             "Found 1 cookie for {host} in firefox's profile {}\n",

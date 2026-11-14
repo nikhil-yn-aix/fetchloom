@@ -311,6 +311,25 @@ fn a_cookie_a_signed_in_site_sets_stays_with_the_site() {
     );
 }
 
+/// the run's shared jar sends a cookie only where a saved credential may go: over https, and
+/// never over plain http to a host off this machine that `allowed_origins` does not list.
+#[test]
+fn the_shared_jar_sends_nothing_over_plain_http_off_this_machine() {
+    use reqwest::cookie::CookieStore as _;
+
+    let net = net(Vec::new());
+    let cookies = &net.wire().unwrap().cookies;
+    let value = HeaderValue::from_static("sid=s-1; Path=/");
+    let url = |text: &str| Url::parse(text).unwrap();
+    cookies.set_cookies(&mut std::iter::once(&value), &url("http://mirror.lab/x"));
+    assert_eq!(cookies.cookies(&url("http://mirror.lab/y")), None);
+    assert_eq!(cookies.snapshot(&url("http://mirror.lab/y")).0, None);
+    assert_eq!(
+        cookies.cookies(&url("https://mirror.lab/y")),
+        Some(HeaderValue::from_static("sid=s-1"))
+    );
+}
+
 #[test]
 fn saved_cookies_never_follow_a_redirect_off_their_first_origin() {
     let session = Site::new(
@@ -463,13 +482,15 @@ fn a_web_page_after_a_saved_credential_went_is_its_sign_in_page() {
 }
 
 /// a page a redirect led the link to, as a site's `www.` or a release's latest version does,
-/// is the data when asked for, on the same site, at a link that names no sign-in page; anywhere
-/// else it is refused, asked or not, and the help names the link the page is at.
+/// is the data when asked for, on the same site, at the link's path or below it, at a link that
+/// names no sign-in page; anywhere else it is refused, asked or not, and the help names the link
+/// the page is at.
 #[test]
 fn a_page_a_redirect_led_to_is_the_data_on_its_own_site_alone() {
     let net = net(vec![token("data.lab", "t-1"), token("www.data.lab", "t-1")]);
-    // a page the link was sent on to, asked for, counts when it stays on the site and is no
-    // sign-in page by its path or its way back; anywhere else it is refused whatever was asked
+    // a page the link was sent on to, asked for, counts when it stays on the site, at the link's
+    // path or below it, which every path is under the root, and is no sign-in page by its path or
+    // its way back. anywhere else it is refused whatever was asked
     for (link, from, refused) in [
         ("https://data.lab/files/1", "https://data.lab/login", true),
         (
@@ -488,7 +509,40 @@ fn a_page_a_redirect_led_to_is_the_data_on_its_own_site_alone() {
             "https://data.lab/docs?v=2",
             false,
         ),
-        ("https://data.lab/latest", "https://data.lab/v3/", false),
+        ("https://data.lab/latest", "https://data.lab/v3/", true),
+        (
+            "https://data.lab/notes",
+            "https://data.lab/notes/v3/",
+            false,
+        ),
+        (
+            "https://data.lab/notes/",
+            "https://data.lab/notes/v3",
+            false,
+        ),
+        (
+            "https://data.lab/files",
+            "https://data.lab/files-old/1",
+            true,
+        ),
+        (
+            "https://data.lab/files/1",
+            "https://data.lab/files/1/login",
+            true,
+        ),
+        (
+            "https://data.lab/files/1",
+            "https://data.lab/files/1/v2?next=%2Ffiles%2F1",
+            true,
+        ),
+        ("https://data.lab/", "https://data.lab/v3/", false),
+        ("https://data.lab", "https://www.data.lab/", false),
+        ("https://data.lab/", "https://data.lab/login", true),
+        (
+            "https://data.lab/",
+            "https://data.lab/portal?next=%2F",
+            true,
+        ),
         (
             "https://data.lab/report",
             "https://www.data.lab/report",
@@ -528,8 +582,13 @@ fn a_page_a_redirect_led_to_is_the_data_on_its_own_site_alone() {
             "{link} from {from}"
         );
     }
-    // unasked, a page the link was sent on to is refused on the site too, and the help points
-    // at the link the page is at rather than at --web-page alone
+}
+
+/// unasked, a page a redirect led the link to is refused on the site too, and the help points at
+/// the link the page is at rather than at --web-page alone.
+#[test]
+fn an_unasked_page_a_redirect_led_to_is_refused_with_its_own_link() {
+    let net = net(vec![token("data.lab", "t-1")]);
     let moved = judged(
         &net,
         "https://data.lab/latest",

@@ -9,6 +9,7 @@ use reqwest::StatusCode;
 use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
 use url::{Host, Url};
 
+use super::address::{Proxies, Typed};
 use super::{Net, Shown};
 use crate::auth::Account;
 use crate::error::{Error, Kind};
@@ -208,7 +209,7 @@ impl Sent {
 /// credential went for `link`, as a site sends its sign-in page once a session ends. a page the
 /// link itself answered with is the data when the person `asked` for a page or its own name
 /// says it is one; a page a redirect led to, at another origin or path, only when asked for, on
-/// the same site, at a link that names no sign-in page.
+/// the same site, where [`beneath`] allows, at a link that names no sign-in page.
 pub(super) fn sign_in_page(
     response: &reqwest::Response,
     answered: &Url,
@@ -224,8 +225,18 @@ pub(super) fn sign_in_page(
     if !moved {
         return (!(asked || names_a_page(answered))).then(|| sent.signed_out(answered));
     }
-    let kept = asked && same_site(link, answered) && !names_a_sign_in(answered);
+    let kept =
+        asked && same_site(link, answered) && beneath(link, answered) && !names_a_sign_in(answered);
     (!kept).then(|| sent.moved_out(answered))
+}
+
+/// whether `answered` is at `link`'s path or below it, a whole part at a time, as a release's
+/// latest notes move below their link. every path is below a link to a site's root.
+fn beneath(link: &Url, answered: &Url) -> bool {
+    let base = link.path().trim_end_matches('/');
+    let path = answered.path().trim_end_matches('/');
+    path.strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// whether `answered` is on `link`'s site: its host, but for a leading `www.`, on the same port,
@@ -320,6 +331,23 @@ fn bare_host(url: &Url) -> String {
     }
 }
 
+/// whether a saved credential, or a cookie the run's shared jar keeps, may go with a request for
+/// `url`: over https, or over plain http to this machine or to an origin `allowed_origins` lists,
+/// a network a person vouched for, when none of `proxies` carries it. anywhere else plain http
+/// would show it to everyone on the way, and a proxy reads a plain http request whole.
+pub(super) fn carried(typed: &Typed, proxies: &Proxies, url: &Url) -> bool {
+    match url.scheme() {
+        "https" => true,
+        "http" => vouched(typed, url) && proxies.carrier(url).is_none(),
+        _ => false,
+    }
+}
+
+/// whether `url` is on this machine or an origin `allowed_origins` lists.
+fn vouched(typed: &Typed, url: &Url) -> bool {
+    is_loopback(url) || typed.allows(url)
+}
+
 /// whether `url` names this machine: a loopback address, or `localhost`.
 fn is_loopback(url: &Url) -> bool {
     match url.host() {
@@ -381,55 +409,60 @@ impl Net {
         self
     }
 
-    /// whether a saved credential may go with a request for `url`: over https, or over plain
-    /// http to this machine or to an origin `allowed_origins` lists, a network a person vouched
-    /// for, when no proxy carries it. anywhere else plain http would show the credential to
-    /// everyone on the way, and a proxy reads a plain http request whole.
+    /// whether a saved credential may go with a request for `url`, as [`carried`] judges.
     pub(super) fn carries(&self, url: &Url) -> bool {
-        match url.scheme() {
-            "https" => true,
-            "http" => {
-                self.vouched(url)
-                    && self
-                        .wire()
-                        .is_ok_and(|wire| wire.proxies.carrier(url).is_none())
-            }
-            _ => false,
-        }
+        url.scheme() == "https"
+            || self
+                .wire()
+                .is_ok_and(|wire| carried(&self.typed, &wire.proxies, url))
     }
 
     /// whether `url` is on this machine or an origin `allowed_origins` lists.
     fn vouched(&self, url: &Url) -> bool {
-        is_loopback(url) || self.typed.allows(url)
+        vouched(&self.typed, url)
     }
 
     /// the saved credential for the host and port of `url`, when one may go with a request on
     /// its `first_origin`.
     fn site(&self, url: &Url, first_origin: bool) -> Option<&Site> {
-        if !first_origin || !self.carries(url) {
+        if !first_origin {
+            return None;
+        }
+        self.site_of(url)
+    }
+
+    /// the website with a saved credential at the host and port of `url`, when a request may
+    /// carry what it keeps there.
+    fn site_of(&self, url: &Url) -> Option<&Site> {
+        if !self.carries(url) {
             return None;
         }
         self.sites.0.iter().find(|site| site.is_for(url))
     }
 
-    /// the headers a website's saved credential adds to a request for `url` on its
-    /// `first_origin`: its own, and a cookie header with its cookies that apply, the ones the
-    /// site set this run, which go nowhere else, and the run's shared ones for the link.
+    /// the headers a website with a saved credential adds to a request for `url`: on its
+    /// `first_origin`, its own and a cookie header with its saved cookies that apply; on any hop,
+    /// as on the way back from another origin, the cookies the site set this run that apply,
+    /// which go nowhere else, with the run's shared ones for the link.
     pub(super) fn site_headers(
         &self,
         url: &Url,
         first_origin: bool,
     ) -> Vec<(HeaderName, HeaderValue)> {
-        let Some(site) = self.site(url, first_origin) else {
+        let Some(site) = self.site_of(url) else {
             return Vec::new();
         };
-        let mut headers = site.headers.clone();
-        let now = SystemTime::now();
-        let cookies: Vec<&Cookie> = site
-            .cookies
-            .iter()
-            .filter(|cookie| cookie.applies(url, now))
-            .collect();
+        let (mut headers, cookies) = if first_origin {
+            let now = SystemTime::now();
+            let cookies: Vec<&Cookie> = site
+                .cookies
+                .iter()
+                .filter(|cookie| cookie.applies(url, now))
+                .collect();
+            (site.headers.clone(), cookies)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let jar = self.wire().ok().map(|wire| &wire.cookies);
         let kept = jar.and_then(|jar| jar.kept(&site.named(), url));
         if !cookies.is_empty() || kept.is_some() {
@@ -440,11 +473,14 @@ impl Net {
             }
         }
         // the header names only; the values are the secret
-        tracing::debug!(
-            host = site.host,
-            headers = headers.len(),
-            "sending a site's saved credential"
-        );
+        if !headers.is_empty() {
+            tracing::debug!(
+                host = site.host,
+                headers = headers.len(),
+                first_origin,
+                "sending a site's credential or the cookies it set"
+            );
+        }
         headers
     }
 
