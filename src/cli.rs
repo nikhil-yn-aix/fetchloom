@@ -257,8 +257,9 @@ impl Context {
     }
 }
 
-/// warns once per run about a `.netrc` other users can open and about keys no request header
-/// can carry, so a command that quietly signs in without them says why.
+/// warns once per run about a `.netrc` other users can open, a key file of fetchloom's own it
+/// cannot read and keys no request header can carry, so a command that quietly signs in without
+/// them says why.
 fn caution(
     output: &Output,
     cautioned: &std::sync::atomic::AtomicBool,
@@ -277,6 +278,13 @@ fn caution(
                 path.display()
             ),
             &format!("limit it to yourself with `chmod 600 {}`", path.display()),
+        );
+    }
+    if let Some(error) = crate::auth::store::unreadable(&crate::machine::env) {
+        output.warn_with(
+            Warning::AuthUnusable,
+            &error.message,
+            error.help.as_deref().unwrap_or_default(),
         );
     }
     for credential in credentials {
@@ -556,14 +564,18 @@ fn open_unheld() -> Result<Cache, Error> {
         )
         .help("set FETCHLOOM_CACHE to a folder fetchloom may write to"));
     }
+    let existed = root.is_dir();
     Cache::open(root.clone()).map_err(|err| {
-        moved_by_variable(
-            Error::io(
-                format_args!("could not open the cache at {}", root.display()),
-                &err,
-            ),
+        let error = Error::io(
+            format_args!("could not open the cache at {}", root.display()),
             &err,
-        )
+        );
+        // a cache folder that is there and takes no write is read-only for this account, as an
+        // empty shared cache may be; one that could not be made is the container case below
+        if existed && crate::cache::read_only(&err) {
+            return error.help(crate::cache::READ_ONLY);
+        }
+        moved_by_variable(error, &err)
     })
 }
 
@@ -1675,6 +1687,7 @@ mod tests {
             header: "authorization",
             value: "Bearer abc\ndef".to_owned(),
             every_hop: false,
+            every_port: false,
         });
         let _ = context.net().credential_hosts();
         let _ = context.net().credential_hosts();
@@ -1708,6 +1721,7 @@ mod tests {
             header: "authorization",
             value: "Bearer abc\ndef".to_owned(),
             every_hop: false,
+            every_port: false,
         });
         let net = context.net();
         let about = |told: Vec<String>| {
@@ -1851,6 +1865,7 @@ mod tests {
             header: "authorization",
             value: "Bearer k".to_owned(),
             every_hop: false,
+            every_port: false,
         });
         assert!(
             context

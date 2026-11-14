@@ -192,6 +192,87 @@ fn a_refused_token_is_named_with_the_command_that_saves_a_new_one() -> Result {
     Ok(())
 }
 
+/// a `.netrc` line without a port gives its login to every port of its host, so a sign-in page
+/// where a file was expected after it is refused on any port, as one after a login kept to the
+/// port is.
+#[test]
+fn a_sign_in_page_after_a_login_for_every_port_is_refused() -> Result {
+    let sandbox = Sandbox::new()?;
+    let page = b"<html><form action=/login>sign in</form></html>";
+    let length = page.len().to_string();
+    let site = Routes::start(vec![
+        (
+            "/login".to_owned(),
+            reply(
+                "200 OK",
+                &[("Content-Type", "text/html"), ("Content-Length", &length)],
+                page,
+            ),
+        ),
+        (
+            "/data.csv".to_owned(),
+            reply(
+                "302 Found",
+                &[("Location", "/login"), ("Content-Length", "0")],
+                b"",
+            ),
+        ),
+    ])?;
+    let home = sandbox.work().parent().ok_or("no sandbox")?.join("home");
+    std::fs::write(
+        home.join(".netrc"),
+        "machine 127.0.0.1 login ada password pw\n",
+    )?;
+    let link = format!("{}/data.csv", site.url);
+    let output = sandbox.run(&["--json", "get", &link])?;
+    assert_eq!(output.status.code(), Some(40), "{}", text(&output.stderr)?);
+    assert_eq!(
+        json(&output)?["errors"][0]["message"],
+        format!(
+            "{} sent a web page, such as its sign-in page, where a file was expected, so the login saved for it may have expired",
+            host_of(&site)
+        )
+    );
+    assert!(!sandbox.work().join("data.csv").exists());
+    Ok(())
+}
+
+/// a site that answers a saved token with a basic challenge asks for a username and password,
+/// which the token, sent in the same header, would keep from going: so the help removes it first.
+#[test]
+fn a_basic_challenge_to_a_saved_token_asks_for_a_login() -> Result {
+    let sandbox = Sandbox::new()?;
+    let site = Routes::start(vec![(
+        "/data.csv".to_owned(),
+        reply(
+            "401 Unauthorized",
+            &[
+                ("WWW-Authenticate", "Basic realm=\"lab\""),
+                ("Content-Length", "0"),
+            ],
+            b"",
+        ),
+    )])?;
+    let host = host_of(&site);
+    sign_in_with_token(&sandbox, &host, "t-wrong-kind")?;
+    let link = format!("{}/data.csv", site.url);
+    let output = sandbox.run(&["--json", "get", &link])?;
+    assert_eq!(output.status.code(), Some(40), "{}", text(&output.stderr)?);
+    let error = &json(&output)?["errors"][0];
+    assert_eq!(error["kind"], "auth.required");
+    assert_eq!(
+        error["message"],
+        format!("{host} asks for a username and password (401), not the token saved for it")
+    );
+    assert_eq!(
+        error["help"],
+        format!(
+            "remove the token with `fetchloom auth logout {host}`, then sign in with `fetchloom auth login {host}`, then run `fetchloom --json get {link}` again"
+        )
+    );
+    Ok(())
+}
+
 /// a sign-in page where a file was expected, once a saved token went, says the token may have
 /// expired and how to save a new one, unless the person asked for the page.
 #[test]
@@ -503,6 +584,245 @@ fn a_website_that_refuses_is_offered_each_way_in() -> Result {
             );
             assert_eq!(std::fs::read(sandbox.work().join("data.csv"))?, b"a,b\n");
         }
+    }
+    Ok(())
+}
+
+/// the cookies file a refusal's sign-in asks for takes a path dragged into the terminal, which
+/// comes quoted, and `~`, and is asked for again when no file is at the path typed.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_cookies_file_asked_for_after_a_refusal_is_asked_again_when_missing() -> Result {
+    let sandbox = Sandbox::new()?;
+    let home = sandbox.work().parent().ok_or("no sandbox")?.join("home");
+    std::fs::create_dir_all(home.join("my files"))?;
+    std::fs::write(
+        home.join("my files/cookies.txt"),
+        line("127.0.0.1", "/", false, 4_000_000_000, "sid", "s-dragged"),
+    )?;
+    let gated = Server::start(
+        "/data.csv",
+        vec![
+            reply("403 Forbidden", &[("Content-Length", "0")], b""),
+            file(b"a,b\n", "\"v1\""),
+        ],
+    )?;
+    let host = gated.url.trim_start_matches("http://");
+    let host = host.split_once('/').map_or(host, |(host, _)| host);
+    let get = sandbox.command(&["get", &gated.url, "-o", "data.csv"]);
+    let missing = home.join("nope.txt");
+    let keys = format!("2\"{}\"\r'~/my files/cookies.txt' \ry\r", missing.display());
+    let asked = format!("sign in to {host} with");
+    let Some((code, screen)) = crate::support::typed(&sandbox.work(), &get, "", &asked, &keys)?
+    else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(0), "{screen}");
+    assert!(
+        screen.contains("there is no file at ~/nope.txt"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains(&format!(
+            "Signed in to {host} with 1 cookie from a cookies file"
+        )),
+        "{screen}"
+    );
+    assert!(!screen.contains("s-dragged"), "{screen}");
+    let heads = gated.requests();
+    assert!(
+        heads
+            .get(1)
+            .is_some_and(|head| head.contains("cookie: sid=s-dragged")),
+        "{heads:?}\n{screen}"
+    );
+    Ok(())
+}
+
+/// a key file of fetchloom's own that is not valid JSON is named, by `auth` and by a run that
+/// looks for keys, rather than read as holding none; and a save that cannot go in it claims
+/// nothing.
+#[test]
+fn a_broken_key_file_is_named_wherever_its_keys_are_missed() -> Result {
+    let sandbox = Sandbox::new()?;
+    let site = Routes::start(vec![(
+        "/data.csv".to_owned(),
+        reply(
+            "401 Unauthorized",
+            &[("WWW-Authenticate", "Bearer"), ("Content-Length", "0")],
+            b"",
+        ),
+    )])?;
+    let host = host_of(&site);
+    sign_in_with_token(&sandbox, &host, "t-kept")?;
+    let home = sandbox.work().parent().ok_or("no sandbox")?.join("home");
+    let keys = if cfg!(windows) {
+        home.join("fetchloom")
+    } else if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/fetchloom")
+    } else {
+        home.join(".config/fetchloom")
+    }
+    .join("credentials.json");
+    let saved = std::fs::read_to_string(&keys)?;
+    std::fs::write(&keys, saved.replacen('{', "{,", 1))?;
+    let named = "credentials.json is not valid JSON (key must be a string at line 1 column 2), so fetchloom uses none of the keys saved in it";
+    let listed = json(&sandbox.run(&["auth", "--offline", "--json"])?)?;
+    let warnings = crate::support::warned(&listed);
+    assert!(
+        warnings.iter().any(|warning| warning.contains(named)),
+        "{warnings:?}"
+    );
+    let output = sandbox.run(&["get", &format!("{}/data.csv", site.url)])?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(40), "{stderr}");
+    assert!(stderr.contains(named), "{stderr}");
+    let again = with_stdin(
+        sandbox.command(&["auth", "login", &host, "--token", "--with-token"]),
+        "t-new\n",
+    )?;
+    let stderr = text(&again.stderr)?;
+    assert_eq!(again.status.code(), Some(50), "{stderr}");
+    assert!(!stderr.contains("went in"), "{stderr}");
+    Ok(())
+}
+
+/// a `.netrc` line without a port, as curl, wget and python's requests read it, answers every
+/// port of its host; the login `auth login` keeps to another port than 443 wins on that port, and
+/// its hint says those tools skip it.
+#[test]
+fn a_netrc_line_without_a_port_answers_every_port_while_one_with_a_port_keeps_to_it() -> Result {
+    let sandbox = Sandbox::new()?;
+    let csv = || file(b"a,b\n", "\"v1\"");
+    let lab = Routes::start(vec![("/x.csv".to_owned(), csv())])?;
+    let kept = Routes::start(vec![("/x.csv".to_owned(), csv())])?;
+    let home = sandbox.work().parent().ok_or("no sandbox")?.join("home");
+    std::fs::write(
+        home.join(".netrc"),
+        "machine 127.0.0.1 login ada password pw\n",
+    )?;
+    let login = with_stdin(
+        sandbox.command(&["auth", "login", &host_of(&kept), "--with-token"]),
+        "bob:pw2\n",
+    )?;
+    let stderr = text(&login.stderr)?;
+    assert!(login.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("hint: curl, wget and python's requests skip a .netrc line with a port, so only fetchloom uses this login"),
+        "{stderr}"
+    );
+    assert!(
+        std::fs::read_to_string(home.join(".netrc"))?.contains(&format!(
+            "machine {} login bob password pw2",
+            host_of(&kept)
+        ))
+    );
+    for (server, dir) in [(&lab, "lab"), (&kept, "kept")] {
+        let output = sandbox.run(&["get", &format!("{}/x.csv", server.url), "--dir", dir])?;
+        assert!(output.status.success(), "{}", text(&output.stderr)?);
+    }
+    assert_eq!(
+        heard(&lab, "authorization"),
+        [Some("basic ywrhonb3".to_owned())]
+    );
+    assert_eq!(
+        heard(&kept, "authorization"),
+        [Some("basic ym9ionb3mg==".to_owned())]
+    );
+    Ok(())
+}
+
+/// a refusal from a host a redirect led to names that host and its link, not the link asked
+/// for, says the key saved for the first host stayed there, and gives the sign-in for the host
+/// that refused with the link to ask for, since a website's key never follows a redirect.
+#[test]
+fn a_refusal_after_a_redirect_names_the_host_that_refused() -> Result {
+    let sandbox = Sandbox::new()?;
+    let other = Routes::start(vec![(
+        "/data.csv".to_owned(),
+        reply(
+            "401 Unauthorized",
+            &[("WWW-Authenticate", "Bearer"), ("Content-Length", "0")],
+            b"",
+        ),
+    )])?;
+    let site = Routes::start(vec![(
+        "/away".to_owned(),
+        reply(
+            "302 Found",
+            &[
+                ("Location", &format!("{}/data.csv", other.url)),
+                ("Content-Length", "0"),
+            ],
+            b"",
+        ),
+    )])?;
+    sandbox.allow(&other.url);
+    let (host, refusing) = (host_of(&site), host_of(&other));
+    sign_in_with_token(&sandbox, &host, "t-first")?;
+    let link = format!("{}/away", site.url);
+    let output = sandbox.run(&["--json", "get", &link])?;
+    assert_eq!(output.status.code(), Some(40), "{}", text(&output.stderr)?);
+    let error = &json(&output)?["errors"][0];
+    assert_eq!(error["kind"], "auth.required");
+    assert_eq!(
+        error["message"],
+        format!(
+            "{refusing} refused access to {}/data.csv (401) after {host} sent the request there",
+            other.url
+        )
+    );
+    assert_eq!(
+        error["details"],
+        serde_json::json!([format!("the link was {link}")])
+    );
+    assert_eq!(
+        error["help"],
+        format!(
+            "the key saved for {host} went to it alone, since a website's key never follows a redirect to another host or port. if {refusing} needs a token, save it with `fetchloom auth login {refusing} --token`, then ask for {}/data.csv itself",
+            other.url
+        )
+    );
+    assert_eq!(heard(&other, "authorization"), [None]);
+    Ok(())
+}
+
+/// a key saved where the machine has no credential store names fetchloom's file the way the
+/// `Signed in` line below it does, a file below the home folder as `~/…`.
+#[test]
+fn a_key_saved_without_a_credential_store_names_its_file_as_the_sign_in_line_does() -> Result {
+    let sandbox = Sandbox::new()?;
+    for (args, key) in [
+        (
+            &[
+                "auth",
+                "login",
+                "data.example.org",
+                "--token",
+                "--with-token",
+            ][..],
+            "t-file\n",
+        ),
+        (
+            &["auth", "login", "zenodo", "--with-token", "--offline"],
+            "z-file\n",
+        ),
+    ] {
+        let login = with_stdin(sandbox.command(args), key)?;
+        let stderr = text(&login.stderr)?;
+        assert!(login.status.success(), "{stderr}");
+        let warned = stderr.lines().find_map(|line| {
+            let told = line.strip_prefix("warning: this machine has no credential store, so ")?;
+            told.strip_suffix(", readable only by you")?
+                .rsplit(" in ")
+                .next()
+        });
+        let signed = stderr
+            .lines()
+            .find(|line| line.contains("Signed in to "))
+            .and_then(|line| line.rsplit(" · saved to ").next());
+        assert_eq!(warned, signed, "{args:?}: {stderr}");
+        assert!(signed.is_some_and(|file| file.starts_with('~')), "{stderr}");
     }
     Ok(())
 }
@@ -950,10 +1270,20 @@ fn expired_cookies_are_named_with_the_command_that_takes_them_again() -> Result 
     let lines = text(&sandbox.run(&["auth", "--offline"])?.stderr)?;
     assert!(
         lines.contains(&format!(
-            "Expired 1 cookie from firefox for {host}, the soonest expiring 2001-09-09; {again}\n"
+            "Expired 1 cookie from firefox for {host}, the soonest expired 2001-09-09; {again}\n"
         )),
         "{lines}"
     );
+    let listed = json(&sandbox.run(&["auth", "--offline", "--json"])?)?;
+    let row = listed["result"]["accounts"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["account"] == format!("site:{host}"))
+        })
+        .ok_or("no row for the site")?;
+    assert_eq!(row["valid"], false, "{row}");
+    assert_eq!(row["expires"], "2001-09-09T01:46:40Z", "{row}");
     let link = format!("{}/data.csv", site.url);
     let output = sandbox.run(&["--json", "get", &link])?;
     assert_eq!(output.status.code(), Some(40), "{}", text(&output.stderr)?);
@@ -1173,7 +1503,7 @@ fn a_profile_name_never_reads_the_project_folder() -> Result {
         let stderr = text(&refused.stderr)?;
         assert_eq!(refused.status.code(), Some(2), "{relative}: {stderr}");
         assert!(
-            stderr.contains("found no firefox profile with cookies"),
+            stderr.contains(&format!("firefox has no profile named \"{relative}\"")),
             "{stderr}"
         );
     }

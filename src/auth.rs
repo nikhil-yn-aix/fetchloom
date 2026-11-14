@@ -179,16 +179,19 @@ impl Account {
                 if let Some(cloud) = cloud_sign_in(&lowered) {
                     return Err(cloud);
                 }
-                return Err(Error::new(
+                let error = Error::new(
                     Kind::Usage,
                     format!(
                         "fetchloom does not know an account called \"{}\"",
-                        crate::net::mask_query(name).escape_debug()
+                        masked(name).escape_debug()
                     ),
-                )
-                .help(format!(
-                    "use one of {NAMES}, as in `fetchloom auth login hf`"
-                )));
+                );
+                return Err(match meant_account(name) {
+                    Some(meant) => error.help(format!("did you mean `{}`?", meant.command())),
+                    None => error.help(format!(
+                        "use one of {NAMES}, as in `fetchloom auth login hf`"
+                    )),
+                });
             }
         };
         if host.is_some() && !matches!(account, Account::Dataverse(_)) {
@@ -333,11 +336,26 @@ impl Account {
     }
 
     /// the tools that read the same key, so a person knows signing in here signs in there too.
+    /// a login kept to a port other than 443 has none: curl, wget and python's requests look a
+    /// `.netrc` line up by host name alone, so they never read one that names a port.
     pub(crate) fn shared_with(&self) -> Option<&'static str> {
         match self {
             Account::HuggingFace => Some("the hf command and the hugging face python libraries"),
             Account::Kaggle => Some("the kaggle command and kagglehub"),
-            Account::Login(_) => Some("curl, wget and python's requests"),
+            Account::Login(host) if !names_a_port(host) => Some("curl, wget and python's requests"),
+            _ => None,
+        }
+    }
+
+    /// what a sign-in that saved this account's key says of the other tools that read it: that
+    /// they use it too, or that they skip a login kept to one port.
+    pub(crate) fn told_shared(&self) -> Option<String> {
+        match (self, self.shared_with()) {
+            (_, Some(tools)) => Some(format!("{tools} use this key too")),
+            (Account::Login(_), None) => Some(
+                "curl, wget and python's requests skip a .netrc line with a port, so only fetchloom uses this login"
+                    .to_owned(),
+            ),
             _ => None,
         }
     }
@@ -402,7 +420,8 @@ impl Account {
             Account::S2 => (S2_HOST.to_owned(), "x-api-key", token.to_owned(), false),
             Account::Dataverse(host) => (host.clone(), "x-dataverse-key", token.to_owned(), false),
             // a login answers wherever its host is reached, as curl's netrc does: earthdata's
-            // archives send a person to urs.earthdata.nasa.gov and back
+            // archives send a person to urs.earthdata.nasa.gov and back. a line without a port
+            // answers every port of its host, as curl reads one
             Account::Login(host) => {
                 let login = found.login.as_deref()?;
                 (
@@ -413,11 +432,13 @@ impl Account {
                 )
             }
         };
+        let every_port = matches!(self, Account::Login(host) if !names_a_port(host));
         Some(Credential {
             host,
             header,
             value,
             every_hop,
+            every_port,
         })
     }
 
@@ -712,9 +733,56 @@ pub(crate) fn hf_file(var: Var<'_>) -> Option<PathBuf> {
         })
 }
 
+/// whether a login's host names its port, as `lab.example.org:8443` does.
+fn names_a_port(host: &str) -> bool {
+    site::without_port(host) != host
+}
+
 /// whether a host is one word, since .netrc and the key index split on spaces and line breaks.
 fn one_word(host: &str) -> bool {
     !host.is_empty() && !host.contains(|c: char| c.is_whitespace() || c.is_control() || c == '"')
+}
+
+/// the names a person types for each account, which [`meant_account`] holds a typo up to. hosts
+/// are left out, since a typo of one may be another host, and so is nasa, a typo away from `nas`.
+const TYPED_NAMES: [&str; 14] = [
+    "hf",
+    "huggingface",
+    "kaggle",
+    "zenodo",
+    "figshare",
+    "osf",
+    "dryad",
+    "github",
+    "gitlab",
+    "s2",
+    "semanticscholar",
+    "dataverse",
+    "earthdata",
+    "physionet",
+];
+
+/// the account whose name `typed` is a typo of, as `hff` is of hf. a word shorter than three
+/// letters is too short to tell a typo by, and one with a dot or a port names a host.
+pub(crate) fn meant_account(typed: &str) -> Option<Account> {
+    let lowered = typed.trim().to_ascii_lowercase();
+    if lowered.chars().count() < 3 || lowered.contains(['.', ':']) {
+        return None;
+    }
+    let name = crate::name::sole_closest(&lowered, TYPED_NAMES)?;
+    Account::parse(name, None).ok()
+}
+
+/// `typed` as a refusal shows it: a link's login and query values masked, as
+/// [`crate::net::mask_query`] masks them, and so is whatever comes before an `@` without a link
+/// around it, as the password in `ada:pw@data.example.org`.
+fn masked(typed: &str) -> String {
+    let masked = crate::net::mask_query(typed);
+    let start = masked.find("://").map_or(0, |at| at + 3);
+    match masked[start..].rfind('@') {
+        Some(at) => format!("{}***{}", &masked[..start], &masked[start + at..]),
+        None => masked.into_owned(),
+    }
 }
 
 /// a dataverse installation as its account names it, from what a person typed: the host, with

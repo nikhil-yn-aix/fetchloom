@@ -1023,7 +1023,11 @@ impl Net {
             && let Some(sent) = response.extensions().get::<super::site::Sent>()
             && sent.answered()
         {
-            return Err(Failure::Final(sent.refusal(response.url(), status)));
+            return Err(Failure::Final(sent.refusal(
+                response.url(),
+                status,
+                response.headers(),
+            )));
         }
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
             && let Some(authorized) = response.extensions().get::<super::Authorized>()
@@ -1072,6 +1076,21 @@ impl Net {
             && let Some(error) = self.refused(from, response.url(), status, response.headers())
         {
             return Err(Failure::Final(error));
+        }
+        // a source's link keeps its source's own refusal, whatever host refused it
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            && response.url().origin() != from.origin()
+            && crate::source::refused_download(from, status.as_u16()).is_none()
+            && crate::account::Account::from_host(&host(from).to_ascii_lowercase()).is_none()
+        {
+            let carried = response.extensions().get::<super::site::Sent>().is_some();
+            return Err(Failure::Final(failure::moved_refusal(
+                from,
+                response.url(),
+                status,
+                response.headers(),
+                carried,
+            )));
         }
         Ok(Ok(response))
     }
@@ -1611,7 +1630,7 @@ fn fetched(record: UrlRecord, origin: Origin) -> Fetched {
 }
 
 fn local(err: &io::Error) -> Error {
-    Error::io("could not write to the cache", err)
+    crate::cache::unwritten(err)
 }
 
 /// the headers that ask for the rest of an earlier download, which `If-Range` keeps to the
