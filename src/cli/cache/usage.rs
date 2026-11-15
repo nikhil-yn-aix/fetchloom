@@ -49,7 +49,7 @@ pub(crate) struct Usage {
     /// of `copies`, the clones, which share their blocks with the cache's copy until either
     /// changes, so `copies - cloned` is what takes room twice.
     pub(crate) cloned: u64,
-    /// how many projects hold copies.
+    /// how many projects add to `copies`.
     #[serde(skip)]
     pub(crate) copied_projects: u64,
     /// of `needed`, what only builds read: files of datasets with `place = false` that every
@@ -146,7 +146,12 @@ impl Usage {
             .collect();
         let found = crate::place::run_all(&files, threads, |(path, placed)| {
             (!stop.is_asked())
-                .then(|| copied(&root.join(path), placed))
+                .then(|| {
+                    copied(
+                        &root.join(path.replace('/', std::path::MAIN_SEPARATOR_STR)),
+                        placed,
+                    )
+                })
                 .flatten()
         });
         stop.check()?;

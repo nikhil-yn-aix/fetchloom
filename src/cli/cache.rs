@@ -37,7 +37,7 @@ pub(super) struct Info {
     /// the `cache_budget` setting, which `bytes` is held against, none when no budget is set.
     budget: Option<u64>,
     projects: Vec<PathBuf>,
-    /// downloads a run stopped before they finished, kept so a later run can continue them.
+    /// downloads runs left unfinished, which a later run continues where the server allows.
     unfinished_downloads: u64,
     unfinished_bytes: u64,
 }
@@ -100,7 +100,7 @@ pub(super) fn info(context: &Context) -> Result<Info, Error> {
         output.label(
             "Unfinished",
             &format!(
-                "{} · {}, kept so a later run can continue",
+                "{} · {}, which a later run continues where the server allows",
                 units::count(unfinished.downloads, "download", "downloads"),
                 units::size(unfinished.bytes)
             ),
@@ -496,13 +496,7 @@ fn tell_swept(
             ),
             &freed.not_removed,
         );
-        let result = serde_json::to_value(collected(swept, inputs)).map_err(|err| {
-            Error::new(
-                Kind::LocalIo,
-                format!("cannot format the cache result: {err}"),
-            )
-        })?;
-        return Err(error.with_result(result));
+        return Err(error.with_report(&collected(swept, inputs)));
     }
     let needs = if projects == 1 { "needs" } else { "need" };
     let projects = units::count(projects as u64, "project", "projects");
@@ -664,13 +658,7 @@ pub(super) fn verify(context: &Context) -> Result<Checked, Error> {
     context.stop.finish();
     drop((bar, ticker));
     if let Err(error) = report_checked(context, &cache, &checked) {
-        let result = serde_json::to_value(&checked).map_err(|err| {
-            Error::new(
-                Kind::LocalIo,
-                format!("cannot format the cache result: {err}"),
-            )
-        })?;
-        return Err(error.with_result(result));
+        return Err(error.with_report(&checked));
     }
     Ok(checked)
 }
@@ -861,12 +849,7 @@ pub(in crate::cli) fn needed_for_drop(
     threads: Threads,
     stop: &Stop,
 ) -> Result<Needed, Error> {
-    let focus = Focus {
-        candidates: candidates.iter().copied().collect(),
-        present: RefCell::new(HashMap::new()),
-        threads,
-        here: None,
-    };
+    let focus = Focus::new(candidates, threads, None);
     Ok(needed_focused(cache, current, stop, false, Uses::Untold, Some(&focus))?.needed)
 }
 
@@ -879,12 +862,7 @@ pub(in crate::cli) fn needed_besides(
     threads: Threads,
     stop: &Stop,
 ) -> Result<Needed, Error> {
-    let focus = Focus {
-        candidates: candidates.iter().copied().collect(),
-        present: RefCell::new(HashMap::new()),
-        threads,
-        here: Some(here.to_path_buf()),
-    };
+    let focus = Focus::new(candidates, threads, Some(here));
     Ok(needed_focused(
         cache,
         Some(current),
@@ -906,6 +884,15 @@ struct Focus {
 }
 
 impl Focus {
+    fn new(candidates: &[Sha256], threads: Threads, here: Option<&Path>) -> Focus {
+        Focus {
+            candidates: candidates.iter().copied().collect(),
+            present: RefCell::new(HashMap::new()),
+            threads,
+            here: here.map(Path::to_path_buf),
+        }
+    }
+
     /// whether the walk's `current` lock stands for the project at `root`.
     fn stands_for(&self, root: &Path) -> bool {
         self.here.as_deref().is_some_and(|here| {
@@ -1380,6 +1367,38 @@ mod tests {
         assert_eq!(crate::threads::spawns_left(), Some(usize::MAX));
     }
 
+    /// a sweep that could not remove a file says so though its report has no JSON form, as where
+    /// the cache's folder is named in bytes that are not UTF-8.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_sweep_says_what_failed_though_its_report_has_no_json() {
+        use std::os::unix::ffi::OsStrExt;
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        let cache = Cache::open(root).unwrap();
+        let digest = crate::digest::sha256(b"abc");
+        fs::create_dir_all(cache.object_path(&digest).join("inside")).unwrap();
+        let mut swept = Swept::default();
+        cache.free_input(&digest, &mut swept.freed.not_removed);
+        assert_eq!(swept.freed.not_removed.len(), 1);
+        let style = Style {
+            color: false,
+            unicode: true,
+            interactive: false,
+            watched: false,
+            links: false,
+            accessible: false,
+        };
+        let context = super::super::Context::new(Output::new(style, Level::Quiet, false, false));
+        let Err(error) = tell_swept(&context, swept, 0, None) else {
+            panic!("the sweep failed");
+        };
+        assert_eq!(
+            error.message,
+            "1 item in the cache could not be read or removed"
+        );
+    }
+
     /// a lock pinning set.zip, cached and unpacked to a.txt and b.txt, and the three as stored.
     fn unpacked_archive(cache: &Cache) -> (Lock, [crate::cache::Stored; 3]) {
         let archive = store(cache, b"the archive itself");
@@ -1578,7 +1597,8 @@ mod tests {
         );
     }
 
-    /// data.toml that cannot be read keeps both the member and its archive.
+    /// a member data.toml excludes is not needed, and once it is gone the archive is not needed
+    /// either; with no data.toml read, the archive is kept.
     #[test]
     fn an_excluded_member_neither_counts_as_needed_nor_holds_back_its_archive() {
         let folder = tempfile::tempdir().unwrap();

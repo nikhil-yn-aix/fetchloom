@@ -106,7 +106,7 @@ pub(crate) enum Supply {
     Source,
     /// a build of the recipe that made it.
     Derived,
-    /// nowhere but a mirror: a file imported from a folder on some machine.
+    /// nowhere but a folder mirror: a file imported from a folder on some machine.
     Imported,
 }
 
@@ -594,7 +594,7 @@ impl Cache {
 
     /// hashes every object on the requested threads, stopping between reads when asked.
     #[cfg(test)]
-    pub(crate) fn verify_with_stop(
+    fn verify_with_stop(
         &self,
         threads: usize,
         progress: &(dyn Fn(u64) + Sync),

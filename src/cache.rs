@@ -37,10 +37,10 @@ pub(crate) use partial::{Claim, Hashing, Partial, PartialWriter, names};
 pub(crate) use results::seal_captured;
 pub(crate) use results::{Built, Seen};
 pub(crate) use staging::Staging;
+#[cfg(not(unix))]
+pub(crate) use staging::clear_tree;
 #[cfg(unix)]
 pub(crate) use staging::{clear_at, enter_at, names_at};
-#[cfg(not(unix))]
-pub(crate) use staging::{clear_tree, enterable};
 pub(crate) use unpacked::{Member, parts_key, tree, tree_hash};
 #[cfg(test)]
 pub(crate) use upkeep::Object;
@@ -1412,7 +1412,7 @@ pub(crate) mod tests {
         for name in ["notes.txt", "unknown"] {
             fs::write(cache.root.join(name), b"leave this alone").unwrap();
         }
-        let cache = Cache::open(cache.root.clone()).unwrap();
+        let cache = Cache::open(cache.root).unwrap();
         store(&cache, b"abc");
         // finder leaves .DS_Store in any folder a person opens, objects/ too
         fs::write(cache.root.join("objects/.DS_Store"), b"finder").unwrap();
