@@ -119,8 +119,7 @@ pub(super) async fn import_held(
     {
         // the same files imported again under their own name change nothing, as the same link does
         let work = Loop::new(context, project, net, cache).telling(&own);
-        context.output.step("Imported", &format!("{own} · {told}"));
-        already_imported(&work, adding, old, &own, here).await
+        already_imported(&work, adding, old, (&own, &told), here).await
     } else {
         if let Some(entry) = retaken {
             let difference = current(old.as_ref(), &own, entry)
@@ -128,14 +127,13 @@ pub(super) async fn import_held(
             return Err(other_import(manifest, &own, shown, difference));
         }
         let name = new_name(&context.output, manifest, args, own)?;
-        context.output.step("Imported", &format!("{name} · {told}"));
         let work = Loop::new(context, project, net, cache).telling(&name);
         let imported = Imported {
             name: &name,
             source: &source,
             files: copied.files,
         };
-        import_new(&work, adding, old, imported, here, starting).await
+        import_new(&work, adding, old, (imported, &told), here, starting).await
     }?;
     warn_in_git(&context.output, &project.root, (&start, shown));
     Ok(report)
@@ -354,13 +352,16 @@ async fn already_imported(
     work: &Loop<'_>,
     adding: &AddProject,
     old: Option<Lock>,
-    name: &str,
+    (name, told): (&str, &str),
     here: &Path,
 ) -> Result<Report, Error> {
     let manifest = &adding.manifest;
     let names = [name.to_owned()];
     let outcome = sync_add(work, adding, manifest, None, old, (&names, Vec::new()), &[]).await?;
-    ignore_data(work, manifest)?;
+    work.context
+        .output
+        .step("Imported", &format!("{name} · {told}"));
+    ignore_data(work, manifest, false)?;
     let folder = from_here(work.project, here, &plan::folder(manifest, name));
     work.context.output.done(
         "Ok",
@@ -380,7 +381,7 @@ async fn import_new(
     work: &Loop<'_>,
     adding: &AddProject,
     old: Option<Lock>,
-    imported: Imported<'_>,
+    (imported, told): (Imported<'_>, &str),
     here: &Path,
     starting: bool,
 ) -> Result<Report, Error> {
@@ -414,6 +415,10 @@ async fn import_new(
         &[],
     )
     .await?;
+    // said once the files are in place, so an add that fails never claims them
+    work.context
+        .output
+        .step("Imported", &format!("{name} · {told}"));
     let has_files = outcome.placed.planned.contains(name);
     render_add(work, &manifest, (name, has_files), here, starting, &[])?;
     Ok(Report {
@@ -480,10 +485,11 @@ async fn supply(
     };
     let pins = !given.is_empty();
     let output = &work.context.output;
-    output.step("Supplied", &format!("{name} · {told}"));
     let names = [name.to_owned()];
     let outcome = sync_add(work, adding, manifest, None, old, (&names, given), &[]).await?;
-    ignore_data(work, manifest)?;
+    // said once the files are in place, so a sync that fails never claims them
+    output.step("Supplied", &format!("{name} · {told}"));
+    ignore_data(work, manifest, false)?;
     let folder = from_here(work.project, here, &plan::folder(manifest, name));
     if pins {
         output.done(
@@ -833,7 +839,10 @@ fn in_data_folder(
     let keep = format!(
         "keep {data_dir}/ as it is by setting data_dir under [project] in data.toml to another folder"
     );
-    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    // both as real paths: windows starts one with `\\?\`, which the current folder lacks, and
+    // counting the folders between them needs the one inside the other
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let (root, here) = (real(root), real(here));
     let manifest = Project { root: root.clone() }
         .manifest()
         .ok()
@@ -874,7 +883,7 @@ fn in_data_folder(
     else {
         return error.help(format!("move it out of {data_dir}/ first, or {keep}"));
     };
-    let up = super::up_to(&root, here);
+    let up = super::up_to(&root, &here);
     let moved = if up.is_empty() {
         format!("./{out}")
     } else {
@@ -886,7 +895,6 @@ fn in_data_folder(
         format!(" --as {name}")
     };
     // `mv .` cannot move the folder it stands in, so that one is named from its parent
-    let here = std::fs::canonicalize(here).unwrap_or_else(|_| here.to_path_buf());
     let from = match here.strip_prefix(start) {
         Ok(inside) => format!("{}{own}", "../".repeat(inside.components().count() + 1)),
         Err(_) => shown.trim().to_owned(),
@@ -1500,6 +1508,29 @@ fn first_other_bytes(copied: &[LockedFile], pinned: &[LockedFile]) -> Option<Str
 mod tests {
     use super::*;
     use crate::project::manifest::Manifest;
+
+    /// the current folder spelled otherwise than the project's real path, as windows spells one
+    /// without the `\\?\` its real path has, still counts its folders up to the project: a
+    /// file is never to be moved onto itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_spelled_another_way_still_counts_its_way_up() {
+        let folder = tempfile::tempdir().unwrap();
+        let work = folder.path().join("work");
+        std::fs::create_dir_all(work.join("data").join("raw")).unwrap();
+        std::fs::write(work.join("data.toml"), "").unwrap();
+        std::fs::write(work.join("data").join("raw").join("visits.csv"), "id\n").unwrap();
+        let alias = folder.path().join("alias");
+        std::os::unix::fs::symlink(&work, &alias).unwrap();
+        let here = alias.join("data").join("raw");
+        let start = std::fs::canonicalize(here.join("visits.csv")).unwrap();
+        let error = in_data_folder((&start, "./visits.csv"), &alias, "data", &here);
+        let help = error.help.unwrap_or_default();
+        assert!(
+            help.starts_with("move it out first, with `mv ./visits.csv ../../visits.csv`, then run `fetchloom add ../../visits.csv` to place its files in ../../data/visits,"),
+            "{help}"
+        );
+    }
 
     fn entry(select: &[&str], exclude: &[&str]) -> Source {
         let quoted = |patterns: &[&str]| {

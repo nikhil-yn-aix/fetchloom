@@ -1203,6 +1203,60 @@ fn inside_git_the_data_folder_is_ignored_once() -> Result {
     Ok(())
 }
 
+/// a project started outside git gets its ignore rule at once, so a `git init` and `git add -A`
+/// right after it commit no data file; the line that says so comes only when the rule is added.
+#[test]
+fn a_project_started_outside_git_keeps_its_data_out_of_a_later_commit() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    sandbox.allow(&server.url);
+    let output = sandbox.run(&["add", &server.url])?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_some() {
+        crate::merge::ok(&sandbox, &["add", "-A"])?;
+        let staged = crate::merge::git(
+            &sandbox,
+            &sandbox.work(),
+            &["diff", "--cached", "--name-only"],
+        )?
+        .ok_or("git went away")?;
+        assert_eq!(text(&staged.stdout)?, ".gitignore\ndata.lock\ndata.toml\n");
+    }
+    assert_eq!(
+        fs::read_to_string(sandbox.work().join(".gitignore"))?,
+        "/data/\n"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "    Started a project in {}\n    Ignored data/ in .gitignore, since its files come from data.lock\n",
+            sandbox.work().display()
+        )),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// a .gitignore that leaves the data folder out already, in a way git reads as the same rule, is
+/// left byte for byte as it was when a project starts beside it, and no line says otherwise.
+#[test]
+fn a_gitignore_that_has_the_rule_is_left_as_it_was() -> Result {
+    let sandbox = Sandbox::new()?;
+    let ignore = "# mine\r\n  data/\r\n*.tmp";
+    fs::write(sandbox.work().join(".gitignore"), ignore)?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    sandbox.allow(&server.url);
+    let output = sandbox.run(&["add", &server.url])?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("Ignored"), "{stderr}");
+    assert_eq!(
+        fs::read(sandbox.work().join(".gitignore"))?,
+        ignore.as_bytes()
+    );
+    Ok(())
+}
+
 /// a .gitignore that is a link, as a cloned repository may hold one to a file of keys, is never
 /// read or edited: the link and the file it names stay as they were, and a warning gives the line
 /// to add by hand.
@@ -1249,7 +1303,16 @@ fn every_command_that_places_files_ignores_the_data_folder_in_git() -> Result {
             )?;
         }
         added(&sandbox, &server)?;
-        assert!(!work.join(".gitignore").exists(), "{command}");
+        // a project started here has the rule from its start, outside git too; taking it out
+        // stands for a project that never had it, which each command then gives it inside git
+        if data_dir == "data" {
+            assert_eq!(
+                fs::read_to_string(work.join(".gitignore"))?,
+                "/data/\n",
+                "{command}"
+            );
+            fs::remove_file(work.join(".gitignore"))?;
+        }
         fs::create_dir(work.join(".git"))?;
         let args = match command {
             "add" => vec!["add", server.url.as_str()],
@@ -1536,7 +1599,14 @@ fn an_unfinished_merge_says_how_to_finish_it() -> Result {
             format!("{name} has an unfinished git merge conflict")
         );
         assert_eq!(error["details"], serde_json::json!([format!("{name}:1")]));
-        assert_eq!(error["fix"], "fetchloom lock", "{name}");
+        assert!(
+            error["help"]
+                .as_str()
+                .is_some_and(|help| help.contains("`fetchloom lock`")),
+            "{name}: {error}"
+        );
+        // a lock may download a file to pin it, so it is advice, no fix
+        assert_eq!(error["fix"], serde_json::Value::Null, "{name}");
         assert_eq!(report["work"]["requests"], 0);
         fs::write(&path, merged)?;
     }
@@ -2169,6 +2239,136 @@ fn status_reads_nothing_through_a_linked_data_folder() -> Result {
         "{document}"
     );
     assert!(!document.to_string().contains("secret.txt"), "{document}");
+    Ok(())
+}
+
+/// a state written for another folder, as a copy or a clone brings it along, is not used, so its
+/// records cannot make sync, remove or exclude delete a file of this folder's own with the bytes
+/// they name; in its own folder the same state still lets remove delete the files it placed.
+#[test]
+fn a_state_from_another_folder_cannot_make_a_command_delete_a_file() -> Result {
+    let sandbox = Sandbox::new()?;
+    let source = sandbox.folder("shared")?;
+    for name in ["a.csv", "b.csv"] {
+        fs::write(source.join(name), name)?;
+    }
+    let added = sandbox.run(&["add", "../shared"])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let state = fs::read(sandbox.work().join(".fetchloom").join("state"))?;
+    for (name, args) in [
+        ("synced", &["--offline", "sync"][..]),
+        ("removed", &["--offline", "--yes", "remove", "shared"]),
+        ("excluded", &["--offline", "exclude", "data/shared/a.csv"]),
+    ] {
+        let folder = clone(&sandbox, name)?;
+        if name == "synced" {
+            fs::write(folder.join("data.toml"), "")?;
+        }
+        fs::create_dir_all(folder.join(".fetchloom"))?;
+        fs::write(folder.join(".fetchloom").join("state"), &state)?;
+        let own = folder.join("data").join("shared");
+        fs::create_dir_all(&own)?;
+        for file in ["a.csv", "b.csv"] {
+            fs::write(own.join(file), file)?;
+        }
+        let output = sandbox.command_in(&folder, args).output()?;
+        let stderr = text(&output.stderr)?;
+        for file in ["a.csv", "b.csv"] {
+            assert_eq!(
+                fs::read(own.join(file))?,
+                file.as_bytes(),
+                "{name}: {stderr}"
+            );
+        }
+    }
+    let removed = sandbox.run(&["--offline", "--yes", "remove", "shared"])?;
+    assert_eq!(removed.status.code(), Some(0), "{}", text(&removed.stderr)?);
+    assert!(!sandbox.work().join("data/shared/a.csv").exists());
+    Ok(())
+}
+
+/// a copy not yet synced has no state of its own, so remove cannot tell which files of the
+/// dataset's folder it placed: it deletes none and says so in one line, as its dry run does. the
+/// project the copy came from deletes them and says nothing of the kind.
+#[test]
+fn remove_in_a_copy_says_what_it_keeps_and_why() -> Result {
+    let sandbox = Sandbox::new()?;
+    let source = sandbox.folder("shared")?;
+    for name in ["a.csv", "b.csv"] {
+        fs::write(source.join(name), name)?;
+    }
+    let added = sandbox.run(&["add", "../shared"])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let copy = clone(&sandbox, "copy")?;
+    fs::create_dir_all(copy.join(".fetchloom"))?;
+    let state = sandbox.work().join(".fetchloom").join("state");
+    fs::copy(state, copy.join(".fetchloom").join("state"))?;
+    let own = copy.join("data").join("shared");
+    fs::create_dir_all(&own)?;
+    for name in ["a.csv", "b.csv"] {
+        fs::write(own.join(name), name)?;
+    }
+    let why =
+        "its 2 files, since fetchloom cannot tell which files it placed in this project folder";
+    let dry = sandbox
+        .command_in(&copy, &["remove", "--dry-run", "shared"])
+        .output()?;
+    let stderr = text(&dry.stderr)?;
+    assert!(
+        stderr.contains(&format!("warning: data/shared would keep {why}\n")),
+        "{stderr}"
+    );
+    let removed = sandbox
+        .command_in(&copy, &["--yes", "remove", "shared"])
+        .output()?;
+    let stderr = text(&removed.stderr)?;
+    assert_eq!(removed.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(&format!("warning: data/shared keeps {why}\n")),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(own.join("a.csv"))?, b"a.csv");
+    let here = sandbox.run(&["--yes", "remove", "shared"])?;
+    let stderr = text(&here.stderr)?;
+    assert!(!stderr.contains("cannot tell"), "{stderr}");
+    assert!(!sandbox.work().join("data/shared/a.csv").exists());
+    Ok(())
+}
+
+/// a renamed folder is the same folder, so its state is still used: remove deletes the file
+/// fetchloom placed, with no sync first, which would write the state again.
+#[test]
+fn a_renamed_project_folder_keeps_its_state() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let renamed = sandbox.folder("moved")?.join("work");
+    fs::rename(sandbox.work(), &renamed)?;
+    let removed = sandbox
+        .command_in(&renamed, &["--offline", "remove", "iris"])
+        .output()?;
+    assert_eq!(removed.status.code(), Some(0), "{}", text(&removed.stderr)?);
+    assert!(!renamed.join("data/iris/iris.csv").exists());
+    Ok(())
+}
+
+/// each machine numbers a network disk its own way, so a state that records another device for
+/// the same folder is still this folder's: remove deletes the file fetchloom placed.
+#[cfg(unix)]
+#[test]
+fn a_state_that_records_another_device_is_still_used() -> Result {
+    use std::os::unix::fs::MetadataExt as _;
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let path = sandbox.work().join(".fetchloom").join("state");
+    let mut state: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let device = fs::metadata(sandbox.work())?.dev();
+    state["folder"]["device"] = serde_json::json!(device.wrapping_add(1));
+    fs::write(&path, serde_json::to_vec(&state)?)?;
+    let removed = sandbox.run(&["--offline", "remove", "iris"])?;
+    assert_eq!(removed.status.code(), Some(0), "{}", text(&removed.stderr)?);
+    assert!(!sandbox.work().join("data/iris/iris.csv").exists());
     Ok(())
 }
 
@@ -2966,6 +3166,24 @@ fn a_sync_past_the_cache_budget_stops_without_yes_and_warns_with_it() -> Result 
     );
     assert_eq!(document["work"]["bytes_down"], 0);
     assert!(!fresh.join("data").join("two").exists());
+    // the variable wins over the settings file, so a budget it sets is raised there
+    let help = error["help"].as_str().unwrap_or_default();
+    assert!(
+        help.contains(", or raise FETCHLOOM_CACHE_BUDGET, then "),
+        "{help}"
+    );
+    let set = sandbox.run(&["settings", "set", "cache_budget", "1.5K"])?;
+    assert_eq!(set.status.code(), Some(0), "{}", text(&set.stderr)?);
+    let output = sandbox
+        .command_in(&fresh, &["--json", "sync"])
+        .env("FETCHLOOM_CACHE", &cache)
+        .output()?;
+    let document = json(&output)?;
+    let help = document["errors"][0]["help"].as_str().unwrap_or_default();
+    assert!(
+        help.contains(", or raise the budget with `fetchloom settings set cache_budget <size>`"),
+        "{document}"
+    );
 
     let output = run(&["--json", "sync", "--yes"])?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
@@ -2991,6 +3209,80 @@ fn a_sync_past_the_cache_budget_stops_without_yes_and_warns_with_it() -> Result 
             && told.contains(" past it, so a sync that downloads more asks first\n"),
         "{told}"
     );
+    Ok(())
+}
+
+/// an add of one link whose size only its server states is held to `cache_budget` before the
+/// download writes a byte: with no one to answer it stops and changes nothing, and --yes goes on
+/// with a warning.
+#[test]
+fn an_add_of_one_link_is_held_to_the_cache_budget() -> Result {
+    let sandbox = Sandbox::new()?;
+    let big = vec![b'z'; 3000];
+    let server = Server::start(
+        "/files/big.bin",
+        vec![file(&big, "\"z\""), file(&big, "\"z\"")],
+    )?;
+    sandbox.allow(&server.url);
+    let add = |yes: &str| {
+        let args: Vec<&str> = [yes, "--json", "add", &server.url]
+            .into_iter()
+            .filter(|arg| !arg.is_empty())
+            .collect();
+        sandbox
+            .command_in(&sandbox.work(), &args)
+            .env("FETCHLOOM_CACHE_BUDGET", "1K")
+            .output()
+    };
+    let refused = add("")?;
+    let document = json(&refused)?;
+    assert_eq!(refused.status.code(), Some(1), "{document}");
+    let error = &document["errors"][0];
+    assert_eq!(error["kind"], "unconfirmed", "{document}");
+    assert_eq!(
+        error["message"],
+        "downloading big.bin would bring the cache to 2.9 KiB, past the 1.0 KiB cache_budget",
+        "{document}"
+    );
+    assert!(!sandbox.work().join("data.toml").exists());
+    let added = add("--yes")?;
+    let document = json(&added)?;
+    assert_eq!(added.status.code(), Some(0), "{document}");
+    let warned = crate::support::warning(&document, "cache.over_budget")["message"].to_string();
+    assert!(
+        warned.contains(
+            "downloading big.bin brings the cache to 2.9 KiB, past the 1.0 KiB cache_budget"
+        ),
+        "{document}"
+    );
+    Ok(())
+}
+
+/// the budget holds the cache's files as the disk stores them, as `fetchloom cache` counts them,
+/// so a link whose size only its answer states finds no room under a budget the cache fills on
+/// disk, though its files' bytes alone would leave room.
+#[test]
+fn a_link_is_held_to_the_budget_as_the_disk_stores_the_cache() -> Result {
+    let sandbox = Sandbox::new()?;
+    let first = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &first)?;
+    let report = json(&sandbox.run(&["--json", "cache"])?)?;
+    let on_disk = report["result"]["on_disk"].as_u64().unwrap_or_default();
+    if on_disk < IRIS.len() as u64 + 100 {
+        return crate::support::skipped(
+            "disk-blocks",
+            "this disk keeps a small file in no block of its own",
+        );
+    }
+    let second = Server::start("/files/small.bin", vec![file(&[b'z'; 100], "\"z\"")])?;
+    sandbox.allow(&second.url);
+    let output = sandbox
+        .command_in(&sandbox.work(), &["--json", "add", &second.url])
+        .env("FETCHLOOM_CACHE_BUDGET", on_disk.to_string())
+        .output()?;
+    let document = json(&output)?;
+    assert_eq!(output.status.code(), Some(1), "{document}");
+    assert_eq!(document["errors"][0]["kind"], "unconfirmed", "{document}");
     Ok(())
 }
 
@@ -3398,8 +3690,8 @@ fn status_forecasts_a_rename_as_sync_carries_it() -> Result {
     Ok(())
 }
 
-/// committing what the suggestion names leaves nothing untracked. outside git no .gitignore is
-/// written or named, as `the_next_step_is_told_only_at_a_terminal` shows.
+/// committing what the suggestion names leaves nothing untracked. outside git .gitignore is not
+/// named, as `the_next_step_is_told_only_at_a_terminal` shows.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_commit_a_git_project_is_told_names_its_gitignore() -> Result {

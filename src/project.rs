@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use self::lock::Lock;
 use self::manifest::Manifest;
-use self::state::{Look, State, Synced};
+use self::state::{Folder, Look, State, Synced};
 use crate::cache::names;
 use crate::error::{Error, Kind};
 
@@ -367,7 +367,7 @@ impl Project {
     /// the state, and when it was written in nanoseconds since 1970, like the times it records. a
     /// missing or unreadable state is empty.
     pub(crate) fn state(&self) -> (State, u64) {
-        Self::read_opened(self.open_state(), State::read_whole)
+        self.read_opened(self.open_state(), State::read_whole)
     }
 
     /// [`Project::state`] with only the records at or below `folders` that `keep` accepts. `keep`
@@ -377,7 +377,7 @@ impl Project {
         folders: &[String],
         keep: &dyn Fn(&str) -> bool,
     ) -> (State, u64) {
-        Self::read_opened(self.open_state(), |file, _| {
+        self.read_opened(self.open_state(), |file, _| {
             State::read_within(file, folders, keep)
         })
     }
@@ -401,19 +401,29 @@ impl Project {
     }
 
     /// the state as `read` makes it from the opened file and its length, and when it was written.
-    /// a missing or unreadable state is empty.
+    /// a missing or unreadable state is empty, and so is one written for another folder, as a
+    /// clone or a copy of the project brings it: every file is then checked by its hash.
     pub(crate) fn read_opened(
+        &self,
         opened: io::Result<(fs::File, Look)>,
         read: impl FnOnce(&mut fs::File, u64) -> io::Result<(State, u64)>,
     ) -> (State, u64) {
+        static TOLD: std::sync::Once = std::sync::Once::new();
         let span = tracing::debug_span!("read_state", bytes = tracing::field::Empty).entered();
-        opened
+        let (state, written) = opened
             .and_then(|(mut file, found)| {
                 let (state, bytes) = read(&mut file, found.size)?;
                 span.record("bytes", bytes);
                 Ok((state, found.modified))
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if !state.was_read() || state.folder == Folder::of(&self.root) {
+            return (state, written);
+        }
+        TOLD.call_once(|| {
+            tracing::debug!(folder = %self.root.display(), "the state was written for another folder, so it is not used");
+        });
+        (State::default(), 0)
     }
 
     /// fetchloom's own folder in the project, which holds no data a person works with.
@@ -563,7 +573,8 @@ impl Project {
         let _span = tracing::debug_span!("write_state", files = state.files.len()).entered();
         let folder = self.inner()?;
         let path = folder.join("state");
-        write_atomically(&path, &state.render()).map_err(|err| {
+        let folder = Folder::of(&self.root);
+        write_atomically(&path, &state.render_for(folder.as_ref())).map_err(|err| {
             let error = Error::io(
                 format_args!(
                     "could not save the list of placed files in {}",
@@ -773,9 +784,10 @@ impl Project {
     }
 
     /// adds the data folder to the .gitignore of the git repository the project is in, unless it is
-    /// there, and says what it found: [`Ignore::Add`] once it wrote the rule.
-    pub(crate) fn ignore_in_git(&self, data_dir: &str) -> Result<Ignore, Error> {
-        let ignore = self.ignored_in_git(data_dir)?;
+    /// there, and says what it found: [`Ignore::Add`] once it wrote the rule. a project `starting`
+    /// gets the rule outside git too, so a `git init` after it leaves the data out all the same.
+    pub(crate) fn ignore_in_git(&self, data_dir: &str, starting: bool) -> Result<Ignore, Error> {
+        let ignore = self.ignored_in_git(data_dir, starting)?;
         if let Ignore::Add(updated) = &ignore {
             self.write(".gitignore", updated.as_bytes())?;
         }
@@ -783,9 +795,9 @@ impl Project {
     }
 
     /// what [`Project::ignore_in_git`] would do to the .gitignore of the git repository the
-    /// project is in.
-    pub(crate) fn ignored_in_git(&self, data_dir: &str) -> Result<Ignore, Error> {
-        if Project::repository(&self.root).is_none() {
+    /// project is in, or of the project `starting` outside git.
+    pub(crate) fn ignored_in_git(&self, data_dir: &str, starting: bool) -> Result<Ignore, Error> {
+        if !starting && Project::repository(&self.root).is_none() {
             return Ok(Ignore::Done);
         }
         // git reads [, *, ? and \ in a rule as a pattern, so a folder named data[1] needs them
@@ -1699,11 +1711,11 @@ mod tests {
         let (dir, project) = project(&[("data.toml", "")]);
         fs::create_dir(dir.path().join(".git")).unwrap();
         assert!(matches!(
-            project.ignore_in_git("datasets[1]").unwrap(),
+            project.ignore_in_git("datasets[1]", false).unwrap(),
             Ignore::Add(_)
         ));
         assert_eq!(
-            project.ignore_in_git("datasets[1]").unwrap(),
+            project.ignore_in_git("datasets[1]", false).unwrap(),
             Ignore::Done,
             "only once"
         );
@@ -1717,17 +1729,17 @@ mod tests {
     fn gitignore_gains_the_data_folder_once_inside_git() {
         let (dir, project) = project(&[("data.toml", ""), (".gitignore", "target")]);
         assert_eq!(
-            project.ignore_in_git("data").unwrap(),
+            project.ignore_in_git("data", false).unwrap(),
             Ignore::Done,
             "outside git nothing changes"
         );
         fs::create_dir(dir.path().join(".git")).unwrap();
         assert!(matches!(
-            project.ignore_in_git("data").unwrap(),
+            project.ignore_in_git("data", false).unwrap(),
             Ignore::Add(_)
         ));
         assert_eq!(
-            project.ignore_in_git("data").unwrap(),
+            project.ignore_in_git("data", false).unwrap(),
             Ignore::Done,
             "only once"
         );
@@ -2126,7 +2138,10 @@ mod tests {
             };
             let text = format!("# existing\n  {entry}  \n");
             fs::write(project.root.join(".gitignore"), &text).unwrap();
-            assert_eq!(project.ignore_in_git("inputs/raw").unwrap(), Ignore::Done);
+            assert_eq!(
+                project.ignore_in_git("inputs/raw", false).unwrap(),
+                Ignore::Done
+            );
             assert_eq!(
                 fs::read_to_string(project.root.join(".gitignore")).unwrap(),
                 text
@@ -2137,7 +2152,7 @@ mod tests {
             root: dir.path().join("child"),
         };
         assert!(matches!(
-            project.ignore_in_git("inputs/raw").unwrap(),
+            project.ignore_in_git("inputs/raw", false).unwrap(),
             Ignore::Add(_)
         ));
         assert_eq!(
@@ -2146,7 +2161,7 @@ mod tests {
         );
         fs::write(project.root.join(".gitignore"), [0xff]).unwrap();
         assert_eq!(
-            project.ignore_in_git("inputs/raw").unwrap_err().kind,
+            project.ignore_in_git("inputs/raw", false).unwrap_err().kind,
             Kind::LocalIo
         );
         assert_eq!(fs::read(project.root.join(".gitignore")).unwrap(), [0xff]);
@@ -2154,7 +2169,7 @@ mod tests {
         let large = "#".repeat(usize::try_from(GITIGNORE_CAP).unwrap() + 1);
         fs::write(project.root.join(".gitignore"), &large).unwrap();
         assert_eq!(
-            project.ignore_in_git("inputs/raw").unwrap(),
+            project.ignore_in_git("inputs/raw", false).unwrap(),
             Ignore::ByHand {
                 rule: "/inputs/raw/".to_owned(),
                 why: "larger than 1.0 MiB".to_owned()
