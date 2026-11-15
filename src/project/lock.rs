@@ -74,16 +74,71 @@ pub(crate) fn set_room(room: Option<u64>) {
 /// refuses, before any list is read, a lock whose files take more memory than `room`, so a run
 /// too big for its container says so instead of being killed partway.
 fn fits<'a>(parsed: impl IntoIterator<Item = &'a Parsed>, room: u64) -> Result<(), Error> {
-    let files: u64 = parsed.into_iter().map(Parsed::files).sum();
-    let need = BASE.saturating_add(files.saturating_mul(PER_FILE));
-    if need <= room {
-        return Ok(());
+    Budget::of(parsed, room).map(|_| ())
+}
+
+/// the memory reading a lock's files takes, against the `room` a container leaves: [`PER_FILE`]
+/// a file and [`BASE`] counted before any list is read, then what each row read from a list
+/// holds past that, so a list of long rows is refused as it is read rather than filling the room.
+pub(crate) struct Budget {
+    files: u64,
+    need: u64,
+    room: u64,
+    /// what a lock read before and still held takes of the room, as [`Lock::read_with`] says.
+    taken: u64,
+}
+
+impl Budget {
+    /// the budget of the files `parsed` pins, refused as [`fits`] says when they do not fit.
+    fn of<'a>(parsed: impl IntoIterator<Item = &'a Parsed>, room: u64) -> Result<Budget, Error> {
+        let files: u64 = parsed.into_iter().map(Parsed::files).sum();
+        let need = BASE.saturating_add(files.saturating_mul(PER_FILE));
+        if need > room {
+            return Err(too_big(
+                &crate::units::count(files, "file", "files"),
+                need,
+                room,
+            ));
+        }
+        Ok(Budget {
+            files,
+            need,
+            room,
+            taken: 0,
+        })
     }
-    Err(too_big(
-        &crate::units::count(files, "file", "files"),
-        need,
-        room,
-    ))
+
+    /// takes the memory a row of `name`'s list holding `text` bytes of path and link needs past
+    /// [`PER_FILE`]: a status held about twice the text of a list of long rows.
+    pub(super) fn take(&mut self, name: &str, text: u64) -> Result<(), Error> {
+        let past = text.saturating_sub(PER_FILE).saturating_mul(2);
+        self.need = self.need.saturating_add(past);
+        if self.need <= self.room {
+            return Ok(());
+        }
+        // what is not read yet would take more still
+        let error = Error::new(
+            Kind::LocalIo,
+            format!(
+                "reading this project's {} takes at least {} of memory, more than the {} this container leaves fetchloom",
+                crate::units::count(self.files, "file", "files"),
+                crate::units::size(self.need),
+                crate::units::size(self.room)
+            ),
+        )
+        .detail(format!(
+            "the file list of {name} holds longer paths and links than most"
+        ));
+        let error = if self.taken == 0 {
+            error
+        } else {
+            error.detail(format!(
+                "the other data.lock, read already, takes about {} of it",
+                crate::units::size(self.taken)
+            ))
+        };
+        Err(error.help(raise(self.need - self.room)))
+    }
 }
 
 /// refuses, before it is parsed, the text of a lock, or of `what` as messages name it, which is
@@ -112,11 +167,19 @@ fn too_big(what: &str, need: u64, room: u64) -> Error {
             crate::units::size(room)
         ),
     )
-    .help(format!(
-        "raise the container's memory limit by {} or more, or name one dataset, as in `fetchloom path <name>`, which reads only its files",
-        crate::units::size(need - room)
-    ))
+    .help(raise(need - room))
 }
+
+/// how to give a read that is `short` bytes short the memory it takes.
+fn raise(short: u64) -> String {
+    format!(
+        "raise the container's memory limit by {} or more, or name one dataset, as in `fetchloom path <name>`, which reads only its files",
+        crate::units::size(short)
+    )
+}
+
+/// what to do about a data.lock holding a field or a value this fetchloom does not know.
+const NEWER: &str = "install a newer fetchloom to read it; if someone edited data.lock by hand, restore it from git";
 
 /// how to recover a data.lock this fetchloom cannot use. `fetchloom lock` alone reads the same
 /// file first and fails the same way.
@@ -254,6 +317,19 @@ pub(crate) fn missing_lists(text: &str, root: &Path) -> Vec<(String, String, boo
                 .find(|part| lists::missing(root, part))?;
             Some((parsed.name().to_owned(), part.clone(), made))
         })
+        .collect()
+}
+
+/// the SHA-256 of each file list data.lock's `text` names as fetchloom writes it, none if it
+/// does not read; a list's lines are not read.
+pub(crate) fn named_lists(text: &str) -> std::collections::HashSet<Sha256> {
+    if !text.contains("files_in") {
+        return std::collections::HashSet::new();
+    }
+    parse_within(text, &|_| false, ROOM.get().copied().unwrap_or(u64::MAX))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|parsed| parsed.written().map(|(listed, _)| listed.sha256))
         .collect()
 }
 
@@ -779,7 +855,8 @@ impl Lock {
         )
         .map_err(beside)?;
         let parsed = parse_only(text, &|_| true)?;
-        fits(&parsed, room).map_err(beside)?;
+        let mut budget = Budget::of(&parsed, room).map_err(beside)?;
+        budget.taken = taken;
         // a part fetchloom would not write is refused as a read refuses it, never passed over
         let (listed, unlisted): (Vec<Parsed>, Vec<Parsed>) =
             parsed.into_iter().partition(|entry| {
@@ -788,7 +865,7 @@ impl Lock {
                         || listed.parts.iter().all(|part| has(part))
                 })
             });
-        let mut lock = resolve_from(listed, Some(lists::Parts::Given(part)))?;
+        let mut lock = resolve_from(listed, Some(lists::Parts::Given(part)), &mut budget)?;
         let mut names = Vec::with_capacity(unlisted.len());
         for entry in unlisted {
             names.push(entry.name().to_owned());
@@ -904,7 +981,8 @@ impl Lock {
             let name = entry.name().to_owned();
             waiting.push(Waiting { name, part, entry });
         }
-        let mut lock = resolve(listed, Some(root))?;
+        let mut budget = Budget::of(&listed, memory)?;
+        let mut lock = resolve_from(listed, Some(lists::Parts::Folder(root)), &mut budget)?;
         lock.waiting = waiting;
         Ok(lock)
     }
@@ -1197,8 +1275,43 @@ impl Lock {
         self.lists_with(lists::inline())
     }
 
+    /// refuses a lock whose lists would hold a file whose path or link is longer than a list
+    /// keeps, as [`lists::listable`] says.
+    pub(crate) fn listable(&self) -> Result<(), Error> {
+        let inline = lists::inline();
+        for dataset in self
+            .datasets
+            .iter()
+            .filter(|dataset| dataset.files.len() > inline)
+        {
+            lists::listable(&dataset.name, &dataset.files).map_err(|error| {
+                error.help(format!(
+                    "leave that file out with an `exclude` pattern for {} in data.toml",
+                    dataset.name
+                ))
+            })?;
+        }
+        for derived in &self.derived {
+            lists::listable(&derived.name, &derived.files)
+                .map_err(|error| error.help("make the step write that file at a shorter path"))?;
+        }
+        Ok(())
+    }
+
     /// [`Lock::lists`], as [`Lock::render_with`] names them for `inline`.
     fn lists_with(&self, inline: usize) -> Vec<(String, String)> {
+        self.hashed_lists_with(inline)
+            .into_iter()
+            .map(|(part, text, _)| (part, text))
+            .collect()
+    }
+
+    /// [`Lock::lists`], each part with the SHA-256 of the whole list it is a part of.
+    pub(crate) fn hashed_lists(&self) -> Vec<(String, String, Sha256)> {
+        self.hashed_lists_with(lists::inline())
+    }
+
+    fn hashed_lists_with(&self, inline: usize) -> Vec<(String, String, Sha256)> {
         let mut parts = Vec::new();
         for dataset in &self.datasets {
             if dataset.files.len() <= inline {
@@ -1206,7 +1319,14 @@ impl Lock {
             }
             let texts = lists::texts(&sorted(&dataset.files));
             let listed = lists::listed(&dataset.name, &dataset.files, &texts);
-            parts.extend(listed.parts.into_iter().zip(texts));
+            let sha256 = listed.sha256;
+            parts.extend(
+                listed
+                    .parts
+                    .into_iter()
+                    .zip(texts)
+                    .map(|(part, text)| (part, text, sha256)),
+            );
         }
         for derived in &self.derived {
             parts.extend(derived::parts(derived));
@@ -1391,15 +1511,22 @@ fn parse_toml(text: &str) -> Result<Vec<Parsed>, Error> {
     Ok(parsed)
 }
 
-/// the lock `parsed` gives, with each list it keeps below `root` read and checked.
+/// the lock `parsed` gives, with each list it keeps below `root` read and checked within the room
+/// a container leaves.
+#[cfg(test)]
 fn resolve(parsed: Vec<Parsed>, root: Option<&Path>) -> Result<Lock, Error> {
-    resolve_from(parsed, root.map(lists::Parts::Folder))
+    let mut budget = Budget::of(&parsed, ROOM.get().copied().unwrap_or(u64::MAX))?;
+    resolve_from(parsed, root.map(lists::Parts::Folder), &mut budget)
 }
 
-/// the lock `parsed` gives, with each list it keeps read from `parts` and checked. every reader's
-/// datasets pass through here, so the links they give are checked here once.
-fn resolve_from(parsed: Vec<Parsed>, parts: Option<lists::Parts<'_>>) -> Result<Lock, Error> {
-    fits(&parsed, ROOM.get().copied().unwrap_or(u64::MAX))?;
+/// the lock `parsed` gives, with each list it keeps read from `parts` and checked, weighed against
+/// `budget`. every reader's datasets pass through here, so the links they give are checked here
+/// once.
+fn resolve_from(
+    parsed: Vec<Parsed>,
+    parts: Option<lists::Parts<'_>>,
+    budget: &mut Budget,
+) -> Result<Lock, Error> {
     let mut lock = Lock::default();
     for entry in parsed {
         match entry {
@@ -1408,7 +1535,7 @@ fn resolve_from(parsed: Vec<Parsed>, parts: Option<lists::Parts<'_>>) -> Result<
                 let is_listed = listed.is_some();
                 if let Some(listed) = listed {
                     let parts = project(parts, &dataset.name)?;
-                    dataset.files = lists::read(parts, &dataset.name, &listed)?;
+                    dataset.files = lists::read(parts, &dataset.name, &listed, budget)?;
                     check_paths(&dataset.name, dataset.files.iter().map(|file| &file.path))?;
                 }
                 let links = dataset.files.iter().map(|file| (&file.path, &file.url));
@@ -1417,7 +1544,7 @@ fn resolve_from(parsed: Vec<Parsed>, parts: Option<lists::Parts<'_>>) -> Result<
             }
             Parsed::Derived(mut derived, listed) => {
                 let parts = project(parts, &derived.name)?;
-                derived.files = lists::read(parts, &derived.name, &listed)?;
+                derived.files = lists::read(parts, &derived.name, &listed, budget)?;
                 derived::check_files(&derived)?;
                 lock.derived.push(derived);
             }
@@ -1535,6 +1662,9 @@ fn other_version(version: i64) -> Error {
 /// the error for a data.lock the toml reader refused: the line it stopped at, in plain words, with
 /// the reader's own reason after them.
 fn unreadable(text: &str, err: &toml::de::Error) -> Error {
+    if let Some(error) = newer(text, err) {
+        return error;
+    }
     let reason = err.message();
     // serde names the integer type it could not fill, as "as i128, expected u64"
     let what = if reason.starts_with("invalid type: integer") || reason.contains("out of range") {
@@ -1550,6 +1680,42 @@ fn unreadable(text: &str, err: &toml::de::Error) -> Error {
         None => format!("data.lock cannot be read: it {what}"),
     };
     broken(message).detail(format!("the toml reader says: {reason}"))
+}
+
+/// the error for a data.lock the toml reader refused for a field or a value this fetchloom does
+/// not know, as a newer fetchloom may write one, none for any other reason: such a lock is not
+/// damaged, and pinning anew would throw away what it pins. the reader's words follow as a detail.
+fn newer(text: &str, err: &toml::de::Error) -> Option<Error> {
+    let reason = err.message();
+    let (rest, what) = match reason.strip_prefix("unknown field `") {
+        Some(rest) => (rest, "field"),
+        None => (reason.strip_prefix("unknown variant `")?, "value"),
+    };
+    // the name is the lock's own text, so only a plain word is repeated
+    let word = rest.split_once('`').map(|(word, _)| word).filter(|word| {
+        !word.is_empty()
+            && word.len() <= 40
+            && word
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    });
+    let at = err.span().map_or_else(String::new, |span| {
+        let line = text[..span.start.min(text.len())].matches('\n').count() + 1;
+        format!(" on line {line}")
+    });
+    let message = match word {
+        Some(word) => format!(
+            "data.lock holds {word}{at}, a {what} this fetchloom does not know, so a newer fetchloom likely wrote it"
+        ),
+        None => format!(
+            "data.lock holds a {what} this fetchloom does not know{at}, so a newer fetchloom likely wrote it"
+        ),
+    };
+    Some(
+        Error::new(Kind::ProjectInvalid, message)
+            .detail(format!("the toml reader says: {reason}"))
+            .help(NEWER),
+    )
 }
 
 fn broken(message: String) -> Error {
@@ -2142,6 +2308,64 @@ mod tests {
         );
     }
 
+    /// a field or a value this fetchloom does not know, as a newer fetchloom may write, is no
+    /// damage: the error asks for that newer fetchloom, or a restore from git of a hand edit,
+    /// never to delete data.lock and pin anew, which would throw its pins away. reading stays
+    /// strict.
+    #[test]
+    fn a_field_a_newer_fetchloom_writes_asks_for_that_fetchloom() {
+        let text = sample().render();
+        let line = |changed: &str, word: &str| {
+            changed[..changed.find(word).unwrap()].matches('\n').count() + 1
+        };
+        for (changed, word, what) in [
+            (
+                text.replacen("locked = ", "citation = \"x\"\nlocked = ", 1),
+                "citation",
+                "field",
+            ),
+            (
+                text.replacen("version = 1\n", "version = 1\nrequires = \"0.2\"\n", 1),
+                "requires",
+                "field",
+            ),
+            (
+                text.replacen("access = \"public\"", "access = \"embargoed\"", 1),
+                "embargoed",
+                "value",
+            ),
+        ] {
+            let error = Lock::parse(&changed).unwrap_err();
+            assert_eq!(error.kind, Kind::ProjectInvalid, "{changed}");
+            assert_eq!(
+                error.message,
+                format!(
+                    "data.lock holds {word} on line {}, a {what} this fetchloom does not know, so a newer fetchloom likely wrote it",
+                    line(&changed, word)
+                )
+            );
+            assert_eq!(error.help.as_deref(), Some(NEWER));
+        }
+        // a field inside a file's table, and one whose name is no plain word, are not named
+        let inline = text.replacen(", url = ", ", citation = \"x\", url = ", 1);
+        let error = Lock::parse(&inline).unwrap_err();
+        assert!(
+            error
+                .message
+                .starts_with("data.lock holds citation on line ")
+        );
+        let odd = text.replacen("locked = ", "\"cit\\u001b[2Jation\" = \"x\"\nlocked = ", 1);
+        let error = Lock::parse(&odd).unwrap_err();
+        assert!(
+            error
+                .message
+                .starts_with("data.lock holds a field this fetchloom does not know on line "),
+            "{}",
+            error.message
+        );
+        assert!(!NEWER.contains("delete") && !NEWER.contains("fetchloom lock"));
+    }
+
     /// a version error says what the field holds and leaves the rest of the lock out.
     #[test]
     fn a_version_that_is_no_whole_number_says_what_it_takes() {
@@ -2214,6 +2438,43 @@ mod tests {
         }
         let text = lock.render();
         (root, text)
+    }
+
+    /// a file under the name a new list gets, as a clone can plant for a result a recipe will
+    /// make, or a damaged one, is written over, so data.lock never names other bytes, even where
+    /// data.lock on disk names a list of that name with another hash; a part that holds the list
+    /// stays as it is.
+    #[test]
+    fn a_file_under_the_name_of_a_new_list_is_written_over() {
+        let lock = Lock {
+            derived: vec![clean()],
+            ..Lock::default()
+        };
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::project::Project {
+            root: root.path().to_path_buf(),
+        };
+        std::fs::create_dir(root.path().join(lists::FOLDER)).unwrap();
+        let (part, _) = lock.lists().remove(0);
+        let other = lists::compress(&lists::texts::<Member>(&[]).remove(0)).unwrap();
+        let rendered = lock.render();
+        // the same part's name, for a list whose hash ends otherwise
+        let hash = lock.hashed_lists()[0].2.hex();
+        let last = if hash.ends_with('0') { '1' } else { '0' };
+        let another = rendered.replace(&hash, &format!("{}{last}", &hash[..63]));
+        for on_disk in [None, Some(&another)] {
+            if let Some(text) = on_disk {
+                std::fs::write(root.path().join(FILE), text).unwrap();
+            }
+            std::fs::write(root.path().join(&part), &other).unwrap();
+            assert_eq!(
+                project.write_lists(&lock).unwrap(),
+                std::slice::from_ref(&part),
+                "{on_disk:?}"
+            );
+            assert_eq!(Lock::read(&rendered, root.path()).unwrap(), lock);
+            assert_eq!(project.write_lists(&lock).unwrap(), Vec::<String>::new());
+        }
     }
 
     /// data.lock as a git commit holds it is text anyone may have written: a part it names that
@@ -2631,6 +2892,66 @@ mod tests {
         assert!(fits(&zeta, BASE + PER_FILE - 1).is_err());
     }
 
+    /// a list is weighed as it is read: a row whose path and link run past what [`PER_FILE`]
+    /// holds takes the rest twice, so a cloned list of long rows, small once compressed, is
+    /// refused within the container's room rather than filling it.
+    #[test]
+    fn a_list_of_long_rows_is_weighed_against_the_room() {
+        let mut lock = sample_sorted();
+        for file in &mut lock.datasets[0].files {
+            file.url = format!("https://example.org/{}", "a".repeat(60 << 10));
+        }
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(lists::FOLDER)).unwrap();
+        for (part, text) in lock.lists_with(1) {
+            std::fs::write(root.path().join(part), lists::compress(&text).unwrap()).unwrap();
+        }
+        let text = lock.render_with(1);
+        // iris's two files in its list and zeta's one, as the count alone weighs them
+        let counted = BASE + 3 * PER_FILE;
+        let read = |room| Lock::read_waiting_within(&text, root.path(), &|_| true, room);
+        let error = read(counted + (100 << 10)).unwrap_err();
+        assert_eq!(error.kind, Kind::LocalIo);
+        assert!(
+            error
+                .message
+                .starts_with("reading this project's 3 files takes at least "),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            error.details,
+            ["the file list of iris holds longer paths and links than most"]
+        );
+        assert_eq!(read(counted + (1 << 20)).unwrap().datasets, lock.datasets);
+    }
+
+    /// a lock whose list would hold a path longer than a list keeps is refused before any part
+    /// is written, so fetchloom never writes a list it would refuse to read.
+    #[test]
+    fn a_list_fetchloom_would_refuse_is_never_written() {
+        let mut long = clean();
+        long.files[1].path = format!("notes/{}", "p".repeat(lists::LONGEST_PATH));
+        let lock = Lock {
+            derived: vec![long],
+            ..Lock::default()
+        };
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::project::Project {
+            root: root.path().to_path_buf(),
+        };
+        let error = project.write_lists(&lock).unwrap_err();
+        assert_eq!(error.kind, Kind::ProjectInvalid);
+        assert!(
+            error.message.ends_with(
+                "cannot be pinned: its path is longer than 4,096 bytes, the most data.lock.d keeps"
+            ),
+            "{}",
+            error.message
+        );
+        assert!(!root.path().join(lists::FOLDER).exists());
+    }
+
     #[test]
     fn a_version_1_lock_reads_a_big_dataset_from_its_parts() {
         let root = tempfile::tempdir().unwrap();
@@ -3009,9 +3330,10 @@ mod tests {
                 .all(|dataset| dataset.access == Access::Unknown)
         );
         assert!(!read.render().contains("access"));
+        // a value a newer fetchloom may write, which a hand edit's restore from git mends too
         let error = Lock::parse(&text.replace("\"public\"", "\"secret\"")).unwrap_err();
         assert_eq!(error.kind, Kind::ProjectInvalid);
-        assert_eq!(error.help.as_deref(), Some(BROKEN));
+        assert_eq!(error.help.as_deref(), Some(NEWER));
     }
 
     #[test]

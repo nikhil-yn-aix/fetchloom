@@ -58,14 +58,14 @@ in a new terminal, `fetchloom settings` shows the `rate` row coming from the env
 
 ## project recovery
 
-- restore a broken lock from git when you need its exact pins; deleting it and running `fetchloom lock` can resolve newer inputs. a lock with a higher `version` comes from a newer fetchloom and needs one.
+- restore a broken lock from git when you need its exact pins; deleting it and running `fetchloom lock` can resolve newer inputs. a lock with a higher `version`, or with a field or a list column the error says this fetchloom does not know, comes from a newer fetchloom and needs one; deleting it would throw its pins away.
 - a failed `add` puts `data.toml` and `data.lock` back. if that fails, copy them back from the recovery file the error names under `.fetchloom/`, which holds their bytes as they were; never paste it into a log, since it may hold credentials.
 - a `remove` that changed `data.toml` and `data.lock` but could not delete files finishes with `fetchloom sync` once you fix the reported error.
 - a command that was killed can leave a record that it holds the project. delete only the exact path a waiting command names, and only once the process it names has ended, as [owner record](../reference/project-folder.md#owner-record) explains.
 
 ### a project too big for its container
 
-in a container with a memory limit, fetchloom compares what reading a project's files takes, about 650 bytes a file data.lock pins, with what the limit leaves, and stops before reading them when that is too little, with `local.io`, exit 50. in a container limited to 64 MiB, the status of a project of 100,000 files says:
+in a container with a memory limit, fetchloom compares what reading a project's files takes, about 650 bytes a file data.lock pins, with what the limit leaves, and stops before reading them when that is too little, with `local.io`, exit 50. a list in `data.lock.d` whose paths and URLs are longer than most counts twice what each holds past 650 bytes as it is read, and stops the same way partway, saying the read takes at least that much and naming the dataset whose list holds them. in a container limited to 64 MiB, the status of a project of 100,000 files says:
 
 ```text
 error: reading this project's 100,000 files takes about 70.0 MiB of memory, more than the 60.6 MiB this container leaves fetchloom
