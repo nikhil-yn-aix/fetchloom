@@ -366,9 +366,15 @@ class Errors(unittest.TestCase):
                 'fetchloom.path("iris")',
             ),
             (
-                lambda: fetchloom.path("irs", "study", offline=True),
-                "fetchloom --json --progress -C study path --offline -- iris",
-                'fetchloom.path("iris", project="study", offline=True)',
+                lambda: fetchloom.path("irs", "/work/study", offline=True),
+                "fetchloom --json --progress -C /work/study path --offline -- iris",
+                'fetchloom.path("iris", project="/work/study", offline=True)',
+            ),
+            # fetchloom names the folder after -C as the system does, so a relative one comes back absolute
+            (
+                lambda: fetchloom.path("irs", "study"),
+                f"fetchloom --json --progress -C {fetchloom._shell_word(os.path.abspath('study'))} path -- iris",
+                'fetchloom.path("iris", project="study")',
             ),
             # a name a shell needs quoted stays the command a person types
             (
@@ -442,6 +448,26 @@ class Errors(unittest.TestCase):
             with self.subTest(project=project), patch.object(fetchloom, "_WINDOWS", True):
                 self.assertIn(f"or run `fetchloom -C {shown} add <link>` to start a project in ",
                               fetchloom._no_project(project))
+
+    def test_a_withheld_folder_a_command_still_shows_is_named_word_for_word(self):
+        # in a warning too, and with a flag the helper sets left in the name as it is
+        folder = r"C:\data\R&D -C"
+        named = rf"<folder> is {folder}, which no command here can hold safely"
+        refused = {"kind": "build.unbuilt", "message": "clean is not built yet", "details": [named],
+                   "help": "run `fetchloom -C <folder> build clean`"}
+        answer = {"status": "error", "errors": [refused], "warnings": [refused]}
+        response = subprocess.CompletedProcess([], 1, json.dumps(answer), "")
+        for project, cwd, help, details in [
+            (folder, r"C:\work", "run `fetchloom -C <folder> build clean`", [named]),
+            (".", folder, "run `fetchloom build clean`", []),
+        ]:
+            with self.subTest(project=project):
+                with patch.object(fetchloom, "_WINDOWS", True), patch.object(fetchloom, "_program", return_value="fetchloom"), \
+                     patch.object(fetchloom, "_call", return_value=response), patch.object(fetchloom.os, "getcwd", return_value=cwd):
+                    with self.assertWarns(UserWarning) as warned, self.assertRaises(fetchloom.Error) as raised:
+                        fetchloom.sync(project, strict=True)
+                self.assertEqual(str(warned.warning), "; ".join(["clean is not built yet", *details, help]))
+                self.assertEqual((raised.exception.details, raised.exception.help), (details, help))
 
     def test_a_script_outside_its_project_is_told_to_pass_project(self):
         missing = "there is no data.toml in this folder or any folder above it"
