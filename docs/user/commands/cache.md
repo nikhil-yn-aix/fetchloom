@@ -19,7 +19,7 @@ fetchloom cache verify [options]
 
 `cache gc --now` also frees unneeded objects and unpack records less than a day old. `cache gc --inputs` also frees raw data that only built recipes read, where a folder mirror holds a copy that hashes right, once you say yes, as [raw input a mirror holds](#raw-input-a-mirror-holds) describes. `cache gc --dry-run`, or `-n`, shows what gc would free and deletes nothing. [global options](global-options.md) apply to all three forms.
 
-`fetchloom cache` makes no cache where there is none, and neither do gc and verify, in any form. before the first command that needs a cache makes one in the default folder, they say so, as on linux `Ok there is no cache at ~/.cache/fetchloom yet, so there is nothing to free`, exit 0. a folder `FETCHLOOM_CACHE` or the `cache` setting names that is missing or empty, as a mistyped one, stops them with `local.io`, exit 50, and the help says where the folder was set. stderr of `fetchloom cache gc` with `FETCHLOOM_CACHE` mistyped, the folder above it shortened to `/home/me`:
+`fetchloom cache` makes no cache where there is none, and neither do gc and verify, in any form. before the first command that needs a cache makes one in the default folder, they say so, as on linux `Ok there is no cache at ~/.cache/fetchloom yet, so there is nothing to free`, exit 0. an empty folder `FETCHLOOM_CACHE` or the `cache` setting names, as a lab makes for a [shared cache](../guides/clusters.md#one-cache-for-a-whole-lab) before anyone syncs, gets the same answer. one that is missing, as a mistyped one is, stops them with `local.io`, exit 50, and the help says where the folder was set. stderr of `fetchloom cache gc` with `FETCHLOOM_CACHE` mistyped, the folder above it shortened to `/home/me`:
 
 ```text
 error: there is no cache at /home/me/cahce, so there is nothing to free
@@ -78,7 +78,7 @@ with `--json`, `work.data_folder_objects` and `work.data_folder_bytes` count tho
 
 ## gc
 
-1. read the registered projects' `data.toml` and `data.lock` to find the files they need: each pinned file, each archive's unpacked files but those a [members table](../reference/data-toml.md#files-inside-archives) leaves out, each [recipe](../guides/recipes.md)'s pinned result, every file of a dataset with `place = false`, which builds read, and the files of a [kept rebuild](build.md#a-rebuild-that-differs).
+1. read the registered projects' `data.toml` and `data.lock` to find the files they need: each pinned file, each archive's unpacked files but those a [members table](../reference/data-toml.md#files-inside-archives) leaves out, each [recipe](../guides/recipes.md)'s pinned result, every file of a dataset with `place = false`, which builds read, the files of a [kept rebuild](build.md#a-rebuild-that-differs), and what a sync cut short already downloaded of a dataset [`add --no-sync`](add.md) pinned.
 2. remove unneeded files and records once they are at least 24 hours old by modification time, not last use; `--now` removes this grace period.
 3. clean unfinished downloads nobody came back for in a day, or with `--now` every one no running fetchloom holds, and old temporary files, then report what it deleted.
 4. report the unneeded files kept because they are less than a day old.
@@ -103,7 +103,7 @@ files [imported](add.md#files-on-this-machine) from a folder come back from no s
 
 every sync registers its project, also the sync inside `add` or `path`; `get` and `lock` register nothing. a registration warning means gc may not keep that project's bytes; check the cache's permissions and sync again.
 
-`cache gc` forgets a project whose `data.toml` is gone, as when its folder moved, and frees what only it needed, naming it on a `Forgot` line and in `result.forgotten`. run `fetchloom sync` in the project's new folder to register it again; that does not put back what gc freed, as [below](#old-pins-and-moved-projects). `fetchloom cache` skips such a project but keeps its registration, in case its drive is only disconnected. a path it may not read does not count as gone, and an unreadable registration, `data.toml` or `data.lock` stops gc with an error naming the path.
+`cache gc` forgets a project whose `data.toml` is gone, as when its folder moved, and frees what only it needed, naming it on a `Forgot` line and in `result.forgotten`. run `fetchloom sync` in the project's new folder to register it again; that does not put back what gc freed, as [below](#old-pins-and-moved-projects). `fetchloom cache` skips such a project but keeps its registration, in case its drive is only disconnected. a path it may not read does not count as gone, and an unreadable registration, `data.toml` or `data.lock` stops gc before it frees anything, with an error naming the path; when the project belongs to another user, as in a [lab's shared cache](../guides/clusters.md#one-cache-for-a-whole-lab), the help names them and what to ask. `fetchloom cache` warns of such a project and goes on, and its `Unneeded` line then says gc frees none of it while a project cannot be read. a `data.toml` that is a fifo, a link to a device, or larger than 256 MiB counts as unreadable, so a commit pulled into a clone cannot make every gc wait or fill memory.
 
 removing a cached file leaves placed files intact. a cached file another name outside the cache still links keeps its bytes on the disk, so what gc removes can be more than the space it frees; `fetchloom cache` tells the two apart beforehand, as `unneeded` and `freeable`.
 
@@ -231,7 +231,7 @@ verification does not check copies in `data/`. after it finds changed bytes, run
 | successful inspection, gc or verification, also before the default cache folder holds a cache | 0 |
 | verification found changed bytes | 30, `integrity.mismatch` |
 | verification found unreadable paths but no changed bytes | 50, `local.io` |
-| the folder `FETCHLOOM_CACHE` or the `cache` setting names is missing or empty, so gc or verify has no cache to work on | 50, `local.io`; nothing is made |
+| the folder `FETCHLOOM_CACHE` or the `cache` setting names is missing, so gc or verify has no cache to work on | 50, `local.io`; nothing is made |
 | gc could not acquire its exclusive cache lock | 50, `local.io`; nothing is removed |
 | gc could not remove or inspect a cleanup path | 50, `local.io`, even after other removals succeeded |
 | `gc --inputs` had something to free and nobody said yes, or the answer was no | 1, `unconfirmed`; nothing is removed |

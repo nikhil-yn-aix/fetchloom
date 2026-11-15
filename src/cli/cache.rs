@@ -52,6 +52,8 @@ pub(super) fn info(context: &Context) -> Result<Info, Error> {
         unread,
         ..
     } = needed_with(&cache, None, &context.stop, false, Uses::Told)?;
+    // gc stops at a project it cannot read, so it frees nothing then
+    let blocked = !unread.is_empty();
     for error in unread {
         let said = format!("{}; what that project needs is not counted", error.message);
         match &error.help {
@@ -106,7 +108,7 @@ pub(super) fn info(context: &Context) -> Result<Info, Error> {
             ),
         );
     }
-    tell_usage(output, &usage, projects.len());
+    tell_usage(output, &usage, projects.len(), blocked);
     if unfinished.downloads > 0 {
         output.hint("`fetchloom cache gc --now` also frees unfinished downloads no fetchloom is running; those start over next time");
     }
@@ -156,7 +158,7 @@ fn tell_projects(output: &Output, projects: &[PathBuf]) {
     }
 }
 
-fn tell_usage(output: &Output, usage: &Usage, projects: usize) {
+fn tell_usage(output: &Output, usage: &Usage, projects: usize, blocked: bool) {
     if usage.objects == 0 {
         output.done("Ok", "the cache has no data files");
         return;
@@ -164,7 +166,7 @@ fn tell_usage(output: &Output, usage: &Usage, projects: usize) {
     if projects > 0 {
         output.label("Needed", &needed_line(usage, projects));
     }
-    let unneeded = unneeded_line(usage);
+    let unneeded = unneeded_line(usage, blocked);
     if let Some(line) = &unneeded {
         output.label("Unneeded", line);
     }
@@ -173,7 +175,7 @@ fn tell_usage(output: &Output, usage: &Usage, projects: usize) {
     }
     if unneeded.is_none() {
         output.done("Ok", "every cached file is needed by a project");
-    } else if usage.unneeded == 0 || usage.freeable + usage.young > 0 {
+    } else if !blocked && (usage.unneeded == 0 || usage.freeable + usage.young > 0) {
         // gc frees nothing of what folders outside the cache link
         output.hint("`fetchloom cache gc` frees what no project needs once it is a day old; `fetchloom cache gc --now` frees it now");
     }
@@ -201,9 +203,17 @@ fn needed_line(usage: &Usage, projects: usize) -> String {
     line
 }
 
-fn unneeded_line(usage: &Usage) -> Option<String> {
+/// what no project needs, and what gc frees of it; `blocked` when a project could not be read,
+/// which stops gc before it frees anything.
+fn unneeded_line(usage: &Usage, blocked: bool) -> Option<String> {
     if usage.unneeded_objects == 0 {
         return None;
+    }
+    if blocked {
+        return Some(format!(
+            "{} · needed by none of the projects fetchloom could read; gc frees none of it while a project cannot be read",
+            units::size(usage.unneeded)
+        ));
     }
     let (freeable, young) = (usage.freeable, usage.young);
     let elsewhere = usage.unneeded.saturating_sub(freeable + young);
@@ -1034,7 +1044,7 @@ fn needed_focused(
         stop.check()?;
         let project = Project { root };
         let manifest = project.manifest_path();
-        let text = match fs::read(&manifest) {
+        let text = match read_manifest(&manifest) {
             Ok(text) => text,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 if collect_stale {
@@ -1044,10 +1054,14 @@ fn needed_focused(
                 continue;
             }
             Err(err) => {
-                return Err(Error::io(
-                    format!("cannot read {}", manifest.display()),
-                    &err,
-                ));
+                let error = Error::io(format!("cannot read {}", manifest.display()), &err);
+                let error = theirs(&project.root, error);
+                if uses == Uses::Told {
+                    unread.push(error);
+                    complete = false;
+                    continue;
+                }
+                return Err(error);
             }
         };
         // data.toml that does not read counts as one without members tables: more is kept
@@ -1066,7 +1080,7 @@ fn needed_focused(
                 Some(help) => help.replace(&here, &there),
                 None => "fix that project's data.lock, then try again".to_owned(),
             };
-            Error::new(
+            let error = Error::new(
                 err.kind,
                 format!(
                     "{} cannot be read, so the cache stays as it is",
@@ -1074,7 +1088,8 @@ fn needed_focused(
                 ),
             )
             .detail(err.message)
-            .help(help)
+            .help(help);
+            theirs(&project.root, error)
         });
         let lock = match lock {
             Ok(lock) => lock,
@@ -1119,6 +1134,99 @@ fn needed_focused(
     })
 }
 
+/// `error`, from reading the registered project at `root`, with help that names whose project it
+/// is when it is another user's, who alone can fix it, as in a lab's shared cache.
+fn theirs(root: &Path, error: Error) -> Error {
+    #[cfg(unix)]
+    if let Some(owner) = owner_besides(root, rustix::process::geteuid().as_raw()) {
+        let owner = user_name(owner).unwrap_or_else(|| format!("the user with id {owner}"));
+        return error.help(format!(
+            "{} belongs to {owner}: ask them to let your group read its data.toml, data.lock and \
+             data.lock.d, or to fix them; until then gc keeps every file in the cache",
+            root.display()
+        ));
+    }
+    #[cfg(not(unix))]
+    let _ = root;
+    error
+}
+
+/// who owns the project at `root`, when it is not `me`: the owner of its data.toml, or of the
+/// nearest folder on the way to it whose details this user may read, as a private folder lets
+/// others read nothing inside it.
+#[cfg(unix)]
+fn owner_besides(root: &Path, me: u32) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let manifest = root.join(crate::project::manifest::FILE);
+    let found = std::iter::once(manifest.as_path())
+        .chain(root.ancestors())
+        .find_map(|path| fs::symlink_metadata(path).ok())?;
+    (found.uid() != me).then_some(found.uid())
+}
+
+/// the name of the user `id`, as `id -nu` tells it: a cluster's accounts are mostly kept in a
+/// directory service, which `/etc/passwd` does not list and only the system's own lookup asks.
+#[cfg(unix)]
+fn user_name(id: u32) -> Option<String> {
+    let told = std::process::Command::new("id")
+        .arg("-nu")
+        .arg(id.to_string())
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let name = String::from_utf8(told.stdout).ok()?;
+    let name = name.trim();
+    (told.status.success() && !name.is_empty()).then(|| name.to_owned())
+}
+
+/// the most bytes a registered project's data.toml may hold for gc to read it: far more than any
+/// written by hand or by `fetchloom add`, and far less than would take a machine's memory.
+const MANIFEST_MOST: u64 = 256 << 20;
+
+/// the bytes of a registered project's data.toml at `path`: a file of [`MANIFEST_MOST`] bytes at
+/// most, opened without waiting on a fifo. a commit pulled into a clone, or anyone sharing the
+/// cache in their own project, can make it a fifo or a link to /dev/zero, which every walk of the
+/// projects reads: gc, the cache report, and every unpack in any project.
+fn read_manifest(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        rustix::fs::OFlags::NONBLOCK.bits().cast_signed(),
+    );
+    let file = options.open(path)?;
+    let found = file.metadata()?;
+    if !found.is_file() {
+        let what = if found.is_dir() {
+            "it is a folder, not a file"
+        } else {
+            "it is a special file, not a file"
+        };
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, what));
+    }
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "it is larger than {}, more than gc reads of any data.toml",
+                units::size(MANIFEST_MOST)
+            ),
+        )
+    };
+    if found.len() > MANIFEST_MOST {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(MANIFEST_MOST + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MANIFEST_MOST {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
 /// a registered project's data.toml as [`add_with_stop`] reads it, with the project's folder
 /// when it tells how each object is used.
 #[derive(Clone, Copy)]
@@ -1159,13 +1267,13 @@ fn add_with_stop(
         gather(&mut groups, group);
     }
     // a result waiting for its file list keeps what the cache recorded of its tree, which a build
-    // places again; a fetched dataset waiting for its list keeps nothing, as its source has it
+    // places again; a fetched dataset waiting for its list keeps nothing, as its source has it,
+    // and an import keeps what was imported, which add_waiting_imports adds
     for result in lock.still_waiting().filter_map(lock::Waiting::result) {
         stop.check()?;
         needed.results.insert((result.key, result.tree));
-        let built = cache.results(&result.key);
-        let members = built.iter().filter(|built| built.tree == result.tree);
-        for member in members.flat_map(|built| &built.members) {
+        let members = cache.result_files(&result.key, &result.tree);
+        for member in members.iter().flatten() {
             needed.add(member.sha256, Use::Output);
         }
     }
@@ -1228,7 +1336,65 @@ fn add_with_stop(
         }
         gather(&mut groups, group);
     }
+    add_stated(needed, cache, lock, readers.as_mut(), &mut groups, stop)?;
+    add_waiting_imports(needed, cache, lock, stop)?;
     stop.check()
+}
+
+/// adds every object imported from files while `lock` has an import waiting for its list, as on a
+/// branch where data.lock.d is untracked: no source gives one back, and which are its own is
+/// unknown until its list is back.
+fn add_waiting_imports(
+    needed: &mut Needed,
+    cache: &Cache,
+    lock: &Lock,
+    stop: &Stop,
+) -> Result<(), Error> {
+    let waits = lock
+        .still_waiting()
+        .filter_map(lock::Waiting::pin)
+        .any(|pin| crate::source::local::is_imported(&pin.reference));
+    if waits {
+        for digest in cache.imported().into_keys() {
+            stop.check()?;
+            needed.add(digest, Use::Placed);
+        }
+    }
+    Ok(())
+}
+
+/// adds what a first sync cut short downloaded of each dataset `add --no-sync` pinned in `lock`:
+/// a file found by the SHA-256 its source states, or by the MD5 the cache recorded for its link.
+fn add_stated(
+    needed: &mut Needed,
+    cache: &Cache,
+    lock: &Lock,
+    mut readers: Option<&mut Readers<'_>>,
+    groups: &mut Option<&mut Vec<Group>>,
+    stop: &Stop,
+) -> Result<(), Error> {
+    for stated in &lock.stated {
+        let used = match &mut readers {
+            Some(readers) => readers.use_of(stated.name(), false, stop)?,
+            None => Use::Placed,
+        };
+        let mut group = match (&mut readers, &groups) {
+            (Some(readers), Some(_)) => readers.group(stated.name(), used, stop)?,
+            _ => None,
+        };
+        for file in &stated.files {
+            stop.check()?;
+            let recorded = || {
+                let md5 = file.md5.as_ref()?;
+                cache.stated_md5(md5, &file.url).map(|(digest, _)| digest)
+            };
+            if let Some(digest) = file.sha256.or_else(recorded) {
+                note(needed, &mut group, digest, used);
+            }
+        }
+        gather(groups, group);
+    }
+    Ok(())
 }
 
 fn note(needed: &mut Needed, group: &mut Option<Group>, digest: Sha256, used: Use) {
@@ -1769,6 +1935,246 @@ mod tests {
         needed
     }
 
+    /// a dataset `add --no-sync` pinned keeps what its first sync downloaded before it was cut
+    /// short: a file by the SHA-256 its source states, or by the MD5 the cache recorded of the
+    /// bytes its link served, for the sync that comes back to it.
+    #[test]
+    fn what_a_cut_short_sync_downloaded_of_a_stated_dataset_is_needed() {
+        use crate::project::lock::{Stated, StatedFile, Words};
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache::open(folder.path().join("cache")).unwrap();
+        let iris = store(&cache, b"length,width\n");
+        let species = store(&cache, b"species\n");
+        let md5 = crate::digest::Md5::from_hex(&"5d".repeat(16)).unwrap();
+        let link = |name: &str| format!("https://example.org/{name}");
+        let stated = crate::cache::Stated {
+            digest: species.digest,
+            size: species.size,
+            version: None,
+        };
+        cache
+            .save_stated_md5(&md5, &link("species.csv"), &stated)
+            .unwrap();
+        let file = |name: &str, size, sha256, md5| StatedFile {
+            path: name.to_owned(),
+            size,
+            sha256,
+            md5,
+            url: link(name),
+        };
+        let lock = Lock {
+            stated: vec![Stated {
+                pin: Locked {
+                    name: "two".to_owned(),
+                    reference: link(""),
+                    spec: String::new(),
+                    extract: true,
+                    web_page: false,
+                    resolved: link(""),
+                    title: None,
+                    license: None,
+                    doi: None,
+                    access: crate::source::Access::Unknown,
+                    timestamp: String::new(),
+                    files: Vec::new(),
+                },
+                files: vec![
+                    file(
+                        "gone.csv",
+                        12,
+                        Some(crate::digest::sha256(b"never came")),
+                        None,
+                    ),
+                    file("iris.csv", iris.size, Some(iris.digest), None),
+                    file("species.csv", species.size, None, Some(md5)),
+                ],
+                written: Words::default(),
+            }],
+            ..Lock::default()
+        };
+
+        let mut needed = Needed::default();
+        add_with_stop(
+            &mut needed,
+            &cache,
+            &lock,
+            None,
+            None,
+            None,
+            &Stop::default(),
+        )
+        .unwrap();
+
+        assert!(needed.objects.contains(&iris.digest), "by its SHA-256");
+        assert!(needed.objects.contains(&species.digest), "by its MD5");
+    }
+
+    /// a project another member keeps to themselves, as in a private folder of a lab's shared
+    /// scratch, is told and left out of the cache's report, which goes on; gc still stops before
+    /// it frees anything, since what that project needs is unknown.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_that_cannot_be_read_is_told_and_gc_keeps_everything() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            return crate::test_skips::skip("unprivileged", "root ignores file permissions");
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache::open(folder.path().join("cache")).unwrap();
+        let project = folder.path().join("theirs");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("data.toml"), "").unwrap();
+        cache.register(&project).unwrap();
+        fs::set_permissions(&project, fs::Permissions::from_mode(0o000)).unwrap();
+        let report = needed_with(&cache, None, &Stop::default(), false, Uses::Told);
+        let gc = needed_with(&cache, None, &Stop::default(), true, Uses::Untold);
+        fs::set_permissions(&project, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let report = report.unwrap();
+        let unread: Vec<&str> = report
+            .unread
+            .iter()
+            .map(|error| error.message.as_str())
+            .collect();
+        let message = format!(
+            "cannot read {}: permission was denied",
+            project.join("data.toml").display()
+        );
+        assert_eq!(unread, [message.as_str()]);
+        assert!(!report.complete);
+        assert_eq!(gc.map(drop).map_err(|error| error.message), Err(message));
+    }
+
+    /// a dataset imported from files on some machine, whose list data.lock.d lacks for now, as on
+    /// a branch where the list is untracked, keeps every imported object: no source gives one back,
+    /// and which are its own is unknown until its list is back.
+    #[test]
+    fn a_waiting_import_keeps_every_imported_object() {
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache::open(folder.path().join("cache")).unwrap();
+        let imported = store(&cache, b"measured\n");
+        cache.mark_imported(&[imported.digest]).unwrap();
+        let fetched = store(&cache, b"fetched\n");
+        let project = folder.path().join("p");
+        fs::create_dir(&project).unwrap();
+        fs::write(
+            project.join("data.toml"),
+            "[datasets.meas]\nref = \"local\"\nplace = false\n",
+        )
+        .unwrap();
+        let listed = "ab".repeat(32);
+        fs::write(
+            project.join("data.lock"),
+            format!(
+                "version = 1\n\n[[dataset]]\nname = \"meas\"\nref = \"local\"\nspec = \"sha256:{}\"\nresolved = \"local\"\nlocked = \"2026-11-15T23:47:00Z\"\nfiles_in = [\"data.lock.d/meas.{}.tsv.zst\"]\nfile_count = 1\nfile_bytes = 9\nfiles_sha256 = \"sha256:{listed}\"\n",
+                "cd".repeat(32),
+                &listed[..12]
+            ),
+        )
+        .unwrap();
+        cache.register(&project).unwrap();
+
+        let needed = needed_by_all(&cache, None, &Stop::default()).unwrap();
+
+        assert!(
+            needed.objects.contains(&imported.digest),
+            "the import's own"
+        );
+        assert!(
+            !needed.objects.contains(&fetched.digest),
+            "only what was imported"
+        );
+    }
+
+    /// a result waiting for its file list keeps its files by the record its pinned tree names,
+    /// whoever wrote it: the tree is the record's own hash, so its files are what data.lock pins.
+    /// a build reuses only its own user's records; gc reading another's takes nothing on trust.
+    #[cfg(unix)]
+    #[test]
+    fn a_waiting_result_keeps_its_files_by_any_record_its_tree_names() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache::open(folder.path().join("cache")).unwrap();
+        let root = folder.path().join("p");
+        fs::create_dir(&root).unwrap();
+        let (_, lock, stored) = pinned(&root, &cache, RAW_AND_CLEAN, &["raw"], &["clean"]);
+        let result = &lock.derived[0];
+        let tree = cache.record_result(&result.key, &result.files).unwrap();
+        assert_eq!(tree, result.tree);
+        // as a record another member wrote, which a build of this user's never reuses
+        let record = cache
+            .root()
+            .join("builds")
+            .join(result.key.hex())
+            .join(tree.hex());
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o664)).unwrap();
+        assert_eq!(cache.results(&result.key), []);
+        fs::write(root.join("data.toml"), RAW_AND_CLEAN).unwrap();
+        // the result's list is never written beside data.lock, so it waits for it
+        fs::write(root.join("data.lock"), lock.render()).unwrap();
+        cache.register(&root).unwrap();
+
+        let needed = needed_by_all(&cache, None, &Stop::default()).unwrap();
+
+        assert!(needed.objects.contains(&stored["clean"].digest));
+    }
+
+    /// a registered project's data.toml that a clone or someone sharing the cache made a fifo, a
+    /// link to /dev/zero or to a huge file is refused at once by every walk of the projects, as
+    /// gc's, never waited on for a writer or read without end.
+    #[cfg(unix)]
+    #[test]
+    fn a_registered_data_toml_that_is_no_plain_file_is_refused_at_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache::open(folder.path().join("cache")).unwrap();
+        let project = folder.path().join("clone");
+        fs::create_dir(&project).unwrap();
+        cache.register(&project).unwrap();
+        let manifest = project.join("data.toml");
+        let walk = || {
+            needed_by_all(&cache, None, &Stop::default())
+                .map(drop)
+                .map_err(|error| error.message)
+        };
+        let special = Err(format!(
+            "cannot read {}: it is a special file, not a file",
+            manifest.display()
+        ));
+
+        let made = std::process::Command::new("mkfifo")
+            .arg(&manifest)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        // a writer answers a reader that waits for one, so an open that waits still ends
+        let path = manifest.clone();
+        let writer = std::thread::spawn(move || {
+            let mut opened = fs::OpenOptions::new().write(true).open(path).unwrap();
+            // a reader that refused the fifo is gone, so the write may find none
+            let _ = io::Write::write_all(&mut opened, b"[datasets]\n");
+        });
+        let fifo = walk();
+        let flags = rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK;
+        let released = rustix::fs::open(&manifest, flags, rustix::fs::Mode::empty()).unwrap();
+        writer.join().unwrap();
+        drop(released);
+        assert_eq!(fifo, special, "a fifo");
+
+        fs::remove_file(&manifest).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", &manifest).unwrap();
+        assert_eq!(walk(), special, "a link to /dev/zero");
+
+        fs::remove_file(&manifest).unwrap();
+        let huge = folder.path().join("huge");
+        fs::File::create(&huge)
+            .unwrap()
+            .set_len((256 << 20) + 1)
+            .unwrap();
+        std::os::unix::fs::symlink(&huge, &manifest).unwrap();
+        let refused = walk().unwrap_err();
+        assert!(refused.contains("larger than"), "{refused}");
+    }
+
     /// a dataset that is placed, or that no recipe reads, counts as placed data.
     #[test]
     fn an_unplaced_source_read_only_by_built_recipes_is_input() {
@@ -1919,12 +2325,52 @@ mod tests {
                 unneeded_objects: 1,
                 ..Usage::default()
             };
-            assert_eq!(unneeded_line(&usage).as_deref(), Some(said));
+            assert_eq!(unneeded_line(&usage, false).as_deref(), Some(said));
         }
         assert_eq!(
-            unneeded_line(&Usage::default()),
+            unneeded_line(&Usage::default(), false),
             None,
             "all of it is needed"
+        );
+        let usage = Usage {
+            unneeded: 1024,
+            freeable: 1024,
+            unneeded_objects: 1,
+            ..Usage::default()
+        };
+        assert_eq!(
+            unneeded_line(&usage, true).as_deref(),
+            Some(
+                "1.0 KiB · needed by none of the projects fetchloom could read; gc frees none of \
+                 it while a project cannot be read"
+            ),
+            "gc stops at a project it cannot read"
+        );
+    }
+
+    /// the owner of a project in a folder only its owner may enter is read from that folder, and
+    /// named only when it is someone else.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_another_user_keeps_is_named_with_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            return crate::test_skips::skip("unprivileged", "root ignores file permissions");
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let private = folder.path().join("bob");
+        let project = private.join("p");
+        fs::create_dir_all(&project).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+        let me = rustix::process::geteuid().as_raw();
+        let mine = owner_besides(&project, me);
+        let others = owner_besides(&project, me + 1);
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(mine, None, "this user's own project");
+        assert_eq!(
+            others,
+            Some(me),
+            "read from the folder only its owner may enter"
         );
     }
 
