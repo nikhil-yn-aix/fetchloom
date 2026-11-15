@@ -25,7 +25,7 @@ use crate::output::Output;
 use crate::place::{self, Method, Placer};
 use crate::plan::{self, Target};
 use crate::project::Project;
-use crate::project::lock::{Lock, LockedFile};
+use crate::project::lock::{Lock, LockedFile, Waiting};
 use crate::project::manifest::Manifest;
 use crate::project::state::{Look, Placed, State, Synced};
 use crate::stop::Stop;
@@ -410,6 +410,10 @@ pub(crate) struct Placing<'a> {
     unbuilt: Vec<String>,
     /// each listed dataset's excludes that matched no listed file, from [`Placing::listed`].
     unlisted: plan::Unlisted,
+    /// whether every dataset outside `scope` is vouched for: none is outside a run of all, or they
+    /// were settled before the run, as [`Placing::vouch_rest`] says. only then does placing every
+    /// file settle the project.
+    vouched: bool,
 }
 
 impl<'a> Placing<'a> {
@@ -482,7 +486,15 @@ impl<'a> Placing<'a> {
             scope: scope.clone(),
             unbuilt: Vec::new(),
             unlisted: plan::Unlisted::new(),
+            vouched: *scope == Scope::All,
         })
+    }
+
+    /// says the datasets outside the scope were `settled` before the run, as an add in a synced
+    /// project finds them and leaves them as they were, so placing every file of the scope settles
+    /// the project as a sync of all would.
+    pub(crate) fn vouch_rest(&mut self, settled: bool) {
+        self.vouched |= settled;
     }
 
     /// takes each listed dataset's excludes that matched no listed file; without them none is told
@@ -836,8 +848,16 @@ impl<'a> Placing<'a> {
             .iter()
             .map(|target| target.path.as_str())
             .collect();
+        let waiting = self.project.waiting();
         let holds = still_placed(&self.survey, &self.project.root);
-        let unwanted = unwanted(&self.survey, &wanted, &self.unknown, &self.scope, holds);
+        let unwanted = unwanted(
+            &self.survey,
+            &wanted,
+            &self.unknown,
+            &waiting,
+            &self.scope,
+            holds,
+        );
         let going: HashSet<&str> = unwanted.iter().map(|(path, _)| path.as_str()).collect();
         preview.placement.retired = self.survey.retired(&wanted, &going);
         preview.placement.left_behind =
@@ -941,6 +961,7 @@ impl<'a> Placing<'a> {
             scope,
             unbuilt,
             unlisted,
+            vouched,
         } = self;
         let data_dir = project.data_dir(manifest)?;
         let mut placement = Placement {
@@ -980,13 +1001,9 @@ impl<'a> Placing<'a> {
             actions,
             &mut placement,
         );
-        let (todo, adopted) = match settled {
-            Ok(settled) => settled,
-            Err(error) => {
-                settle_aside(project, &data_dir, survey.threads, &placement, |_| false);
-                return Err(error);
-            }
-        };
+        let (todo, adopted) = settled.inspect_err(|_| {
+            settle_aside(project, &data_dir, survey.threads, &placement, |_| false);
+        })?;
         survey.smudge_edited();
         let needs_writing = survey.needs_writing;
         let checked = survey.started;
@@ -1019,8 +1036,9 @@ impl<'a> Placing<'a> {
             && adding
                 .is_some_and(|adding| undo(project, &data_dir, threads, state, &adding, checked));
         flushed?;
-        // a run of named datasets never vouches for the others, so the next sync looks at all
-        let whole = scope == Scope::All && unknown.is_empty() && placement.unbuilt.is_empty();
+        // a run of named datasets vouches for the others only as its caller says, else the next
+        // sync looks at all
+        let whole = vouched && unknown.is_empty() && placement.unbuilt.is_empty();
         let complete = whole && !stopped && failure.is_none() && placement.kept.is_empty();
         let synced = synced.map(|synced| Synced { complete, ..synced });
         let recorded = removed || adopted || undone || !tallies.is_empty();
@@ -1794,7 +1812,7 @@ fn remove_unwanted(
     placement: &mut Placement,
 ) -> Result<bool, Error> {
     let holds = still_placed(survey, &project.root);
-    let unwanted = unwanted(survey, wanted, unknown, scope, holds);
+    let unwanted = unwanted(survey, wanted, unknown, &project.waiting(), scope, holds);
     let changed = !unwanted.is_empty();
     let going: HashSet<&str> = unwanted.iter().map(|(path, _)| path.as_str()).collect();
     placement.retired = survey.retired(wanted, &going);
@@ -1909,10 +1927,21 @@ fn removable(
     scope: &Scope,
     root: &Path,
 ) -> HashSet<String> {
-    unwanted(survey, wanted, unknown, scope, still_placed(survey, root))
-        .into_iter()
-        .filter_map(|(path, fate)| matches!(fate, Unwanted::Remove(_)).then_some(path))
-        .collect()
+    let waiting = Project {
+        root: root.to_path_buf(),
+    }
+    .waiting();
+    unwanted(
+        survey,
+        wanted,
+        unknown,
+        &waiting,
+        scope,
+        still_placed(survey, root),
+    )
+    .into_iter()
+    .filter_map(|(path, fate)| matches!(fate, Unwanted::Remove(_)).then_some(path))
+    .collect()
 }
 
 /// `action` for a file an entry keeps out, freed when `freeing` clears that entry. one holding a
@@ -1950,16 +1979,22 @@ fn clearing(action: Action, survey: &Survey, freeing: &Freeing, scope: &Scope) -
 }
 
 /// what becomes of each file fetchloom placed for `scope` that no dataset needs now. a dataset with
-/// an archive never unpacked here keeps its files, since nothing tells which it needs, and a file
-/// that no longer looks as placed goes only when `holds` finds its placed bytes.
+/// an archive never unpacked here keeps its files, since nothing tells which it needs, and so does
+/// one `waiting` for its file list. a file that no longer looks as placed goes only when `holds`
+/// finds its placed bytes.
 fn unwanted(
     survey: &Survey,
     wanted: &HashSet<&str>,
     unknown: &[(&str, &LockedFile)],
+    waiting: &[Waiting],
     scope: &Scope,
     holds: impl Fn(&str, &Placed, &Look) -> bool,
 ) -> Vec<(String, Unwanted)> {
-    let unsure: HashSet<&str> = unknown.iter().map(|(dataset, _)| *dataset).collect();
+    let unsure: HashSet<&str> = unknown
+        .iter()
+        .map(|(dataset, _)| *dataset)
+        .chain(waiting.iter().map(|waiting| waiting.name.as_str()))
+        .collect();
     survey
         .state
         .files
@@ -2326,6 +2361,7 @@ mod tests {
             scope: Scope::All,
             unbuilt: Vec::new(),
             unlisted: plan::Unlisted::new(),
+            vouched: true,
         };
 
         placing
@@ -2517,6 +2553,7 @@ mod tests {
             scope: Scope::All,
             unbuilt: Vec::new(),
             unlisted: plan::Unlisted::new(),
+            vouched: true,
         };
         placing
             .apply(
@@ -2585,6 +2622,7 @@ mod tests {
                 scope: Scope::All,
                 unbuilt: Vec::new(),
                 unlisted: plan::Unlisted::new(),
+                vouched: true,
             };
 
             let placed = placing.apply(
@@ -2657,6 +2695,7 @@ mod tests {
                 scope: Scope::All,
                 unbuilt: Vec::new(),
                 unlisted: plan::Unlisted::new(),
+                vouched: true,
             };
 
             let placed = placing.apply(
@@ -2734,6 +2773,7 @@ mod tests {
             scope: Scope::All,
             unbuilt: Vec::new(),
             unlisted: plan::Unlisted::new(),
+            vouched: true,
         };
 
         placing
@@ -2891,6 +2931,7 @@ mod tests {
             scope: Scope::All,
             unbuilt: Vec::new(),
             unlisted: plan::Unlisted::new(),
+            vouched: true,
         };
         let holding: Vec<String> = placing
             .holding()

@@ -13,13 +13,47 @@ use crate::support::{
 const V1: &[u8] = b"sepal_length,species\n5.1,setosa\n";
 const V2: &[u8] = b"sepal_length,species\n9.9,new\n";
 
-/// whether this disk takes `other` for `original`, as macos and windows do.
+/// whether this disk takes `other` for `original`, as macos and windows do. the probe goes by the
+/// name that made it: exfat on macos lists it decomposed, yet removes it by that name alone.
 fn names_alias(sandbox: &Sandbox, original: &str, other: &str) -> Result<bool> {
     let probe = sandbox.folder(".names")?;
     fs::write(probe.join(original), b"names")?;
     let aliases = probe.join(other).try_exists()?;
-    fs::remove_dir_all(probe)?;
+    fs::remove_file(probe.join(original))?;
+    fs::remove_dir(probe)?;
     Ok(aliases)
+}
+
+/// asserts that the file at `path` is read-only where a file made read-only stays so, as on every
+/// disk but exfat on macos.
+fn assert_read_only(sandbox: &Sandbox, path: &Path, context: &str) -> Result {
+    let folder = sandbox.folder(".modes")?;
+    let probe = folder.join("probe");
+    fs::write(&probe, b"modes")?;
+    let mut permissions = fs::metadata(&probe)?.permissions();
+    permissions.set_readonly(true);
+    let kept = fs::set_permissions(&probe, permissions).is_ok()
+        && fs::metadata(&probe)?.permissions().readonly();
+    delete(&probe)?;
+    fs::remove_dir(folder)?;
+    if !kept {
+        return skipped("permissions", "this disk keeps no file read-only");
+    }
+    assert!(fs::metadata(path)?.permissions().readonly(), "{context}");
+    Ok(())
+}
+
+/// whether a folder no one may write to refuses a new file here, as on every disk but exfat on
+/// macos.
+#[cfg(unix)]
+fn folders_refuse_files(sandbox: &Sandbox) -> Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = sandbox.folder(".refusing")?;
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555))?;
+    let made = fs::write(folder.join("probe"), b"refused").is_ok();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
+    fs::remove_dir_all(folder)?;
+    Ok(!made)
 }
 
 fn copy_iris(sandbox: &Sandbox, server: &Server) -> Result {
@@ -203,6 +237,32 @@ fn remove_deletes_a_placed_file_spelled_in_another_case() -> Result {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
     assert!(!folder.join("Iris.csv").try_exists()?);
     assert_eq!(server.requests().len(), 1);
+    Ok(())
+}
+
+/// exfat on macos lists a name made composed as decomposed, yet removes it only by the spelling
+/// that made it, so this takes such files and the folders they leave empty there too.
+#[test]
+fn remove_deletes_files_and_folders_with_accented_names() -> Result {
+    let sandbox = Sandbox::new()?;
+    let bytes = zip_of(&[
+        ("caf\u{e9}.csv", b"first"),
+        ("dossier \u{e9}/na\u{ef}ve.csv", b"other"),
+    ])?;
+    let server = Server::start("/files.zip", vec![file(&bytes, "\"v1\"")])?;
+    let added = sandbox.run(&["add", &server.url, "--as", "accents"])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let folder = sandbox.work().join("data").join("accents");
+    assert_eq!(
+        fs::read(folder.join("dossier \u{e9}").join("na\u{ef}ve.csv"))?,
+        b"other"
+    );
+
+    let removed = sandbox.run(&["remove", "accents"])?;
+
+    let stderr = text(&removed.stderr)?;
+    assert_eq!(removed.status.code(), Some(0), "{stderr}");
+    assert!(!folder.try_exists()?, "{stderr}");
     Ok(())
 }
 
@@ -1344,7 +1404,7 @@ fn a_read_only_file_becomes_writable_when_the_dataset_asks_for_copies() -> Resul
         .output()?;
     assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
     let placed = sandbox.work().join("data").join("iris").join("iris.csv");
-    assert!(fs::metadata(&placed)?.permissions().readonly());
+    assert_read_only(&sandbox, &placed, "")?;
     fs::write(
         sandbox.work().join("data.toml"),
         format!("[datasets.iris]\nref = \"{}\"\ncopy = true\n", server.url),
@@ -1412,7 +1472,7 @@ fn read_only_files_of_a_dataset_that_asks_for_copies_need_a_sync() -> Result {
     let added = sandbox.run(&["add", &server.url])?;
     assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
     let placed = sandbox.work().join("data").join("iris").join("iris.csv");
-    assert!(fs::metadata(&placed)?.permissions().readonly());
+    assert_read_only(&sandbox, &placed, "")?;
     fs::write(
         sandbox.work().join("data.toml"),
         format!("[datasets.iris]\nref = \"{}\"\ncopy = true\n", server.url),
@@ -1480,10 +1540,7 @@ fn copies_no_dataset_asks_for_go_back_to_read_only_files() -> Result {
     let synced = sandbox.run(&["sync"])?;
     let stderr = text(&synced.stderr)?;
     assert_eq!(synced.status.code(), Some(0), "{stderr}");
-    assert!(
-        fs::metadata(&untouched)?.permissions().readonly(),
-        "{stderr}"
-    );
+    assert_read_only(&sandbox, &untouched, &stderr)?;
     assert_eq!(fs::read(&untouched)?, V1);
     if sandbox.links()?.hardlinks_read_only() {
         let hex = crate::support::sha256_hex(V1);
@@ -1612,8 +1669,8 @@ fn a_file_already_in_place_is_linked_to_the_download_it_matches() -> Result {
     Ok(())
 }
 
-/// three datasets share `raw`, which already holds each one's file, so status says a plain sync
-/// adopts them rather than offering `--force`.
+/// three datasets share `raw`, which already holds each one's file, so status says in one line
+/// that a plain sync records them, as no difference, rather than offering `--force`.
 #[test]
 fn files_already_in_a_shared_folder_are_adopted_and_told_once() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1642,13 +1699,14 @@ fn files_already_in_a_shared_folder_are_adopted_and_told_once() -> Result {
     }
     let status = sandbox.run(&["status"])?;
     let told = text(&status.stdout)?;
-    for name in ["a", "b", "c"] {
-        let line = format!(
-            "  Untracked data/raw/{name}.csv · it holds the pinned bytes, so `fetchloom sync` adopts it\n"
-        );
-        assert!(told.contains(&line), "{line:?} in\n{told}");
-    }
+    assert!(!told.contains("data/raw"), "{told}");
     let story = text(&status.stderr)?;
+    assert!(
+        story.contains(
+            "   In place 3 files already hold the pinned bytes; `fetchloom sync` records them as placed\n"
+        ),
+        "{story}"
+    );
     assert!(!format!("{told}{story}").contains("--force"), "{story}");
     let status = json(&sandbox.run(&["--json", "status"])?)?;
     assert_eq!(status["result"]["untracked"], serde_json::json!([]));
@@ -2351,6 +2409,9 @@ fn a_rolled_back_add_takes_the_files_it_placed_with_it() -> Result {
         return skipped("unprivileged", "root ignores file permissions");
     }
     let sandbox = Sandbox::new()?;
+    if !folders_refuse_files(&sandbox)? {
+        return skipped("permissions", "this disk keeps no folder from new files");
+    }
     let bytes = zip_of(&[("a.csv", b"first"), ("sub/b.csv", b"other")])?;
     let server = Server::start("/files.zip", vec![file(&bytes, "\"v1\"")])?;
     // a folder the dataset needs that refuses new files, so its second file cannot be placed
@@ -2390,6 +2451,9 @@ fn a_rolled_back_list_takes_the_files_it_placed_with_it() -> Result {
         return skipped("unprivileged", "root ignores file permissions");
     }
     let sandbox = Sandbox::new()?;
+    if !folders_refuse_files(&sandbox)? {
+        return skipped("permissions", "this disk keeps no folder from new files");
+    }
     let bytes = zip_of(&[("a.csv", b"first"), ("sub/b.csv", b"other")])?;
     let archive = Server::start("/files.zip", vec![file(&bytes, "\"v1\"")])?;
     let plain = Server::start("/files/c.csv", vec![file(b"c\n", "\"c1\"")])?;

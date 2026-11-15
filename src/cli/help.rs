@@ -116,7 +116,8 @@ const ENVIRONMENT: &str = "fetchloom environment
                        into, unless --to names one
   FETCHLOOM_BUILD_FLOOR
                        the least free space a build's step may leave on the
-                       cache's disk, as 20G; 1G or 1% of that disk by default
+                       cache's disk, as 20G; by default the larger of 1G and
+                       1% of that disk
   FETCHLOOM_CACHE_BUDGET
                        how much the cache's files may hold, as 200G: a sync
                        that would download past it asks first; none by default
@@ -1154,7 +1155,8 @@ mod tests {
         );
     }
 
-    /// `build --help` points at `help recipes`.
+    /// the topic's example reads as data.toml, a recipe made from a fetched dataset, and
+    /// `build --help` points at the topic.
     #[test]
     fn the_recipes_topic_shows_a_recipe_that_reads() {
         let recipes = super::topic_text(&["recipes".to_owned()]).unwrap_or_default();

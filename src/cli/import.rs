@@ -91,7 +91,7 @@ pub(super) async fn import_held(
         } else {
             new_name(&context.output, manifest, args, own)?
         };
-        let work = Loop::new(context, project, net, cache).telling(&name);
+        let work = Loop::new(context, project, net, cache).adding(&name);
         let found = (&walked, shown, supplying);
         return Ok(preview_import(&work, manifest, found, &name, here));
     }
@@ -107,7 +107,7 @@ pub(super) async fn import_held(
     // peak of placing them
     drop(walked);
     let report = if let Some(name) = supplied {
-        let work = Loop::new(context, project, net, cache).telling(&name);
+        let work = Loop::new(context, project, net, cache).adding(&name);
         let imported = Imported {
             name: &name,
             source: &source,
@@ -118,7 +118,7 @@ pub(super) async fn import_held(
         && same_import(manifest, old.as_ref(), &own, &source, &copied.files)
     {
         // the same files imported again under their own name change nothing, as the same link does
-        let work = Loop::new(context, project, net, cache).telling(&own);
+        let work = Loop::new(context, project, net, cache).adding(&own);
         already_imported(&work, adding, old, (&own, &told), here).await
     } else {
         if let Some(entry) = retaken {
@@ -127,7 +127,7 @@ pub(super) async fn import_held(
             return Err(other_import(manifest, &own, shown, difference));
         }
         let name = new_name(&context.output, manifest, args, own)?;
-        let work = Loop::new(context, project, net, cache).telling(&name);
+        let work = Loop::new(context, project, net, cache).adding(&name);
         let imported = Imported {
             name: &name,
             source: &source,
@@ -531,16 +531,16 @@ fn preview_import(
     let folder = plan::folder(manifest, name);
     let files = units::count(walked.files.len() as u64, "file", "files");
     let size = units::size(walked.bytes());
-    if supplying {
-        output.step(
-            "Would supply",
-            &format!("{name} · {files} · {size} into the cache; {shown} stays unchanged"),
-        );
+    let verb = if supplying {
+        "Would supply"
     } else {
-        output.step(
-            "Would import",
-            &format!("{name} · {files} · {size} into the cache; {shown} stays unchanged"),
-        );
+        "Would import"
+    };
+    output.step(
+        verb,
+        &format!("{name} · {files} · {size} into the cache; {shown} stays unchanged"),
+    );
+    if !supplying {
         output.step(
             "Would add",
             &format!(
@@ -552,14 +552,12 @@ fn preview_import(
     dry_run_done(output, None);
     Report {
         project: work.project.root.clone(),
-        selected: None,
         datasets: if supplying {
             Vec::new()
         } else {
             vec![name.to_owned()]
         },
         lock_changed: !supplying,
-        placement: None,
         dry_run: true,
         changes: Some(Changes {
             place: walked
@@ -569,7 +567,7 @@ fn preview_import(
                 .collect(),
             ..Changes::default()
         }),
-        merge: None,
+        ..Report::default()
     }
 }
 
@@ -1093,7 +1091,8 @@ pub(super) fn walk(
     Ok(walked)
 }
 
-/// a select pattern that keeps nothing is a mistake worth stopping for.
+/// keeps the files `source`'s select and exclude patterns choose. a select pattern that keeps
+/// nothing is a mistake worth stopping for.
 fn kept(walked: &mut Walked, source: &Source, shown: &str) -> Result<(), Error> {
     let matches = |globs: &[Glob], path: &str| globs.iter().any(|glob| glob.matches(path));
     if let Some(glob) = source

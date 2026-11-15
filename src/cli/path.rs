@@ -180,9 +180,11 @@ fn answerable(manifest: &Manifest, name: &str, rest: &str) -> Result<(), Error> 
 /// data.lock with only the pins of [`needed`] for `name`, or none when the project has none yet.
 fn pins(project: &Project, manifest: &Manifest, name: &str) -> Result<Option<Lock>, Error> {
     let needed = needed(manifest, name);
-    Ok(project
+    let lock = project
         .lock_only(&|other| needed.contains(other))?
-        .map(|(lock, _)| lock))
+        .map(|(lock, _)| lock);
+    project.not_waiting(&|other| other == name)?;
+    Ok(lock)
 }
 
 /// the datasets path reads from data.lock for `name`: it, those whose folders meet its folder, so
@@ -259,7 +261,8 @@ fn unbuilt(manifest: &Manifest, lock: Option<&Lock>, name: &str) -> Result<(), E
     )))
 }
 
-/// validates the answer against the same plan used to check readiness.
+/// where `file` in `name`, or `name`'s folder, is among what `planned` places: the plan that
+/// decided whether it is ready, so the answer never names a path that plan leaves out.
 fn planned_path(
     project: &Project,
     manifest: &Manifest,
@@ -337,7 +340,8 @@ fn not_in(name: &str, file: &str, inside: &[&str]) -> Error {
     ))
 }
 
-/// a ready answer from one lock snapshot and one plan, without a mutation hold.
+/// the answer when the files it names are in place, from one read of data.lock and one plan,
+/// without holding the project; none when a sync must place them first.
 fn ready_path(
     context: &Context,
     project: &Project,

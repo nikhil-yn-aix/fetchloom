@@ -348,7 +348,7 @@ impl RetryLines {
 
 /// the project's folder `root` as a path from `here`, a folder inside it: `../` for each folder
 /// between them, so a command a help line names works where the person ran fetchloom.
-pub(crate) fn up_to(root: &std::path::Path, here: &std::path::Path) -> String {
+fn up_to(root: &std::path::Path, here: &std::path::Path) -> String {
     let depth = here
         .strip_prefix(root)
         .map_or(0, |inside| inside.components().count());
@@ -586,12 +586,11 @@ fn moved_by_variable(error: Error, err: &std::io::Error) -> Error {
     let filed = SETTINGS_FILE
         .get()
         .filter(|file| !chosen && file.cache().is_some())
-        .and_then(|file| file.path.as_deref());
-    if let Some(file) = filed {
-        error.or_help(format!(
-            "change cache in the settings file {}, or set FETCHLOOM_CACHE to a folder fetchloom may write to",
-            file.display()
-        ))
+        .is_some_and(|file| file.path.is_some());
+    if filed {
+        error.or_help(
+            "choose a folder fetchloom may write to with `fetchloom settings set cache <folder>`, or set FETCHLOOM_CACHE to one",
+        )
     } else if !chosen && err.kind() == std::io::ErrorKind::PermissionDenied {
         error.help("check its permissions, or set FETCHLOOM_CACHE to a folder fetchloom may write to, then run the command again")
     } else {
@@ -1089,6 +1088,7 @@ fn alone(context: &Arc<Context>, started: Instant) -> ExitCode {
     }
     about(context, &pinned, &below, started)
 }
+
 /// asks before a large download, or one the cache's disk may lack room for, `room` being the cache
 /// folder and the bytes needed on its disk. `yes` answers it; with no terminal it stops and names
 /// the flag. true when a person said yes to going on without room, which covers the size too.
@@ -1556,7 +1556,8 @@ mod tests {
         ))
     }
 
-    /// a stop asked before the command marks its work finished ends it as stopped.
+    /// a stop asked after the command marked its work finished leaves it finished, and one asked
+    /// before ends it as stopped.
     #[test]
     fn a_stop_after_a_command_finished_its_work_leaves_it_finished() {
         let runtime = tokio::runtime::Builder::new_current_thread()

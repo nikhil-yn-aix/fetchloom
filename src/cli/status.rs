@@ -19,7 +19,7 @@ use crate::output::{Output, Warning};
 use crate::plan;
 use crate::project::Project;
 use crate::project::lock::archives::{self, Pinned};
-use crate::project::lock::{Lock, Locked};
+use crate::project::lock::{Lock, Locked, LockedFile, Waiting};
 use crate::project::manifest::{Manifest, Members};
 use crate::project::state::Candidate;
 use crate::recipe;
@@ -47,7 +47,8 @@ pub(super) struct Status {
     edited: Vec<String>,
     /// files fetchloom did not place at paths the lock places, with other bytes than it pins.
     untracked: Vec<String>,
-    /// untracked files holding the pinned bytes, which `sync` adopts without `--force`.
+    /// files fetchloom did not place that hold the pinned bytes, as in a copy of the project: no
+    /// difference, since `sync` records them as placed.
     adoptable: Vec<String>,
     /// files fetchloom placed for an older lock, or read-only for a dataset that now asks for
     /// writable copies, which `sync` replaces.
@@ -124,6 +125,10 @@ pub(super) struct Status {
     /// have, which a sync carries over, each with that name.
     #[serde(skip)]
     renamed: BTreeMap<String, String>,
+    /// the datasets among `unlocked` that wait for their file list, by name, which a commit of
+    /// data.lock.d or a build brings back.
+    #[serde(skip)]
+    waiting: BTreeMap<String, Waiting>,
     /// the fetched datasets each of `unbuilt` is made from that the cache lacks files of, which
     /// building it reads first.
     #[serde(skip)]
@@ -192,6 +197,7 @@ pub(super) fn run(
     status.to_download = super::fetch::planned(context, downloads);
     let output = &context.output;
     warn_git(output, &project, &manifest, lock.as_deref());
+    super::project::tell_waiting(output, &project, &super::sync::Scope::All);
     list(output, &status);
     if sum_up(output, &status) {
         let total = &status.to_download;
@@ -516,15 +522,17 @@ fn not_downloaded(
     (names, by)
 }
 
-/// each stale recipe, with what moved since it was built.
+/// each stale recipe, with what moved since it was built. one that waits for its file list is
+/// not stale: [`waiting`] names it.
 fn unbuilt(
     project: &Project,
     manifest: &Manifest,
     lock: &Lock,
 ) -> Result<BTreeMap<String, Vec<recipe::Change>>, Error> {
+    let waiting = project.waiting();
     let mut building = BTreeMap::new();
     for (name, entry) in &manifest.datasets {
-        if entry.recipe().is_none() {
+        if entry.recipe().is_none() || waiting.iter().any(|waiting| waiting.name == *name) {
             continue;
         }
         let changes = recipe::drift(&project.root, manifest, lock, name)?;
@@ -533,6 +541,27 @@ fn unbuilt(
         }
     }
     Ok(building)
+}
+
+/// the datasets data.toml keeps out of the data folder with `place = false`.
+fn not_placed(manifest: &Manifest) -> Vec<String> {
+    manifest
+        .datasets
+        .iter()
+        .filter(|(_, entry)| !entry.place)
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// the datasets of data.toml that wait for their file list, as this run's reads of data.lock
+/// found them, by name.
+fn waiting(project: &Project, manifest: &Manifest) -> BTreeMap<String, Waiting> {
+    project
+        .waiting()
+        .into_iter()
+        .filter(|waiting| manifest.datasets.contains_key(&waiting.name))
+        .map(|waiting| (waiting.name.clone(), waiting))
+        .collect()
 }
 
 /// compares the data folder with data.lock by what the disk says, or with `verify` by hashing every
@@ -564,7 +593,8 @@ fn check(
         .collect();
     let (mut unlocked, removed) = out_of_date(&manifest, &lock);
     let building = unbuilt(project, &manifest, &lock)?;
-    unlocked.extend(building.keys().cloned());
+    let waiting = waiting(project, &manifest);
+    unlocked.extend(building.keys().chain(waiting.keys()).cloned());
     unlocked.extend(renamed.keys().cloned());
     unlocked.sort();
     unlocked.dedup();
@@ -579,12 +609,8 @@ fn check(
         pinned_by,
         building,
         renamed,
-        unplaced: manifest
-            .datasets
-            .iter()
-            .filter(|(_, entry)| !entry.place)
-            .map(|(name, _)| name.clone())
-            .collect(),
+        waiting,
+        unplaced: not_placed(&manifest),
         ..Status::default()
     };
     let cache = super::peek_cache()?;
@@ -629,7 +655,7 @@ fn check(
         .map(|(dataset, file)| format!("{}/{}", plan::folder(&manifest, dataset), file.path))
         .collect();
     survey.retarget(&project.root, &planned.targets);
-    compare(&mut status, project, &survey, &planned)?;
+    compare(&mut status, project, &manifest, &survey, &planned)?;
     let unplaced: HashSet<&str> = status.unplaced.iter().map(String::as_str).collect();
     for path in &status.unneeded {
         if let Some(placed) = survey.state.files.get(path)
@@ -666,10 +692,8 @@ fn dropped_here(status: &mut Status, manifest: &Manifest, survey: &Survey) -> Ma
         .iter()
         .filter_map(|name| {
             let entry = &manifest.datasets[name];
-            let imported = entry
-                .source()
-                .is_some_and(|source| source.reference == "local");
-            (entry.recipe().is_some() || imported).then(|| (name.clone(), entry.recipe().is_some()))
+            let result = entry.recipe().is_some();
+            (result || entry.is_import()).then(|| (name.clone(), result))
         })
         .collect();
     super::drop::placed_by(manifest, &Scope::All, &survey.state.dropped).into_owned()
@@ -900,6 +924,7 @@ fn held(cache: &Cache, holding: &HashSet<Sha256>, locked: &Locked, members: &Mem
 fn compare(
     status: &mut Status,
     project: &Project,
+    manifest: &Manifest,
     survey: &Survey,
     planned: &plan::Plan<'_>,
 ) -> Result<(), Error> {
@@ -988,18 +1013,47 @@ fn compare(
         .iter()
         .map(|(dataset, _)| *dataset)
         .collect();
+    let unrecorded = unrecorded_folders(manifest, survey, &planned.unknown);
     (status.unneeded, status.extra) = extra(survey, &wanted)
         .into_iter()
-        .filter(|path| {
-            !survey
-                .state
-                .files
-                .get(path)
-                .is_some_and(|placed| unsure.contains(placed.dataset.as_str()))
+        .filter(|path| match survey.state.files.get(path) {
+            Some(placed) => !unsure.contains(placed.dataset.as_str()),
+            None => !unrecorded
+                .iter()
+                .any(|folder| path.starts_with(folder.as_str())),
         })
         .partition(|path| going.contains(path));
     status.kept_copies = kept_copies(&status.extra, &wanted);
     Ok(())
+}
+
+/// the folders, each ending in `/`, where an archive of `unknown` unpacks for a dataset of which
+/// `survey` records no placed file, as in a copy, whose state is not used: any file there may be
+/// one of the archive's.
+fn unrecorded_folders(
+    manifest: &Manifest,
+    survey: &Survey,
+    unknown: &[(&str, &LockedFile)],
+) -> Vec<String> {
+    if unknown.is_empty() {
+        return Vec::new();
+    }
+    let recorded: HashSet<&str> = survey
+        .state
+        .files
+        .values()
+        .map(|placed| placed.dataset.as_str())
+        .collect();
+    unknown
+        .iter()
+        .filter(|(dataset, _)| !recorded.contains(dataset))
+        .map(|(dataset, archive)| {
+            format!(
+                "{}/",
+                plan::unpacked_folder(manifest, dataset, &archive.path)
+            )
+        })
+        .collect()
 }
 
 /// the files of `extra` named as sync names the changed copy it keeps of a file of `wanted` it put
@@ -1057,16 +1111,11 @@ fn in_the_way(blocker: &Blocker) -> &'static str {
 
 impl Status {
     /// each kind of file difference with its verb and what follows each path, if anything.
-    fn lists(&self) -> [(&'static str, &Vec<String>, Option<&'static str>); 7] {
+    fn lists(&self) -> [(&'static str, &Vec<String>, Option<&'static str>); 6] {
         [
             ("Missing", &self.missing, None),
             ("Edited", &self.edited, None),
             ("Untracked", &self.untracked, None),
-            (
-                "Untracked",
-                &self.adoptable,
-                Some("it holds the pinned bytes, so `fetchloom sync` adopts it"),
-            ),
             ("Outdated", &self.outdated, None),
             ("Extra", &self.extra, None),
             (
@@ -1107,12 +1156,11 @@ impl Status {
             || self
                 .unlocked
                 .iter()
-                .any(|name| !self.building.contains_key(name))
+                .any(|name| !self.building.contains_key(name) && !self.waiting.contains_key(name))
             || !self.missing.is_empty()
             || !self.not_unpacked.is_empty()
             || !self.outdated.is_empty()
             || !self.untracked.is_empty()
-            || !self.adoptable.is_empty()
             || self
                 .damaged
                 .iter()
@@ -1147,6 +1195,24 @@ fn tell_dropped(output: &Output, status: &Status) {
             &format!("{name} · freed on this machine; {back}"),
         );
     }
+}
+
+/// a faint line on stderr counting the files that hold the pinned bytes though fetchloom did not
+/// place them, which are no difference.
+fn tell_adoptable(output: &Output, status: &Status) {
+    let (hold, them) = match status.adoptable.len() {
+        0 => return,
+        1 => ("holds", "it"),
+        _ => ("hold", "them"),
+    };
+    output.faint_step(
+        "In place",
+        &format!(
+            "{} already {hold} the pinned bytes; `{}` records {them} as placed",
+            units::count(status.adoptable.len() as u64, "file", "files"),
+            super::project::command("sync")
+        ),
+    );
 }
 
 /// a line for each dataset with `place = false`: faint on stderr once no file of it is left, else a
@@ -1206,6 +1272,13 @@ fn tell_unlocked(output: &Output, status: &Status) {
         "data.toml changed since data.lock was written"
     };
     for name in &status.unlocked {
+        if let Some(waiting) = status.waiting.get(name) {
+            output.report(
+                "Waiting",
+                &format!("{name} · its file list {} is not there", waiting.part),
+            );
+            continue;
+        }
         // a recipe that moved has its pin; only a build makes it again
         let (verb, reason) = match (status.building.get(name), status.renamed.get(name)) {
             (Some(moved), _) if moved.first() == Some(&recipe::Change::Unbuilt) => {
@@ -1233,6 +1306,7 @@ fn list(output: &Output, status: &Status) {
     let shown = output.answer_width().map(|_| SHOWN);
     tell_unplaced(output, status);
     tell_dropped(output, status);
+    tell_adoptable(output, status);
     tell_unlocked(output, status);
     for name in &status.removed {
         output.report(
@@ -1455,7 +1529,7 @@ mod tests {
         let clean = Status::default();
         assert!(!clean.needs_sync());
         assert!(!sum_up(&output, &clean));
-        for category in 0..10 {
+        for category in 0..9 {
             let mut status = Status::default();
             let paths = match category {
                 0 => &mut status.removed,
@@ -1464,21 +1538,27 @@ mod tests {
                 3 => &mut status.not_unpacked,
                 4 => &mut status.outdated,
                 5 => &mut status.untracked,
-                6 => &mut status.adoptable,
-                7 => &mut status.unneeded,
-                8 => &mut status.edited,
+                6 => &mut status.unneeded,
+                7 => &mut status.edited,
                 _ => &mut status.extra,
             };
             paths.push("data/set/file.csv".to_owned());
-            assert_eq!(status.needs_sync(), category < 8, "category {category}");
+            assert_eq!(status.needs_sync(), category < 7, "category {category}");
             // an untracked file is a person's own until they say otherwise
             assert_eq!(
                 status.sync_repairs_all(),
-                category < 8 && category != 5,
+                category < 7 && category != 5,
                 "category {category}"
             );
             assert!(sum_up(&output, &status), "category {category}");
         }
+        // a file that holds the pinned bytes is no difference, though sync records it
+        let adoptable = Status {
+            adoptable: vec!["data/set/file.csv".to_owned()],
+            ..Status::default()
+        };
+        assert!(!adoptable.needs_sync());
+        assert!(!sum_up(&output, &adoptable));
         let mut damaged = Status::default();
         damaged.damaged.push("data/set/file.csv".to_owned());
         assert!(damaged.needs_sync() && damaged.sync_repairs_all());

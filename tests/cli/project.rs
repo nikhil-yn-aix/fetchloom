@@ -2045,7 +2045,14 @@ fn status_at_a_terminal_names_a_gone_folder_once_and_caps_each_kind() -> Result 
         screen.contains("            and 5 more · `fetchloom status | less` shows all\n"),
         "{screen}"
     );
-    assert!(screen.contains("Found 53 differences"), "{screen}");
+    // b/kept.csv holds the pinned bytes, which is no difference
+    assert!(
+        screen.contains(
+            "   In place 1 file already holds the pinned bytes; `fetchloom sync` records it as placed\n"
+        ),
+        "{screen}"
+    );
+    assert!(screen.contains("Found 52 differences"), "{screen}");
     Ok(())
 }
 
@@ -2452,38 +2459,61 @@ fn remove_in_a_copy_says_what_it_keeps_and_why() -> Result {
     Ok(())
 }
 
+/// iris placed in `sandbox`, its state then recording another folder number but the folder's own
+/// creation time, as a move on fat or exfat leaves it. false on a disk that keeps no creation time,
+/// or keeps it to the whole second, as hfs+ does, where fetchloom records none.
+fn moved_on_a_disk_without_lasting_numbers(sandbox: &Sandbox, server: &Server) -> Result<bool> {
+    let Ok(created) = fs::metadata(sandbox.work())?.created() else {
+        return Ok(false);
+    };
+    let created = created.duration_since(std::time::UNIX_EPOCH)?;
+    if created.subsec_nanos() == 0 {
+        return Ok(false);
+    }
+    added(sandbox, server)?;
+    let path = sandbox.work().join(".fetchloom").join("state");
+    let mut state: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let inode = state["folder"]["inode"].as_u64().unwrap_or_default();
+    state["folder"] = serde_json::json!({
+        "inode": inode.wrapping_add(1),
+        "created": u64::try_from(created.as_nanos())?,
+    });
+    fs::write(&path, serde_json::to_vec(&state)?)?;
+    Ok(true)
+}
+
 /// fat and exfat keep no lasting file numbers, so a move gives the folder another while its
 /// creation time stays: a state that records that time is still the folder's, and remove deletes
 /// the file fetchloom placed.
 #[test]
 fn a_state_whose_folder_kept_its_creation_time_is_still_used() -> Result {
     let sandbox = Sandbox::new()?;
-    let Ok(created) = fs::metadata(sandbox.work())?.created() else {
-        return crate::support::skipped("creation-time", "this disk keeps no creation time");
-    };
-    // a time to the whole second, as hfs+ keeps it, cannot tell folders apart, so it counts as none
-    if created
-        .duration_since(std::time::UNIX_EPOCH)?
-        .subsec_nanos()
-        == 0
-    {
-        return crate::support::skipped(
-            "creation-time",
-            "this disk keeps creation times to the whole second",
-        );
-    }
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    added(&sandbox, &server)?;
-    let path = sandbox.work().join(".fetchloom").join("state");
-    let mut state: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
-    let inode = state["folder"]["inode"].as_u64().unwrap_or_default();
-    let created = created.duration_since(std::time::UNIX_EPOCH)?.as_nanos();
-    state["folder"] =
-        serde_json::json!({"inode": inode.wrapping_add(1), "created": u64::try_from(created)?});
-    fs::write(&path, serde_json::to_vec(&state)?)?;
+    if !moved_on_a_disk_without_lasting_numbers(&sandbox, &server)? {
+        return crate::support::skipped("creation-time", "this disk keeps no fine creation time");
+    }
     let removed = sandbox.run(&["--offline", "remove", "iris"])?;
     assert_eq!(removed.status.code(), Some(0), "{}", text(&removed.stderr)?);
     assert!(!sandbox.work().join("data/iris/iris.csv").exists());
+    Ok(())
+}
+
+/// hfs+ keeps creation times to the whole second, which a copy made in the same second shares, so
+/// there a matching time vouches for no folder: the state is not used, and remove leaves the file
+/// it cannot tell fetchloom placed.
+#[test]
+fn a_creation_time_on_hfs_vouches_for_no_folder() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    if !moved_on_a_disk_without_lasting_numbers(&sandbox, &server)? {
+        return crate::support::skipped("creation-time", "this disk keeps no fine creation time");
+    }
+    let removed = sandbox
+        .command(&["--offline", "remove", "iris"])
+        .env("FETCHLOOM_TEST_FILESYSTEM", "hfs")
+        .output()?;
+    assert_eq!(removed.status.code(), Some(0), "{}", text(&removed.stderr)?);
+    assert!(sandbox.work().join("data/iris/iris.csv").exists());
     Ok(())
 }
 
@@ -3201,6 +3231,29 @@ fn a_read_only_project_with_nothing_to_do_syncs() -> Result {
     Ok(())
 }
 
+/// an add places what it adds alone, and a project settled before it stays settled, so a sync
+/// on a checkout it may not write has nothing to do.
+#[cfg(unix)]
+#[test]
+fn an_add_leaves_a_settled_project_settled() -> Result {
+    if rustix::process::geteuid().is_root() {
+        return crate::support::skipped("unprivileged", "root ignores file permissions");
+    }
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let tips = Server::start("/files/tips.csv", vec![file(b"tip\n1\n", "\"t1\"")])?;
+    sandbox.allow(&tips.url);
+    let output = sandbox.run(&["add", &tips.url])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    writable(&sandbox.work(), false)?;
+    let settled = sandbox.run(&["sync"]);
+    writable(&sandbox.work(), true)?;
+    let settled = settled?;
+    assert_eq!(settled.status.code(), Some(0), "{}", text(&settled.stderr)?);
+    Ok(())
+}
+
 /// each download fits on its own, so only their sum shows the shortfall.
 #[test]
 fn a_sync_the_cache_disk_cannot_hold_asks_once_before_downloading() -> Result {
@@ -3436,32 +3489,33 @@ fn a_link_is_held_to_the_budget_as_the_disk_stores_the_cache() -> Result {
     Ok(())
 }
 
-/// the budget's question names the command that would pass it.
+/// the budget's question names the command that would pass it. an add touches only what it adds,
+/// so in a fresh clone it is the pinned two, of a size data.lock knows, that passes the budget.
 #[test]
 fn an_add_past_the_cache_budget_is_named_as_an_add() -> Result {
     let sandbox = Sandbox::new()?;
     let (one, two) = (vec![b'x'; 1024], vec![b'y'; 1024]);
-    let first = Server::start("/one.bin", vec![file(&one, "\"a\""), file(&one, "\"a\"")])?;
-    let second = Server::start("/two.bin", vec![file(&two, "\"b\""), file(&two, "\"b\"")])?;
-    sandbox.allow(&first.url);
-    sandbox.allow(&second.url);
-    let output = sandbox.run(&["add", &first.url])?;
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    let first = Server::start("/one.bin", vec![file(&one, "\"a\"")])?;
+    let second = Server::start("/two.bin", vec![file(&two, "\"b\"")])?;
+    for server in [&first, &second] {
+        sandbox.allow(&server.url);
+        let output = sandbox.run(&["add", &server.url])?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    }
     let fresh = clone(&sandbox, "fresh")?;
     let empty = sandbox.folder("empty-cache")?;
     let output = sandbox
         .command_in(&fresh, &["--json", "add", &second.url])
         .env("FETCHLOOM_CACHE", &empty)
-        .env("FETCHLOOM_CACHE_BUDGET", "1.5K")
+        .env("FETCHLOOM_CACHE_BUDGET", "512B")
         .output()?;
     let document = json(&output)?;
     assert_eq!(output.status.code(), Some(1), "{document}");
     let message = document["errors"][0]["message"]
         .as_str()
         .unwrap_or_default();
-    assert!(
-        message.starts_with("this add would bring the cache to ")
-            && message.ends_with(", past the 1.5 KiB cache_budget"),
+    assert_eq!(
+        message, "this add would bring the cache to 1.0 KiB, past the 512 B cache_budget",
         "{document}"
     );
     // two is what the add brings, so only one is offered for removal

@@ -38,6 +38,8 @@ pub(in crate::cli) enum Unready {
     Unpinned(Option<String>),
     /// a dataset its source's digests pin, `by` naming them, that no sync has downloaded yet.
     NotDownloaded { name: String, by: &'static str },
+    /// a dataset whose file list, which data.lock names, is not beside it.
+    Waiting(crate::project::lock::Waiting),
 }
 
 impl Unready {
@@ -92,6 +94,20 @@ impl Unready {
                 "there is no data.lock, so nothing pins the files yet: ask whoever shares the project to commit it, or `{}` pins what the sources serve today",
                 command("sync")
             ),
+            Unready::Waiting(waiting) => {
+                let build = if waiting.made {
+                    format!(
+                        ", or `{}` makes it here",
+                        command(&format!("build {}", waiting.name))
+                    )
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{} waits for its file list {}, which is not there: commit data.lock.d where it was pinned{build}",
+                    waiting.name, waiting.part
+                )
+            }
         }
     }
 
@@ -109,7 +125,8 @@ impl Unready {
 }
 
 /// fails with `data.not_ready` naming each of `unready` with what to do; only when a plain sync
-/// makes all of it ready does `fix` name it, so it never replaces an edit, repins or builds.
+/// makes all of it ready does the help name sync, so it never points at replacing an edit,
+/// repinning or building.
 pub(in crate::cli) fn ready(unready: &[Unready]) -> Result<(), Error> {
     if unready.is_empty() {
         return Ok(());
@@ -162,6 +179,13 @@ pub(in crate::cli) fn after_sync(
             }
         }
     }
+    unready.extend(
+        project
+            .waiting()
+            .into_iter()
+            .filter(|waiting| scope.includes(&waiting.name))
+            .map(Unready::Waiting),
+    );
     Ok(unready)
 }
 
@@ -175,10 +199,13 @@ pub(super) fn of_status(status: &Status) -> Vec<Unready> {
             status
                 .unlocked
                 .iter()
-                .filter(|name| !status.building.contains_key(*name))
+                .filter(|name| {
+                    !status.building.contains_key(*name) && !status.waiting.contains_key(*name)
+                })
                 .map(|name| Unready::Unpinned(Some(name.clone()))),
         );
     }
+    unready.extend(status.waiting.values().cloned().map(Unready::Waiting));
     unready.extend(
         status
             .not_downloaded
@@ -224,8 +251,8 @@ pub(super) fn of_status(status: &Status) -> Vec<Unready> {
 mod tests {
     use super::*;
 
-    /// a file a sync keeps is no fix for a script to run, since replacing it is the person's
-    /// call, and neither is a build, while what a plain sync puts in place is.
+    /// the help names sync alone only for what a plain sync puts in place: replacing a file a
+    /// sync keeps is the person's call, and a build runs their code.
     #[test]
     fn only_what_a_plain_sync_puts_in_place_gets_it_as_the_next_step() {
         let missing = || Unready::Missing("data/iris/iris.csv".to_owned());

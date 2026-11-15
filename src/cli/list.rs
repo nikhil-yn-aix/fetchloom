@@ -44,6 +44,9 @@ struct Listed {
     /// a dropped dataset says so.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     dropped: bool,
+    /// the part of its file list that data.lock names and that is not beside it, so it waits.
+    #[serde(skip)]
+    waiting: Option<String>,
     /// whether `folder` is the usual `data/<name>`, which a narrow table leaves to the name.
     #[serde(skip)]
     usual_folder: bool,
@@ -94,9 +97,15 @@ pub(super) fn run(context: &Context, name: Option<&str>) -> Result<Report, Error
     let cache = super::peek_cache().ok();
     let mut report = report(&manifest, &lock, cache.as_ref(), name, output.json());
     let dropped = project.dropped();
+    let waiting = project.waiting();
     for dataset in &mut report.datasets {
         dataset.dropped = dropped.contains(&dataset.name);
+        dataset.waiting = waiting
+            .iter()
+            .find(|waiting| waiting.name == dataset.name)
+            .map(|waiting| waiting.part.clone());
     }
+    super::project::tell_waiting(output, &project, &super::sync::Scope::All);
     if name.is_some() {
         // `--json` prints the report alone, so the lines for a person are not built
         if let Some(dataset) = report.datasets.first()
@@ -370,6 +379,7 @@ fn listed(manifest: &Manifest, lock: &Lock, cache: Option<&Cache>, view: View<'_
                 },
             };
             let pinned = locked.or(stated.map(|stated| &stated.pin));
+            let folder = plan::folder(manifest, name);
             Listed {
                 name: name.clone(),
                 reference: entry
@@ -379,11 +389,11 @@ fn listed(manifest: &Manifest, lock: &Lock, cache: Option<&Cache>, view: View<'_
                 resolved: pinned.map(|locked| locked.resolved.clone()),
                 files: totals.map(|(files, _)| files),
                 bytes: totals.map(|(_, bytes)| bytes),
-                folder: plan::folder(manifest, name),
+                usual_folder: folder == format!("{}/{name}", manifest.data_dir),
+                folder,
                 placed: entry.place,
                 dropped: false,
-                usual_folder: plan::folder(manifest, name)
-                    == format!("{}/{name}", manifest.data_dir),
+                waiting: None,
                 title: pinned.and_then(|locked| locked.title.clone()),
                 license: pinned.and_then(|locked| locked.license.clone()),
                 doi: pinned.and_then(|locked| locked.doi.clone()),
@@ -398,7 +408,7 @@ fn listed(manifest: &Manifest, lock: &Lock, cache: Option<&Cache>, view: View<'_
     Report { datasets }
 }
 
-/// the files `--pinned` lists for a dataset: a source's with the links they download from, a
+/// the files `--json` lists for a dataset: a source's with the links they download from, a
 /// recipe's result's without.
 fn locked_files(locked: Option<&Locked>, result: Option<&Derived>) -> Option<Vec<ListedFile>> {
     match (locked, result) {
@@ -618,6 +628,7 @@ fn contents(dataset: &Listed, marks: Marks) -> String {
             marks.dot,
             units::size(bytes)
         ),
+        _ if dataset.waiting.is_some() => "waiting for its file list".to_owned(),
         _ if dataset.from.is_some() => "not built yet".to_owned(),
         _ => "not locked yet".to_owned(),
     }
@@ -744,24 +755,10 @@ mod tests {
     #[test]
     fn the_heading_names_the_dataset_beside_its_license() {
         let mut dataset = Listed {
-            name: "iris".to_owned(),
             reference: Some("hf:datasets/scikit-learn/iris".to_owned()),
-            from: None,
-            resolved: None,
             files: Some(4),
             bytes: Some(18_534),
-            folder: "data/iris".to_owned(),
-            placed: true,
-            dropped: false,
-            usual_folder: true,
-            title: None,
-            license: Some("cc0-1.0".to_owned()),
-            doi: None,
-            access: None,
-            locked_files: None,
-            downloaded: None,
-            pinned_by: None,
-            held: None,
+            ..zenodo("iris", Some("cc0-1.0"))
         };
         assert_eq!(
             heading(&dataset),
@@ -825,7 +822,7 @@ mod tests {
         assert_eq!(value["datasets"][1]["placed"], true);
     }
 
-    /// a placed dataset of one file from zenodo, with `license`.
+    /// a placed dataset of one file from zenodo, with `license`; a test changes what it is about.
     fn zenodo(name: &str, license: Option<&str>) -> Listed {
         Listed {
             name: name.to_owned(),
@@ -837,6 +834,7 @@ mod tests {
             folder: format!("data/{name}"),
             placed: true,
             dropped: false,
+            waiting: None,
             usual_folder: true,
             title: None,
             license: license.map(str::to_owned),
@@ -909,24 +907,8 @@ mod tests {
     #[test]
     fn a_long_source_is_cut_in_the_middle() {
         let listed = |name: &str, reference: &str, license: Option<&str>| Listed {
-            name: name.to_owned(),
             reference: Some(reference.to_owned()),
-            from: None,
-            resolved: None,
-            files: Some(1),
-            bytes: Some(4551),
-            folder: format!("data/{name}"),
-            placed: true,
-            dropped: false,
-            usual_folder: true,
-            title: None,
-            license: license.map(str::to_owned),
-            doi: None,
-            access: None,
-            locked_files: None,
-            downloaded: None,
-            pinned_by: None,
-            held: Some(Vec::new()),
+            ..zenodo(name, license)
         };
         let datasets = [
             listed(
@@ -976,24 +958,8 @@ mod tests {
     #[test]
     fn a_creative_commons_link_shows_as_its_id() {
         let listed = |name: &str, license: &str| Listed {
-            name: name.to_owned(),
             reference: Some(format!("arxiv:{name}")),
-            from: None,
-            resolved: Some(format!("arxiv:{name}@v1")),
-            files: Some(1),
-            bytes: Some(4551),
-            folder: format!("data/{name}"),
-            placed: true,
-            dropped: false,
-            usual_folder: true,
-            title: None,
-            license: Some(license.to_owned()),
-            doi: None,
-            access: Some(Access::Public),
-            locked_files: Some(Vec::new()),
-            downloaded: None,
-            pinned_by: None,
-            held: Some(Vec::new()),
+            ..zenodo(name, Some(license))
         };
         let datasets = [
             listed("a", "http://creativecommons.org/licenses/by-nc-nd/4.0/"),
@@ -1036,24 +1002,10 @@ mod tests {
     #[test]
     fn every_cell_shows_its_control_characters_escaped() {
         let dataset = Listed {
-            name: "iris".to_owned(),
             reference: Some("https://lab.example/x\u{1b}[2J".to_owned()),
-            from: None,
-            resolved: None,
-            files: Some(1),
-            bytes: Some(4551),
             folder: "data/ir\u{9b}is".to_owned(),
-            placed: true,
-            dropped: false,
             usual_folder: false,
-            title: None,
-            license: Some("\u{1b}]0;TITLE\u{7}\u{9b}31m".to_owned()),
-            doi: None,
-            access: Some(Access::Public),
-            locked_files: None,
-            downloaded: None,
-            pinned_by: None,
-            held: None,
+            ..zenodo("iris", Some("\u{1b}]0;TITLE\u{7}\u{9b}31m"))
         };
         let full = table(std::slice::from_ref(&dataset), None, UNICODE);
         assert!(

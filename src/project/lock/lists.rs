@@ -213,6 +213,13 @@ fn names(name: &str, sha256: &Sha256, count: usize) -> Vec<String> {
         .collect()
 }
 
+/// whether `part`, a path below the project at `root` as data.lock names it, is not there at
+/// all, as a link or a damaged part still is.
+pub(crate) fn missing(root: &Path, part: &str) -> bool {
+    let path = root.join(part.replace('/', std::path::MAIN_SEPARATOR_STR));
+    fs::symlink_metadata(path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// whether `listed` names its parts as fetchloom writes them for `name`, each a file of
 /// [`FOLDER`]: the only paths a list is read from, since data.lock may come from someone else.
 pub(crate) fn named_as_written(name: &str, listed: &Listed) -> bool {
@@ -300,7 +307,7 @@ pub(crate) fn read<R: Row>(parts: Parts<'_>, name: &str, listed: &Listed) -> Res
                 crate::units::grouped(most as u64)
             ),
         )
-        .help("raise FETCHLOOM_MOST_FILES, or most_files in the settings file; each listed file takes about 2 KiB of memory"));
+        .help("raise the limit with `fetchloom settings set most_files <count>` or FETCHLOOM_MOST_FILES; each listed file takes about 2 KiB of memory"));
     }
     if let Parts::Folder(root) = parts {
         folder(root)?;
@@ -333,7 +340,7 @@ pub(crate) fn read<R: Row>(parts: Parts<'_>, name: &str, listed: &Listed) -> Res
             let read = (&mut reader)
                 .take(LONGEST)
                 .read_until(b'\n', &mut line)
-                .map_err(|err| unreadable(name, part, &err))?;
+                .map_err(|err| unread_line(part, number + 1, &err))?;
             if read == 0 {
                 break;
             }
@@ -424,20 +431,43 @@ fn broken(message: String) -> Error {
 /// the error for `part` of `name`'s list, which did not read as `err` says.
 fn unreadable(name: &str, part: &str, err: &std::io::Error) -> Error {
     if err.kind() == std::io::ErrorKind::NotFound {
-        // the usual cause is a commit of data.lock without the new list, which a fresh pin of
-        // every dataset would not mend: it drops every recipe's pin
-        return Error::new(
-            Kind::ProjectInvalid,
-            format!("data.lock names {part}, the file list of {name}, which is not there"),
-        )
-        .detail(format!(
-            "{FOLDER} was probably not committed with data.lock: `git commit -a` leaves new files out"
-        ))
-        .help(format!(
-            "where {name} was pinned, run `git add {FOLDER}` and commit, then pull that commit here. a part deleted here comes back with `git checkout -- {FOLDER}`"
-        ));
+        return not_there(name, part, false);
     }
     broken(format!("could not read {part}: {err}"))
+}
+
+/// the error for `line` of `part`, which did not read as `err` says: the system's own failure in
+/// its words, else a part the decoder refused, which is damaged there.
+fn unread_line(part: &str, line: usize, err: &std::io::Error) -> Error {
+    // the decoder's errors carry no code of the system's
+    if err.raw_os_error().is_some() {
+        return broken(format!("could not read {part}: {err}"));
+    }
+    damaged(part, line)
+}
+
+/// the error for `part` of `name`'s list, which is not beside data.lock. the usual cause is a
+/// commit of data.lock without the new list, which a fresh pin of every dataset would not mend: it
+/// drops every recipe's pin. a recipe's result, `made`, a build makes again here.
+pub(crate) fn not_there(name: &str, part: &str, made: bool) -> Error {
+    let build = if made {
+        format!(
+            ", or run `{}` to make it here",
+            crate::suggested::command(&format!("build {name}"))
+        )
+    } else {
+        String::new()
+    };
+    Error::new(
+        Kind::ProjectInvalid,
+        format!("data.lock names {part}, the file list of {name}, which is not there"),
+    )
+    .detail(format!(
+        "{FOLDER} was probably not committed with data.lock: `git commit -a` leaves new files out"
+    ))
+    .help(format!(
+        "where {name} was pinned, run `git add {FOLDER}` and commit, then pull that commit here{build}. a part deleted here comes back with `git checkout -- {FOLDER}`"
+    ))
 }
 
 fn damaged(part: &str, line: usize) -> Error {
@@ -684,6 +714,42 @@ mod tests {
         }
     }
 
+    /// a part that is no compressed list, or whose lines stop partway, is damaged at the first
+    /// line it lacks, in words of fetchloom's rather than the decoder's.
+    #[test]
+    fn a_part_that_does_not_decompress_is_damaged_at_the_line_it_stops() {
+        let root = tempfile::tempdir().unwrap();
+        let listed = write(root.path(), "set", &files(3));
+        let text = texts(&files(3)).remove(0);
+        // the header and two files, so a part continuing past them stops at line 4
+        let three = text.split_inclusive('\n').take(3).collect::<String>();
+        let rest = compress(&text[three.len()..]).unwrap();
+        let first = compress(&three).unwrap();
+        for (reason, bytes, line) in [
+            ("not compressed", text.into_bytes(), 1),
+            (
+                "no frame after",
+                [first.clone(), b"rest".to_vec()].concat(),
+                4,
+            ),
+            (
+                "cut short",
+                [first, rest[..rest.len() - 3].to_vec()].concat(),
+                4,
+            ),
+        ] {
+            fs::write(root.path().join(&listed.parts[0]), bytes).unwrap();
+            let error =
+                read::<LockedFile>(Parts::Folder(root.path()), "set", &listed).expect_err(reason);
+            assert_eq!(
+                error.message,
+                format!("{} is damaged at line {line}", listed.parts[0]),
+                "{reason}"
+            );
+            assert_eq!(error.help.as_deref(), Some(BROKEN), "{reason}");
+        }
+    }
+
     #[test]
     fn a_list_past_the_most_files_a_run_lists_is_not_read() {
         let listed = Listed {
@@ -694,7 +760,12 @@ mod tests {
         };
         let error =
             read::<LockedFile>(Parts::Folder(Path::new("/nowhere")), "huge", &listed).unwrap_err();
-        assert!(error.help.unwrap().contains("FETCHLOOM_MOST_FILES"));
+        assert_eq!(
+            error.help.as_deref(),
+            Some(
+                "raise the limit with `fetchloom settings set most_files <count>` or FETCHLOOM_MOST_FILES; each listed file takes about 2 KiB of memory"
+            )
+        );
     }
 
     fn members(count: usize) -> Vec<Member> {

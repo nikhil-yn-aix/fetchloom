@@ -631,6 +631,7 @@ pub(crate) enum Command {
     /// sign in for private data, or data with terms to accept
     #[command(override_usage = "fetchloom auth [options] [command]", help_template = TEMPLATE, subcommand_help_heading = "commands", subcommand_value_name = "command", after_help = examples::AUTH)]
     Auth(Auth),
+
     /// print a script that completes fetchloom's commands in a shell
     #[command(override_usage = "fetchloom completions [options] <shell>", help_template = TEMPLATE, after_help = examples::COMPLETIONS)]
     Completions(Completions),
@@ -1003,7 +1004,7 @@ pub(crate) struct Exclude {
 pub(crate) struct Drop {
     /// the datasets' names in data.toml. each is freed only once every one of its files is
     /// found elsewhere: on a folder mirror whose copy still hashes right, or with --yes at a web
-    /// or s3 mirror or its source at its size; a recipe's result, or a dataset added from a
+    /// or S3 mirror or its source at its size; a recipe's result, or a dataset added from a
     /// folder, only on a folder mirror
     #[arg(value_name = "name", required = true, help_heading = "arguments")]
     pub(crate) names: Vec<String>,
@@ -1554,11 +1555,7 @@ mod tests {
     #[test]
     fn help_wraps_between_words_and_never_inside_one() {
         let mut screens = every_help();
-        let top = match Args::command().try_get_matches_from(["fetchloom", "--help"]) {
-            Ok(_) => String::new(),
-            Err(err) => err.render().to_string(),
-        };
-        screens.push(("fetchloom".to_owned(), top));
+        screens.push(("fetchloom".to_owned(), top_help()));
         let words = |text: &str| -> Vec<String> {
             text.split_whitespace()
                 .filter(|word| !matches!(*word, "\\" | "`" | "#"))

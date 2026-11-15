@@ -200,8 +200,17 @@ impl<'a> Loop<'a> {
         self
     }
 
-    pub(super) fn telling(mut self, name: &str) -> Self {
+    /// the run adds `name`, which the command's last lines tell about, and works on the datasets
+    /// it adds alone, since an add touches no other.
+    pub(super) fn adding(mut self, name: &str) -> Self {
         self.told.insert(name.to_owned());
+        self.scope = match self.scope {
+            Scope::Only(mut names) => {
+                names.insert(name.to_owned());
+                Scope::Only(names)
+            }
+            Scope::All => Scope::Only(BTreeSet::from([name.to_owned()])),
+        };
         self
     }
 
@@ -1844,10 +1853,19 @@ pub(super) fn tell_stale(
     scope: &Scope,
 ) -> Vec<String> {
     let mut stale = Vec::new();
+    let waiting = crate::project::Project {
+        root: root.to_path_buf(),
+    }
+    .waiting();
     for (name, entry) in &manifest.datasets {
         let Some(recipe) = entry.recipe().filter(|_| scope.includes(name)) else {
             continue;
         };
+        // its own warning names the list it waits for, which a build makes again too
+        if waiting.iter().any(|waiting| waiting.name == *name) {
+            stale.push(name.clone());
+            continue;
+        }
         let changes = match crate::recipe::drift(root, manifest, lock, name) {
             Ok(changes) => changes,
             Err(error) => {
@@ -3096,7 +3114,7 @@ mod tests {
         assert_eq!(project.lock().unwrap(), Some(lock.clone()));
         assert!(
             runner
-                .write_lock(&Before::whole(Some(lock.clone())), &Lock::default())
+                .write_lock(&Before::whole(Some(lock)), &Lock::default())
                 .unwrap()
                 .is_some()
         );
@@ -3427,7 +3445,7 @@ mod tests {
         let (lock, kept) = settled(
             &others,
             vec![locked("a")],
-            vec![changed.clone(), locked("d")],
+            vec![changed, locked("d")],
             Vec::new(),
         );
         assert_eq!(
