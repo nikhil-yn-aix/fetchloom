@@ -401,6 +401,46 @@ fn an_import_is_never_resolved_again() -> Result {
     Ok(())
 }
 
+/// every import's table reads `ref = "local"`, so one that goes while another comes in the same
+/// edit is no rename: the new one is refused as written by hand, and nothing moves.
+#[test]
+fn an_import_is_never_carried_to_another_name() -> Result {
+    let sandbox = Sandbox::new()?;
+    flowers(&sandbox)?;
+    assert_eq!(
+        sandbox
+            .run(&["add", "../flowers", "--as", "alpha"])?
+            .status
+            .code(),
+        Some(0)
+    );
+    let work = sandbox.work();
+    let lock = fs::read(work.join("data.lock"))?;
+    let manifest = fs::read_to_string(work.join("data.toml"))?;
+    fs::write(
+        work.join("data.toml"),
+        manifest.replace("[datasets.alpha]", "[datasets.gamma]"),
+    )?;
+    let output = sandbox.run(&["--json", "sync"])?;
+    assert_eq!(output.status.code(), Some(10), "{}", text(&output.stderr)?);
+    let error = &json(&output)?["errors"][0];
+    assert_eq!(
+        error["message"],
+        "gamma was imported from files, and data.lock holds no pin of them"
+    );
+    assert_eq!(
+        error["help"],
+        "give it back its old name if you renamed it in data.toml, restore data.lock from git, or import the files again with `fetchloom add <folder> --as gamma` where they are"
+    );
+    assert_eq!(fs::read(work.join("data.lock"))?, lock);
+    assert!(!work.join("data/gamma").exists());
+    // importing the files again under the new name, as the help says, pins them there
+    let again = sandbox.run(&["add", "../flowers", "--as", "gamma"])?;
+    assert_eq!(again.status.code(), Some(0), "{}", text(&again.stderr)?);
+    assert!(work.join("data/gamma/sepals.csv").is_file());
+    Ok(())
+}
+
 #[test]
 fn a_lost_pin_of_an_import_is_pinned_again_from_its_files() -> Result {
     let sandbox = Sandbox::new()?;
@@ -898,6 +938,38 @@ fn a_large_import_is_counted_with_its_thousands_apart() -> Result {
         "{}",
         text(&listed.stderr)?
     );
+    Ok(())
+}
+
+/// an add that fails once it wrote data.lock and its file list, here as placing finds the data
+/// folder read-only, takes the list back with data.toml and data.lock: the folder is as it was.
+#[cfg(unix)]
+#[test]
+fn a_failed_first_add_takes_back_the_file_lists_it_wrote() -> Result {
+    use std::os::unix::fs::PermissionsExt as _;
+    if rustix::process::geteuid().is_root() {
+        return crate::support::skipped("unprivileged", "root ignores file permissions");
+    }
+    let sandbox = Sandbox::new()?;
+    flowers(&sandbox)?;
+    let work = sandbox.work();
+    let data = work.join("data");
+    fs::create_dir(&data)?;
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o555))?;
+    let output = sandbox
+        .command(&["add", "../flowers"])
+        .env("FETCHLOOM_TEST_INLINE", "1")
+        .output()?;
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o755))?;
+    let stderr = text(&output.stderr)?;
+    assert_ne!(output.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("restored data.toml and data.lock to their state before add"),
+        "{stderr}"
+    );
+    for name in ["data.toml", "data.lock", "data.lock.d"] {
+        assert!(!work.join(name).exists(), "{name}: {stderr}");
+    }
     Ok(())
 }
 

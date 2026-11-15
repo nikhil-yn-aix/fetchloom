@@ -547,6 +547,135 @@ fn a_fresh_request_answered_416_is_refused() {
     assert_eq!(asked.lock().unwrap().len(), 1);
 }
 
+/// leaves what a run killed once every byte of `body` from `url` arrived, before the file took
+/// its name, leaves: the bytes and a record naming them all, of a file `length` long, sealed for
+/// publication when `sealed`.
+fn kept_whole(cache: &Cache, url: &Url, body: &[u8], length: Option<u64>, sealed: bool) {
+    let Claim::Owned(partial) = cache.claim(url.as_str()).unwrap() else {
+        panic!("nothing else holds the download");
+    };
+    let validators = Validators {
+        etag: Some("\"v1\"".to_owned()),
+        ..Validators::default()
+    };
+    let mut writer = partial.writer(0, length, validators, false, false).unwrap();
+    writer.write_all(body).unwrap();
+    writer.save().unwrap();
+    drop(writer);
+    if sealed {
+        let key = crate::digest::sha256(url.as_str().as_bytes()).hex();
+        let part = cache.root().join("partial").join(&key[..1]);
+        crate::cache::tests::seal(&part.join(format!("{key}.part")));
+    }
+}
+
+/// a pinned file whose every byte an earlier run kept is checked and put in place with no
+/// request, whether that run was killed before or after it sealed the file to publish it.
+#[test]
+fn a_pinned_file_kept_whole_needs_no_request() {
+    // past the size whose closing checkpoint is skipped, so the record names every byte
+    let body = pattern(0, (1 << 20) + 7);
+    for sealed in [false, true] {
+        let (url, asked) = serve(vec![reply("200 OK", &[("ETag", "\"v1\"")], &body)]);
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache::open(folder.path().join("cache")).unwrap();
+        kept_whole(&cache, &url, &body, Some(body.len() as u64), sealed);
+        let mut fetch = Fetch::new(url.clone());
+        fetch.expect.sha256 = Some(crate::digest::sha256(&body));
+        fetch.expect.size = Some(body.len() as u64);
+        let fetched = block_on(net(&url).download(&fetch, &cache, &|_| Ok(()))).unwrap();
+        assert_eq!(
+            fetched.digest,
+            crate::digest::sha256(&body),
+            "sealed: {sealed}"
+        );
+        assert!(cache.object_path(&fetched.digest).exists());
+        assert_eq!(
+            (fetched.moved, lines(&asked).len()),
+            (0, 0),
+            "sealed: {sealed}"
+        );
+    }
+}
+
+/// a file no pin checks, kept whole, asks for its last byte alone: an answer of the same version
+/// says the bytes are still the file and names it as the whole answer did, so none comes again.
+#[test]
+fn a_file_kept_whole_asks_only_for_its_last_byte() {
+    let body = pattern(0, (1 << 20) + 7);
+    let total = body.len();
+    let last = format!("bytes {}-{}/{total}", total - 1, total - 1);
+    for sealed in [false, true] {
+        let (url, asked) = serve(vec![
+            reply(
+                "206 Partial Content",
+                &[
+                    ("Content-Range", &last),
+                    ("ETag", "\"v1\""),
+                    ("Content-Disposition", "attachment; filename=\"named.bin\""),
+                ],
+                &body[total - 1..],
+            ),
+            reply("200 OK", &[("ETag", "\"v2\"")], b"another file"),
+        ]);
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache::open(folder.path().join("cache")).unwrap();
+        kept_whole(&cache, &url, &body, Some(total as u64), sealed);
+        let fetch = Fetch::new(url.clone());
+        let fetched = block_on(net(&url).download(&fetch, &cache, &|_| Ok(()))).unwrap();
+        assert_eq!(
+            fetched.digest,
+            crate::digest::sha256(&body),
+            "sealed: {sealed}"
+        );
+        assert!(cache.object_path(&fetched.digest).exists());
+        assert_eq!(
+            fetched.name.as_deref(),
+            Some("named.bin"),
+            "sealed: {sealed}"
+        );
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "sealed: {sealed}: {asked:?}");
+        let head = asked[0].to_ascii_lowercase();
+        assert!(
+            head.contains(&format!("range: bytes={}-\r\n", total - 1)),
+            "{head}"
+        );
+        assert!(head.contains("if-range: \"v1\""), "{head}");
+    }
+}
+
+/// a server that says nothing lies past the bytes kept, and that the file is that long, says
+/// they are all of it, even where no earlier answer stated the length.
+#[test]
+fn a_416_at_the_end_of_the_bytes_kept_finishes_them() {
+    let body = b"every byte of a file sent without a length".to_vec();
+    let refused = format!("bytes */{}", body.len());
+    for sealed in [false, true] {
+        let (url, asked) = serve(vec![
+            reply(
+                "416 Range Not Satisfiable",
+                &[("Content-Range", &refused), ("Content-Type", "text/html")],
+                b"<html>416</html>",
+            ),
+            reply("200 OK", &[("ETag", "\"v2\"")], b"another file"),
+        ]);
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache::open(folder.path().join("cache")).unwrap();
+        kept_whole(&cache, &url, &body, None, sealed);
+        let fetch = Fetch::new(url.clone());
+        let fetched = block_on(net(&url).download(&fetch, &cache, &|_| Ok(()))).unwrap();
+        assert_eq!(
+            fetched.digest,
+            crate::digest::sha256(&body),
+            "sealed: {sealed}"
+        );
+        assert!(cache.object_path(&fetched.digest).exists());
+        let asked = lines(&asked);
+        assert_eq!(asked.len(), 1, "sealed: {sealed}: {asked:?}");
+    }
+}
+
 /// a long download over a connection that drops every few minutes still finishes.
 #[test]
 fn tries_that_move_the_file_on_earn_the_tries_back() {
@@ -648,6 +777,92 @@ fn a_download_that_keeps_moving_keeps_going() {
     assert_eq!(fetched.size, total);
     assert_eq!(fetched.digest, crate::digest::sha256(&pattern(0, total)));
     assert_eq!(asked.load(Ordering::SeqCst), 52);
+}
+
+/// the `Range` of every request [`ranged`] took: `bytes=500-` as `(500, None)`, `bytes=500-999`
+/// as `(500, Some(999))`.
+type Ranges = Arc<Mutex<Vec<(u64, Option<u64>)>>>;
+
+/// serves the file of `total` bytes [`pattern`] makes, any range of it as asked, and keeps the
+/// `Range` of every request.
+fn ranged(total: u64) -> (Url, Ranges) {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/big.bin",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            let range = head
+                .lines()
+                .find_map(|line| line.strip_prefix("range: bytes="))
+                .and_then(|range| range.trim().split_once('-'))
+                .map(|(start, end)| (start.parse().unwrap(), end.parse().ok()));
+            let (start, last) = range.map_or((0, total - 1), |(start, end)| {
+                (start, end.unwrap_or(total - 1))
+            });
+            let status = if range.is_some() {
+                format!("206 Partial Content\r\nContent-Range: bytes {start}-{last}/{total}")
+            } else {
+                "200 OK".to_owned()
+            };
+            seen.lock().unwrap().push(range.unwrap_or((0, None)));
+            let sent = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                last + 1 - start
+            );
+            let _ = stream.write_all(sent.as_bytes());
+            let _ = stream.write_all(&pattern(start, last + 1 - start));
+        }
+    });
+    (url, asked)
+}
+
+/// a resume goes on past the ranges an earlier split kept, asking only for the gaps between them,
+/// in order, when this run does not split, here with splitting off as `FETCHLOOM_SPLIT=false`
+/// turns it.
+#[test]
+fn a_resume_that_does_not_split_fetches_only_the_gaps() {
+    let total = 3000;
+    let (prefix, kept) = (1000, (1500, 2200));
+    let (url, asked) = ranged(total);
+    let folder = tempfile::tempdir().unwrap();
+    let cache = Cache::open(folder.path().join("cache")).unwrap();
+    let Claim::Owned(partial) = cache.claim(url.as_str()).unwrap() else {
+        panic!("nothing else holds the download");
+    };
+    let validators = Validators {
+        etag: Some("\"v1\"".to_owned()),
+        ..Validators::default()
+    };
+    let mut writer = partial
+        .writer(0, Some(total), validators, false, true)
+        .unwrap();
+    writer.write_at(0, &pattern(0, prefix)).unwrap();
+    writer
+        .write_at(kept.0, &pattern(kept.0, kept.1 - kept.0))
+        .unwrap();
+    writer.save().unwrap();
+    drop((writer, partial));
+    let mut net = net(&url);
+    net.split.when = Splitting::Never;
+    let fetched = block_on(net.download(&Fetch::new(url), &cache, &|_| Ok(()))).unwrap();
+    assert_eq!(fetched.digest, crate::digest::sha256(&pattern(0, total)));
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [(prefix, None), (kept.1, Some(total - 1))]
+    );
+    assert_eq!(fetched.moved, (kept.0 - prefix) + (total - kept.1));
 }
 
 /// a laptop whose wifi drops fails every lookup at once, more times than a request has tries;
@@ -987,6 +1202,7 @@ fn an_interrupted_pipelined_download_resumes_with_the_right_digest() {
     let mut split = Transfer {
         split: false,
         permits: None,
+        sent_whole: false,
     };
     let result = block_on(net.attempt(&url, &fetch, &partial, None, &|_| Ok(()), &mut split));
     assert!(matches!(result, Err(Failure::Transient { .. })));
@@ -1040,6 +1256,7 @@ fn a_resumed_download_tells_what_an_earlier_run_kept_before_the_server_answers()
     let mut split = Transfer {
         split: false,
         permits: None,
+        sent_whole: false,
     };
     let result = block_on(net.attempt(&url, &fetch, &partial, None, &|_| Ok(()), &mut split));
     assert!(matches!(result, Err(Failure::Transient { .. })));
@@ -1067,7 +1284,8 @@ fn a_resumed_download_tells_what_an_earlier_run_kept_before_the_server_answers()
 }
 
 /// a server that sent all of the same version when asked for the rest, as python's http.server
-/// does, sends no parts, while one that never said whether it does may.
+/// does, sends no parts, even one that says it does: the next run asks it the same and gets the
+/// whole file again. one that never said whether it does may.
 #[test]
 fn an_answer_says_whether_a_later_run_can_go_on_from_its_bytes() {
     let head = |pairs: &[(&'static str, &'static str)]| {
@@ -1139,7 +1357,7 @@ fn an_answer_says_whether_a_later_run_can_go_on_from_its_bytes() {
             &[("etag", "\"v1\""), ("accept-ranges", "bytes")][..],
             true,
             Some(&tagged),
-            Resumable::Yes,
+            Resumable::No,
         ),
         (
             StatusCode::PARTIAL_CONTENT,

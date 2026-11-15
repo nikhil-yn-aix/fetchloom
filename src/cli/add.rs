@@ -660,7 +660,7 @@ async fn add_held(
             listing: &addition.listing,
         };
         if args.no_sync {
-            return stated::again(&work, &adding.manifest, &present, dry_run);
+            return stated::again(&work, adding, old, &present, (&parsed, link), dry_run);
         }
         return again(&work, adding, old, &present, dry_run, here).await;
     }
@@ -1218,6 +1218,8 @@ pub(super) async fn sync_add(
     let mut survey = Survey::read(project, &manifest.data_dir, work.context.threads, stop)?;
     survey.check_doubted(&project.root, &work.cache)?;
     disk::audit(project, &survey, &work.cache)?;
+    // a dataset dropped here that the add names comes back, as `sync <name>` brings it back
+    super::drop::brought_back(&mut survey, &names.iter().cloned().collect());
     work.placing_next();
     let (lock, before) = work
         .relock(manifest, old, &Upgrade::Nothing, given)
@@ -1317,6 +1319,7 @@ pub(super) async fn sync_add(
         Err(error) => Err(match saved.as_mut() {
             Some(saved) => {
                 let error = restore(project, saved, names, error);
+                unwrite_lists(work.context, project);
                 if saved.keep {
                     adding.unrestored.store(true, Ordering::Relaxed);
                 }
@@ -1324,6 +1327,39 @@ pub(super) async fn sync_add(
             }
             None => error,
         }),
+    }
+}
+
+/// removes the parts of file lists this run wrote that data.lock, as a failed add left it, does
+/// not name, and data.lock.d once that leaves it empty: the folder is as the add found it.
+fn unwrite_lists(context: &Context, project: &Project) {
+    let written: Vec<String> = context
+        .lists
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(root, _)| *root == project.root)
+        .map(|(_, part)| part.clone())
+        .collect();
+    if written.is_empty() {
+        return;
+    }
+    let text = std::fs::read_to_string(project.root.join(lock::FILE)).unwrap_or_default();
+    let named: std::collections::HashSet<String> = lock::listed(&text)
+        .into_iter()
+        .flat_map(|(_, parts)| parts)
+        .collect();
+    for part in written.iter().filter(|part| !named.contains(*part)) {
+        let path = project
+            .root
+            .join(part.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if let Err(err) = std::fs::remove_file(&path) {
+            tracing::debug!(%err, part, "could not remove a file list the add wrote");
+        }
+    }
+    if let Ok(folder) = lock::lists::folder(&project.root) {
+        // only an empty folder goes
+        let _ = std::fs::remove_dir(folder);
     }
 }
 
@@ -1647,6 +1683,7 @@ async fn again(
         return Ok(Report::dry(work.project.root.clone(), Vec::new(), outcome));
     }
     let names = [name.to_owned()];
+    let back = work.project.dropped().contains(name);
     let outcome = sync_add(work, adding, manifest, None, old, (&names, Vec::new()), &[]).await?;
     // a project that became a git repository after its first add gets its ignore rule now
     ignore_data(work, manifest, false)?;
@@ -1658,9 +1695,15 @@ async fn again(
     } else {
         "its archives contain no regular files".to_owned()
     };
-    work.context
-        .output
-        .done("Ok", &format!("{name} is already in data.toml, {contents}"));
+    let back = if back {
+        " and back on this machine"
+    } else {
+        ""
+    };
+    work.context.output.done(
+        "Ok",
+        &format!("{name} is already in data.toml{back}, {contents}"),
+    );
     Ok(Report {
         project: work.project.root.clone(),
         datasets: Vec::new(),
