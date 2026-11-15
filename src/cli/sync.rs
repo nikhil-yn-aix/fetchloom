@@ -53,7 +53,7 @@ pub(super) enum Upgrade {
 }
 
 impl Upgrade {
-    pub(super) fn includes(&self, name: &str) -> bool {
+    fn includes(&self, name: &str) -> bool {
         match self {
             Upgrade::Nothing => false,
             Upgrade::All => true,
@@ -352,6 +352,38 @@ impl<'a> Loop<'a> {
         )
     }
 
+    /// says of each dataset `new` keeps at the version `before` pinned, though data.toml took that
+    /// version out of its ref, that it stays there and which command takes the newest. an upgrade
+    /// of it asked for the newest, so it says nothing.
+    pub(super) fn tell_versions_kept(
+        &self,
+        manifest: &Manifest,
+        before: &Before,
+        new: &Lock,
+        upgrade: &Upgrade,
+    ) {
+        for dataset in &new.datasets {
+            let Some(old) = before.get(new, &dataset.name) else {
+                continue;
+            };
+            let kept = old.resolved == dataset.resolved
+                && !upgrade.includes(&dataset.name)
+                && manifest
+                    .datasets
+                    .get(&dataset.name)
+                    .and_then(Entry::source)
+                    .is_some_and(|source| keeps_version(old, source));
+            if kept {
+                self.context.output.hint(&format!(
+                    "data.toml names no version of {}, so it stays at {}, as data.lock pins it; `{}` takes the newest",
+                    dataset.name,
+                    short_revision(dataset.resolved.clone()),
+                    super::project::command(&format!("lock --upgrade {}", dataset.name))
+                ));
+            }
+        }
+    }
+
     /// puts in the cache every file of the fetched datasets `names`, as a build's private copy
     /// needs: from the data folder, else the mirrors, else their sources, unpacking an archive
     /// again for a missing file. nothing in the project changes.
@@ -454,6 +486,9 @@ impl<'a> Loop<'a> {
         let nested = placing.nested();
         let files = units::count(placing.files() as u64, "file", "files");
         let _placing = self.context.output.lasting("Placing", files);
+        // a pin only its source's digests make waits for a sync, so no run leaves the project
+        // settled while data.lock holds one
+        let synced = synced.filter(|_| lock.stated.is_empty());
         let placement = placing.apply(
             &self.context.output,
             &self.context.work,
@@ -2125,7 +2160,7 @@ fn pinned(source: &Source, previous: Option<&Locked>, upgrading: bool) -> String
 
 /// whether `source`'s ref is the one `locked` was pinned for with its version taken out, and
 /// `locked` pins a version of that same dataset, which a lock then keeps until an upgrade.
-pub(super) fn keeps_version(locked: &Locked, source: &Source) -> bool {
+fn keeps_version(locked: &Locked, source: &Source) -> bool {
     Reference::version_left_out(&locked.reference, &source.reference)
         && Reference::version_left_out(&locked.resolved, &source.reference)
 }
@@ -2260,7 +2295,7 @@ pub(super) fn tell_raw(output: &Output, typed: &str, parsed: &Reference) {
 }
 
 /// a reference pinned to a 40-digit commit, shown cut to 7 digits as git does; data.lock keeps 40.
-pub(super) fn short_revision(reference: String) -> String {
+fn short_revision(reference: String) -> String {
     match reference.rsplit_once('@') {
         Some((head, revision))
             if revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
@@ -2348,13 +2383,15 @@ fn tell_facts(output: &Output, listing: &Listing, kept: &[Remote]) {
     }
 }
 
-/// prints each dataset that moved to another version since `before` with `verb`, such as
-/// `Upgraded`, and returns their names; files `guessed` by a dry run never count as changed.
+/// prints each dataset that moved to another version since `before`, and returns their names:
+/// `Upgraded` where its ref is the one it was pinned for, so its source moved on, and `Moved`
+/// where data.toml names another version, which may be older; `Would` ones for a `dry_run`. files
+/// `guessed` by a dry run never count as changed.
 pub(super) fn tell_upgrades(
     output: &Output,
     before: &Before,
     new: &Lock,
-    verb: &str,
+    dry_run: bool,
     guessed: &HashSet<String>,
 ) -> Vec<String> {
     let mut moved = Vec::new();
@@ -2402,6 +2439,12 @@ pub(super) fn tell_upgrades(
                 facts.push(units::count(n as u64, one, many));
             }
         }
+        let verb = match (before.reference == dataset.reference, dry_run) {
+            (true, false) => "Upgraded",
+            (true, true) => "Would upgrade",
+            (false, false) => "Moved",
+            (false, true) => "Would move",
+        };
         output.step(verb, &format!("{} · {}", dataset.name, facts.join(" · ")));
         moved.push(dataset.name.clone());
     }
@@ -2975,7 +3018,7 @@ mod tests {
                 &context.output,
                 &Before::whole(Some(old.clone())),
                 &new,
-                "Upgraded",
+                false,
                 &HashSet::new()
             ),
             ["changed", "revision"]
@@ -2985,7 +3028,7 @@ mod tests {
                 &context.output,
                 &Before::whole(Some(old.clone())),
                 &old,
-                "Upgraded",
+                false,
                 &HashSet::new()
             ),
             Vec::<String>::new()
@@ -3100,7 +3143,7 @@ mod tests {
                 &context.output,
                 &Before::whole(Some(old)),
                 &new,
-                "Would upgrade",
+                true,
                 &guessed
             ),
             ["moved"],

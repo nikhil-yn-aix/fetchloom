@@ -999,9 +999,9 @@ pub(crate) struct Exclude {
 #[derive(Clone, Debug, clap::Args)]
 pub(crate) struct Drop {
     /// the datasets' names in data.toml. each is freed only once every one of its files is
-    /// found elsewhere: on a folder mirror whose copy still hashes right, or at a web mirror or
-    /// its source at its size; a recipe's result, or a dataset added from a folder, only on a
-    /// mirror
+    /// found elsewhere: on a folder mirror whose copy still hashes right, or at a web or s3
+    /// mirror or its source at its size; a recipe's result, or a dataset added from a folder,
+    /// only on a folder mirror
     #[arg(value_name = "name", required = true, help_heading = "arguments")]
     pub(crate) names: Vec<String>,
 
@@ -1060,8 +1060,8 @@ pub(crate) struct Status {
     pub(crate) check: bool,
 
     /// also ask whether a mirror or its source still serves each file in data.lock, by asking for
-    /// its first byte, so nothing is downloaded. with --check, fail only when a file is served
-    /// nowhere, so ci can run it on a fresh clone
+    /// its first byte, so nothing is downloaded. with --check, fail when a file is served nowhere
+    /// or could not be checked, so ci can run it on a fresh clone
     #[arg(long, help_heading = "options")]
     pub(crate) sources: bool,
 }

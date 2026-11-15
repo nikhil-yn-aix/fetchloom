@@ -1,8 +1,12 @@
 //! `status --sources`: whether a mirror or its source still serves each file data.lock pins, asked
 //! for each file's first byte, so nothing is downloaded.
 
-use crate::mirrors::{IRIS, cold, mirror_of, web_mirror_of};
-use crate::support::{Ranged, Result, Routes, Sandbox, file, json, ok, reply, text};
+use crate::build::{build, with};
+use crate::mirrors::{IRIS, cold, mirror_of, project, web_mirror_of};
+use crate::recipes::WRITE;
+use crate::support::{
+    Ranged, Result, Routes, Sandbox, Server, file, json, ok, reply, sha256_hex, text, workspace,
+};
 
 /// each of `targets` on `source` added as a dataset of its own, named for its file.
 fn pinned(sandbox: &Sandbox, source: &Routes, targets: &[&str]) -> Result {
@@ -68,8 +72,8 @@ fn each_pinned_file_is_served_or_says_why_not() -> Result {
     let document = json(&output)?;
     let sources = &document["result"]["sources"];
     assert_eq!(
-        (&sources["files"], &sources["served"]),
-        (&5.into(), &2.into()),
+        (&sources["files"], &sources["served"], &sources["unchecked"]),
+        (&5.into(), &2.into(), &1.into()),
         "{sources}"
     );
     // a part of one byte, and a whole file from a server that pays the range no heed
@@ -84,7 +88,8 @@ fn each_pinned_file_is_served_or_says_why_not() -> Result {
     let gone = outcome("moved")?;
     assert_eq!(gone["outcome"], "gone", "{gone}");
     assert_eq!(gone["file"], "moved/moved.csv");
-    let refused = outcome("locked")?;
+    // a refusal shows nothing lost, so the file is not checked rather than not served
+    let refused = dataset(&document, "locked")?["unchecked"][0].clone();
     assert_eq!(refused["outcome"], "refused", "{refused}");
     assert!(refused["help"].is_string(), "{refused}");
     let changed = outcome("grown")?;
@@ -168,16 +173,27 @@ fn a_clone_checks_its_sources_and_a_mirror_stands_in_for_a_lost_one() -> Result 
     let root = sandbox.folder("mirror")?;
     mirror_of(&sandbox, &root)?;
     let web = web_mirror_of(&sandbox)?;
-    let at = format!("{}/m", web.url);
-    for mirror in [root.to_string_lossy().into_owned(), at] {
-        let output = run(&["--json", "status", "--sources", "--check"], Some(&mirror))?;
+    let (folder_mirror, at) = (
+        root.to_string_lossy().into_owned(),
+        format!("{}/m", web.url),
+    );
+    for mirror in [&folder_mirror, &at] {
+        let output = run(&["--json", "status", "--sources", "--check"], Some(mirror))?;
         ok(&output)?;
         let document = json(&output)?;
         let iris = dataset(&document, "iris")?;
         assert_eq!(iris["on_mirrors"], 1, "{mirror}: {iris}");
+        // its source is asked first, so a mirror that became the only copy says so
+        assert_eq!(iris["lost_at_source"][0]["outcome"], "gone", "{iris}");
     }
-    // the mirror held it, so its source was asked nothing
-    assert_eq!(source.requests().len(), asked);
+    assert_eq!(source.requests().len(), asked + 2);
+    let output = run(&["status", "--sources"], Some(&folder_mirror))?;
+    ok(&output)?;
+    let rows = text(&output.stdout)?;
+    assert!(
+        rows.contains("Source lost iris · 1 of 1 file, which only a mirror serves now\n"),
+        "{rows}"
+    );
     let objects: Vec<String> = web
         .requests()
         .into_iter()
@@ -221,7 +237,7 @@ fn a_host_that_gives_no_answer_is_asked_no_more() -> Result {
     let document = json(&output)?;
     let mut unasked = 0;
     for name in names {
-        let file = &dataset(&document, name)?["not_served"][0];
+        let file = &dataset(&document, name)?["unchecked"][0];
         assert_eq!(file["outcome"], "unknown", "{file}");
         if file["message"] == "not asked, since 127.0.0.1 gave no answer for another file" {
             unasked += 1;
@@ -231,6 +247,163 @@ fn a_host_that_gives_no_answer_is_asked_no_more() -> Result {
     let sent = source.requests().len() - asked;
     assert!(sent < names.len(), "{sent} requests");
     assert_eq!(unasked, names.len() - sent);
+    Ok(())
+}
+
+/// a source that gives the file without its size serves it; one that is busy, refuses or is down
+/// leaves the file not checked, which `--check` fails as a download of it would, never as lost.
+#[test]
+fn a_file_not_checked_is_never_called_lost() -> Result {
+    let sandbox = Sandbox::new()?;
+    let source = Routes::start(vec![("/files/iris.csv".to_owned(), file(IRIS, "\"i\""))])?;
+    pinned(&sandbox, &source, &["/files/iris.csv"])?;
+    let check = || {
+        sandbox
+            .command(&["--json", "status", "--sources", "--check"])
+            .env("FETCHLOOM_RETRIES", "0")
+            .output()
+    };
+    // a whole file and no length, as a server paying the range no heed may send
+    source.change(vec![(
+        "/files/iris.csv".to_owned(),
+        reply("200 OK", &[], IRIS),
+    )]);
+    let output = check()?;
+    ok(&output)?;
+    let iris = dataset(&json(&output)?, "iris")?.clone();
+    assert_eq!(
+        (&iris["served"], &iris["no_size"]),
+        (&1.into(), &1.into()),
+        "{iris}"
+    );
+    let told = text(&sandbox.run(&["status", "--sources"])?.stderr)?;
+    assert!(
+        told.contains("Served iris · 1 file · 1 answered without a size"),
+        "{told}"
+    );
+    for (status, code, kind) in [
+        ("503 Service Unavailable", 20, "network.status"),
+        ("403 Forbidden", 40, "auth.required"),
+    ] {
+        let answer = reply(status, &[("Content-Length", "0")], b"");
+        source.change(vec![("/files/iris.csv".to_owned(), answer)]);
+        let output = check()?;
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{}",
+            text(&output.stderr)?
+        );
+        let error = &json(&output)?["errors"][0];
+        assert_eq!(error["kind"], kind, "{error}");
+        assert_eq!(
+            error["message"],
+            "could not check 1 file data.lock pins, which may still be served"
+        );
+    }
+    drop(source);
+    let output = check()?;
+    assert_eq!(output.status.code(), Some(20), "{}", text(&output.stderr)?);
+    Ok(())
+}
+
+/// a file its source's digests pin before any download is asked about by its size too.
+#[test]
+fn a_file_not_downloaded_yet_is_asked_about_too() -> Result {
+    let sandbox = Sandbox::new()?;
+    let source = Routes::start(vec![("/files/iris.csv".to_owned(), file(IRIS, "\"i\""))])?;
+    pinned(&sandbox, &source, &["/files/iris.csv"])?;
+    let lock = sandbox.work().join("data.lock");
+    let pins = std::fs::read_to_string(&lock)?;
+    std::fs::write(
+        &lock,
+        pins.replacen("files = [", "downloaded = false\nfiles = [", 1),
+    )?;
+    let asked = source.requests().len();
+    let output = sandbox.run(&["--json", "status", "--sources"])?;
+    ok(&output)?;
+    let document = json(&output)?;
+    assert_eq!(document["result"]["sources"]["files"], 1, "{document}");
+    assert_eq!(dataset(&document, "iris")?["served"], 1);
+    assert_eq!(source.requests().len(), asked + 1);
+    source.change(vec![(
+        "/files/iris.csv".to_owned(),
+        file(b"a,b\n", "\"j\""),
+    )]);
+    let output = sandbox.run(&["--json", "status", "--sources"])?;
+    ok(&output)?;
+    let document = json(&output)?;
+    let changed = &dataset(&document, "iris")?["not_served"][0];
+    assert_eq!(
+        (&changed["outcome"], &changed["size"]),
+        (&"changed".into(), &4.into()),
+        "{changed}"
+    );
+    Ok(())
+}
+
+/// an archive its source lost is served by a mirror that keeps the list of its files and the files,
+/// as a push leaves them, without the archive itself.
+#[test]
+fn a_mirror_keeping_an_archives_files_serves_it() -> Result {
+    let sandbox = Sandbox::new()?;
+    let source = project(&sandbox)?;
+    let zip = std::fs::read(workspace().join("tests/fixtures/archives/python.zip"))?;
+    let hex = sha256_hex(&zip);
+    let root = sandbox.folder("mirror")?;
+    mirror_of(&sandbox, &root)?;
+    let object = root.join("objects").join(&hex[..2]).join(&hex[2..]);
+    if object.exists() {
+        std::fs::remove_file(object)?;
+    }
+    let web = web_mirror_of(&sandbox)?;
+    web.change(vec![(
+        format!("/m/objects/{}/{}", &hex[..2], &hex[2..]),
+        missing(),
+    )]);
+    source.change(vec![("/files/dataset.zip".to_owned(), missing())]);
+    for mirror in [
+        root.to_string_lossy().into_owned(),
+        format!("{}/m", web.url),
+    ] {
+        let output = sandbox
+            .command(&["--json", "status", "--sources", "--check"])
+            .arg("--mirror")
+            .arg(&mirror)
+            .output()?;
+        ok(&output)?;
+        let document = json(&output)?;
+        let archive = dataset(&document, "dataset")?;
+        assert_eq!(archive["on_mirrors"], 1, "{mirror}: {archive}");
+        assert_eq!(archive["lost_at_source"][0]["outcome"], "gone", "{archive}");
+    }
+    Ok(())
+}
+
+/// a recipe's result is not asked about, and one line says so, so the count of files adds up.
+#[test]
+fn a_recipes_result_is_named_as_not_asked() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(
+        crate::project::PATH,
+        vec![file(crate::project::IRIS, "\"v1\"")],
+    )?;
+    with(&sandbox, &server, WRITE)?;
+    ok(&build(&sandbox, &["build"])?)?;
+    let output = sandbox.run(&["--json", "status", "--sources"])?;
+    ok(&output)?;
+    let document = json(&output)?;
+    assert_eq!(
+        document["result"]["sources"]["recipes"],
+        serde_json::json!(["clean"])
+    );
+    let told = text(&sandbox.run(&["status", "--sources"])?.stderr)?;
+    assert!(
+        told.contains(
+            "Skipped clean · a recipe's result, which a build makes again, so not asked about\n"
+        ),
+        "{told}"
+    );
     Ok(())
 }
 

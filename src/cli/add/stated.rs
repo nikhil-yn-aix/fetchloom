@@ -8,7 +8,7 @@ use super::super::project::{Report, committed, dry_run_done, ignore_data, regist
 use super::super::sync::{self as engine, Loop};
 use super::{AddProject, BeforeAdd, changed_meanwhile, lock_changed_meanwhile, restore};
 use crate::error::{Error, Kind};
-use crate::project::lock::{self, Lock, Locked, Stated, StatedFile};
+use crate::project::lock::{self, Lock, Locked, Stated, StatedFile, Words};
 use crate::project::manifest::{self, Entry, Manifest};
 use crate::source::{Listing, Remote};
 use crate::units;
@@ -104,21 +104,23 @@ pub(super) fn pinned(
     }
     let mut files: Vec<StatedFile> = kept.iter().filter_map(stated).collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
+    let pin = Locked {
+        name: name.to_owned(),
+        reference: source.reference.clone(),
+        spec: lock::spec(source),
+        extract: source.extract,
+        web_page: source.web_page,
+        resolved: listing.resolved.to_string(),
+        title: listing.title.clone(),
+        license: listing.license.clone(),
+        doi: listing.doi.clone(),
+        access: listing.access,
+        timestamp: units::timestamp(SystemTime::now()),
+        files: Vec::new(),
+    };
     Ok(Stated {
-        pin: Locked {
-            name: name.to_owned(),
-            reference: source.reference.clone(),
-            spec: lock::spec(source),
-            extract: source.extract,
-            web_page: source.web_page,
-            resolved: listing.resolved.to_string(),
-            title: listing.title.clone(),
-            license: listing.license.clone(),
-            doi: listing.doi.clone(),
-            access: listing.access,
-            timestamp: units::timestamp(SystemTime::now()),
-            files: Vec::new(),
-        },
+        written: Words::of(&pin),
+        pin,
         files,
     })
 }
@@ -137,6 +139,26 @@ fn stated(remote: &Remote) -> Option<StatedFile> {
         md5: remote.md5,
         url: remote.url.to_string(),
     })
+}
+
+/// the line saying that MD5 alone checks the first download of the files of `stated` its source
+/// states no SHA-256 of, and that this sync records the SHA-256 every later one checks; none when
+/// every file has one.
+fn md5_alone(stated: &Stated) -> Option<&'static str> {
+    let unstated = stated
+        .files
+        .iter()
+        .filter(|file| file.sha256.is_none())
+        .count();
+    match unstated {
+        0 => None,
+        all if all == stated.files.len() => Some(
+            "the first sync checks these files by MD5 alone, then records their SHA-256 for every later sync",
+        ),
+        _ => Some(
+            "the first sync checks each file with no stated SHA-256 by MD5 alone, then records its SHA-256 for every later sync",
+        ),
+    }
 }
 
 /// `old` with `stated` in place of any entry of its name.
@@ -185,8 +207,12 @@ pub(super) fn write(
     let output = &work.context.output;
     let project = work.project;
     let name = stated.name().to_owned();
+    let unchecked = md5_alone(&stated);
     if dry_run {
         output.step("Would pin", &facts(work, &stated));
+        if let Some(line) = unchecked {
+            output.item(line);
+        }
         for file in &stated.files {
             output.detail(&format!("{name}/{}", file.path));
         }
@@ -243,6 +269,9 @@ pub(super) fn write(
         );
     }
     output.step("Pinned", &said);
+    if let Some(line) = unchecked {
+        output.item(line);
+    }
     ignore_data(work, manifest)?;
     output.done("Added", &format!("{name} to data.toml, nothing downloaded"));
     output.next(&format!(

@@ -562,15 +562,30 @@ fn a_version_taken_out_stays_locked_until_an_upgrade() -> Result {
         Ok(fs::read_to_string(&lock)?.contains(&format!("resolved = \"github:jqlang/jq@{tag}\"")))
     };
 
-    let locked = run(&["lock"])?;
-    ok(&locked)?;
-    let said = text(&locked.stderr)?;
-    assert!(!said.contains("Upgraded"), "{said}");
-    assert!(
-        said.contains("hint: data.toml names no version of jq, so it stays at github:jqlang/jq@jq-1.8.2, as data.lock pins it; `fetchloom lock --upgrade jq` takes the newest"),
-        "{said}"
-    );
-    assert!(pinned("jq-1.8.2")?, "{}", fs::read_to_string(&lock)?);
+    // each command that pins data.toml anew keeps the version, and says so once
+    fs::write(sandbox.folder("more")?.join("more.csv"), "more")?;
+    let taken_out = (fs::read(&manifest)?, fs::read(&lock)?);
+    for args in [
+        &["lock"][..],
+        &["sync"],
+        &["add", "../more", "--as", "more"],
+    ] {
+        fs::write(&manifest, &taken_out.0)?;
+        fs::write(&lock, &taken_out.1)?;
+        let kept = run(args)?;
+        ok(&kept)?;
+        let said = text(&kept.stderr)?;
+        assert!(!said.contains("Upgraded"), "{args:?}: {said}");
+        assert!(
+            said.contains("hint: data.toml names no version of jq, so it stays at github:jqlang/jq@jq-1.8.2, as data.lock pins it; `fetchloom lock --upgrade jq` takes the newest"),
+            "{args:?}: {said}"
+        );
+        assert!(
+            pinned("jq-1.8.2")?,
+            "{args:?}: {}",
+            fs::read_to_string(&lock)?
+        );
+    }
     ok(&run(&["lock", "--check"])?)?;
 
     let upgraded = run(&["lock", "--upgrade", "jq"])?;
@@ -581,6 +596,23 @@ fn a_version_taken_out_stays_locked_until_an_upgrade() -> Result {
         "{said}"
     );
     assert!(pinned("jq-1.8.3")?, "{}", fs::read_to_string(&lock)?);
+
+    // data.toml naming an older version moves the pin back there, which is no upgrade
+    let newest = fs::read_to_string(&manifest)?;
+    fs::write(
+        &manifest,
+        newest.replace("github:jqlang/jq\"", "github:jqlang/jq@jq-1.8.2\""),
+    )?;
+    let moved = run(&["lock", "--upgrade", "jq"])?;
+    ok(&moved)?;
+    let said = text(&moved.stderr)?;
+    assert!(
+        said.contains(
+            "Moved jq · github:jqlang/jq@jq-1.8.3 → github:jqlang/jq@jq-1.8.2 · 1 file changed"
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("Upgraded"), "{said}");
     Ok(())
 }
 
@@ -1492,7 +1524,7 @@ fn a_pin_by_the_sources_md5_is_downloaded_and_completed_by_a_sync() -> Result {
     let status = sandbox.run(&["status"])?;
     assert!(
         text(&status.stdout)?.contains(
-            "To download archiving · pinned by its source's MD5, not downloaded yet; `fetchloom sync archiving` downloads and checks it"
+            "To download archiving · pinned by its source's MD5, not downloaded yet; `fetchloom sync archiving` downloads it, checks its MD5 and records its SHA-256"
         ),
         "{}",
         text(&status.stdout)?
@@ -1503,18 +1535,6 @@ fn a_pin_by_the_sources_md5_is_downloaded_and_completed_by_a_sync() -> Result {
         "{listed}"
     );
     assert_eq!(listed["result"]["datasets"][0]["files"], 2, "{listed}");
-    let path = sandbox.run(&["--json", "path", "archiving"])?;
-    assert_eq!(path.status.code(), Some(1), "{}", text(&path.stderr)?);
-    let error = &json(&path)?["errors"][0];
-    assert_eq!(error["kind"], "data.not_ready");
-    assert_eq!(
-        error["message"],
-        "archiving is pinned by its source's MD5 until a sync downloads it"
-    );
-    assert_eq!(
-        error["help"],
-        "run `fetchloom sync archiving` where the data can download, then commit data.lock"
-    );
 
     let (teammate, synced) = teammate_sync(&sandbox, &routes, &["--json", "sync"])?;
     ok(&synced)?;
@@ -1544,8 +1564,8 @@ fn a_pin_by_the_sources_md5_is_downloaded_and_completed_by_a_sync() -> Result {
     Ok(())
 }
 
-/// bytes that do not match the MD5 their source states fail the sync as any pin does, and
-/// data.lock and the data folder stay as they were.
+/// bytes other than the MD5 data.lock pins fail the sync as any pin does, saying the file is not
+/// the one data.lock records, and data.lock and the data folder stay as they were.
 #[test]
 fn a_sync_that_finds_other_bytes_than_the_stated_md5_records_nothing() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1553,7 +1573,17 @@ fn a_sync_that_finds_other_bytes_than_the_stated_md5_records_nothing() -> Result
     let lock = added_unsynced(&sandbox, &routes)?;
     let (teammate, synced) = teammate_sync(&sandbox, &routes, &["--json", "sync"])?;
     assert_eq!(synced.status.code(), Some(30), "{}", text(&synced.stderr)?);
-    assert_eq!(json(&synced)?["errors"][0]["kind"], "integrity.mismatch");
+    let error = &json(&synced)?["errors"][0];
+    assert_eq!(error["kind"], "integrity.mismatch");
+    assert_eq!(
+        error["message"],
+        "archiving/rows.csv is not the file data.lock records"
+    );
+    let help = error["help"].as_str().unwrap_or_default();
+    assert!(
+        help.ends_with("if the new bytes are intended, run `fetchloom lock --upgrade archiving`"),
+        "{help}"
+    );
     assert_eq!(fs::read_to_string(teammate.join("data.lock"))?, lock);
     assert!(!teammate.join("data/archiving/rows.csv").exists());
     Ok(())
@@ -1673,5 +1703,98 @@ fn a_hostile_pin_not_downloaded_from_a_clone_is_refused() -> Result {
     assert_eq!(output.status.code(), Some(50), "{}", text(&output.stderr)?);
     assert_eq!(json(&output)?["errors"][0]["kind"], "project.invalid");
     assert_eq!(routes.targets().len(), asked, "nothing was asked");
+    Ok(())
+}
+
+/// an add after `add --no-sync` places everything it can, but leaves the pin to download, so the
+/// next sync, plain or strict, still downloads it rather than finding the project settled.
+#[test]
+fn a_later_add_leaves_a_pin_not_downloaded_to_the_next_sync() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = dryad(&[("rows.csv", ROWS, &md5_hex(ROWS))])?;
+    added_unsynced(&sandbox, &routes)?;
+    let files = Routes::start(vec![("/files/notes.txt".to_owned(), file(NOTES, "\"n1\""))])?;
+    ok(&sandbox.run(&["add", &format!("{}/files/notes.txt", files.url)])?)?;
+    let synced = command(&sandbox, &routes, &["--json", "sync", "--strict"]).output()?;
+    ok(&synced)?;
+    assert_eq!(
+        fs::read(sandbox.work().join("data/archiving/rows.csv"))?,
+        ROWS
+    );
+    let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
+    assert!(!lock.contains("downloaded = false"), "{lock}");
+    Ok(())
+}
+
+/// `path` syncs a dataset not downloaded yet, as it syncs any dataset not in place: it downloads
+/// it, checks each stated MD5, pins it whole and prints its folder; only `--locked` refuses.
+#[test]
+fn path_downloads_a_pin_not_downloaded_yet_and_answers() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = dryad(&[("rows.csv", ROWS, &md5_hex(ROWS))])?;
+    added_unsynced(&sandbox, &routes)?;
+    let locked = command(
+        &sandbox,
+        &routes,
+        &["--json", "path", "archiving", "--locked"],
+    )
+    .output()?;
+    assert_eq!(locked.status.code(), Some(1), "{}", text(&locked.stderr)?);
+    assert_eq!(json(&locked)?["errors"][0]["kind"], "lock.outdated");
+    let output = command(&sandbox, &routes, &["path", "archiving/rows.csv"]).output()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    let placed = sandbox.work().join("data/archiving/rows.csv");
+    assert_eq!(
+        text(&output.stdout)?.trim_end(),
+        placed.display().to_string()
+    );
+    assert_eq!(fs::read(&placed)?, ROWS);
+    let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
+    assert!(!lock.contains("downloaded = false"), "{lock}");
+    Ok(())
+}
+
+/// `status --check` fails while a dataset is not downloaded yet, naming it and the sync that
+/// downloads it, as it fails for a file not in place.
+#[test]
+fn status_check_fails_while_a_pin_is_not_downloaded_yet() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = dryad(&[("rows.csv", ROWS, &md5_hex(ROWS))])?;
+    added_unsynced(&sandbox, &routes)?;
+    let output = sandbox.run(&["--json", "status", "--check"])?;
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr)?);
+    let error = &json(&output)?["errors"][0];
+    assert_eq!(error["kind"], "data.not_ready");
+    assert_eq!(
+        error["details"][0],
+        "archiving is pinned by its source's MD5, not downloaded yet: `fetchloom sync archiving` downloads and checks it"
+    );
+    assert_eq!(error["fix"], "fetchloom sync");
+    ok(&command(&sandbox, &routes, &["sync"]).output()?)?;
+    ok(&sandbox.run(&["status", "--check"])?)?;
+    Ok(())
+}
+
+/// a pin by MD5 alone is only as strong as MD5 until the first sync records each file's
+/// SHA-256, and the add says so in one line; one by SHA-256 says nothing more.
+#[test]
+fn add_no_sync_says_the_first_sync_records_the_sha256() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = dryad(&[("rows.csv", ROWS, &md5_hex(ROWS))])?;
+    let page = "https://datadryad.org/dataset/doi:10.5061/dryad.j1fd7";
+    for args in [
+        &["add", page, "--as", "archiving", "--no-sync", "--dry-run"][..],
+        &["add", page, "--as", "archiving", "--no-sync"],
+    ] {
+        let output = command(&sandbox, &routes, args).output()?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(
+            stderr.contains(
+                "            the first sync checks these files by MD5 alone, then records their SHA-256 for every later sync\n"
+            ),
+            "{args:?}: {stderr}"
+        );
+    }
     Ok(())
 }
