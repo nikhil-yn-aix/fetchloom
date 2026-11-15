@@ -306,6 +306,23 @@ pub(super) fn gc(
     inputs: bool,
     dry_run: bool,
 ) -> Result<Collected, Error> {
+    if let Some(root) = super::absent_cache("to free")? {
+        let inputs = inputs.then(inputs::Inputs::default);
+        let nothing = format!(
+            "there is no cache at {} yet, so there is nothing to free",
+            units::path(&root)
+        );
+        if dry_run {
+            super::project::dry_run_done(&context.output, Some(&nothing));
+            return Ok(Collected {
+                dry_run: true,
+                changes: Some(Removals { remove: Vec::new() }),
+                ..collected(Swept::default(), inputs)
+            });
+        }
+        context.output.done("Ok", &nothing);
+        return Ok(collected(Swept::default(), inputs));
+    }
     if inputs {
         return inputs::gc(context, now, dry_run);
     }
@@ -635,6 +652,16 @@ fn tell_dry_gc(
 }
 
 pub(super) fn verify(context: &Context) -> Result<Checked, Error> {
+    if let Some(root) = super::absent_cache("to check")? {
+        context.output.done(
+            "Ok",
+            &format!(
+                "there is no cache at {} yet, so there is nothing to check",
+                units::path(&root)
+            ),
+        );
+        return Ok(Checked::default());
+    }
     let cache = open_cache()?;
     let scan = cache.scan_objects(context.threads, &context.stop)?;
     let total: u64 = scan.objects.iter().map(|object| object.size).sum();
@@ -1027,32 +1054,28 @@ fn needed_focused(
         let kept = std::str::from_utf8(&text)
             .ok()
             .and_then(|text| Manifest::parse(text).ok());
-        let lock = project
-            .lock()
-            // the files a pin that waits for its list needs are not known
-            .and_then(|lock| project.not_waiting(&|_| true).map(|()| lock))
-            .map_err(|err| {
-                // a broken lock is fixed in its own project, which is not where gc runs
-                let here = format!("`{}`", crate::suggested::command("lock"));
-                let there = format!(
-                    "`fetchloom -C {} lock`",
-                    super::shell_word(&project.root.to_string_lossy())
-                );
-                let help = match err.help.as_deref() {
-                    Some(lock::BROKEN) => format!("in that project, {}", lock::BROKEN),
-                    Some(help) => help.replace(&here, &there),
-                    None => "fix that project's data.lock, then try again".to_owned(),
-                };
-                Error::new(
-                    err.kind,
-                    format!(
-                        "{} cannot be read, so the cache stays as it is",
-                        project.root.join(lock::FILE).display()
-                    ),
-                )
-                .detail(err.message)
-                .help(help)
-            });
+        let lock = project.lock().map_err(|err| {
+            // a broken lock is fixed in its own project, which is not where gc runs
+            let here = format!("`{}`", crate::suggested::command("lock"));
+            let there = format!(
+                "`fetchloom -C {} lock`",
+                super::shell_word(&project.root.to_string_lossy())
+            );
+            let help = match err.help.as_deref() {
+                Some(lock::BROKEN) => format!("in that project, {}", lock::BROKEN),
+                Some(help) => help.replace(&here, &there),
+                None => "fix that project's data.lock, then try again".to_owned(),
+            };
+            Error::new(
+                err.kind,
+                format!(
+                    "{} cannot be read, so the cache stays as it is",
+                    project.root.join(lock::FILE).display()
+                ),
+            )
+            .detail(err.message)
+            .help(help)
+        });
         let lock = match lock {
             Ok(lock) => lock,
             Err(error) if uses == Uses::Told => {
@@ -1134,6 +1157,17 @@ fn add_with_stop(
             note(needed, &mut group, file.sha256, used);
         }
         gather(&mut groups, group);
+    }
+    // a result waiting for its file list keeps what the cache recorded of its tree, which a build
+    // places again; a fetched dataset waiting for its list keeps nothing, as its source has it
+    for result in lock.still_waiting().filter_map(lock::Waiting::result) {
+        stop.check()?;
+        needed.results.insert((result.key, result.tree));
+        let built = cache.results(&result.key);
+        let members = built.iter().filter(|built| built.tree == result.tree);
+        for member in members.flat_map(|built| &built.members) {
+            needed.add(member.sha256, Use::Output);
+        }
     }
     for dataset in &lock.datasets {
         let filters = read

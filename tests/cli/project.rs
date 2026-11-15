@@ -3646,6 +3646,145 @@ fn a_sync_that_lacks_some_files_places_the_datasets_it_has_whole() -> Result {
     Ok(())
 }
 
+/// a `--json` sync of a fresh clone of the work folder's project, with an empty cache of its own.
+fn synced_fresh(sandbox: &Sandbox) -> Result<(std::path::PathBuf, std::process::Output)> {
+    let fresh = clone(sandbox, "fresh")?;
+    let output = sandbox
+        .command_in(&fresh, &["--json", "sync"])
+        .env("FETCHLOOM_CACHE", sandbox.folder("empty-cache")?)
+        .env("FETCHLOOM_RETRIES", "0")
+        .output()?;
+    Ok((fresh, output))
+}
+
+/// the datasets a partial sync places whole come from the data folder as `--verify` checked it,
+/// so a copy whose bytes changed under the same size and time is put back there too.
+#[test]
+fn a_partial_sync_puts_back_what_verify_found_changed() -> Result {
+    let sandbox = Sandbox::new()?;
+    let one = Server::start("/one.csv", vec![file(b"one\n", "\"o\"")])?;
+    let two = Server::start("/two.csv", vec![file(b"two\n", "\"t\"")])?;
+    for server in [&one, &two] {
+        sandbox.allow(&server.url);
+    }
+    fs::write(
+        sandbox.work().join("data.toml"),
+        format!(
+            "[datasets.one]\nref = \"{}\"\ncopy = true\n\n[datasets.two]\nref = \"{}\"\ncopy = true\n",
+            one.url, two.url
+        ),
+    )?;
+    let synced = sandbox.run(&["sync"])?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    // a state written in a later tick than the files vouches for their size and time
+    let state = sandbox.work().join(".fetchloom").join("state");
+    sandbox.wait_for_a_later_time(fs::metadata(&state)?.modified()?)?;
+    let placed = sandbox.work().join("data/one/one.csv");
+    let time = fs::metadata(&placed)?.modified()?;
+    fs::write(&placed, b"ONE\n")?;
+    fs::File::options()
+        .write(true)
+        .open(&placed)?
+        .set_modified(time)?;
+    // two waits: neither its file nor its bytes are on this machine
+    delete(&sandbox.work().join("data/two/two.csv"))?;
+    let hex = sha256_hex(b"two\n");
+    delete(
+        &sandbox
+            .cache()
+            .join("objects")
+            .join(&hex[..2])
+            .join(&hex[2..]),
+    )?;
+
+    let output = sandbox.run(&["--json", "sync", "--verify", "--offline"])?;
+    let document = json(&output)?;
+    assert_eq!(output.status.code(), Some(20), "{document}");
+    assert_eq!(
+        document["result"]["waiting"],
+        serde_json::json!(["two"]),
+        "{document}"
+    );
+    assert_eq!(fs::read(&placed)?, b"one\n", "{document}");
+    assert_eq!(
+        document["result"]["placement"]["restored"],
+        serde_json::json!(["data/one/one.csv"]),
+        "{document}"
+    );
+    Ok(())
+}
+
+/// an archive no source serves now fails before the other files download, and they still do.
+#[test]
+fn an_archive_that_cannot_be_got_stops_no_other_download() -> Result {
+    let sandbox = Sandbox::new()?;
+    let zipped = zip_of(&[("a.csv", b"a\n"), ("b.csv", b"b\n")])?;
+    let one = Server::start(
+        "/one.csv",
+        vec![file(b"one\n", "\"o\""), file(b"one\n", "\"o\"")],
+    )?;
+    let gone = reply("404 Not Found", &[("Content-Length", "0")], b"");
+    let archive = Server::start("/arch.zip", vec![file(&zipped, "\"z\""), gone])?;
+    for server in [&one, &archive] {
+        sandbox.allow(&server.url);
+        let output = sandbox.run(&["add", &server.url])?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    }
+
+    let (fresh, output) = synced_fresh(&sandbox)?;
+    let document = json(&output)?;
+    assert_eq!(output.status.code(), Some(10), "{document}");
+    let placed = fresh.join("data/one/one.csv");
+    assert!(placed.exists(), "{document}");
+    assert_eq!(fs::read(placed)?, b"one\n", "{document}");
+    let result = &document["result"];
+    assert_eq!(result["datasets"], serde_json::json!(["one"]), "{document}");
+    assert_eq!(result["waiting"], serde_json::json!(["arch"]), "{document}");
+    Ok(())
+}
+
+/// an import this machine lacks waits with its own error, and the other files still download.
+#[test]
+fn an_import_the_cache_lacks_stops_no_other_download() -> Result {
+    let sandbox = Sandbox::new()?;
+    let one = Server::start(
+        "/one.csv",
+        vec![file(b"one\n", "\"o\""), file(b"one\n", "\"o\"")],
+    )?;
+    sandbox.allow(&one.url);
+    let flowers = sandbox.folder("flowers")?;
+    fs::write(flowers.join("petals.csv"), b"length\n1.4\n")?;
+    for reference in [one.url.as_str(), "../flowers"] {
+        let output = sandbox.run(&["add", reference])?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    }
+
+    let (fresh, output) = synced_fresh(&sandbox)?;
+    let document = json(&output)?;
+    assert_eq!(output.status.code(), Some(10), "{document}");
+    let placed = fresh.join("data/one/one.csv");
+    assert!(placed.exists(), "{document}");
+    assert_eq!(fs::read(placed)?, b"one\n", "{document}");
+    let error = &document["errors"][0];
+    assert_eq!(
+        error["message"],
+        "flowers was imported from files, and this machine's cache does not hold them",
+        "{document}"
+    );
+    assert!(
+        !error["help"].to_string().contains("sync one"),
+        "{document}"
+    );
+    let result = &document["result"];
+    assert_eq!(result["datasets"], serde_json::json!(["one"]), "{document}");
+    assert_eq!(
+        result["waiting"],
+        serde_json::json!(["flowers"]),
+        "{document}"
+    );
+    Ok(())
+}
+
 /// freeing space cannot help, so the refusal comes before the question about room.
 #[test]
 fn a_pinned_file_fat32_cannot_hold_is_refused_before_anything_downloads() -> Result {
@@ -4049,4 +4188,135 @@ fn a_title_stays_as_written_when_data_lock_is_written_again() -> Result {
         }
     }
     Ok(())
+}
+
+/// fetchloom with `args` in `folder`, writing every source's list beside data.lock, with the step
+/// program on PATH.
+fn listing_in(
+    sandbox: &Sandbox,
+    folder: &std::path::Path,
+    args: &[&str],
+) -> Result<std::process::Output> {
+    let mut command = crate::build::building_in(sandbox, folder, args)?;
+    command.env("FETCHLOOM_TEST_INLINE", "0");
+    Ok(command.output()?)
+}
+
+/// [`clone`] with every list of data.lock.d but `left_out`'s, as `git commit -a` leaves a new list
+/// out. gives the clone's folder and the part it lacks.
+fn clone_without(sandbox: &Sandbox, left_out: &str) -> Result<(std::path::PathBuf, String)> {
+    let folder = clone(sandbox, "clone")?;
+    fs::create_dir(folder.join("data.lock.d"))?;
+    let mut missing = None;
+    for part in parts(sandbox)? {
+        if part.starts_with(&format!("data.lock.d/{left_out}.")) {
+            missing = Some(part);
+        } else {
+            fs::copy(sandbox.work().join(&part), folder.join(&part))?;
+        }
+    }
+    Ok((folder, missing.ok_or("no list to leave out")?))
+}
+
+/// `lock --check` in `folder` says the list `part` of `name` is not there.
+fn checked_missing(sandbox: &Sandbox, folder: &std::path::Path, name: &str, part: &str) -> Result {
+    let output = listing_in(sandbox, folder, &["--json", "lock", "--check"])?;
+    assert_eq!(output.status.code(), Some(50), "{}", text(&output.stderr)?);
+    let error = &json(&output)?["errors"][0];
+    assert_eq!(error["kind"], "project.invalid");
+    assert_eq!(
+        error["message"],
+        format!("data.lock names {part}, the file list of {name}, which is not there")
+    );
+    Ok(())
+}
+
+/// a clone that lacks the list of big, imported from files: big waits alone, so every command
+/// that pins, places or builds the rest works and writes data.lock as it was.
+#[test]
+fn a_clone_missing_an_import_list_waits_for_it_alone() -> Result {
+    let sandbox = Sandbox::new()?;
+    for (name, files) in [("big", &["a.csv", "b.csv"][..]), ("small", &["c.csv"])] {
+        let folder = sandbox.folder(name)?;
+        for each in files {
+            fs::write(folder.join(each), each)?;
+        }
+        let added = listing_in(
+            &sandbox,
+            &sandbox.work(),
+            &["add", &folder.to_string_lossy(), "--as", name],
+        )?;
+        assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    }
+    let manifest = sandbox.work().join("data.toml");
+    let made = "\n[datasets.made]\nfrom = [\"small\"]\nrun = [\"recipe-step\", \"copy\", \"{small}\", \"{out}\"]\n";
+    fs::write(
+        &manifest,
+        format!("{}{made}", fs::read_to_string(&manifest)?),
+    )?;
+    let built = listing_in(&sandbox, &sandbox.work(), &["build"])?;
+    assert_eq!(built.status.code(), Some(0), "{}", text(&built.stderr)?);
+    let (clone, part) = clone_without(&sandbox, "big")?;
+    let lock = fs::read(clone.join("data.lock"))?;
+    for args in [
+        &["sync"][..],
+        &["sync", "--dry-run"],
+        &["lock"],
+        &["lock", "--dry-run"],
+        &["build"],
+    ] {
+        let output = listing_in(&sandbox, &clone, args)?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+        assert_eq!(fs::read(clone.join("data.lock"))?, lock, "{args:?}");
+    }
+    let synced = listing_in(&sandbox, &clone, &["sync"])?;
+    let stderr = text(&synced.stderr)?;
+    assert!(
+        stderr.contains("the file list of big, which is not there, so big waits for it"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(clone.join("data/small/c.csv"))?, b"c.csv");
+    assert_eq!(fs::read(clone.join("data/made/c.csv"))?, b"c.csv");
+    assert!(!clone.join("data/big").exists());
+    checked_missing(&sandbox, &clone, "big", &part)
+}
+
+/// a clone that lacks iris's list never asks iris's source, which serves other bytes now: iris
+/// waits, and the rest syncs and locks with data.lock as it was.
+#[test]
+fn a_clone_missing_a_fetched_list_never_asks_its_source() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = crate::support::Routes::start(vec![
+        (PATH.to_owned(), file(IRIS, "\"v1\"")),
+        ("/files/b.csv".to_owned(), file(b"b\n", "\"b1\"")),
+    ])?;
+    sandbox.allow(&routes.url);
+    for (name, path) in [("iris", PATH), ("b", "/files/b.csv")] {
+        let link = format!("{}{path}", routes.url);
+        let added = listing_in(&sandbox, &sandbox.work(), &["add", &link, "--as", name])?;
+        assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    }
+    routes.change(vec![(
+        PATH.to_owned(),
+        file(b"sepal_length\n9.9\n", "\"v2\""),
+    )]);
+    let (clone, part) = clone_without(&sandbox, "iris")?;
+    let lock = fs::read(clone.join("data.lock"))?;
+    let asked = routes.requests().len();
+    for args in [
+        &["sync"][..],
+        &["sync", "--dry-run"],
+        &["lock"],
+        &["lock", "--dry-run"],
+    ] {
+        let output = listing_in(&sandbox, &clone, args)?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+        assert_eq!(fs::read(clone.join("data.lock"))?, lock, "{args:?}");
+    }
+    assert_eq!(routes.requests().len(), asked, "{:?}", routes.requests());
+    assert_eq!(fs::read(clone.join("data/b/b.csv"))?, b"b\n");
+    assert!(!clone.join("data/iris").exists());
+    checked_missing(&sandbox, &clone, "iris", &part)
 }

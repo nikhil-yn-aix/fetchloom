@@ -25,7 +25,7 @@ use crate::output::Output;
 use crate::place::{self, Method, Placer};
 use crate::plan::{self, Target};
 use crate::project::Project;
-use crate::project::lock::{Lock, LockedFile, Waiting};
+use crate::project::lock::{Lock, LockedFile};
 use crate::project::manifest::Manifest;
 use crate::project::state::{Look, Placed, State, Synced};
 use crate::stop::Stop;
@@ -403,6 +403,8 @@ pub(crate) struct Placing<'a> {
     targets: Vec<Target<'a>>,
     /// the archives of datasets in `scope` that this machine never unpacked.
     unknown: Vec<(&'a str, &'a LockedFile)>,
+    /// the datasets that wait for their file list.
+    waiting: Vec<&'a str>,
     actions: Vec<Action>,
     survey: Survey,
     scope: Scope,
@@ -469,7 +471,13 @@ impl<'a> Placing<'a> {
                 .iter()
                 .map(|target| target.path.as_str())
                 .collect();
-            let going = removable(&survey, &wanted, &unknown, scope, &project.root);
+            let going = removable(
+                &survey,
+                &wanted,
+                (&unknown, &plan.waiting),
+                scope,
+                &project.root,
+            );
             let freeing = survey.freeing(&going);
             actions = actions
                 .into_iter()
@@ -481,6 +489,7 @@ impl<'a> Placing<'a> {
             manifest,
             targets: plan.targets,
             unknown,
+            waiting: plan.waiting,
             actions,
             survey,
             scope: scope.clone(),
@@ -526,6 +535,38 @@ impl<'a> Placing<'a> {
                 .map(|found| found.is_some())
                 .map_err(|doubt| doubtful(&doubt))
         })
+    }
+
+    /// the datasets with a file placing needs whose bytes `holds` says the cache lacks, whatever was
+    /// to bring them, as a run that could not get them leaves each such dataset waiting.
+    pub(crate) fn short(&self, holds: impl Fn(&Sha256, u64) -> bool + Sync) -> BTreeSet<String> {
+        let needed: Vec<&Target> = self
+            .targets
+            .iter()
+            .zip(&self.actions)
+            .filter(|(_, action)| needs_bytes(action))
+            .map(|(target, _)| target)
+            .collect();
+        let mut unique = HashSet::new();
+        let objects: Vec<(Sha256, u64)> = needed
+            .iter()
+            .filter(|target| unique.insert(target.sha256))
+            .map(|target| (target.sha256, target.size))
+            .collect();
+        let found = place::run_all(&objects, self.survey.threads, |(digest, size)| {
+            holds(digest, *size)
+        });
+        let absent: HashSet<Sha256> = objects
+            .iter()
+            .zip(found)
+            .filter(|(_, found)| !found)
+            .map(|((digest, _), _)| *digest)
+            .collect();
+        needed
+            .into_iter()
+            .filter(|target| absent.contains(&target.sha256))
+            .map(|target| target.dataset.to_owned())
+            .collect()
     }
 
     /// what [`Placing::missing`] lists, found without sealing or marking any cached object, for
@@ -848,13 +889,11 @@ impl<'a> Placing<'a> {
             .iter()
             .map(|target| target.path.as_str())
             .collect();
-        let waiting = self.project.waiting();
         let holds = still_placed(&self.survey, &self.project.root);
         let unwanted = unwanted(
             &self.survey,
             &wanted,
-            &self.unknown,
-            &waiting,
+            (&self.unknown, &self.waiting),
             &self.scope,
             holds,
         );
@@ -940,6 +979,7 @@ impl<'a> Placing<'a> {
     /// removes what no dataset needs, places what is missing or outdated and records it, `synced`
     /// complete if every file the lock asks for is in place. `told` names an add's datasets, whose
     /// lines wait for `-v` since the add tells them, and whose files go if placing fails or stops.
+    #[expect(clippy::too_many_lines, reason = "one pass over the plan, in the order it is told")]
     pub(crate) fn apply(
         self,
         output: &Output,
@@ -958,6 +998,7 @@ impl<'a> Placing<'a> {
             actions,
             mut survey,
             unknown,
+            waiting,
             scope,
             unbuilt,
             unlisted,
@@ -979,7 +1020,7 @@ impl<'a> Placing<'a> {
             &mut placer,
             &mut survey,
             &wanted,
-            &unknown,
+            (&unknown, &waiting),
             &scope,
             &mut placement,
         )?;
@@ -992,7 +1033,8 @@ impl<'a> Placing<'a> {
         placement.notice(
             manifest, &targets, &actions, &survey, &scope, &unknown, &unlisted,
         );
-        let settled = settle(
+        // a settling that fails ends as a failed placing does, recording the files it removed
+        let (todo, adopted, unsettled) = match settle(
             project,
             &mut placer,
             cache,
@@ -1000,16 +1042,17 @@ impl<'a> Placing<'a> {
             &targets,
             actions,
             &mut placement,
-        );
-        let (todo, adopted) = settled.inspect_err(|_| {
-            settle_aside(project, &data_dir, survey.threads, &placement, |_| false);
-        })?;
+        ) {
+            Ok((todo, adopted)) => (todo, adopted, None),
+            Err(error) => (Vec::new(), true, Some(error)),
+        };
         survey.smudge_edited();
         let needs_writing = survey.needs_writing;
         let checked = survey.started;
         let threads = survey.threads;
         let state = &mut survey.state;
         let (tallies, failure) = put_all(project, &mut placer, cache, &todo, state, checked, work);
+        let failure = unsettled.or(failure);
         // one look at the stop decides flushing, taking back an add's files and the result, so
         // a stop asked between them cannot leave an add's files placed and the add rolled back
         let stopped = stop.is_asked();
@@ -1025,13 +1068,15 @@ impl<'a> Placing<'a> {
         if !stopped && failure.is_none() && flushed.is_ok() {
             link_adopted(project, &placer, cache, work, &found, state, &mut placement);
         }
-        settle_aside(project, &data_dir, threads, &placement, |(path, sha256)| {
+        let stays = settle_aside(project, &data_dir, threads, &placement, |(path, sha256)| {
             flushed.is_ok()
                 && state
                     .files
                     .get(path)
                     .is_some_and(|placed| placed.checked == checked && placed.sha256 == *sha256)
         });
+        let (kept_aside, moved_away) = track_aside(&project.root, state, stays);
+        tell::set_aside(output, manifest, &state.aside);
         let undone = (stopped || failure.is_some() || flushed.is_err())
             && adding
                 .is_some_and(|adding| undo(project, &data_dir, threads, state, &adding, checked));
@@ -1041,8 +1086,8 @@ impl<'a> Placing<'a> {
         let whole = vouched && unknown.is_empty() && placement.unbuilt.is_empty();
         let complete = whole && !stopped && failure.is_none() && placement.kept.is_empty();
         let synced = synced.map(|synced| Synced { complete, ..synced });
-        let recorded = removed || adopted || undone || !tallies.is_empty();
-        let dropped = state.forget_removed(manifest);
+        let recorded = removed || adopted || undone || kept_aside || !tallies.is_empty();
+        let dropped = state.forget_removed(manifest) || moved_away;
         record(project, state, synced, recorded, needs_writing || dropped)?;
         if stopped {
             return Err(Stop::stopped());
@@ -1075,6 +1120,7 @@ impl<'a> Placing<'a> {
             targets,
             mut survey,
             unknown,
+            waiting,
             scope,
             ..
         } = self;
@@ -1088,7 +1134,7 @@ impl<'a> Placing<'a> {
             &mut placer,
             &mut survey,
             &wanted,
-            &unknown,
+            (&unknown, &waiting),
             &scope,
             &mut placement,
         )?;
@@ -1188,6 +1234,7 @@ pub(crate) fn untouched(
         || !survey.damaged.is_empty()
         || !survey.vouched.is_empty()
         || survey.leftovers().next().is_some()
+        || !state.aside.is_empty()
         || state.files.iter().any(|(path, placed)| {
             survey.disk.get(path) != Some(&placed.look)
                 // a link made writable leaves the cache's copy open to edits until sealed again
@@ -1340,29 +1387,54 @@ fn undo(
 }
 
 /// deletes each file `--force` moved aside once `in_place` says every file in its stead is in
-/// place, else moves it back, so a failed or stopped replacement leaves it; one that cannot go back
-/// keeps its hidden name. a stop does not stop this.
+/// place, else moves it back, so a failed or stopped replacement leaves it. returns each that
+/// cannot go back, as when a folder took its path, by its hidden name's path in the project, with
+/// the path it had. a stop does not stop this.
 fn settle_aside(
     project: &Project,
     data_dir: &Path,
     threads: crate::threads::Threads,
     placement: &Placement,
     in_place: impl Fn(&(String, Sha256)) -> bool,
-) {
+) -> Vec<(String, String)> {
+    let mut stays = Vec::new();
     if placement.set_aside.is_empty() {
-        return;
+        return stays;
     }
     let mut placer = Placer::new(data_dir).with_threads(threads);
     for set in &placement.set_aside {
-        let done = if set.stead.iter().all(&in_place) {
-            placer.remove(&set.aside, false, None)
-        } else {
+        let back = !set.stead.iter().all(&in_place);
+        let done = if back {
             placer.move_back(&set.aside, &project.root.join(&set.path))
+        } else {
+            placer.remove(&set.aside, false, None)
         };
         if let Err(err) = done {
             tracing::debug!(path = %set.path, %err, "a file --force moved aside stays where it was moved");
+            let name = set.aside.file_name().unwrap_or_default().to_string_lossy();
+            if back {
+                let hidden = match set.path.rsplit_once('/') {
+                    Some((folder, _)) => format!("{folder}/{name}"),
+                    None => name.into_owned(),
+                };
+                stays.push((hidden, set.path.clone()));
+            }
         }
     }
+    stays
+}
+
+/// records in `state` the files of `stays` that `--force` kept aside, and forgets each kept aside
+/// that is no longer under `root`, as once a person moved it. says whether it recorded any, and
+/// whether it forgot any.
+fn track_aside(root: &Path, state: &mut State, stays: Vec<(String, String)>) -> (bool, bool) {
+    let recorded = !stays.is_empty();
+    state.aside.extend(stays);
+    let before = state.aside.len();
+    state
+        .aside
+        .retain(|hidden, _| now(&root.join(hidden)).is_some());
+    (recorded, state.aside.len() != before)
 }
 
 /// carries out every decision short of placing: counts what stays, records files found holding the
@@ -1448,6 +1520,11 @@ fn settle<'t, 'a>(
                     Some(_) => {
                         let forced = matches!(action, Action::Overwrite(_));
                         make_way(project, placer, survey, &taken, target, forced, placement)?;
+                        // sync removed it, so a run that cannot place the pin leaves no record
+                        // that would have the next run tell of a file someone deleted
+                        if !forced {
+                            adopted |= survey.state.files.remove(&target.path).is_some();
+                        }
                     }
                     None => {}
                 }
@@ -1757,26 +1834,27 @@ fn decide(
                 Action::Replace
             })
         }
-        Some(_) if holds_target(target, look, destination) => {
-            Ok(if !target.copy || now_writable(destination) {
+        Some(placed) => match held(target, placed, look, destination) {
+            Held::Pinned => Ok(if !target.copy || now_writable(destination) {
                 Action::Adopt(*look)
             } else {
                 Action::Replace
-            })
-        }
-        Some(placed) => {
-            let reason = if placed.method == Method::Hardlink && place::has_other_names(destination)
-            {
-                Reason::Shared
-            } else {
-                Reason::Changed
-            };
-            Ok(if force {
-                Action::Overwrite(reason)
-            } else {
-                Action::Leave(reason)
-            })
-        }
+            }),
+            Held::Earlier => Ok(Action::Replace),
+            Held::Other => {
+                let reason =
+                    if placed.method == Method::Hardlink && place::has_other_names(destination) {
+                        Reason::Shared
+                    } else {
+                        Reason::Changed
+                    };
+                Ok(if force {
+                    Action::Overwrite(reason)
+                } else {
+                    Action::Leave(reason)
+                })
+            }
+        },
         None => {
             let block = Block::sized(target.size.saturating_add(1));
             let same = look.size == target.size
@@ -1807,12 +1885,12 @@ fn remove_unwanted(
     placer: &mut Placer,
     survey: &mut Survey,
     wanted: &HashSet<&str>,
-    unknown: &[(&str, &LockedFile)],
+    unsure: Unsure<'_>,
     scope: &Scope,
     placement: &mut Placement,
 ) -> Result<bool, Error> {
     let holds = still_placed(survey, &project.root);
-    let unwanted = unwanted(survey, wanted, unknown, &project.waiting(), scope, holds);
+    let unwanted = unwanted(survey, wanted, unsure, scope, holds);
     let changed = !unwanted.is_empty();
     let going: HashSet<&str> = unwanted.iter().map(|(path, _)| path.as_str()).collect();
     placement.retired = survey.retired(wanted, &going);
@@ -1912,36 +1990,25 @@ fn swept<'t>(
 pub(crate) fn going(
     survey: &Survey,
     targets: &[Target],
-    unknown: &[(&str, &LockedFile)],
+    unsure: Unsure<'_>,
     root: &Path,
 ) -> HashSet<String> {
     let wanted: HashSet<&str> = targets.iter().map(|target| target.path.as_str()).collect();
-    removable(survey, &wanted, unknown, &Scope::All, root)
+    removable(survey, &wanted, unsure, &Scope::All, root)
 }
 
 /// the files [`going`] names, for the datasets in `scope` alone.
 fn removable(
     survey: &Survey,
     wanted: &HashSet<&str>,
-    unknown: &[(&str, &LockedFile)],
+    unsure: Unsure<'_>,
     scope: &Scope,
     root: &Path,
 ) -> HashSet<String> {
-    let waiting = Project {
-        root: root.to_path_buf(),
-    }
-    .waiting();
-    unwanted(
-        survey,
-        wanted,
-        unknown,
-        &waiting,
-        scope,
-        still_placed(survey, root),
-    )
-    .into_iter()
-    .filter_map(|(path, fate)| matches!(fate, Unwanted::Remove(_)).then_some(path))
-    .collect()
+    unwanted(survey, wanted, unsure, scope, still_placed(survey, root))
+        .into_iter()
+        .filter_map(|(path, fate)| matches!(fate, Unwanted::Remove(_)).then_some(path))
+        .collect()
 }
 
 /// `action` for a file an entry keeps out, freed when `freeing` clears that entry. one holding a
@@ -1978,23 +2045,30 @@ fn clearing(action: Action, survey: &Survey, freeing: &Freeing, scope: &Scope) -
     }
 }
 
-/// what becomes of each file fetchloom placed for `scope` that no dataset needs now. a dataset with
-/// an archive never unpacked here keeps its files, since nothing tells which it needs, and so does
-/// one `waiting` for its file list. a file that no longer looks as placed goes only when `holds`
-/// finds its placed bytes.
+/// the datasets whose files are not all known: those with an archive never unpacked here, each
+/// with the archive, and those waiting for their file list.
+pub(crate) type Unsure<'u> = (&'u [(&'u str, &'u LockedFile)], &'u [&'u str]);
+
+/// the datasets of `unsure`, by name.
+pub(crate) fn unsure((unknown, waiting): Unsure<'_>) -> HashSet<&str> {
+    unknown
+        .iter()
+        .map(|(dataset, _)| *dataset)
+        .chain(waiting.iter().copied())
+        .collect()
+}
+
+/// what becomes of each file fetchloom placed for `scope` that no dataset needs now. a dataset of
+/// `unsure` keeps its files, since nothing tells which it needs. a file that no longer looks as
+/// placed goes only when `holds` finds its placed bytes.
 fn unwanted(
     survey: &Survey,
     wanted: &HashSet<&str>,
-    unknown: &[(&str, &LockedFile)],
-    waiting: &[Waiting],
+    unsure: Unsure<'_>,
     scope: &Scope,
     holds: impl Fn(&str, &Placed, &Look) -> bool,
 ) -> Vec<(String, Unwanted)> {
-    let unsure: HashSet<&str> = unknown
-        .iter()
-        .map(|(dataset, _)| *dataset)
-        .chain(waiting.iter().map(|waiting| waiting.name.as_str()))
-        .collect();
+    let unsure = self::unsure(unsure);
     survey
         .state
         .files
@@ -2068,6 +2142,32 @@ pub(crate) fn holds_target(target: &Target, look: &Look, path: &Path) -> bool {
     look.size == target.size
         && Sha256::of_file(path, Block::sized(look.size.saturating_add(1)))
             .is_ok_and(|digest| digest == target.sha256)
+}
+
+/// what a file fetchloom placed holds once it no longer looks as placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Held {
+    /// the bytes data.lock pins there.
+    Pinned,
+    /// the bytes placed there for another pin, as a touch or a restore from a backup leaves them,
+    /// so no edit.
+    Earlier,
+    /// other bytes: an edit.
+    Other,
+}
+
+/// what the file at `path`, recorded as `placed` and seen as `look`, holds. only a readable file of
+/// the target's size or of the placed size is hashed, and once.
+pub(crate) fn held(target: &Target, placed: &Placed, look: &Look, path: &Path) -> Held {
+    let earlier = placed.sha256 != target.sha256 && look.size == placed.look.size;
+    if look.size != target.size && !earlier {
+        return Held::Other;
+    }
+    match Sha256::of_file(path, Block::sized(look.size.saturating_add(1))) {
+        Ok(digest) if look.size == target.size && digest == target.sha256 => Held::Pinned,
+        Ok(digest) if earlier && digest == placed.sha256 => Held::Earlier,
+        _ => Held::Other,
+    }
 }
 
 pub(crate) fn now_writable(path: &Path) -> bool {
@@ -2356,6 +2456,7 @@ mod tests {
             manifest: &manifest,
             targets: vec![target],
             unknown: Vec::new(),
+            waiting: Vec::new(),
             actions: vec![Action::Keep],
             survey: surveyed(&project),
             scope: Scope::All,
@@ -2430,6 +2531,7 @@ mod tests {
                 holder: crate::plan::Holder::File(&locked),
             }],
             unknown: Vec::new(),
+            waiting: Vec::new(),
         };
         let all = Placing::from_plan(
             &project,
@@ -2548,6 +2650,7 @@ mod tests {
             manifest: &manifest,
             targets,
             unknown: Vec::new(),
+            waiting: Vec::new(),
             actions,
             survey,
             scope: Scope::All,
@@ -2617,6 +2720,7 @@ mod tests {
                 manifest: &manifest,
                 targets: vec![target],
                 unknown: Vec::new(),
+                waiting: Vec::new(),
                 actions: vec![Action::Overwrite(Reason::Foreign)],
                 survey: surveyed(&project),
                 scope: Scope::All,
@@ -2690,6 +2794,7 @@ mod tests {
                 manifest: &manifest,
                 targets: vec![target],
                 unknown: Vec::new(),
+                waiting: Vec::new(),
                 actions: vec![Action::Unblock(blocker)],
                 survey,
                 scope: Scope::All,
@@ -2768,6 +2873,7 @@ mod tests {
             manifest: &manifest,
             targets: Vec::new(),
             unknown: Vec::new(),
+            waiting: Vec::new(),
             actions: Vec::new(),
             survey,
             scope: Scope::All,
@@ -2926,6 +3032,7 @@ mod tests {
                 })
                 .collect(),
             unknown: Vec::new(),
+            waiting: Vec::new(),
             actions: cases.into_iter().map(|(_, _, action)| action).collect(),
             survey: surveyed(&project),
             scope: Scope::All,

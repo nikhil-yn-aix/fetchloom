@@ -51,7 +51,7 @@ error: iris/iris.csv is not the file data.lock records
 
 a [folder mirror](../guides/mirrors.md) that holds the pinned bytes gives them back. upgrade only when you mean to change the input, since it pins what the source serves now. with `--json` the error's `fix` is null. [recovery](../concepts/offline-and-recovery.md#recovery) covers expired download links and interrupted transfers.
 
-a failed sync reports the step it stopped in, not every problem. archives are fetched and unpacked before other files, so a missing archive stops the run before other files are asked for. files that did download wait in the cache, since nothing is placed while a file failed. to place the datasets you need now, [name them](#named-datasets), as `fetchloom sync tips`.
+a sync that cannot get every file still gets and places the rest. an archive that cannot be fetched, an import this machine's cache lacks or a file that fails to download leaves its own dataset waiting, with a recipe whose result holds the same bytes, and the run downloads and places every other dataset before it fails. the error names each file that failed, as `errors[0].failures` does in JSON, then the datasets it placed and those that wait, which `result.datasets` and `result.waiting` give. a server that stops answering ends the downloads still running, so their datasets wait too, and the file that failed first in the run's order gives the [exit code](../reference/exit-codes.md).
 
 ## named datasets
 
@@ -138,7 +138,7 @@ error: the data is not ready to use
 
 once the file holds the pinned bytes again, `sync --strict` exits 0. a strict sync that fails prints no closing `Ok` line before its error, such as `Ok all pinned files are in place by size and time, nothing to do` when only a recipe is not built yet, since the error says what is not ready. with `--json`, `errors[0].kind` is `data.not_ready` and `result` holds the sync's report as without `--strict`.
 
-save your files before `--force`: it overwrites edited and untracked files at pinned paths, naming each, as `Replaced data/iris/iris.csv · discarding your edit`, and JSON lists them in `result.placement.overwritten`; `--dry-run` warns about each first. it deletes no extra file, nor an edited file no dataset needs now. until the pinned files are in place, a replaced file waits as `.fetchloom-<hex>.old` in its folder, deleted once they have their names and renamed back if placing fails or is stopped; a run cut off midway can leave one, which status lists as extra.
+save your files before `--force`: it overwrites edited and untracked files at pinned paths, naming each, as `Replaced data/iris/iris.csv · discarding your edit`, and JSON lists them in `result.placement.overwritten`; `--dry-run` warns about each first. it deletes no extra file, nor an edited file no dataset needs now. until the pinned files are in place, a replaced file waits as `.fetchloom-<hex>.old` in its folder, deleted once they have their names and renamed back if placing fails or is stopped; a run cut off midway can leave one, which status lists as extra. one that cannot go back, as when a folder now has its name, stays under its hidden name, and the run, every later sync and status say where it is until you move it.
 
 a hardlinked file is the cache's own copy, shared by every project that placed it. an edit through any of its links, after making it writable, changes that shared copy, so sync treats it as damage, not as a project's edit: it downloads the file again and, without `--force`, puts the pinned file back in each project whose file is still that copy. each of those keeps the changed bytes beside it as `<path>.changed`, or `<path>.changed.2` when that name is taken, its own copy that status lists as extra until you delete it, so the edit is not lost. a file saved anew, as most editors save, is the project's own and stays an edit. to edit a dataset's files, set `copy = true` for it. the warning reads:
 
@@ -159,17 +159,17 @@ if registering with the cache fails, sync still succeeds, with a warning that `c
 
 ## recipe results
 
-sync places a [recipe](../guides/recipes.md)'s pinned result from the cache, the data folder or a [mirror](../guides/mirrors.md), like any dataset, and never runs its step. where none holds it, as in a fresh clone, a sync of every dataset, or an `add`, places the rest and leaves the result out with a warning naming the build that makes it. files an older pin of the result placed are removed, so no script reads a result data.lock no longer pins. JSON lists the recipes in `result.placement.unbuilt`. stderr in a fresh clone, from a real run:
+sync places a [recipe](../guides/recipes.md)'s pinned result from the cache, the data folder or a [mirror](../guides/mirrors.md), like any dataset, and never runs its step. where none holds it, as in a fresh clone, a sync of every dataset, or an `add`, places the rest and leaves the result out with a warning that names a mirror that holds it first, filled with `push` by whoever built it, then the build that makes it, which gives the pinned bytes only when its step makes the same bytes every run. files an older pin of the result placed are removed, so no script reads a result data.lock no longer pins. JSON lists the recipes in `result.placement.unbuilt`. stderr in a fresh clone, from a real run, the download lines left out:
 
 ```text
-warning: clean's pinned result is not on this machine or a mirror, so it is left out
-  help: run `fetchloom build clean` to make it here
+warning: the pinned result of clean is not on this machine or a mirror, so it is left out
+  help: a mirror that holds it brings it back: `fetchloom sync clean --mirror <folder>`, or keep that mirror in the mirrors setting; whoever built it fills one with `fetchloom push clean --to <folder>`. else `fetchloom build clean` makes it here, though a rebuild gives the pinned bytes only when its step makes the same bytes every run
      Synced 1 dataset into data · 1 result left out until built
 ```
 
 when that leaves nothing to place, as in a clone whose only other dataset has `place = false`, the last line is `Ok nothing to place in data until clean is built`.
 
-`sync clean`, which names the recipe, stops instead with `build.needed`, exit 60, before anything is placed. `sync --locked` places every other file first, then stops with `build.needed`, exit 60, and its JSON `result` keeps what it placed. a recipe data.lock pins no result of yet has nothing to place: a sync of every dataset warns `clean is not built yet` and exits 0, while `sync clean` stops with `build.needed`, exit 60.
+`sync clean`, which names the recipe, stops instead with `build.needed`, exit 60, before anything is placed, with the same help. `sync --locked` places every other file first, then stops with `build.needed`, exit 60, and its JSON `result` keeps what it placed. a recipe data.lock pins no result of yet has nothing to place: a sync of every dataset warns `clean is not built yet` and exits 0, while `sync clean` stops with `build.needed`, exit 60.
 
 a recipe that changed since its build, as when its code, `run`, `env` or a dataset it reads changed, keeps the result data.lock pins until `fetchloom build` makes another. sync places that result as it stands and says what changed on every run. stderr after clean.py changed:
 

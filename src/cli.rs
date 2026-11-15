@@ -168,12 +168,14 @@ impl Context {
             .finding_sites(|| crate::auth::site::sites(&crate::machine::env))
     }
 
-    /// the `allowed_origins` setting, and whether its variable sets it.
+    /// the `allowed_origins` setting, and whether only its variable changes it for this run: the
+    /// variable sets it, or the run reads no settings file.
     fn allowed(&self) -> net::Allowed {
         let allowed = &self.settings.allowed_origins;
         net::Allowed {
             origins: allowed.value.clone(),
-            by_variable: allowed.origin == crate::settings::Origin::Environment,
+            by_variable: allowed.origin == crate::settings::Origin::Environment
+                || self.settings.file.bypassed.is_some(),
         }
     }
 
@@ -639,6 +641,34 @@ fn peek_cache() -> Result<Cache, Error> {
             &err,
         )
     })
+}
+
+/// for a command that only frees or checks a cache, as gc and verify do: the default cache folder
+/// when it holds no cache yet, which the first command that needs one makes there, or none when a
+/// cache is there. a folder FETCHLOOM_CACHE or the cache setting names that holds none is refused,
+/// so a mistyped one never becomes an empty cache that answers Ok, and the help names where it was
+/// set, which is where a typo would be.
+fn absent_cache(nothing: &str) -> Result<Option<std::path::PathBuf>, Error> {
+    let root = cache_root()?;
+    if !crate::cache::absent(&root) {
+        return Ok(None);
+    }
+    let chosen = std::env::var_os("FETCHLOOM_CACHE").is_some_and(|value| !value.is_empty());
+    let help = if chosen {
+        "FETCHLOOM_CACHE names that folder: check it for a typo"
+    } else if SETTINGS_FILE.get().and_then(File::cache).is_some() {
+        "the cache setting names that folder: check it for a typo, or change it with `fetchloom settings set cache <folder>`"
+    } else {
+        return Ok(Some(root));
+    };
+    Err(Error::new(
+        Kind::LocalIo,
+        format!(
+            "there is no cache at {}, so there is nothing {nothing}",
+            root.display()
+        ),
+    )
+    .help(help))
 }
 
 /// the cache folder: `FETCHLOOM_CACHE`, else the settings file's `cache`, else the platform's.

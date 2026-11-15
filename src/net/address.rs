@@ -41,13 +41,15 @@ struct Hosts {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Allowed {
     pub(crate) origins: Vec<url::Origin>,
-    /// set by `FETCHLOOM_ALLOWED_ORIGINS`, which wins over the settings file while it is set.
+    /// only `FETCHLOOM_ALLOWED_ORIGINS` changes it for this run: it is set, and wins over the
+    /// settings file, or `--no-config` or `FETCHLOOM_NO_CONFIG` leaves the file unread.
     pub(crate) by_variable: bool,
 }
 
 impl Allowed {
     /// how to let a later run reach `origin` too: the setting's whole value with `origin` added,
-    /// saved with `settings set` or as one run's variable, or the variable alone while it sets it.
+    /// saved with `settings set` or as one run's variable, or the variable alone when only it
+    /// changes the setting.
     pub(crate) fn remedy(&self, origin: &url::Origin) -> String {
         let mut listed: Vec<String> = self
             .origins
@@ -440,16 +442,12 @@ type ProbeFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Probe> + S
 #[cfg(test)]
 type TestProbe = Arc<dyn Fn(String, u16) -> ProbeFuture + Send + Sync>;
 
-/// the proxy this machine sends `url` through, as its scheme, host and port, without any login
-/// its address holds. none when the request goes straight to the host.
-pub(crate) fn proxy_of(url: &Url) -> Option<String> {
-    shown_proxy(&Matcher::from_system(), url)
-}
-
-/// the proxy `matcher` picks for `url`, as [`proxy_of`] shows it.
-fn shown_proxy(matcher: &Matcher, url: &Url) -> Option<String> {
-    let uri = url.as_str().parse::<http::Uri>().ok()?;
-    shown(matcher.intercept(&uri)?.uri())
+/// the proxy this machine sends `url` through, as the proxy variables and the system's settings
+/// name it. none when the request goes straight to the host.
+pub(crate) fn carrier_of(url: &Url) -> Option<Carrier> {
+    Proxies::read(&|name| std::env::var_os(name))
+        .ok()?
+        .carrier(url)
 }
 
 /// a proxy's address as messages show it: its scheme, host and port, without a login.

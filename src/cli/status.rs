@@ -59,6 +59,10 @@ pub(super) struct Status {
     /// file.
     #[serde(skip)]
     kept_copies: HashMap<String, String>,
+    /// the files of `extra` that are a person's file `sync --force` moved out of the way and could
+    /// not put back, with the path it had.
+    #[serde(skip)]
+    set_aside: HashMap<String, String>,
     /// unchanged files fetchloom placed that no dataset needs now, which the next `sync` removes.
     unneeded: Vec<String>,
     /// archives this machine has not unpacked yet, so the files they hold are missing.
@@ -197,7 +201,8 @@ pub(super) fn run(
     status.to_download = super::fetch::planned(context, downloads);
     let output = &context.output;
     warn_git(output, &project, &manifest, lock.as_deref());
-    super::project::tell_waiting(output, &project, &super::sync::Scope::All);
+    let waiting: Vec<Waiting> = status.waiting.values().cloned().collect();
+    super::project::tell_waiting(output, &waiting, &super::sync::Scope::All);
     list(output, &status);
     if sum_up(output, &status) {
         let total = &status.to_download;
@@ -523,20 +528,20 @@ fn not_downloaded(
 }
 
 /// each stale recipe, with what moved since it was built. one that waits for its file list is
-/// not stale: [`waiting`] names it.
+/// not stale: [`waiting`] names it, and so is none whose only change is a dataset it reads that
+/// waits.
 fn unbuilt(
     project: &Project,
     manifest: &Manifest,
     lock: &Lock,
 ) -> Result<BTreeMap<String, Vec<recipe::Change>>, Error> {
-    let waiting = project.waiting();
     let mut building = BTreeMap::new();
     for (name, entry) in &manifest.datasets {
-        if entry.recipe().is_none() || waiting.iter().any(|waiting| waiting.name == *name) {
+        if entry.recipe().is_none() || lock.waits(name).is_some() {
             continue;
         }
         let changes = recipe::drift(&project.root, manifest, lock, name)?;
-        if !changes.is_empty() {
+        if !changes.is_empty() && !recipe::only_waiting(&changes) {
             building.insert(name.clone(), changes);
         }
     }
@@ -553,14 +558,11 @@ fn not_placed(manifest: &Manifest) -> Vec<String> {
         .collect()
 }
 
-/// the datasets of data.toml that wait for their file list, as this run's reads of data.lock
-/// found them, by name.
-fn waiting(project: &Project, manifest: &Manifest) -> BTreeMap<String, Waiting> {
-    project
-        .waiting()
-        .into_iter()
+/// the datasets of data.toml that wait for their file list, by name.
+fn waiting(lock: &Lock, manifest: &Manifest) -> BTreeMap<String, Waiting> {
+    lock.still_waiting()
         .filter(|waiting| manifest.datasets.contains_key(&waiting.name))
-        .map(|waiting| (waiting.name.clone(), waiting))
+        .map(|waiting| (waiting.name.clone(), waiting.clone()))
         .collect()
 }
 
@@ -593,7 +595,7 @@ fn check(
         .collect();
     let (mut unlocked, removed) = out_of_date(&manifest, &lock);
     let building = unbuilt(project, &manifest, &lock)?;
-    let waiting = waiting(project, &manifest);
+    let waiting = waiting(&lock, &manifest);
     unlocked.extend(building.keys().chain(waiting.keys()).cloned());
     unlocked.extend(renamed.keys().cloned());
     unlocked.sort();
@@ -646,6 +648,7 @@ fn check(
         let recorded: HashSet<&str> = survey.state.files.keys().map(String::as_str).collect();
         status.extra = extra(&survey, &recorded);
         status.kept_copies = kept_copies(&status.extra, &recorded);
+        status.set_aside = set_aside(&status.extra, &survey);
         return Ok((status, manifest, lock_text));
     }
     let planned = plan::from_cache(&manifest, &lock, &cache)?;
@@ -930,8 +933,16 @@ fn compare(
 ) -> Result<(), Error> {
     let targets = &planned.targets;
     let going = OnceCell::new();
-    let going_now =
-        || going.get_or_init(|| place::going(survey, targets, &planned.unknown, &project.root));
+    let going_now = || {
+        going.get_or_init(|| {
+            place::going(
+                survey,
+                targets,
+                (&planned.unknown, &planned.waiting),
+                &project.root,
+            )
+        })
+    };
     let freeing = OnceCell::new();
     let mut listed = HashSet::new();
     for target in targets {
@@ -977,22 +988,26 @@ fn compare(
                 }
                 &mut status.outdated
             }
-            // sync takes a changed file that holds the locked bytes as placed
-            (Some(seen), Some(_)) if place::holds_target(target, seen, &file) => {
-                if !target.copy || place::now_writable(&file) {
-                    status.holding.insert(target.sha256);
-                    continue;
+            // sync takes a changed file that holds the locked bytes as placed, and replaces one
+            // that still holds the bytes placed for another pin
+            (Some(seen), Some(record)) => match place::held(target, record, seen, &file) {
+                place::Held::Pinned => {
+                    if !target.copy || place::now_writable(&file) {
+                        status.holding.insert(target.sha256);
+                        continue;
+                    }
+                    &mut status.outdated
                 }
-                &mut status.outdated
-            }
-            (Some(_), Some(record)) => {
-                if record.method == crate::place::Method::Hardlink
-                    && crate::place::has_other_names(&file)
-                {
-                    status.shared.insert(target.path.clone());
+                place::Held::Earlier => &mut status.outdated,
+                place::Held::Other => {
+                    if record.method == crate::place::Method::Hardlink
+                        && crate::place::has_other_names(&file)
+                    {
+                        status.shared.insert(target.path.clone());
+                    }
+                    &mut status.edited
                 }
-                &mut status.edited
-            }
+            },
             // sync adopts it, and a build copies its bytes from here as from a placed file
             (Some(seen), None) if place::holds_target(target, seen, &file) => {
                 status.holding.insert(target.sha256);
@@ -1007,12 +1022,9 @@ fn compare(
     wanted.extend(status.blocked.iter().map(|blocker| blocker.path.as_str()));
     let going = going_now();
     // what fetchloom placed of a dataset whose archive's list this machine lacks may be that
-    // archive's files, which only the list tells, so it is neither extra nor going
-    let unsure: HashSet<&str> = planned
-        .unknown
-        .iter()
-        .map(|(dataset, _)| *dataset)
-        .collect();
+    // archive's files, which only the list tells, and so may what it placed of a dataset waiting
+    // for its file list, so it is neither extra nor going
+    let unsure = place::unsure((&planned.unknown, &planned.waiting));
     let unrecorded = unrecorded_folders(manifest, survey, &planned.unknown);
     (status.unneeded, status.extra) = extra(survey, &wanted)
         .into_iter()
@@ -1024,6 +1036,7 @@ fn compare(
         })
         .partition(|path| going.contains(path));
     status.kept_copies = kept_copies(&status.extra, &wanted);
+    status.set_aside = set_aside(&status.extra, survey);
     Ok(())
 }
 
@@ -1054,6 +1067,22 @@ fn unrecorded_folders(
             )
         })
         .collect()
+}
+
+/// the files of `extra` the state records as a person's file `sync --force` moved out of the way
+/// and could not put back, each with the path it had.
+fn set_aside(extra: &[String], survey: &Survey) -> HashMap<String, String> {
+    extra
+        .iter()
+        .filter_map(|path| Some((path.clone(), survey.state.aside.get(path)?.clone())))
+        .collect()
+}
+
+/// the line for `path`, the hidden name `sync --force` kept a person's file `file` under.
+fn set_aside_row(path: &str, file: &str) -> String {
+    format!(
+        "{path} · {file}, which `sync --force` moved out of the way and could not put back: move it or give it another name to keep it"
+    )
 }
 
 /// the files of `extra` named as sync names the changed copy it keeps of a file of `wanted` it put
@@ -1340,6 +1369,8 @@ fn list(output: &Output, status: &Status) {
                 }
             } else if let Some(said) = said {
                 rows.push((format!("{path} · {said}"), 1));
+            } else if let Some(file) = status.set_aside.get(path) {
+                rows.push((set_aside_row(path, file), 1));
             } else if let Some(file) = status.kept_copies.get(path) {
                 rows.push((
                     format!(
@@ -1617,6 +1648,7 @@ mod tests {
                 holder: plan::Holder::Result,
             }],
             unknown: Vec::new(),
+            waiting: Vec::new(),
         };
         let web = url::Url::parse("https://lab.example/fetchloom/").unwrap();
         for (mirrors, unbuilt) in [

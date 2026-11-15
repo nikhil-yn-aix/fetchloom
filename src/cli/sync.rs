@@ -247,12 +247,16 @@ impl<'a> Loop<'a> {
         survey: Survey,
         synced: Option<Synced>,
     ) -> Result<Placement, Error> {
-        match self.prepare(manifest, lock, plan, force, survey).await {
+        // what hashing found changed, as `--verify` does, holds for the datasets placed whole
+        let changed = (survey.damaged.clone(), survey.elsewhere.clone());
+        // preparing waits on the heap, so the run's own future, which holds what the survey found
+        // changed, stays small
+        match Box::pin(self.prepare(manifest, lock, plan, force, survey)).await {
             Ok(placing) => self.apply(manifest, lock, placing, synced),
             // a sync still places the datasets it has whole, of those named or of all, and names
             // the rest
             Err(error) if lacks_files(&error) => {
-                match self.place_whole(manifest, lock, force, synced) {
+                match self.place_whole(manifest, lock, force, synced, changed) {
                     Ok(Some(partial)) => Err(self.partly(error, partial)),
                     Ok(None) => Err(self.before_placing(error)),
                     Err(other) => {
@@ -295,30 +299,34 @@ impl<'a> Loop<'a> {
 
     /// places the datasets of `lock` in the run's scope whose files the cache holds whole, once
     /// the run could not get the rest: the names it placed, those that wait and what placing did,
-    /// or none when no dataset is whole.
+    /// or none when no dataset is whole. `changed` holds the files the run's survey found damaged
+    /// and those changed through a link elsewhere, which a look at the folder alone misses.
     fn place_whole(
         &self,
         manifest: &Manifest,
         lock: &Lock,
         force: bool,
         synced: Option<Synced>,
+        changed: (HashSet<String>, HashSet<String>),
     ) -> Result<Option<Partial>, Error> {
-        let survey = Survey::read(
+        let mut survey = Survey::read(
             self.project,
             &manifest.data_dir,
             self.context.threads,
             &self.context.stop,
         )?;
+        survey.check_doubted(&self.project.root, &self.cache)?;
+        let (damaged, elsewhere) = changed;
+        survey.damaged.extend(damaged);
+        survey.elsewhere.extend(elsewhere);
         let plan = plan::from_cache(manifest, lock, &self.cache)?;
         let placing = Placing::from_plan(self.project, manifest, plan, force, &self.scope, survey)?;
-        let mut waiting: BTreeSet<String> = placing
-            .missing(&self.cache)?
+        // a result whose bytes a download that failed was to bring waits with it
+        let waiting: BTreeSet<String> = placing
+            .short(|digest, size| self.cache.find(digest, Some(size)).is_some())
             .into_iter()
-            .chain(placing.unknown())
-            .map(|(dataset, _)| dataset)
+            .chain(placing.unknown().into_iter().map(|(dataset, _)| dataset))
             .collect();
-        waiting
-            .extend(placing.unbuilt(|digest, size| self.cache.find(digest, Some(size)).is_some()));
         let whole: BTreeSet<String> = manifest
             .datasets
             .iter()
@@ -357,12 +365,15 @@ impl<'a> Loop<'a> {
             Placing::from_plan(self.project, manifest, plan, force, &self.scope, survey)?;
         placing.listed(self.unlisted());
         self.ask_room(lock, &placing)?;
+        // the first failure that leaves files for a later run waits until the rest is in
+        let mut failed = None;
         let unknown = archives::of(lock, placing.unknown());
         if !unknown.is_empty() {
             let unknown = fetch::mirrors::trees(self.context, &self.net, &self.cache, unknown)
                 .await
                 .map_err(|error| self.as_left(error))?;
-            self.unpack_locked(manifest, lock, &unknown).await?;
+            let unpacked = self.unpack_locked(manifest, lock, &unknown).await;
+            failed = first_left(failed, unpacked)?;
             let survey = placing.into_survey();
             placing = Placing::new(
                 self.project,
@@ -401,11 +412,17 @@ impl<'a> Loop<'a> {
             }
             available.push(cached == place::Cached::Here);
         }
-        self.download_prepared(manifest, lock, &files, Some(&available))
-            .await?;
-        self.unpack_locked(manifest, lock, &archives::of(lock, unpacking))
-            .await?;
-        Ok(placing)
+        let downloaded = self
+            .download_prepared(manifest, lock, &files, Some(&available))
+            .await;
+        failed = first_left(failed, downloaded.map(drop))?;
+        let unpacked = self
+            .unpack_locked(manifest, lock, &archives::of(lock, unpacking))
+            .await;
+        match first_left(failed, unpacked)? {
+            Some(error) => Err(*error),
+            None => Ok(placing),
+        }
     }
 
     /// leaves out the results `placing` needs that `holds` says the cache lacks, with a warning;
@@ -439,15 +456,9 @@ impl<'a> Loop<'a> {
             ),
         };
         // a clone gets results only from a mirror, which whoever built them fills
-        self.context.output.warn_with(
-            Warning::BuildLeftOut,
-            &said,
-            &format!(
-                "run `{}` to make {them} here, or whoever built {them} can share {them} with `{}`",
-                super::project::command(&format!("build {}", unbuilt.join(" "))),
-                super::project::command("push")
-            ),
-        );
+        self.context
+            .output
+            .warn_with(Warning::BuildLeftOut, &said, &result_route(&unbuilt, them));
         placing.leave_out(&unbuilt);
         Ok(())
     }
@@ -528,6 +539,7 @@ impl<'a> Loop<'a> {
                 .collect(),
             derived: Vec::new(),
             stated: Vec::new(),
+            waiting: Vec::new(),
         };
         let planned = plan::inputs(manifest, &sources, &self.cache)?;
         let unknown: Vec<(String, &LockedFile)> = planned
@@ -815,10 +827,17 @@ impl<'a> Loop<'a> {
             mut drafts,
         } = self.sorted(manifest, old.datasets, upgrade, &mut whole)?;
         let (results, dropped, moved) = rename::results(manifest, old.derived);
+        // a dataset waiting for its list is never resolved: relocking puts its entry back
+        let waiting: HashSet<&str> = old
+            .waiting
+            .iter()
+            .map(|waiting| waiting.name.as_str())
+            .collect();
         let given: HashSet<&str> = listed
             .iter()
             .map(|(name, _)| name.as_str())
             .chain(whole.iter().map(|locked| locked.name.as_str()))
+            .chain(waiting.iter().copied())
             .collect();
         let mut renamed = rename::carry(
             manifest,
@@ -833,6 +852,7 @@ impl<'a> Loop<'a> {
             datasets: others,
             derived: dropped,
             stated: Vec::new(),
+            waiting: Vec::new(),
         };
         let mut asks = Vec::new();
         for (name, entry) in &manifest.datasets {
@@ -847,6 +867,7 @@ impl<'a> Loop<'a> {
                 && !is_kept
                 && !is_whole
                 && !old.stated.iter().any(|stated| stated.name() == name)
+                && !waiting.contains(name.as_str())
                 && !drafts.iter().any(|(drafted, _)| drafted == name)
             {
                 asks.push((
@@ -855,18 +876,7 @@ impl<'a> Loop<'a> {
                 ));
             }
         }
-        // an import names no source to list it again, so the run stops before it asks anyone
-        if let Some((name, _)) = asks
-            .iter()
-            .find(|(name, _)| manifest.datasets[name].is_import())
-        {
-            let error = if others.get(name).is_some() {
-                local::changed(name)
-            } else {
-                local::unpinned(name)
-            };
-            return Err(cite_place(error, &manifest.datasets[name], "ref"));
-        }
+        refuse_imports(manifest, &asks, &others)?;
         let added: HashSet<String> = listed.iter().map(|(name, _)| name.clone()).collect();
         let listings = self.resolve_all(manifest, asks, listed).await?;
         for (name, listing) in listings {
@@ -1541,7 +1551,16 @@ impl<'a> Loop<'a> {
             .filter(|(_, available)| !**available)
             .map(|((dataset, file), _)| (dataset.as_str(), *file))
             .collect();
-        self.refuse_unfetchable(manifest, &lacking)?;
+        self.refuse_unreachable(manifest, &lacking)?;
+        // an import no link fetches waits with its own error until the other files are in
+        let unimported = self.unimported(manifest, &lacking).map(Box::new);
+        let (fetchable, held): (Vec<(String, &LockedFile)>, Vec<bool>) = files
+            .iter()
+            .zip(available)
+            .filter(|((_, file), available)| **available || !file.url.is_empty())
+            .map(|(entry, available)| (entry.clone(), *available))
+            .unzip();
+        let (files, available) = (fetchable.as_slice(), held.as_slice());
         let mut descriptions = Vec::with_capacity(files.len());
         let mut urls = Vec::with_capacity(files.len());
         for (dataset, file) in files {
@@ -1593,7 +1612,7 @@ impl<'a> Loop<'a> {
             Some(told) => self.tell_downloaded(told.fetched.iter().chain(&fetched), told.started),
             None => self.tell_downloaded(&fetched, started),
         }
-        Ok(fetched)
+        unimported.map_or(Ok(fetched), |error| Err(*error))
     }
 
     fn tell_downloaded<'f>(
@@ -1689,26 +1708,51 @@ impl<'a> Loop<'a> {
         manifest: &Manifest,
         lacking: &[(&str, &LockedFile)],
     ) -> Result<(), Error> {
+        self.refuse_unreachable(manifest, lacking)?;
+        self.unimported(manifest, lacking).map_or(Ok(()), Err)
+    }
+
+    /// refuses what `lacking` still lacks when no download may fetch anything of it: offline, or
+    /// a source only a mirror may stand in for.
+    fn refuse_unreachable(
+        &self,
+        manifest: &Manifest,
+        lacking: &[(&str, &LockedFile)],
+    ) -> Result<(), Error> {
         let named: Vec<(String, Option<Sha256>)> = lacking
             .iter()
             .map(|(dataset, file)| (format!("{dataset}/{}", file.path), Some(file.sha256)))
             .collect();
-        let imports: BTreeSet<&str> = lacking
-            .iter()
-            .filter(|(_, file)| file.url.is_empty())
-            .map(|(dataset, _)| *dataset)
-            .collect();
         if self.net.offline().enabled() && !named.is_empty() {
-            if let Some(import) = imports.first() {
+            if let Some(import) = lacking
+                .iter()
+                .filter(|(_, file)| file.url.is_empty())
+                .map(|(dataset, _)| *dataset)
+                .min()
+            {
                 return Err(self.offline_imported(manifest, import, lacking));
             }
             let labels: Vec<&str> = named.iter().map(|(label, _)| label.as_str()).collect();
             return Err(self.offline_missing(&labels));
         }
-        fetch::mirrors::sources_allowed(self.context, &named)?;
+        fetch::mirrors::sources_allowed(self.context, &named)
+    }
+
+    /// the error for the imports among `lacking`, whose files no link fetches, naming each one's
+    /// files, or none when it holds no import.
+    fn unimported(&self, manifest: &Manifest, lacking: &[(&str, &LockedFile)]) -> Option<Error> {
+        let imports: BTreeSet<&str> = lacking
+            .iter()
+            .filter(|(_, file)| file.url.is_empty())
+            .map(|(dataset, _)| *dataset)
+            .collect();
+        let named: Vec<(String, Option<Sha256>)> = lacking
+            .iter()
+            .map(|(dataset, file)| (format!("{dataset}/{}", file.path), Some(file.sha256)))
+            .collect();
         let mirrored = !self.context.mirrors.mirrors.list.is_empty();
-        let mut error = match imports.iter().copied().collect::<Vec<_>>().as_slice() {
-            [] => return Ok(()),
+        let error = match imports.iter().copied().collect::<Vec<_>>().as_slice() {
+            [] => return None,
             [import] => {
                 local::imported_elsewhere(import, &plan::folder(manifest, import), mirrored)
             }
@@ -1728,27 +1772,11 @@ impl<'a> Loop<'a> {
             .collect();
         imported.sort_by_key(|(order, _)| *order);
         let imported: Vec<_> = imported.into_iter().map(|(_, named)| named).collect();
-        let others: Vec<&str> = manifest
-            .datasets
-            .iter()
-            .filter(|(name, entry)| {
-                entry.source().is_some()
-                    && self.scope.includes(name)
-                    && !imports.contains(name.as_str())
-            })
-            .map(|(name, _)| name.as_str())
-            .collect();
-        if !others.is_empty()
-            && let Some(help) = error.help.take()
-        {
-            error = error.help(format!(
-                "{help}, or run `{}`, which places what this machine has",
-                super::project::command(&format!("sync {}", others.join(" ")))
-            ));
-        }
-        Err(fetch::mirrors::lacked(self.context, &imported)
-            .into_iter()
-            .fold(error, Error::detail))
+        Some(
+            fetch::mirrors::lacked(self.context, &imported)
+                .into_iter()
+                .fold(error, Error::detail),
+        )
     }
 
     /// the error for files an offline run lacks, with ways that need no network. offline asks no
@@ -1853,16 +1881,12 @@ pub(super) fn tell_stale(
     scope: &Scope,
 ) -> Vec<String> {
     let mut stale = Vec::new();
-    let waiting = crate::project::Project {
-        root: root.to_path_buf(),
-    }
-    .waiting();
     for (name, entry) in &manifest.datasets {
         let Some(recipe) = entry.recipe().filter(|_| scope.includes(name)) else {
             continue;
         };
         // its own warning names the list it waits for, which a build makes again too
-        if waiting.iter().any(|waiting| waiting.name == *name) {
+        if lock.waits(name).is_some() {
             stale.push(name.clone());
             continue;
         }
@@ -1877,6 +1901,10 @@ pub(super) fn tell_stale(
                 continue;
             }
         };
+        // each dataset it reads that waits for its list has a warning of its own
+        if crate::recipe::only_waiting(&changes) {
+            continue;
+        }
         if changes.first() == Some(&crate::recipe::Change::Unbuilt) {
             output.warn_with(
                 Warning::BuildUnbuilt,
@@ -1933,10 +1961,46 @@ pub(super) fn unbuilt_here(names: &[String]) -> Error {
             "them",
         ),
     };
-    Error::new(Kind::BuildNeeded, message).help(format!(
-        "run `{}` to make {them} here",
-        super::project::command(&format!("build {}", names.join(" ")))
-    ))
+    Error::new(Kind::BuildNeeded, message).help(result_route(names, them))
+}
+
+/// how the results data.lock pins of recipes `names` come back where neither the cache nor a
+/// mirror holds them: first from a mirror that does, then by a build, which runs the project's
+/// code and may make other bytes, as a step drawing unseeded random numbers does.
+fn result_route(names: &[String], them: &str) -> String {
+    let joined = names.join(" ");
+    let step = if names.len() == 1 {
+        "its step makes"
+    } else {
+        "each step makes"
+    };
+    format!(
+        "a mirror that holds {them} brings {them} back: `{}`, or keep that mirror in the mirrors setting; whoever built {them} fills one with `{}`. else `{}` makes {them} here, though a rebuild gives the pinned bytes only when {step} the same bytes every run",
+        super::project::command(&format!("sync {joined} --mirror <folder>")),
+        super::project::command(&format!("push {joined} --to <folder>")),
+        super::project::command(&format!("build {joined}"))
+    )
+}
+
+/// refuses `asks`, the datasets a relock would resolve again, when one is an import: it names no
+/// source to list it again, so the run stops before it asks anyone. `others` holds the old pins.
+fn refuse_imports(
+    manifest: &Manifest,
+    asks: &[(String, String)],
+    others: &Lock,
+) -> Result<(), Error> {
+    let Some((name, _)) = asks
+        .iter()
+        .find(|(name, _)| manifest.datasets[name].is_import())
+    else {
+        return Ok(());
+    };
+    let error = if others.get(name).is_some() {
+        local::changed(name)
+    } else {
+        local::unpinned(name)
+    };
+    Err(cite_place(error, &manifest.datasets[name], "ref"))
 }
 
 /// what [`Loop::relock_dry`] found relocking would do.
@@ -2002,6 +2066,7 @@ fn settled(
             datasets,
             derived: results,
             stated: Vec::new(),
+            waiting: Vec::new(),
         },
         kept,
     )
@@ -2393,6 +2458,20 @@ struct Partial {
 /// network failing, no network, a key needed or bytes other than the pins, never a person's no.
 fn lacks_files(error: &Error) -> bool {
     matches!(error.kind.exit_code(), 10 | 20 | 30 | 40)
+}
+
+/// `failed`, else the failure of `result` when it [`lacks_files`], so the run goes on getting
+/// what it can; any other failure stops the run at once. the one kept is boxed, as it waits
+/// across downloads in the run's future.
+fn first_left(
+    failed: Option<Box<Error>>,
+    result: Result<(), Error>,
+) -> Result<Option<Box<Error>>, Error> {
+    match result {
+        Ok(()) => Ok(failed),
+        Err(error) if lacks_files(&error) => Ok(failed.or_else(|| Some(Box::new(error)))),
+        Err(error) => Err(error),
+    }
 }
 
 /// what placing downloads: the `files` `available` says the cache lacks, described by
@@ -3162,6 +3241,7 @@ mod tests {
             datasets: vec![raw],
             derived: vec![result],
             stated: Vec::new(),
+            waiting: Vec::new(),
         };
         let relock = |manifest: &Manifest| {
             block_on(runner.relock(manifest, Some(old.clone()), &Upgrade::Nothing, Vec::new()))
