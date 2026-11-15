@@ -1326,6 +1326,38 @@ fn commands_of_other_datasets_go_on_while_a_list_is_missing() -> Result {
     Ok(())
 }
 
+/// a sync's closing line counts only the datasets it placed and names the recipe that waits for
+/// its file list, never calling every pinned file in place.
+#[test]
+fn a_sync_names_the_recipe_that_waits_in_its_closing_line() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, COPY)?;
+    let built = build(&sandbox, &["build"])?;
+    assert_eq!(built.status.code(), Some(0), "{}", text(&built.stderr)?);
+    // a clone of a commit without data.lock.d, so clean's list is not there
+    let clone = crate::project::clone(&sandbox, "clone")?;
+    let run = |args: &[&str]| -> Result<String> {
+        let output = building_in(&sandbox, &clone, args)?.output()?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        Ok(stderr)
+    };
+    let first = run(&["sync"])?;
+    assert!(
+        first.contains("Synced 1 dataset into data · clean waits for its file list\n"),
+        "{first}"
+    );
+    let again = run(&["sync"])?;
+    assert!(
+        again.contains(
+            "Ok all pinned files but clean's are in place by size and time, nothing to do\n"
+        ),
+        "{again}"
+    );
+    Ok(())
+}
+
 /// the first case is a fresh clone, where every pinned result is missing.
 #[test]
 fn a_dry_run_says_what_the_build_then_does() -> Result {
@@ -2506,6 +2538,22 @@ fn a_rebuild_with_other_files_keeps_the_pin_and_the_rebuild() -> Result {
         told.contains("       Kept clean · a rebuild that differs from data.lock; `fetchloom build --accept clean` pins it\n"),
         "{told}"
     );
+    // after -C, the row names the project, as the hints do
+    let typed = sandbox.work().to_string_lossy().into_owned();
+    let outside = building_in(&sandbox, &elsewhere, &["-C", &typed, "status"])?
+        .env("FETCHLOOM_CACHE", &elsewhere)
+        .output()?;
+    let rows = text(&outside.stdout)?;
+    let kept = rows
+        .lines()
+        .find(|row| row.contains("Kept clean"))
+        .ok_or_else(|| rows.clone())?;
+    assert!(
+        kept.starts_with(
+            "       Kept clean · a rebuild that differs from data.lock; `fetchloom -C "
+        ) && kept.ends_with(" build --accept clean` pins it"),
+        "{kept}"
+    );
     // another build here makes the same files again
     let hints = text(&status.stderr)?;
     assert!(!hints.contains("makes it on this machine"), "{hints}");
@@ -2664,6 +2712,65 @@ fn check_reproduces_a_deterministic_step() -> Result {
     assert_eq!(runs(&sandbox.work())?, 3, "each check runs the step");
     assert_eq!(pins(&sandbox.work())?, pinned);
     assert_eq!(files(&sandbox.work().join("data"))?, data);
+    Ok(())
+}
+
+/// a dry run after an input of a built recipe was renamed in data.toml says it was renamed, as
+/// the build carries its pin over, not that it and the command changed.
+#[test]
+fn a_dry_run_names_an_input_renamed_since_the_build() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, COPY)?;
+    assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
+    let manifest = sandbox.work().join("data.toml");
+    let text_now = fs::read_to_string(&manifest)?;
+    fs::write(
+        &manifest,
+        text_now
+            .replace("[datasets.iris]", "[datasets.flowers]")
+            .replace("[\"iris\"]", "[\"flowers\"]")
+            .replace("{iris}", "{flowers}"),
+    )?;
+    let stderr = text(&sandbox.run(&["build", "--dry-run"])?.stderr)?;
+    assert!(
+        stderr.contains(" run clean · iris was renamed to flowers\n"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// a check that makes the pinned files again keeps the rebuild an earlier check kept, whose pin
+/// did not change, so `--accept` still pins it.
+#[test]
+fn a_matching_check_keeps_the_rebuild_kept_before() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, &recipe(&["seeded", "draws.bin"]))?;
+    // the step reads SEED from the run's own variables, which are no part of its key
+    let seeded = |seed: &str, args: &[&str]| -> Result<std::process::Output> {
+        let mut command = building_in(&sandbox, &sandbox.work(), args)?;
+        command.env("SEED", seed);
+        Ok(command.output()?)
+    };
+    assert_eq!(seeded("1", &["build"])?.status.code(), Some(0));
+    assert_eq!(seeded("2", &["build", "--check"])?.status.code(), Some(60));
+    let matched = seeded("1", &["build", "--check"])?;
+    let told = text(&matched.stderr)?;
+    assert_eq!(matched.status.code(), Some(0), "{told}");
+    assert!(
+        told.contains("    Checked clean · 1 of 1 file matches data.lock\n"),
+        "{told}"
+    );
+    let status = json(&sandbox.run(&["--json", "status"])?)?;
+    assert_eq!(kept_names(&status), ["clean"]);
+    let accepted = build(&sandbox, &["build", "--accept", "clean"])?;
+    assert_eq!(
+        accepted.status.code(),
+        Some(0),
+        "{}",
+        text(&accepted.stderr)?
+    );
     Ok(())
 }
 

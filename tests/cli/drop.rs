@@ -8,7 +8,7 @@ use serde_json::json;
 use crate::build::{build, with};
 use crate::mirrors::{IRIS, mirror_of, web_mirror_of};
 use crate::recipes::{WRITE, object};
-use crate::support::{Result, Routes, Sandbox, Server, edit, file, json, ok, reply, text};
+use crate::support::{Result, Routes, Sandbox, Server, edit, file, json, ok, reply, text, zip_of};
 
 /// a project in the sandbox's work folder whose dataset iris is iris.csv from the source it
 /// returns, synced, so the data folder and the cache hold it.
@@ -321,6 +321,136 @@ fn a_dataset_with_nothing_here_has_nothing_to_drop() -> Result {
         told.contains("Skipped clean · not built yet, so there is nothing to drop\n"),
         "{told}"
     );
+    Ok(())
+}
+
+/// in a copy of the project, whose state is not used, drop takes the files that hold the pinned
+/// bytes as placed, as status counts them in place, and frees them, so status then agrees; one with
+/// other bytes stays, and drop says why.
+#[test]
+fn a_drop_in_a_copied_project_frees_the_files_in_place() -> Result {
+    let sandbox = Sandbox::new()?;
+    let _source = iris(&sandbox)?;
+    let (two, three) = (sandbox.folder("two")?, sandbox.folder("three")?);
+    for copy in [&two, &three] {
+        crate::copied::copy_tree(&sandbox.work(), copy)?;
+    }
+    let output = sandbox
+        .command_in(&two, &["--json", "--yes", "drop", "iris"])
+        .output()?;
+    ok(&output)?;
+    let result = &json(&output)?["result"];
+    assert_eq!(result["files"], 1, "{result}");
+    assert!(!two.join("data/iris/iris.csv").exists());
+    let status = sandbox.command_in(&two, &["status"]).output()?;
+    ok(&status)?;
+    assert_eq!(text(&status.stdout)?, "");
+    assert!(
+        text(&status.stderr)?.contains("Dropped iris · freed on this machine"),
+        "{}",
+        text(&status.stderr)?
+    );
+    let other = three.join("data/iris/iris.csv");
+    edit(&other, b"my notes\n")?;
+    let output = sandbox
+        .command_in(&three, &["--yes", "drop", "iris"])
+        .output()?;
+    ok(&output)?;
+    let told = text(&output.stderr)?;
+    assert!(
+        told.contains("warning: data/iris/iris.csv holds other bytes than data.lock pins and fetchloom did not place it, so drop keeps it\n"),
+        "{told}"
+    );
+    assert_eq!(fs::read(&other)?, b"my notes\n");
+    // on a machine whose cache never held them, the data folder's files are still this machine's
+    let (four, cache) = (sandbox.folder("four")?, sandbox.folder("four cache")?);
+    crate::copied::copy_tree(&sandbox.work(), &four)?;
+    let output = sandbox
+        .command_in(&four, &["--json", "--yes", "drop", "iris"])
+        .env("FETCHLOOM_CACHE", &cache)
+        .output()?;
+    ok(&output)?;
+    assert_eq!(json(&output)?["result"]["files"], 1);
+    assert!(!four.join("data/iris/iris.csv").exists());
+    Ok(())
+}
+
+/// a drop that could not finish, cut short as a kill or a file that will not go cuts it, leaves its
+/// dataset dropped with files in the data folder: status says so in the dataset's line, with the
+/// drop that finishes it, and the sync that removes them says why, never that it has place = false.
+#[test]
+fn a_drop_cut_short_is_told_as_one() -> Result {
+    let sandbox = Sandbox::new()?;
+    let _source = iris(&sandbox)?;
+    let folder = sandbox.work().join("data").join("iris");
+    #[cfg(windows)]
+    let holder = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(folder.join("iris.csv"))?
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            return crate::support::skipped("unprivileged", "root ignores file permissions");
+        }
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555))?;
+    }
+    let output = sandbox.run(&["--yes", "drop", "iris"])?;
+    #[cfg(windows)]
+    drop(holder);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
+    }
+    assert_ne!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    let status = sandbox.run(&["status"])?;
+    ok(&status)?;
+    assert_eq!(
+        text(&status.stdout)?,
+        "    Dropped iris · a drop cut short left its file in data/iris; `fetchloom drop iris` finishes it\n"
+    );
+    let synced = sandbox.run(&["sync"])?;
+    ok(&synced)?;
+    let told = text(&synced.stderr)?;
+    assert!(
+        told.contains("Retired data/iris · 1 file a drop cut short left\n"),
+        "{told}"
+    );
+    assert!(!told.contains("place = false"), "{told}");
+    assert!(
+        told.contains("`fetchloom drop iris` frees what the cache still holds of it"),
+        "{told}"
+    );
+    Ok(())
+}
+
+/// an archive's dataset drops through the folder mirror a push filled: push keeps what the archive
+/// unpacks to, its list of files and each file, which a sync then brings back without the archive.
+#[test]
+fn an_archive_drops_through_the_folder_mirror_a_push_filled() -> Result {
+    let sandbox = Sandbox::new()?;
+    let zip = zip_of(&[("rows/a.csv", b"a\n"), ("rows/b.csv", b"b\n")])?;
+    let source = Routes::start(vec![("/files/rows.zip".to_owned(), file(&zip, "\"z\""))])?;
+    sandbox.allow(&source.url);
+    ok(&sandbox.run(&["add", &format!("{}/files/rows.zip", source.url)])?)?;
+    let root = sandbox.folder("mirror")?;
+    ok(&sandbox
+        .command(&["--yes", "push", "rows", "--to"])
+        .arg(&root)
+        .output()?)?;
+    let mirrored = |args: &[&str]| sandbox.command(args).arg("--mirror").arg(&root).output();
+    let output = mirrored(&["--json", "drop", "rows"])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+    assert_eq!(json(&output)?["result"]["dropped"], json!(["rows"]));
+    let placed = sandbox.work().join("data/rows/a.csv");
+    assert!(!placed.exists());
+    ok(&mirrored(&["--offline", "sync", "rows"])?)?;
+    assert_eq!(fs::read(&placed)?, b"a\n");
     Ok(())
 }
 

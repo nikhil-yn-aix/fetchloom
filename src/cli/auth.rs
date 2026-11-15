@@ -117,6 +117,7 @@ async fn status(context: &Arc<Context>) -> Result<Report, Error> {
     if let Some(error) = store::unreadable(&crate::machine::env) {
         unusable(output, &error);
     }
+    tell_kept_out(output, &crate::machine::env);
     if context.mirrors.mirrors.only {
         output.hint(
             "mirrors_only lets fetchloom ask its mirrors alone, so no key is checked with its site",
@@ -462,7 +463,10 @@ async fn sign_in(
         saved_to.as_deref(),
         unanswered.as_deref(),
     );
-    if saved_to.is_some()
+    let outranked = saved_to.as_deref().and_then(|to| outranked(account, to));
+    if let Some((message, help)) = &outranked {
+        output.warn_with(Warning::AuthOverridden, message, help);
+    } else if saved_to.is_some()
         && let Some(told) = account.told_shared()
     {
         output.hint(&told);
@@ -472,6 +476,43 @@ async fn sign_in(
         user,
         saved_to,
     })
+}
+
+/// what runs use instead of the key a sign-in just saved to `saved_to`, and how to make the saved
+/// one count: a variable set here, or a file the source's own tools read first.
+fn outranked(account: &Account, saved_to: &str) -> Option<(String, String)> {
+    let var = &crate::machine::env;
+    match account.find(var)?.origin {
+        Origin::Variable(name) => Some((
+            format!(
+                "{name} is set here and wins over the key you saved, so runs where it is set use the key in {name}"
+            ),
+            format!("unset {name} where the key you saved should be used"),
+        )),
+        Origin::File(path) if path.display().to_string() != saved_to => {
+            let shown = units::path(&path);
+            // kagglesdk reads the file KAGGLE_API_TOKEN names before its own
+            let named = var("KAGGLE_API_TOKEN")
+                .is_some_and(|named| std::path::Path::new(&named) == path.as_path());
+            let help = if named {
+                format!(
+                    "unset KAGGLE_API_TOKEN, which names {shown}, so runs use the key you saved"
+                )
+            } else {
+                format!("remove {shown} so runs use the key you saved")
+            };
+            Some((
+                format!(
+                    "{shown} holds a {} key, which runs use before the one you saved",
+                    title(account)
+                ),
+                help,
+            ))
+        }
+        // only fetchloom's index sends runs to the credential store, and it names the key just
+        // saved
+        Origin::File(_) | Origin::Keyring => None,
+    }
 }
 
 /// the line that ends a sign-in: who signed in and where the key went, or, when the source was
@@ -752,7 +793,8 @@ fn save(
             let Account::Login(host) = account else {
                 return Ok(None);
             };
-            auth::netrc::save(&path, host, login.unwrap_or_default(), secret).map_err(failed)?;
+            auth::netrc::save(var, &path, host, login.unwrap_or_default(), secret)
+                .map_err(failed)?;
             warn_if_shared(output, &path, PROFILE_OR_PERMISSIONS);
             Ok(Some(path.display().to_string()))
         }
@@ -789,7 +831,11 @@ fn save(
                     return Ok(None);
                 }
             }
+            let left = store::kept_out(var).contains(&id);
             store::save(var, &id, secret, store::Place::File).map_err(failed)?;
+            if left {
+                tell_left_in_store(output, &format!("the {} key", title(account)));
+            }
             if told {
                 output.warn(
                     Warning::AuthNoKeyring,
@@ -955,6 +1001,55 @@ pub(super) fn no_store(var: crate::machine::Var<'_>) -> &'static str {
     }
 }
 
+/// the hint for keys the index lists in the credential store while `FETCHLOOM_KEYRING` keeps
+/// fetchloom out of it, which read as none.
+pub(super) fn tell_kept_out(output: &crate::output::Output, var: crate::machine::Var<'_>) {
+    let names: Vec<String> = store::kept_out(var)
+        .iter()
+        .map(|id| {
+            id.strip_prefix("site:")
+                .or_else(|| id.strip_prefix("dataverse:"))
+                .unwrap_or(id)
+                .to_owned()
+        })
+        .collect();
+    let (keys, them) = match names.len() {
+        0 => return,
+        1 => ("the key", "it"),
+        _ => ("the keys", "them"),
+    };
+    output.hint(&format!(
+        "FETCHLOOM_KEYRING is off, so fetchloom leaves out {keys} for {} in {}; unset FETCHLOOM_KEYRING to use {them}",
+        units::listed(&names, "and"),
+        auth::keyring_name()
+    ));
+}
+
+/// the refusal to remove `what`, a key kept in the credential store while `FETCHLOOM_KEYRING`
+/// keeps fetchloom out of it, which `typed`, the account as typed, signs out of.
+pub(super) fn left_in_store(what: &str, typed: &str) -> Error {
+    Error::new(
+        Kind::Usage,
+        format!(
+            "{what} is in {}, which fetchloom leaves alone while FETCHLOOM_KEYRING is off",
+            auth::keyring_name()
+        ),
+    )
+    .help(format!(
+        "unset FETCHLOOM_KEYRING, then run `fetchloom auth logout {}` again",
+        crate::suggested::shell_word(typed)
+    ))
+}
+
+/// the hint once a key is saved in fetchloom's own file in place of one in the credential store,
+/// which `FETCHLOOM_KEYRING` keeps fetchloom from removing.
+pub(super) fn tell_left_in_store(output: &crate::output::Output, what: &str) {
+    output.hint(&format!(
+        "{what} saved before stays in {}, since FETCHLOOM_KEYRING is off",
+        auth::keyring_name()
+    ));
+}
+
 /// the question before removing a key from `path`, a file `tools` read too.
 fn remove_question(tools: &str, path: &std::path::Path) -> String {
     format!(
@@ -1027,6 +1122,10 @@ fn sign_out(context: &Context, logout: &Logout) -> Result<Report, Error> {
             )
             .help(format!("unset {name} in your environment to sign out")));
         }
+        Origin::Keyring if !store::keyring_allowed(var) => {
+            let what = format!("the {} key", title(&account));
+            return Err(left_in_store(&what, &logout.account));
+        }
         Origin::Keyring => {
             asking_store(output, || store::forget(var, &account.id())).map_err(failed)?;
             auth::keyring_name().to_owned()
@@ -1060,7 +1159,7 @@ fn sign_out(context: &Context, logout: &Logout) -> Result<Report, Error> {
             }
             match &account {
                 Account::Login(host) => {
-                    auth::netrc::remove(path, host).map_err(failed)?;
+                    auth::netrc::remove(var, path, host).map_err(failed)?;
                 }
                 _ if store::saved(var).contains_key(&account.id()) => {
                     asking_store(output, || store::forget(var, &account.id())).map_err(failed)?;
@@ -1164,12 +1263,9 @@ pub(super) async fn offer(
         ));
     }
     if let Account::Dataverse(host) = account
-        && named_here(account)
+        && let Some(named) = named_here(context, account).await
     {
-        output.say(&format!(
-            "{:>11} that you trust {host}: this project's data.toml named it",
-            "Check"
-        ));
+        output.say(&format!("{:>11} that you trust {host}: {named}", "Check"));
     }
     if need.site {
         let signed = site::offered(context, account)
@@ -1197,14 +1293,37 @@ pub(super) async fn offer(
     Ok(true)
 }
 
-/// whether the data.toml of the project here names a dataset on the dataverse `account` signs in
-/// to, so the host a refusal offers a sign-in for came from a file, not from the person.
-fn named_here(account: &Account) -> bool {
-    std::env::current_dir()
+/// how the data.toml of the project here led to the dataverse `account` signs in to, so the host
+/// a refusal offers a sign-in for came from a file, not from the person: it names a dataset
+/// there, or a DOI that doi.org says leads there. none when it names neither.
+async fn named_here(context: &Context, account: &Account) -> Option<String> {
+    use crate::source::Reference;
+    let (_, manifest) = std::env::current_dir()
         .ok()
-        .and_then(|here| crate::project::Project::find(&here))
-        .and_then(|project| project.manifest().ok())
-        .is_some_and(|(_, manifest)| names(&manifest, account))
+        .and_then(|here| crate::project::Project::find(&here))?
+        .manifest()
+        .ok()?;
+    if names(&manifest, account) {
+        return Some("this project's data.toml named it".to_owned());
+    }
+    let net = context.net();
+    for entry in manifest.datasets.values() {
+        let crate::project::manifest::Origin::Source(source) = &entry.origin else {
+            continue;
+        };
+        let Ok(parsed) = Reference::parse(&source.reference) else {
+            continue;
+        };
+        if let Reference::Doi(doi) = &parsed.reference
+            && let Ok(Reference::Dataverse(dataset)) = doi.locate(&net).await
+            && dataset.account() == *account
+        {
+            return Some(format!(
+                "this project's data.toml named {doi}, which leads there"
+            ));
+        }
+    }
+    None
 }
 
 /// whether `manifest` names a dataset on the dataverse `account` signs in to.

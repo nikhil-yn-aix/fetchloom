@@ -17,11 +17,11 @@ use crate::error::Error;
 use crate::mirror::{Location, Mirrors};
 use crate::output::{Output, Warning};
 use crate::plan;
-use crate::project::Project;
 use crate::project::lock::archives::{self, Pinned};
 use crate::project::lock::{Lock, Locked, LockedFile, Waiting};
 use crate::project::manifest::{Manifest, Members};
 use crate::project::state::Candidate;
+use crate::project::{Project, native};
 use crate::recipe;
 use crate::stop::Stop;
 use crate::threads::Threads;
@@ -659,7 +659,14 @@ fn check(
         .collect();
     survey.retarget(&project.root, &planned.targets);
     compare(&mut status, project, &manifest, &survey, &planned)?;
-    let unplaced: HashSet<&str> = status.unplaced.iter().map(String::as_str).collect();
+    // a dataset dropped here whose files a drop cut short left is told in one line, as one with
+    // place = false is
+    let unplaced: HashSet<&str> = status
+        .unplaced
+        .iter()
+        .chain(&status.dropped)
+        .map(String::as_str)
+        .collect();
     for path in &status.unneeded {
         if let Some(placed) = survey.state.files.get(path)
             && unplaced.contains(placed.dataset.as_str())
@@ -742,7 +749,12 @@ fn gone(
     survey: &Survey,
     planned: &plan::Plan<'_>,
 ) -> HashMap<String, String> {
-    let holding = place::holding(survey.disk.keys());
+    let holding = place::holding(
+        survey
+            .disk
+            .keys()
+            .filter(|path| !survey.made_by_system(path)),
+    );
     let missing: HashSet<&str> = missing.iter().map(String::as_str).collect();
     planned
         .targets
@@ -947,7 +959,7 @@ fn compare(
     let mut listed = HashSet::new();
     for target in targets {
         let seen = survey.disk.get(&target.path);
-        let file = project.root.join(&target.path);
+        let file = native(&project.root, &target.path);
         let list = match (seen, survey.state.files.get(&target.path)) {
             (None, _) => match survey.blocker(&target.path) {
                 // what sync removes before it places anything stands in no file's way
@@ -1105,13 +1117,14 @@ fn kept_copies(extra: &[String], wanted: &HashSet<&str>) -> HashMap<String, Stri
 }
 
 /// the files in the data folder that no dataset places, sorted, but for the staging leftovers of an
-/// interrupted placement, which the next sync deletes.
+/// interrupted placement, which the next sync deletes, and the files an operating system made.
 fn extra(survey: &Survey, wanted: &HashSet<&str>) -> Vec<String> {
     let leftovers: HashSet<&String> = survey.leftovers().collect();
     let mut extra: Vec<String> = survey
         .disk
         .keys()
         .filter(|path| !wanted.contains(path.as_str()) && !leftovers.contains(path))
+        .filter(|path| !survey.made_by_system(path))
         .cloned()
         .collect();
     extra.sort();
@@ -1140,19 +1153,24 @@ fn in_the_way(blocker: &Blocker) -> &'static str {
 
 impl Status {
     /// each kind of file difference with its verb and what follows each path, if anything.
-    fn lists(&self) -> [(&'static str, &Vec<String>, Option<&'static str>); 6] {
+    fn lists(&self) -> [(&'static str, &Vec<String>, Option<String>); 6] {
         [
             ("Missing", &self.missing, None),
             ("Edited", &self.edited, None),
-            ("Untracked", &self.untracked, None),
+            (
+                "Untracked",
+                &self.untracked,
+                Some("holds other bytes than data.lock pins".to_owned()),
+            ),
             ("Outdated", &self.outdated, None),
             ("Extra", &self.extra, None),
             (
                 "Extra",
                 &self.unneeded,
-                Some(
-                    "fetchloom placed it and no dataset needs it now, so `fetchloom sync` removes it",
-                ),
+                Some(format!(
+                    "fetchloom placed it and no dataset needs it now, so `{}` removes it",
+                    super::project::command("sync")
+                )),
             ),
         ]
     }
@@ -1200,6 +1218,20 @@ impl Status {
 /// a faint line on stderr for each dataset dropped on this machine.
 fn tell_dropped(output: &Output, status: &Status) {
     for name in &status.dropped {
+        if let Some((folder, paths)) = status.retiring.get(name) {
+            let left = match paths.len() {
+                1 => "its file".to_owned(),
+                count => format!("{} of its files", units::grouped(count as u64)),
+            };
+            output.report(
+                "Dropped",
+                &format!(
+                    "{name} · a drop cut short left {left} in {folder}; `{}` finishes it",
+                    super::project::command(&format!("drop {name}"))
+                ),
+            );
+            continue;
+        }
         let back = match status.dropped_owned.get(name) {
             None => format!(
                 "`{}` brings it back",
@@ -1262,7 +1294,8 @@ fn tell_unplaced(output: &Output, status: &Status) {
         output.report(
             "Not placed",
             &format!(
-                "{name} · place = false in data.toml, so `fetchloom sync` removes {files} from {folder}"
+                "{name} · place = false in data.toml, so `{}` removes {files} from {folder}",
+                super::project::command("sync")
             ),
         );
         for path in paths {
@@ -1320,7 +1353,8 @@ fn tell_unlocked(output: &Output, status: &Status) {
             (None, Some(old)) => (
                 "Unlocked",
                 format!(
-                    "data.lock pins it as {old}, which data.toml does not have, and `fetchloom sync` keeps that pin under this name without asking the source"
+                    "data.lock pins it as {old}, which data.toml does not have, and `{}` keeps that pin under this name without asking the source",
+                    super::project::command("sync")
                 ),
             ),
             (None, None) => ("Unlocked", unpinned.to_owned()),
@@ -1340,7 +1374,10 @@ fn list(output: &Output, status: &Status) {
     for name in &status.removed {
         output.report(
             "Removed",
-            &format!("{name} · not in data.toml, so `fetchloom sync` takes it out of data.lock"),
+            &format!(
+                "{name} · not in data.toml, so `{}` takes it out of data.lock",
+                super::project::command("sync")
+            ),
         );
     }
     tell_not_downloaded(output, status);
@@ -1367,7 +1404,7 @@ fn list(output: &Output, status: &Status) {
                     rows[at].0 =
                         format!("{folder} · {}", units::count(rows[at].1, "file", "files"));
                 }
-            } else if let Some(said) = said {
+            } else if let Some(said) = &said {
                 rows.push((format!("{path} · {said}"), 1));
             } else if let Some(file) = status.set_aside.get(path) {
                 rows.push((set_aside_row(path, file), 1));
@@ -1468,12 +1505,18 @@ fn tell_kept(output: &Output, kept: &Kept, shown: Option<usize>) {
     if kept.stale {
         output.report(
             "Kept",
-            &format!("{name} · a rebuild from another recipe or pin than data.lock has now, so `fetchloom build --accept` refuses it"),
+            &format!(
+                "{name} · a rebuild from another recipe or pin than data.lock has now, so `{}` refuses it",
+                super::project::command("build --accept")
+            ),
         );
     } else {
         output.report(
             "Kept",
-            &format!("{name} · a rebuild that differs from data.lock; `fetchloom build --accept {name}` pins it"),
+            &format!(
+                "{name} · a rebuild that differs from data.lock; `{}` pins it",
+                super::project::command(&format!("build --accept {name}"))
+            ),
         );
     }
     let most = shown.unwrap_or(usize::MAX);

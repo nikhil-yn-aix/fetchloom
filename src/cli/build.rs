@@ -230,6 +230,8 @@ struct Building<'a> {
     recipes: Vec<String>,
     /// the least free space a step may leave on the disk holding the cache.
     floor: u64,
+    /// the folder TMPDIR names, where a step runs when others may write the cache's tmp/.
+    scratch: PathBuf,
     report: Built,
 }
 
@@ -321,6 +323,7 @@ impl<'a> Building<'a> {
             before,
             recipes,
             floor,
+            scratch: std::env::temp_dir(),
             report: Built {
                 project: project.root.clone(),
                 selected,
@@ -379,7 +382,8 @@ impl<'a> Building<'a> {
     }
 
     /// runs the step of `name` again from the inputs data.lock pins: a rebuild that matches enters
-    /// the cache as the pinned result, and one that differs is kept for `--accept`.
+    /// the cache as the pinned result, leaving one kept before for `--accept`, whose pin is the
+    /// same, and one that differs is kept for `--accept` in its place.
     async fn check_step(&self, name: &str) -> Result<Done, Error> {
         let output = &self.context.output;
         let step = Step::read(&self.work.project.root, &self.manifest, &self.lock, name)?
@@ -419,13 +423,12 @@ impl<'a> Building<'a> {
         if made.tree == tree {
             output.step(
                 "Checked",
-                &format!("{name} · {} data.lock", matched(&compared)),
+                &format!("{name} · {}", matched(&compared, " data.lock")),
             );
-            forget(self.work.project, &[name.to_owned()])?;
         } else {
             output.mark(
                 "Differs",
-                &format!("{name} · {} data.lock", matched(&compared)),
+                &format!("{name} · {}", matched(&compared, " data.lock")),
             );
             self.keep(
                 name,
@@ -648,7 +651,7 @@ impl<'a> Building<'a> {
             let compared = compare(&pinned.files, &made.members);
             output.mark(
                 "Differs",
-                &format!("{name} · {} data.lock", matched(&compared)),
+                &format!("{name} · {}", matched(&compared, " data.lock")),
             );
             self.keep(
                 name,
@@ -805,12 +808,15 @@ impl<'a> Building<'a> {
         let name = &step.name;
         let cache = &self.work.cache;
         let threads = self.context.threads;
-        let staging = Staging::new(cache).map_err(|err| {
+        let staging = Staging::new(cache, &self.scratch).map_err(|err| {
+            let scratch = crate::build::unsafe_scratch(&err);
             let err = cache.explained(&cache.root().join("tmp"), err);
-            Error::io(
-                format_args!("could not make a folder for {name} in the cache"),
-                &err,
-            )
+            let error = Error::io(format_args!("could not make a folder for {name} to run in"), &err);
+            if scratch {
+                error.help("set TMPDIR to a folder of your own, or leave it unset to use /tmp, since others may write the cache's tmp folder")
+            } else {
+                error
+            }
         })?;
         tracing::debug!(folder = %staging.folder().display(), "{name} runs");
         for read in &step.inputs {
@@ -878,12 +884,20 @@ impl<'a> Building<'a> {
         let output = &self.context.output;
         let forward = |line: &str| output.item(line);
         let forward: Option<&dyn Fn(&str)> = output.shows_items().then_some(&forward);
-        let cache = self.work.cache.root();
-        let free = || crate::space::free(cache);
-        let floor = step::Floor {
-            bytes: self.floor,
-            free: &free,
+        // the step writes on the disk holding its folder, which is TMPDIR's when the cache is shared
+        let (watched, holding, bytes) = match staging.scratch() {
+            Some(scratch) => (
+                scratch,
+                "TMPDIR",
+                crate::space::floor(
+                    self.context.settings.build_floor.value,
+                    crate::space::total(scratch),
+                ),
+            ),
+            None => (self.work.cache.root(), "the cache", self.floor),
         };
+        let free = || crate::space::free(watched);
+        let floor = step::Floor { bytes, free: &free };
         let ran = step::run(
             &command,
             &project.root,
@@ -900,15 +914,15 @@ impl<'a> Building<'a> {
             Ended::Low { free } => Err(Error::new(
                 Kind::LocalIo,
                 format!(
-                    "stopped {name}: the disk holding the cache has less than {} free; the step had written {}",
-                    units::size(self.floor),
+                    "stopped {name}: the disk holding {holding} has less than {} free; the step had written {}",
+                    units::size(bytes),
                     units::size(staging.written())
                 ),
             )
             .detail(format!(
                 "{} is free on the disk holding {}",
                 units::size(free),
-                cache.display()
+                watched.display()
             ))
             .help(format!(
                 "free space on that disk, or {}; data.lock and {folder} are as they were",
@@ -1416,10 +1430,17 @@ fn taken(name: &str, fault: Fault) -> Error {
     Error::new(Kind::BuildFailed, message).help(help)
 }
 
-/// how many of the files data.lock pins a rerun made as they are: `9,998 of 10,000 files match`.
-fn matched(compared: &Compared) -> String {
+/// how many of the files data.lock pins a rerun made as they are, with `against` after the count,
+/// then how many it made that data.lock does not pin: `9,998 of 10,000 files match data.lock`,
+/// `1 of 1 file matches, and 1 file is new`.
+fn matched(compared: &Compared, against: &str) -> String {
+    let new = match compared.extra.len() {
+        0 => String::new(),
+        1 => ", and 1 file is new".to_owned(),
+        many => format!(", and {} files are new", units::grouped(many as u64)),
+    };
     format!(
-        "{} of {} {}",
+        "{} of {} {}{against}{new}",
         units::grouped(compared.matching as u64),
         units::count(compared.pinned() as u64, "file", "files"),
         if compared.matching == 1 {
@@ -1449,14 +1470,18 @@ fn differs(manifest: &Manifest, steps: &[Done]) -> Error {
         [(step, compared)] => format!(
             "{} differs from data.lock: {}",
             step.name,
-            matched(compared)
+            matched(compared, "")
         ),
         _ => format!("{} differ from data.lock", units::listed(&names, "and")),
     };
     let mut error = Error::new(Kind::BuildDiffers, message);
     for (step, compared) in &differing {
         if differing.len() > 1 {
-            error = error.detail(format!("{}: {} data.lock", step.name, matched(compared)));
+            error = error.detail(format!(
+                "{}: {}",
+                step.name,
+                matched(compared, " data.lock")
+            ));
         }
         let lines: Vec<String> = [
             ("changed", &compared.changed),
@@ -1533,7 +1558,7 @@ mod tests {
             (2, 1, "2 of 3 files match"),
             (9_998, 2, "9,998 of 10,000 files match"),
         ] {
-            assert_eq!(matched(&compared(matching, changed)), said);
+            assert_eq!(matched(&compared(matching, changed), ""), said);
         }
     }
 
@@ -1691,7 +1716,7 @@ mod tests {
         let rows = [
             (
                 vec![step("emb", Did::Ran, Some(emb), true)],
-                "emb differs from data.lock: 2 of 4 files match",
+                "emb differs from data.lock: 2 of 4 files match, and 1 file is new",
                 vec![
                     "changed vectors.bin".to_owned(),
                     "missing index.json".to_owned(),

@@ -139,7 +139,7 @@ a cache file is read-only and others may share it, so copy one before you change
          Ok pinned emb's kept rebuild in data.lock
 ```
 
-without names, `--accept` pins every kept rebuild. it refuses with exit 2, and changes nothing, when a recipe has no kept rebuild, when the recipe or `data.lock` changed since the rebuild was kept, as after a checkout of another commit, or when the cache no longer holds its files. a recipe made from an accepted one needs building again, which a hint names. a later build that pins other files for the recipe drops its kept rebuild, and so does dropping the recipe from `data.toml`; `cache gc` then frees its files. `--accept` cannot be combined with `--dry-run` or `--locked`.
+without names, `--accept` pins every kept rebuild. it refuses with exit 2, and changes nothing, when a recipe has no kept rebuild, when the recipe or `data.lock` changed since the rebuild was kept, as after a checkout of another commit, or when the cache no longer holds its files. a recipe made from an accepted one needs building again, which a hint names. a later build that pins other files for the recipe drops its kept rebuild, and so does dropping the recipe from `data.toml`; `cache gc` then frees its files. a `build --check` that makes the pinned files again leaves it kept, since the pin it differs from is the same. `--accept` cannot be combined with `--dry-run` or `--locked`.
 
 ## dry run
 
@@ -160,7 +160,7 @@ the second line of a step is its command, with each folder in place and a word w
 
 | action | when, as the line says | the build then |
 |---|---|---|
-| `Would run` | its step runs: something it is made from changed, a dataset it reads, its `run`, a file of its `code` or its `env`, as `Would run clean · clean.py changed`, and no earlier build left that result; or the result data.lock pins is neither in the cache nor on a mirror, as in a fresh clone, where every step says `its pinned result is not on this machine or a mirror` | `ran` |
+| `Would run` | its step runs: something it is made from changed, a dataset it reads, its `run`, a file of its `code` or its `env`, as `Would run clean · clean.py changed`, or the name of a dataset it reads, as `Would run clean · iris was renamed to flowers`, and no earlier build left that result; or the result data.lock pins is neither in the cache nor on a mirror, as in a fresh clone, where every step says `its pinned result is not on this machine or a mirror` | `ran` |
 | `Would fetch` | data.lock pins its result as building it now would make, and the data folder or a folder mirror holds the files the cache lacks, which the build copies in, as `Would fetch clean · 1 file, 46 B as data.lock pins it, from ../mirror`, or `from data` | `fetched` |
 | `Would reuse` | an earlier build of the same key, here or in another project that shares the cache, left a result the cache holds whole | `reused` |
 | `May run` | what the build does with it waits on what the build learns first: the result of a step before it that runs, as `May run tidy · runs again if clean's result changes`, a dataset whose entry in `data.toml` changed, which the build pins again first, or whether a web mirror holds its pinned result | any of the others |

@@ -27,6 +27,7 @@ use crate::place::Method;
 use crate::project::lock::archives::{self, Pinned as Packed};
 use crate::project::lock::{Lock, LockedFile};
 use crate::project::manifest::Manifest;
+use crate::project::native;
 use crate::project::state::State;
 use crate::units;
 
@@ -133,10 +134,15 @@ pub(super) async fn run(context: &Context, args: args::Drop) -> Result<Report, E
     let marked = project.dropped();
     let (state, _) = project.state();
     let cache = peek_cache().ok();
+    let planned = cache
+        .as_ref()
+        .and_then(|cache| crate::plan::from_cache(&manifest, &lock, cache).ok());
     let (mut asked, mut already, mut absent) = (Vec::new(), Vec::new(), Vec::new());
     for name in given {
         // a dataset dropped before whose bytes came back, as a build or push brings them, goes again
-        if here(&project.root, &state, cache.as_ref(), &lock, &name) {
+        if here(&project.root, &state, cache.as_ref(), &lock, &name)
+            || in_folder(&project.root, planned.as_ref(), &name)
+        {
             asked.push(name);
         } else if marked.contains(&name) {
             context.output.faint_step(
@@ -215,7 +221,7 @@ fn here(root: &Path, state: &State, cache: Option<&Cache>, lock: &Lock, name: &s
     let placed = state
         .files
         .iter()
-        .any(|(path, placed)| placed.dataset == name && root.join(path).exists());
+        .any(|(path, placed)| placed.dataset == name && native(root, path).exists());
     placed
         || cache.is_some_and(|cache| {
             let named = BTreeSet::from([name.to_owned()]);
@@ -224,6 +230,28 @@ fn here(root: &Path, state: &State, cache: Option<&Cache>, lock: &Lock, name: &s
                 .keys()
                 .any(|digest| cache.find(digest, None).is_some())
         })
+}
+
+/// whether the data folder under `root` holds the pinned bytes of a file of `name` at its place in
+/// `planned`, as a copy of the project does while its state records none of them.
+fn in_folder(root: &Path, planned: Option<&crate::plan::Plan<'_>>, name: &str) -> bool {
+    planned.is_some_and(|planned| {
+        planned
+            .targets
+            .iter()
+            .filter(|target| target.dataset == name)
+            .any(|target| {
+                let file = native(root, &target.path);
+                std::fs::symlink_metadata(&file).is_ok_and(|found| {
+                    found.is_file()
+                        && place::holds_target(
+                            target,
+                            &crate::project::state::Look::of(&found),
+                            &file,
+                        )
+                })
+            })
+    })
 }
 
 /// why nothing of `name` is on this machine, as drop tells it.
@@ -436,16 +464,7 @@ async fn on_folders(
         let held = tokio::task::block_in_place(|| {
             folder::check_all(root, &wanted, context.threads, &|_| {}, &context.stop)
         })
-        .map_err(|err| {
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                crate::stop::Stop::stopped()
-            } else {
-                Error::io(
-                    format_args!("could not read the mirror {}", root.display()),
-                    &err,
-                )
-            }
-        })?;
+        .map_err(|err| unread(root, &err))?;
         for (at, held) in asked.into_iter().zip(held) {
             let digest = locked[at].1.sha256;
             // the cache's own file, reached through a link, is no second copy
@@ -458,10 +477,77 @@ async fn on_folders(
                 context
                     .mirrors
                     .hashed(index, digest, seen, pinned[at].label());
+                continue;
+            }
+            // a push keeps an archive as what it unpacks to, which a sync places from
+            let Some(tree) = locked[at].1.unpacks_to else {
+                continue;
+            };
+            let unpacked = tokio::task::block_in_place(|| {
+                unpacked_on(root, &tree, &cache, pinned[at].dataset, context)
+            })
+            .map_err(|err| unread(root, &err))?;
+            if let Some(copies) = unpacked {
+                found[at] = true;
+                let folders = checked.folders.entry(pinned[at].dataset.to_owned());
+                folders.or_default().insert(root.display().to_string());
+                for (digest, seen, label) in copies {
+                    context.mirrors.hashed(index, digest, seen, label);
+                }
             }
         }
     }
     Ok(found)
+}
+
+/// the error for a read of the folder mirror at `root` that failed, or a stop.
+fn unread(root: &Path, err: &std::io::Error) -> Error {
+    if err.kind() == std::io::ErrorKind::Interrupted {
+        crate::stop::Stop::stopped()
+    } else {
+        Error::io(
+            format_args!("could not read the mirror {}", root.display()),
+            err,
+        )
+    }
+}
+
+/// the copies on the folder mirror at `root` of every file of `dataset` that the archive whose
+/// tree is `tree` unpacks to, each with how it looked when it hashed to its pin and its name, as a
+/// push keeps an archive: none unless the mirror holds that tree and each file, none of them the
+/// cache's own. fails at a stop.
+fn unpacked_on(
+    root: &Path,
+    tree: &Sha256,
+    cache: &Cache,
+    dataset: &str,
+    context: &Context,
+) -> std::io::Result<Option<Vec<(Sha256, folder::Seen, String)>>> {
+    let folder::Tree::Bytes(bytes) = folder::read_tree(root, tree, &context.stop)? else {
+        return Ok(None);
+    };
+    let Some(members) = crate::cache::members_of(tree, &bytes) else {
+        return Ok(None);
+    };
+    let wanted: Vec<Wanted> = members
+        .iter()
+        .map(|member| Wanted {
+            digest: member.sha256,
+            size: member.size,
+            label: format!("{dataset}/{}", member.path),
+        })
+        .collect();
+    let held = folder::check_all(root, &wanted, context.threads, &|_| {}, &context.stop)?;
+    let mut copies = Vec::with_capacity(wanted.len());
+    for (want, held) in wanted.into_iter().zip(held) {
+        match held {
+            Held::Verified(seen) if !folder::is_cache_copy(&seen, &want.digest, cache) => {
+                copies.push((want.digest, seen, want.label));
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(copies))
 }
 
 /// the error naming each dataset of `asked` that `checked` keeps, none when every one may go:
@@ -692,7 +778,16 @@ fn preview(
     report: &mut Report,
 ) -> Result<(), Error> {
     let cache = peek_cache()?;
-    let survey = Survey::read(project, &manifest.data_dir, context.threads, &context.stop)?;
+    let mut survey = Survey::read(project, &manifest.data_dir, context.threads, &context.stop)?;
+    in_place(
+        context,
+        project,
+        (manifest, lock),
+        &cache,
+        &mut survey,
+        freeing,
+        "would keep",
+    );
     let copies = copies(&survey, freeing);
     let (without, unpinned) = without(manifest, lock, freeing);
     let scope = Scope::Only(freeing.clone());
@@ -733,6 +828,38 @@ fn preview(
     tell_kept(&context.output, &preview.placement, "would keep");
     report.placement = Some(preview.placement);
     Ok(())
+}
+
+/// takes as placed the files of `freeing` that hold their pinned bytes at their places while the
+/// state records none there, as in a copy of the project, whose state is not used, so the drop
+/// frees them as status counts them in place. one with other bytes stays, and a warning says so,
+/// with `verb`.
+fn in_place(
+    context: &Context,
+    project: &crate::project::Project,
+    (manifest, lock): (&Manifest, &Lock),
+    cache: &Cache,
+    survey: &mut Survey,
+    freeing: &BTreeSet<String>,
+    verb: &str,
+) {
+    // a plan that fails here fails the removal's own plan too, which says why
+    let Ok(planned) = crate::plan::from_cache(manifest, lock, cache) else {
+        return;
+    };
+    let targets: Vec<&crate::plan::Target> = planned
+        .targets
+        .iter()
+        .filter(|target| freeing.contains(target.dataset))
+        .collect();
+    for path in place::take_in_place(project, cache, survey, &targets) {
+        context.output.warn(
+            Warning::PlaceKept,
+            &format!(
+                "{path} holds other bytes than data.lock pins and fetchloom did not place it, so drop {verb} it"
+            ),
+        );
+    }
 }
 
 /// what `report` frees, after `verb`: its datasets, their bytes, and their files in the data
@@ -779,7 +906,16 @@ fn free(
     report: &mut Report,
 ) -> Result<(), Error> {
     let cache = super::cache::hold(context)?;
-    let survey = Survey::read(project, &manifest.data_dir, context.threads, &context.stop)?;
+    let mut survey = Survey::read(project, &manifest.data_dir, context.threads, &context.stop)?;
+    in_place(
+        context,
+        project,
+        (manifest, lock),
+        &cache,
+        &mut survey,
+        freeing,
+        "keeps",
+    );
     let copies = copies(&survey, freeing);
     let (without, unpinned) = without(manifest, lock, freeing);
     let scope = Scope::Only(freeing.clone());
@@ -796,7 +932,7 @@ fn free(
     tell_kept(&context.output, &placement, "keeps");
     let removed: u64 = copies
         .iter()
-        .filter(|(path, _)| !project.root.join(path).exists())
+        .filter(|(path, _)| !native(&project.root, path).exists())
         .map(|(_, size)| size)
         .sum();
     let objects = held(&cache, lock, freeing);

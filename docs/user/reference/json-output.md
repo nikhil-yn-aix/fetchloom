@@ -144,6 +144,7 @@ a warning's `kind` says what it is about, so a script can act on one without rea
 | `auth.key_remains` | after `auth logout`, another place still holds a key for the account, which requests go on using |
 | `auth.key_unsendable` | a key holds a character no request header can carry, such as a line break, so it is never sent |
 | `auth.no_keyring` | this machine has no credential store, or `FETCHLOOM_KEYRING` is off, so `auth login` saved the key in fetchloom's own file: readable only by you on linux and macos, and on windows protected by your user profile's permissions when the file is inside the profile |
+| `auth.overridden` | `auth login` saved a key, but a variable set here, such as `ZENODO_TOKEN`, or a file the source's tools read first, such as `~/.kaggle/access_token` before `kaggle.json`, gives the account another key, which runs use instead |
 | `auth.readable` | other users of this machine may read a file that holds logins or keys, such as a `.netrc` open to them, or on windows a key file outside your user profile, which takes its folder's permissions |
 | `auth.unusable` | AWS keys, google credentials or azure credentials are set up in a way fetchloom cannot use, as the message says, so buckets and containers that need them fail the same way; `auth` lists the account as having none |
 | `build.changed` | a recipe changed since it was built, and data.lock still pins the result built before |
@@ -151,7 +152,7 @@ a warning's `kind` says what it is about, so a script can act on one without rea
 | `build.unbuilt` | a recipe is not built yet |
 | `build.unchecked` | whether a recipe changed since its build could not be told |
 | `cache.changed` | a cached file changed, so it is downloaded again the next time it is needed |
-| `cache.foreign` | the cache folder belongs to another user, or every user of the machine may write to it, or on windows it is outside your user profile on a drive other than FAT or exFAT, so it takes its permissions from the folders above it; any of them may let others change the files projects place from it |
+| `cache.foreign` | the cache folder, or a folder fetchloom writes in inside it, such as `objects/` or `tmp/`, when every user may enter the cache folder, belongs to another user, or every user of the machine may write to it, or on windows the cache folder is outside your user profile on a drive other than FAT or exFAT, so it takes its permissions from the folders above it; any of them may let others change the files projects place from it |
 | `cache.over_budget` | a run told `--yes` goes on though its downloads take the cache past the `cache_budget` setting; `details` says what would free room |
 | `cache.unreadable` | a path in the cache, or the data.lock of a project it keeps files for, could not be read or removed |
 | `cache.unregistered` | the project could not join the cache's list of projects, so `cache gc` may delete files it needs |
@@ -190,7 +191,7 @@ a warning's `kind` says what it is about, so a script can act on one without rea
 | `place.unportable` | files have names windows and fat disks cannot store |
 | `project.not_restored` | a stopped add could not put data.toml and data.lock back as they were |
 | `project.owner_removed` | `.fetchloom/owner` held something no fetchloom wrote, as a cloned project can, so taking the project removed it and the command went on; the message names the file |
-| `search.partial` | a search site did not answer in time, or its search failed |
+| `search.partial` | a search site did not answer in time, or its search failed; for a site that did not answer, `help` names the command that searches it alone |
 | `settings.broken` | `settings set` or `settings unset` changed a settings file that still holds a problem every run stops at, such as a key that is no setting, which the change did not bring |
 | `settings.colors_unread` | `FETCHLOOM_COLORS` holds entries fetchloom cannot read, which keep their default colors |
 | `settings.missing_folder` | `settings set` saved a mirror folder that does not exist, which runs skip until it does, or a push folder that does not exist yet, which the first push makes |

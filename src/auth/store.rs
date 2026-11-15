@@ -2,7 +2,7 @@
 //! person agreed to. an index of what went where means the store is asked only for keys it holds.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::Path;
 
@@ -117,11 +117,83 @@ pub(crate) fn saved(var: Var<'_>) -> BTreeMap<String, Place> {
         .unwrap_or_default()
 }
 
+/// the ids the index lists in the credential store while `FETCHLOOM_KEYRING` keeps fetchloom out
+/// of it, whose keys read as none.
+pub(crate) fn kept_out(var: Var<'_>) -> Vec<String> {
+    if keyring_allowed(var) {
+        return Vec::new();
+    }
+    saved(var)
+        .into_iter()
+        .filter_map(|(id, place)| (place == Place::Keyring).then_some(id))
+        .collect()
+}
+
 /// the key saved for `id` in `place`, as the index lists it, or none.
 pub(crate) fn read(var: Var<'_>, id: &str, place: Place) -> Option<String> {
+    read_with(&KEYRING, var, id, place)
+}
+
+/// [`read`], with `keyring` as the credential store.
+fn read_with(keyring: &Keyring, var: Var<'_>, id: &str, place: Place) -> Option<String> {
     match place {
-        Place::Keyring => (KEYRING.get)(id).ok(),
+        Place::Keyring => keyring_allowed(var)
+            .then(|| (keyring.get)(id).ok())
+            .flatten(),
         Place::File => file(var).remove(id),
+    }
+}
+
+/// the refusal of a change `FETCHLOOM_KEYRING` keeps out of the credential store.
+fn kept_out_of_store() -> io::Error {
+    io::Error::other("FETCHLOOM_KEYRING is off, which keeps fetchloom out of the credential store")
+}
+
+/// the file every change to the saved keys locks, in fetchloom's settings folder.
+const LOCK: &str = "accounts.lock";
+
+/// the saved keys, and the `.netrc` fetchloom writes, held for one change until this is dropped.
+pub(crate) struct Held {
+    _lock: Option<File>,
+}
+
+/// holds the saved keys and the `.netrc` for one change, waiting while another run changes them:
+/// a change reads a whole file and writes it back, so two at once would lose one of the keys.
+/// with no settings folder, or on a filesystem without locks, the change goes on unheld.
+pub(crate) fn hold(var: Var<'_>) -> io::Result<Held> {
+    match crate::machine::settings_folder(var) {
+        Some(folder) => hold_in(&folder),
+        None => Ok(Held { _lock: None }),
+    }
+}
+
+/// [`hold`], with `folder` the settings folder.
+fn hold_in(folder: &Path) -> io::Result<Held> {
+    let opened = fs::create_dir_all(folder)
+        .and_then(|()| crate::volume::open_unfollowed(&folder.join(LOCK), true));
+    let file = match opened {
+        Ok(file) => file,
+        // a settings folder that cannot be written holds no key to lose, while a `.netrc`
+        // elsewhere may still change
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            return Ok(Held { _lock: None });
+        }
+        Err(err) => return Err(err),
+    };
+    loop {
+        match file.lock() {
+            Ok(()) => return Ok(Held { _lock: Some(file) }),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => {
+                tracing::debug!(%err, "this filesystem has no file locks");
+                return Ok(Held { _lock: None });
+            }
+        }
     }
 }
 
@@ -141,6 +213,11 @@ fn save_with(
 ) -> io::Result<()> {
     let folder = crate::machine::settings_folder(var)
         .ok_or_else(|| io::Error::other("no folder for fetchloom's settings"))?;
+    let allowed = keyring_allowed(var);
+    if place == Place::Keyring && !allowed {
+        return Err(kept_out_of_store());
+    }
+    let _held = hold_in(&folder)?;
     let index_path = folder.join("accounts.json");
     let mut index: BTreeMap<String, Place> = load(&index_path)?;
     let before = index.get(id).copied();
@@ -151,7 +228,8 @@ fn save_with(
         })?,
     }
     match before {
-        Some(Place::Keyring) if place != Place::Keyring => keyring.delete(id)?,
+        // with the store off, the key saved there before stays, out of the index
+        Some(Place::Keyring) if place != Place::Keyring && allowed => keyring.delete(id)?,
         Some(Place::File) if place != Place::File => edit_file(&folder, |keys| {
             keys.remove(id);
         })?,
@@ -171,15 +249,22 @@ fn edit_file(folder: &Path, change: impl FnOnce(&mut BTreeMap<String, String>)) 
 
 /// removes what was saved for `id`. returns whether anything was.
 pub(crate) fn forget(var: Var<'_>, id: &str) -> io::Result<bool> {
+    forget_with(&KEYRING, var, id)
+}
+
+/// [`forget`], with `keyring` as the credential store.
+fn forget_with(keyring: &Keyring, var: Var<'_>, id: &str) -> io::Result<bool> {
     let Some(folder) = crate::machine::settings_folder(var) else {
         return Ok(false);
     };
+    let _held = hold_in(&folder)?;
     let mut index: BTreeMap<String, Place> = load(&folder.join("accounts.json"))?;
     let Some(place) = index.remove(id) else {
         return Ok(false);
     };
     match place {
-        Place::Keyring => KEYRING.delete(id)?,
+        Place::Keyring if !keyring_allowed(var) => return Err(kept_out_of_store()),
+        Place::Keyring => keyring.delete(id)?,
         Place::File => edit_file(&folder, |keys| {
             keys.remove(id);
         })?,
@@ -482,6 +567,113 @@ mod tests {
         )
         .unwrap();
         assert!(keys.contains("d-key"));
+    }
+
+    /// sign-ins and sign-outs at once, as parallel `auth login` and `logout` runs make them, each
+    /// keep their change: every key saved is there, and the index lists exactly the keys the file
+    /// holds.
+    #[test]
+    fn keys_saved_and_forgotten_at_once_all_stay_as_left() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().as_os_str().to_owned();
+        let var = |name: &str| -> Option<OsString> {
+            match name {
+                "HOME" | "USERPROFILE" | "APPDATA" | "XDG_CONFIG_HOME" => Some(root.clone()),
+                _ => None,
+            }
+        };
+        let ids: Vec<String> = (0..8).map(|n| format!("site:{n}.example")).collect();
+        let at_once = |change: &(dyn Fn(usize, &str) + Sync)| {
+            let start = std::sync::Barrier::new(ids.len());
+            std::thread::scope(|scope| {
+                for (n, id) in ids.iter().enumerate() {
+                    let start = &start;
+                    scope.spawn(move || {
+                        start.wait();
+                        change(n, id);
+                    });
+                }
+            });
+        };
+        let kept = || {
+            let index: Vec<(String, Place)> = saved(&var).into_iter().collect();
+            let keys: Vec<(String, String)> = file(&var).into_iter().collect();
+            (index, keys)
+        };
+        for round in 0..3 {
+            at_once(&|_, id| save(&var, id, &format!("{id} {round}"), Place::File).unwrap());
+            let all = ids.iter().map(|id| (id.clone(), format!("{id} {round}")));
+            assert_eq!(
+                kept(),
+                (
+                    ids.iter().map(|id| (id.clone(), Place::File)).collect(),
+                    all.collect()
+                ),
+                "round {round}, every key saved"
+            );
+            at_once(&|n, id| {
+                if n % 2 == 0 {
+                    assert!(forget(&var, id).unwrap());
+                } else {
+                    save(&var, id, "again", Place::File).unwrap();
+                }
+            });
+            let odd: Vec<&String> = ids.iter().skip(1).step_by(2).collect();
+            assert_eq!(
+                kept(),
+                (
+                    odd.iter().map(|&id| (id.clone(), Place::File)).collect(),
+                    odd.iter()
+                        .map(|&id| (id.clone(), "again".to_owned()))
+                        .collect()
+                ),
+                "round {round}, half forgotten"
+            );
+            for id in odd {
+                assert!(forget(&var, id).unwrap());
+            }
+        }
+    }
+
+    /// a credential store that panics once asked anything.
+    const UNTOUCHED: Keyring = Keyring {
+        needs_bus: false,
+        answers: || panic!("the store was asked"),
+        get: |_| panic!("the store was read"),
+        set: |_, _| panic!("the store was written"),
+        remove: |_| panic!("the store was written"),
+    };
+
+    /// with `FETCHLOOM_KEYRING` off, the store is never asked: a key the index lists there reads
+    /// as none, a key saved in its place goes to the file alone, and removing it is refused.
+    #[test]
+    fn the_keyring_variable_keeps_every_read_and_write_out_of_the_store() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().as_os_str().to_owned();
+        let var = |name: &str| -> Option<OsString> {
+            match name {
+                "HOME" | "USERPROFILE" | "APPDATA" | "XDG_CONFIG_HOME" => Some(root.clone()),
+                "FETCHLOOM_KEYRING" => Some("false".into()),
+                _ => None,
+            }
+        };
+        let folder = crate::machine::settings_folder(&var).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        let listed = r#"{"osf": "keyring", "zenodo": "keyring"}"#;
+        fs::write(folder.join("accounts.json"), listed).unwrap();
+        assert_eq!(read_with(&UNTOUCHED, &var, "zenodo", Place::Keyring), None);
+        assert_eq!(kept_out(&var), ["osf", "zenodo"]);
+        assert!(forget_with(&UNTOUCHED, &var, "zenodo").is_err());
+        assert_eq!(
+            fs::read_to_string(folder.join("accounts.json")).unwrap(),
+            listed
+        );
+        save_with(&UNTOUCHED, &var, "zenodo", "z-file", Place::File).unwrap();
+        assert_eq!(saved(&var).get("zenodo"), Some(&Place::File));
+        assert_eq!(file(&var).remove("zenodo").as_deref(), Some("z-file"));
+        assert_eq!(kept_out(&var), ["osf"]);
+        let on = |name: &str| (name != "FETCHLOOM_KEYRING").then(|| var(name)).flatten();
+        assert_eq!(kept_out(&on), Vec::<String>::new());
     }
 
     /// a key file or index that does not read leaves every key in it unfound, so it is named, by

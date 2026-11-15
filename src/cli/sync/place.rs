@@ -24,10 +24,10 @@ use crate::error::{Error, Kind};
 use crate::output::Output;
 use crate::place::{self, Method, Placer};
 use crate::plan::{self, Target};
-use crate::project::Project;
 use crate::project::lock::{Lock, LockedFile};
 use crate::project::manifest::Manifest;
 use crate::project::state::{Look, Placed, State, Synced};
+use crate::project::{Project, native};
 use crate::stop::Stop;
 use crate::work::Work;
 
@@ -93,6 +93,9 @@ pub(crate) struct Placement {
     /// of `removed`, the files of each dataset `place = false` keeps out of the data folder now.
     #[serde(skip)]
     pub(crate) unplaced: BTreeMap<String, u64>,
+    /// of `removed`, the files of each dataset dropped here that a drop cut short left.
+    #[serde(skip)]
+    pub(crate) cut_short: BTreeMap<String, u64>,
     /// files fetchloom placed before `data_dir` changed, which stay outside the data folder.
     #[serde(skip)]
     pub(crate) left_behind: Option<LeftBehind>,
@@ -153,7 +156,12 @@ impl Placement {
             .map(|(target, _)| target.dataset.to_owned())
             .collect();
         let back: HashSet<&str> = self.put_back.iter().map(String::as_str).collect();
-        let holding = tell::holding(survey.disk.keys());
+        let holding = tell::holding(
+            survey
+                .disk
+                .keys()
+                .filter(|path| !survey.made_by_system(path)),
+        );
         for target in targets
             .iter()
             .filter(|target| back.contains(target.path.as_str()))
@@ -451,7 +459,7 @@ impl<'a> Placing<'a> {
             .iter()
             .map(|target| {
                 if scope.includes(target.dataset) {
-                    decide(target, &survey, force, &project.root.join(&target.path))
+                    decide(target, &survey, force, &native(&project.root, &target.path))
                 } else {
                     Ok(Action::Unselected)
                 }
@@ -844,7 +852,7 @@ impl<'a> Placing<'a> {
                     if !matches!(action, Action::Unblock(_))
                         && self.survey.elsewhere.contains(&target.path)
                         && let Some(kept_as) = aside_names(&target.path, &taken).find(|name| {
-                            fs::symlink_metadata(self.project.root.join(name)).is_err()
+                            fs::symlink_metadata(native(&self.project.root, name)).is_err()
                         })
                     {
                         placement.changed_copies.push(ChangedCopy {
@@ -907,11 +915,12 @@ impl<'a> Placing<'a> {
                     preview.placement.removed += 1;
                     let placed = self.survey.state.files.get(&path);
                     if let Some(placed) = placed.filter(|placed| unplaced(self.manifest, placed)) {
-                        *preview
-                            .placement
-                            .unplaced
-                            .entry(placed.dataset.clone())
-                            .or_default() += 1;
+                        let counts = if self.survey.state.dropped.contains(&placed.dataset) {
+                            &mut preview.placement.cut_short
+                        } else {
+                            &mut preview.placement.unplaced
+                        };
+                        *counts.entry(placed.dataset.clone()).or_default() += 1;
                     }
                     if placed.is_some_and(|placed| placed.adopted) {
                         preview.placement.removed_adopted.push(path.clone());
@@ -979,7 +988,10 @@ impl<'a> Placing<'a> {
     /// removes what no dataset needs, places what is missing or outdated and records it, `synced`
     /// complete if every file the lock asks for is in place. `told` names an add's datasets, whose
     /// lines wait for `-v` since the add tells them, and whose files go if placing fails or stops.
-    #[expect(clippy::too_many_lines, reason = "one pass over the plan, in the order it is told")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one pass over the plan, in the order it is told"
+    )]
     pub(crate) fn apply(
         self,
         output: &Output,
@@ -1237,6 +1249,8 @@ pub(crate) fn untouched(
         || !state.aside.is_empty()
         || state.files.iter().any(|(path, placed)| {
             survey.disk.get(path) != Some(&placed.look)
+                // a drop cut short left the files of a dataset dropped here
+                || state.dropped.contains(&placed.dataset)
                 // a link made writable leaves the cache's copy open to edits until sealed again
                 || (placed.method == Method::Hardlink
                     && !placed.writable
@@ -1308,7 +1322,7 @@ fn link_adopted(
         let Some(record) = state.files.get_mut(&target.path) else {
             continue;
         };
-        let destination = project.root.join(&target.path);
+        let destination = native(&project.root, &target.path);
         if !record.adopted || place::has_other_names(&destination) {
             continue;
         }
@@ -1371,7 +1385,7 @@ fn undo(
             continue;
         }
         if *placed_here {
-            let file = project.root.join(path);
+            let file = native(&project.root, path);
             if now(&file) != Some(record.look) {
                 continue;
             }
@@ -1405,7 +1419,7 @@ fn settle_aside(
     for set in &placement.set_aside {
         let back = !set.stead.iter().all(&in_place);
         let done = if back {
-            placer.move_back(&set.aside, &project.root.join(&set.path))
+            placer.move_back(&set.aside, &native(&project.root, &set.path))
         } else {
             placer.remove(&set.aside, false, None)
         };
@@ -1484,7 +1498,7 @@ fn settle<'t, 'a>(
                 }
             }
             // removal ran first and cleared the way, unless what stood there had changed
-            Action::Freed(blocker) if now(&project.root.join(&blocker.path)).is_none() => {
+            Action::Freed(blocker) if now(&native(&project.root, &blocker.path)).is_none() => {
                 placement.placed += 1;
                 todo.push(target);
             }
@@ -1506,7 +1520,7 @@ fn settle<'t, 'a>(
             }
             Action::Leave(reason) => placement.kept.push(Kept::of(target, reason, survey)),
             Action::Replace | Action::Overwrite(_) => {
-                let destination = project.root.join(&target.path);
+                let destination = native(&project.root, &target.path);
                 match now(&destination) {
                     Some(look) if survey.disk.get(&target.path) != Some(&look) => {
                         let reason = if survey.state.files.contains_key(&target.path) {
@@ -1600,7 +1614,7 @@ fn adopt(
     seen: Look,
     placement: &mut Placement,
 ) {
-    let destination = project.root.join(&target.path);
+    let destination = native(&project.root, &target.path);
     let mut found = adoption(target, seen, &destination, cache, survey.started);
     if found.method != Method::Hardlink && !survey.state.files.contains_key(&target.path) {
         found.adopted = true;
@@ -1612,6 +1626,36 @@ fn adopt(
     }
     survey.state.files.insert(target.path.clone(), found);
     placement.unchanged += 1;
+}
+
+/// records as adopted each file at a place of `targets` the state records nothing at that holds
+/// its target's bytes, as status counts it in place, so a removal of its dataset frees it as a
+/// placed file, as in a copy of the project, whose state is not used. returns the paths of those
+/// holding other bytes, which stay.
+pub(crate) fn take_in_place(
+    project: &Project,
+    cache: &Cache,
+    survey: &mut Survey,
+    targets: &[&Target],
+) -> Vec<String> {
+    let mut other = Vec::new();
+    for target in targets {
+        if survey.state.files.contains_key(&target.path) {
+            continue;
+        }
+        let Some(seen) = survey.disk.get(&target.path).copied() else {
+            continue;
+        };
+        let destination = native(&project.root, &target.path);
+        if holds_target(target, &seen, &destination) {
+            let mut found = adoption(target, seen, &destination, cache, survey.started);
+            found.adopted = found.method != Method::Hardlink;
+            survey.state.files.insert(target.path.clone(), found);
+        } else {
+            other.push(target.path.clone());
+        }
+    }
+    other
 }
 
 /// counts a replaced file as restored when no edit of this project's put it in the survey.
@@ -1648,7 +1692,7 @@ fn make_way(
         });
         return Ok(());
     }
-    let destination = project.root.join(path);
+    let destination = native(&project.root, path);
     if forced {
         let aside = placer
             .move_aside(&destination)
@@ -1697,11 +1741,11 @@ fn keep_aside(
     path: &str,
     method: Option<Method>,
 ) -> Result<String, Error> {
-    let from = project.root.join(path);
+    let from = native(&project.root, path);
     let shared = place::has_other_names(&from);
     let writable = now_writable(&from);
     for name in aside_names(path, taken) {
-        let aside = project.root.join(&name);
+        let aside = native(&project.root, &name);
         let kept = if shared {
             placer.copy_file(&from, &aside, writable).map(drop)
         } else {
@@ -1735,7 +1779,7 @@ fn clear(
     blocker: &Blocker,
     placement: &mut Placement,
 ) -> Result<bool, Error> {
-    let path = project.root.join(&blocker.path);
+    let path = native(&project.root, &blocker.path);
     let Ok(metadata) = fs::symlink_metadata(&path) else {
         return Ok(true);
     };
@@ -1904,9 +1948,7 @@ fn remove_unwanted(
             Unwanted::Gone => {}
             Unwanted::Remove(look) => {
                 let listed = survey.listed.get(&path).unwrap_or(&path);
-                let file = project
-                    .root
-                    .join(listed.replace('/', std::path::MAIN_SEPARATOR_STR));
+                let file = native(&project.root, listed);
                 match now(&file) {
                     Some(current) if current == look => {
                         placer
@@ -1916,7 +1958,12 @@ fn remove_unwanted(
                             })?;
                         placement.removed += 1;
                         if unplaced(manifest, &before) {
-                            *placement.unplaced.entry(before.dataset).or_default() += 1;
+                            let counts = if survey.state.dropped.contains(&before.dataset) {
+                                &mut placement.cut_short
+                            } else {
+                                &mut placement.unplaced
+                            };
+                            *counts.entry(before.dataset).or_default() += 1;
                         }
                         if before.adopted {
                             placement.removed_adopted.push(path);
@@ -1929,7 +1976,30 @@ fn remove_unwanted(
             Unwanted::Keep => placement.kept.push(Kept::new(path, Reason::Unneeded)),
         }
     }
+    clear_system_made(project, placer, &placement.retired, &placement.kept);
     Ok(changed)
+}
+
+/// deletes the files an operating system made in each folder of `retired` that holds nothing else
+/// and no file of `kept`, so that folder goes with them, as it would have gone empty.
+fn clear_system_made(project: &Project, placer: &mut Placer, retired: &[Retired], kept: &[Kept]) {
+    for folder in retired.iter().filter(|folder| folder.unplaced.is_empty()) {
+        if kept
+            .iter()
+            .any(|kept| super::disk::is_inside(&kept.path, &folder.folder))
+        {
+            continue;
+        }
+        for path in &folder.system {
+            if placer.stop().is_asked() {
+                return;
+            }
+            let file = native(&project.root, path);
+            if let Err(err) = placer.remove(&file, true, None) {
+                tracing::debug!(%path, %err, "could not delete a file the system made");
+            }
+        }
+    }
 }
 
 /// whether `placed` is a file of a dataset with `place = false`.
@@ -1958,7 +2028,7 @@ fn sweep(
         if folders.is_some_and(|folders| !folders.contains(folder)) {
             continue;
         }
-        let file = project.root.join(path);
+        let file = native(&project.root, path);
         if !wanted.contains(path.as_str())
             && now(&file).is_some_and(|look| survey.disk.get(path) == Some(&look))
             && let Err(err) = placer.remove(&file, false, None)
@@ -2096,7 +2166,7 @@ fn unwanted(
 /// fat settles a file's time after writing. only a readable file of the placed size is hashed.
 fn still_placed<'s>(survey: &'s Survey, root: &'s Path) -> impl Fn(&str, &Placed, &Look) -> bool {
     move |path, placed, look| {
-        let file = root.join(survey.listed.get(path).map_or(path, String::as_str));
+        let file = native(root, survey.listed.get(path).map_or(path, String::as_str));
         look.size == placed.look.size
             && Sha256::of_file(&file, Block::sized(look.size.saturating_add(1)))
                 .is_ok_and(|digest| digest == placed.sha256)
