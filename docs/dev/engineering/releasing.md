@@ -35,20 +35,22 @@ build jobs have a 60-minute timeout and the intel check job 20 minutes. attestat
 
 | job | needs | work |
 |---|---|---|
-| `pypi` | the `pypi` environment and a PyPI trusted publisher naming `publish.yml` and that environment | download the release wheels, check them against `SHA256SUMS`, upload them |
-| `crates` | the `crates` environment holding the `CARGO_REGISTRY_TOKEN` secret, scoped to publishing fetchloom | `cargo publish --locked` from the tag |
+| `pypi` | the `pypi` environment and a PyPI trusted publisher naming `publish.yml` and that environment | download the release wheels, check them against `SHA256SUMS` and their provenance attestations, upload them |
+| `crates` | the `crates` environment holding the `CARGO_REGISTRY_TOKEN` secret, scoped to publishing fetchloom | `cargo publish --locked --no-verify` from the tag: the release run's source-package job already built the packaged crate, and no build script runs with the token |
 
 both environments deploy only from tags matching `v*.*.*`, and each waits for the owner to approve the run. keep the crates token in the `crates` environment, not among the repository's secrets, which a workflow on any branch can read.
 
-`python/check_release.py` checks the downloaded package inventory before publication: all six wheels or both debs must have one checksum entry and matching bytes. it rejects missing packages, unlisted downloads, duplicate entries and malformed checksum lines. entries for other release artifact types may remain undownloaded. update the expected counts with the release matrix when adding a platform. this check detects incomplete or inconsistent assets; it does not independently authenticate a release whose assets and checksums were both replaced.
+`python/check_release.py` checks the downloaded package inventory before publication: all six wheels or both debs must have one checksum entry and matching bytes. it rejects missing packages, unlisted downloads, duplicate entries and malformed checksum lines. entries for other release artifact types may remain undownloaded. update the expected counts with the release matrix when adding a platform. checksums alone cannot catch a release whose assets and `SHA256SUMS` were both replaced, so it then runs `gh attestation verify` on each package and fails unless `release.yml` attested those bytes on a github-hosted runner from the release's tag. the jobs that run it have `attestations: read`.
 
 ## apt repository
 
 github pages serves one site per repository, and a deployment replaces the whole site. `.github/workflows/pages.yml` is therefore the only workflow that deploys it: the documentation at the root and the apt repository under `/apt`. it runs when a release is published and when documentation changes on main, and each run rebuilds `/apt` from the latest published release.
 
-the apt part downloads that release's `.deb` files and `SHA256SUMS`, checks them, then writes a flat repository signed with the `APT_SIGNING_KEY` secret, an armored ed25519 key without passphrase. it serves `https://nikhil-yn-aix.github.io/fetchloom/apt` with `Packages`, `Release`, `Release.gpg`, `InRelease` and the public key `fetchloom.gpg`. when no release is published, the run logs a notice and deploys the documentation without `/apt`.
+it has two jobs, so the documentation toolchain never runs beside the signing key. `site` builds and checks the documentation with the toolchain from `docs-site/uv.lock`, with contents-read permission and no secret, and keeps `site/` as a run artifact. `pages` alone has the `github-pages` environment, the key, pages-write and OIDC permission; it adds `/apt` to that artifact and deploys it. it makes `site/apt` itself and fails when the site already has one, since the signed `Release` lists every package in that folder. `python/check_site.py` refuses such a folder sooner, in CI as well.
 
-the `github-pages` environment must allow `main` and tags matching `v*.*.*`, and pages must deploy from github actions. losing the signing key means generating a new one, replacing the secret and asking apt users to fetch `fetchloom.gpg` again. [CI](ci.md#documentation-site) describes the documentation half.
+the apt part downloads that release's `.deb` files and `SHA256SUMS`, checks their checksums and attestations with `python/check_release.py`, then writes a flat repository signed with the `APT_SIGNING_KEY` secret, an armored ed25519 key without passphrase. it serves `https://nikhil-yn-aix.github.io/fetchloom/apt` with `Packages`, `Release`, `Release.gpg`, `InRelease` and the public key `fetchloom.gpg`. when no release is published, the run logs a notice and deploys the documentation without `/apt`.
+
+the `github-pages` environment must allow `main` and tags matching `v*.*.*`, and pages must deploy from github actions. keep the key as a secret of the `github-pages` environment, not among the repository's secrets, which a workflow on any branch can read. losing the signing key means generating a new one, replacing the secret and asking apt users to fetch `fetchloom.gpg` again. [CI](ci.md#documentation-site) describes the documentation half.
 
 ## artifacts
 
@@ -58,13 +60,13 @@ the archives are packed so the same files give the same bytes. the build job exp
 
 | artifact | contents |
 |---|---|
-| `fetchloom-0.1.0-x86_64-pc-windows-msvc.zip` | `fetchloom.exe`, LICENSE, NOTICE, README.md, THIRD-PARTY-LICENSES and the manual page `fetchloom.1` in a matching top-level folder |
+| `fetchloom-0.1.0-x86_64-pc-windows-msvc.zip` | `fetchloom.exe`, LICENSE, README.md, THIRD-PARTY-LICENSES and the manual page `fetchloom.1` in a matching top-level folder |
 | `fetchloom-0.1.0-aarch64-pc-windows-msvc.zip` | same layout for arm64 windows |
-| `fetchloom-0.1.0-x86_64-unknown-linux-musl.tar.gz` | `fetchloom`, LICENSE, NOTICE, README.md, THIRD-PARTY-LICENSES and `fetchloom.1` in a matching folder |
+| `fetchloom-0.1.0-x86_64-unknown-linux-musl.tar.gz` | `fetchloom`, LICENSE, README.md, THIRD-PARTY-LICENSES and `fetchloom.1` in a matching folder |
 | `fetchloom-0.1.0-aarch64-unknown-linux-musl.tar.gz` | same layout for arm64 linux |
 | `fetchloom-0.1.0-x86_64-apple-darwin.tar.gz` | same layout for x86_64 macos |
 | `fetchloom-0.1.0-aarch64-apple-darwin.tar.gz` | same layout for arm64 macos |
-| `fetchloom_0.1.0_amd64.deb`, `fetchloom_0.1.0_arm64.deb` | the static linux executable in `/usr/bin`, with `/usr/bin/fl` a link to it, license, notice and third-party licenses in `/usr/share/doc/fetchloom`, and the manual page, which `man fetchloom` and `man fl` open |
+| `fetchloom_0.1.0_amd64.deb`, `fetchloom_0.1.0_arm64.deb` | the static linux executable in `/usr/bin`, with `/usr/bin/fl` a link to it, the license and third-party licenses in `/usr/share/doc/fetchloom`, and the manual page, which `man fetchloom` and `man fl` open |
 | `fetchloom-0.1.0-py3-none-win_amd64.whl` | windows executable and typed python module |
 | `fetchloom-0.1.0-py3-none-win_arm64.whl` | same for arm64 windows |
 | `fetchloom-0.1.0-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.musllinux_1_2_x86_64.whl` | static linux executable and python module, tagged for glibc and musl |
@@ -75,11 +77,11 @@ the archives are packed so the same files give the same bytes. the build job exp
 | `install.sh`, `install.ps1` | release installers |
 | `SHA256SUMS` | SHA-256 of every archive, package, wheel, sbom and installer |
 
-THIRD-PARTY-LICENSES holds the license texts of the crates the six release binaries are built from, which most of those licenses ask to travel with every copy. each build job writes it with cargo-about 0.9.3, from `about.toml`, which accepts the licenses deny.toml allows, and the [about.hbs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/about.hbs) template. it reads only the crates `cargo fetch --locked` downloaded, so every job writes the same bytes, and it fails on a crate whose license it cannot read or that deny.toml does not allow. the archives and the debian packages carry it, and each wheel lists it among its license files; a wheel built from a checkout, which has no such file, leaves it out. to write it locally:
+THIRD-PARTY-LICENSES holds the license texts of the crates the six release binaries are built from, which most of those licenses ask to travel with every copy. each build job writes it with cargo-about 0.9.3, from `.config/about.toml`, which accepts the licenses `.config/deny.toml` allows, and the [about.hbs](https://github.com/nikhil-yn-aix/fetchloom/blob/main/.config/about.hbs) template. it reads only the crates `cargo fetch --locked` downloaded, so every job writes the same bytes, and it fails on a crate whose license it cannot read or that deny.toml does not allow. the archives and the debian packages carry it, and each wheel lists it among its license files; a wheel built from a checkout, which has no such file, leaves it out. to write it locally:
 
 ```sh
 cargo fetch --locked
-cargo about generate --frozen --fail about.hbs -o THIRD-PARTY-LICENSES
+cargo about generate --frozen --fail --config .config/about.toml .config/about.hbs -o THIRD-PARTY-LICENSES
 ```
 
 the manual page is [docs/man/fetchloom.1](https://github.com/nikhil-yn-aix/fetchloom/blob/main/docs/man/fetchloom.1): the top command's synopsis, description and options, then each command with its one-line summary. a unit test renders it from the command line's definition with clap_mangen, a dev-dependency, and fails when the committed page differs, so the release copies a page that matches its help; [building and testing](building-and-testing.md#update-snapshots) says how to write it again. the debian packages keep it compressed in `/usr/share/man/man1`.
@@ -93,16 +95,24 @@ every wheel the release builds also has `fl`, a console script. maturin refuses 
 1. set the Cargo version and refresh `Cargo.lock` through cargo. in the same commit, rewrite the install text that still says no release exists: the [README](https://github.com/nikhil-yn-aix/fetchloom/blob/main/README.md#install), [getting started](../../user/start/install.md), [macos](../../user/start/install.md#macos) and the [python helper](../../user/reference/python-helper.md). pypi and crates.io show README.md as each version's description as it was when that version was published, so a rewrite after the tag would leave those pages saying there is no release. commit on main and wait for [CI](ci.md) on that commit.
 2. create the matching tag and publish it. for version 0.1.0, the commands are `git tag v0.1.0` and `git push origin v0.1.0`.
 3. watch the workflow with `gh run watch`. if it fails, fix the cause before retrying. a failed prerequisite does not create a release. retag only an unpublished failed release; published version tags must remain stable.
-4. inspect the draft's archives, debian packages, wheels, installers and checksums. download and check provenance:
+4. inspect the draft's archives, debian packages, wheels, installers and checksums. download every file, check it against `SHA256SUMS` and check that `release.yml` built it from the tag on a github-hosted runner:
 
     ```sh
-    gh release download v0.1.0 --pattern '*.tar.gz' --dir check
-    gh attestation verify check/fetchloom-0.1.0-x86_64-unknown-linux-musl.tar.gz --repo nikhil-yn-aix/fetchloom
+    gh release download v0.1.0 --repo nikhil-yn-aix/fetchloom --dir check
+    (cd check && sha256sum --check SHA256SUMS)
+    for file in check/*; do
+        [ "$file" = check/SHA256SUMS ] && continue
+        gh attestation verify "$file" --repo nikhil-yn-aix/fetchloom --source-ref refs/tags/v0.1.0 \
+            --signer-workflow nikhil-yn-aix/fetchloom/.github/workflows/release.yml --deny-self-hosted-runners ||
+            echo "not verified: $file"
+    done
     ```
+
+    every file but `SHA256SUMS` must verify; `SHA256SUMS` itself has no attestation, since the attestation names each file it lists.
 
 5. edit release notes and publish the draft. installer `latest` URLs begin serving it then, and `publish.yml` and `pages.yml` start. watch them with `gh run watch`.
 6. in a new virtual environment, verify `pip install fetchloom==0.1.0`, `fetchloom --version`, `fl --version` and the python helper. check `cargo install fetchloom` and both installers on a clean machine or container.
-7. update winget. the first version is submitted by hand from windows with `wingetcreate new` and the x86_64 and arm64 zip URLs, as a portable package `KairosLab.fetchloom` with the command `fetchloom`. later versions use `wingetcreate update KairosLab.fetchloom --version 0.1.1 --urls <x86_64 zip> <arm64 zip> --submit`. microsoft reviews each pull request.
+7. update winget. the first version is submitted by hand from windows with `wingetcreate new` and the x86_64 and arm64 zip URLs, as a portable package `NikhilYN.fetchloom` with the command `fetchloom`. later versions use `wingetcreate update NikhilYN.fetchloom --version 0.1.1 --urls <x86_64 zip> <arm64 zip> --submit`. microsoft reviews each pull request.
 
 to rehearse without a tag, dispatch `release.yml` against the branch being checked. only its read-only artifact workflow runs; `attest` and `release` remain tag-only. no branch trigger, tag or publication is needed.
 
@@ -116,13 +126,21 @@ the shell installer refuses an existing directory or directory symlink at `$HOME
 
 `install.ps1` makes `fl.exe` in its `bin` folder as a hardlink to `fetchloom.exe`, or a copy where the drive makes no hardlinks. a hardlink keeps the old bytes once `fetchloom.exe` is replaced, so every install deletes `fl.exe` and makes it again. when `Get-Command fl -CommandType Application -All` finds another `fl` on PATH, it makes none and says how to get the short name in powershell instead. powershell runs an alias before any program, and `fl` is the alias of `Format-List` in windows powershell 5.1 and powershell 7, so `fl` there keeps meaning `Format-List`; the installer says to type `fl.exe`. a failure to make `fl.exe` is a warning, since `fetchloom.exe` is in place by then.
 
-both read `SHA256SUMS`, select the architecture's archive, verify its digest and stage it beside the destination. they run the staged executable's `--version` before moving it into place; when it cannot run, `install.sh` prints an `error:` line, `install.ps1` throws, and the installed executable stays as it was. an explicit version takes precedence over `FETCHLOOM_VERSION`; otherwise the installer requests the latest release. `FETCHLOOM_NO_MODIFY_PATH=1` leaves shell profiles and the user PATH alone. `FETCHLOOM_DOWNLOAD_URL` replaces the release directory for local tests.
+both read `SHA256SUMS`, select the architecture's archive, verify its digest and stage it beside the destination. they run the staged executable's `--version` before moving it into place; when it cannot run, `install.sh` prints an `error:` line, `install.ps1` throws, and the installed executable stays as it was. an explicit version takes precedence over `FETCHLOOM_VERSION`; otherwise the installer requests the latest release. `FETCHLOOM_NO_MODIFY_PATH=1` leaves shell profiles and the user PATH alone. `FETCHLOOM_DOWNLOAD_URL` replaces the release directory for local tests. it must be https, or plain http to this machine: `127.0.0.1`, `localhost` or `[::1]`, with a port or none. both installers refuse anything else before downloading, since anyone on the way could swap a plain http download, `SHA256SUMS` and all; `install.ps1` reads the address with `System.Uri`, as `Invoke-WebRequest` does, so a name before an `@` cannot pass for the host.
 
-`install.sh` downloads with curl when it can, held to https and TLS 1.2 or later by `--proto =https --tlsv1.2`. otherwise it uses wget with `--https-only --secure-protocol=TLSv1_2`, the options rustup's installer passes; `--secure-protocol=TLSv1_2` makes wget speak TLS 1.2 only, and gnu wget applies `--https-only` to recursive downloads alone, so wget does not refuse a redirect to http the way curl does. busybox wget takes neither option, so the installer refuses it before any download and says to install curl: a download it cannot hold to https would let anyone on the way swap the archive and `SHA256SUMS` alike. a `FETCHLOOM_DOWNLOAD_URL` test folder may be served over http, so neither downloader insists on https for it.
+the checksums come from the same release as the archive, so they show a download arrived whole, not who built it: whoever can replace a release's archive can replace `SHA256SUMS` too. the stronger check is the archive's attestation. download it and verify it before unpacking:
+
+```sh
+gh release download v0.1.0 --repo nikhil-yn-aix/fetchloom --pattern 'fetchloom-0.1.0-x86_64-unknown-linux-musl.tar.gz'
+gh attestation verify fetchloom-0.1.0-x86_64-unknown-linux-musl.tar.gz --repo nikhil-yn-aix/fetchloom \
+    --signer-workflow nikhil-yn-aix/fetchloom/.github/workflows/release.yml --source-ref refs/tags/v0.1.0
+```
+
+`install.sh` downloads with curl when it can, held to https and TLS 1.2 or later by `--proto =https --tlsv1.2`. otherwise it uses wget with `--https-only --secure-protocol=TLSv1_2`, the options rustup's installer passes; `--secure-protocol=TLSv1_2` makes wget speak TLS 1.2 only, and gnu wget applies `--https-only` to recursive downloads alone, so wget does not refuse a redirect to http the way curl does. busybox wget takes neither option, so the installer refuses it before any download and says to install curl: a download it cannot hold to https would let anyone on the way swap the archive and `SHA256SUMS` alike. a `FETCHLOOM_DOWNLOAD_URL` folder on this machine may be served over plain http, so neither downloader insists on https for it; an https folder is held to https as a release is.
 
 ## local fake-release test
 
-`python3 -m unittest discover -s python -p test_install.py` runs the shell installer against a loopback HTTP server on linux. it uses a fake executable and a private home to check matching and mismatched digests, failed version checks, the refusal of a wget that cannot hold to https, idempotent profile changes, the `fl` link, its reinstall and the skip beside another `fl`. its PATH holds only the folders of the programs the installer runs, so an `fl` elsewhere on the machine cannot change the result. it contacts no release service and leaves the real home and installed program alone. the digest regression also checks that a mismatched archive is never executed.
+`python3 -m unittest discover -s python -p test_install.py` runs the shell installer against a loopback HTTP server on linux and, wherever powershell 7 is installed, checks which download addresses `install.ps1` accepts. it uses a fake executable and a private home to check matching and mismatched digests, failed version checks, the refusal of a wget that cannot hold to https, idempotent profile changes, the `fl` link, its reinstall and the skip beside another `fl`. its PATH holds only the folders of the programs the installer runs, so an `fl` elsewhere on the machine cannot change the result. it contacts no release service and leaves the real home and installed program alone. the digest regression also checks that a mismatched archive is never executed.
 
 use a folder named `release` holding a locally packaged archive with the layout above and its matching `SHA256SUMS`. an archive from a successful build-job artifact also works; no published release is needed. on linux, from the folder holding those archives, write the checksum file with `sha256sum -- *.tar.gz > SHA256SUMS`. on windows, from the repository root:
 
@@ -165,4 +183,4 @@ try {
 
 stop the local server with ctrl-c when finished and remove only the test folders you created. also test a deliberately wrong checksum and an archive whose executable cannot run: installation must fail before replacing the installed executable.
 
-contributions and distributions use [Apache-2.0](https://github.com/nikhil-yn-aix/fetchloom/blob/main/LICENSE). include [NOTICE](https://github.com/nikhil-yn-aix/fetchloom/blob/main/NOTICE), which names Nikhil Y N and KairosLab India Private Limited. [decisions](../decisions/interface-and-maintenance.md#apache-20) explains the license boundary.
+contributions and distributions use [Apache-2.0](https://github.com/nikhil-yn-aix/fetchloom/blob/main/LICENSE). [decisions](../decisions/interface-and-maintenance.md#apache-20) explains the license boundary.

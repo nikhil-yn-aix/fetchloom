@@ -6,7 +6,7 @@ rust-version = "1.99"
 description = "put the exact data a project needs onto any machine with one command"
 license = "Apache-2.0"
 repository = "https://github.com/nikhil-yn-aix/fetchloom"
-authors = ["Nikhil Y N", "KairosLab India Private Limited"]
+authors = ["Nikhil Y N"]
 readme = "README.md"
 keywords = ["dataset", "research", "reproducibility", "download", "lockfile"]
 categories = ["command-line-utilities", "science"]
@@ -16,7 +16,6 @@ include = [
     "/Cargo.toml",
     "/Cargo.lock",
     "/LICENSE",
-    "/NOTICE",
     "/README.md",
     # help.rs checks its topics against these pages in its tests, output's warning kinds against
     # the JSON reference, and the manual test its page against the help
@@ -85,7 +84,7 @@ unicode-width = { version = "0.2", default-features = false }
 url = "2.5"
 zip = { version = "9.1.3", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64", "bzip2", "zstd"] }
 # 7z archives: the decoders alone, with no encryption or encoder. ppmd is left out, as its
-# license is outside deny.toml's list, so a 7z of ppmd data is refused rather than unpacked
+# license is outside .config/deny.toml's list, so a 7z of ppmd data is refused rather than unpacked
 sevenz-rust2 = { version = "0.25", default-features = false, features = ["bzip2", "deflate", "zstd"] }
 zstd = { version = "0.14", default-features = false }
 
