@@ -100,8 +100,13 @@ pub(crate) enum Warning {
     ProjectNotRestored,
     /// a catalog did not answer a search, or its search failed.
     SearchPartial,
+    /// the settings file `settings set` or `unset` changed still holds a problem every run stops
+    /// at, which the change did not bring.
+    SettingsBroken,
     /// `FETCHLOOM_COLORS` holds entries fetchloom cannot read.
     SettingsColorsUnread,
+    /// `settings set` saved a mirror or push folder that does not exist.
+    SettingsMissingFolder,
     /// a variable set here holds a setting the settings file just changed, so runs where it is
     /// set keep the variable's value.
     SettingsOverridden,
@@ -170,7 +175,9 @@ impl Warning {
             Warning::PlaceUnportable => "place.unportable",
             Warning::ProjectNotRestored => "project.not_restored",
             Warning::SearchPartial => "search.partial",
+            Warning::SettingsBroken => "settings.broken",
             Warning::SettingsColorsUnread => "settings.colors_unread",
+            Warning::SettingsMissingFolder => "settings.missing_folder",
             Warning::SettingsOverridden => "settings.overridden",
             Warning::SettingsSwitchUnread => "settings.switch_unread",
             Warning::SettingsUnknownVariable => "settings.unknown_variable",
@@ -251,7 +258,9 @@ mod tests {
             PlaceUnportable,
             ProjectNotRestored,
             SearchPartial,
+            SettingsBroken,
             SettingsColorsUnread,
+            SettingsMissingFolder,
             SettingsOverridden,
             SettingsSwitchUnread,
             SettingsUnknownVariable,

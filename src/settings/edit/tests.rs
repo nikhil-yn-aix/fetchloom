@@ -23,6 +23,9 @@ fn settings(
     (folder, path, var)
 }
 
+/// a check past reading that every settings file passes.
+const FINE: Usable<'static> = &|_| Ok(());
+
 fn values(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
 }
@@ -38,7 +41,7 @@ fn read(path: &Path) -> Vec<(String, Value)> {
 fn a_set_keeps_comments_and_the_other_keys() {
     let text = "# the lab's settings\n\n# downloads at once\njobs = 8 # the default\nmirrors = [\"/mnt/lab\"]\n";
     let (_folder, path, var) = settings("settings.toml", Some(text));
-    let changed = set(&var, "jobs", &values(&["16"]), None).unwrap();
+    let changed = set(&var, "jobs", &values(&["16"]), None, FINE).unwrap();
     assert_eq!(
         (changed.written, changed.created),
         (true, false),
@@ -48,7 +51,7 @@ fn a_set_keeps_comments_and_the_other_keys() {
         changed.before.as_ref().and_then(read_as),
         Some(Value::Text("8".to_owned()))
     );
-    set(&var, "mirrors_only", &values(&["true"]), None).unwrap();
+    set(&var, "mirrors_only", &values(&["true"]), None, FINE).unwrap();
     assert_eq!(
         fs::read_to_string(&path).unwrap(),
         "# the lab's settings\n\n# downloads at once\njobs = 16 # the default\nmirrors = [\"/mnt/lab\"]\nmirrors_only = true\n"
@@ -66,67 +69,54 @@ fn a_set_keeps_comments_and_the_other_keys() {
     );
 }
 
-/// a run would refuse each value, so `set` refuses it with the reader's message and writes nothing,
-/// and its help says to unset the key, not to remove it from a file the set left as it was.
+/// a run would refuse each value, so `set` refuses it with the reader's message, naming the value
+/// as given rather than as the file's, which it never was, and writes nothing.
 #[test]
 fn a_value_runs_refuse_is_refused_with_the_readers_message() {
     let text = "jobs = 8\n";
     let (_folder, path, var) = settings("settings.toml", Some(text));
-    let shown = path.display();
     for (key, value, message) in [
         (
             "jobs",
             "1000",
-            format!(
-                "jobs in the settings file {shown} is \"1000\", which is not a number from 1 to 256"
-            ),
+            "jobs is \"1000\", which is not a number from 1 to 256".to_owned(),
         ),
         (
             "memory",
             "lots",
-            format!(
-                "memory in the settings file {shown} is \"lots\", which is not a size such as 512M or 4G"
-            ),
+            "memory is \"lots\", which is not a size such as 512M or 4G".to_owned(),
         ),
         (
             "mirrors_only",
             "yes",
-            format!(
-                "mirrors_only in the settings file {shown} is \"yes\", which is not true or false"
-            ),
+            "mirrors_only is \"yes\", which is not true or false".to_owned(),
         ),
         (
             "mirrors",
             "ftp://lab.example/data",
-            format!(
-                "mirrors in the settings file {shown} holds \"ftp://lab.example/data\", which is no mirror: a mirror is a folder, an http or https address or an S3 bucket, not ftp"
-            ),
+            "mirrors holds \"ftp://lab.example/data\", which is no mirror: a mirror is a folder, an http or https address or an S3 bucket, not ftp".to_owned(),
         ),
         (
             "mirrors",
             "s3:lab-data",
-            format!(
-                "mirrors in the settings file {shown} holds \"s3:lab-data\", which is no mirror: it names no S3 bucket"
-            ),
+            "mirrors holds \"s3:lab-data\", which is no mirror: it names no S3 bucket".to_owned(),
         ),
         (
             "push_to",
             "https://lab.example/data",
-            format!(
-                "push_to in the settings file {shown} is \"https://lab.example/data\", which is a web address, and push writes to folders and S3 buckets"
-            ),
+            "push_to is \"https://lab.example/data\", which is a web address, and push writes to folders and S3 buckets".to_owned(),
         ),
     ] {
-        let error = set(&var, key, &values(&[value]), None).unwrap_err();
+        let error = set(&var, key, &values(&[value]), None, FINE).unwrap_err();
         assert_eq!(error.kind, Kind::Usage, "{key}");
         assert_eq!(error.message, message, "{key}");
-        assert_eq!(error.details, ["the settings file is as it was"], "{key}");
+        assert_eq!(error.details, ["nothing was saved"], "{key}");
         let help = error.help.as_deref().unwrap_or_default();
         assert!(
             help.contains(&format!("run `fetchloom settings unset {key}`")),
             "{help}"
         );
-        assert!(!help.contains("from the settings file"), "{help}");
+        assert!(!help.contains("settings file"), "{help}");
         assert_eq!(fs::read_to_string(&path).unwrap(), text, "{key}");
     }
 }
@@ -148,6 +138,7 @@ fn a_list_takes_several_values_and_replaces_the_list() {
             "s3://lab-data/fetchloom",
         ]),
         Some(&here),
+        FINE,
     )
     .unwrap();
     assert!(changed.written);
@@ -169,8 +160,59 @@ fn a_list_takes_several_values_and_replaces_the_list() {
             ])
         )]
     );
-    let error = set(&var, "jobs", &values(&["8", "16"]), Some(&here)).unwrap_err();
+    let error = set(&var, "jobs", &values(&["8", "16"]), Some(&here), FINE).unwrap_err();
     assert_eq!(error.message, "jobs takes one value, and 2 were given");
+}
+
+/// a leading ~ is the home folder, as a shell takes it outside quotes, never a folder named ~
+/// here, and ~ with a name after it is refused; a mirror or push folder that is not there is
+/// named, so the change can say so.
+#[test]
+fn a_tilde_is_the_home_folder_and_a_missing_folder_is_named() {
+    let (folder, path, _) = settings("settings.toml", None);
+    let home = folder.path().join("home");
+    fs::create_dir_all(home.join("lab")).unwrap();
+    let (named, at) = (path.clone().into_os_string(), home.clone().into_os_string());
+    let var = move |name: &str| match name {
+        "FETCHLOOM_SETTINGS" => Some(named.clone()),
+        "HOME" | "USERPROFILE" => Some(at.clone()),
+        _ => None,
+    };
+    let here = folder.path().join("work");
+    let changed = set(
+        &var,
+        "mirrors",
+        &values(&["~/lab", "~/gone"]),
+        Some(&here),
+        FINE,
+    )
+    .unwrap();
+    assert_eq!(changed.missing, [home.join("gone")]);
+    set(&var, "cache", &values(&["~"]), Some(&here), FINE).unwrap();
+    let changed = set(&var, "push_to", &values(&["~/out"]), Some(&here), FINE).unwrap();
+    assert_eq!(changed.missing, [home.join("out")]);
+    let shown = |path: PathBuf| Value::Text(path.display().to_string());
+    assert_eq!(
+        read(&path),
+        [
+            ("cache".to_owned(), shown(home.clone())),
+            (
+                "mirrors".to_owned(),
+                Value::List(vec![
+                    home.join("lab").display().to_string(),
+                    home.join("gone").display().to_string()
+                ])
+            ),
+            ("push_to".to_owned(), shown(home.join("out"))),
+        ]
+    );
+    let error = set(&var, "push_to", &values(&["~ada/lab"]), Some(&here), FINE).unwrap_err();
+    assert_eq!(
+        error.message,
+        "push_to cannot take the folder ~ada/lab: fetchloom takes ~ for your own home folder alone, not another's"
+    );
+    let changed = set(&var, "cache", &values(&["./gone"]), Some(&here), FINE).unwrap();
+    assert!(changed.missing.is_empty(), "a run makes its cache");
 }
 
 /// a whole number is written as a number, a switch as true or false, and a folder or a level as
@@ -184,10 +226,12 @@ fn each_value_is_written_as_toml_reads_it() {
         ("mirrors_only", "1"),
         ("resources", "lean"),
         ("push_to", "2024"),
+        ("jobs", "+5"),
     ] {
-        set(&var, key, &values(&[value]), Some(folder.path())).unwrap();
+        set(&var, key, &values(&[value]), Some(folder.path()), FINE).unwrap();
     }
     let text = fs::read_to_string(&path).unwrap();
+    assert!(text.ends_with("\njobs = 5\n"), "{text}");
     assert!(
         text.starts_with(
             "ask_above = 1000000\nmemory = \"512M\"\nmirrors_only = true\nresources = \"lean\"\npush_to = "
@@ -208,9 +252,9 @@ fn each_value_is_written_as_toml_reads_it() {
 #[test]
 fn a_change_to_what_is_there_writes_nothing() {
     let (_folder, path, var) = settings("settings.toml", Some("jobs = \"16\"\n"));
-    let changed = set(&var, "jobs", &values(&["16"]), None).unwrap();
+    let changed = set(&var, "jobs", &values(&["16"]), None, FINE).unwrap();
     assert!(!changed.written && !changed.created, "{changed:?}");
-    let changed = unset(&var, "mirrors").unwrap();
+    let changed = unset(&var, "mirrors", FINE).unwrap();
     assert!(!changed.written, "{changed:?}");
     assert_eq!(fs::read_to_string(&path).unwrap(), "jobs = \"16\"\n");
 }
@@ -222,13 +266,13 @@ fn unset_takes_the_key_out_and_keeps_the_comments() {
     let text =
         "# the lab's settings\njobs = 16 # fast\nmirrors = [\"/mnt/lab\"]\n# a typo\njbos = 4\n";
     let (_folder, path, var) = settings("settings.toml", Some(text));
-    let changed = unset(&var, "jobs").unwrap();
+    let changed = unset(&var, "jobs", FINE).unwrap();
     assert!(changed.written && changed.after.is_none(), "{changed:?}");
     assert_eq!(
         changed.before.as_ref().and_then(read_as),
         Some(Value::Text("16".to_owned()))
     );
-    unset(&var, "jbos").unwrap();
+    unset(&var, "jbos", FINE).unwrap();
     assert_eq!(
         fs::read_to_string(&path).unwrap(),
         "# the lab's settings\nmirrors = [\"/mnt/lab\"]\n# a typo\n"
@@ -242,6 +286,7 @@ fn an_unknown_key_names_the_nearest_setting() {
     let (_folder, path, var) = settings("settings.toml", None);
     for (key, message, help) in [
         ("jbos", "jbos is not a setting", "did you mean `jobs`?"),
+        ("JOBS", "JOBS is not a setting", "did you mean `jobs`?"),
         (
             "FETCHLOOM_PUSH_TO",
             "FETCHLOOM_PUSH_TO is not a setting",
@@ -254,8 +299,8 @@ fn an_unknown_key_names_the_nearest_setting() {
         ),
     ] {
         for error in [
-            set(&var, key, &values(&["1"]), None).unwrap_err(),
-            unset(&var, key).unwrap_err(),
+            set(&var, key, &values(&["1"]), None, FINE).unwrap_err(),
+            unset(&var, key, FINE).unwrap_err(),
         ] {
             assert_eq!(error.kind, Kind::Usage, "{key}");
             assert_eq!(error.message, message, "{key}");
@@ -270,7 +315,7 @@ fn an_unknown_key_names_the_nearest_setting() {
 fn a_file_that_is_not_toml_is_left_alone() {
     let text = "jobs = 8\nmirrors = [\n";
     let (_folder, path, var) = settings("settings.toml", Some(text));
-    let error = set(&var, "jobs", &values(&["16"]), None).unwrap_err();
+    let error = set(&var, "jobs", &values(&["16"]), None, FINE).unwrap_err();
     assert!(
         error.message.starts_with(&format!(
             "the settings file {} is not valid TOML at line 2",
@@ -290,12 +335,12 @@ fn the_file_is_made_when_missing_and_keeps_its_permissions() {
     use std::os::unix::fs::PermissionsExt;
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     let (_folder, path, var) = settings("new/fetchloom/settings.toml", None);
-    let changed = set(&var, "jobs", &values(&["16"]), None).unwrap();
+    let changed = set(&var, "jobs", &values(&["16"]), None, FINE).unwrap();
     assert!(changed.created && changed.written, "{changed:?}");
     assert_eq!(fs::read_to_string(&path).unwrap(), "jobs = 16\n");
     assert_eq!(mode(&path), 0o600);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-    set(&var, "jobs", &values(&["8"]), None).unwrap();
+    set(&var, "jobs", &values(&["8"]), None, FINE).unwrap();
     assert_eq!(mode(&path), 0o644);
 
     let (folder, target, _) = settings("dotfiles/settings.toml", Some("jobs = 8\n"));
@@ -303,7 +348,7 @@ fn the_file_is_made_when_missing_and_keeps_its_permissions() {
     std::os::unix::fs::symlink(&target, &link).unwrap();
     let named = link.clone().into_os_string();
     let var = move |name: &str| (name == "FETCHLOOM_SETTINGS").then(|| named.clone());
-    let changed = set(&var, "jobs", &values(&["4"]), None).unwrap();
+    let changed = set(&var, "jobs", &values(&["4"]), None, FINE).unwrap();
     assert_eq!(changed.path, fs::canonicalize(&target).unwrap());
     assert!(
         fs::symlink_metadata(&link)
@@ -312,6 +357,70 @@ fn the_file_is_made_when_missing_and_keeps_its_permissions() {
             .is_symlink()
     );
     assert_eq!(fs::read_to_string(&target).unwrap(), "jobs = 4\n");
+}
+
+/// a read-only settings file, as a lab marks the file it shares, is refused and left as it was,
+/// though the folder would let a new file take its place.
+#[test]
+fn a_read_only_file_is_refused_and_left_as_it_was() {
+    let text = "# the lab's, do not edit\njobs = 4\n";
+    let (_folder, path, var) = settings("settings.toml", Some(text));
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&path, permissions).unwrap();
+    let error = set(&var, "jobs", &values(&["12"]), None, FINE).unwrap_err();
+    assert_eq!(
+        error.message,
+        format!(
+            "the settings file {} is read-only, so it was left as it is",
+            path.display()
+        )
+    );
+    assert!(
+        error.help.as_deref().unwrap().contains("chmod u+w"),
+        "{error:?}"
+    );
+    assert!(unset(&var, "jobs", FINE).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    assert!(fs::metadata(&path).unwrap().permissions().readonly());
+}
+
+/// changes made at once each read the file the one before wrote, so every key stays, and a file
+/// holding only a heading comment keeps it at the top.
+#[test]
+fn changes_at_once_keep_every_key() {
+    let (_folder, path, var) = settings("settings.toml", Some("# race test\n"));
+    let changes = [
+        ("jobs", "3"),
+        ("host_jobs", "2"),
+        ("retries", "5"),
+        ("timeout", "60"),
+        ("ask_above", "20G"),
+        ("cache_budget", "50G"),
+        ("build_floor", "2G"),
+        ("memory", "512M"),
+        ("most_files", "200000"),
+        ("archive_ratio", "100"),
+    ];
+    let start = std::sync::Barrier::new(changes.len());
+    std::thread::scope(|scope| {
+        for (key, value) in changes {
+            let (start, var) = (&start, &var);
+            scope.spawn(move || {
+                start.wait();
+                set(var, key, &values(&[value]), None, FINE).unwrap();
+            });
+        }
+    });
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("# race test\n"), "{text}");
+    let kept: Vec<String> = read(&path).into_iter().map(|(key, _)| key).collect();
+    for (key, _) in changes {
+        assert!(
+            kept.iter().any(|kept| kept == key),
+            "{key} was lost: {text}"
+        );
+    }
 }
 
 /// a variable overrides a key while it is set, and an empty one only where it clears the key.

@@ -551,7 +551,7 @@ fn a_kept_changed_copy_never_replaces_a_file_already_there() -> Result {
     let stderr = text(&synced.stderr)?;
     assert_eq!(synced.status.code(), Some(0), "{stderr}");
     assert!(
-        stderr.contains("the changed copy is kept as data/iris/iris.csv.changed.2"),
+        stderr.contains("the changed copy is kept as data/iris/iris.csv.changed.2\n  help: if no one meant to change the file, delete data/iris/iris.csv.changed.2; to edit a dataset's files, set copy = true for it in data.toml\n"),
         "{stderr}"
     );
     assert_eq!(
@@ -2059,6 +2059,31 @@ fn a_linked_data_folder_is_refused_with_advice_that_works() -> Result {
     Ok(())
 }
 
+/// the survey of a data folder reached through a link stops before it reads anything there, so
+/// status names no file of the folder the link leads to.
+#[cfg(unix)]
+#[test]
+fn status_reads_nothing_through_a_linked_data_folder() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let data = sandbox.work().join("data");
+    crate::support::delete_folder(&data)?;
+    let elsewhere = sandbox.folder("elsewhere")?;
+    fs::create_dir_all(elsewhere.join("iris"))?;
+    fs::write(elsewhere.join("iris").join("secret.txt"), "not yours\n")?;
+    std::os::unix::fs::symlink(&elsewhere, &data)?;
+    let output = sandbox.run(&["--json", "status"])?;
+    let document = json(&output)?;
+    assert_eq!(output.status.code(), Some(50), "{document}");
+    assert_eq!(
+        document["errors"][0]["kind"], "project.invalid",
+        "{document}"
+    );
+    assert!(!document.to_string().contains("secret.txt"), "{document}");
+    Ok(())
+}
+
 /// an owner file far larger than any fetchloom writes stands in for a damaged one.
 #[test]
 fn a_project_that_cannot_be_locked_is_named_plainly() -> Result {
@@ -2638,6 +2663,43 @@ pub(crate) fn writable(root: &std::path::Path, yes: bool) -> Result {
     Ok(())
 }
 
+/// a folder where fetchloom keeps a file of its own, the cache's lock or the project's list of
+/// placed files, is named with what to do about it.
+#[test]
+fn a_folder_in_place_of_a_file_fetchloom_keeps_is_named_with_the_fix() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let lock = sandbox.cache().join("gc.lock");
+    delete(&lock)?;
+    fs::create_dir(&lock)?;
+    let output = sandbox.run(&["sync"])?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(50), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "{} is a folder where fetchloom keeps its lock file: remove that folder",
+            lock.display()
+        )),
+        "{stderr}"
+    );
+    fs::remove_dir(&lock)?;
+    let state = sandbox.work().join(".fetchloom").join("state");
+    delete(&state)?;
+    fs::create_dir(&state)?;
+    let output = sandbox.run(&["sync"])?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(50), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "help: remove the folder {}, where fetchloom keeps that list",
+            state.display()
+        )),
+        "{stderr}"
+    );
+    Ok(())
+}
+
 /// a job often syncs before it reads, on a checkout it may not write.
 #[cfg(unix)]
 #[test]
@@ -2798,9 +2860,12 @@ fn a_sync_past_the_cache_budget_stops_without_yes_and_warns_with_it() -> Result 
     let document = json(&output)?;
     let error = &document["errors"][0];
     assert_eq!(error["kind"], "unconfirmed", "{document}");
-    assert_eq!(
-        error["message"],
-        "this sync would bring the cache to 2.0 KiB, past the 1.5 KiB cache_budget"
+    // the cache holds one as its disk stores it, in whole blocks, and two adds its bytes
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with("this sync would bring the cache to ")
+            && message.ends_with(", past the 1.5 KiB cache_budget"),
+        "{document}"
     );
     assert_eq!(
         error["details"],
@@ -2815,9 +2880,10 @@ fn a_sync_past_the_cache_budget_stops_without_yes_and_warns_with_it() -> Result 
     let output = run(&["--json", "sync", "--yes"])?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
     let document = json(&output)?;
-    assert_eq!(
-        crate::support::warning(&document, "cache.over_budget")["message"],
-        "this sync brings the cache to 2.0 KiB, past the 1.5 KiB cache_budget",
+    let warned = crate::support::warning(&document, "cache.over_budget")["message"].to_string();
+    assert!(
+        warned.contains("this sync brings the cache to ")
+            && warned.contains(", past the 1.5 KiB cache_budget"),
         "{document}"
     );
     assert!(fresh.join("data").join("two").exists());
@@ -2825,12 +2891,133 @@ fn a_sync_past_the_cache_budget_stops_without_yes_and_warns_with_it() -> Result 
     let info = json(&run(&["--json", "cache"])?)?;
     assert_eq!(info["result"]["budget"], 1536, "{info}");
     assert_eq!(info["result"]["bytes"], 2048, "{info}");
+    // a disk stores each file in whole blocks, so the files take at least their bytes there
+    if cfg!(unix) {
+        assert!(info["result"]["on_disk"].as_u64() >= Some(2048), "{info}");
+    }
     let told = text(&run(&["cache"])?.stderr)?;
     assert!(
-        told.contains(
-            "     Budget 2.0 KiB of 1.5 KiB used \u{b7} 512 B past it, so a sync that downloads more asks first\n"
-        ),
+        told.contains(" of 1.5 KiB used \u{b7} ")
+            && told.contains(" past it, so a sync that downloads more asks first\n"),
         "{told}"
+    );
+    Ok(())
+}
+
+/// the budget's question names the command that would pass it.
+#[test]
+fn an_add_past_the_cache_budget_is_named_as_an_add() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (one, two) = (vec![b'x'; 1024], vec![b'y'; 1024]);
+    let first = Server::start("/one.bin", vec![file(&one, "\"a\""), file(&one, "\"a\"")])?;
+    let second = Server::start("/two.bin", vec![file(&two, "\"b\""), file(&two, "\"b\"")])?;
+    sandbox.allow(&first.url);
+    sandbox.allow(&second.url);
+    let output = sandbox.run(&["add", &first.url])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    let fresh = clone(&sandbox, "fresh")?;
+    let empty = sandbox.folder("empty-cache")?;
+    let output = sandbox
+        .command_in(&fresh, &["--json", "add", &second.url])
+        .env("FETCHLOOM_CACHE", &empty)
+        .env("FETCHLOOM_CACHE_BUDGET", "1.5K")
+        .output()?;
+    let document = json(&output)?;
+    assert_eq!(output.status.code(), Some(1), "{document}");
+    let message = document["errors"][0]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        message.starts_with("this add would bring the cache to ")
+            && message.ends_with(", past the 1.5 KiB cache_budget"),
+        "{document}"
+    );
+    // two is what the add brings, so only one is offered for removal
+    assert_eq!(
+        document["errors"][0]["details"][1], "this project's largest dataset is one (1.0 KiB)",
+        "{document}"
+    );
+    Ok(())
+}
+
+/// a sync that must ask first says what it would download in the question alone: no line says
+/// the files are downloading before anyone said yes, and the line after a yes counts the same.
+#[test]
+fn a_download_that_needs_a_yes_is_told_only_once_it_starts() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (one, two) = (vec![b'x'; 1024], vec![b'y'; 1024]);
+    let first = Server::start("/one.bin", vec![file(&one, "\"a\""), file(&one, "\"a\"")])?;
+    let second = Server::start("/two.bin", vec![file(&two, "\"b\""), file(&two, "\"b\"")])?;
+    for server in [&first, &second] {
+        sandbox.allow(&server.url);
+        let output = sandbox.run(&["add", &server.url])?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    }
+    let fresh = clone(&sandbox, "fresh")?;
+    let empty = sandbox.folder("empty-cache")?;
+    let sync = |args: &[&str]| {
+        sandbox
+            .command_in(&fresh, args)
+            .env("FETCHLOOM_CACHE", &empty)
+            .env("FETCHLOOM_ASK_ABOVE", "1K")
+            .output()
+    };
+    let refused = sync(&["sync"])?;
+    let stderr = text(&refused.stderr)?;
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains("Downloading"), "{stderr}");
+    assert!(
+        stderr.contains("downloading 2 files needs 2.0 KiB, and fetchloom cannot ask you here"),
+        "{stderr}"
+    );
+    let agreed = sync(&["sync", "--yes"])?;
+    let stderr = text(&agreed.stderr)?;
+    assert_eq!(agreed.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("Downloading 2 files \u{b7} 2.0 KiB"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// a sync that cannot get one dataset's files still places the datasets whose files are all on
+/// this machine, and its error names the one that waits.
+#[test]
+fn a_sync_that_lacks_some_files_places_the_datasets_it_has_whole() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (one, two) = (vec![b'x'; 1024], vec![b'y'; 1024]);
+    let first = Server::start("/one.bin", vec![file(&one, "\"a\"")])?;
+    let second = Server::start("/two.bin", vec![file(&two, "\"b\"")])?;
+    for server in [&first, &second] {
+        sandbox.allow(&server.url);
+        let output = sandbox.run(&["add", &server.url])?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    }
+    let hex = sha256_hex(&two);
+    delete(
+        &sandbox
+            .cache()
+            .join("objects")
+            .join(&hex[..2])
+            .join(&hex[2..]),
+    )?;
+    let fresh = clone(&sandbox, "fresh")?;
+    let output = sandbox
+        .command_in(&fresh, &["--json", "sync", "--offline"])
+        .output()?;
+    let document = json(&output)?;
+    assert_eq!(output.status.code(), Some(20), "{document}");
+    assert_eq!(
+        document["errors"][0]["kind"], "offline.missing",
+        "{document}"
+    );
+    assert_eq!(fs::read(fresh.join("data/one/one.bin"))?, one, "{document}");
+    assert!(!fresh.join("data/two").exists(), "{document}");
+    let details = document["errors"][0]["details"].to_string();
+    assert!(
+        details.contains("placed one, whose files are all on this machine")
+            && details.contains("two waits for the files above"),
+        "{document}"
     );
     Ok(())
 }

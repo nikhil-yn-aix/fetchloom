@@ -3,6 +3,7 @@
 
 use std::ffi::OsString;
 use std::fmt;
+use std::io::{self, Read as _};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -32,6 +33,8 @@ const MOST_MEMORY: u64 = 4 << 30;
 
 /// the settings file's name, in fetchloom's folder beside the credentials file.
 const FILE: &str = "settings.toml";
+/// the most a settings file may hold: its few lines need far less, and a run reads it whole.
+const MOST_BYTES: u64 = 1 << 20;
 /// the keys the settings file takes, each with the variable that overrides it.
 const KEYS: [(&str, &str); 22] = [
     ("cache", "FETCHLOOM_CACHE"),
@@ -185,7 +188,7 @@ impl File {
         let Some(path) = path else {
             return Ok(File::default());
         };
-        let text = match std::fs::read_to_string(&path) {
+        let text = match text_at(&path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound && !named => {
                 return Ok(File {
@@ -206,6 +209,8 @@ impl File {
             Err(err) => {
                 let help = if named {
                     "unset FETCHLOOM_SETTINGS, or set it to a settings file fetchloom may read"
+                } else if err.kind() == io::ErrorKind::InvalidData {
+                    "move it away, or set FETCHLOOM_SETTINGS to a settings file fetchloom may read"
                 } else {
                     "check its permissions, or set FETCHLOOM_SETTINGS to a settings file fetchloom may read"
                 };
@@ -258,6 +263,41 @@ impl File {
     }
 }
 
+/// the text of the settings file at `path`, past a link to it: only a plain file's, since reading
+/// a device or a pipe there would never end, and only up to `MOST_BYTES`. `InvalidData`, saying
+/// what is there, for anything else.
+fn text_at(path: &Path) -> io::Result<String> {
+    plain(path)?;
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(MOST_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MOST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "it holds more than {}, far more than any settings take",
+                units::size(MOST_BYTES)
+            ),
+        ));
+    }
+    Ok(text)
+}
+
+/// whether what is at `path`, past a link, is a plain file: `NotFound` when nothing is, and
+/// `InvalidData`, saying what it is, for a folder, a device or a pipe.
+fn plain(path: &Path) -> io::Result<()> {
+    let meta = std::fs::metadata(path)?;
+    let what = if meta.is_dir() {
+        "it is a folder, not a file"
+    } else if !meta.is_file() {
+        "it is a device or a pipe, not a plain file"
+    } else {
+        return Ok(());
+    };
+    Err(io::Error::new(io::ErrorKind::InvalidData, what))
+}
+
 /// where the settings file is: the one `FETCHLOOM_SETTINGS` names, which must then be there, else
 /// `settings.toml` in fetchloom's folder, or none without a folder for it.
 fn located(var: Var<'_>) -> (Option<PathBuf>, bool) {
@@ -306,7 +346,31 @@ fn parse(path: &Path, text: &str) -> Result<Vec<(String, Value)>, Error> {
     table(path, text)?
         .into_iter()
         .map(|(key, value)| {
-            if !KEYS.iter().any(|(known, _)| *known == key) {
+            let setting = |name: &str| KEYS.iter().any(|(known, _)| *known == name);
+            if let toml::Value::Table(inner) = &value
+                && !setting(&key)
+            {
+                // settings under a heading, as `[settings]`, are settings in the wrong place
+                let error = if inner.keys().any(|inner| setting(inner)) {
+                    invalid(format!(
+                        "the settings file {} puts settings under [{key}], and they go at its top, with no [{key}] line",
+                        path.display()
+                    ))
+                    .help(format!(
+                        "take out the [{key}] line, so the settings below it are at the top"
+                    ))
+                } else {
+                    invalid(format!(
+                        "the settings file {} has a [{key}] table, which is not a setting",
+                        path.display()
+                    ))
+                    .help(format!(
+                        "run `fetchloom settings unset {key}` to take it out, with what it holds"
+                    ))
+                };
+                return Err(error);
+            }
+            if !setting(&key) {
                 let variable = format!("FETCHLOOM_{}", key.to_ascii_uppercase());
                 if OTHERS.contains(&variable.as_str()) {
                     return Err(Error::new(
@@ -317,7 +381,7 @@ fn parse(path: &Path, text: &str) -> Result<Vec<(String, Value)>, Error> {
                         ),
                     )
                     .help(format!(
-                        "remove {key} from the settings file and set {variable} instead"
+                        "run `fetchloom settings unset {key}` and set {variable} instead"
                     )));
                 }
                 let error = invalid(format!(
@@ -455,8 +519,23 @@ impl Settings {
     /// every setting, from the environment `var` reads, else from `file`, else from `machine` and
     /// the defaults. `usage` names the variable or key, and what it takes, when one holds another.
     pub(crate) fn read(var: Var<'_>, file: File, machine: Machine) -> Result<Settings, Error> {
+        Settings::read_asked(var, file, machine, None)
+    }
+
+    /// [`Settings::read`], where the value `file` holds for `asked` is one the command line gave,
+    /// to be saved, so a message names it as given there rather than as the file's.
+    fn read_asked(
+        var: Var<'_>,
+        file: File,
+        machine: Machine,
+        asked: Option<&str>,
+    ) -> Result<Settings, Error> {
         let defaults = Settings::defaults(machine);
-        let given = Given { var, file: &file };
+        let given = Given {
+            var,
+            file: &file,
+            asked,
+        };
         let resources = level(&given)?;
         let limits = resources.value.limits(machine);
         let memory = size(
@@ -610,6 +689,8 @@ fn most_files(memory: Set<u64>) -> Set<usize> {
 struct Given<'a> {
     var: Var<'a>,
     file: &'a File,
+    /// the key whose value in `file` the command line gave, as `settings set` checks it.
+    asked: Option<&'a str>,
 }
 
 impl Given<'_> {
@@ -630,11 +711,8 @@ impl Given<'_> {
             Value::Text(text) => split(text),
             Value::List(items) => items.clone(),
         };
-        Some((
-            items,
-            Origin::File,
-            format!("{key} in the settings file {}", self.file_path().display()),
-        ))
+        let (origin, named) = self.in_file(key);
+        Some((items, origin, named))
     }
 
     /// the text `key` holds as it is, never split at commas, since a folder's name may hold one,
@@ -646,11 +724,20 @@ impl Given<'_> {
         let Value::Text(text) = self.file.get(key)? else {
             return None;
         };
-        Some((
-            OsString::from(text),
+        let (origin, named) = self.in_file(key);
+        Some((OsString::from(text), origin, named))
+    }
+
+    /// where the value the settings file holds for `key` came from, and how to name it: the
+    /// command line's, to be saved, by the key alone, else the file's.
+    fn in_file(&self, key: &str) -> (Origin, String) {
+        if self.asked == Some(key) {
+            return (Origin::Flag, key.to_owned());
+        }
+        (
             Origin::File,
             format!("{key} in the settings file {}", self.file_path().display()),
-        ))
+        )
     }
 
     /// what the variable for `key` holds, and its name: a nonempty value, or an empty one for a
@@ -693,6 +780,12 @@ fn split(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// every key the settings file takes.
+#[cfg(test)]
+pub(crate) fn keys() -> impl Iterator<Item = &'static str> {
+    KEYS.iter().map(|(key, _)| *key)
+}
+
 /// the variable that sets `key`.
 pub(crate) fn variable(key: &str) -> &'static str {
     KEYS.iter()
@@ -727,10 +820,11 @@ pub(crate) fn misnamed(names: impl IntoIterator<Item = OsString>) -> Vec<(String
         .collect()
 }
 
-/// how to undo a bad value: unset the variable, or remove the key from the file.
+/// how to undo a bad value: unset the variable, or take the key out of the settings file, or,
+/// for one the command line gave to be saved, leave it out.
 fn undo(origin: Origin, key: &str) -> String {
     match origin {
-        Origin::File => format!("remove {key} from the settings file"),
+        Origin::File | Origin::Flag => format!("run `fetchloom settings unset {key}`"),
         _ => format!("unset {}", variable(key)),
     }
 }
@@ -765,19 +859,65 @@ fn count<T: FromStr + PartialOrd + fmt::Display + Copy>(
         })
 }
 
+/// a byte size as a person writes it or fetchloom prints it: a whole or decimal number, then
+/// maybe a unit, in any case and after a space or not: `B`; `K`, `M`, `G`, `T` or `KiB` to `TiB`
+/// for powers of 1024; `KB` to `TB` for powers of 1000. a bare number is bytes, so `10G`,
+/// `10GiB` and `10.0 GiB` are the same and `10GB` is 10 000 000 000 bytes. none for what is no
+/// size.
+fn bytes_in(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let end = text
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(text.len());
+    let (number, unit) = (&text[..end], text[end..].trim_start());
+    let (base, power): (u64, u32) = match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => (1, 0),
+        "k" | "kib" => (1024, 1),
+        "m" | "mib" => (1024, 2),
+        "g" | "gib" => (1024, 3),
+        "t" | "tib" => (1024, 4),
+        "kb" => (1000, 1),
+        "mb" => (1000, 2),
+        "gb" => (1000, 3),
+        "tb" => (1000, 4),
+        _ => return None,
+    };
+    let multiplier = base.pow(power);
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    if !digits(whole) || (number.contains('.') && !digits(fraction)) {
+        return None;
+    }
+    let whole = whole.parse::<u64>().ok()?.checked_mul(multiplier)?;
+    // carry decimal digits from the right so rounding needs no precision-sized integer
+    let fraction = fraction.bytes().rev().fold(0, |tail, digit| {
+        (tail + u64::from(digit - b'0') * multiplier) / 10
+    });
+    whole.checked_add(fraction)
+}
+
+/// the bytes `text` gives `named`, or the message for what is no size, or a size of none.
+fn sized(named: &str, text: &str) -> Result<u64, String> {
+    match bytes_in(text) {
+        Some(0) => Err(format!(
+            "{named} is \"{text}\", and a size is at least 1 byte"
+        )),
+        Some(bytes) => Ok(bytes),
+        None => Err(format!(
+            "{named} is \"{text}\", which is not a size such as 512M or 4G"
+        )),
+    }
+}
+
 /// the byte size `key` holds, such as `512M` or `4G`, or `default`.
 fn size(given: &Given<'_>, key: &str, default: Set<u64>) -> Result<Set<u64>, Error> {
     let Some((text, origin, named)) = given.get(key) else {
         return Ok(default);
     };
-    units::bytes(&text)
+    sized(&named, &text)
         .map(|value| Set { value, origin })
-        .ok_or_else(|| {
-            Error::new(
-                Kind::Usage,
-                format!("{named} is \"{text}\", which is not a size such as 512M or 4G"),
-            )
-            .help(format!(
+        .map_err(|message| {
+            Error::new(Kind::Usage, message).help(format!(
                 "{} to use the default of {}, or set it to a size such as 512M or 4G",
                 undo(origin, key),
                 units::size(default.value)
@@ -791,17 +931,13 @@ fn optional_size(given: &Given<'_>, key: &str, unset: &str) -> Result<Set<Option
     let Some((text, origin, named)) = given.get(key) else {
         return Ok(Set::default(None));
     };
-    units::bytes(&text)
+    sized(&named, &text)
         .map(|value| Set {
             value: Some(value),
             origin,
         })
-        .ok_or_else(|| {
-            Error::new(
-                Kind::Usage,
-                format!("{named} is \"{text}\", which is not a size such as 512M or 4G"),
-            )
-            .help(format!(
+        .map_err(|message| {
+            Error::new(Kind::Usage, message).help(format!(
                 "{} {unset}, or set it to a size such as 512M or 4G",
                 undo(origin, key)
             ))
@@ -997,7 +1133,7 @@ fn mirrors(given: &Given<'_>, key: &str) -> Result<Set<Vec<Location>>, Error> {
         return Ok(Set::default(Vec::new()));
     };
     let base = match origin {
-        Origin::File => given.file_path().parent(),
+        Origin::File | Origin::Flag => given.file_path().parent(),
         _ => None,
     };
     let mut mirrors = Vec::new();
@@ -1052,7 +1188,7 @@ fn push_target(given: &Given<'_>, key: &str) -> Result<Set<Option<Location>>, Er
         });
     }
     let base = match origin {
-        Origin::File => given.file_path().parent(),
+        Origin::File | Origin::Flag => given.file_path().parent(),
         _ => None,
     };
     let shown = crate::shown::mask_typed(text.trim());

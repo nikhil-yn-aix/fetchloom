@@ -9,14 +9,18 @@ use std::path::{Component, Path, PathBuf};
 use toml_edit::{DocumentMut, Item};
 
 use super::{
-    BOOLEANS, CLEARED, File, KEYS, LISTS, OTHERS, Origin, Settings, Value, located, parse, split,
-    table, undo,
+    BOOLEANS, CLEARED, File, KEYS, LISTS, OTHERS, Settings, Value, located, parse, plain, split,
+    table, text_at,
 };
 use crate::error::{Error, Kind};
 use crate::machine::{Machine, Var};
 
 /// the keys whose text stays text even when it is a whole number.
 const WORDS: [&str; 3] = ["cache", "push_to", "resources"];
+
+/// what a run checks of its settings past reading each one, as that `mirrors_only` has mirrors to
+/// ask, so a change that would leave every run stopping there is refused.
+pub(crate) type Usable<'a> = &'a dyn Fn(&Settings) -> Result<(), Error>;
 
 /// what `set` or `unset` did to the settings file.
 #[derive(Debug)]
@@ -31,22 +35,38 @@ pub(crate) struct Changed {
     pub(crate) written: bool,
     /// whether the change made the file.
     pub(crate) created: bool,
+    /// what still stops every run reading the file, which was there before the change.
+    pub(crate) broken: Option<Error>,
+    /// the mirror or push folders the new value names that are not there.
+    pub(crate) missing: Vec<PathBuf>,
 }
 
 /// sets `name` to `values` in the settings file `var` locates: for a list, every value, each split
 /// at commas as its variable is, else the one value, a relative folder taken from `here`. a value
-/// a run would refuse is refused with the reader's message, and nothing is written.
+/// a run would refuse, or one that leaves a file every run stops at, as `usable` and the reader
+/// tell, is refused with their message, and nothing is written.
 pub(crate) fn set(
     var: Var<'_>,
     name: &str,
     values: &[String],
     here: Option<&Path>,
+    usable: Usable<'_>,
 ) -> Result<Changed, Error> {
     let key = known(name)?;
-    let value = given(key, values, here)?;
-    let (path, text, found) = open(var)?;
-    let mut document = document(&path, &text)?;
+    let home = crate::machine::home(var);
+    let places = Places {
+        here,
+        home: home.as_deref(),
+    };
+    let value = given(key, values, places)?;
     let after = written_as(key, &value);
+    let Opened {
+        path,
+        text,
+        found,
+        held: _held,
+    } = open(var, true)?;
+    let mut document = document(&path, &text)?;
     check(key, &after, &path)?;
     let before = document.get(key).and_then(Item::as_value).cloned();
     let mut changed = Changed {
@@ -56,8 +76,11 @@ pub(crate) fn set(
         after: Some(after.clone()),
         written: false,
         created: !found,
+        broken: None,
+        missing: missing(key, &value),
     };
     if before.is_some() && before.as_ref().and_then(read_as) == read_as(&after) {
+        changed.broken = whole(&changed.path, &text, &text, usable)?;
         return Ok(changed);
     }
     match document.get_mut(key) {
@@ -68,19 +91,25 @@ pub(crate) fn set(
             *held.decor_mut() = decor;
         }
         Some(item) => *item = Item::Value(after),
-        None => {
-            document.insert(key, Item::Value(after));
-        }
+        None => appended(&mut document, key, after),
     }
-    write(&changed.path, &document.to_string(), found)?;
+    let written = document.to_string();
+    changed.broken = whole(&changed.path, &text, &written, usable)?;
+    write(&changed.path, &written, found)?;
     changed.written = true;
     Ok(changed)
 }
 
 /// takes `name` out of the settings file `var` locates: a setting, or a key the file holds that
-/// is none, so a mistake that stops every run can be taken out too. comments above it stay.
-pub(crate) fn unset(var: Var<'_>, name: &str) -> Result<Changed, Error> {
-    let (path, text, found) = open(var)?;
+/// is none, so a mistake that stops every run can be taken out too. comments above it stay. a
+/// removal that leaves a file every run stops at, as `usable` and the reader tell, is refused.
+pub(crate) fn unset(var: Var<'_>, name: &str, usable: Usable<'_>) -> Result<Changed, Error> {
+    let Opened {
+        path,
+        text,
+        found,
+        held: _held,
+    } = open(var, false)?;
     let mut document = document(&path, &text)?;
     if !document.contains_key(name) {
         known(name)?;
@@ -93,12 +122,48 @@ pub(crate) fn unset(var: Var<'_>, name: &str) -> Result<Changed, Error> {
         after: None,
         written: false,
         created: false,
+        broken: None,
+        missing: Vec::new(),
     };
-    if removed(&mut document, name) {
-        write(&changed.path, &document.to_string(), found)?;
-        changed.written = true;
+    if !removed(&mut document, name) {
+        changed.broken = whole(&changed.path, &text, &text, usable)?;
+        return Ok(changed);
     }
+    let written = document.to_string();
+    changed.broken = whole(&changed.path, &text, &written, usable)?;
+    write(&changed.path, &written, found)?;
+    changed.written = true;
     Ok(changed)
+}
+
+/// what stops every run reading the settings file at `path` once it holds `after`, where it was
+/// there with `before` too, so a change cannot be blamed for it; a usage error where the change
+/// brings it, so nothing is written.
+fn whole(
+    path: &Path,
+    before: &str,
+    after: &str,
+    usable: Usable<'_>,
+) -> Result<Option<Error>, Error> {
+    let Err(stops) = reads(path, after, usable) else {
+        return Ok(None);
+    };
+    if before == after || reads(path, before, usable).is_err() {
+        return Ok(Some(stops));
+    }
+    Err(stops.detail("nothing was saved, since every run would stop at this"))
+}
+
+/// reads the settings as a run would from a settings file at `path` holding `text`, with no
+/// variable set, then checks them as `usable` does.
+fn reads(path: &Path, text: &str, usable: Usable<'_>) -> Result<(), Error> {
+    let file = File {
+        path: Some(path.to_owned()),
+        values: parse(path, text)?,
+        found: true,
+        bypassed: None,
+    };
+    usable(&Settings::read(&|_| None, file, Machine::default())?)
 }
 
 /// the variable that gives `key` a value for this run in place of the settings file, when one is
@@ -127,10 +192,12 @@ fn known(name: &str) -> Result<&'static str, Error> {
         )));
     }
     let error = Error::new(Kind::Usage, format!("{name} is not a setting"));
-    // a variable's name, as FETCHLOOM_JOBS, means its key
+    // a variable's name, as FETCHLOOM_JOBS, or the key in capitals, means the key
     let meant = KEYS
         .iter()
-        .find(|(_, variable)| variable.eq_ignore_ascii_case(name))
+        .find(|(key, variable)| {
+            variable.eq_ignore_ascii_case(name) || key.eq_ignore_ascii_case(name)
+        })
         .map(|(key, _)| *key)
         .or_else(|| crate::name::closest(name, KEYS.map(|(key, _)| key)));
     Err(match meant {
@@ -143,12 +210,12 @@ fn known(name: &str) -> Result<&'static str, Error> {
 }
 
 /// what the command line gives `key`, as the settings file would hold it.
-fn given(key: &str, values: &[String], here: Option<&Path>) -> Result<Value, Error> {
+fn given(key: &str, values: &[String], places: Places<'_>) -> Result<Value, Error> {
     if LISTS.contains(&key) {
         let items = values
             .iter()
             .flat_map(|value| split(value))
-            .map(|item| from(key, item, here))
+            .map(|item| from(key, item, places))
             .collect::<Result<_, _>>()?;
         return Ok(Value::List(items));
     }
@@ -167,13 +234,42 @@ fn given(key: &str, values: &[String], here: Option<&Path>) -> Result<Value, Err
             )),
         );
     }
-    Ok(Value::Text(from(key, value.to_owned(), here)?))
+    Ok(Value::Text(from(key, value.to_owned(), places)?))
 }
 
-/// `text` from the command line, a relative folder for `key` taken from `here`, the current
-/// folder, since the settings file takes one from its own folder instead. a web address or a
-/// bucket stays as it is, told apart as a mirror is.
-fn from(key: &str, text: String, here: Option<&Path>) -> Result<String, Error> {
+/// the folders `value` names for `key` that are not there: a mirror's, which runs skip until it
+/// is, or the push folder, which the first push makes. a run makes the cache folder itself.
+fn missing(key: &str, value: &Value) -> Vec<PathBuf> {
+    if !matches!(key, "mirrors" | "push_to") {
+        return Vec::new();
+    }
+    let items = match value {
+        Value::Text(text) => std::slice::from_ref(text),
+        Value::List(items) => items.as_slice(),
+    };
+    items
+        .iter()
+        .filter_map(|item| match crate::mirror::Location::parse(item, None) {
+            Ok(crate::mirror::Location::Folder(folder)) if !folder.exists() => Some(folder),
+            _ => None,
+        })
+        .collect()
+}
+
+/// the folders a folder given on the command line may lead from.
+#[derive(Clone, Copy)]
+struct Places<'a> {
+    /// the current folder, which a relative folder is taken from.
+    here: Option<&'a Path>,
+    /// the home folder, which a leading `~` names.
+    home: Option<&'a Path>,
+}
+
+/// `text` from the command line, a relative folder for `key` taken from the current folder,
+/// since the settings file takes one from its own folder instead, and a leading `~` as the home
+/// folder, as a shell takes it outside quotes. a web address or a bucket stays as it is, told
+/// apart as a mirror is.
+fn from(key: &str, text: String, places: Places<'_>) -> Result<String, Error> {
     let names_folder = match key {
         "cache" => true,
         "push_to" | "mirrors" => matches!(
@@ -192,7 +288,37 @@ fn from(key: &str, text: String, here: Option<&Path>) -> Result<String, Error> {
         )
         .help("give the folder from the top, as /mnt/lab/fetchloom")
     };
-    let Some(here) = here else {
+    let as_text = |folder: PathBuf, from: &Path| {
+        folder.into_os_string().into_string().map_err(|_| {
+            refused(format!(
+                "{} holds a name that is not text, which the settings file cannot hold",
+                from.display()
+            ))
+        })
+    };
+    if let Some(rest) = text.strip_prefix('~') {
+        let rest = match rest.chars().next() {
+            None => "",
+            Some(first) if std::path::is_separator(first) => &rest[first.len_utf8()..],
+            Some(_) => {
+                return Err(refused(
+                    "fetchloom takes ~ for your own home folder alone, not another's".to_owned(),
+                ));
+            }
+        };
+        let Some(home) = places.home else {
+            return Err(refused(
+                "~ stands for the home folder, and no home folder is set".to_owned(),
+            ));
+        };
+        let folder = if rest.is_empty() {
+            home.to_path_buf()
+        } else {
+            home.join(rest)
+        };
+        return as_text(folder, home);
+    }
+    let Some(here) = places.here else {
         return Err(refused(
             "the current folder, which it is relative to, could not be read".to_owned(),
         ));
@@ -209,17 +335,25 @@ fn from(key: &str, text: String, here: Option<&Path>) -> Result<String, Error> {
         }
     }
     folder.extend(parts);
-    folder.into_os_string().into_string().map_err(|_| {
-        refused(format!(
-            "{} holds a name that is not text, which the settings file cannot hold",
-            here.display()
-        ))
-    })
+    as_text(folder, here)
 }
 
-/// the settings file `var` locates, past a link to it, with its text, empty while it is not
-/// there, and whether it is.
-fn open(var: Var<'_>) -> Result<(PathBuf, String, bool), Error> {
+/// the settings file as a change finds it.
+struct Opened {
+    /// where it is, past a link to it.
+    path: PathBuf,
+    /// its text, empty while it is not there.
+    text: String,
+    found: bool,
+    /// the lock that keeps a second change off the file until this one is written, so both stay.
+    /// none where the disk cannot lock, or where no folder holds the file yet and `open` was not
+    /// asked to make one.
+    held: Option<fs::File>,
+}
+
+/// the settings file `var` locates, read under its lock. `making` makes its folder when missing,
+/// to lock in it, as a set writes the file there.
+fn open(var: Var<'_>, making: bool) -> Result<Opened, Error> {
     let (path, _) = located(var);
     let path = path.ok_or_else(|| {
         Error::new(
@@ -238,13 +372,59 @@ fn open(var: Var<'_>) -> Result<(PathBuf, String, bool), Error> {
         })?,
         _ => path,
     };
-    match fs::read_to_string(&path) {
-        Ok(text) => Ok((path, text, true)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok((path, String::new(), false)),
-        Err(err) => Err(Error::io(
+    let unread = |err: &io::Error| {
+        Error::io(
             format_args!("could not read the settings file {}", path.display()),
-            &err,
-        )),
+            err,
+        )
+    };
+    // what is no file to change is told as such, before a lock is made beside it
+    match plain(&path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(unread(&err)),
+        _ => {}
+    }
+    let held = hold(&path, making)?;
+    let (text, found) = match text_at(&path) {
+        Ok(text) => (text, true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (String::new(), false),
+        Err(err) => return Err(unread(&err)),
+    };
+    Ok(Opened {
+        path,
+        text,
+        found,
+        held,
+    })
+}
+
+/// the lock on the settings file at `path`, taken on a file beside it, since a write replaces the
+/// settings file itself. `making` makes the folder first; else a missing folder, with no file to
+/// change, needs no lock.
+fn hold(path: &Path, making: bool) -> Result<Option<fs::File>, Error> {
+    let failed = |err: &io::Error| {
+        Error::io(
+            format_args!("could not lock the settings file {}", path.display()),
+            err,
+        )
+    };
+    let folder = path.parent().unwrap_or_else(|| Path::new("."));
+    if making {
+        fs::create_dir_all(folder).map_err(|err| failed(&err))?;
+    } else if !folder.is_dir() {
+        return Ok(None);
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(folder.join(format!(".{name}.lock")))
+        .map_err(|err| failed(&err))?;
+    match lock.lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => Ok(None),
+        Err(err) => Err(failed(&err)),
     }
 }
 
@@ -265,8 +445,8 @@ fn document(path: &Path, text: &str) -> Result<DocumentMut, Error> {
 }
 
 /// refuses `value` for `key` as a run reading it from the settings file at `path` would: the
-/// reader takes the line that would be written and reads the setting from it. where its help says
-/// to remove the key from the file, which a refused set leaves as it was, this one says to unset it.
+/// reader takes the line that would be written and reads the setting from it, naming the value as
+/// the command line gave it.
 fn check(key: &str, value: &toml_edit::Value, path: &Path) -> Result<(), Error> {
     let mut line = DocumentMut::new();
     line.insert(key, Item::Value(value.clone()));
@@ -276,22 +456,9 @@ fn check(key: &str, value: &toml_edit::Value, path: &Path) -> Result<(), Error> 
         found: true,
         bypassed: None,
     };
-    Settings::read(&|_| None, file, Machine::default())
+    Settings::read_asked(&|_| None, file, Machine::default(), Some(key))
         .map(drop)
-        .map_err(|error| {
-            let help = error.help.as_deref().map(|help| {
-                help.replacen(
-                    &undo(Origin::File, key),
-                    &format!("run `fetchloom settings unset {key}`"),
-                    1,
-                )
-            });
-            let error = error.detail("the settings file is as it was");
-            match help {
-                Some(help) => error.help(help),
-                None => error,
-            }
-        })
+        .map_err(|error| error.detail("nothing was saved"))
 }
 
 /// `value` for `key` as TOML writes it: a list as an array of text, a switch as true or false, a
@@ -306,12 +473,10 @@ fn written_as(key: &str, value: &Value) -> toml_edit::Value {
                 _ => text.as_str().into(),
             }
         }
-        Value::Text(text)
-            if !WORDS.contains(&key) && text.bytes().all(|byte| byte.is_ascii_digit()) =>
-        {
-            text.parse::<i64>()
-                .map_or_else(|_| text.as_str().into(), Into::into)
-        }
+        // as a run reads it, so `+5` is saved as 5
+        Value::Text(text) if !WORDS.contains(&key) && text.parse::<u64>().is_ok() => text
+            .parse::<i64>()
+            .map_or_else(|_| text.as_str().into(), Into::into),
         Value::Text(text) => text.as_str().into(),
     }
 }
@@ -328,6 +493,20 @@ fn read_as(value: &toml_edit::Value) -> Option<Value> {
             .collect::<Option<_>>()
             .map(Value::List),
         _ => None,
+    }
+}
+
+/// puts `key` last in `document`, below the comments that end it, as a file holding only a
+/// heading comment has them, so they stay above what is added.
+fn appended(document: &mut DocumentMut, key: &str, value: toml_edit::Value) {
+    let ending = document.trailing().as_str().unwrap_or_default().to_owned();
+    document.insert(key, Item::Value(value));
+    if ending.trim().is_empty() {
+        return;
+    }
+    document.set_trailing("");
+    if let Some((mut written, _)) = document.get_key_value_mut(key) {
+        written.leaf_decor_mut().set_prefix(ending);
     }
 }
 
@@ -391,11 +570,24 @@ fn write(path: &Path, text: &str, found: bool) -> Result<(), Error> {
     let folder = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(folder).map_err(|err| failed(&err))?;
     let kept = if found {
-        Some(
-            fs::metadata(path)
-                .map_err(|err| failed(&err))?
-                .permissions(),
-        )
+        let permissions = fs::metadata(path)
+            .map_err(|err| failed(&err))?
+            .permissions();
+        // the rename would replace a file its mode keeps from writes, which someone set so
+        if permissions.readonly() || !may_write(path) {
+            return Err(Error::new(
+                Kind::LocalIo,
+                format!(
+                    "the settings file {} is read-only, so it was left as it is",
+                    path.display()
+                ),
+            )
+            .help(format!(
+                "if it is yours to change, make it writable first, as `chmod u+w {}` does; else set FETCHLOOM_SETTINGS to a settings file of your own",
+                crate::suggested::shell_word(&path.to_string_lossy())
+            )));
+        }
+        Some(permissions)
     } else {
         None
     };
@@ -415,6 +607,17 @@ fn write(path: &Path, text: &str, found: bool) -> Result<(), Error> {
     // the rename is done; a folder that cannot be flushed leaves it to the system to write
     let _ = crate::volume::sync_directory(folder);
     Ok(())
+}
+
+/// whether this user may write the file at `path`, as its mode and owner say.
+#[cfg(unix)]
+fn may_write(path: &Path) -> bool {
+    rustix::fs::access(path, rustix::fs::Access::WRITE_OK).is_ok()
+}
+
+#[cfg(not(unix))]
+fn may_write(_: &Path) -> bool {
+    true
 }
 
 #[cfg(test)]

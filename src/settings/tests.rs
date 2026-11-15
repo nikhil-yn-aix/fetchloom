@@ -69,6 +69,41 @@ fn the_build_floor_is_a_size_or_left_to_the_cache_disk() {
 }
 
 /// no budget unless one is set, and a size the budget cannot read says how to have none.
+/// a size reads as fetchloom prints it, in either kind of unit and any case, with a space or
+/// not, and a bare number is bytes; 0 is told as too small, not as no size.
+#[test]
+fn a_size_reads_as_fetchloom_prints_it() {
+    let gib = 1 << 30;
+    for (text, bytes) in [
+        ("10G", 10 * gib),
+        ("10GiB", 10 * gib),
+        ("10 GiB", 10 * gib),
+        ("10.0 GiB", 10 * gib),
+        ("10g", 10 * gib),
+        ("10GB", 10_000_000_000),
+        ("512MiB", 512 << 20),
+        ("4 KiB", 4096),
+        ("2.5M", 2_621_440),
+        ("10", 10),
+        ("512 B", 512),
+    ] {
+        let settings = read(&[("FETCHLOOM_CACHE_BUDGET", text)], None).unwrap();
+        assert_eq!(settings.cache_budget.value, Some(bytes), "{text}");
+    }
+    for text in ["lots", "10 G B", "1e3", "-1", "+1", ".5G", "10XB"] {
+        let error = read(&[("FETCHLOOM_ASK_ABOVE", text)], None).unwrap_err();
+        assert_eq!(
+            error.message,
+            format!("FETCHLOOM_ASK_ABOVE is \"{text}\", which is not a size such as 512M or 4G")
+        );
+    }
+    let error = read(&[("FETCHLOOM_ASK_ABOVE", "0")], None).unwrap_err();
+    assert_eq!(
+        error.message,
+        "FETCHLOOM_ASK_ABOVE is \"0\", and a size is at least 1 byte"
+    );
+}
+
 #[test]
 fn the_cache_budget_is_a_size_or_none() {
     assert_eq!(read(&[], None).unwrap().cache_budget, Set::default(None));
@@ -81,11 +116,11 @@ fn the_cache_budget_is_a_size_or_none() {
             origin: Origin::Environment
         }
     );
-    let error = read(&[("FETCHLOOM_CACHE_BUDGET", "200 GiB")], None).unwrap_err();
+    let error = read(&[("FETCHLOOM_CACHE_BUDGET", "200 gigs")], None).unwrap_err();
     assert_eq!(error.kind, Kind::Usage);
     assert_eq!(
         error.message,
-        "FETCHLOOM_CACHE_BUDGET is \"200 GiB\", which is not a size such as 512M or 4G"
+        "FETCHLOOM_CACHE_BUDGET is \"200 gigs\", which is not a size such as 512M or 4G"
     );
     assert_eq!(
         error.help.as_deref(),
@@ -187,7 +222,7 @@ fn the_settings_file_sets_what_the_environment_leaves_and_names_its_errors() {
     assert_eq!(
         error.help.as_deref(),
         Some(
-            "remove jobs from the settings file to use the default of 8, or set it to a number from 1 to 256"
+            "run `fetchloom settings unset jobs` to use the default of 8, or set it to a number from 1 to 256"
         )
     );
     let unknown = self::file("job = 3\n").unwrap_err();
@@ -230,6 +265,77 @@ fn a_settings_file_that_cannot_be_read_is_an_error_not_a_missing_file() {
     }
 }
 
+/// a settings file is read only when it is a plain file of a few lines' size, since a device or a
+/// pipe there, as /dev/zero, would never end.
+#[test]
+fn only_a_plain_settings_file_of_a_sensible_size_is_read() {
+    let folder = tempfile::tempdir().unwrap();
+    let large = folder.path().join("settings.toml");
+    std::fs::write(&large, "#".repeat(usize::try_from(MOST_BYTES).unwrap() + 1)).unwrap();
+    let mut odd = vec![(
+        large.to_str().unwrap().to_owned(),
+        "it holds more than 1.0 MiB, far more than any settings take",
+    )];
+    if cfg!(unix) {
+        odd.push((
+            "/dev/null".to_owned(),
+            "it is a device or a pipe, not a plain file",
+        ));
+    }
+    for (named, said) in odd {
+        let Err(error) = File::read(&env(&[("FETCHLOOM_SETTINGS", &named)])) else {
+            panic!("{named} was read as the settings file");
+        };
+        assert_eq!(
+            error.message,
+            format!("could not read the settings file {named}: {said}")
+        );
+        let Err(error) = edit::set(
+            &env(&[("FETCHLOOM_SETTINGS", &named)]),
+            "jobs",
+            &["4".to_owned()],
+            None,
+            &|_| Ok(()),
+        ) else {
+            panic!("{named} was changed as the settings file");
+        };
+        assert_eq!(
+            error.message,
+            format!("could not read the settings file {named}: {said}")
+        );
+    }
+}
+
+/// settings under a heading, as `[settings]`, are told to go at the top, not taken for a key
+/// only a variable sets; a table of no setting is told as one, and `settings unset` takes it out.
+#[test]
+fn a_table_in_the_settings_file_is_told_as_one() {
+    let error = file("[settings]\njobs = 4\n").unwrap_err();
+    assert_eq!(error.kind, Kind::Usage);
+    assert_eq!(
+        error.message,
+        "the settings file /home/ada/.config/fetchloom/settings.toml puts settings under [settings], and they go at its top, with no [settings] line"
+    );
+    assert_eq!(
+        error.help.as_deref(),
+        Some("take out the [settings] line, so the settings below it are at the top")
+    );
+    let error = file("jobs = 4\n[mystuff]\na = 1\n").unwrap_err();
+    assert_eq!(
+        error.message,
+        "the settings file /home/ada/.config/fetchloom/settings.toml has a [mystuff] table, which is not a setting"
+    );
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("settings.toml");
+    std::fs::write(&path, "jobs = 4\n\n[mystuff]\na = 1\n").unwrap();
+    let named = path.to_str().unwrap();
+    edit::unset(&env(&[("FETCHLOOM_SETTINGS", named)]), "mystuff", &|_| {
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "jobs = 4\n");
+}
+
 /// the error never shows the text where reading stopped, which may hold a login.
 #[test]
 fn a_settings_file_that_is_not_toml_names_where_reading_stopped() {
@@ -256,7 +362,7 @@ fn a_key_only_a_variable_sets_is_named_with_that_variable() {
     );
     assert_eq!(
         refused.help.as_deref(),
-        Some("remove threads from the settings file and set FETCHLOOM_THREADS instead")
+        Some("run `fetchloom settings unset threads` and set FETCHLOOM_THREADS instead")
     );
     let split = file("split = true\n").unwrap_err();
     assert!(
@@ -387,8 +493,8 @@ fn a_bad_value_is_a_usage_error_naming_the_variable_and_what_it_takes() {
         ),
         (
             "FETCHLOOM_MEMORY",
-            "4gb",
-            "FETCHLOOM_MEMORY is \"4gb\", which is not a size such as 512M or 4G",
+            "4 gigs",
+            "FETCHLOOM_MEMORY is \"4 gigs\", which is not a size such as 512M or 4G",
             "unset FETCHLOOM_MEMORY to use the default of 256.0 MiB, or set it to a size such as 512M or 4G",
         ),
         (
@@ -695,7 +801,7 @@ fn a_mirror_that_is_no_folder_or_web_address_is_a_usage_error() {
             .help
             .as_deref()
             .is_some_and(|help| help.contains("`fetchloom auth login lab.example`")
-                && help.ends_with("remove mirrors from the settings file to ask no mirror")),
+                && help.ends_with("run `fetchloom settings unset mirrors` to ask no mirror")),
         "{:?}",
         error.help
     );
@@ -1108,7 +1214,7 @@ fn push_to_a_web_address_is_a_usage_error() {
     .unwrap_err();
     assert_eq!(
         error.help.as_deref(),
-        Some("write the folder path itself, or remove push_to from the settings file")
+        Some("write the folder path itself, or run `fetchloom settings unset push_to`")
     );
 }
 

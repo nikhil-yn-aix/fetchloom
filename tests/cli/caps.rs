@@ -343,7 +343,7 @@ fn a_bad_settings_file_stops_commands_but_not_help_or_version() -> Result {
     );
     assert_eq!(
         document["errors"][0]["help"],
-        "remove jobs from the settings file to use the default of 8, or set it to a number from 1 to 256; --no-config runs without the settings file"
+        "run `fetchloom settings unset jobs` to use the default of 8, or set it to a number from 1 to 256; --no-config runs without the settings file"
     );
     // the variable wins over the file, so it also works around a bad value there
     let output = sandbox
@@ -726,15 +726,57 @@ fn settings_unset_fixes_a_file_that_stops_every_run() -> Result {
     let refused = json(&sandbox.run(&["--json", "settings", "set", "jobs", "300"])?)?;
     assert_eq!(
         refused["errors"][0]["message"],
-        format!(
-            "jobs in the settings file {} is \"300\", which is not a number from 1 to 256",
-            path.display()
-        )
+        "jobs is \"300\", which is not a number from 1 to 256"
     );
     assert_eq!(std::fs::read_to_string(&path)?, "jobs = 0\n");
     let unset = sandbox.run(&["settings", "unset", "jobs"])?;
     assert_eq!(unset.status.code(), Some(0), "{}", text(&unset.stderr)?);
     assert!(sandbox.run(&["cache"])?.status.success());
+    Ok(())
+}
+
+/// a change that would leave a file every run stops at, as `mirrors_only` with no mirror to ask, is
+/// refused, set or unset, naming the way out; a file a problem stops already still takes a change,
+/// with a warning that the problem is there.
+#[test]
+fn settings_set_refuses_a_file_every_run_would_stop_at() -> Result {
+    let sandbox = Sandbox::new()?;
+    let path = settings_file(&sandbox)?;
+    std::fs::write(&path, "jobs = 4\n")?;
+    let refused = json(&sandbox.run(&["--json", "settings", "set", "mirrors_only", "true"])?)?;
+    let error = &refused["errors"][0];
+    assert_eq!(
+        error["message"],
+        "mirrors_only in the settings file asks for mirrors alone, but no mirror is set",
+        "{refused}"
+    );
+    let help = error["help"].as_str().unwrap_or_default();
+    assert!(
+        help.contains("`fetchloom settings unset mirrors_only`"),
+        "{help}"
+    );
+    assert_eq!(std::fs::read_to_string(&path)?, "jobs = 4\n");
+    let both = "mirrors = [\"/mnt/lab\"]\nmirrors_only = true\n";
+    std::fs::write(&path, both)?;
+    let refused = sandbox.run(&["settings", "unset", "mirrors"])?;
+    let told = text(&refused.stderr)?;
+    assert_eq!(refused.status.code(), Some(2), "{told}");
+    assert!(
+        told.contains("`fetchloom settings unset mirrors_only`"),
+        "{told}"
+    );
+    assert_eq!(std::fs::read_to_string(&path)?, both);
+    std::fs::write(&path, "jbos = 4\n")?;
+    let saved = json(&sandbox.run(&["--json", "settings", "set", "jobs", "8"])?)?;
+    assert_eq!(saved["result"]["changed"], true, "{saved}");
+    let warned = crate::support::warned(&saved);
+    assert!(
+        warned.iter().any(|line| line.contains(
+            "has \"jbos\", which is not a setting, so every run still stops there; did you mean `jobs`?"
+        )),
+        "{warned:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&path)?, "jbos = 4\njobs = 8\n");
     Ok(())
 }
 
