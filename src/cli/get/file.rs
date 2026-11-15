@@ -23,6 +23,7 @@ use crate::output::Warning;
 use crate::place::{Method, Order, Placer};
 use crate::source::{Listing, Parsed, Reference, Remote};
 use crate::stop::Stop;
+use crate::suggested::shell_word;
 use crate::threads::Threads;
 use crate::volume::Volume;
 use crate::work::Work;
@@ -60,18 +61,15 @@ pub(super) fn usage(path: &Path, links: &[String], listed: bool) -> Result<(), E
         || fs::metadata(path).is_ok_and(|metadata| metadata.is_dir());
     if folder {
         // --dir would refuse a folder that holds files of its own, as most do
-        let name = links
-            .first()
-            .and_then(|link| named_in(link))
-            .unwrap_or_else(|| "<file>".to_owned());
+        let named = match links.first().and_then(|link| named_in(link)) {
+            Some(name) => shell_word(&path.join(name).display().to_string()).into_owned(),
+            None => path.join("<file>").display().to_string(),
+        };
         return Err(Error::new(
             Kind::Usage,
             format!("-o needs a file name, and {shown} names a folder"),
         )
-        .help(format!(
-            "name the file inside it, as in `-o {}`",
-            path.join(name).display()
-        )));
+        .help(format!("name the file inside it, as in `-o {named}`")));
     }
     if let Some(reason) = path
         .file_name()
@@ -94,7 +92,7 @@ pub(super) fn usage(path: &Path, links: &[String], listed: bool) -> Result<(), E
         )
         .help(format!(
             "choose another name with -o, such as `-o {}`, or rename {} so a folder can take its name",
-            instead.display(),
+            shell_word(&instead.display().to_string()),
             blocked.display()
         )));
     }
@@ -753,11 +751,24 @@ fn warn_packed(context: &Context, remote: &Remote, fetched: &Fetched, destinatio
             "{} holds the archive {file}, kept packed as it came",
             destination.shown
         ),
-        &format!(
-            "use `--dir {}` to unpack it into a folder",
-            crate::name::folder_for(file)
-        ),
+        &unpack_instead(file),
     );
+}
+
+/// the help that names `--dir` for `file`, its folder quoted for a shell, since a server or a
+/// listing chose the name.
+fn unpack_instead(file: &str) -> String {
+    let folder = crate::name::folder_for(file);
+    // a word starting with `-` would be read as an option
+    let folder = if folder.starts_with('-') {
+        format!("./{folder}")
+    } else {
+        folder
+    };
+    format!(
+        "use `--dir {}` to unpack it into a folder",
+        crate::suggested::shell_folder(&folder)
+    )
 }
 
 /// refuses a file its source sent inside a zip, as kaggle may send a competition's file: `-o`
@@ -773,10 +784,7 @@ fn refuse_zipped(cache: &Cache, remote: &Remote, digest: &Sha256) -> Result<(), 
             remote.path
         ),
     )
-    .help(format!(
-        "use `--dir {}` to unpack it into a folder",
-        crate::name::folder_for(&remote.path)
-    )))
+    .help(unpack_instead(&remote.path)))
 }
 
 /// the one file a link keeps for `-o`, or why `--dir` fits it instead.
@@ -802,7 +810,7 @@ pub(super) fn only(
     )
     .help(format!(
         "keep one with --select, or use `--dir {}` for all of them",
-        folder.display()
+        crate::suggested::shell_folder(&folder.display().to_string())
     )))
 }
 
@@ -1044,6 +1052,24 @@ fn take(_object: &Path, _path: &Path, _replace: bool) -> io::Result<bool> {
 mod tests {
     use super::*;
 
+    /// a link names the file the help names inside the folder, and a shell would run what its
+    /// name holds: the word is quoted, or on windows held back as `<file>`.
+    #[test]
+    fn a_name_from_the_link_is_quoted_in_the_help() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("downloads");
+        fs::create_dir(&folder).unwrap();
+        let links = ["https://example.org/data/$(id).csv".to_owned()];
+        let error = usage(&folder, &links, false).unwrap_err();
+        let file = folder.join("$(id).csv").display().to_string();
+        let named = if cfg!(windows) {
+            "name the file inside it, as in `-o <file>`".to_owned()
+        } else {
+            format!("name the file inside it, as in `-o '{file}'`")
+        };
+        assert_eq!(error.help.as_deref(), Some(named.as_str()));
+    }
+
     #[test]
     fn output_takes_one_link_and_a_file_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -1055,6 +1081,14 @@ mod tests {
         let ending = format!("downloads{separator}");
         let iris = "https://example.org/data/iris.csv";
         let hugging = "https://huggingface.co/datasets/scikit-learn/iris/blob/main/Iris.csv";
+        // a path with a backslash between folders is quoted for powershell and cmd
+        let quoted = |path: String| {
+            if cfg!(windows) {
+                format!("\"{path}\"")
+            } else {
+                path
+            }
+        };
         for (path, links, listed, message, help) in [
             (
                 "-",
@@ -1083,14 +1117,17 @@ mod tests {
                 &[iris],
                 false,
                 format!("-o needs a file name, and {ending} names a folder"),
-                format!("name the file inside it, as in `-o downloads{separator}iris.csv`"),
+                format!(
+                    "name the file inside it, as in `-o {}`",
+                    quoted(format!("downloads{separator}iris.csv"))
+                ),
             ),
             (
                 ".",
                 &[iris],
                 false,
                 "names a folder".to_owned(),
-                format!("as in `-o .{separator}iris.csv`"),
+                format!("as in `-o {}`", quoted(format!(".{separator}iris.csv"))),
             ),
             (
                 "..",
@@ -1104,7 +1141,10 @@ mod tests {
                 &[hugging],
                 false,
                 "names a folder".to_owned(),
-                format!("as in `-o {folder}{separator}Iris.csv`"),
+                format!(
+                    "as in `-o {}`",
+                    quoted(format!("{folder}{separator}Iris.csv"))
+                ),
             ),
         ] {
             let links: Vec<String> = links.iter().map(|&link| link.to_owned()).collect();
@@ -1418,6 +1458,28 @@ mod tests {
             Some("use `--dir train` to unpack it into a folder")
         );
         refuse_zipped(&cache, &remote, &plain.digest).unwrap();
+        // a listing names the file, and a shell would run what its name holds
+        let listed = Remote {
+            path: "$(touch PWNED).csv".to_owned(),
+            ..remote
+        };
+        let mut zip = ::zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file(&listed.path, ::zip::write::SimpleFileOptions::default())
+            .unwrap();
+        io::Write::write_all(&mut zip, b"a,b\n1,2\n").unwrap();
+        let zipped = crate::cache::tests::store(&cache, &zip.finish().unwrap().into_inner());
+        let error = refuse_zipped(&cache, &listed, &zipped.digest).unwrap_err();
+        let quoted = if cfg!(windows) {
+            "use `--dir <folder>` to unpack it into a folder"
+        } else {
+            "use `--dir '$(touch PWNED)'` to unpack it into a folder"
+        };
+        assert_eq!(error.help.as_deref(), Some(quoted));
+        assert_eq!(
+            unpack_instead("-rf.zip"),
+            "use `--dir ./-rf` to unpack it into a folder",
+            "a folder fetchloom would read as an option"
+        );
     }
 
     /// another run of the same link may write the file between this run's look and its write,

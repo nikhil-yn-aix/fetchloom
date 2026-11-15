@@ -506,11 +506,16 @@ fn output_beneath_a_file_names_the_file_in_the_way() -> Result {
         error["message"],
         "cannot write data/py.csv/x.csv: data/py.csv is a file, not a folder"
     );
-    let separator = std::path::MAIN_SEPARATOR;
+    // a path with a backslash between folders is quoted for powershell and cmd
+    let instead = if cfg!(windows) {
+        r#""data\x.csv""#
+    } else {
+        "data/x.csv"
+    };
     assert_eq!(
         error["help"],
         format!(
-            "choose another name with -o, such as `-o data{separator}x.csv`, or rename data/py.csv so a folder can take its name"
+            "choose another name with -o, such as `-o {instead}`, or rename data/py.csv so a folder can take its name"
         )
     );
     assert!(server.requests().is_empty(), "nothing is downloaded");
@@ -706,6 +711,42 @@ fn an_archive_saved_under_another_kind_of_name_gets_a_warning() -> Result {
     let stderr = text(&named.stderr)?;
     assert_eq!(named.status.code(), Some(0), "{stderr}");
     assert!(!stderr.contains("warning:"), "{stderr}");
+    Ok(())
+}
+
+/// the server names the archive, and its name may hold what a shell runs: the `--dir` the
+/// warning suggests is quoted as every suggested word is, so a pasted line runs only what it shows.
+#[test]
+fn a_folder_named_by_the_server_is_quoted_in_the_warning() -> Result {
+    let sandbox = Sandbox::new()?;
+    let zipped = b"PK\x03\x04 a zip as the server sent it";
+    let length = zipped.len().to_string();
+    let named = "attachment; filename=\"$(touch PWNED)`id`.zip\"";
+    let headers = [
+        ("Content-Length", length.as_str()),
+        ("Content-Disposition", named),
+    ];
+    let server = Server::start("/download", vec![reply("200 OK", &headers, zipped)])?;
+    let output = sandbox.run(&["--json", "get", &server.url, "-o", "out.csv"])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+    let document = json(&output)?;
+    let warning = &document["warnings"][0];
+    assert_eq!(warning["kind"], "archive.packed", "{document}");
+    if cfg!(windows) {
+        assert_eq!(
+            warning["help"],
+            "use `--dir <folder>` to unpack it into a folder"
+        );
+        assert_eq!(
+            warning["details"][0],
+            "<folder> is $(touch PWNED)`id`, which no command here can hold safely"
+        );
+    } else {
+        assert_eq!(
+            warning["help"],
+            "use `--dir '$(touch PWNED)`id`'` to unpack it into a folder"
+        );
+    }
     Ok(())
 }
 

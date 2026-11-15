@@ -335,9 +335,28 @@ fn final_lines_share_the_verb_column_without_status_symbols() {
     );
 }
 
-/// the fix a run's `--json` finds in `help`, with cli reading each quoted command.
+/// the fix a run's `--json` finds in `help`, with cli reading each quoted command, each one as if
+/// this run wrote it.
 fn fix_in(help: &str, locked: bool) -> Option<&str> {
-    super::fix(help, locked, judged)
+    super::fix(help, locked, judged, |_| true)
+}
+
+/// a name in a help may spell out a command between backticks, as a code path from a cloned
+/// data.toml can: only a command this run wrote is a fix, and one spelled out first leaves none.
+#[test]
+fn a_fix_is_only_a_command_this_run_wrote() {
+    let written = crate::suggested::command("lock --check --offline");
+    let help = format!("bring x back; `{written}` shows what it pins");
+    assert_eq!(
+        super::fix(&help, false, judged, crate::suggested::is_written),
+        Some(written.as_str())
+    );
+    let spelled =
+        format!("bring x`fetchloom status --sources`y back; `{written}` shows what it pins");
+    assert_eq!(
+        super::fix(&spelled, false, judged, crate::suggested::is_written),
+        None
+    );
 }
 
 /// each rule in `fix`'s doc has a row: placeholders, examples, guesses, a person's terminal,
@@ -474,11 +493,26 @@ fn a_help_that_offers_a_choice_has_no_fix() {
             Some("fetchloom auth"),
         ),
         (
-            "close programs using the unreadable files or check their permissions, then run `fetchloom cache verify` again",
+            "a program holds the unreadable files or their permissions keep them from you: `fetchloom cache verify` checks them again",
             Some("fetchloom cache verify"),
         ),
     ] {
         assert_eq!(fix_in(help, false), fix, "{help}");
+    }
+}
+
+/// a command after a step the person takes first is no fix, as the command that failed is once a
+/// file is mended: an agent that ran it at once failed the same way, again and again.
+#[test]
+fn a_command_after_a_step_of_the_persons_is_no_fix() {
+    for help in [
+        "fix that line, then run `fetchloom status --json` again",
+        "save it as UTF-8, then run `fetchloom list` again",
+        "close programs using the unreadable files or check their permissions, then run `fetchloom cache verify` again",
+        "rename it to \"iris\" in data.toml and run `fetchloom status` again",
+        "move the folder aside, then `fetchloom status` says what is missing",
+    ] {
+        assert_eq!(fix_in(help, false), None, "{help}");
     }
 }
 
@@ -520,7 +554,7 @@ fn a_fix_is_only_a_command_the_table_allows() {
         ("status", true, &["--verify", "--check", "--sources"]),
         ("diff", true, &[]),
         ("list", true, &[]),
-        ("export", true, &["--format", "--output"]),
+        ("export", true, &["--format"]),
         ("push", false, &["--dry-run"]),
         ("path", false, &[]),
         ("cache", true, &[]),
@@ -1444,5 +1478,19 @@ fn a_withheld_name_on_a_plain_line_is_named_under_it() {
     assert_eq!(
         said[1].trim_start(),
         "<name> is a&b.example, which no command here can hold safely"
+    );
+}
+
+/// marks a file's own name holds are no withheld word: the line names the file as it is, the
+/// marks written out, with no placeholder and no line under it.
+#[test]
+fn marks_a_name_holds_are_written_out_on_a_line() {
+    let output = telling(false);
+    output.step("Put", "back data/z/c\u{f8e0}d\u{f8e1} z.csv");
+    let said = output.said();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].ends_with(r"Put back data/z/c\u{f8e0}d\u{f8e1} z.csv"),
+        "{said:?}"
     );
 }
