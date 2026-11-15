@@ -27,10 +27,10 @@ on disk: writes data.toml, data.lock and data/<name>, and adds data/ to a git pr
 
 on disk: edits data.toml and data.lock, and deletes the unchanged files it placed in data/. --dry-run writes nothing";
 
-    pub(super) const DROP: &str = "examples:
-  fetchloom drop data/pets/images/dog_010_corrupt.png
-  fetchloom drop data/pets/images/blurry --dry-run
-  fetchloom drop data/eeg/sub-07 --json
+    pub(super) const EXCLUDE: &str = "examples:
+  fetchloom exclude data/pets/images/dog_010_corrupt.png
+  fetchloom exclude data/pets/images/blurry --dry-run
+  fetchloom exclude data/eeg/sub-07 --json
 
 on disk: edits data.toml, and data.lock for files a source lists, and deletes the unchanged files it names from data/. --dry-run writes nothing";
 
@@ -63,9 +63,10 @@ on disk: runs each step that needs it in a folder of its own in the cache, write
     pub(super) const STATUS: &str = "examples:
   fetchloom status
   fetchloom status --verify
+  fetchloom status --sources --check    # for ci: fail if a source lost a file
   fetchloom status --json
 
-on disk: nothing. it reads data.toml, data.lock and data/";
+on disk: nothing. it reads data.toml, data.lock and data/. --sources also asks each mirror and source over the network, one small request a file";
 
     pub(super) const LIST: &str = "examples:
   fetchloom list
@@ -83,11 +84,13 @@ on disk: nothing, or the one file -o names, which it never replaces without --fo
 
     pub(super) const PUSH: &str = "examples:
   fetchloom push --to /mnt/lab/fetchloom
+  fetchloom push --to s3://lab-data/fetchloom
   fetchloom push iris --dry-run
   fetchloom push --inputs clean
-  fetchloom push --to /media/usb/fetchloom --json
 
-on disk: copies the files data.lock lists from the cache into the mirror folder, which it starts when the folder is new or empty. what the cache lacks it takes from the data folder or downloads first. it never changes the project. --dry-run writes nothing";
+on disk: copies the files data.lock lists from the cache into the mirror, which it starts in a folder that is new or empty, or a bucket prefix with no fetchloom-mirror file. what the cache lacks it takes from the data folder or downloads first. it never changes the project. --dry-run writes nothing
+
+in a bucket: each file goes up once, checked by S3 against its SHA-256 and signed with the AWS keys fetchloom finds, as for s3_buckets. a key S3 refuses is named, with what the bucket's policy must grant it";
 
     pub(super) const PATH: &str = "examples:
   fetchloom path iris
@@ -109,7 +112,7 @@ on disk: nothing. it reads the FETCHLOOM_* variables and the settings file";
   fetchloom cache gc --now
   fetchloom cache verify
 
-on disk: `cache` reports usage. `cache gc` deletes unused cached files; `cache verify` notes changed ones, which are downloaded again when needed. neither changes data/";
+on disk: `cache` reports usage, against the cache_budget setting when one is set. `cache gc` deletes unused cached files; `cache verify` notes changed ones, which are downloaded again when needed. neither changes data/";
 
     pub(super) const GC: &str = "examples:
   fetchloom cache gc
@@ -510,8 +513,8 @@ pub(crate) struct Global {
     )]
     pub(crate) directory: Option<PathBuf>,
 
-    /// ask the mirror at this web address or folder for files before their sources. repeat it
-    /// for more
+    /// ask the mirror at this folder, web address or S3 bucket, as `s3://bucket/prefix`, for
+    /// files before their sources. repeat it for more
     #[arg(long, value_name = "url", global = true, help_heading = GLOBAL)]
     pub(crate) mirror: Vec<String>,
 
@@ -531,8 +534,8 @@ pub(crate) enum Command {
     Remove(Remove),
 
     /// leave files out of their dataset for good, such as bad samples
-    #[command(override_usage = "fetchloom drop [options] <path>...", help_template = TEMPLATE, mut_arg("dry_run", |arg| arg.help(LOCAL_DRY_RUN)), after_help = examples::DROP)]
-    Drop(Drop),
+    #[command(override_usage = "fetchloom exclude [options] <path>...", help_template = TEMPLATE, mut_arg("dry_run", |arg| arg.help(LOCAL_DRY_RUN)), after_help = examples::EXCLUDE)]
+    Exclude(Exclude),
 
     /// put the files data.lock lists into the data folder
     #[command(override_usage = "fetchloom sync [options] [name]...", help_template = TEMPLATE, after_help = examples::SYNC)]
@@ -558,7 +561,7 @@ pub(crate) enum Command {
     #[command(override_usage = "fetchloom export [options] [name]...", help_template = TEMPLATE, after_help = examples::EXPORT)]
     Export(Export),
 
-    /// copy the files data.lock lists into a folder mirror
+    /// copy the files data.lock lists into a folder or S3 bucket mirror
     #[command(override_usage = "fetchloom push [options] [name]...", help_template = TEMPLATE, mut_arg("dry_run", |arg| arg.help(PUSH_DRY_RUN)), after_help = examples::PUSH)]
     Push(Push),
 
@@ -600,7 +603,7 @@ impl Command {
         match self {
             Command::Add(_) => "add",
             Command::Remove(_) => "remove",
-            Command::Drop(_) => "drop",
+            Command::Exclude(_) => "exclude",
             Command::Sync(_) => "sync",
             Command::Lock(_) => "lock",
             Command::Build(_) => "build",
@@ -652,7 +655,7 @@ impl Command {
             }
             Command::Add(add) => !add.dry.dry_run,
             Command::Remove(remove) => !remove.dry.dry_run,
-            Command::Drop(drop) => !drop.dry.dry_run,
+            Command::Exclude(exclude) => !exclude.dry.dry_run,
             _ => false,
         }
     }
@@ -682,7 +685,7 @@ impl Command {
             Command::Export(export) => !export.force,
             Command::Get(get) => (!get.force && !get.web_page) || get.dry.dry_run,
             Command::Remove(Remove { dry, .. })
-            | Command::Drop(Drop { dry, .. })
+            | Command::Exclude(Exclude { dry, .. })
             | Command::Build(Build { dry, .. })
             | Command::Cache(Cache {
                 action: Some(CacheAction::Gc(Gc { dry, .. })),
@@ -921,7 +924,7 @@ pub(crate) struct Remove {
 
 /// leave files out of their dataset for good, such as bad samples
 #[derive(Clone, Debug, clap::Args)]
-pub(crate) struct Drop {
+pub(crate) struct Exclude {
     /// files or folders in the data folder, from the current folder. a file may be deleted
     /// already
     #[arg(value_name = "path", required = true, help_heading = "arguments")]
@@ -948,7 +951,9 @@ pub(crate) struct Sync {
     #[arg(long, help_heading = "options")]
     pub(crate) force: bool,
 
-    /// fail instead of updating data.lock when it is out of date with data.toml, for CI
+    /// fail instead of updating data.lock when it is out of date with data.toml, for CI. add
+    /// --strict to fail as well while the data is not ready, as when no mirror holds a recipe's
+    /// result
     #[arg(long, help_heading = "options")]
     pub(crate) locked: bool,
 
@@ -978,6 +983,12 @@ pub(crate) struct Status {
     /// sync --strict does, for scripts. it still changes nothing
     #[arg(long, help_heading = "options")]
     pub(crate) check: bool,
+
+    /// also ask whether a mirror or its source still serves each file in data.lock, by asking for
+    /// its first byte, so nothing is downloaded. with --check, fail only when a file is served
+    /// nowhere, so ci can run it on a fresh clone
+    #[arg(long, help_heading = "options")]
+    pub(crate) sources: bool,
 }
 
 /// bring data.lock in line with data.toml
@@ -1082,9 +1093,10 @@ pub(crate) struct Push {
     #[arg(value_name = "name", help_heading = "arguments")]
     pub(crate) names: Vec<String>,
 
-    /// the mirror folder to copy the files into; the `push_to` setting names it otherwise. a new
-    /// or empty folder becomes a mirror
-    #[arg(long, value_name = "folder", help_heading = "options")]
+    /// the mirror to copy the files into: a folder, or an S3 bucket as `s3://bucket/prefix`; the
+    /// `push_to` setting names it otherwise. a new or empty folder, or a prefix with no
+    /// fetchloom-mirror file, becomes a mirror
+    #[arg(long, value_name = "mirror", help_heading = "options")]
     pub(crate) to: Option<PathBuf>,
 
     /// also push the datasets the named recipes are made from, and what those are made from,

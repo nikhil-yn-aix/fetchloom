@@ -436,7 +436,7 @@ fn every_command_a_run_with_c_suggests_names_the_project() -> Result {
             " remove iris` first",
         ),
         (None, vec!["build", "iris"], " sync` places it"),
-        (None, vec!["drop", "data/iris/iris.csv"], " remove iris`"),
+        (None, vec!["exclude", "data/iris/iris.csv"], " remove iris`"),
         (None, vec!["path", "/iris"], " path iris` or"),
         (
             None,
@@ -2484,10 +2484,12 @@ fn a_cancel_at_a_question_stops_the_other_downloads() -> Result {
             large.url, slow.url
         ),
     )?;
+    let mut sync = sandbox.command(&["sync"]);
+    sync.env("FETCHLOOM_ASK_ABOVE", "1G");
     // -isig lets ctrl-c reach the question as the key it reads
     let Some((exit, screen)) = crate::support::typed(
         &sandbox.work(),
-        &sandbox.command(&["sync"]),
+        &sync,
         "-isig",
         "download huge/huge.bin (2.0 GiB)?",
         "\u{3}",
@@ -2574,7 +2576,8 @@ fn a_cancelled_download_of_a_sync_says_nothing_changed_only_when_so() -> Result 
     assert!(grown.contains(&sha256_hex(b"two gibibytes")), "{grown}");
     fs::write(work.join("data.lock"), &grown)?;
     delete(&work.join("data/huge/huge.bin"))?;
-    let sync = sandbox.command(&["sync"]);
+    let mut sync = sandbox.command(&["sync"]);
+    sync.env("FETCHLOOM_ASK_ABOVE", "1G");
     let question = "download 1 file (2.0 GiB)?";
     let Some((exit, screen)) = crate::support::typed(&work, &sync, "", question, "n\r")? else {
         return Ok(());
@@ -2730,6 +2733,108 @@ fn a_sync_the_cache_disk_cannot_hold_asks_once_before_downloading() -> Result {
     Ok(())
 }
 
+/// `--yes` still checks the room, and says so when it may run short, but goes on: free space is
+/// only an estimate on network disks and under quotas.
+#[test]
+fn a_sync_told_yes_warns_of_too_little_room_and_goes_on() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (one, two) = (vec![b'x'; 1024], vec![b'y'; 1024]);
+    let first = Server::start("/one.bin", vec![file(&one, "\"a\""), file(&one, "\"a\"")])?;
+    let second = Server::start("/two.bin", vec![file(&two, "\"b\""), file(&two, "\"b\"")])?;
+    for server in [&first, &second] {
+        sandbox.allow(&server.url);
+        let output = sandbox.run(&["add", &server.url])?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    }
+    let fresh = clone(&sandbox, "fresh")?;
+    let empty = sandbox.folder("empty-cache")?;
+    let output = sandbox
+        .command_in(&fresh, &["--json", "sync", "--yes"])
+        .env("FETCHLOOM_CACHE", &empty)
+        .env("FETCHLOOM_TEST_FREE", "1500")
+        .output()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    let document = json(&output)?;
+    assert_eq!(
+        crate::support::warning(&document, "space.short")["message"],
+        format!(
+            "this sync needs at least 2.0 KiB on the disk holding the cache at {}, which has 1.5 KiB free",
+            empty.display()
+        ),
+        "{document}"
+    );
+    assert!(fresh.join("data").join("one").exists());
+    Ok(())
+}
+
+/// a sync whose downloads take the cache past `cache_budget` is stopped like one short of room
+/// when no one can answer, saying what frees room, and goes on with a warning under `--yes`.
+/// `fetchloom cache` holds the cache's files against the budget.
+#[test]
+fn a_sync_past_the_cache_budget_stops_without_yes_and_warns_with_it() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (one, two) = (vec![b'x'; 1024], vec![b'y'; 1024]);
+    let first = Server::start("/one.bin", vec![file(&one, "\"a\""), file(&one, "\"a\"")])?;
+    let second = Server::start("/two.bin", vec![file(&two, "\"b\""), file(&two, "\"b\"")])?;
+    for server in [&first, &second] {
+        sandbox.allow(&server.url);
+        let output = sandbox.run(&["add", &server.url])?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    }
+    let fresh = clone(&sandbox, "fresh")?;
+    let cache = sandbox.folder("budget-cache")?;
+    let run = |args: &[&str]| {
+        sandbox
+            .command_in(&fresh, args)
+            .env("FETCHLOOM_CACHE", &cache)
+            .env("FETCHLOOM_CACHE_BUDGET", "1.5K")
+            .output()
+    };
+    let output = run(&["sync", "one"])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+
+    let output = run(&["--json", "sync"])?;
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr)?);
+    let document = json(&output)?;
+    let error = &document["errors"][0];
+    assert_eq!(error["kind"], "unconfirmed", "{document}");
+    assert_eq!(
+        error["message"],
+        "this sync would bring the cache to 2.0 KiB, past the 1.5 KiB cache_budget"
+    );
+    assert_eq!(
+        error["details"],
+        serde_json::json!([
+            "`fetchloom cache gc` would free nothing now",
+            "this project's largest datasets are one (1.0 KiB) and two (1.0 KiB)"
+        ])
+    );
+    assert_eq!(document["work"]["bytes_down"], 0);
+    assert!(!fresh.join("data").join("two").exists());
+
+    let output = run(&["--json", "sync", "--yes"])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    let document = json(&output)?;
+    assert_eq!(
+        crate::support::warning(&document, "cache.over_budget")["message"],
+        "this sync brings the cache to 2.0 KiB, past the 1.5 KiB cache_budget",
+        "{document}"
+    );
+    assert!(fresh.join("data").join("two").exists());
+
+    let info = json(&run(&["--json", "cache"])?)?;
+    assert_eq!(info["result"]["budget"], 1536, "{info}");
+    assert_eq!(info["result"]["bytes"], 2048, "{info}");
+    let told = text(&run(&["cache"])?.stderr)?;
+    assert!(
+        told.contains(
+            "     Budget 2.0 KiB of 1.5 KiB used \u{b7} 512 B past it, so a sync that downloads more asks first\n"
+        ),
+        "{told}"
+    );
+    Ok(())
+}
+
 /// freeing space cannot help, so the refusal comes before the question about room.
 #[test]
 fn a_pinned_file_fat32_cannot_hold_is_refused_before_anything_downloads() -> Result {
@@ -2773,7 +2878,7 @@ fn a_pinned_file_fat32_cannot_hold_is_refused_before_anything_downloads() -> Res
     Ok(())
 }
 
-/// kaggle serves `train.csv` beside `train.csv.zip`, a zip of it. a drop of data/kag/train.csv
+/// kaggle serves `train.csv` beside `train.csv.zip`, a zip of it. excluding data/kag/train.csv
 /// would leave out the zip's copy, the wanted file, so no run may offer one.
 #[cfg(debug_assertions)]
 #[test]
@@ -2819,7 +2924,7 @@ fn an_exclude_that_left_out_a_listed_file_is_never_called_one_that_missed() -> R
         let (code, said) = run(args)?;
         assert_eq!(code, Some(0), "{args:?}: {said}");
         assert!(
-            !said.contains("does not reach") && !said.contains("drop data/kag/train.csv"),
+            !said.contains("does not reach") && !said.contains("exclude data/kag/train.csv"),
             "{args:?}: {said}"
         );
     }
@@ -2888,10 +2993,11 @@ fn fresh_with_recipe(sandbox: &Sandbox, name: &str) -> Result<std::path::PathBuf
     Ok(folder)
 }
 
-/// placing iris first means a job that checks its sources still checks them, so a source that
-/// changed iris fails with the mismatch instead of build.needed.
+/// `--locked` checks data.lock alone, so a pinned result no cache or mirror holds is left out with
+/// a warning, as a plain sync leaves it, and `--strict` fails for it as for any data not ready. a
+/// source that changed iris still fails the job with the mismatch.
 #[test]
-fn a_locked_sync_places_what_sources_serve_before_it_stops_for_a_build() -> Result {
+fn a_locked_sync_leaves_out_a_result_found_nowhere_as_a_plain_sync_does() -> Result {
     let sandbox = Sandbox::new()?;
     let changed: &[u8] = b"sepal_length,species\n9.9,changed\n";
     let server = Server::start(
@@ -2905,13 +3011,20 @@ fn a_locked_sync_places_what_sources_serve_before_it_stops_for_a_build() -> Resu
     crate::build::with_recipe(&sandbox, &server)?;
     crate::build::pin_clean(&sandbox, crate::build::CODE, &[])?;
     let runner = fresh_with_recipe(&sandbox, "runner")?;
-    let output = sandbox
-        .command_in(&runner, &["--json", "sync", "--locked", "--yes"])
-        .env("FETCHLOOM_CACHE", sandbox.folder("runner-cache")?)
-        .output()?;
+    let cache = sandbox.folder("runner-cache")?;
+    let locked = |args: &[&str]| {
+        sandbox
+            .command_in(&runner, args)
+            .env("FETCHLOOM_CACHE", &cache)
+            .output()
+    };
+    let output = locked(&["--json", "sync", "--locked", "--yes"])?;
     let document = json(&output)?;
-    assert_eq!(output.status.code(), Some(60), "{document}");
-    assert_eq!(document["errors"][0]["kind"], "build.needed", "{document}");
+    assert_eq!(output.status.code(), Some(0), "{document}");
+    assert!(
+        crate::support::kinds(&document).contains(&"build.left_out"),
+        "{document}"
+    );
     assert_eq!(document["result"]["placement"]["placed"], 1, "{document}");
     assert_eq!(
         document["result"]["placement"]["unbuilt"],
@@ -2919,6 +3032,13 @@ fn a_locked_sync_places_what_sources_serve_before_it_stops_for_a_build() -> Resu
         "{document}"
     );
     assert_eq!(fs::read(runner.join("data/iris/iris.csv"))?, IRIS);
+    let strict = locked(&["--json", "sync", "--locked", "--strict", "--yes"])?;
+    let document = json(&strict)?;
+    assert_eq!(strict.status.code(), Some(1), "{document}");
+    assert_eq!(
+        document["errors"][0]["kind"], "data.not_ready",
+        "{document}"
+    );
     let drifted = fresh_with_recipe(&sandbox, "drifted")?;
     let output = sandbox
         .command_in(&drifted, &["--json", "sync", "--locked", "--yes"])

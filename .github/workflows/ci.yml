@@ -151,13 +151,13 @@ jobs:
         # what each runner has, so a test that lacks one fails rather than skips
         include:
           - os: ubuntu-24.04
-            require: script,git,hardlinks,placed-hardlinks,raw-names,distinct-names,unprivileged,symlinks,birth-time,freed-names,sparse-files,file-locks,bash,pwsh,fish
+            require: script,git,hardlinks,placed-hardlinks,raw-names,distinct-names,unprivileged,symlinks,birth-time,freed-names,sparse-files,file-locks,bash,pwsh,fish,secret-service,azurite
           - os: ubuntu-24.04-arm
             require: script,git,hardlinks,placed-hardlinks,raw-names,distinct-names,unprivileged,symlinks,birth-time,freed-names,sparse-files,file-locks,bash
           - os: windows-11-arm
             require: git,hardlinks
           - os: macos-15
-            require: script,git,hardlinks,unprivileged,pwsh,zsh
+            require: script,git,hardlinks,reflinks,unprivileged,pwsh,zsh
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -181,6 +181,17 @@ jobs:
       - name: install fish for the quoting test
         if: matrix.os == 'ubuntu-24.04'
         run: .github/scripts/apt-install.sh fish
+      # the keyring tests start a session bus and gnome keyring of their own
+      - name: install a keyring for the secret service tests
+        if: matrix.os == 'ubuntu-24.04'
+        run: .github/scripts/apt-install.sh dbus gnome-keyring libsecret-tools
+      # the azure tests sign for microsoft's own emulator, pinned to 3.35, the newest that runs on
+      # node 20; its lockfile pins every package it pulls in, and no package runs scripts
+      - name: install azurite for the azure signing tests
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          npm ci --prefix .github/azurite --ignore-scripts --no-audit --no-fund
+          echo "$GITHUB_WORKSPACE/.github/azurite/node_modules/.bin" >> "$GITHUB_PATH"
       - name: nextest
         env:
           FETCHLOOM_TEST_REQUIRE: ${{ matrix.require }}
@@ -211,7 +222,7 @@ jobs:
             sudo chown "$(id -u):$(id -g)" "/mnt/fetchloom-$fs"
             test "$(findmnt -no FSTYPE "/mnt/fetchloom-$fs")" = "$fs"
             echo "$fs: run the selected filesystem tests"
-            TMPDIR="/mnt/fetchloom-$fs" python3 python/ci_tests.py run "$fs" --disk || failed="$failed $fs"
+            TMPDIR="/mnt/fetchloom-$fs" FETCHLOOM_TEST_REQUIRE=reflinks python3 python/ci_tests.py run "$fs" --disk || failed="$failed $fs"
             echo "$fs: detach the test image"
             sudo umount "/mnt/fetchloom-$fs"
             rm "$image"

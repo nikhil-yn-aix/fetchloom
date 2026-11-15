@@ -6,7 +6,7 @@ mod auth;
 mod build;
 mod cache;
 mod completions;
-mod drop;
+mod exclude;
 mod export;
 mod fetch;
 mod get;
@@ -16,6 +16,7 @@ mod links;
 mod list;
 mod logs;
 mod path;
+mod probe;
 mod project;
 mod push;
 mod remove;
@@ -216,10 +217,14 @@ impl Context {
             credentials,
             split: self.split,
         };
-        let signing = net::s3::Signing::new(
-            self.settings.s3_buckets.value.clone(),
-            Arc::new(crate::machine::env),
-        );
+        // a bucket mirror a person named counts as listed: data.toml can never name a mirror
+        let mut listed = self.settings.s3_buckets.value.clone();
+        for bucket in self.mirrors.mirrors.buckets() {
+            if !listed.contains(bucket) {
+                listed.push(bucket.clone());
+            }
+        }
+        let signing = net::s3::Signing::new(listed, Arc::new(crate::machine::env));
         let google = net::Google::new(
             self.settings.gcs_buckets.value.clone(),
             Arc::new(crate::machine::env),
@@ -249,12 +254,19 @@ impl Context {
             .with_timeout(self.settings.timeout.value);
         let net = if self.mirrors.mirrors.only {
             net.with_mirrors_only(self.mirrors.mirrors.web().cloned().collect())
+                .with_mirror_buckets(self.mirrors.mirrors.buckets().cloned().collect())
         } else {
             net
         };
         // a person names a mirror as they type a link, so it may be a lab server on their network.
         // only its origin is trusted, no other port or scheme of its host
         net.trust(self.mirrors.mirrors.web().map(url::Url::origin));
+        net.trust(
+            self.mirrors
+                .mirrors
+                .buckets()
+                .filter_map(|bucket| bucket.endpoint().cloned()),
+        );
         net
     }
 }
@@ -834,7 +846,7 @@ fn reminds(command: &args::Command) -> bool {
     match command {
         args::Command::Add(args) => !args.dry.dry_run,
         args::Command::Remove(args) => !args.dry.dry_run,
-        args::Command::Drop(args) => !args.dry.dry_run,
+        args::Command::Exclude(args) => !args.dry.dry_run,
         args::Command::Sync(args) => !args.dry.dry_run,
         args::Command::Get(_) => true,
         _ => false,
@@ -847,7 +859,7 @@ fn spends(command: &args::Command) -> bool {
         command,
         args::Command::Add(_)
             | args::Command::Remove(_)
-            | args::Command::Drop(_)
+            | args::Command::Exclude(_)
             | args::Command::Sync(_)
             | args::Command::Lock(_)
             | args::Command::Build(_)
@@ -878,8 +890,8 @@ fn dispatch(context: &Arc<Context>, command: args::Command, started: Instant) ->
             let outcome = block_on(context, remove::remove(context, args));
             finish(context, name, outcome, started)
         }
-        args::Command::Drop(args) => {
-            let outcome = block_on(context, drop::run(context, args));
+        args::Command::Exclude(args) => {
+            let outcome = block_on(context, exclude::run(context, args));
             finish(context, name, outcome, started)
         }
         args::Command::Sync(args) => {
@@ -896,7 +908,7 @@ fn dispatch(context: &Arc<Context>, command: args::Command, started: Instant) ->
         }
         args::Command::Status(args) => {
             let outcome = blocking(context, Effect::Reads, move |context| {
-                status::run(context, args.verify, args.check)
+                status::run(context, args.verify, args.check, args.sources)
             });
             finish(context, name, outcome, started)
         }
@@ -1099,10 +1111,8 @@ fn ask_room_on(
     place: &str,
     help: &str,
 ) -> Result<(), Error> {
-    let (needs, has) = (units::size(needed), units::size(free));
-    let cancel = format!("{doing} ({needs})");
-    let shortage =
-        format!("{doing} needs at least {needs} on the disk holding {place}, which has {has} free");
+    let cancel = format!("{doing} ({})", units::size(needed));
+    let shortage = shortage(doing, (needed, free), place);
     match output
         .confirm(&format!("{shortage}. go on anyway?"))
         .map_err(|error| error.cancelling(&cancel))?
@@ -1113,6 +1123,21 @@ fn ask_room_on(
         }
         None => Err(Error::new(Kind::Unconfirmed, shortage).help(help.to_owned())),
     }
+}
+
+/// what `doing` needs on the disk holding `place` and what it has free, in words.
+fn shortage(doing: &str, (needed, free): (u64, u64), place: &str) -> String {
+    format!(
+        "{doing} needs at least {} on the disk holding {place}, which has {} free",
+        units::size(needed),
+        units::size(free)
+    )
+}
+
+/// warns, for a run told `--yes`, that `doing` may lack room on the disk holding `place`: free
+/// space is an estimate on network disks and under quotas, so the run goes on.
+fn warn_short(output: &Output, doing: &str, room: (u64, u64), place: &str) {
+    output.warn(Warning::SpaceShort, &shortage(doing, room, place));
 }
 
 /// asks whether to download `what`, which needs `size`, as [`confirm`] does.

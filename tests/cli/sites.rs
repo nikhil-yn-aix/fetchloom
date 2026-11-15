@@ -9,7 +9,7 @@ use crate::support::{
 };
 
 /// the host and port of a server on this machine, as `auth login` takes it.
-fn host_of(server: &Routes) -> String {
+pub(crate) fn host_of(server: &Routes) -> String {
     server.url.trim_start_matches("http://").to_owned()
 }
 
@@ -26,7 +26,7 @@ fn sign_in_with_token(sandbox: &Sandbox, host: &str, token: &str) -> Result {
 }
 
 /// the value of `name` in each request `server` took, lowercased.
-fn heard(server: &Routes, name: &str) -> Vec<Option<String>> {
+pub(crate) fn heard(server: &Routes, name: &str) -> Vec<Option<String>> {
     server
         .requests()
         .iter()
@@ -589,7 +589,8 @@ fn a_website_that_refuses_is_offered_each_way_in() -> Result {
 }
 
 /// the cookies file a refusal's sign-in asks for takes a path dragged into the terminal, which
-/// comes quoted, and `~`, and is asked for again when no file is at the path typed.
+/// comes quoted, and `~`, and is asked for again when no file is at the path typed, three times
+/// at most.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_cookies_file_asked_for_after_a_refusal_is_asked_again_when_missing() -> Result {
@@ -635,6 +636,197 @@ fn the_cookies_file_asked_for_after_a_refusal_is_asked_again_when_missing() -> R
             .get(1)
             .is_some_and(|head| head.contains("cookie: sid=s-dragged")),
         "{heads:?}\n{screen}"
+    );
+    // three paths with no file at them end the sign-in, saying why of the last without asking
+    // for it again, and the download stays refused
+    let refused = Server::start(
+        "/data.csv",
+        vec![reply("403 Forbidden", &[("Content-Length", "0")], b"")],
+    )?;
+    let host = refused.url.trim_start_matches("http://");
+    let host = host.split_once('/').map_or(host, |(host, _)| host);
+    let get = sandbox.command(&["get", &refused.url, "-o", "refused.csv"]);
+    let keys = "2~/nope.txt\r~/gone.txt\r~/my files\r";
+    let asked = format!("sign in to {host} with");
+    let Some((code, screen)) = crate::support::typed(&sandbox.work(), &get, "", &asked, keys)?
+    else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(40), "{screen}");
+    for told in [
+        "there is no file at ~/nope.txt; type its path again",
+        "there is no file at ~/gone.txt; type its path again",
+        "error: ~/my files is a folder, not a cookies.txt file",
+    ] {
+        assert!(screen.contains(told), "{told}: {screen}");
+    }
+    assert!(
+        !screen.contains("type the path of the file in it"),
+        "{screen}"
+    );
+    assert!(!sandbox.work().join("refused.csv").exists(), "{screen}");
+    Ok(())
+}
+
+/// a website's key typed at a terminal stays hidden, whether `auth login` asks for it or a
+/// refusal's offer does; the offer reaches a header by its name and a browser by its name, and
+/// with `FETCHLOOM_ACCESSIBLE` it lists the ways once, numbered. nothing pasted three times
+/// cancels the sign-in.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_site_sign_in_at_a_terminal_reads_each_key_hidden() -> Result {
+    let sandbox = Sandbox::new()?;
+    let gated = || {
+        Server::start(
+            "/data.csv",
+            vec![
+                reply("403 Forbidden", &[("Content-Length", "0")], b""),
+                file(b"a,b\n", "\"v1\""),
+            ],
+        )
+    };
+    let host_of = |server: &Server| {
+        let host = server.url.trim_start_matches("http://");
+        host.split_once('/')
+            .map_or(host, |(host, _)| host)
+            .to_owned()
+    };
+    let save = "save it to ~/.config/fetchloom/credentials.json? [y/N] y\n";
+    let typed = |command: &crate::support::Fetchloom, after: &str, keys: &str| {
+        crate::support::typed(&sandbox.work(), command, "", after, keys)
+    };
+    let token = Server::start("/data.csv", vec![file(b"a,b\n", "\"v1\"")])?;
+    let login = sandbox.command(&["auth", "login", &host_of(&token), "--token"]);
+    let Some((code, screen)) = typed(&login, "      token ", "t-typed\ry\r")? else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(0), "{screen}");
+    assert!(screen.contains(save), "{screen}");
+    assert!(
+        screen.contains(&format!("Signed in to {} with a token", host_of(&token))),
+        "{screen}"
+    );
+    assert!(!screen.contains("t-typed"), "{screen}");
+    let output = sandbox.run(&["get", &token.url, "-o", "token.csv"])?;
+    assert!(output.status.success(), "{}", text(&output.stderr)?);
+    assert!(
+        token.requests()[0].contains("authorization: bearer t-typed"),
+        "{:?}",
+        token.requests()
+    );
+    let header = gated()?;
+    let mut get = sandbox.command(&["get", &header.url, "-o", "header.csv"]);
+    get.env("FETCHLOOM_ACCESSIBLE", "1");
+    let keys = "4\rX-Lab-Key\rh-typed\ry\r";
+    let Some((code, screen)) = typed(&get, "or q to cancel: ", keys)? else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(0), "{screen}");
+    assert!(
+        screen.contains("    4 header   a key the site sends in a header of its own\n"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains(&format!(
+            "Signed in to {} with the X-Lab-Key header",
+            host_of(&header)
+        )),
+        "{screen}"
+    );
+    assert!(!screen.contains("h-typed"), "{screen}");
+    assert!(!screen.contains('\u{1b}'), "{screen:?}");
+    let browser = gated()?;
+    firefox_profile(&sandbox, &[("session", "127.0.0.1", 4_000_000_000_000, "")])?;
+    let get = sandbox.command(&["get", &browser.url, "-o", "browser.csv"]);
+    let asked = format!("sign in to {} with", host_of(&browser));
+    let Some((code, screen)) = typed(&get, &asked, "1firefox\ry\r")? else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(0), "{screen}");
+    assert!(
+        screen.contains(&format!(
+            "Signed in to {} with 1 cookie from firefox",
+            host_of(&browser)
+        )),
+        "{screen}"
+    );
+    for (server, carried) in [
+        (&header, "x-lab-key: h-typed"),
+        (&browser, "cookie: session=session-value"),
+    ] {
+        let heads = server.requests();
+        assert!(!heads[0].contains(carried), "{heads:?}");
+        assert!(
+            heads.get(1).is_some_and(|head| head.contains(carried)),
+            "{carried}: {heads:?}"
+        );
+    }
+    let nothing = gated()?;
+    let login = sandbox.command(&["auth", "login", &host_of(&nothing), "--token"]);
+    let Some((code, screen)) = typed(&login, "      token ", "\r\r\r")? else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(1), "{screen}");
+    assert!(
+        screen.contains(&format!(
+            "  Cancelled signing in to {}, so nothing changed\n",
+            host_of(&nothing)
+        )),
+        "{screen}"
+    );
+    Ok(())
+}
+
+/// a website's sign-in at a terminal asks before it saves in fetchloom's own file and before it
+/// replaces what is saved: a no keeps what was there, a yes saves, and --yes answers both unasked.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_site_sign_in_asks_before_saving_or_replacing() -> Result {
+    let sandbox = Sandbox::new()?;
+    let site = Routes::start(vec![("/data.csv".to_owned(), file(b"a,b\n", "\"v1\""))])?;
+    let host = host_of(&site);
+    let login = sandbox.command(&["auth", "login", &host, "--token"]);
+    let typed = |command: &crate::support::Fetchloom, after: &str, keys: &str| {
+        crate::support::typed(&sandbox.work(), command, "", after, keys)
+    };
+    let fetched = || -> Result {
+        let link = format!("{}/data.csv", site.url);
+        let output = sandbox.run(&["get", &link, "-o", "data.csv", "--force"])?;
+        assert!(output.status.success(), "{}", text(&output.stderr)?);
+        Ok(())
+    };
+    let cancelled = format!("  Cancelled signing in to {host}, so nothing changed\n");
+    let replace = "replace it? [y/N]";
+    for (command, after, keys, code) in [
+        (&login, "      token ", "t-one\rn\r", 1),
+        (&login, "      token ", "t-one\ry\r", 0),
+        (&login, replace, "n\r", 1),
+        (&login, replace, "y\rt-two\ry\r", 0),
+    ] {
+        let Some((exit, screen)) = typed(command, after, keys)? else {
+            return Ok(());
+        };
+        assert_eq!(exit, Some(code), "{keys:?}: {screen}");
+        assert_eq!(screen.contains(&cancelled), code == 1, "{keys:?}: {screen}");
+        fetched()?;
+    }
+    let told = sandbox.command(&["auth", "login", &host, "--token", "--yes"]);
+    let Some((code, screen)) = typed(&told, "      token ", "t-three\r")? else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(0), "{screen}");
+    assert!(!screen.contains("[y/N]"), "{screen}");
+    fetched()?;
+    let bearer = |token: &str| Some(format!("bearer {token}"));
+    assert_eq!(
+        heard(&site, "authorization"),
+        [
+            None,
+            bearer("t-one"),
+            bearer("t-one"),
+            bearer("t-two"),
+            bearer("t-three")
+        ]
     );
     Ok(())
 }
@@ -1421,15 +1613,27 @@ fn chrome_profile(sandbox: &Sandbox, domain: &str, name: &str, value: &str) -> R
 /// whether chrome sealed it, as [`chrome_profile`] does; an unsealed row keeps its value plain.
 #[cfg(target_os = "linux")]
 fn chrome_cookies(folder: &std::path::Path, rows: &[(&str, &str, &str, bool)]) -> Result {
-    use aes::cipher::block_padding::Pkcs7;
-    use aes::cipher::{BlockModeEncrypt as _, KeyIvInit as _};
-    use sha2::Digest as _;
     // PBKDF2-HMAC-SHA1 of "peanuts" over "saltysalt", once, as chromium's posix_key_provider.cc
     // gives it
     let key: [u8; 16] = [
         0xfd, 0x62, 0x1f, 0xe5, 0xa2, 0xb4, 0x02, 0x53, 0x9d, 0xfa, 0x14, 0x7c, 0xa9, 0x27, 0x27,
         0x78,
     ];
+    chrome_cookies_sealed(folder, rows, "v10", &key)
+}
+
+/// [`chrome_cookies`], each sealed row under `tag` with `key`, as chrome seals them with the key
+/// of a secret it keeps in the system keyring.
+#[cfg(target_os = "linux")]
+pub(crate) fn chrome_cookies_sealed(
+    folder: &std::path::Path,
+    rows: &[(&str, &str, &str, bool)],
+    tag: &str,
+    key: &[u8; 16],
+) -> Result {
+    use aes::cipher::block_padding::Pkcs7;
+    use aes::cipher::{BlockModeEncrypt as _, KeyIvInit as _};
+    use sha2::Digest as _;
     let folder = folder.join("Network");
     std::fs::create_dir_all(&folder)?;
     let db = rusqlite::Connection::open(folder.join("Cookies"))?;
@@ -1451,9 +1655,9 @@ fn chrome_cookies(folder: &std::path::Path, rows: &[(&str, &str, &str, bool)]) -
                 value.as_bytes(),
             ]
             .concat();
-            let sealed = cbc::Encryptor::<aes::Aes128>::new(&key.into(), &[b' '; 16].into())
+            let sealed = cbc::Encryptor::<aes::Aes128>::new(key.into(), &[b' '; 16].into())
                 .encrypt_padded_vec::<Pkcs7>(&plain);
-            (String::new(), [b"v10".as_slice(), &sealed].concat())
+            (String::new(), [tag.as_bytes(), &sealed].concat())
         } else {
             ((*value).to_owned(), Vec::new())
         };
@@ -1595,6 +1799,125 @@ fn cookies_chrome_sealed_open_and_go_to_their_host() -> Result {
     assert_eq!(
         heard(&site, "cookie"),
         [Some("sid=sealed-value".to_owned())]
+    );
+    Ok(())
+}
+
+/// a home with a firefox profile that only `profiles.ini` names, `field notes`, outside firefox's
+/// folder, beside an older one, and a chromium profile sealed with chromium's fixed key.
+#[cfg(target_os = "linux")]
+fn two_browsers(home: &std::path::Path) -> Result {
+    let firefox = home.join(".mozilla/firefox");
+    let later = 4_000_000_000_000;
+    firefox_cookies(
+        &firefox.join("Profiles/k3j4h5g6.default-release"),
+        &[("old", "127.0.0.1", later, "")],
+    )?;
+    firefox_cookies(
+        &home.join("elsewhere/lab-profile"),
+        &[
+            ("session", "127.0.0.1", later, ""),
+            ("sid", "sso.example.org", later, ""),
+        ],
+    )?;
+    std::fs::write(
+        firefox.join("profiles.ini"),
+        format!(
+            "[General]\nStartWithLastProfile=1\n\n[Profile1]\nName=field notes\nIsRelative=0\nPath={}\n\n[Profile0]\nName=default-release\nIsRelative=1\nPath=Profiles/k3j4h5g6.default-release\nDefault=1\n",
+            home.join("elsewhere/lab-profile").display()
+        ),
+    )?;
+    chrome_cookies(
+        &home.join(".config/chromium/Default"),
+        &[("127.0.0.1", "chromium_sid", "chromium-value", true)],
+    )
+}
+
+/// each sign-in takes its browser's cookies for one host and port, which go there alone, not to
+/// another port of the host, not to the same server by another name and not past a redirect to
+/// another site.
+#[cfg(target_os = "linux")]
+#[test]
+fn cookies_from_each_browser_go_to_their_own_host_alone() -> Result {
+    let sandbox = Sandbox::new()?;
+    two_browsers(&sandbox.work().parent().ok_or("no sandbox")?.join("home"))?;
+    let other = Routes::start(vec![("/data.csv".to_owned(), file(b"c,d\n", "\"v2\""))])?;
+    let site = Routes::start(vec![
+        ("/data.csv".to_owned(), file(b"a,b\n", "\"v1\"")),
+        (
+            "/moved".to_owned(),
+            reply(
+                "302 Found",
+                &[
+                    ("Location", &format!("{}/data.csv", other.url)),
+                    ("Content-Length", "0"),
+                ],
+                b"",
+            ),
+        ),
+    ])?;
+    let (host, other_host) = (host_of(&site), host_of(&other));
+    let login = sandbox.run(&[
+        "auth",
+        "login",
+        &host,
+        "--browser",
+        "firefox:field notes",
+        "--yes",
+    ])?;
+    let stderr = text(&login.stderr)?;
+    assert!(login.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "Found 1 cookie for {host} in firefox's profile ~/elsewhere/lab-profile\n"
+        )),
+        "{stderr}"
+    );
+    let login = sandbox.run(&[
+        "auth",
+        "login",
+        &other_host,
+        "--browser",
+        "chromium",
+        "--yes",
+    ])?;
+    let stderr = text(&login.stderr)?;
+    assert!(login.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "Found 1 cookie for {other_host} in chromium's profile ~/.config/chromium/Default\n"
+        )),
+        "{stderr}"
+    );
+    sandbox.allow(&other.url);
+    let port = host.rsplit(':').next().unwrap_or_default();
+    for (link, name) in [
+        (format!("{}/data.csv", site.url), "site.csv"),
+        (format!("http://localhost:{port}/data.csv"), "named.csv"),
+        (format!("{}/moved", site.url), "moved.csv"),
+        (format!("{}/data.csv", other.url), "other.csv"),
+    ] {
+        let output = sandbox.run(&["get", &link, "-o", name])?;
+        assert!(output.status.success(), "{link}: {}", text(&output.stderr)?);
+    }
+    let session = Some("session=session-value".to_owned());
+    assert_eq!(
+        cookies_by_target(&site),
+        [
+            ("/data.csv".to_owned(), session.clone()),
+            ("/data.csv".to_owned(), None),
+            ("/moved".to_owned(), session),
+        ]
+    );
+    assert_eq!(
+        cookies_by_target(&other),
+        [
+            ("/data.csv".to_owned(), None),
+            (
+                "/data.csv".to_owned(),
+                Some("chromium_sid=chromium-value".to_owned())
+            ),
+        ]
     );
     Ok(())
 }

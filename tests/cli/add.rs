@@ -1055,6 +1055,36 @@ fn a_cancel_at_a_question_is_no_error() -> Result {
     Ok(())
 }
 
+/// a yes at the home folder's question, or --yes, starts the project there all the same.
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+fn a_yes_starts_a_project_in_the_home_folder() -> Result {
+    for (flag, keys) in [(None, "y\r"), (Some("--yes"), "")] {
+        let sandbox = Sandbox::new()?;
+        let home = sandbox.folder("home")?;
+        let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+        let mut args = vec!["add", server.url.as_str()];
+        args.extend(flag);
+        let asked = sandbox.command(&args);
+        let after = if keys.is_empty() {
+            ""
+        } else {
+            "start one anyway?"
+        };
+        let Some((code, screen)) = crate::support::typed(&home, &asked, "", after, keys)? else {
+            return Ok(());
+        };
+        assert_eq!(code, Some(0), "{flag:?}: {screen}");
+        assert_eq!(
+            screen.contains("start one anyway?"),
+            flag.is_none(),
+            "{screen}"
+        );
+        assert!(home.join("data.toml").is_file(), "{flag:?}: {screen}");
+    }
+    Ok(())
+}
+
 /// with `FETCHLOOM_ACCESSIBLE=1` the list is drawn once, numbered and free of cursor escapes; a
 /// number out of range asks again, and q cancels as at the picker.
 #[cfg(all(target_os = "linux", debug_assertions))]
@@ -1090,6 +1120,56 @@ fn an_accessible_terminal_picks_a_dataset_by_its_number() -> Result {
     Ok(())
 }
 
+/// at the drawn list, the arrow keys move to a match and enter takes it, and a digit takes its row
+/// at once, the rows as the numbered list gives them.
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+fn the_picker_takes_a_match_by_the_arrow_keys_or_its_number() -> Result {
+    let sandbox = Sandbox::new()?;
+    let mut command = sandbox.command(&["add", "iris", "--dry-run"]);
+    // a choice's dry run asks its catalog again, so each answers more than once a run
+    let _catalogs = searched(&mut command, 8)?;
+    let mut numbered = sandbox.command(&["add", "iris", "--dry-run"]);
+    numbered.env("FETCHLOOM_ACCESSIBLE", "1");
+    for (name, value) in command.get_envs() {
+        if let Some(value) = value.filter(|_| name.to_string_lossy().ends_with("_API")) {
+            numbered.env(name, value);
+        }
+    }
+    let asked = "or q to cancel: ";
+    let Some((_, screen)) = crate::support::typed(&sandbox.work(), &numbered, "", asked, "q\r")?
+    else {
+        return Ok(());
+    };
+    let row = |number: usize| {
+        screen
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("    {number} ")))
+            .and_then(|row| row.split_whitespace().next())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("no row {number}: {screen}"))
+    };
+    for (keys, number) in [("\u{1b}[B\u{1b}[B\r", 3), ("2", 2)] {
+        let Some((code, chosen)) = crate::support::typed(
+            &sandbox.work(),
+            &command,
+            "rows 40 cols 100",
+            "which one?",
+            keys,
+        )?
+        else {
+            return Ok(());
+        };
+        assert_ne!(code, Some(2), "{keys:?}: {chosen}");
+        assert!(
+            chosen.contains(&format!("  Chose {}\n", row(number)?)),
+            "{keys:?}: {chosen}"
+        );
+    }
+    assert_eq!(listed(&sandbox.work())?, Vec::<String>::new());
+    Ok(())
+}
+
 /// no or ctrl-c at the large download's question cancels before data.toml or data.lock is written.
 #[cfg(target_os = "linux")]
 #[test]
@@ -1104,7 +1184,8 @@ fn a_cancelled_download_of_an_add_says_nothing_changed() -> Result {
     );
     let huge = || reply("200 OK", &[("Content-Length", "2147483648")], b"");
     let large = Server::start("/huge.bin", (0..4).map(|_| huge()).collect())?;
-    let command = sandbox.command(&["add", &large.url]);
+    let mut command = sandbox.command(&["add", &large.url]);
+    command.env("FETCHLOOM_ASK_ABOVE", "1G");
     for (keys, code) in [("n\r", 1), ("\u{3}", 130)] {
         // -isig lets ctrl-c reach the question as the key it reads, whenever it is typed
         let Some((exit, screen)) = crate::support::typed(
@@ -1947,6 +2028,78 @@ fn a_run_that_learns_hashes_tells_one_total_with_what_it_places() -> Result {
     let clone = sandbox.folder("clone")?;
     fs::copy(sandbox.work().join("data.toml"), clone.join("data.toml"))?;
     run(&clone, &["sync"], &sandbox.folder("cold")?)?;
+    Ok(())
+}
+
+/// a hugging face repository's .gitattributes tells git how to store its files, so add and get
+/// leave it out without asking for it, until a select pattern keeps it.
+#[cfg(debug_assertions)]
+#[test]
+fn a_hugging_face_gitattributes_is_left_out_until_selected() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (git, card, rows) = (
+        b"*.parquet filter=lfs\n".as_slice(),
+        b"# rows\n".as_slice(),
+        b"a,b\n1,2\n".as_slice(),
+    );
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let answer = |body: serde_json::Value| {
+        reply(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            body.to_string().as_bytes(),
+        )
+    };
+    let hub = Routes::start(vec![
+        (
+            "/api/datasets/lab/rows/revision/main?expand=sha&expand=gated&expand=private&expand=tags&expand=cardData".to_owned(),
+            answer(serde_json::json!({"id": "lab/rows", "sha": commit, "tags": []})),
+        ),
+        (
+            format!("/api/datasets/lab/rows/tree/{commit}?recursive=true"),
+            answer(serde_json::json!([
+                {"type": "file", "oid": "1", "size": git.len(), "path": ".gitattributes"},
+                {"type": "file", "oid": "2", "size": card.len(), "path": "README.md"},
+                {"type": "file", "oid": "3", "size": rows.len(), "path": "rows.csv"},
+            ])),
+        ),
+    ])?;
+    let resolve = format!("/huggingface.co/datasets/lab/rows/resolve/{commit}");
+    let files = Routes::start(vec![
+        (format!("{resolve}/.gitattributes"), file(git, "\"g\"")),
+        (format!("{resolve}/README.md"), file(card, "\"c\"")),
+        (format!("{resolve}/rows.csv"), file(rows, "\"r\"")),
+    ])?;
+    let run = |args: &[&str]| {
+        sandbox
+            .command(args)
+            .env("FETCHLOOM_TEST_HF_API", &hub.url)
+            .env("FETCHLOOM_TEST_HOSTS", &files.url)
+            .output()
+    };
+    let names = |folder: &str| -> Result<Vec<String>> {
+        let mut names: Vec<String> = fs::read_dir(sandbox.work().join(folder))?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<std::io::Result<_>>()?;
+        names.sort();
+        Ok(names)
+    };
+    ok(&run(&["add", "hf:datasets/lab/rows"])?)?;
+    assert_eq!(names("data/rows")?, ["README.md", "rows.csv"]);
+    assert!(!fs::read_to_string(sandbox.work().join("data.lock"))?.contains(".gitattributes"));
+    ok(&run(&["get", "hf:datasets/lab/rows", "--dir", "whole"])?)?;
+    assert_eq!(names("whole")?, ["README.md", "rows.csv"]);
+    let asked = |name: &str| files.targets().iter().any(|target| target.ends_with(name));
+    assert!(!asked("/.gitattributes"), "{:?}", files.targets());
+    ok(&run(&[
+        "get",
+        "hf:datasets/lab/rows",
+        "--select",
+        ".gitattributes",
+        "--dir",
+        "chosen",
+    ])?)?;
+    assert_eq!(fs::read(sandbox.work().join("chosen/.gitattributes"))?, git);
     Ok(())
 }
 

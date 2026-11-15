@@ -19,6 +19,7 @@ a test that needs what a machine may lack returns early and says `skipped: <reas
 | `script` | the `script` program, which gives the terminal scenarios a terminal |
 | `git` | git on `PATH`, for merges and git's reads in `project/git.rs` |
 | `hardlinks` | a disk that makes hardlinks |
+| `reflinks` | a disk that clones files, as btrfs, xfs and apfs do |
 | `placed-hardlinks` | a disk where fetchloom places a read-only file as a hardlink rather than a reflink |
 | `aliases` | a disk that takes another case or unicode form of a name for the same file |
 | `distinct-names` | a disk that keeps `Data` and `data` apart |
@@ -30,18 +31,20 @@ a test that needs what a machine may lack returns early and says `skipped: <reas
 | `sparse-files` | a disk that holds a sparse file of 64 GiB |
 | `file-locks` | a disk that takes file locks |
 | `bash`, `sh`, `zsh`, `fish`, `pwsh` | each shell the quoting test pastes a command into; the completion tests also need `bash` and `pwsh` |
+| `secret-service` | `dbus-daemon`, `dbus-send`, `gnome-keyring-daemon` and `secret-tool`, for a session bus and a gnome keyring of the test's own, which `keyring.rs` keeps keys in |
+| `azurite` | `azurite-blob`, microsoft's emulator of azure blob storage, which checks each shared key and SAS `azurite.rs` sends it through a `Relay`; `npm ci --prefix .github/azurite --ignore-scripts` installs the version ci pins |
 
 `FETCHLOOM_TEST_REQUIRE` lists the ones the tests must find, as `script,git,hardlinks`; the shared helper in `tests/support/skips.rs` reads it once, and a test that lacks a listed capability fails instead of skipping. CI's native runs set what each runner has:
 
 | runner | `FETCHLOOM_TEST_REQUIRE` |
 |---|---|
-| ubuntu-24.04 | `script,git,hardlinks,placed-hardlinks,raw-names,distinct-names,unprivileged,symlinks,birth-time,freed-names,sparse-files,file-locks,bash,pwsh,fish`; CI installs fish first |
+| ubuntu-24.04 | `script,git,hardlinks,placed-hardlinks,raw-names,distinct-names,unprivileged,symlinks,birth-time,freed-names,sparse-files,file-locks,bash,pwsh,fish,secret-service,azurite`; CI installs fish, gnome keyring, libsecret's tools and azurite first |
 | ubuntu-24.04-arm | `script,git,hardlinks,placed-hardlinks,raw-names,distinct-names,unprivileged,symlinks,birth-time,freed-names,sparse-files,file-locks,bash` |
-| macos-15 | `script,git,hardlinks,unprivileged,pwsh,zsh` |
+| macos-15 | `script,git,hardlinks,reflinks,unprivileged,pwsh,zsh` |
 | windows-2025 | `git,hardlinks,pwsh` |
 | windows-11-arm | `git,hardlinks` |
 
-the FAT32, exFAT, ReFS, btrfs, xfs and HFS+ passes require none, and the casefold pass requires `aliases`.
+the btrfs and xfs passes require `reflinks`, the casefold pass requires `aliases`, and the FAT32, exFAT, ReFS and HFS+ passes require none.
 
 the recipe tests in `tests/cli/build.rs` run `examples/recipe_step.rs`, a step program with the standard library alone whose first argument picks what it does: copy, write, fail, hold until a file appears, and the like. `cargo test` builds it beside the fetchloom binary, and a run of the CLI tests alone refreshes it once with the `cargo` that runs them; CI prebuilds and archives it, so each nextest process reuses it without invoking cargo; each test copies it into the sandbox's `bin` folder as `recipe-step` and puts that folder first on `PATH`, so a recipe names it as any program. every run appends its mode to `runs` in the folder the step runs in, so a test counts runs without sleeping.
 
@@ -59,7 +62,7 @@ debug builds read these variables so a CLI test can put a local server where a h
 | `FETCHLOOM_TEST_HOLD_PUSH` | holds each copy of a push once its part is in the mirror's `tmp/`, until a stop or the file it names | `concurrent.rs` |
 | `FETCHLOOM_TEST_HOLD_FLUSH` | a download with every byte in writes `<file>.held`, then holds before its flush until the file appears, whatever is asked | `progress.rs` |
 | `FETCHLOOM_TEST_HOLD_FINISH` | a run writes `<file>.held` right after `Stop::finish`, then holds until the file appears | `build.rs`, and `held_at_its_mark` in `support.rs` for `auth.rs`, `cache.rs`, `export.rs`, `get.rs` and `push.rs` |
-| `FETCHLOOM_TEST_BUCKETS` | sends each request to an `amazonaws.com`, `storage.googleapis.com` or `blob.core.windows.net` host to `/<host><path>` on the local server it names | `buckets.rs`, `azure.rs`, `google.rs`, `archives.rs`, `drop.rs`, `layout.rs`, `project.rs`, `repositories.rs`, `papers.rs` |
+| `FETCHLOOM_TEST_BUCKETS` | sends each request to an `amazonaws.com`, `storage.googleapis.com` or `blob.core.windows.net` host to `/<host><path>` on the local server it names | `buckets.rs`, `azure.rs`, `google.rs`, `archives.rs`, `exclude.rs`, `layout.rs`, `project.rs`, `repositories.rs`, `papers.rs` |
 | `FETCHLOOM_TEST_SOURCES` | the same for the repository hosts `test_source` in `src/net/api.rs` lists | `repositories.rs`, `papers.rs` |
 | `FETCHLOOM_TEST_DRIVE` | the same for google drive's pages, its download host and its api | `google/drive.rs` |
 | `FETCHLOOM_TEST_HF_API`, `FETCHLOOM_TEST_KAGGLE_API`, `FETCHLOOM_TEST_ZENODO_API`, `FETCHLOOM_TEST_ENA_API`, `FETCHLOOM_TEST_GEO_API`, `FETCHLOOM_TEST_DANDI_API`, `FETCHLOOM_TEST_OPENNEURO_API`, `FETCHLOOM_TEST_ARXIV_API` | sends each API request to that site's host, searches and listings alike, to the local server it names, with the same path and query | `search.rs`, `add.rs` and `mirrors.rs`; hugging face also `auth.rs`, zenodo also `get.rs` and `secrets.rs`, arXiv `papers.rs` |

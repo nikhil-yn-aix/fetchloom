@@ -128,11 +128,13 @@ fn lock_check_and_sync_locked_report_recipe_drift() -> Result {
     pin_clean(&sandbox, CODE, &[])?;
     let checked = sandbox.run(&["lock", "--check"])?;
     assert_eq!(checked.status.code(), Some(0), "{}", text(&checked.stderr)?);
-    // the pin was written by hand, so no build made its files here
+    // the pin was written by hand, so no build made its files here; that is no stale lock
     let synced = sandbox.run(&["sync", "--locked"])?;
-    assert_eq!(synced.status.code(), Some(60));
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
     assert!(
-        text(&synced.stderr)?.contains("clean's pinned result is not on this machine or a mirror"),
+        text(&synced.stderr)?.contains(
+            "clean's pinned result is not on this machine or a mirror, so it is left out"
+        ),
         "{}",
         text(&synced.stderr)?
     );
@@ -782,6 +784,132 @@ fn lose_made(sandbox: &Sandbox, placed_too: bool) -> Result {
         for dataset in ["clean", "tidy"] {
             crate::support::delete(&placed(sandbox, dataset, "clean.csv"))?;
         }
+    }
+    Ok(())
+}
+
+/// a notebook writing one file of a result again in place, after `chmod -R u+w data/`, changes the
+/// cache's copy through the link: sync keeps the result's intact files, names the changed one with
+/// the build that makes it again, and that one build puts it back.
+#[test]
+fn a_result_file_changed_through_its_link_is_named_and_one_build_repairs_it() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, &recipe(&["notes", "made"]))?;
+    let built = build(&sandbox, &["build"])?;
+    assert_eq!(built.status.code(), Some(0), "{}", text(&built.stderr)?);
+    let (intact, changed) = (
+        placed(&sandbox, "clean", "a.txt"),
+        placed(&sandbox, "clean", "b.txt"),
+    );
+    // a copy, as on FAT and exFAT, or a clone, as on APFS, keeps an edit from the cache's file
+    if !same_file::is_same_file(&changed, object(&sandbox, b"b.txt made\n"))? {
+        return crate::support::skipped(
+            "placed-hardlinks",
+            "this disk places no read-only file as a hardlink",
+        );
+    }
+    let mut writable = fs::metadata(&intact)?.permissions();
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "the test makes a placed file writable as chmod does"
+    )]
+    writable.set_readonly(false);
+    fs::set_permissions(&intact, writable)?;
+    crate::support::edit(&changed, b"edited\n")?;
+    let verified = sandbox.run(&["cache", "verify"])?;
+    assert_eq!(
+        verified.status.code(),
+        Some(30),
+        "{}",
+        text(&verified.stderr)?
+    );
+
+    let synced = sandbox.run(&["sync"])?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        fs::read(&intact).ok().as_deref(),
+        Some(&b"a.txt\n"[..]),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("warning: data/clean/b.txt is linked to the cache's copy, which was changed, and only a build makes clean's pinned bytes again\n  help: run `fetchloom build clean` to make them and put the file back\n"),
+        "{stderr}"
+    );
+    let repaired = build(&sandbox, &["build", "clean"])?;
+    assert_eq!(
+        repaired.status.code(),
+        Some(0),
+        "{}",
+        text(&repaired.stderr)?
+    );
+    assert_eq!(
+        fs::read(&changed)?,
+        b"b.txt made\n",
+        "{}",
+        text(&repaired.stderr)?
+    );
+    assert_eq!(fs::read(&intact)?, b"a.txt\n");
+    Ok(())
+}
+
+/// a pull pins a result this machine lacks that shares a.txt with the result in place: the result
+/// is left out whole, so data/clean holds none of either pin's files rather than a mix.
+#[test]
+fn a_result_left_out_after_a_pull_leaves_none_of_its_files() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, &recipe(&["notes", "made"]))?;
+    let built = build(&sandbox, &["build"])?;
+    assert_eq!(built.status.code(), Some(0), "{}", text(&built.stderr)?);
+    let other = sandbox.folder("other")?;
+    let work = sandbox.work();
+    fs::create_dir_all(other.join("data.lock.d"))?;
+    for name in ["data.toml", "data.lock"] {
+        fs::copy(work.join(name), other.join(name))?;
+    }
+    for entry in fs::read_dir(work.join("data.lock.d"))? {
+        let entry = entry?;
+        fs::copy(
+            entry.path(),
+            other.join("data.lock.d").join(entry.file_name()),
+        )?;
+    }
+    let manifest = other.join("data.toml");
+    fs::write(
+        &manifest,
+        fs::read_to_string(&manifest)?.replace("\"made\"", "\"other\""),
+    )?;
+    let rebuilt = building_in(&sandbox, &other, &["build"])?.output()?;
+    assert_eq!(rebuilt.status.code(), Some(0), "{}", text(&rebuilt.stderr)?);
+    crate::support::delete(&object(&sandbox, b"b.txt other\n"))?;
+    // the pull: data.toml, data.lock and the lists as the other clone committed them
+    for name in ["data.toml", "data.lock"] {
+        fs::copy(other.join(name), work.join(name))?;
+    }
+    for entry in fs::read_dir(other.join("data.lock.d"))? {
+        let entry = entry?;
+        fs::copy(
+            entry.path(),
+            work.join("data.lock.d").join(entry.file_name()),
+        )?;
+    }
+
+    let synced = sandbox.run(&["sync"])?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(
+            "clean's pinned result is not on this machine or a mirror, so it is left out"
+        ),
+        "{stderr}"
+    );
+    for name in ["a.txt", "b.txt"] {
+        assert!(
+            !placed(&sandbox, "clean", name).exists(),
+            "{name}: {stderr}"
+        );
     }
     Ok(())
 }
@@ -2660,7 +2788,7 @@ fn a_plain_sync_leaves_out_a_result_found_nowhere() -> Result {
         document["result"]["placement"]["unbuilt"],
         serde_json::json!(["clean"])
     );
-    let warned = "clean's pinned result is not on this machine or a mirror, so it is left out; run `fetchloom build clean` to make it here";
+    let warned = "clean's pinned result is not on this machine or a mirror, so it is left out; run `fetchloom build clean` to make it here, or whoever built it can share it with `fetchloom push`";
     assert!(
         crate::support::warned(&document)
             .iter()
@@ -2685,15 +2813,10 @@ fn a_plain_sync_leaves_out_a_result_found_nowhere() -> Result {
         "{}",
         text(&added.stderr)?
     );
-    for args in [&["sync", "--locked"][..], &["sync", "clean"]] {
-        let output = there(args)?;
-        assert_eq!(
-            output.status.code(),
-            Some(60),
-            "{args:?}: {}",
-            text(&output.stderr)?
-        );
-    }
+    let locked = there(&["sync", "--locked"])?;
+    assert_eq!(locked.status.code(), Some(0), "{}", text(&locked.stderr)?);
+    let named = there(&["sync", "clean"])?;
+    assert_eq!(named.status.code(), Some(60), "{}", text(&named.stderr)?);
     assert_eq!(runs(&sandbox.work())?, 1, "sync never runs a step");
     Ok(())
 }

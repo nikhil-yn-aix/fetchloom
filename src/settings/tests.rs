@@ -68,6 +68,31 @@ fn the_build_floor_is_a_size_or_left_to_the_cache_disk() {
     );
 }
 
+/// no budget unless one is set, and a size the budget cannot read says how to have none.
+#[test]
+fn the_cache_budget_is_a_size_or_none() {
+    assert_eq!(read(&[], None).unwrap().cache_budget, Set::default(None));
+    assert_eq!(
+        read(&[("FETCHLOOM_CACHE_BUDGET", "200G")], None)
+            .unwrap()
+            .cache_budget,
+        Set {
+            value: Some(200 << 30),
+            origin: Origin::Environment
+        }
+    );
+    let error = read(&[("FETCHLOOM_CACHE_BUDGET", "200 GiB")], None).unwrap_err();
+    assert_eq!(error.kind, Kind::Usage);
+    assert_eq!(
+        error.message,
+        "FETCHLOOM_CACHE_BUDGET is \"200 GiB\", which is not a size such as 512M or 4G"
+    );
+    assert_eq!(
+        error.help.as_deref(),
+        Some("unset FETCHLOOM_CACHE_BUDGET for no budget, or set it to a size such as 512M or 4G")
+    );
+}
+
 #[test]
 fn unset_variables_keep_the_defaults() {
     let settings = read(&[], None).unwrap();
@@ -257,7 +282,7 @@ fn a_mistyped_key_is_told_the_setting_it_is_near() {
     assert_eq!(
         unknown.help.as_deref(),
         Some(
-            "the settings file takes cache, resources, jobs, host_jobs, retries, timeout, ask_above, memory, most_files, archive_files, archive_size, archive_ratio, allowed_origins, s3_buckets, gcs_buckets, azure_containers, drive_folders, mirrors, mirrors_only, push_to, build_floor, each a number or text"
+            "the settings file takes cache, resources, jobs, host_jobs, retries, timeout, ask_above, memory, most_files, archive_files, archive_size, archive_ratio, allowed_origins, s3_buckets, gcs_buckets, azure_containers, drive_folders, mirrors, mirrors_only, push_to, build_floor, cache_budget, each a number or text"
         )
     );
 }
@@ -376,7 +401,7 @@ fn a_bad_value_is_a_usage_error_naming_the_variable_and_what_it_takes() {
             "FETCHLOOM_ASK_ABOVE",
             "big",
             "FETCHLOOM_ASK_ABOVE is \"big\", which is not a size such as 512M or 4G",
-            "unset FETCHLOOM_ASK_ABOVE to use the default of 1.0 GiB, or set it to a size such as 512M or 4G",
+            "unset FETCHLOOM_ASK_ABOVE to use the default of 10.0 GiB, or set it to a size such as 512M or 4G",
         ),
     ] {
         let error = read(&[(name, value)], None).unwrap_err();
@@ -1027,13 +1052,13 @@ fn every_documented_variable_is_known() {
 }
 
 #[test]
-fn push_to_is_a_folder_from_the_variable_or_else_the_file() {
+fn push_to_is_a_folder_or_a_bucket_from_the_variable_or_else_the_file() {
     assert_eq!(read(&[], None).unwrap().push_to, Set::default(None));
     let set = read(&[("FETCHLOOM_PUSH_TO", " /mnt/lab/fetchloom ")], None).unwrap();
     assert_eq!(
         set.push_to,
         Set {
-            value: Some(PathBuf::from("/mnt/lab/fetchloom")),
+            value: Some(Location::Folder(PathBuf::from("/mnt/lab/fetchloom"))),
             origin: Origin::Environment
         }
     );
@@ -1043,13 +1068,20 @@ fn push_to_is_a_folder_from_the_variable_or_else_the_file() {
     assert_eq!(
         set.push_to,
         Set {
-            value: Some(PathBuf::from("/home/ada/.config/fetchloom/mirror")),
+            value: Some(Location::Folder(PathBuf::from(
+                "/home/ada/.config/fetchloom/mirror"
+            ))),
             origin: Origin::File
         }
     );
+    let set = read(&[("FETCHLOOM_PUSH_TO", "s3://lab-data/fetchloom")], None).unwrap();
+    assert_eq!(
+        set.push_to.value.map(|location| location.to_string()),
+        Some("s3://lab-data/fetchloom".to_owned())
+    );
 }
 
-/// push writes folders only; a bucket or a server gets the folder through rclone.
+/// push writes folders and buckets; a web server serves what one of them holds.
 #[test]
 fn push_to_a_web_address_is_a_usage_error() {
     let error = read(
@@ -1060,12 +1092,12 @@ fn push_to_a_web_address_is_a_usage_error() {
     assert_eq!(error.kind, Kind::Usage);
     assert_eq!(
         error.message,
-        "FETCHLOOM_PUSH_TO is \"https://data.lab.example/fetchloom\", which is a web address, and push writes to folders"
+        "FETCHLOOM_PUSH_TO is \"https://data.lab.example/fetchloom\", which is a web address, and push writes to folders and S3 buckets"
     );
     assert_eq!(
         error.help.as_deref(),
         Some(
-            "set it to a folder, such as /mnt/lab/fetchloom, and copy that folder to a server or a bucket with a tool such as rclone; or unset FETCHLOOM_PUSH_TO"
+            "set it to a folder, such as /mnt/lab/fetchloom, or a bucket, such as s3://lab-data/fetchloom, and serve that from the web server; or unset FETCHLOOM_PUSH_TO"
         )
     );
     let error = Settings::read(

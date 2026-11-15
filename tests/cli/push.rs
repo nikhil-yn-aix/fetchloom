@@ -184,7 +184,7 @@ fn a_push_marks_its_work_as_finishing_before_its_flush() -> Result {
 fn a_member_left_out_of_a_dataset_is_not_pushed() -> Result {
     let sandbox = Sandbox::new()?;
     project(&sandbox)?;
-    ok(&sandbox.run(&["drop", "data/dataset/data/train.csv"])?)?;
+    ok(&sandbox.run(&["exclude", "data/dataset/data/train.csv"])?)?;
     ok(&sandbox.run(&["cache", "gc", "--now"])?)?;
     let root = sandbox.folder("lab")?.join("mirror");
     let output = sandbox
@@ -192,9 +192,9 @@ fn a_member_left_out_of_a_dataset_is_not_pushed() -> Result {
         .arg(&root)
         .output()?;
     ok(&output)?;
-    let dropped = sha256_hex(b"x,y\n1,2\n3,4\n");
+    let excluded = sha256_hex(b"x,y\n1,2\n3,4\n");
     let mut kept = pinned();
-    kept.retain(|hash| *hash != dropped);
+    kept.retain(|hash| *hash != excluded);
     assert_eq!(named(&root, "objects")?, kept);
     Ok(())
 }
@@ -436,10 +436,11 @@ fn a_stopped_push_says_it_copied_nothing_of_its_plan() -> Result {
     Ok(())
 }
 
-/// the question at a terminal names the data and who can read the mirror.
+/// the question at a terminal names the data and who can read the mirror: a no pushes nothing,
+/// and a yes or --yes pushes.
 #[cfg(target_os = "linux")]
 #[test]
-fn no_at_the_question_pushes_nothing() -> Result {
+fn a_push_that_asks_goes_only_on_a_yes() -> Result {
     let sandbox = Sandbox::new()?;
     project(&sandbox)?;
     access(&sandbox, &[("iris", "terms"), ("dataset", "public")])?;
@@ -455,6 +456,22 @@ fn no_at_the_question_pushes_nothing() -> Result {
     assert!(screen.contains("iris needs accepted terms"), "{screen}");
     assert!(screen.contains("Cancelled"), "{screen}");
     assert!(!root.exists());
+    let Some((code, screen)) =
+        crate::support::typed(&sandbox.work(), &command, "", "push it anyway?", "y\r")?
+    else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(0), "{screen}");
+    assert!(root.exists(), "{screen}");
+    let again = sandbox.work().join("again");
+    let mut told = sandbox.command(&["push", "--yes", "--to"]);
+    told.arg(&again);
+    let Some((code, screen)) = crate::support::typed(&sandbox.work(), &told, "", "", "")? else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(0), "{screen}");
+    assert!(!screen.contains("push it anyway?"), "{screen}");
+    assert!(again.exists(), "{screen}");
     Ok(())
 }
 
@@ -502,11 +519,9 @@ fn a_push_needs_a_folder_and_never_a_web_address() -> Result {
     assert_eq!(output.status.code(), Some(2), "{}", text(&output.stderr)?);
     let error = &json(&output)?["errors"][0];
     assert_eq!(error["kind"], "usage");
-    assert!(
-        error["help"]
-            .as_str()
-            .is_some_and(|help| help.contains("rclone")),
-        "{error}"
+    assert_eq!(
+        error["message"],
+        "--to https://data.lab.example/fetchloom is a web address, and push writes to folders and S3 buckets"
     );
     Ok(())
 }

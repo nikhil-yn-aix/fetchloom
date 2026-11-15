@@ -45,9 +45,9 @@ command wrote in data.lock and places it in data/ like any dataset.
 place = false keeps a dataset pinned in data.lock but out of data/, as for raw
 data that only a recipe reads. a build takes its files from the cache.
 
-a mirror is a folder or web server that keeps pinned files, such as a lab
-disk. fetchloom asks the mirrors you name before the sources, and
-`fetchloom push` copies a project's pinned files into a folder mirror.
+a mirror is a folder, web server or S3 bucket that keeps pinned files, such
+as a lab disk. fetchloom asks the mirrors you name before the sources, and
+`fetchloom push` copies a project's pinned files into a folder or bucket.
 
 commit data.toml and data.lock with your code, and data.lock.d once it is
 there: each recipe's result and each big dataset keep their file lists in it.
@@ -76,7 +76,7 @@ const ENVIRONMENT: &str = "fetchloom environment
   FETCHLOOM_TIMEOUT    seconds a site may send nothing before a try fails,
                        1 to 3600; 30 by default
   FETCHLOOM_ASK_ABOVE  a download bigger than this needs a yes, as 20G;
-                       1G by default
+                       10G by default
   FETCHLOOM_MEMORY     memory for download buffers, as 512M; on linux a quarter
                        of what is free by default, from 256M to 4G; else 256M
   FETCHLOOM_MOST_FILES the most files one dataset may list; by default 1 for
@@ -105,15 +105,19 @@ const ENVIRONMENT: &str = "fetchloom environment
                        private google drive folders and files your google
                        credentials may read, by id or sharing link,
                        separated by commas
-  FETCHLOOM_MIRRORS    folders or web addresses to copy files from before
+  FETCHLOOM_MIRRORS    folders, web addresses or S3 buckets, as
+                       s3://lab-data/fetchloom, to copy files from before
                        their sources, separated by commas
   FETCHLOOM_MIRRORS_ONLY
                        true asks the mirrors alone, never a source
-  FETCHLOOM_PUSH_TO    the folder fetchloom push copies files into, unless
-                       --to names one
+  FETCHLOOM_PUSH_TO    the folder or S3 bucket fetchloom push copies files
+                       into, unless --to names one
   FETCHLOOM_BUILD_FLOOR
                        the least free space a build's step may leave on the
                        cache's disk, as 20G; 1G or 1% of that disk by default
+  FETCHLOOM_CACHE_BUDGET
+                       how much the cache's files may hold, as 200G: a sync
+                       that would download past it asks first; none by default
   FETCHLOOM_LOG        a log filter such as fetchloom=debug, as -vv uses
   FETCHLOOM_TRACE      a file to write a timeline of the run to, for profiling
   FETCHLOOM_COLORS     other colors, as done=blue:accent=#d787ff
@@ -135,16 +139,16 @@ const ENVIRONMENT: &str = "fetchloom environment
 
 a settings file keeps cache, jobs, host_jobs, retries, timeout, ask_above,
 memory, most_files, the archive_ settings, allowed_origins, s3_buckets,
-gcs_buckets, azure_containers, drive_folders, mirrors, mirrors_only, push_to
-and build_floor for every run, one per line, as jobs = 16. a variable wins over
-the file.
+gcs_buckets, azure_containers, drive_folders, mirrors, mirrors_only, push_to,
+build_floor and cache_budget for every run, one per line, as jobs = 16. a
+variable wins over the file.
 fetchloom settings shows each value and where it came from.
 
 keys are read as each source's own tools read them, and a variable wins over
 a key fetchloom auth login saved:
 
   HF_TOKEN, HF_TOKEN_PATH, HF_HOME
-                       hugging face, else the token file huggingface-cli saved
+                       hugging face, else the token file the hf command saved
   KAGGLE_API_TOKEN, KAGGLE_USERNAME, KAGGLE_KEY, KAGGLE_CONFIG_DIR
                        kaggle, else the kaggle.json the kaggle cli reads
   ZENODO_TOKEN, FIGSHARE_TOKEN, OSF_TOKEN, DRYAD_TOKEN, GH_TOKEN, GITHUB_TOKEN,
@@ -163,11 +167,17 @@ a key fetchloom auth login saved:
                        drive_folders: the key file, else the login that
                        gcloud auth application-default login saved
   AZURE_STORAGE_SAS_TOKEN, AZURE_STORAGE_KEY, AZURE_STORAGE_ACCOUNT,
-  AZURE_TOKEN_CREDENTIALS, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET,
-  AZURE_CLIENT_CERTIFICATE_PATH, AZURE_FEDERATED_TOKEN_FILE, AZURE_CONFIG_DIR
+  AZURE_TOKEN_CREDENTIALS, AZURE_CLIENT_ID, AZURE_CONFIG_DIR
                        azure containers in azure_containers: a SAS, else the
                        key, else the az cli's login or a managed identity, as
                        AZURE_TOKEN_CREDENTIALS chooses
+  AZURE_CLIENT_SECRET, AZURE_CLIENT_CERTIFICATE_PATH,
+  AZURE_FEDERATED_TOKEN_FILE
+                       a service principal's secret or certificate, or a
+                       workload identity's token, which fetchloom does not
+                       sign in with; under AZURE_TOKEN_CREDENTIALS=prod, one
+                       set stops the command, since azure's libraries would
+                       sign in with it first
 
 drive needs the google login made through an oauth client of your own: see the
 google drive page.
@@ -187,7 +197,8 @@ const EXIT_CODES: &str = "fetchloom exit codes
 
     0  success, even when sync kept edited files; status shows them
     1  unconfirmed or lock.outdated: say yes with --yes, or run fetchloom lock.
-       data.not_ready: sync --strict or status --check found data not ready
+       data.not_ready: sync --strict or status --check found data not ready,
+       or status --sources --check found a pinned file served nowhere
     2  usage: a mistake on the command line
    10  reference.*, source.invalid: the link or id is wrong, or names nothing
    20  network.*, offline.missing: retry later, or go online
@@ -226,6 +237,10 @@ shell reads: {iris} stands for a folder holding a copy of iris's files, and
 {out} for the folder the step writes its result in. code lists the files of
 the project the result depends on, such as the script, and
 env = { NAME = \"value\" } sets variables for the step alone.
+
+run finds a bare program name on PATH, so for a project's own python write
+\".venv/bin/python\", on windows \".venv/Scripts/python.exe\", or start run
+with \"uv\", \"run\", \"python\".
 
 only `fetchloom build` runs a step, as you, with your files and keys, so read
 the commands of a project you cloned with `fetchloom build --dry-run` first.
@@ -613,7 +628,7 @@ fn agreed(text: &str) -> String {
 mod tests {
     use clap::CommandFactory;
 
-    use super::{CONCEPTS, ENVIRONMENT, EXIT_CODES, TOPICS, args, arguments};
+    use super::{CONCEPTS, ENVIRONMENT, EXIT_CODES, RECIPES, TOPICS, args, arguments};
 
     #[test]
     fn a_short_only_option_keeps_its_spelling_and_its_value() {
@@ -709,6 +724,19 @@ mod tests {
         for name in read {
             assert!(topic.contains(name), "{name}");
             assert!(docs.contains(&format!("`{name}`")), "{name}");
+        }
+    }
+
+    /// a step finds a bare `python` on PATH, which has the project's own only while its venv is
+    /// active, so the topic names the venv's python by its path, and uv's way.
+    #[test]
+    fn the_recipes_topic_names_a_projects_own_python() {
+        for named in [
+            "\".venv/bin/python\"",
+            "\".venv/Scripts/python.exe\"",
+            "\"uv\", \"run\", \"python\"",
+        ] {
+            assert!(RECIPES.contains(named), "{named}");
         }
     }
 

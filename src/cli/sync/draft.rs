@@ -833,8 +833,9 @@ pub(super) fn unlisted(source: &Source, listing: &Listing) -> Vec<String> {
         .collect()
 }
 
-/// the files `select` keeps and `exclude` leaves. a select pattern that matches nothing is a
-/// mistake worth stopping for, with real paths to compare against.
+/// the files `select` keeps and `exclude` leaves; with no select, every file but those the
+/// listing keeps only if selected. a select pattern that matches nothing is a mistake worth
+/// stopping for, with real paths to compare against.
 pub(in crate::cli) fn filter(
     name: &str,
     entry: &Entry,
@@ -850,8 +851,14 @@ pub(in crate::cli) fn filter(
         glob::Set::new(source.select.clone()),
         glob::Set::new(source.exclude.clone()),
     );
-    let selected =
-        |path: &str| (source.select.is_empty() || select.matches(path)) && !exclude.matches(path);
+    let selected = |path: &str| {
+        let chosen = if source.select.is_empty() {
+            !listing.kept_only_if_selected(path)
+        } else {
+            select.matches(path)
+        };
+        chosen && !exclude.matches(path)
+    };
     let unavailable: Vec<_> = listing
         .unavailable
         .iter()
@@ -873,6 +880,15 @@ pub(in crate::cli) fn filter(
         .cloned()
         .collect();
     if kept.is_empty() {
+        let unselected: Vec<&str> = listing
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .filter(|path| listing.kept_only_if_selected(path) && !exclude.matches(path))
+            .collect();
+        if source.select.is_empty() && !unselected.is_empty() {
+            return Err(only_unselected(name, written(entry), &unselected));
+        }
         let mut error = Error::new(
             kind(entry),
             format!("select and exclude leave no file of {name}"),
@@ -886,6 +902,29 @@ pub(in crate::cli) fn filter(
         }));
     }
     Ok(kept)
+}
+
+/// the error for a dataset left no file because its every file not excluded, `unselected`, stays
+/// out unless selected, as in a hugging face repository that holds only `.gitattributes`.
+fn only_unselected(name: &str, patterns: Patterns, unselected: &[&str]) -> Error {
+    let first = unselected[0];
+    let pattern = glob::escape(first);
+    let keep = match patterns {
+        Patterns::OnCommandLine => format!("--select {}", crate::cli::shell_word(&pattern)),
+        Patterns::InDataToml => format!(
+            "select = [{}] to datasets.{name} in data.toml",
+            toml_edit::Value::from(pattern.as_str())
+        ),
+    };
+    Error::new(
+        Kind::SourceInvalid,
+        format!(
+            "{name} holds no file but git's own {}",
+            units::listed(unselected, "and")
+        ),
+    )
+    .detail("fetchloom leaves out .gitattributes unless a select pattern keeps it: it tells git how to store files and holds no data")
+    .help(format!("to keep {first} anyway, add {keep}"))
 }
 
 fn unavailable_selection(
@@ -1015,8 +1054,8 @@ fn unmatched(name: &str, entry: &Entry, source: &Source, glob: &Glob, listing: &
 }
 
 /// how to keep only the files inside `archive` that `glob`, a select pattern of `name` matching no
-/// listed file, was likely meant for: a members table, one per shard of `shards`, or drop. advice
-/// for a command-line pattern also works for get, which keeps no project.
+/// listed file, was likely meant for: a members table, one per shard of `shards`, or exclude.
+/// advice for a command-line pattern also works for get, which keeps no project.
 fn inside(
     name: &str,
     glob: &Glob,
@@ -1027,14 +1066,14 @@ fn inside(
     let select = toml_edit::Value::from(glob.as_str());
     match (shards, patterns) {
         (None, Patterns::OnCommandLine) => format!(
-            "--select chooses among the files the link lists, and {archive} is one of them, unpacked whole. to keep only some files inside it, leave --select out and keep what you need from the folder it unpacks to, which --dir names for get. in a project, a members table keeps them instead, as select = [{select}] under [datasets.<name>.members.\"{archive}\"] in data.toml, or `fetchloom drop <path>` leaves files out"
+            "--select chooses among the files the link lists, and {archive} is one of them, unpacked whole. to keep only some files inside it, leave --select out and keep what you need from the folder it unpacks to, which --dir names for get. in a project, a members table keeps them instead, as select = [{select}] under [datasets.<name>.members.\"{archive}\"] in data.toml, or `fetchloom exclude <path>` leaves files out"
         ),
         (None, Patterns::InDataToml) => format!(
             "select chooses among the files the source lists, and {archive} is one of them, unpacked whole. to keep only some files inside it, move the pattern to a members table, as select = [{select}] under [datasets.{name}.members.\"{archive}\"], or leave files out with `{}`",
-            crate::cli::project::command("drop <path>")
+            crate::cli::project::command("exclude <path>")
         ),
         (Some(shards), Patterns::OnCommandLine) => format!(
-            "--select chooses among the files the link lists, and its {} are among them, each unpacked whole. to keep only some files inside them, leave --select out and keep what you need from the folders they unpack to, which --dir names for get. in a project, one members table keeps them for every shard instead, as select = [{select}] under [datasets.<name>.members.\"{}\"] in data.toml, or `fetchloom drop <path>` leaves files out",
+            "--select chooses among the files the link lists, and its {} are among them, each unpacked whole. to keep only some files inside them, leave --select out and keep what you need from the folders they unpack to, which --dir names for get. in a project, one members table keeps them for every shard instead, as select = [{select}] under [datasets.<name>.members.\"{}\"] in data.toml, or `fetchloom exclude <path>` leaves files out",
             shards.told(),
             shards.key()
         ),
@@ -1042,7 +1081,7 @@ fn inside(
             "select chooses among the files the source lists, and its {} are among them, each unpacked whole. to keep only some files inside them, move the pattern to one members table for every shard, as select = [{select}] under [datasets.{name}.members.\"{}\"], or leave files out with `{}`",
             shards.told(),
             shards.key(),
-            crate::cli::project::command("drop <path>")
+            crate::cli::project::command("exclude <path>")
         ),
     }
 }
@@ -1059,11 +1098,11 @@ mod tests {
         let glob = Glob::new("*.data").unwrap();
         assert_eq!(
             inside("new", &glob, "iris.zip", None, Patterns::OnCommandLine),
-            "--select chooses among the files the link lists, and iris.zip is one of them, unpacked whole. to keep only some files inside it, leave --select out and keep what you need from the folder it unpacks to, which --dir names for get. in a project, a members table keeps them instead, as select = [\"*.data\"] under [datasets.<name>.members.\"iris.zip\"] in data.toml, or `fetchloom drop <path>` leaves files out"
+            "--select chooses among the files the link lists, and iris.zip is one of them, unpacked whole. to keep only some files inside it, leave --select out and keep what you need from the folder it unpacks to, which --dir names for get. in a project, a members table keeps them instead, as select = [\"*.data\"] under [datasets.<name>.members.\"iris.zip\"] in data.toml, or `fetchloom exclude <path>` leaves files out"
         );
         assert_eq!(
             inside("uci", &glob, "iris.zip", None, Patterns::InDataToml),
-            "select chooses among the files the source lists, and iris.zip is one of them, unpacked whole. to keep only some files inside it, move the pattern to a members table, as select = [\"*.data\"] under [datasets.uci.members.\"iris.zip\"], or leave files out with `fetchloom drop <path>`"
+            "select chooses among the files the source lists, and iris.zip is one of them, unpacked whole. to keep only some files inside it, move the pattern to a members table, as select = [\"*.data\"] under [datasets.uci.members.\"iris.zip\"], or leave files out with `fetchloom exclude <path>`"
         );
         let paths: Vec<String> = (0..8).map(|n| format!("wds/shard-{n:06}.tar")).collect();
         let shards = archive::shards(paths.iter().map(String::as_str));
@@ -1075,7 +1114,7 @@ mod tests {
                 shards.as_ref(),
                 Patterns::OnCommandLine
             ),
-            "--select chooses among the files the link lists, and its 8 numbered .tar shards in wds are among them, each unpacked whole. to keep only some files inside them, leave --select out and keep what you need from the folders they unpack to, which --dir names for get. in a project, one members table keeps them for every shard instead, as select = [\"*.data\"] under [datasets.<name>.members.\"wds/shard-*.tar\"] in data.toml, or `fetchloom drop <path>` leaves files out"
+            "--select chooses among the files the link lists, and its 8 numbered .tar shards in wds are among them, each unpacked whole. to keep only some files inside them, leave --select out and keep what you need from the folders they unpack to, which --dir names for get. in a project, one members table keeps them for every shard instead, as select = [\"*.data\"] under [datasets.<name>.members.\"wds/shard-*.tar\"] in data.toml, or `fetchloom exclude <path>` leaves files out"
         );
     }
     use crate::cache::tests::store;
@@ -1295,10 +1334,10 @@ mod tests {
         }
     }
 
-    /// drop rewrites a dataset's pin offline when it leaves out a file its source lists: the
-    /// same pin a relock of the same listing makes with the exclude drop writes.
+    /// exclude rewrites a dataset's pin offline when it leaves out a file its source lists: the
+    /// same pin a relock of the same listing makes with the pattern exclude writes.
     #[test]
-    fn a_source_drop_rewrites_the_lock_as_a_relock_would() {
+    fn a_source_exclude_rewrites_the_lock_as_a_relock_would() {
         let folder = tempfile::tempdir().unwrap();
         let cache = Cache::open(folder.path().join("cache")).unwrap();
         let remote = |path: &str| Remote {
@@ -1339,21 +1378,21 @@ mod tests {
         let text = "[datasets.eeg]\nref = \"zenodo:1\"\nexclude = \"*.tmp\"\n";
         let before = pinned(text, None);
         let left_out = "sub/b[1].csv";
-        let dropped = crate::project::manifest::with_exclusions(
+        let excluded = crate::project::manifest::with_exclusions(
             text,
             "eeg",
             None,
             &[crate::glob::escape(left_out)],
         )
         .unwrap();
-        let manifest = Manifest::parse(&dropped).unwrap();
+        let manifest = Manifest::parse(&excluded).unwrap();
         let rewritten = without_files(
             &before,
             manifest.datasets["eeg"].source().unwrap(),
             &HashSet::from([left_out]),
             "2026-11-11T09:00:00Z",
         );
-        let mut relocked = pinned(&dropped, Some(&before));
+        let mut relocked = pinned(&excluded, Some(&before));
         relocked.timestamp = "2026-11-11T09:00:00Z".to_owned();
         assert_eq!(rewritten, relocked);
         assert_eq!(rewritten.files.len(), 2);
@@ -2082,6 +2121,105 @@ mod tests {
             .unwrap();
             assert_eq!(draft.jobs(&cache).len(), usize::from(page), "page: {page}");
         }
+    }
+
+    /// what [`filter`] keeps of `paths`, listed by `reference`, for a dataset of that reference
+    /// with `select` written in data.toml, or on the command line when `cli`.
+    fn kept_of(
+        reference: &str,
+        paths: &[&str],
+        select: &[&str],
+        cli: bool,
+    ) -> Result<Vec<String>, Error> {
+        let select: Vec<String> = select.iter().map(|pattern| (*pattern).to_owned()).collect();
+        let text =
+            crate::project::manifest::with_dataset("", "rows", reference, &select, &[], true)?;
+        let manifest = Manifest::parse(&text)?;
+        let mut entry = manifest.datasets["rows"].clone();
+        if cli {
+            entry.lines.clear();
+        }
+        let listing = Listing {
+            within: Vec::new(),
+            access: Access::Public,
+            unavailable: Vec::new(),
+            warnings: Vec::new(),
+            resolved: Reference::parse(reference)?.reference,
+            title: None,
+            license: None,
+            doi: None,
+            files: paths
+                .iter()
+                .map(|path| Remote {
+                    path: (*path).to_owned(),
+                    size: Some(1),
+                    sha256: None,
+                    md5: None,
+                    url: Url::parse(&format!("https://example.org/{path}")).unwrap(),
+                    named_by_server: false,
+                    etag: None,
+                })
+                .collect(),
+        };
+        let kept = filter("rows", &entry, entry.source().unwrap(), &listing)?;
+        Ok(kept.into_iter().map(|file| file.path).collect())
+    }
+
+    /// a hugging face repository's `.gitattributes`, at any depth, tells git how to store its
+    /// files, so it stays out until a select pattern keeps it; another source's is data.
+    #[test]
+    fn a_hugging_face_gitattributes_stays_out_unless_selected() {
+        let paths = [
+            ".gitattributes",
+            "README.md",
+            "data/.gitattributes",
+            "data/train.csv",
+        ];
+        let hf = "hf:datasets/lab/rows";
+        assert_eq!(
+            kept_of(hf, &paths, &[], false).unwrap(),
+            ["README.md", "data/train.csv"]
+        );
+        assert_eq!(
+            kept_of(hf, &paths, &[".gitattributes", "data/*.csv"], true).unwrap(),
+            [".gitattributes", "data/train.csv"]
+        );
+        assert_eq!(kept_of("zenodo:1", &paths, &[], false).unwrap(), paths);
+    }
+
+    /// a repository of git's files alone has no data to pin, and the help gives the select that
+    /// keeps them where the patterns were written.
+    #[test]
+    fn a_repository_of_only_gitattributes_names_the_select_that_keeps_it() {
+        let hf = "hf:datasets/lab/empty";
+        for (cli, help) in [
+            (
+                true,
+                "to keep .gitattributes anyway, add --select .gitattributes",
+            ),
+            (
+                false,
+                "to keep .gitattributes anyway, add select = [\".gitattributes\"] to datasets.rows in data.toml",
+            ),
+        ] {
+            let error = kept_of(hf, &[".gitattributes"], &[], cli).unwrap_err();
+            assert_eq!(error.kind, Kind::SourceInvalid);
+            assert_eq!(
+                error.message,
+                "rows holds no file but git's own .gitattributes"
+            );
+            assert_eq!(
+                error.details,
+                [
+                    "fetchloom leaves out .gitattributes unless a select pattern keeps it: it tells git how to store files and holds no data"
+                ]
+            );
+            assert_eq!(error.help.as_deref(), Some(help));
+        }
+        assert_eq!(
+            kept_of(hf, &[".gitattributes"], &["*"], false).unwrap(),
+            [".gitattributes"]
+        );
     }
 }
 

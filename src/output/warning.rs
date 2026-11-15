@@ -29,6 +29,8 @@ pub(crate) enum Warning {
     BuildUnchecked,
     /// a cached file changed, so it is downloaded again when it is needed.
     CacheChanged,
+    /// a run told `--yes` goes on though its downloads take the cache past `cache_budget`.
+    CacheOverBudget,
     /// a path in the cache could not be read, or removed.
     CacheUnreadable,
     /// the project could not join the cache's list of projects, which gc keeps files for.
@@ -100,6 +102,8 @@ pub(crate) enum Warning {
     SearchPartial,
     /// `FETCHLOOM_COLORS` holds entries fetchloom cannot read.
     SettingsColorsUnread,
+    /// a run told `--yes` goes on though a disk may lack the room it needs.
+    SpaceShort,
     /// a variable that changes only what a person sees holds neither true nor false.
     SettingsSwitchUnread,
     /// a variable set is one typo from one fetchloom reads.
@@ -128,6 +132,7 @@ impl Warning {
             Warning::BuildUnbuilt => "build.unbuilt",
             Warning::BuildUnchecked => "build.unchecked",
             Warning::CacheChanged => "cache.changed",
+            Warning::CacheOverBudget => "cache.over_budget",
             Warning::CacheUnreadable => "cache.unreadable",
             Warning::CacheUnregistered => "cache.unregistered",
             Warning::DownloadEncoded => "download.encoded",
@@ -165,6 +170,7 @@ impl Warning {
             Warning::SettingsColorsUnread => "settings.colors_unread",
             Warning::SettingsSwitchUnread => "settings.switch_unread",
             Warning::SettingsUnknownVariable => "settings.unknown_variable",
+            Warning::SpaceShort => "space.short",
             Warning::SourceMoved => "source.moved",
             Warning::SourcePartial => "source.partial",
             Warning::TraceUnwritable => "trace.unwritable",
@@ -206,6 +212,7 @@ mod tests {
             BuildUnbuilt,
             BuildUnchecked,
             CacheChanged,
+            CacheOverBudget,
             CacheUnreadable,
             CacheUnregistered,
             DownloadEncoded,
@@ -243,6 +250,7 @@ mod tests {
             SettingsColorsUnread,
             SettingsSwitchUnread,
             SettingsUnknownVariable,
+            SpaceShort,
             SourceMoved,
             SourcePartial,
             TraceUnwritable,

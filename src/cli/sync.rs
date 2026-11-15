@@ -1,6 +1,7 @@
 //! the loop at the heart of a project: resolve what data.toml changed, learn every file's hash,
 //! put what the lock names in the cache, then write data.lock.
 
+mod cache_budget;
 pub(super) mod disk;
 mod draft;
 pub(super) mod place;
@@ -113,8 +114,8 @@ pub(super) struct Loop<'a> {
     wrote_lock: AtomicBool,
     /// whether a person said yes despite a short disk, which also covers every download's size.
     roomy: AtomicBool,
-    /// whether a pinned result found nowhere ends a run of every dataset, as `sync --locked` asks.
-    stops_on_unbuilt: bool,
+    /// whether this run found its downloads take the cache past `cache_budget`, which it tells once.
+    past_budget: AtomicBool,
     /// the command [`Loop::ready`] readies files for, which its help says to run again.
     readying: &'static str,
     /// whether placing follows relocking, so the first downloads tell what placing adds.
@@ -158,7 +159,7 @@ impl<'a> Loop<'a> {
             scope: Scope::All,
             wrote_lock: AtomicBool::new(false),
             roomy: AtomicBool::new(false),
-            stops_on_unbuilt: false,
+            past_budget: AtomicBool::new(false),
             readying: "build",
             places: AtomicBool::new(false),
             ahead: Mutex::default(),
@@ -173,13 +174,6 @@ impl<'a> Loop<'a> {
     /// [`Loop::ready`] readies files for `command`, as `push`, rather than a build.
     pub(super) fn readying(mut self, command: &'static str) -> Self {
         self.readying = command;
-        self
-    }
-
-    /// with `stop`, a pinned result found nowhere ends a run of every dataset with `build.needed`
-    /// once the rest is in place; the caller turns what placing left out into that error.
-    pub(super) fn stopping_on_unbuilt(mut self, stop: bool) -> Self {
-        self.stops_on_unbuilt = stop;
         self
     }
 
@@ -278,23 +272,20 @@ impl<'a> Loop<'a> {
         Ok(placing)
     }
 
-    /// leaves out the results `placing` needs that `holds` says the cache lacks, warning but for
-    /// `sync --locked`, which ends with their build after the rest; a named run stops first.
+    /// leaves out the results `placing` needs that `holds` says the cache lacks, with a warning;
+    /// a run that names one stops first.
     fn settle_unbuilt(
         &self,
         placing: &mut Placing<'_>,
         holds: impl Fn(&Sha256, u64) -> bool,
     ) -> Result<(), Error> {
+        placing.keep_changed_links(&holds);
         let unbuilt = placing.unbuilt(holds);
         if unbuilt.is_empty() {
             return Ok(());
         }
         if self.scope != Scope::All {
             return Err(unbuilt_here(&unbuilt));
-        }
-        if self.stops_on_unbuilt {
-            placing.leave_out(&unbuilt);
-            return Ok(());
         }
         let (said, them) = match unbuilt.as_slice() {
             [name] => (
@@ -311,12 +302,14 @@ impl<'a> Loop<'a> {
                 "them",
             ),
         };
+        // a clone gets results only from a mirror, which whoever built them fills
         self.context.output.warn_with(
             Warning::BuildLeftOut,
             &said,
             &format!(
-                "run `{}` to make {them} here",
-                super::project::command(&format!("build {}", unbuilt.join(" ")))
+                "run `{}` to make {them} here, or whoever built {them} can share {them} with `{}`",
+                super::project::command(&format!("build {}", unbuilt.join(" "))),
+                super::project::command("push")
             ),
         );
         placing.leave_out(&unbuilt);
@@ -1078,11 +1071,13 @@ impl<'a> Loop<'a> {
         );
         let called = fetch::called(told().map(|job| job.label.as_str()), planned.files);
         fetch::tell_planned(&self.context.output, &called, &planned);
+        let what = units::count(jobs.len() as u64, "file", "files");
+        self.ask_budget(&format!("downloading {what}"), room, None)?;
         let roomy = super::confirm(
             &self.context.output,
             self.yes(),
             self.context.settings.ask_above.value,
-            &units::count(jobs.len() as u64, "file", "files"),
+            &what,
             size,
             Some((self.cache.root(), room)),
         )
@@ -1131,7 +1126,7 @@ impl<'a> Loop<'a> {
     /// asks once before anything downloads when the cache's disk may lack room for all placing
     /// needs, which per-download questions miss, then likewise for the data folder's copies.
     fn ask_room(&self, lock: &Lock, placing: &Placing<'_>) -> Result<(), Error> {
-        if self.yes() {
+        if self.roomy.load(Ordering::Relaxed) {
             return Ok(());
         }
         let needed = if self.net.offline().enabled() {
@@ -1139,8 +1134,18 @@ impl<'a> Loop<'a> {
         } else {
             self.download_room(lock, placing)?
         };
+        self.ask_budget("this sync", needed, Some(lock))?;
         let free = crate::space::free(self.cache.root());
         if crate::space::short(needed, free).is_none() {
+            return self.ask_room_to_place(placing, needed);
+        }
+        if self.context.yes {
+            super::warn_short(
+                &self.context.output,
+                "this sync",
+                (needed, free.unwrap_or_default()),
+                &format!("the cache at {}", units::path(self.cache.root())),
+            );
             return self.ask_room_to_place(placing, needed);
         }
         super::ask_room(
@@ -1153,6 +1158,47 @@ impl<'a> Loop<'a> {
         .map_err(|error| self.as_left(error))?;
         self.roomy.store(true, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// asks once, as for a disk without room, when the `adding` bytes `doing` downloads would take
+    /// the cache past the `cache_budget` setting. only then are the cache's files read, and what
+    /// frees room told: gc's share and the largest datasets of `lock`, else of data.lock.
+    fn ask_budget(&self, doing: &str, adding: u64, lock: Option<&Lock>) -> Result<(), Error> {
+        if self.past_budget.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let (threads, stop) = (self.context.threads, &self.context.stop);
+        let mut scan = None;
+        let budget = self.context.settings.cache_budget.value;
+        let Some(past) = cache_budget::weigh(budget, adding, || {
+            let found = self.cache.scan_objects(threads, stop).ok()?;
+            let held = found.objects.iter().map(|object| object.size);
+            let held = held.fold(0, u64::saturating_add);
+            scan = Some(found);
+            Some(held)
+        }) else {
+            return Ok(());
+        };
+        self.past_budget.store(true, Ordering::Relaxed);
+        let now = SystemTime::now();
+        let freeable =
+            scan.and_then(|scan| super::cache::freeable_in(&self.cache, &scan, now, threads, stop));
+        let pinned = match lock {
+            Some(_) => None,
+            None => self.project.lock().ok().flatten(),
+        };
+        let largest = lock
+            .or(pinned.as_ref())
+            .map(|lock| cache_budget::largest(lock, cache_budget::LARGEST))
+            .unwrap_or_default();
+        let over = cache_budget::Over {
+            doing,
+            past,
+            freeable,
+            largest,
+        };
+        cache_budget::ask(&self.context.output, self.context.yes, &over)
+            .map_err(|error| self.as_left(error))
     }
 
     /// what downloading for placing takes on the cache's disk; an archive of unknown files counts
@@ -1212,11 +1258,17 @@ impl<'a> Loop<'a> {
         if crate::space::short(needed, free).is_none() {
             return Ok(());
         }
+        let place = format!("the data folder at {}", units::path(&copies.folder));
+        if self.context.yes {
+            let room = (needed, free.unwrap_or_default());
+            super::warn_short(&self.context.output, "this sync", room, &place);
+            return Ok(());
+        }
         super::ask_room_on(
             &self.context.output,
             "this sync",
             (needed, free.unwrap_or_default()),
-            &format!("the data folder at {}", units::path(&copies.folder)),
+            &place,
             "free space on that disk, then run the same command again. add --yes to go on anyway, as on a disk that compresses what it stores",
         )
         .map_err(|error| self.as_left(error))?;
@@ -1520,20 +1572,29 @@ impl<'a> Loop<'a> {
             "{}, or name a folder mirror that holds them with `--mirror <folder>`",
             self.net.offline().missing_help("them")
         );
-        let web: Vec<String> = self
+        let remote: Vec<&crate::mirror::Location> = self
             .context
             .mirrors
             .mirrors
             .list
             .iter()
-            .filter(|mirror| matches!(mirror, crate::mirror::Location::Web(_)))
-            .map(ToString::to_string)
+            .filter(|mirror| !matches!(mirror, crate::mirror::Location::Folder(_)))
             .collect();
-        error.help(match web.as_slice() {
+        let buckets = remote
+            .iter()
+            .filter(|mirror| matches!(mirror, crate::mirror::Location::S3(_)))
+            .count();
+        let kind = match buckets {
+            0 => "web mirror",
+            all if all == remote.len() => "S3 mirror",
+            _ => "web or S3 mirror",
+        };
+        let named: Vec<String> = remote.iter().map(ToString::to_string).collect();
+        error.help(match named.as_slice() {
             [] => help,
-            [mirror] => format!("offline asks no web mirror, so {mirror} was not asked: {help}"),
+            [mirror] => format!("offline asks no {kind}, so {mirror} was not asked: {help}"),
             many => format!(
-                "offline asks no web mirror, so {} were not asked: {help}",
+                "offline asks no {kind}, so {} were not asked: {help}",
                 many.join(", ")
             ),
         })

@@ -48,9 +48,9 @@ pub(crate) struct Placement {
     pub(crate) changed_copies: Vec<ChangedCopy>,
     /// files fetchloom placed that someone deleted or moved, placed again. `placed` counts them.
     pub(crate) put_back: Vec<String>,
-    /// those of `put_back` that `fetchloom drop` would not leave out, by path, with why.
+    /// those of `put_back` that `fetchloom exclude` would not leave out, by path, with why.
     #[serde(skip)]
-    pub(crate) undroppable: BTreeMap<String, Undroppable>,
+    pub(crate) unexcludable: BTreeMap<String, Unexcludable>,
     /// those of `put_back` in a folder that held no file, with that folder, no higher than
     /// their dataset's own, so a warning names the folder once.
     #[serde(skip)]
@@ -98,9 +98,9 @@ pub(crate) struct Placement {
     pub(crate) left_behind: Option<LeftBehind>,
 }
 
-/// why `fetchloom drop` would not leave out a file sync put back.
+/// why `fetchloom exclude` would not leave out a file sync put back.
 #[derive(Debug)]
-pub(crate) enum Undroppable {
+pub(crate) enum Unexcludable {
     /// a file of the result of this recipe, whose step decides its files.
     Made(String),
     /// the only file of this dataset, which needs one.
@@ -168,17 +168,17 @@ impl Placement {
             }
             self.emptied.insert(target.path.clone(), folder.to_owned());
         }
-        self.undroppable = targets
+        self.unexcludable = targets
             .iter()
             .filter(|target| back.contains(target.path.as_str()))
             .filter_map(|target| {
                 let dataset = target.dataset.to_owned();
                 let why = if target.holder == plan::Holder::Result {
-                    Undroppable::Made(dataset)
+                    Unexcludable::Made(dataset)
                 } else if planned.get(target.dataset) == Some(&1)
                     && !unknown.iter().any(|(name, _)| *name == target.dataset)
                 {
-                    Undroppable::Only(dataset)
+                    Unexcludable::Only(dataset)
                 } else {
                     return None;
                 };
@@ -365,6 +365,9 @@ pub(crate) enum Reason {
     Foreign,
     /// no dataset needs it now, but it changed since fetchloom placed it.
     Unneeded,
+    /// a recipe's result file linked to the cache's copy, which was changed: only a build makes
+    /// its pinned bytes again.
+    Damaged,
     /// another entry is in its way: a link or special file at its path, or a file where a folder on
     /// its way belongs. `--force` replaces it, though never a folder that holds anything.
     Blocked,
@@ -642,15 +645,30 @@ impl<'a> Placing<'a> {
         names
     }
 
+    /// keeps in place each file of a recipe's result linked to the cache's changed copy whose
+    /// pinned bytes `holds` says the cache lacks, so the result is not left out for it and its
+    /// intact files stay; the file is told with the build that puts it back.
+    pub(crate) fn keep_changed_links(&mut self, holds: impl Fn(&Sha256, u64) -> bool) {
+        for (target, action) in self.targets.iter().zip(&mut self.actions) {
+            if target.holder == plan::Holder::Result
+                && matches!(action, Action::Replace)
+                && self.survey.elsewhere.contains(&target.path)
+                && !holds(&target.sha256, target.size)
+            {
+                *action = Action::Leave(Reason::Damaged);
+            }
+        }
+    }
+
     /// leaves out the results of `names`, which [`Placing::unbuilt`] found nowhere, so the run is
-    /// incomplete: files in place stay, and an older pin's file where one goes is unneeded now.
+    /// incomplete. a result is placed whole or not at all, so every file of one left out is
+    /// unneeded now, even one in place that the new pin lists too.
     pub(crate) fn leave_out(&mut self, names: &[String]) {
         let (targets, actions) = std::mem::take(&mut self.targets)
             .into_iter()
             .zip(std::mem::take(&mut self.actions))
-            .filter(|(target, action)| {
+            .filter(|(target, _)| {
                 !(target.holder == plan::Holder::Result
-                    && needs_bytes(action)
                     && names.iter().any(|name| name == target.dataset))
             })
             .unzip();
@@ -1972,12 +1990,15 @@ fn placed(target: &Target, method: Method, look: Look, writable: bool, checked: 
 }
 
 /// the record of a file at `path` holding the target's bytes, a hardlink when it is the cached
-/// object, as a cut-off run leaves it, so the audit covers it and its read-only flag stays.
+/// object, as a cut-off run leaves it, so the audit covers it and its read-only flag stays. a copy
+/// is recorded writable only for `copy = true`, so [`fits`] never replaces a file taken as placed
+/// for being writable.
 fn adoption(target: &Target, look: Look, path: &Path, cache: &Cache, checked: u64) -> Placed {
     if same_file::is_same_file(path, cache.object_path(&target.sha256)).unwrap_or(false) {
         placed(target, Method::Hardlink, look, false, checked)
     } else {
-        placed(target, Method::Copy, look, now_writable(path), checked)
+        let writable = target.copy && now_writable(path);
+        placed(target, Method::Copy, look, writable, checked)
     }
 }
 
@@ -1993,12 +2014,15 @@ pub(crate) fn now_writable(path: &Path) -> bool {
 }
 
 /// whether a file placed as `placed` has its dataset's mode: writable for `copy = true`, else no
-/// cache link someone made writable, which opens the copy every project shares to edits.
+/// cache link someone made writable, which opens the copy every project shares to edits, and no
+/// writable copy fetchloom made while the dataset asked for copies. a person's own file stays.
 pub(crate) fn fits(target: &Target, placed: &Placed, survey: &Survey) -> bool {
     if target.copy {
         placed.writable
+    } else if placed.method == Method::Hardlink {
+        !survey.writable.contains(&target.path)
     } else {
-        placed.method != Method::Hardlink || !survey.writable.contains(&target.path)
+        !placed.writable || placed.adopted
     }
 }
 
@@ -2186,6 +2210,37 @@ mod tests {
             &crate::stop::Stop::default(),
         )
         .unwrap()
+    }
+
+    /// a writable file sync takes as placed is recorded writable only for a dataset that asks for
+    /// copies, so a dataset without them never replaces it for being writable.
+    #[test]
+    fn a_file_taken_as_placed_is_writable_only_where_copies_are_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("cache")).unwrap();
+        let bytes = b"station,temperature\nlerwick,9.1\n";
+        let locked = LockedFile {
+            path: "weather.csv".to_owned(),
+            size: bytes.len() as u64,
+            sha256: crate::digest::sha256(bytes),
+            md5: None,
+            url: "https://example.org/weather.csv".to_owned(),
+            unpacks_to: None,
+        };
+        let path = dir.path().join("weather.csv");
+        fs::write(&path, bytes).unwrap();
+        for copy in [false, true] {
+            let target = Target {
+                dataset: "weather",
+                path: "data/weather.csv".to_owned(),
+                sha256: locked.sha256,
+                size: locked.size,
+                copy,
+                holder: crate::plan::Holder::File(&locked),
+            };
+            let record = adoption(&target, now(&path).unwrap(), &path, &cache, 0);
+            assert_eq!((record.method, record.writable), (Method::Copy, copy));
+        }
     }
 
     /// two datasets in one folder can trade a file, and its removal then follows its new dataset.

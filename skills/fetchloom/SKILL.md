@@ -21,6 +21,7 @@ pass `--json` to every command: stdout is then one JSON document, with no colors
 | code needs a dataset's path | `fetchloom path <name>`, or `<name>/<file>` | stdout is the absolute path, `result.path` with `--json`. it syncs that dataset first when needed; `fetchloom path <name> --locked` never changes data.lock |
 | check data/ against the lock | `fetchloom status --json` | each array in `result` lists one kind of difference; `unplaced` lists datasets with `place = false`, which is none. it exits 0 either way. `fetchloom status --verify --json` also hashes every placed file |
 | fail unless the data is ready, before a script reads it | `fetchloom status --check --json`, or `fetchloom sync --strict --json` | exit 0, or 1 with `data.not_ready` and each file or dataset in the way, with what makes it ready, in `errors[0].details`. an edited file stays |
+| check that every pinned file can still be downloaded, as a weekly CI job does | `fetchloom status --sources --check --json` | asks each mirror and source for each file's first byte, downloading none. exit 0, or 1 with `data.not_ready` and each file served nowhere, `changed`, `gone`, `refused`, `unknown` or `imported`, in `result.sources.datasets[].not_served` |
 | check data.lock against data.toml, as in CI | `fetchloom lock --check --json` | exit 0, or 1 with `lock.outdated` and what changed in `errors[0].details`; it changes nothing |
 | words, not a reference | `fetchloom search <words> --json` | a `reference` from `result.candidates`; `--source` with `hf`, `kaggle`, `zenodo`, `ena`, `geo`, `dandi`, `openneuro`, `arxiv` or `s2`, and `--limit <n>`, narrow or widen it, and `ena`, `dandi`, `arxiv` and `s2` are searched only when named; without `--limit` it returns at most 12 |
 | download once, without a project | `fetchloom get <ref> --dir <folder> --json`, `--select`, `--exclude`, `--no-extract` and `--web-page` as with `add`; `fetchloom get -i links.txt --json` reads a list. `--dry-run` writes nothing | `result.folder` and `result.files`; for several links, `result.items`. a dry run gives `result.changes.download`, each size null when unknown, and `result.changes.unpack` |
@@ -67,7 +68,7 @@ a `status` that finds differences and a `sync` that keeps edits both exit 0, so 
 
 ## ask the user first
 
-- `--yes` (`-y`): a download over 1 GiB, or `FETCHLOOM_ASK_ABOVE`, or one the cache's disk lacks room for, exits 1 with `unconfirmed`. ask before adding `--yes`, which never picks a dataset, and never raise `FETCHLOOM_ASK_ABOVE` to avoid asking.
+- `--yes` (`-y`): a download over 10 GiB, or `FETCHLOOM_ASK_ABOVE`, or one the cache's disk lacks room for, exits 1 with `unconfirmed`. ask before adding `--yes`, which never picks a dataset, and never raise `FETCHLOOM_ASK_ABOVE` to avoid asking.
 - `--force`: on `sync` it replaces files a person edited, on `get -o` and `export -o` a file already at the path.
 - `fetchloom build` runs the project's code as the user, and `fetchloom build --accept` pins a rebuild that differs: show `fetchloom build --dry-run --json` first.
 - `fetchloom lock --upgrade` pins what the sources serve now, and `fetchloom cache gc --now` frees files less than a day old.
@@ -77,11 +78,11 @@ a `status` that finds differences and a `sync` that keeps edits both exit 0, so 
 
 ## rules that keep data safe
 
-- preview with `--dry-run` (`-n`): `add`, `remove`, `drop`, `sync`, `lock`, `push`, `cache gc` and `get` then change nothing and list the paths in `result.changes`, and `build` lists the commands it would run.
-- never delete or chmod placed files: they come back at the next sync, and one can be a hardlink shared with other projects. `fetchloom drop <path>` leaves files out for good; `copy = true` on a dataset in data.toml, then `fetchloom sync --json`, gives writable copies.
+- preview with `--dry-run` (`-n`): `add`, `remove`, `exclude`, `sync`, `lock`, `push`, `cache gc` and `get` then change nothing and list the paths in `result.changes`, and `build` lists the commands it would run.
+- never delete or chmod placed files: they come back at the next sync, and one can be a hardlink shared with other projects. `fetchloom exclude <path>` leaves files out for good; `copy = true` on a dataset in data.toml, then `fetchloom sync --json`, gives writable copies.
 - messages and `--json` show each query or fragment value of a link as `***` unless its name is known to be harmless, such as `dl` or `version`: take a link from the user or from data.toml, never from output.
 - write results outside `data/`. sync keeps files written inside it, but `status` lists them as extra.
-- `remove`, `drop` and `sync` delete only unchanged files fetchloom placed, inside the data folder. a warning names each folder they leave holding other files; tell the user rather than delete them. an imported dataset (`ref = "local"`) has no source to give its files back, so its `remove` needs `--yes`: ask the user whether a copy is kept elsewhere first.
+- `remove`, `exclude` and `sync` delete only unchanged files fetchloom placed, inside the data folder. a warning names each folder they leave holding other files; tell the user rather than delete them. an imported dataset (`ref = "local"`) has no source to give its files back, so its `remove` needs `--yes`: ask the user whether a copy is kept elsewhere first.
 - to rename a dataset, rename its table in data.toml, and the `from` and `{name}` of every recipe that reads it; the next `fetchloom lock --json` keeps its pin. `remove` then `add --as` resolves it again and may pin newer data.
 - never delete data.lock to get past an error: relocking pins newer data and drops every recipe's pin.
 - an archive fetchloom cannot unpack, such as a `.rar`, stays packed with a warning whose help unpacks it: show that command rather than run it. parts such as `scans.zip.001` to `.003` unpack only when one dataset lists every part. add webdataset `.tar` shards with `--no-extract`, since loaders read them packed.
@@ -95,7 +96,7 @@ a `status` that finds differences and a `sync` that keeps edits both exit 0, so 
 | choose a dataset's files and name | `fetchloom add <ref> --as <name> --select "**/*.csv" --exclude "raw/**" --no-extract --dry-run --json`; `--dry-run` (`-n`) lists the changes in `result.changes`. a link that answers with a web page exits 10 unless the user wants the page itself, which `add <link> --web-page` pins. the same add again exits 0 and changes nothing; a name the project has for another link exits 2 |
 | files only on this machine | `fetchloom add ./folder --json` pins them with `ref = "local"`. a clone whose cache lacks them exits 10 with `reference.unresolved`; ask the user where they are, then `fetchloom add <folder> --as <name> --json` checks them against data.lock |
 | scripts already read `data/train.csv` | set `path = "."` on the dataset in data.toml, then `fetchloom sync --json` |
-| leave bad samples out for good | `fetchloom drop <path>... --dry-run --json`, then without `--dry-run`: paths in data/, never patterns. `result.dropped` names each file and the pattern written to data.toml |
+| leave bad samples out for good | `fetchloom exclude <path>... --dry-run --json`, then without `--dry-run`: paths in data/, never patterns. `result.excluded` names each file and the pattern written to data.toml |
 | stop using datasets | `fetchloom remove <name>... --dry-run --json`, then without `--dry-run` |
 | newer versions | `fetchloom lock --upgrade <name> --dry-run --json` shows them; only the user decides to pin them |
 | a git merge left `<<<<<<<` lines | `fetchloom lock --json` merges both sides. on `unconfirmed`, `result.merge.conflicts` names the datasets to choose for: ask the user, then `fetchloom lock --ours <name>` or `--theirs <name>`. in a rebase, ours is the branch rebased onto |
