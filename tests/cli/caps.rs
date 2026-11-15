@@ -92,6 +92,36 @@ fn settings_show_each_value_and_where_it_came_from() -> Result {
             && row.ends_with("FETCHLOOM_HOST_JOBS"),
         "{row}"
     );
+    // the screen a person opens to change a setting says how
+    assert!(
+        text(&table.stderr)?.contains("`fetchloom settings set <key> <value>` saves a setting"),
+        "{}",
+        text(&table.stderr)?
+    );
+    Ok(())
+}
+
+/// moving the cache says the one before keeps what it cached, and how to free that room.
+#[test]
+fn a_moved_cache_says_the_old_one_keeps_its_files() -> Result {
+    let sandbox = Sandbox::new()?;
+    let path = settings_file(&sandbox)?;
+    let old = sandbox.folder("old-cache")?;
+    std::fs::write(&path, format!("cache = '{}'\n", old.display()))?;
+    let new = sandbox.folder("place")?.join("new-cache");
+    let moved = sandbox
+        .command(&["settings", "set", "cache", &new.display().to_string()])
+        .env_remove("FETCHLOOM_CACHE")
+        .output()?;
+    let stderr = text(&moved.stderr)?;
+    assert_eq!(moved.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "{} keeps what it cached, since fetchloom moves no cache;",
+            old.display()
+        )),
+        "{stderr}"
+    );
     Ok(())
 }
 

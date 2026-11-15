@@ -140,7 +140,7 @@ fn each_dataset_and_file_that_differs_has_a_line() {
             "A  new/new.csv  5 B",
             "old removed: zenodo:old@1; 1 file removed, 9 B",
             "D  old/old.csv  9 B",
-            "sim changed: env SEED=7 \u{2192} SEED=8; 1 file changed",
+            "sim changed: env SEED changed; 1 file changed",
             "M  sim/draws.csv  4 B, other bytes",
         ]
     );
@@ -156,7 +156,72 @@ fn each_dataset_and_file_that_differs_has_a_line() {
     );
     assert_eq!(datasets[1].kind, "fetched");
     assert_eq!(datasets[3].kind, "recipe");
+    // a recipe's env values may hold a key, so --json names the variables alone
+    let env = datasets[3].fields.iter().find(|field| field.name == "env");
+    assert_eq!(
+        env.map(|field| (field.before.as_deref(), field.after.as_deref())),
+        Some((Some("SEED=***"), Some("SEED=***")))
+    );
     assert!(diffed(&after, &after).is_empty());
+}
+
+/// a dataset whose table data.toml renamed keeps its pin, so diff tells one rename, not a
+/// dataset removed and another added; one that changed besides stays both.
+#[test]
+fn a_renamed_dataset_is_told_as_one() {
+    let files = vec![file("penguins.csv", b"species\n")];
+    let before = Lock {
+        datasets: vec![fetched("penguins", 1, files.clone())],
+        ..Lock::default()
+    };
+    let mut birds = fetched("penguins", 1, files.clone());
+    birds.name = "birds".to_owned();
+    let after = Lock {
+        datasets: vec![birds],
+        ..Lock::default()
+    };
+    let datasets = diffed(&before, &after);
+    assert_eq!(
+        told(&datasets),
+        ["penguins renamed to birds; the same files"]
+    );
+    assert_eq!(datasets[0].renamed_from.as_deref(), Some("penguins"));
+    let mut other = fetched("penguins", 2, files);
+    other.name = "birds".to_owned();
+    let changed = Lock {
+        datasets: vec![other],
+        ..Lock::default()
+    };
+    let datasets = diffed(&before, &changed);
+    assert_eq!(datasets.len(), 2, "{:?}", told(&datasets));
+}
+
+/// a terminal shows a dataset's first file lines and counts the rest, naming the command that
+/// lists them all; a pipe has every line.
+#[test]
+fn a_terminal_shows_the_first_files_and_counts_the_rest() {
+    let before = Lock {
+        datasets: vec![fetched("iris", 1, Vec::new())],
+        ..Lock::default()
+    };
+    let files: Vec<LockedFile> = ["a.csv", "b.csv", "c.csv", "d.csv"]
+        .into_iter()
+        .map(|path| file(path, path.as_bytes()))
+        .collect();
+    let after = Lock {
+        datasets: vec![fetched("iris", 1, files)],
+        ..Lock::default()
+    };
+    let datasets = diffed(&before, &after);
+    let again = "fetchloom diff HEAD~1 -v";
+    assert_eq!(
+        file_lines(&datasets[0], 2, again),
+        "\nA  iris/a.csv  5 B\nA  iris/b.csv  5 B\nand 2 more \u{b7} `fetchloom diff HEAD~1 -v` names each"
+    );
+    assert_eq!(
+        file_lines(&datasets[0], usize::MAX, again).lines().count(),
+        5
+    );
 }
 
 /// a spec is a hash of what data.toml asks; with `ref` and `web_page` the same, select or
@@ -279,7 +344,7 @@ fn a_recipe_change_names_what_changed_in_it() {
     };
     assert_eq!(
         told(&diffed(&before, &after)),
-        ["sim changed: iris changed; sim.py changed; env RUNS=3 added; the same files"]
+        ["sim changed: iris changed; sim.py changed; env RUNS added; the same files"]
     );
     now.from.push(Input {
         name: "penguins".to_owned(),
@@ -346,7 +411,7 @@ fn a_dataset_whose_list_a_commit_lacks_is_said_so() {
     assert_eq!(
         told(&datasets),
         [
-            "sim changed: env SEED=7 \u{2192} SEED=8; its file list is not in B, so its files were not compared"
+            "sim changed: env SEED changed; its file list is not in B, so its files were not compared"
         ]
     );
     assert_eq!(datasets[0].unlisted, ["to"]);

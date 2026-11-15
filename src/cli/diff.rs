@@ -67,6 +67,10 @@ struct Dataset {
     /// what changed, in words, for the line that tells it.
     #[serde(skip)]
     said: Vec<String>,
+    /// the name `from` gave the dataset, when only its name changed, as a rename in data.toml
+    /// moves its pin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    renamed_from: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -165,7 +169,17 @@ fn report(context: &Context, args: &args::Diff) -> Result<Report, Error> {
         || "the project folder".to_owned(),
         |to| plain(to).into_owned(),
     );
-    tell(context, &datasets, &plain(from), &to_shown);
+    // the same comparison with -v, which lists every file a terminal leaves out
+    let mut again = vec!["diff".to_owned()];
+    again.extend(
+        [args.from.as_deref(), args.to.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(|revision| super::shell_word(revision).into_owned()),
+    );
+    again.push("-v".to_owned());
+    let again = super::project::command(&again.join(" "));
+    tell(context, &datasets, (&plain(from), &to_shown), &again);
     tell_sides(context, &before, &after, &plain(from), &to_shown);
     if to_commit.is_none() {
         tell_unpinned(context, &project, &after.lock);
@@ -450,6 +464,73 @@ fn recipe(derived: &Derived) -> Vec<(&'static str, Option<String>)> {
     ]
 }
 
+/// a dataset removed and another added with the same fields and files, which a rename of its
+/// table in data.toml makes, as one dataset renamed. the others stay as they are.
+fn renamed(datasets: Vec<Dataset>) -> Vec<Dataset> {
+    type Pins<'a> = (
+        Vec<(&'a str, &'a Option<String>)>,
+        Vec<(&'a str, Option<Pinned>)>,
+    );
+    /// a dataset's fields and files as its one side pins them.
+    fn pinned(dataset: &Dataset) -> Pins<'_> {
+        let fields = dataset
+            .fields
+            .iter()
+            .map(|field| {
+                let value = if field.before.is_some() {
+                    &field.before
+                } else {
+                    &field.after
+                };
+                (field.name, value)
+            })
+            .collect();
+        let files = dataset
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.before.or(file.after)))
+            .collect();
+        (fields, files)
+    }
+    let mut gone: Vec<Dataset> = Vec::new();
+    let mut kept: Vec<Dataset> = Vec::new();
+    for dataset in datasets {
+        match dataset.change {
+            Change::Removed if dataset.unlisted.is_empty() => gone.push(dataset),
+            _ => kept.push(dataset),
+        }
+    }
+    for dataset in &mut kept {
+        if dataset.change != Change::Added || !dataset.unlisted.is_empty() {
+            continue;
+        }
+        let same = pinned(dataset);
+        let Some(at) = gone
+            .iter()
+            .position(|old| old.kind == dataset.kind && pinned(old) == same)
+        else {
+            continue;
+        };
+        let old = gone.remove(at);
+        *dataset = Dataset {
+            name: dataset.name.clone(),
+            change: Change::Changed,
+            kind: dataset.kind,
+            fields: Vec::new(),
+            added: 0,
+            removed: 0,
+            changed: 0,
+            files: Vec::new(),
+            unlisted: Vec::new(),
+            said: Vec::new(),
+            renamed_from: Some(old.name),
+        };
+    }
+    kept.extend(gone);
+    kept.sort_by(|a, b| a.name.cmp(&b.name));
+    kept
+}
+
 /// each dataset `after` pins otherwise than `before`, by name.
 fn compared(before: &Read, after: &Read) -> Vec<Dataset> {
     let mut names: Vec<&str> = [&before.lock, &after.lock]
@@ -464,7 +545,7 @@ fn compared(before: &Read, after: &Read) -> Vec<Dataset> {
         .collect();
     names.sort_unstable();
     names.dedup();
-    names
+    let datasets = names
         .into_iter()
         .filter_map(|name| {
             let unlisted = [("from", before), ("to", after)]
@@ -479,7 +560,8 @@ fn compared(before: &Read, after: &Read) -> Vec<Dataset> {
                 unlisted,
             )
         })
-        .collect()
+        .collect();
+    renamed(datasets)
 }
 
 /// how the pin of `name` differs from `before` to `after`, none when it does not. the files of a
@@ -524,6 +606,7 @@ fn dataset(
         files,
         unlisted,
         said,
+        renamed_from: None,
     })
 }
 
@@ -620,18 +703,13 @@ fn recipe_said(was: &Derived, now: &Derived) -> Vec<String> {
         was.env.keys().chain(now.env.keys()).collect();
     for name in variables {
         let name_shown = plain(name);
+        // a value may hold a key, so only the name of what changed shows
         match (was.env.get(name), now.env.get(name)) {
-            (Some(before), Some(after)) if before != after => said.push(format!(
-                "env {name_shown}={} \u{2192} {name_shown}={}",
-                plain(before),
-                plain(after)
-            )),
-            (None, Some(after)) => {
-                said.push(format!("env {name_shown}={} added", plain(after)));
+            (Some(before), Some(after)) if before != after => {
+                said.push(format!("env {name_shown} changed"));
             }
-            (Some(before), None) => {
-                said.push(format!("env {name_shown}={} taken out", plain(before)));
-            }
+            (None, Some(_)) => said.push(format!("env {name_shown} added")),
+            (Some(_), None) => said.push(format!("env {name_shown} taken out")),
             _ => {}
         }
     }
@@ -670,7 +748,29 @@ fn fields(before: Option<Pin<'_>>, after: Option<Pin<'_>>) -> Vec<Field> {
             after: value(&now, name),
         })
         .filter(|field| field.before != field.after)
+        .map(|field| match field.name {
+            // compared whole, then shown by name alone, as merge and data.toml's errors show them
+            "env" => Field {
+                before: before.and_then(variables),
+                after: after.and_then(variables),
+                ..field
+            },
+            _ => field,
+        })
         .collect()
+}
+
+/// a recipe's variables by their names alone, as `SEED=***`, since a value may hold a key.
+fn variables(pin: Pin<'_>) -> Option<String> {
+    let Pin::Made(derived) = pin else {
+        return None;
+    };
+    let named: Vec<String> = derived
+        .env
+        .keys()
+        .map(|name| format!("{name}=***"))
+        .collect();
+    Some(named.join(" "))
 }
 
 /// the files added, removed and changed from `before` to `after`, each sorted by path, as data.lock
@@ -715,16 +815,22 @@ fn files(before: Vec<(&str, Pinned)>, after: Vec<(&str, Pinned)>) -> Vec<File> {
     found
 }
 
+/// the most file lines a terminal shows of one dataset; a pipe, or `-v`, has each.
+const SHOWN: usize = 20;
+
 /// tells each dataset that differs on stdout: a line of what changed in it, then, unless `-q`
-/// asked for those lines alone, a line for each file as `git diff --name-status` gives one.
-fn tell(context: &Context, datasets: &[Dataset], from: &str, to: &str) {
+/// asked for those lines alone, a line for each file as `git diff --name-status` gives one, at a
+/// terminal at most [`SHOWN`] of them, with `again`, the command that lists every one.
+fn tell(context: &Context, datasets: &[Dataset], (from, to): (&str, &str), again: &str) {
     let output = &context.output;
+    let most = output
+        .answer_width()
+        .filter(|_| !output.shows_details())
+        .map_or(usize::MAX, |_| SHOWN);
     for dataset in datasets {
         let mut text = summary(dataset, from, to);
         if output.shows_items() {
-            for file in &dataset.files {
-                let _ = write!(text, "\n{}", line(&dataset.name, file));
-            }
+            text.push_str(&file_lines(dataset, most, again));
         }
         output.answer(&text);
     }
@@ -747,6 +853,24 @@ fn tell(context: &Context, datasets: &[Dataset], from: &str, to: &str) {
             ),
         );
     }
+}
+
+/// a line for each of `dataset`'s files, at most `most` of them, then one counting the rest that
+/// names `again`, which lists them all.
+fn file_lines(dataset: &Dataset, most: usize, again: &str) -> String {
+    let mut text = String::new();
+    for file in dataset.files.iter().take(most) {
+        let _ = write!(text, "\n{}", line(&dataset.name, file));
+    }
+    let hidden = dataset.files.len().saturating_sub(most);
+    if hidden > 0 {
+        let _ = write!(
+            text,
+            "\nand {} more \u{b7} `{again}` names each",
+            units::grouped(hidden as u64)
+        );
+    }
+    text
 }
 
 /// the line that says what changed in `dataset`: its fields, then how many files changed, or
@@ -785,6 +909,9 @@ fn summary(dataset: &Dataset, from: &str, to: &str) -> String {
                 "removed"
             };
             format!("{name} {change}: {what}; {files}")
+        }
+        Change::Changed if let Some(before) = &dataset.renamed_from => {
+            format!("{} renamed to {name}; the same files", plain(before))
         }
         Change::Changed => {
             let mut said = dataset.said.clone();

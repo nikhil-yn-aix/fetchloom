@@ -3,6 +3,7 @@
 mod changed;
 mod deferred;
 mod failure;
+mod folder;
 mod held;
 mod imported;
 mod object;
@@ -35,7 +36,11 @@ pub(crate) use partial::{Claim, Hashing, Partial, PartialWriter, names};
 #[cfg(unix)]
 pub(crate) use results::seal_captured;
 pub(crate) use results::{Built, Seen};
-pub(crate) use staging::{Staging, clear_tree, enterable};
+pub(crate) use staging::Staging;
+#[cfg(unix)]
+pub(crate) use staging::{clear_at, enter_at, names_at};
+#[cfg(not(unix))]
+pub(crate) use staging::{clear_tree, enterable};
 pub(crate) use unpacked::{Member, parts_key, tree, tree_hash};
 #[cfg(test)]
 pub(crate) use upkeep::Object;
@@ -105,8 +110,9 @@ fn adoptable(root: &Path) -> io::Result<()> {
 }
 
 /// what lets others change the files projects place from the cache folder at `root`: it belongs
-/// to another user, or every user may write to it. none on windows, where a folder takes its
-/// access from the folders it is in.
+/// to another user, or every user may write to it. on windows, where a folder takes its access
+/// from the folders above it, a folder outside the user's profile, unless on a FAT or exFAT
+/// drive, which keeps no permissions to change and is made to be shared.
 pub(crate) fn exposed(root: &Path) -> Option<String> {
     #[cfg(unix)]
     {
@@ -120,7 +126,21 @@ pub(crate) fn exposed(root: &Path) -> Option<String> {
             )
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use crate::space::Filesystem;
+        let shared = !crate::machine::in_profile(&crate::machine::env, root)
+            && !matches!(Filesystem::of(root), Filesystem::Fat | Filesystem::Exfat);
+        shared.then(|| {
+            format!(
+                "the cache folder {} is outside your user profile and takes its permissions from \
+                 the folders above it, so other users of this machine may be able to change the \
+                 files projects place from it",
+                root.display()
+            )
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = root;
         None
@@ -161,6 +181,31 @@ pub(crate) struct Cache {
     held: Option<Arc<File>>,
     /// the url records as this run read them, shared by every clone.
     urls: Arc<urls::Shards>,
+    /// on windows, what removes the cache's files, shared by every clone.
+    #[cfg(not(unix))]
+    remover: Arc<Remover>,
+}
+
+/// the placer windows removes the cache's files through, made at the first removal and kept, so
+/// each removal does not open the cache's root and the folders above it again.
+#[cfg(not(unix))]
+#[derive(Default)]
+// it keeps only folder handles, which a panic cannot leave half changed
+struct Remover(std::panic::AssertUnwindSafe<std::sync::OnceLock<crate::place::Placer>>);
+
+#[cfg(not(unix))]
+impl Remover {
+    fn placer(&self, root: &Path) -> &crate::place::Placer {
+        self.0
+            .get_or_init(|| crate::place::Placer::in_named_folder(root))
+    }
+}
+
+#[cfg(not(unix))]
+impl std::fmt::Debug for Remover {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Remover")
+    }
 }
 
 /// a file's bytes on their way into the cache from a folder on this machine, and how they came.
@@ -293,6 +338,8 @@ impl Cache {
             deferred: Arc::default(),
             held: None,
             urls: Arc::default(),
+            #[cfg(not(unix))]
+            remover: Arc::default(),
         };
         cache.tag(|tag, bytes| cache.write_atomically(tag, bytes))?;
         Ok(cache)
@@ -342,6 +389,8 @@ impl Cache {
             deferred: Arc::default(),
             held: None,
             urls: Arc::default(),
+            #[cfg(not(unix))]
+            remover: Arc::default(),
         })
     }
 
