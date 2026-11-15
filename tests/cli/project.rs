@@ -2335,6 +2335,41 @@ fn remove_in_a_copy_says_what_it_keeps_and_why() -> Result {
     Ok(())
 }
 
+/// fat and exfat keep no lasting file numbers, so a move gives the folder another while its
+/// creation time stays: a state that records that time is still the folder's, and remove deletes
+/// the file fetchloom placed.
+#[test]
+fn a_state_whose_folder_kept_its_creation_time_is_still_used() -> Result {
+    let sandbox = Sandbox::new()?;
+    let Ok(created) = fs::metadata(sandbox.work())?.created() else {
+        return crate::support::skipped("creation-time", "this disk keeps no creation time");
+    };
+    // a time to the whole second, as hfs+ keeps it, cannot tell folders apart, so it counts as none
+    if created
+        .duration_since(std::time::UNIX_EPOCH)?
+        .subsec_nanos()
+        == 0
+    {
+        return crate::support::skipped(
+            "creation-time",
+            "this disk keeps creation times to the whole second",
+        );
+    }
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let path = sandbox.work().join(".fetchloom").join("state");
+    let mut state: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let inode = state["folder"]["inode"].as_u64().unwrap_or_default();
+    let created = created.duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    state["folder"] =
+        serde_json::json!({"inode": inode.wrapping_add(1), "created": u64::try_from(created)?});
+    fs::write(&path, serde_json::to_vec(&state)?)?;
+    let removed = sandbox.run(&["--offline", "remove", "iris"])?;
+    assert_eq!(removed.status.code(), Some(0), "{}", text(&removed.stderr)?);
+    assert!(!sandbox.work().join("data/iris/iris.csv").exists());
+    Ok(())
+}
+
 /// a renamed folder is the same folder, so its state is still used: remove deletes the file
 /// fetchloom placed, with no sync first, which would write the state again.
 #[test]
@@ -3363,7 +3398,8 @@ fn a_download_that_needs_a_yes_is_told_only_once_it_starts() -> Result {
 }
 
 /// a sync that cannot get one dataset's files still places the datasets whose files are all on
-/// this machine, and its error names the one that waits.
+/// this machine, of all or of those named, and its error names the one that waits; `--json` gives
+/// both in its result too.
 #[test]
 fn a_sync_that_lacks_some_files_places_the_datasets_it_has_whole() -> Result {
     let sandbox = Sandbox::new()?;
@@ -3383,24 +3419,31 @@ fn a_sync_that_lacks_some_files_places_the_datasets_it_has_whole() -> Result {
             .join(&hex[..2])
             .join(&hex[2..]),
     )?;
-    let fresh = clone(&sandbox, "fresh")?;
-    let output = sandbox
-        .command_in(&fresh, &["--json", "sync", "--offline"])
-        .output()?;
-    let document = json(&output)?;
-    assert_eq!(output.status.code(), Some(20), "{document}");
-    assert_eq!(
-        document["errors"][0]["kind"], "offline.missing",
-        "{document}"
-    );
-    assert_eq!(fs::read(fresh.join("data/one/one.bin"))?, one, "{document}");
-    assert!(!fresh.join("data/two").exists(), "{document}");
-    let details = document["errors"][0]["details"].to_string();
-    assert!(
-        details.contains("placed one, whose files are all on this machine")
-            && details.contains("two waits for the files above"),
-        "{document}"
-    );
+    for (name, args) in [
+        ("fresh", &["--json", "sync", "--offline"][..]),
+        ("named", &["--json", "sync", "one", "two", "--offline"]),
+    ] {
+        let fresh = clone(&sandbox, name)?;
+        let output = sandbox.command_in(&fresh, args).output()?;
+        let document = json(&output)?;
+        assert_eq!(output.status.code(), Some(20), "{document}");
+        assert_eq!(
+            document["errors"][0]["kind"], "offline.missing",
+            "{document}"
+        );
+        assert_eq!(fs::read(fresh.join("data/one/one.bin"))?, one, "{document}");
+        assert!(!fresh.join("data/two").exists(), "{document}");
+        let details = document["errors"][0]["details"].to_string();
+        assert!(
+            details.contains("placed one, whose files are all on this machine")
+                && details.contains("two waits for files this run could not get"),
+            "{document}"
+        );
+        let result = &document["result"];
+        assert_eq!(result["datasets"], serde_json::json!(["one"]), "{document}");
+        assert_eq!(result["waiting"], serde_json::json!(["two"]), "{document}");
+        assert_eq!(result["placement"]["placed"], 1, "{document}");
+    }
     Ok(())
 }
 

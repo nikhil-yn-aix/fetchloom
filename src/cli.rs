@@ -502,7 +502,7 @@ fn open_cache() -> Result<Cache, Error> {
     let _setup = output.map(|output| output.setup("Opening", "the cache"));
     // counts its seconds on a terminal until the cache is held
     let waiting = std::sync::Mutex::new(None);
-    hold_cache(open_unheld()?, Access::Shared, stop, &|| {
+    let cache = hold_cache(open_unheld()?, Access::Shared, stop, &|| {
         if let Some(output) = output {
             *waiting
                 .lock()
@@ -511,7 +511,21 @@ fn open_cache() -> Result<Cache, Error> {
                 "for `fetchloom cache gc` to finish with the cache",
             ));
         }
-    })
+    })?;
+    if let Some(output) = output
+        && let Some(exposed) = crate::cache::exposed(cache.root())
+    {
+        // a run may open the cache more than once, and says this only the first time
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        TOLD.call_once(|| {
+            output.warn_with(
+                Warning::CacheForeign,
+                &exposed,
+                "keep the cache in a folder only you can write, set with `fetchloom settings set cache <folder>` or FETCHLOOM_CACHE, unless your team shares this one on purpose",
+            );
+        });
+    }
+    Ok(cache)
 }
 
 /// what a run that waits for the cache tells and listens to: the command's output and stop
@@ -1103,7 +1117,7 @@ fn confirm_doing(
     if bytes <= above {
         return Ok(false);
     }
-    ask(output, yes, what, &units::size(bytes)).map(|()| false)
+    ask(output, yes, what, &units::size(bytes), above).map(|()| false)
 }
 
 /// asks whether to go on `doing` what needs `needed` bytes on the disk holding `cache`, which has
@@ -1162,8 +1176,9 @@ fn warn_short(output: &Output, doing: &str, room: (u64, u64), place: &str) {
     output.warn(Warning::SpaceShort, &shortage(doing, room, place));
 }
 
-/// asks whether to download `what`, which needs `size`, as [`confirm`] does.
-fn ask(output: &Output, yes: bool, what: &str, size: &str) -> Result<(), Error> {
+/// asks whether to download `what`, which needs `size`, past `above`, the `ask_above` setting, as
+/// [`confirm`] does.
+fn ask(output: &Output, yes: bool, what: &str, size: &str, above: u64) -> Result<(), Error> {
     if yes {
         return Ok(());
     }
@@ -1180,7 +1195,10 @@ fn ask(output: &Output, yes: bool, what: &str, size: &str) -> Result<(), Error> 
             Kind::Unconfirmed,
             format!("downloading {what} needs {size}, and fetchloom cannot ask you here"),
         )
-        .help("add --yes to download it without being asked")),
+        .help(format!(
+            "fetchloom asks before a download over {}, its ask_above setting: add --yes to download it without being asked",
+            units::size(above)
+        ))),
     }
 }
 
