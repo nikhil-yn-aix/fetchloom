@@ -25,11 +25,12 @@ pub(crate) struct Staging {
     /// the cache's folder, which the step's folder is below.
     #[cfg(not(unix))]
     root: PathBuf,
-    /// on windows, the folders from the cache's root down to the step's folder, held while it
+    /// on windows, the folders from the cache's root down to the step's folder, its `in` and
+    /// `out`, and once they are made, the folders of what the step reads, each held while it
     /// lives, so no one renames one of them or puts a junction in its place while the step and
-    /// taking in its result reach it by path.
+    /// taking in its result reach them by path.
     #[cfg(windows)]
-    holding: Option<Box<dyn std::any::Any + Send + Sync>>,
+    holding: Vec<Box<dyn std::any::Any + Send + Sync>>,
     /// the folder TMPDIR names, when the step's folder is there.
     scratch: Option<PathBuf>,
     /// whether the step's folder is on another disk than the cache.
@@ -57,50 +58,56 @@ impl Staging {
         {
             let (folder, lock, held, scratch) = if others_write_tmp(cache.root())? {
                 cache.sweep_tmp();
-                let parent = open_scratch(scratch)?;
-                crate::cache::sweep_scratch(&parent, scratch);
-                let (folder, lock) =
-                    crate::cache::make_build_folder(scratch, crate::cache::SCRATCH)
-                        .map_err(|err| in_scratch(scratch, err))?;
-                let held = hold_in(parent, &folder, lock.as_ref())?;
-                (folder, lock, held, Some(scratch.to_path_buf()))
+                let (real, parent) = open_scratch(scratch)?;
+                crate::cache::sweep_scratch(&parent, &real);
+                let (folder, lock) = crate::cache::make_build_folder(&real, crate::cache::SCRATCH)
+                    .map_err(|err| in_scratch(scratch, err))?;
+                let held = hold_in(parent, &folder, lock.as_ref(), Some(scratch))?;
+                (folder, lock, held, Some(real))
             } else {
                 let (folder, lock) = cache.build_folder()?;
                 let held = hold(cache.root(), &folder, lock.as_ref())?;
                 (folder, lock, held, None)
             };
-            let elsewhere = scratch.is_some()
-                && rustix::fs::fstat(&*held.folder)?.st_dev
-                    != rustix::fs::stat(cache.root())?.st_dev;
-            for name in ["in", "out"] {
-                rustix::fs::mkdirat(&*held.folder, name, rustix::fs::Mode::from_raw_mode(0o700))?;
-            }
-            Ok(Staging {
+            // dropped on a failure from here, it clears the folder
+            let mut staging = Staging {
                 folder,
                 lock,
                 held,
                 scratch,
-                elsewhere,
-            })
+                elsewhere: false,
+            };
+            staging.elsewhere = staging.scratch.is_some()
+                && rustix::fs::fstat(&*staging.held.folder)?.st_dev
+                    != rustix::fs::stat(cache.root())?.st_dev;
+            for name in ["in", "out"] {
+                let mode = rustix::fs::Mode::from_raw_mode(0o700);
+                rustix::fs::mkdirat(&*staging.held.folder, name, mode)?;
+            }
+            Ok(staging)
         }
         #[cfg(not(unix))]
         {
             let _ = scratch;
             let (folder, lock) = cache.build_folder()?;
-            #[cfg(windows)]
-            let holding: Box<dyn std::any::Any + Send + Sync> =
-                Box::new(crate::place::hold_below(cache.root(), &folder.join("in"))?);
-            let staging = Staging {
+            // dropped on a failure from here, it clears the folder
+            let mut staging = Staging {
                 folder,
                 lock,
                 root: cache.root().to_path_buf(),
                 #[cfg(windows)]
-                holding: Some(holding),
+                holding: Vec::new(),
                 scratch: None,
                 elsewhere: false,
             };
-            std::fs::create_dir(staging.folder.join("in"))?;
-            std::fs::create_dir(staging.out())?;
+            #[cfg(windows)]
+            staging.hold(&staging.folder.join("in"))?;
+            for name in ["in", "out"] {
+                let made = staging.folder.join(name);
+                std::fs::create_dir(&made)?;
+                #[cfg(windows)]
+                staging.hold(&made.join("member"))?;
+            }
             Ok(staging)
         }
     }
@@ -123,6 +130,33 @@ impl Staging {
         }
         #[cfg(not(unix))]
         Ok(capture::Out::below(self.root.clone(), self.out()))
+    }
+
+    /// holds every folder of what the step reads, once [`inputs::make`] made them, until the
+    /// step's result is taken in: on windows, where a step reaches them by path, so no one
+    /// renames one and puts a junction in its place. unix reaches the step's folder through a
+    /// handle, in a folder no one else may change, so there is nothing to hold.
+    #[cfg_attr(
+        not(windows),
+        expect(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            reason = "only windows holds folders by path"
+        )
+    )]
+    pub(crate) fn hold_inputs(&mut self) -> io::Result<()> {
+        #[cfg(windows)]
+        self.holding
+            .push(Box::new(crate::place::hold_tree(&self.folder.join("in"))?));
+        Ok(())
+    }
+
+    /// holds the folders from the cache's root down to the one `path` is in.
+    #[cfg(windows)]
+    fn hold(&mut self, path: &Path) -> io::Result<()> {
+        let held = crate::place::hold_below(&self.root, path)?;
+        self.holding.push(Box::new(held));
+        Ok(())
     }
 
     /// the folder TMPDIR names, when the step's folder is there rather than in the cache.
@@ -175,7 +209,7 @@ impl Drop for Staging {
         drop(self.lock.take());
         // a folder held without delete sharing cannot go, even for this process
         #[cfg(windows)]
-        drop(self.holding.take());
+        self.holding.clear();
         #[cfg(unix)]
         let cleared = self.held.clear();
         #[cfg(not(unix))]
@@ -210,28 +244,113 @@ fn others_write_tmp(root: &Path) -> io::Result<bool> {
     }
 }
 
-/// opens `scratch`, the folder TMPDIR names, to hold a step's folder, refusing one where another
-/// user could swap that folder: it must be sticky, as /tmp is, or this user's own.
+/// opens `scratch`, the folder TMPDIR names, to hold a step's folder, and gives where it leads,
+/// links followed, which names the step's folder, so no link stands on the way. it refuses a folder
+/// where another user could swap the step's folder: each folder from the root of the disk down to
+/// it must be this user's or root's, and none others may write unless it is sticky, as /tmp is,
+/// where only an entry's owner may rename it.
 #[cfg(unix)]
-fn open_scratch(scratch: &Path) -> io::Result<File> {
-    // macos's /tmp is a link
-    let opened = File::open(scratch).map_err(|err| in_scratch(scratch, err))?;
-    let found = rustix::fs::fstat(&opened)?;
-    let folder = rustix::fs::FileType::from_raw_mode(found.st_mode).is_dir();
-    let sticky = found.st_mode & 0o1000 != 0;
-    if folder && (sticky || found.st_uid == rustix::process::geteuid().as_raw()) {
-        return Ok(opened);
+fn open_scratch(scratch: &Path) -> io::Result<(PathBuf, File)> {
+    use std::os::unix::fs::MetadataExt;
+    let real = std::fs::canonicalize(scratch).map_err(|err| match err.kind() {
+        io::ErrorKind::NotFound => unfit(scratch, None, io::ErrorKind::NotFound, "does not exist"),
+        _ => in_scratch(scratch, err),
+    })?;
+    let user = rustix::process::geteuid().as_raw();
+    let mut at = PathBuf::new();
+    let mut found = None;
+    for part in real.components() {
+        at.push(part);
+        let metadata = std::fs::symlink_metadata(&at).map_err(|err| in_scratch(scratch, err))?;
+        if !metadata.is_dir() {
+            let what = if metadata.is_file() {
+                "is a file, not a folder"
+            } else {
+                "is not a folder"
+            };
+            return Err(unfit(scratch, None, io::ErrorKind::NotADirectory, what));
+        }
+        if let Some(change) = changeable(metadata.uid(), metadata.mode(), user) {
+            let above = (at != real).then_some(at.as_path());
+            return Err(unfit(
+                scratch,
+                above,
+                io::ErrorKind::PermissionDenied,
+                change.said(),
+            ));
+        }
+        found = Some((metadata.dev(), metadata.ino()));
     }
-    Err(io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        Unsafe(format!(
-            "{}, the folder TMPDIR names, is neither sticky, as /tmp is, nor yours, so another user could swap the step's folder there",
-            scratch.display()
-        )),
-    ))
+    let flags = rustix::fs::OFlags::RDONLY
+        | rustix::fs::OFlags::DIRECTORY
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::CLOEXEC;
+    let opened = File::from(
+        rustix::fs::open(&real, flags, rustix::fs::Mode::empty())
+            .map_err(|err| in_scratch(scratch, err.into()))?,
+    );
+    let held = opened.metadata()?;
+    if found != Some((held.dev(), held.ino())) {
+        let said = "changed while fetchloom looked at it";
+        return Err(unfit(scratch, None, io::ErrorKind::Other, said));
+    }
+    Ok((real, opened))
 }
 
-/// the refusal of a folder TMPDIR names where another user could swap a step's folder.
+/// how another user could change what a folder holds.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    /// it is theirs, so they may give themselves any access to it.
+    Owner,
+    /// they may write it, and it is not sticky, so they may rename what it holds.
+    Write,
+}
+
+#[cfg(unix)]
+impl Change {
+    fn said(self) -> &'static str {
+        match self {
+            Change::Owner => {
+                "belongs to another user, who could swap the step's folder there for a link"
+            }
+            Change::Write => {
+                "lets others write in it and is not sticky, as /tmp is, so they could swap the step's folder there for a link"
+            }
+        }
+    }
+}
+
+/// how someone other than `user` could rename what a folder of `owner` with `mode` holds: as its
+/// owner, unless that is root, or by writing it, unless it is sticky.
+#[cfg(unix)]
+fn changeable(owner: u32, mode: u32, user: u32) -> Option<Change> {
+    if owner != user && owner != 0 {
+        Some(Change::Owner)
+    } else if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+        Some(Change::Write)
+    } else {
+        None
+    }
+}
+
+/// the refusal of `scratch`, the folder TMPDIR names, as a place for a step, as `said` of it or
+/// of `above`, a folder on the way to it.
+#[cfg(unix)]
+fn unfit(scratch: &Path, above: Option<&Path>, kind: io::ErrorKind, said: &str) -> io::Error {
+    let named = match above {
+        Some(above) => format!(
+            "{}, which holds {}, the folder TMPDIR names,",
+            above.display(),
+            scratch.display()
+        ),
+        None => format!("{}, the folder TMPDIR names,", scratch.display()),
+    };
+    io::Error::new(kind, Unsafe(format!("{named} {said}")))
+}
+
+/// the refusal of the folder TMPDIR names as a place for a step: there is none, or another user
+/// could swap the step's folder there.
 #[cfg(unix)]
 #[derive(Debug)]
 struct Unsafe(String);
@@ -246,7 +365,8 @@ impl std::fmt::Display for Unsafe {
 #[cfg(unix)]
 impl std::error::Error for Unsafe {}
 
-/// whether [`Staging::new`] failed because the folder TMPDIR names is no safe place for a step.
+/// whether [`Staging::new`] failed because the folder TMPDIR names is no place for a step, which
+/// another TMPDIR answers.
 pub(crate) fn unsafe_scratch(err: &io::Error) -> bool {
     #[cfg(unix)]
     {
@@ -276,8 +396,10 @@ fn in_scratch(scratch: &Path, err: io::Error) -> io::Error {
 }
 
 /// opens `folder`, a step's folder in the cache at `root`, from `root` without following a link,
-/// and refuses it unless it is this user's, open to its owner alone, as made, and the one this run
-/// made: it holds `lock`, the lock file this run holds, where the disk takes locks.
+/// and refuses it unless it is this user's, no one else may write it, and it is the one this run
+/// made: it holds `lock`, the lock file this run holds, where the disk takes locks. it is called
+/// only when no one else may write the cache's tmp/, so a disk that keeps no folder modes, which
+/// shows it as other than the 0700 it was made with, is no refusal.
 #[cfg(unix)]
 fn hold(root: &Path, folder: &Path, lock: Option<&File>) -> io::Result<Held> {
     use rustix::fs::{Mode, OFlags};
@@ -285,12 +407,19 @@ fn hold(root: &Path, folder: &Path, lock: Option<&File>) -> io::Result<Held> {
     // a cache folder someone named may itself be a link
     let root = File::open(root)?;
     let tmp = File::from(rustix::fs::openat(&root, "tmp", flags, Mode::empty())?);
-    hold_in(tmp, folder, lock)
+    hold_in(tmp, folder, lock, None)
 }
 
-/// [`hold`] for `folder` in the folder `parent` holds open.
+/// [`hold`] for `folder` in the folder `parent` holds open: in `scratch`, the folder TMPDIR names,
+/// when it is there, where it must be open to this user alone, as made, since a shared cache's
+/// copies are made in it. a refused folder this run made goes; another stays as it is.
 #[cfg(unix)]
-fn hold_in(parent: File, folder: &Path, lock: Option<&File>) -> io::Result<Held> {
+fn hold_in(
+    parent: File,
+    folder: &Path,
+    lock: Option<&File>,
+    scratch: Option<&Path>,
+) -> io::Result<Held> {
     use rustix::fs::{AtFlags, Mode, OFlags};
     let name = folder
         .file_name()
@@ -306,17 +435,26 @@ fn hold_in(parent: File, folder: &Path, lock: Option<&File>) -> io::Result<Held>
         }
         None => false,
     };
-    if !crate::cache::is_private(&rustix::fs::fstat(&opened)?) || another {
-        return Err(io::Error::new(
+    let found = rustix::fs::fstat(&opened)?;
+    let refused = if another || !crate::cache::is_own(&found) {
+        io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("{} is not this user's alone", folder.display()),
-        ));
+        )
+    } else if let Some(scratch) = scratch.filter(|_| !crate::cache::is_private(&found)) {
+        let said = "is on a disk that keeps no folder permissions, so others could enter the step's folder there";
+        unfit(scratch, None, io::ErrorKind::PermissionDenied, said)
+    } else {
+        return Ok(Held {
+            parent,
+            folder: Arc::new(opened),
+            name,
+        });
+    };
+    if !another && found.st_uid == rustix::process::geteuid().as_raw() {
+        let _ = crate::cache::clear_folder(&parent, &name, &opened);
     }
-    Ok(Held {
-        parent,
-        folder: Arc::new(opened),
-        name,
-    })
+    Err(refused)
 }
 
 #[cfg(unix)]
@@ -416,6 +554,36 @@ mod tests {
         );
     }
 
+    /// on windows, where a step reaches its folders by path, another user of a cache outside the
+    /// user's profile cannot rename `out`, `in`, or a folder of what the step reads and put a
+    /// junction in its place, as to the user's own startup folder, while the step runs: each is
+    /// held from when it is made until the result is taken in.
+    #[cfg(windows)]
+    #[test]
+    fn the_folders_a_step_reaches_cannot_be_swapped_while_it_runs() {
+        let (dir, cache) = crate::cache::tests::cache();
+        let mut staging = Staging::new(&cache, dir.path()).unwrap();
+        let read = staging.input("raw").join("part");
+        std::fs::create_dir_all(&read).unwrap();
+        std::fs::write(read.join("x.csv"), b"x").unwrap();
+
+        staging.hold_inputs().unwrap();
+
+        let aside = dir.path().join("aside");
+        for folder in [
+            staging.out(),
+            read,
+            staging.input("raw"),
+            staging.folder().join("in"),
+        ] {
+            let renamed = std::fs::rename(&folder, &aside);
+            assert!(renamed.is_err(), "{} was renamed", folder.display());
+        }
+        let folder = staging.folder().to_path_buf();
+        drop(staging);
+        assert!(!folder.exists());
+    }
+
     /// on windows, a folder of a step's result swapped for a junction once the result is walked,
     /// as by another user of a cache outside the user's profile, is never read through: the
     /// folders on the way stay held, so the swap fails and only the step's own bytes are taken.
@@ -429,6 +597,10 @@ mod tests {
         let (dir, cache) = crate::cache::tests::cache();
         let outside = dir.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
+        // fat and exfat make no junction, so no one can swap one in there
+        if crate::test_links::link_folder(&outside, &dir.path().join("probe")).is_err() {
+            return crate::test_skips::skip("symlinks", "no symbolic link can be made here");
+        }
         std::fs::write(outside.join("bait.csv"), b"someone's own bytes").unwrap();
         let staging = Staging::new(&cache, dir.path()).unwrap();
         let inner = staging.out().join("zzz");
@@ -459,12 +631,15 @@ mod tests {
     }
 
     /// a folder put in place of the new one before it is held, even one of this user's own, is
-    /// refused: it lacks the lock this run made.
+    /// refused: it lacks the lock this run made. it is not this run's, so it stays as it was.
     #[cfg(unix)]
     #[test]
     fn a_folder_put_in_place_before_it_is_held_is_refused() {
         let (dir, cache) = crate::cache::tests::cache();
         let (folder, lock) = cache.build_folder().unwrap();
+        if lock.is_none() {
+            return crate::test_skips::skip("file-locks", "this disk takes no file locks");
+        }
         std::fs::rename(&folder, dir.path().join("away")).unwrap();
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("lock"), b"").unwrap();
@@ -472,13 +647,61 @@ mod tests {
         let refused = hold(cache.root(), &folder, lock.as_ref()).err().unwrap();
 
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert!(folder.join("lock").exists());
     }
 
-    /// the step's own folder, its lock in place, is refused once others may open it, as a folder
+    /// a disk that keeps no folder modes, as vfat or exfat mounted for one user, shows the 0700
+    /// a build makes its folder with as 0755: in a cache no one else may write, that folder is the
+    /// step's all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_step_folder_on_a_disk_that_keeps_no_folder_modes_is_held() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, cache) = crate::cache::tests::cache();
+        let (folder, lock) = cache.build_folder().unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let held = hold(cache.root(), &folder, lock.as_ref());
+
+        assert!(held.is_ok(), "{:?}", held.err());
+    }
+
+    /// in the folder TMPDIR names, a step's folder must be open to this user alone, since a
+    /// shared cache's copies are made there: on a disk that shows the 0700 it was made with as
+    /// 0755, it is refused with TMPDIR named, and it is not left behind.
+    #[cfg(unix)]
+    #[test]
+    fn a_scratch_folder_others_could_enter_is_refused_and_cleared() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let (folder, lock) =
+            crate::cache::make_build_folder(&scratch, crate::cache::SCRATCH).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let parent = File::open(&scratch).unwrap();
+
+        let refused = hold_in(parent, &folder, lock.as_ref(), Some(&scratch))
+            .err()
+            .unwrap();
+
+        assert!(unsafe_scratch(&refused), "{refused}");
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "{}, the folder TMPDIR names, is on a disk that keeps no folder permissions, so others could enter the step's folder there",
+                scratch.display()
+            )
+        );
+        drop(lock);
+        assert!(!folder.exists());
+    }
+
+    /// the step's own folder, its lock in place, is refused once others may write it, as a folder
     /// a co-user could have swapped in through would be.
     #[cfg(unix)]
     #[test]
-    fn a_folder_others_can_open_is_refused_though_it_holds_the_lock() {
+    fn a_folder_others_can_write_is_refused_though_it_holds_the_lock() {
         use std::os::unix::fs::PermissionsExt;
         let (_dir, cache) = crate::cache::tests::cache();
         let (folder, lock) = cache.build_folder().unwrap();
@@ -556,22 +779,108 @@ mod tests {
         assert!(!folder.exists());
     }
 
-    /// a folder other users may change, neither sticky as /tmp is nor this user's, is no place for
-    /// a shared cache's step, and the refusal names TMPDIR, which chose it.
+    /// a folder on the way to the one TMPDIR names, or that one, holds no step when another user
+    /// could rename what it holds: one of another user's, though sticky as a lab's shared scratch
+    /// may be, or one others may write that is not sticky, as /tmp is.
     #[cfg(unix)]
     #[test]
-    fn a_shared_cache_refuses_a_scratch_folder_others_may_change() {
-        use std::os::unix::fs::PermissionsExt;
-        if rustix::process::geteuid().is_root() {
-            return crate::test_skips::skip("unprivileged", "root owns the folder this test names");
+    fn a_folder_another_user_could_change_holds_no_step() {
+        let user = 1000;
+        for (owner, mode, refused) in [
+            (user, 0o40_700, None),
+            (user, 0o40_755, None),
+            (user, 0o41_777, None),
+            (0, 0o40_755, None),
+            (0, 0o41_777, None),
+            (12345, 0o41_777, Some(Change::Owner)),
+            (12345, 0o40_700, Some(Change::Owner)),
+            (user, 0o40_775, Some(Change::Write)),
+            (user, 0o42_770, Some(Change::Write)),
+            (user, 0o40_757, Some(Change::Write)),
+            (0, 0o40_775, Some(Change::Write)),
+        ] {
+            assert_eq!(changeable(owner, mode, user), refused, "{owner} {mode:o}");
         }
-        let (_dir, cache) = crate::cache::tests::cache();
+    }
+
+    /// a shared cache's step never runs where a co-user could swap its folder: a TMPDIR of this
+    /// user's that the group may write, as `mkdir` makes one under `umask 002`, or one in such a
+    /// folder, is refused before any folder is made there, naming the folder and TMPDIR.
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_cache_refuses_a_scratch_folder_others_may_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, cache) = crate::cache::tests::cache();
         std::fs::set_permissions(cache.root(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        let group = dir.path().join("group");
+        let above = dir.path().join("above");
+        std::fs::create_dir_all(&group).unwrap();
+        std::fs::create_dir_all(above.join("tmp")).unwrap();
+        for folder in [&group, &above] {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        std::fs::set_permissions(above.join("tmp"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
 
-        let refused = Staging::new(&cache, Path::new("/")).err().unwrap();
+        for (scratch, named) in [
+            (group.clone(), group.clone()),
+            (above.join("tmp"), std::fs::canonicalize(&above).unwrap()),
+        ] {
+            let refused = Staging::new(&cache, &scratch).err().unwrap();
 
-        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
-        assert!(refused.to_string().contains("TMPDIR"), "{refused}");
+            assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+            assert!(unsafe_scratch(&refused), "{refused}");
+            let said = refused.to_string();
+            assert!(said.contains("TMPDIR"), "{said}");
+            assert!(said.contains(&format!("{},", named.display())), "{said}");
+            assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+        }
+    }
+
+    /// the step's folders are named from where TMPDIR leads, so a link on the way, which someone
+    /// else may be able to change, never stands between the step and its folders.
+    #[cfg(unix)]
+    #[test]
+    fn a_step_in_scratch_reaches_its_folders_without_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, cache) = crate::cache::tests::cache();
+        std::fs::set_permissions(cache.root(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let staging = Staging::new(&cache, &link).unwrap();
+
+        let real = std::fs::canonicalize(&real).unwrap();
+        assert!(
+            staging.folder().starts_with(&real),
+            "{}",
+            staging.folder().display()
+        );
+        assert_eq!(staging.scratch(), Some(real.as_path()));
+    }
+
+    /// a file where TMPDIR names a folder, or nothing there, is said to be so, with TMPDIR named.
+    #[cfg(unix)]
+    #[test]
+    fn a_scratch_folder_that_is_no_folder_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, cache) = crate::cache::tests::cache();
+        std::fs::set_permissions(cache.root(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+
+        for (scratch, said) in [
+            (file, "is a file, not a folder"),
+            (dir.path().join("missing"), "does not exist"),
+        ] {
+            let refused = Staging::new(&cache, &scratch).err().unwrap();
+
+            assert!(unsafe_scratch(&refused), "{refused}");
+            let expected = format!("{}, the folder TMPDIR names, {said}", scratch.display());
+            assert_eq!(refused.to_string(), expected);
+        }
     }
 
     /// a private folder a killed build left in TMPDIR goes at the next build once its lock is
