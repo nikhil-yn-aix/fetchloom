@@ -37,6 +37,42 @@ fn proxy_verdicts_are_cached_and_typed_origins_skip_preflight() {
     }
 }
 
+/// a name this machine cannot look up, or that has no address, goes through a proxy no more
+/// than a private address does: only the proxy knows where it leads, which may be a server on
+/// its own network, as metadata.google.internal is on a cloud machine. a host a person gave, on
+/// another of its origins, still goes, as a typed http link that moves to https does.
+#[test]
+fn a_name_only_the_proxy_can_look_up_goes_only_for_a_host_a_person_gave() {
+    let unknown = || std::io::Error::new(std::io::ErrorKind::NotFound, "Name or service not known");
+    let address = |text: &str| -> SocketAddr { text.parse().unwrap() };
+    let name = "metadata.google.internal";
+    for (found, expected) in [
+        (Err(unknown()), Looked::Unknown),
+        (Ok(Vec::new()), Looked::Unknown),
+        (Ok(vec![address("8.8.8.8:80")]), Looked::Public),
+        (
+            Ok(vec![address("8.8.8.8:80"), address("169.254.169.254:80")]),
+            Looked::Private(
+                "metadata.google.internal resolves to the private address 169.254.169.254, and a proxy would reach it"
+                    .to_owned(),
+            ),
+        ),
+    ] {
+        assert_eq!(looked(name, found), expected);
+    }
+    let proxies = Proxies::with_lookup("http://127.0.0.1:9", |_, _| Box::pin(async { None }));
+    proxies.lock().insert(name.to_owned(), Looked::Unknown);
+    let typed = Typed::default();
+    let url = Url::parse("https://metadata.google.internal/computeMetadata/v1/").unwrap();
+    let refused = block_on(proxies.check(&url, &typed)).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "this machine cannot look up metadata.google.internal, so only the proxy knows where it leads, which may be a server on its own network"
+    );
+    typed.add(&Url::parse("http://metadata.google.internal/").unwrap());
+    assert!(block_on(proxies.check(&url, &typed)).is_ok());
+}
+
 #[test]
 fn a_proxy_is_shown_without_its_login() {
     let url = Url::parse("https://data.example.org/iris.csv").unwrap();
@@ -232,6 +268,24 @@ async fn a_proxy_that_answers_leaves_its_requests_alone() {
         assert_eq!(proxies.unreachable(&carrier).await, None);
         assert_eq!(checks.load(Ordering::SeqCst), usize::from(!answered));
     }
+}
+
+/// a proxy that answered earlier in the run and went away since, as one stopped partway through
+/// a download has, is checked again once a request through it fails, so it is named rather than
+/// the site behind it. a request still waiting for its answer does not check it again.
+#[tokio::test(start_paused = true)]
+async fn a_proxy_gone_since_it_answered_is_checked_again_once_a_request_fails() {
+    let proxies = Proxies::with_probe("HTTPS_PROXY", "http://proxy.lab:8080", |_, _| {
+        Box::pin(async { Probe::Failed("it refused the connection".to_owned()) })
+    });
+    let url = Url::parse("https://storage.googleapis.com/arxiv/1706.03762v7.pdf").unwrap();
+    let carrier = proxies.carrier(&url).unwrap();
+    proxies.reached(&carrier);
+    assert_eq!(proxies.unreachable(&carrier).await, None);
+    assert_eq!(
+        proxies.unreachable_now(&carrier).await.as_deref(),
+        Some("it refused the connection")
+    );
 }
 
 /// a lookup of the proxy's name that failed for now says nothing about the proxy, so the

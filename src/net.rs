@@ -10,6 +10,7 @@ pub(crate) mod estimate;
 mod failure;
 pub(crate) mod google;
 mod headers;
+mod opened;
 mod pace;
 mod rate;
 mod relink;
@@ -267,6 +268,8 @@ pub(crate) struct Net {
     paces: pace::Paces,
     /// what the run heard from any host, which tells a lost network from one host down.
     outage: failure::Outage,
+    /// how long requests wait for a lost network before their tries count again.
+    outage_wait: Duration,
     rate: Option<Arc<Rate>>,
     split: Split,
     /// how long a request waits for an answer, after its connection opens, and how long an
@@ -406,6 +409,7 @@ impl Wire {
         let builder = reqwest::Client::builder()
             .user_agent(concat!("fetchloom/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(self.connect)
+            .connector_layer(opened::Watching)
             .dns_resolver(Arc::new(self.resolver(reach)))
             // `send` follows redirects itself, so that each hop is checked before it goes out
             .redirect(reqwest::redirect::Policy::none())
@@ -488,6 +492,7 @@ impl Net {
             hosts: Mutex::new(HashMap::new()),
             paces: pace::Paces::default(),
             outage: failure::Outage::default(),
+            outage_wait: failure::LONGEST_OUTAGE,
             rate: None,
             idle: TIMEOUT,
             connect: CONNECT,
@@ -958,6 +963,9 @@ impl Net {
         let Some(next) = redirect_target(hop, response) else {
             return Ok(None);
         };
+        if !matches!(next.scheme(), "http" | "https") {
+            return Err(Failure::Final(elsewhere(hop, &next)));
+        }
         *name = headers::file_name(response.headers()).or_else(|| name.take());
         *redirects += 1;
         if *redirects > REDIRECTS {
@@ -988,13 +996,16 @@ impl Net {
         let sent = metadata
             .then(|| api::Sent::capture(wire, hop, &request))
             .flatten();
-        let deadline = self.connect + self.idle;
+        let opening = Arc::new(opened::Opening::default());
+        let asked = tokio::time::Instant::now();
         let mut response = tokio::select! {
-            sent = tokio::time::timeout(deadline, request.send()) => match sent {
-                Err(_) => return Err(failure::transient(format!("{} did not answer within {} s", host(hop), deadline.as_secs()))),
-                Ok(Err(err)) => return Err(unanswered(wire, hop, carrier, &err, self.offline).await),
-                Ok(Ok(response)) => response,
+            sent = opening.watching(request.send()) => match sent {
+                Err(err) => return Err(unanswered(wire, hop, carrier, &err, self.offline).await),
+                Ok(response) => response,
             },
+            () = overdue(&opening, asked, self.idle) => {
+                return Err(failure::transient(format!("{} did not answer within {} s", host(hop), self.idle.as_secs())));
+            }
             (carrier, reason) = watched(wire, carrier) => {
                 return Err(Failure::Final(failure::proxy_down(hop, carrier, &reason)));
             }
@@ -1295,6 +1306,19 @@ async fn watched<'c>(
     }
 }
 
+/// resolves once the answer to a request `asked` then is overdue, `idle` after its connection
+/// opened as `opening` tells, and never while that connection is still opening, which the
+/// connect time bounds. a connection opening is looked at again each second.
+async fn overdue(opening: &opened::Opening, asked: tokio::time::Instant, idle: Duration) {
+    loop {
+        match opening.answer_by(asked, idle) {
+            Some(by) if tokio::time::Instant::now() >= by => return,
+            Some(by) => tokio::time::sleep_until(by).await,
+            None => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
+    }
+}
+
 /// resolves once `moved` has not changed for `quiet`, checked each `quiet`.
 async fn still(moved: &std::sync::atomic::AtomicU64, quiet: Duration) {
     let mut seen = moved.load(std::sync::atomic::Ordering::Relaxed);
@@ -1309,7 +1333,8 @@ async fn still(moved: &std::sync::atomic::AtomicU64, quiet: Duration) {
 }
 
 /// a request that failed before any answer came. when the proxy carrying it cannot be reached,
-/// the proxy is named rather than the site, and no other try is made.
+/// even one that answered before, the proxy is named rather than the site, and no other try is
+/// made.
 async fn unanswered(
     wire: &Wire,
     url: &Url,
@@ -1319,7 +1344,7 @@ async fn unanswered(
 ) -> Failure {
     if let Some(carrier) = carrier
         && failure::before_proxy(err)
-        && let Some(reason) = wire.proxies.unreachable(carrier).await
+        && let Some(reason) = wire.proxies.unreachable_now(carrier).await
     {
         return Failure::Final(failure::proxy_down(url, carrier, &reason));
     }
@@ -1338,8 +1363,7 @@ pub(crate) fn host(url: &Url) -> &str {
         .map_or("the server", |host| host.trim_end_matches('.'))
 }
 
-/// where `response` redirects a request for `from`, when it is a redirect to an http or https
-/// link.
+/// where `response` redirects a request for `from`, when it is a redirect to a link.
 fn redirect_target(from: &Url, response: &reqwest::Response) -> Option<Url> {
     let redirect = matches!(
         response.status(),
@@ -1350,8 +1374,24 @@ fn redirect_target(from: &Url, response: &reqwest::Response) -> Option<Url> {
             | StatusCode::PERMANENT_REDIRECT
     );
     let location = response.headers().get(header::LOCATION)?.to_str().ok()?;
-    let next = from.join(location).ok()?;
-    (redirect && matches!(next.scheme(), "http" | "https")).then_some(next)
+    redirect.then(|| from.join(location).ok()).flatten()
+}
+
+/// the refusal of a redirect from `hop` to `next`, a link that is not http or https, such as
+/// file:// or data:, which no try would follow. the link it names is left out, as a data: link
+/// may hold a whole file.
+fn elsewhere(hop: &Url, next: &Url) -> Error {
+    let slashes = if next.has_authority() { "//" } else { "" };
+    Error::new(
+        Kind::NetworkRefused,
+        format!(
+            "fetchloom will not follow {}: {} sent it on to a {}:{slashes} link, and fetchloom downloads over http and https alone",
+            Shown(hop),
+            host(hop),
+            next.scheme()
+        ),
+    )
+    .help("open the link in a browser to see where it leads, or ask its owner for a direct download link")
 }
 
 #[cfg(test)]
@@ -1495,6 +1535,43 @@ mod tests {
         );
     }
 
+    /// a server that takes the connection and never answers fails the try once the run's
+    /// timeout passes, not once the time a connection may take to open has passed too.
+    #[test]
+    fn a_server_that_never_answers_fails_the_try_after_the_timeout() {
+        use crate::source::recorded::block_on;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!(
+            "http://{}/stallhead/s.csv",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        // holds the connection open without a word until the test ends
+        std::thread::spawn(move || {
+            let held = listener.accept();
+            std::thread::sleep(Duration::from_mins(2));
+            drop(held);
+        });
+        let options = Options {
+            offline: Offline::No,
+            jobs: 1,
+            credentials: Vec::new(),
+            split: Splitting::Never,
+        };
+        let mut net = Net::new(options, Arc::default(), Arc::default(), Arc::new(|_| {}));
+        net.idle = Duration::from_secs(1);
+        net.connect = Duration::from_hours(1);
+        net.typed(&url);
+        let sent = block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), net.send(&url, |request| request)).await
+        });
+        let Ok(Err(Failure::Transient { reason, .. })) = sent else {
+            panic!("the try outlasted its timeout");
+        };
+        assert_eq!(reason, "127.0.0.1 did not answer within 1 s");
+    }
+
     #[test]
     fn an_error_names_the_causes_its_own_text_leaves_out() {
         #[derive(Debug)]
@@ -1619,6 +1696,46 @@ mod tests {
                 error.message
             );
             assert!(error.message.contains("mirrors_only"), "{}", error.message);
+        }
+    }
+
+    /// a redirect to a link that is not http or https is refused at once, as fetchloom's own
+    /// rule, never as a status to try again later.
+    #[test]
+    fn a_redirect_to_another_scheme_is_refused_and_says_why() {
+        use crate::net::scripted::{reply, serve};
+        use crate::source::recorded::block_on;
+
+        for (to, said) in [
+            ("file:///etc/passwd", "file://"),
+            ("ftp://lab.example/a.csv", "ftp://"),
+            ("data:text/plain,hello", "data:"),
+        ] {
+            let (url, asked) = serve(vec![reply("302 Found", &[("Location", to)], b"")]);
+            let net = Net::new(
+                Options {
+                    offline: Offline::No,
+                    jobs: 1,
+                    credentials: Vec::new(),
+                    split: Splitting::Never,
+                },
+                Arc::default(),
+                Arc::default(),
+                Arc::new(|_| {}),
+            );
+            net.typed(&url);
+            let Err(Failure::Final(error)) = block_on(net.send(&url, |request| request)) else {
+                panic!("the redirect to {to} was not refused");
+            };
+            assert_eq!(error.kind, Kind::NetworkRefused);
+            assert_eq!(error.kind.exit_code(), 10);
+            assert_eq!(
+                error.message,
+                format!(
+                    "fetchloom will not follow {url}: 127.0.0.1 sent it on to a {said} link, and fetchloom downloads over http and https alone"
+                )
+            );
+            assert_eq!(asked.lock().unwrap().len(), 1);
         }
     }
 

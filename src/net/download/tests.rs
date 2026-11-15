@@ -50,6 +50,40 @@ async fn a_stalled_adaptive_stream_keeps_its_idle_deadline() {
     );
 }
 
+/// a server that sends a byte every 2 s is never silent for the 5 s timeout, yet a window as
+/// long as the timeout that moves less than 1 KiB fails the try as a silence does. a slow body
+/// that moves more goes on.
+#[tokio::test(start_paused = true)]
+async fn a_body_that_trickles_in_fails_the_try_as_a_silence_does() {
+    let url = Url::parse("https://example.org/file").unwrap();
+    let mut net = net(&url);
+    net.idle = std::time::Duration::from_secs(5);
+    for (chunk, trickles) in [(1, true), (512, false)] {
+        let (source, mut chunks) = tokio::sync::mpsc::channel(16);
+        let (sender, _written) = tokio::sync::mpsc::channel(16);
+        let listener = |_| Ok(());
+        let mut reading =
+            std::pin::pin!(net.read_stream(&url, &mut chunks, &sender, 0, &listener, None));
+        assert!(poll(reading.as_mut()).is_pending());
+        for _ in 0..2 {
+            tokio::time::advance(std::time::Duration::from_secs(2)).await;
+            source.send(Bytes::from(vec![b'x'; chunk])).await.unwrap();
+            assert!(poll(reading.as_mut()).is_pending());
+        }
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        source.send(Bytes::from(vec![b'x'; chunk])).await.unwrap();
+        let read = poll(reading.as_mut());
+        if trickles {
+            let std::task::Poll::Ready(Err(Failure::Transient { reason, .. })) = read else {
+                panic!("a body trickling in went on");
+            };
+            assert_eq!(reason, "example.org sent only 3 B in 5 s");
+        } else {
+            assert!(read.is_pending(), "1.5 KiB in 6 s is slow, not stalled");
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn bytes_waiting_when_the_idle_deadline_is_found_passed_are_no_silence() {
     let url = Url::parse("https://example.org/file").unwrap();
@@ -1144,6 +1178,46 @@ fn a_download_moves_its_whole_size_and_a_cached_file_nothing() {
     );
 }
 
+/// a download stopped partway, as a refused question stops it, keeps its bytes only where a
+/// later run can go on from them: here an `ETag` and ranges, not a body of no length or version.
+#[test]
+fn a_stopped_download_keeps_only_bytes_a_later_run_can_continue() {
+    let body = pattern(0, 1 << 20);
+    let endless = [
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".as_slice(),
+        &body,
+    ]
+    .concat();
+    let ranged = reply(
+        "200 OK",
+        &[("ETag", "\"v1\""), ("Accept-Ranges", "bytes")],
+        &body,
+    );
+    for (answer, kept) in [(endless, false), (ranged, true)] {
+        let (url, _) = serve(vec![answer]);
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache::open(folder.path().join("cache")).unwrap();
+        let chunks = std::sync::atomic::AtomicU32::new(0);
+        let refuse = |event: Event| match event {
+            Event::Bytes(_) if chunks.fetch_add(1, Ordering::Relaxed) == 2 => {
+                Err(Error::new(Kind::Unconfirmed, "did not download it"))
+            }
+            _ => Ok(()),
+        };
+        let error =
+            block_on(net(&url).download(&Fetch::new(url.clone()), &cache, &refuse)).unwrap_err();
+        assert_eq!(error.kind, Kind::Unconfirmed);
+        let Claim::Owned(partial) = cache.claim(url.as_str()).unwrap() else {
+            panic!("nothing else holds the download");
+        };
+        assert_eq!(
+            partial.resumable().is_some_and(|(bytes, _)| bytes > 0),
+            kept,
+            "kept: {kept}"
+        );
+    }
+}
+
 fn md5(bytes: &[u8]) -> Md5 {
     let mut hasher = crate::digest::Hasher::with_md5();
     hasher.update(bytes);
@@ -1236,25 +1310,24 @@ async fn waiting_for_the_rate_cap_is_no_network_silence() {
     let mut net = net(&url).with_rate(rate);
     net.idle = std::time::Duration::from_millis(100);
     let (source, mut chunks) = tokio::sync::mpsc::channel(16);
-    source
-        .send(Bytes::from(vec![b'x'; 1024 * 1024]))
-        .await
-        .unwrap();
+    source.send(Bytes::from(vec![b'x'; 2048])).await.unwrap();
     source.send(Bytes::from(vec![b'y'; 2048])).await.unwrap();
     let (sender, mut written) = tokio::sync::mpsc::channel(16);
     let listener = |_| Ok(());
     let mut reading =
         std::pin::pin!(net.read_stream(&url, &mut chunks, &sender, 0, &listener, None));
-    assert!(poll(reading.as_mut()).is_pending());
-    tokio::time::advance(std::time::Duration::from_millis(250)).await;
-    assert!(poll(reading.as_mut()).is_pending());
+    // each chunk waits 250 ms for the cap, longer than the server may stay silent
+    for _ in 0..2 {
+        assert!(poll(reading.as_mut()).is_pending());
+        tokio::time::advance(std::time::Duration::from_millis(250)).await;
+    }
     drop(source);
     assert!(matches!(
         poll(reading.as_mut()),
         std::task::Poll::Ready(Ok(None))
     ));
-    assert_eq!(written.try_recv().unwrap()[0].len(), 1024 * 1024);
-    assert_eq!(written.try_recv().unwrap()[0].len(), 2048);
+    let lengths: Vec<usize> = written.try_recv().unwrap().iter().map(Bytes::len).collect();
+    assert_eq!(lengths, [2048, 2048]);
 }
 
 #[tokio::test(start_paused = true)]

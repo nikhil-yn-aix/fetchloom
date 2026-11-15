@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -95,6 +95,9 @@ pub(crate) struct Fetch {
     pub(crate) mirror: bool,
     /// the person asked for the web page itself, so one is the file rather than a mistake.
     pub(crate) page: bool,
+    /// the file takes the name its server gives, as a drive link's does, so its progress line
+    /// shows that name once the server answers.
+    pub(crate) named: bool,
 }
 
 impl Fetch {
@@ -144,6 +147,7 @@ impl Fetch {
             unpack: false,
             mirror: false,
             page: false,
+            named: false,
         }
     }
 
@@ -176,6 +180,9 @@ pub(crate) enum Event {
     WebPage {
         name: Option<String>,
     },
+    /// the server named the file, by its answer's `Content-Disposition` or a redirect's, before
+    /// any byte flows.
+    Named(String),
     /// the server compressed the bytes on their way, as `Content-Encoding` names, lowercased.
     /// fetchloom keeps them as sent, since a hash published for the file matches those.
     Encoded(String),
@@ -397,6 +404,28 @@ impl Chunks for reqwest::Response {
     }
 }
 
+/// a claimed download until it ends. one that fails, or whose run drops it, forgets bytes no
+/// later run could go on from, which would only take room on the disk until a gc.
+struct Unfinished<'a> {
+    partial: &'a Partial,
+    /// whether the last answer, or the bytes an earlier run kept, let a later run go on.
+    continuable: AtomicBool,
+    done: bool,
+}
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        if *self.continuable.get_mut() {
+            self.partial.discard_unstarted();
+        } else {
+            self.partial.discard();
+        }
+    }
+}
+
 /// how one stream of an answer ended.
 enum Run {
     /// every byte arrived.
@@ -411,6 +440,59 @@ enum Run {
 }
 
 pub(crate) type Listener<'a> = &'a (dyn Fn(Event) -> Result<(), Error> + Sync);
+
+/// the least a body moves while the timeout passes waiting on its server, so one that sends a
+/// byte now and then counts as stalled, as curl's --speed-limit does, at a pace any working link
+/// beats.
+const LEAST_MOVED: u64 = 1024;
+
+/// what a body moved over the time its server took to send it, judged in windows as long as the
+/// timeout, so a body that trickles in fails a try as one that goes silent does. time this
+/// machine spends, on the rate cap, the disk or a question, is no time the server took.
+#[derive(Default)]
+pub(super) struct Trickle {
+    waited: Duration,
+    moved: u64,
+}
+
+impl Trickle {
+    /// counts `bytes` that took the server `waited` to send. a window as long as `timeout` that
+    /// moved less than [`LEAST_MOVED`] gives back what it moved. a wait as long as the timeout
+    /// itself starts a new window: only a process stopped past its deadline, as a sleeping
+    /// laptop's is, finds bytes after one, and they are no trickle.
+    pub(super) fn heard(
+        &mut self,
+        bytes: u64,
+        waited: Duration,
+        timeout: Duration,
+    ) -> Result<(), u64> {
+        if waited >= timeout {
+            *self = Trickle::default();
+            return Ok(());
+        }
+        self.waited += waited;
+        self.moved = self.moved.saturating_add(bytes);
+        if self.waited < timeout {
+            return Ok(());
+        }
+        let moved = std::mem::take(self).moved;
+        if moved < LEAST_MOVED {
+            Err(moved)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// a body that moved only `moved` bytes from `url` while the `timeout` passed.
+pub(super) fn trickled(url: &Url, moved: u64, timeout: Duration) -> Failure {
+    failure::transient(format!(
+        "{} sent only {} in {} s",
+        host(url),
+        units::size(moved),
+        timeout.as_secs()
+    ))
+}
 
 /// how much a stream gathers before the writer thread takes it. a 16 KiB chunk at a time woke
 /// the writer for each, which cost more than the download on a fast link.
@@ -466,6 +548,7 @@ impl Reach {
             Event::Waiting
             | Event::Kept { .. }
             | Event::WebPage { .. }
+            | Event::Named(_)
             | Event::Encoded(_)
             | Event::Arrived
             | Event::Behind(_)
@@ -561,6 +644,7 @@ impl Net {
             unpack: fetch.unpack,
             mirror: fetch.mirror,
             page: fetch.page,
+            named: fetch.named,
         };
         let bucket = super::s3::Bucket::holding(&fetch.from);
         if bucket
@@ -624,10 +708,20 @@ impl Net {
         {
             return recalled(record, Origin::Cache, on);
         }
-        let done = self.transfer(fetch, cache, &partial, known, on).await;
-        if done.is_err() {
-            partial.discard_unstarted();
-        }
+        let mut unfinished = Unfinished {
+            partial: &partial,
+            continuable: AtomicBool::new(true),
+            done: false,
+        };
+        let heard = |event: Event| {
+            if let Event::Kept { resumable, .. } | Event::Started { resumable, .. } = &event {
+                let continuable = *resumable != Resumable::No;
+                unfinished.continuable.store(continuable, Ordering::Relaxed);
+            }
+            on(event)
+        };
+        let done = self.transfer(fetch, cache, &partial, known, &heard).await;
+        unfinished.done = done.is_ok();
         done
     }
 
@@ -1200,7 +1294,9 @@ impl Net {
         tokio::pin!(quiet);
         let stopped = self.stop.asked();
         tokio::pin!(stopped);
+        let (mut trickle, mut asked) = (Trickle::default(), None);
         loop {
+            let waiting_since = *asked.get_or_insert_with(tokio::time::Instant::now);
             let next = tokio::select! {
                 next = response.chunk() => next,
                 () = &mut quiet => {
@@ -1239,10 +1335,14 @@ impl Net {
                 Err(err) => break Err(failure::broke(url, "the file", &err)),
                 Ok(None) => break Ok(None),
                 Ok(Some(chunk)) => {
+                    asked = None;
+                    let length = chunk.len() as u64;
+                    if let Err(moved) = trickle.heard(length, waiting_since.elapsed(), self.idle) {
+                        break Err(trickled(url, moved, self.idle));
+                    }
                     if let Err(err) = self.throttle(url, chunk.len()).await {
                         break Err(err);
                     }
-                    let length = chunk.len() as u64;
                     Work::add(&self.work.bytes_down, length);
                     (reached, moved) = (reached + length, moved + length);
                     if let Err(err) = on(Event::Bytes(length)) {
@@ -1392,6 +1492,9 @@ fn describe_response(
     }
     if headers::is_html(response.headers()) {
         on(Event::WebPage { name: name.clone() }).map_err(Failure::Final)?;
+    }
+    if let Some(given) = &name {
+        on(Event::Named(given.clone())).map_err(Failure::Final)?;
     }
     if let Some(encoding) = headers::encoding(response.headers()) {
         on(Event::Encoded(encoding)).map_err(Failure::Final)?;

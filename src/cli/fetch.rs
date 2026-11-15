@@ -68,6 +68,7 @@ pub(super) fn listed_job(remote: &Remote, name: &str, extract: bool) -> Job {
             },
             revalidate: remote.sha256.is_none() && remote.md5.is_none(),
             unpack: extract && archive::by_name(name) == Some(Packed::Archive),
+            named: remote.named_by_server,
             ..source::fetch_plan(&remote.url)
         },
         label: remote.path.clone(),
@@ -106,6 +107,8 @@ struct Overall {
     /// first ctrl-c with only the disk left lets the run finish. `waiting` counts those not begun.
     stop: Arc<Stop>,
     waiting: AtomicUsize,
+    /// the batch is one download, which its lines call by its own name.
+    alone: bool,
 }
 
 impl Overall {
@@ -165,15 +168,25 @@ impl Overall {
             limits: limits(context),
             stop: context.stop.clone(),
             waiting: AtomicUsize::new(count),
+            alone: count == 1,
         }
     }
 
-    /// starts the plain lines, when the first download of the batch starts.
-    fn begin(&self, output: &Output) {
+    /// what the plain lines call the batch, whose lone download is called `label` now.
+    fn told_as(&self, label: &str) -> String {
+        if self.alone {
+            label.to_owned()
+        } else {
+            self.what.clone()
+        }
+    }
+
+    /// starts the plain lines, when the first download of the batch starts, as `label` now.
+    fn begin(&self, output: &Output, label: &str) {
         let (total, unknown) = self.sizes;
         self.ticker.get_or_init(|| {
             let sizes = std::iter::once(Some(total)).chain(std::iter::repeat_n(None, unknown));
-            output.ticker("Downloading", self.what.clone(), sizes)
+            output.ticker("Downloading", self.told_as(label), sizes)
         });
     }
 
@@ -280,6 +293,10 @@ struct Approval {
     answer: OnceLock<Result<(), Error>>,
     above: u64,
     cache: Option<std::path::PathBuf>,
+    /// what the disk holding a folder has free, which tests give.
+    free: fn(&std::path::Path) -> Option<u64>,
+    /// what the `cache_budget` setting and its budget leave the cache, when one is set.
+    budget: Option<(u64, u64)>,
 }
 
 impl Approval {
@@ -288,6 +305,8 @@ impl Approval {
             answer: OnceLock::new(),
             above,
             cache: None,
+            free: crate::space::free,
+            budget: None,
         }
     }
 
@@ -296,6 +315,65 @@ impl Approval {
         self.cache = Some(cache.to_path_buf());
         self
     }
+
+    /// stops a download of no stated size before it takes the cache past `budget`, as the
+    /// `cache_budget` setting gives it, from the `held` bytes the cache's files hold now.
+    fn with_budget(mut self, budget: u64, held: u64) -> Approval {
+        self.budget = Some((budget.saturating_sub(held), budget));
+        self
+    }
+
+    /// the most a download of no stated size may take, with what bounds it, from what the cache's
+    /// disk has `free`: the disk, or the budget when that leaves less. none when neither is known.
+    fn unbounded_room(&self, free: Option<u64>) -> Option<(u64, Bound)> {
+        let disk = free.map(|free| (free, Bound::Disk));
+        let budget = self
+            .budget
+            .map(|(room, budget)| (room, Bound::Budget(budget)));
+        match (disk, budget) {
+            (Some(disk), Some(budget)) if budget.0 < disk.0 => Some(budget),
+            (Some(disk), _) => Some(disk),
+            (None, budget) => budget,
+        }
+    }
+}
+
+/// what ends a download of no stated size: the free room on the cache's disk, or what the
+/// `cache_budget` setting, of these bytes, leaves the cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bound {
+    Disk,
+    Budget(u64),
+}
+
+/// the error, or for a person who can answer the question, of a download of no stated size that
+/// took `room`, all that `bound` leaves it on the disk holding `cache`.
+fn unbounded(
+    label: &str,
+    (room, bound): (u64, Bound),
+    cache: &std::path::Path,
+) -> (String, &'static str) {
+    let took = match bound {
+        Bound::Disk => format!(
+            "downloading {label} took the {} the disk holding the cache at {} had free",
+            units::size(room),
+            units::path(cache)
+        ),
+        Bound::Budget(budget) => format!(
+            "downloading {label} took the {} the {} cache_budget leaves the cache",
+            units::size(room),
+            units::size(budget)
+        ),
+    };
+    let help = match bound {
+        Bound::Disk => {
+            "free space on that disk, or set FETCHLOOM_CACHE to a folder on a bigger one, then run the same command again"
+        }
+        Bound::Budget(_) => {
+            "free room with `fetchloom cache gc`, or raise cache_budget with `fetchloom settings set cache_budget <size>`, then run the same command again"
+        }
+    };
+    (format!("{took}, and its server never said its size"), help)
 }
 
 /// one download as it runs: its bar, its part of the overall progress, and the question before
@@ -314,9 +392,11 @@ struct Watch<'a> {
     /// when the download gets large.
     unbounded: AtomicBool,
     received: AtomicU64,
-    /// for a download of no stated size, what the cache's disk had free as it started, `u64::MAX`
-    /// when unwatched, and `received` then: bytes past that free space stop it, in [`Watch::room`].
+    /// for a download of no stated size, the room it may take as it started, `u64::MAX` when
+    /// unwatched, what bounds that room, and `received` then: bytes past it stop the download,
+    /// in [`Watch::room`].
     free: AtomicU64,
+    bound: Mutex<Bound>,
     free_from: AtomicU64,
     /// what this download holds for the next run. the batch owns it, to say what a stop kept.
     held: &'a Held,
@@ -335,6 +415,9 @@ struct Watch<'a> {
     arrived: AtomicBool,
     /// nanoseconds the download waited for a person to say whether it may go on.
     asked: AtomicU64,
+    /// what the progress line calls the file once its server named it, for a file that takes
+    /// that name.
+    named: Mutex<Option<String>>,
 }
 
 impl<'a> Watch<'a> {
@@ -362,6 +445,7 @@ impl<'a> Watch<'a> {
             unbounded: AtomicBool::new(false),
             received: AtomicU64::new(0),
             free: AtomicU64::new(u64::MAX),
+            bound: Mutex::new(Bound::Disk),
             free_from: AtomicU64::new(0),
             held,
             earlier: AtomicU64::new(0),
@@ -371,7 +455,33 @@ impl<'a> Watch<'a> {
             encoded: AtomicBool::new(false),
             arrived: AtomicBool::new(false),
             asked: AtomicU64::new(0),
+            named: Mutex::new(None),
         }
+    }
+
+    /// what the download is called on its progress line: its label, or once its server named a
+    /// file that takes that name, the label with that name in place of its last part.
+    fn label(&self) -> String {
+        self.named
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| self.job.label.clone())
+    }
+
+    /// shows the name the server gave a file that takes it, in place of the label's last part.
+    fn renamed(&self, given: &str) {
+        let Some(name) = crate::name::sanitize(given).filter(|_| self.job.fetch.named) else {
+            return;
+        };
+        let label = match self.job.label.rsplit_once('/') {
+            Some((folder, _)) => format!("{folder}/{name}"),
+            None => name,
+        };
+        if let Some(bar) = self.bar.get() {
+            bar.message("Downloading", label.clone());
+        }
+        *self.named.lock().unwrap_or_else(PoisonError::into_inner) = Some(label);
     }
 
     /// the download's bar, made when it is first needed.
@@ -440,19 +550,42 @@ impl<'a> Watch<'a> {
         }
     }
 
-    /// stops a download of no stated size once `received` passes what the cache's disk had free as
-    /// it started, before writing the bytes that just arrived, so the disk is left near full.
+    /// stops a download of no stated size once `received` passes the room it may take, before
+    /// writing the bytes that just arrived, so the disk is left near full and the budget kept. a
+    /// person at a terminal may let it go on; with --yes, or with no one to ask, nothing else
+    /// would end a body that never ends, so it stops.
     fn room(&self, received: u64) -> Result<(), Error> {
-        let free = self.free.load(Ordering::Relaxed);
+        let room = self.free.load(Ordering::Relaxed);
         let arrived = received.saturating_sub(self.free_from.load(Ordering::Relaxed));
         let Some(cache) = self.approval.cache.as_deref() else {
             return Ok(());
         };
-        if free == u64::MAX || crate::space::short(arrived, Some(free)).is_none() {
+        if room == u64::MAX || crate::space::short(arrived, Some(room)).is_none() {
             return Ok(());
         }
-        let doing = format!("downloading {}", self.job.label);
-        self.approve(|| super::ask_room(self.output, &doing, arrived, free, cache))?;
+        let bound = *self.bound.lock().unwrap_or_else(PoisonError::into_inner);
+        let (took, help) = unbounded(&self.job.label, (room, bound), cache);
+        let stop = || Err(Error::new(Kind::LocalIo, took.clone()).help(help));
+        if self.yes || !self.output.can_ask() {
+            return stop();
+        }
+        let label = &self.job.label;
+        self.approve(|| {
+            let cancel = format!("the download of {label}");
+            match self
+                .output
+                .confirm(&format!("{took}. go on anyway?"))
+                .map_err(|error| error.cancelling(&cancel))?
+            {
+                Some(true) => Ok(()),
+                Some(false) => Err(Error::new(
+                    Kind::Unconfirmed,
+                    format!("did not finish downloading {label}"),
+                )
+                .cancelled(cancel)),
+                None => stop(),
+            }
+        })?;
         self.free.store(u64::MAX, Ordering::Relaxed);
         Ok(())
     }
@@ -503,7 +636,7 @@ impl<'a> Watch<'a> {
         }
         let left = total.map_or(0, |total| total.saturating_sub(resumed));
         let unknown = self.job.fetch.expect.size.is_none();
-        let free = self.approval.cache.as_deref().map(crate::space::free);
+        let free = self.approval.cache.as_deref().map(self.approval.free);
         // a download that may have found its bytes unchanged was not asked about before
         if unknown || self.job.fetch.held.is_some() {
             let needed = room_needed(total, resumed, unknown && self.job.fetch.unpack);
@@ -525,7 +658,7 @@ impl<'a> Watch<'a> {
             }
         }
         // only once a person said yes, so a no never follows a line saying the download began
-        self.overall.begin(self.output);
+        self.overall.begin(self.output, &self.label());
         if unknown {
             if let Some(total) = total
                 && !self.sized.swap(true, Ordering::Relaxed)
@@ -534,14 +667,23 @@ impl<'a> Watch<'a> {
             }
             self.unbounded.store(total.is_none(), Ordering::Relaxed);
             self.received.store(resumed, Ordering::Relaxed);
-            let watched = free.flatten().filter(|_| total.is_none() && !self.yes);
-            self.free
-                .store(watched.unwrap_or(u64::MAX), Ordering::Relaxed);
+            // with --yes too: a body of no stated size has no end but this
+            let watched = self
+                .approval
+                .unbounded_room(free.flatten())
+                .filter(|_| total.is_none());
+            if let Some((_, bound)) = watched {
+                *self.bound.lock().unwrap_or_else(PoisonError::into_inner) = bound;
+            }
+            self.free.store(
+                watched.map_or(u64::MAX, |(room, _)| room),
+                Ordering::Relaxed,
+            );
             self.free_from.store(resumed, Ordering::Relaxed);
         }
         self.restarting(resumed, resumable);
         let bar = self.bar();
-        bar.message("Downloading", self.job.label.clone());
+        bar.message("Downloading", self.label());
         bar.start(total, resumed);
         self.held.keep(resumed, resumable);
         self.count_kept(resumed);
@@ -621,6 +763,7 @@ impl<'a> Watch<'a> {
                     self.output.warn_with(Warning::DownloadWebPage, &format!("{named} came back as a web page, not a data file. the link may open a page instead of downloading"), "look for a download or raw link");
                 }
             }
+            Event::Named(ref given) => self.renamed(given),
             Event::Encoded(ref encoding) => {
                 if !compressed_by_name(label, encoding)
                     && !self.encoded.swap(true, Ordering::Relaxed)
@@ -1069,8 +1212,8 @@ async fn run_each(
     let in_flight = context.settings.jobs.value * 2;
     let mut done = 0;
     // unknown source sizes share one answer, once headers or received bytes show a large file
-    let approval =
-        Arc::new(Approval::new(context.settings.ask_above.value).with_room(cache.root()));
+    let approval = Approval::new(context.settings.ask_above.value).with_room(cache.root());
+    let approval = Arc::new(budgeted(context, cache, approval, overall.sizes.1 > 0).await);
     let listings = again::Listings::default();
     // what each unfinished download holds, which a stop keeps for the next run
     let held: Arc<[Held]> = std::iter::repeat_with(Held::default).take(count).collect();
@@ -1168,6 +1311,29 @@ async fn run_each(
     Ok(results.into_iter().flatten().collect())
 }
 
+/// `approval`, bounding downloads of no stated size by what the `cache_budget` setting leaves
+/// the cache, when one is set and the batch has `unknown` sizes. reading what the cache's files
+/// hold takes a scan, so a batch whose sizes are all known skips it.
+async fn budgeted(context: &Context, cache: &Cache, approval: Approval, unknown: bool) -> Approval {
+    let Some(budget) = context.settings.cache_budget.value.filter(|_| unknown) else {
+        return approval;
+    };
+    let (scanned, threads, stop) = (cache.clone(), context.threads, context.stop.clone());
+    let held = tokio::task::spawn_blocking(move || {
+        let scan = scanned.scan_objects(threads, &stop).ok()?;
+        let sizes = scan.objects.iter().map(|object| object.size);
+        Some(sizes.fold(0, u64::saturating_add))
+    })
+    .await
+    .ok()
+    .flatten();
+    // a cache whose files cannot be read is taken to fit, as sync's budget check takes it
+    match held {
+        Some(held) => approval.with_budget(budget, held),
+        None => approval,
+    }
+}
+
 /// waits for the downloads still running to wind down from a stop, leaving in `held` what each
 /// one that stopped unfinished keeps for the next run.
 async fn wind_down(tasks: &mut JoinSet<(usize, Result<Fetched, Error>)>, held: &[Held]) {
@@ -1207,7 +1373,7 @@ impl Held {
 }
 
 /// tells a person who stopped, or whose network failed, what the unfinished downloads in `held`
-/// keep, an earlier run's bytes included, and whether the next run can go on from them.
+/// keep, an earlier run's bytes included, and that bytes no later run can go on from are deleted.
 fn kept(error: Error, held: &[Held]) -> Error {
     if !matches!(error.kind, Kind::Interrupted | Kind::NetworkUnreachable) {
         return error;
@@ -1237,11 +1403,11 @@ fn kept(error: Error, held: &[Held]) -> Error {
     match (lost, going_on) {
         (0, _) => error,
         (_, 0) => error.detail(format!(
-            "the server cannot continue from the {} downloaded so far, so the next run starts over",
+            "the {} downloaded so far is deleted, since the server cannot continue from it",
             units::size(lost)
         )),
         _ => error.detail(format!(
-            "the other {} starts over in the next run, since its server cannot continue from it",
+            "the other {} is deleted, since its server cannot continue from it",
             units::size(lost)
         )),
     }
@@ -1474,6 +1640,7 @@ mod tests {
             },
             stop: Arc::default(),
             waiting: AtomicUsize::new(0),
+            alone: false,
         }
     }
 
@@ -1783,6 +1950,72 @@ mod tests {
             .unwrap();
     }
 
+    /// a body of no stated size stops at the room it may take, with --yes too and where no one
+    /// can answer, naming what bounds it: the disk's free room, or `cache_budget` when that leaves
+    /// less. a stated size was weighed against the disk before the download began.
+    #[test]
+    fn a_download_of_no_stated_size_stops_at_the_room_it_may_take() {
+        let output = Output::new(
+            Style {
+                color: false,
+                unicode: false,
+                interactive: false,
+                watched: false,
+                links: false,
+                accessible: false,
+            },
+            Level::Quiet,
+            false,
+            false,
+        );
+        let job = Job {
+            fetch: Fetch::new(Url::parse("https://example.org/big.bin").unwrap()),
+            label: "big.bin".to_owned(),
+            dataset: None,
+            again: None,
+        };
+        let overall = overall();
+        let held = Held::default();
+        let cache = std::path::Path::new("/cache");
+        let started = |total| Event::Started {
+            total,
+            resumed: 0,
+            resumable: Resumable::No,
+        };
+        for (budget, yes, room, message, help) in [
+            (
+                None,
+                true,
+                1000,
+                "downloading big.bin took the 1000 B the disk holding the cache at /cache had free, and its server never said its size",
+                "free space on that disk, or set FETCHLOOM_CACHE to a folder on a bigger one, then run the same command again",
+            ),
+            (
+                Some((9000, 8500)),
+                false,
+                500,
+                "downloading big.bin took the 500 B the 8.8 KiB cache_budget leaves the cache, and its server never said its size",
+                "free room with `fetchloom cache gc`, or raise cache_budget with `fetchloom settings set cache_budget <size>`, then run the same command again",
+            ),
+        ] {
+            let mut approval = Approval::new(crate::settings::ASK_ABOVE).with_room(cache);
+            approval.free = |_| Some(1000);
+            if let Some((budget, held)) = budget {
+                approval = approval.with_budget(budget, held);
+            }
+            let watch = Watch::new(&job, &output, &overall, &approval, yes, &held);
+            watch.on(&started(None)).unwrap();
+            watch.on(&Event::Bytes(room)).unwrap();
+            let stopped = watch.on(&Event::Bytes(1)).unwrap_err();
+            assert_eq!(stopped.kind, Kind::LocalIo);
+            assert_eq!(stopped.message, message);
+            assert_eq!(stopped.help.as_deref(), Some(help));
+            let sized = Watch::new(&job, &output, &overall, &approval, yes, &held);
+            sized.on(&started(Some(10))).unwrap();
+            sized.on(&Event::Bytes(2000)).unwrap();
+        }
+    }
+
     #[test]
     fn an_unknown_drive_size_asks_when_the_server_states_a_large_remainder() {
         let output = Output::new(
@@ -2045,6 +2278,55 @@ mod tests {
         assert_eq!(room_needed(Some(u64::MAX), 0, true), u64::MAX);
     }
 
+    /// a file that takes the name its server gives, as a drive link's does, shows that name on
+    /// its progress line once the server answers, in its dataset's folder; another keeps the
+    /// name it was asked by.
+    #[test]
+    fn a_download_named_by_its_server_shows_that_name() {
+        let context = Context::new(Output::new(
+            Style {
+                color: false,
+                unicode: false,
+                interactive: true,
+                watched: false,
+                links: false,
+                accessible: false,
+            },
+            Level::Normal,
+            false,
+            false,
+        ));
+        for (named, shown) in [
+            (true, "gdrive-spam/spam.txt"),
+            (false, "gdrive-spam/download"),
+        ] {
+            let job = Job {
+                fetch: Fetch {
+                    named,
+                    ..Fetch::new(Url::parse("https://drive.google.com/uc?id=0B9P1L").unwrap())
+                },
+                label: "gdrive-spam/download".to_owned(),
+                dataset: Some("gdrive-spam".to_owned()),
+                again: None,
+            };
+            let overall = Overall::new(&context, std::slice::from_ref(&job));
+            let approval = Approval::new(crate::settings::ASK_ABOVE);
+            let held = Held::default();
+            let watch = Watch::new(&job, &context.output, &overall, &approval, false, &held);
+            watch.bar();
+            watch.on(&Event::Named("spam.txt".to_owned())).unwrap();
+            watch
+                .on(&Event::Started {
+                    total: Some(5),
+                    resumed: 0,
+                    resumable: Resumable::Maybe,
+                })
+                .unwrap();
+            assert_eq!(watch.bar().told().as_deref(), Some(shown), "named: {named}");
+            assert_eq!(overall.told_as(&watch.label()), shown, "named: {named}");
+        }
+    }
+
     /// a lone download's bar shows the kept bytes before the server answers, not an empty bar.
     #[test]
     fn a_kept_part_is_told_before_the_download_starts() {
@@ -2282,15 +2564,13 @@ mod tests {
         );
         assert_eq!(
             said(&[(3 * mib, Resumable::No)]),
-            [
-                "the server cannot continue from the 3.0 MiB downloaded so far, so the next run starts over"
-            ]
+            ["the 3.0 MiB downloaded so far is deleted, since the server cannot continue from it"]
         );
         assert_eq!(
             said(&[(3 * mib, Resumable::Yes), (mib, Resumable::No)]),
             [
                 "the 3.0 MiB downloaded so far is kept, and the next run continues from there",
-                "the other 1.0 MiB starts over in the next run, since its server cannot continue from it"
+                "the other 1.0 MiB is deleted, since its server cannot continue from it"
             ]
         );
         assert_eq!(said(&[(0, Resumable::Yes)]), Vec::<String>::new());

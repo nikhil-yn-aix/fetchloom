@@ -7,7 +7,6 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use hyper_util::client::proxy::matcher::Matcher;
@@ -37,20 +36,18 @@ struct Hosts {
     resolved: HashSet<String>,
 }
 
-/// the `allowed_origins` setting as refusals and hints quote it: the origins it lists and where
-/// a person changes it.
+/// the `allowed_origins` setting as refusals and hints quote it: the origins it lists and how a
+/// person changes it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Allowed {
     pub(crate) origins: Vec<url::Origin>,
     /// set by `FETCHLOOM_ALLOWED_ORIGINS`, which wins over the settings file while it is set.
     pub(crate) by_variable: bool,
-    /// the settings file, which keeps the setting for every run.
-    pub(crate) file: Option<PathBuf>,
 }
 
 impl Allowed {
     /// how to let a later run reach `origin` too: the setting's whole value with `origin` added,
-    /// for the settings file and one run's variable, or for the variable alone while it sets it.
+    /// saved with `settings set` or as one run's variable, or the variable alone while it sets it.
     pub(crate) fn remedy(&self, origin: &url::Origin) -> String {
         let mut listed: Vec<String> = self
             .origins
@@ -65,17 +62,9 @@ impl Allowed {
         if self.by_variable {
             return format!("set {variable}");
         }
-        let quoted: Vec<String> = listed
-            .iter()
-            .map(|origin| format!("\"{origin}\""))
-            .collect();
-        let file = self
-            .file
-            .as_deref()
-            .map_or_else(|| "the settings file".to_owned(), crate::units::path);
         format!(
-            "put `allowed_origins = [{}]` in {file}, or set {variable} for one run",
-            quoted.join(", ")
+            "save it with `fetchloom settings set allowed_origins {}`, or set {variable} for one run",
+            listed.join(" ")
         )
     }
 }
@@ -130,6 +119,11 @@ impl Typed {
     /// the refusal of `host`'s private address, `reason`, which `allowed_origins` can lift.
     fn refused(&self, reason: String, host: &str) -> Refused {
         self.hosts().refused(reason, &key(host))
+    }
+
+    /// whether a person gave `host`, by a trusted origin on it.
+    fn trusts_host(&self, host: &str) -> bool {
+        self.hosts().trusts_on(&key(host))
     }
 
     /// whether the origin of `url` is trusted.
@@ -348,8 +342,8 @@ pub(crate) struct Proxies {
     matcher: Matcher,
     /// each variable that names a proxy, with the proxy it names, as the matcher reads them.
     named: Vec<(&'static str, http::Uri)>,
-    /// for each host looked up, why it was refused, if it was.
-    looked_up: Mutex<HashMap<String, Option<String>>>,
+    /// what looking up each host found.
+    looked_up: Mutex<HashMap<String, Looked>>,
     /// what this run decided about each proxy it checked, by host and port.
     checked: Mutex<HashMap<(String, u16), reach::Verdict>>,
     #[cfg(test)]
@@ -489,7 +483,8 @@ impl Proxies {
 
     /// checks `url` before a proxy carries it: the proxy resolves names itself, so an untrusted
     /// host is looked up here first and refused when any address is private. a name this machine
-    /// cannot resolve is left to the proxy, since some networks resolve names only through it.
+    /// cannot look up is refused too, unless a person gave the host, by a link or
+    /// `allowed_origins`, since only the proxy knows where it leads.
     pub(crate) async fn check(&self, url: &Url, typed: &Typed) -> Result<(), Refused> {
         let Some(proxy) = url
             .as_str()
@@ -510,15 +505,25 @@ impl Proxies {
             return Ok(());
         }
         let known = self.lock().get(&name).cloned();
-        let refused = if let Some(refused) = known {
-            refused
+        let looked = if let Some(looked) = known {
+            looked
         } else {
             let port = url.port_or_known_default().unwrap_or(443);
-            let refused = self.lookup(&name, port).await;
-            self.lock().insert(name.clone(), refused.clone());
-            refused
+            let looked = self.lookup(&name, port).await;
+            self.lock().insert(name.clone(), looked.clone());
+            looked
         };
-        refused.map_or(Ok(()), |reason| Err(typed.refused(reason, &name)))
+        match looked {
+            Looked::Public => Ok(()),
+            Looked::Unknown if typed.trusts_host(&name) => Ok(()),
+            Looked::Unknown => Err(typed.refused(
+                format!(
+                    "this machine cannot look up {name}, so only the proxy knows where it leads, which may be a server on its own network"
+                ),
+                &name,
+            )),
+            Looked::Private(reason) => Err(typed.refused(reason, &name)),
+        }
     }
 
     #[cfg(test)]
@@ -555,29 +560,53 @@ impl Proxies {
         }
     }
 
-    async fn lookup(&self, name: &str, port: u16) -> Option<String> {
+    async fn lookup(&self, name: &str, port: u16) -> Looked {
         #[cfg(test)]
         if let Some(lookup) = &self.test_lookup {
-            return lookup(name.to_owned(), port).await;
+            return lookup(name.to_owned(), port)
+                .await
+                .map_or(Looked::Public, Looked::Private);
         }
-        private_address(name, port).await
+        look_up(name, port).await
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Option<String>>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Looked>> {
         self.looked_up
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
-/// why `name` may not go through a proxy, when this machine resolves it to a private address.
-async fn private_address(name: &str, port: u16) -> Option<String> {
-    let mut found = tokio::net::lookup_host((name, port)).await.ok()?;
-    let address = found.find(|address| is_private(address.ip()))?;
-    Some(format!(
-        "{name} resolves to the private address {}, and a proxy would reach it",
-        address.ip()
-    ))
+/// what this machine's lookup of a name a proxy would carry found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Looked {
+    /// public addresses alone.
+    Public,
+    /// a private address, which the proxy would reach, for this reason.
+    Private(String),
+    /// no address: a split dns, or a name such as metadata.google.internal, leads where only the
+    /// proxy knows.
+    Unknown,
+}
+
+/// what this machine's lookup of `name` at `port` finds.
+async fn look_up(name: &str, port: u16) -> Looked {
+    let found = tokio::net::lookup_host((name, port)).await;
+    looked(name, found.map(Iterator::collect))
+}
+
+/// what looking up `name` `found`.
+fn looked(name: &str, found: std::io::Result<Vec<SocketAddr>>) -> Looked {
+    let Some(found) = found.ok().filter(|found| !found.is_empty()) else {
+        return Looked::Unknown;
+    };
+    match found.iter().find(|address| is_private(address.ip())) {
+        Some(address) => Looked::Private(format!(
+            "{name} resolves to the private address {}, and a proxy would reach it",
+            address.ip()
+        )),
+        None => Looked::Public,
+    }
 }
 
 /// resolves names for one HTTP client, keeping the private addresses only that its `reach`
@@ -882,31 +911,29 @@ mod tests {
         assert_eq!(on("other.local"), Vec::<String>::new());
     }
 
-    /// the refusal quotes the settings file's line with what it lists already and one run's
-    /// variable, or the variable alone while it sets the list, since it then wins over the file.
+    /// the refusal gives the `settings set` command with what the setting lists already and one
+    /// run's variable, or the variable alone while it sets the list, since it then wins.
     #[test]
     fn a_refusal_quotes_the_whole_setting_that_lifts_it() {
         let origin = Url::parse("http://10.0.0.5:9001/a.zip").unwrap().origin();
         let lab = Url::parse("http://lab.local:8080").unwrap().origin();
-        let file = Some(PathBuf::from("/home/ada/.config/fetchloom/settings.toml"));
-        let remedy = |origins: Vec<url::Origin>, by_variable, file| {
+        let remedy = |origins: Vec<url::Origin>, by_variable| {
             Allowed {
                 origins,
                 by_variable,
-                file,
             }
             .remedy(&origin)
         };
         assert_eq!(
-            remedy(Vec::new(), false, file.clone()),
-            "put `allowed_origins = [\"http://10.0.0.5:9001\"]` in /home/ada/.config/fetchloom/settings.toml, or set `FETCHLOOM_ALLOWED_ORIGINS=http://10.0.0.5:9001` for one run"
+            remedy(Vec::new(), false),
+            "save it with `fetchloom settings set allowed_origins http://10.0.0.5:9001`, or set `FETCHLOOM_ALLOWED_ORIGINS=http://10.0.0.5:9001` for one run"
         );
         assert_eq!(
-            remedy(vec![lab.clone()], false, None),
-            "put `allowed_origins = [\"http://lab.local:8080\", \"http://10.0.0.5:9001\"]` in the settings file, or set `FETCHLOOM_ALLOWED_ORIGINS=http://lab.local:8080,http://10.0.0.5:9001` for one run"
+            remedy(vec![lab.clone()], false),
+            "save it with `fetchloom settings set allowed_origins http://lab.local:8080 http://10.0.0.5:9001`, or set `FETCHLOOM_ALLOWED_ORIGINS=http://lab.local:8080,http://10.0.0.5:9001` for one run"
         );
         assert_eq!(
-            remedy(vec![lab], true, file),
+            remedy(vec![lab], true),
             "set `FETCHLOOM_ALLOWED_ORIGINS=http://lab.local:8080,http://10.0.0.5:9001`"
         );
     }

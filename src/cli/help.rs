@@ -72,9 +72,11 @@ const ENVIRONMENT: &str = "fetchloom environment
                        4 by default
   FETCHLOOM_RATE       a cap on download speed in bytes a second, as 2.5M
   FETCHLOOM_RETRIES    how many more times a failed request is tried, 0 to 20;
-                       4 by default. raise it if the network drops for minutes
-  FETCHLOOM_TIMEOUT    seconds a site may send nothing before a try fails,
-                       1 to 3600; 30 by default
+                       4 by default. raise it if the network drops for minutes.
+                       with no network a run first waits for it, up to 5 min
+                       at a terminal and 30 s elsewhere; 0 fails at once
+  FETCHLOOM_TIMEOUT    seconds a site may send nothing, or less than 1K, before
+                       a try fails, 1 to 3600; 30 by default
   FETCHLOOM_ASK_ABOVE  a download bigger than this needs a yes, as 20G;
                        10G by default
   FETCHLOOM_MEMORY     memory for download buffers, as 512M; on linux a quarter
@@ -203,7 +205,8 @@ const EXIT_CODES: &str = "fetchloom exit codes
        data.not_ready: sync --strict or status --check found data not ready,
        or status --sources --check found a pinned file served nowhere
     2  usage: a mistake on the command line
-   10  reference.*, source.invalid: the link or id is wrong, or names nothing
+   10  reference.*, source.invalid: the link or id is wrong, or names nothing.
+       network.refused: the link leads where fetchloom will not go
    20  network.*, offline.missing: retry later, or go online
    30  integrity.mismatch: the bytes are not the ones data.lock pins
    40  auth.required: sign in, or accept the source's terms

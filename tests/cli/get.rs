@@ -953,8 +953,10 @@ fn a_stop_promises_only_what_the_server_allows() -> Result {
     assert_eq!(output.status.code(), Some(130), "{stderr}");
     let kept = stderr.lines().last().unwrap_or_default();
     assert!(
-        kept.starts_with("            the server cannot continue from the ")
-            && kept.ends_with(" downloaded so far, so the next run starts over"),
+        kept.starts_with("            the ")
+            && kept.ends_with(
+                " downloaded so far is deleted, since the server cannot continue from it"
+            ),
         "{stderr}"
     );
     let rerun = sandbox.run(&["get", &server.url])?;
@@ -964,9 +966,10 @@ fn a_stop_promises_only_what_the_server_allows() -> Result {
         .lines()
         .filter(|line| line.contains("Restarting"))
         .collect();
+    // the stop deleted what it could not go on from, so only this run's own broken try restarts
     assert!(
         matches!(restarts.as_slice(), [line] if line.starts_with(" Restarting big.bin · the ")
-            && line.ends_with(" an earlier run kept cannot be continued")),
+            && line.ends_with(" downloaded so far cannot be continued, since the server cannot continue from them")),
         "{stderr}"
     );
     assert_eq!(server.requests().len(), 3, "{stderr}");
@@ -1326,7 +1329,7 @@ fn a_redirect_into_this_machine_is_refused() -> Result {
     );
     let server = Server::start(PATH, vec![inward])?;
     let output = sandbox.run(&["--json", "get", &server.url])?;
-    assert_eq!(output.status.code(), Some(20));
+    assert_eq!(output.status.code(), Some(10));
     assert_eq!(json(&output)?["errors"][0]["kind"], "network.refused");
     Ok(())
 }
@@ -2363,43 +2366,40 @@ fn a_download_of_unknown_size_stops_once_it_passes_the_free_space() -> Result {
         PATH,
         vec![reply("200 OK", &[], &body), reply("200 OK", &[], &body)],
     )?;
-    let output = sandbox
-        .command(&["--json", "get", &server.url])
-        .env("FETCHLOOM_TEST_FREE", "1000")
-        .output()?;
-    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr)?);
-    let document = json(&output)?;
-    let error = &document["errors"][0];
-    assert_eq!(error["kind"], "unconfirmed", "{error}");
-    let message = error["message"].as_str().unwrap_or_default();
-    assert!(
-        message.starts_with("downloading iris.csv needs at least ")
-            && message.ends_with(&format!(
-                " on the disk holding the cache at {}, which has 1000 B free",
+    // with --yes too: nothing else would end a body that never ends
+    for args in [
+        ["--json", "get", server.url.as_str()].as_slice(),
+        ["--json", "get", "--yes", server.url.as_str()].as_slice(),
+    ] {
+        let output = sandbox
+            .command(args)
+            .env("FETCHLOOM_TEST_FREE", "1000")
+            .output()?;
+        assert_eq!(output.status.code(), Some(50), "{}", text(&output.stderr)?);
+        let document = json(&output)?;
+        let error = &document["errors"][0];
+        assert_eq!(error["kind"], "local.io", "{error}");
+        assert_eq!(
+            error["message"],
+            format!(
+                "downloading iris.csv took the 1000 B the disk holding the cache at {} had free, and its server never said its size",
                 sandbox.cache().display()
-            )),
-        "{message}"
-    );
-    assert!(!sandbox.work().join("iris").exists());
-    let kept: u64 = partial_files(&sandbox.cache())
-        .iter()
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "part")
-        })
-        .filter_map(|path| fs::metadata(path).ok())
-        .map(|metadata| metadata.len())
-        .sum();
-    assert!(kept <= 1000, "{kept} bytes went to a disk with 1000 B free");
-    let output = sandbox
-        .command(&["get", "--yes", &server.url])
-        .env("FETCHLOOM_TEST_FREE", "1000")
-        .output()?;
-    assert!(output.status.success(), "{}", text(&output.stderr)?);
-    assert_eq!(
-        fs::read(sandbox.work().join("iris").join("iris.csv"))?,
-        body
-    );
+            ),
+            "{args:?}"
+        );
+        assert!(!sandbox.work().join("iris").exists());
+        // no later run could go on from bytes of no length or version, so none are kept
+        let kept: u64 = partial_files(&sandbox.cache())
+            .iter()
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "part")
+            })
+            .filter_map(|path| fs::metadata(path).ok())
+            .map(|metadata| metadata.len())
+            .sum();
+        assert_eq!(kept, 0, "{args:?}");
+    }
     Ok(())
 }
 
