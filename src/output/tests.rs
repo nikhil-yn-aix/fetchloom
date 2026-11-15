@@ -405,7 +405,7 @@ fn a_fix_is_the_first_runnable_command_in_the_help() {
     );
     assert_eq!(
         fix_in(
-            "to keep the pinned bytes, someone who has them runs `fetchloom push --to <folder>`, then you run `fetchloom sync --mirror <folder>`. if the new bytes are intended, run `fetchloom lock --upgrade iris`",
+            "to keep the pinned bytes, someone who has them runs `fetchloom push --to <folder>`, then you run this command again with `--mirror <folder>`. if the new bytes are intended, run `fetchloom lock --upgrade iris`",
             false
         ),
         None,
@@ -527,7 +527,7 @@ fn a_fix_is_only_a_command_the_table_allows() {
         ("diff", true, &[]),
         ("list", true, &[]),
         ("export", true, &["--format", "--output"]),
-        ("push", true, &["--to", "--inputs", "--dry-run"]),
+        ("push", true, &["--to", "--inputs", "--verify", "--dry-run"]),
         ("path", true, &["--locked"]),
         ("cache", true, &[]),
         ("cache gc", false, &["--dry-run"]),

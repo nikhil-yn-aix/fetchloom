@@ -198,9 +198,11 @@ pub(crate) fn check_all(
     read: &(dyn Fn(u64) + Sync),
     stop: &Stop,
 ) -> io::Result<Vec<Held>> {
+    let placer = Placer::in_named_folder(root);
     let held = crate::place::run_all(wanted, threads.at_most(COPIES), |want| {
         let mut settled = 0;
         let held = check(
+            &placer,
             &place(root, "objects", &want.digest),
             want,
             stop,
@@ -216,9 +218,49 @@ pub(crate) fn check_all(
     Ok(held)
 }
 
+/// [`check_all`] for `items`, objects or trees, each at its place below `root`, unheard.
+pub(crate) fn check_items(
+    root: &Path,
+    items: &[Item],
+    threads: Threads,
+    stop: &Stop,
+) -> io::Result<Vec<Held>> {
+    let placer = Placer::in_named_folder(root);
+    let held = crate::place::run_all(items, threads.at_most(COPIES), |item| {
+        let want = Wanted {
+            digest: item.digest,
+            size: item.size,
+            label: String::new(),
+        };
+        check(
+            &placer,
+            &place(root, item.folder, &item.digest),
+            &want,
+            stop,
+            &mut |_| {},
+        )
+    });
+    stop.check_io()?;
+    Ok(held)
+}
+
 /// what the copy at `path` is of `want`, read as [`check_all`] reads it, telling `read` each
-/// block's size.
-fn check(path: &Path, want: &Wanted, stop: &Stop, read: &mut dyn FnMut(u64)) -> Held {
+/// block's size. its folders are checked through `placer`, on the mirror's top, first.
+fn check(
+    placer: &Placer,
+    path: &Path,
+    want: &Wanted,
+    stop: &Stop,
+    read: &mut dyn FnMut(u64),
+) -> Held {
+    match below_real_folders(placer, path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Held::Absent,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return Held::Unreadable(err);
+        }
+        Err(_) => return Held::Damaged,
+    }
     match fs::symlink_metadata(path) {
         Ok(found) if is_plain(&found) && found.len() == want.size => {}
         Ok(_) => return Held::Damaged,
@@ -256,8 +298,24 @@ fn check(path: &Path, want: &Wanted, stop: &Stop, read: &mut dyn FnMut(u64)) -> 
 
 /// whether the copy of `digest` at `root` still looks as `seen` says, by one look and no read.
 pub(crate) fn still(root: &Path, digest: &Sha256, seen: &Seen) -> bool {
-    fs::symlink_metadata(place(root, "objects", digest))
-        .is_ok_and(|found| is_plain(&found) && Seen::of(&found) == *seen)
+    let name = place(root, "objects", digest);
+    below_real_folders(&Placer::in_named_folder(root), &name).is_ok()
+        && fs::symlink_metadata(&name)
+            .is_ok_and(|found| is_plain(&found) && Seen::of(&found) == *seen)
+}
+
+/// whether the copy of `digest` on the folder mirror at `root` is the cache's own file, as through
+/// a link someone put among the mirror's folders: no second copy, though it hashes right.
+pub(crate) fn is_cache_copy(root: &Path, digest: &Sha256, cache: &Cache) -> bool {
+    same_file::is_same_file(place(root, "objects", digest), cache.object_path(digest))
+        .unwrap_or(false)
+}
+
+/// checks the folders `path` is in, from the mirror's top that `placer` holds, without following
+/// a link: a co-user who swaps one for a link could make another disk's file, such as the cache's
+/// own, pass for the mirror's copy.
+fn below_real_folders(placer: &Placer, path: &Path) -> io::Result<()> {
+    placer.check_parent(path)
 }
 
 /// the folder a push writes files in before they take their names.
@@ -268,8 +326,11 @@ const TMP: &str = "tmp";
 /// meanwhile; fewer files pay more for making the folders than they save.
 const SHARD_FROM: usize = 500;
 
-/// how long a killed push's unfinished file stays in `tmp/` before a later push removes it.
+/// how long an unfinished file no lock accounts for stays in `tmp/` before a later push removes
+/// it, as one an older fetchloom left.
 const STALE: Duration = Duration::from_hours(24);
+/// the end of the name of the lock a push holds in `tmp/` while it writes.
+const LOCK: &str = ".lock";
 
 /// a file a push writes: a pinned file under [`OBJECTS`](super::OBJECTS) or an archive's file list
 /// under [`TREES`](super::TREES), named by the SHA-256 its bytes must have.
@@ -505,6 +566,10 @@ pub(crate) struct Target {
     shard_from: usize,
     /// whether this push writes them there, as [`Target::prepare`] decided.
     sharded: bool,
+    /// the 16 hex digits this push's unfinished files are named with, and the lock it holds in
+    /// `tmp/` under them while it writes, which tells a later push whether it stopped.
+    id: String,
+    held: Option<(PathBuf, File)>,
 }
 
 impl Target {
@@ -518,6 +583,8 @@ impl Target {
             stop,
             shard_from: SHARD_FROM,
             sharded: false,
+            id: format!("{:016x}", fastrand::u64(..)),
+            held: None,
         };
         if state == State::Mirror {
             return Ok((target, false));
@@ -587,6 +654,20 @@ impl Target {
                 return Err(no_folder(&self.root, &name, err));
             }
         }
+        self.hold()
+    }
+
+    /// locks a file in `tmp/` named for this push, for as long as it writes, so a later push can
+    /// tell its unfinished files from those of a push that stopped.
+    fn hold(&mut self) -> io::Result<()> {
+        if self.held.is_some() {
+            return Ok(());
+        }
+        let lock = self.root.join(TMP).join(format!(".{}{LOCK}", self.id));
+        let file = self.placer.create_file(&lock, false)?;
+        // a push that sweeps may hold it a moment to see whether it is free
+        file.lock()?;
+        self.held = Some((lock, file));
         Ok(())
     }
 
@@ -749,34 +830,65 @@ impl Target {
         self.publish(&mut written.temp, &item, written.there)
     }
 
-    /// removes unfinished push files in `tmp/` and the folders below it a day older than `now`,
-    /// and nothing else there; a link in place of such a folder is never followed.
-    pub(crate) fn sweep(&self, now: SystemTime) {
+    /// removes the unfinished files pushes left in `tmp/` and the folders below it: at once those
+    /// of a push whose lock nobody holds now, which stopped, and any other a day older than `now`.
+    /// a link in place of such a folder is never followed. says how many went, and their bytes.
+    pub(crate) fn sweep(&self, now: SystemTime) -> (u64, u64) {
         let Ok(entries) = fs::read_dir(self.root.join(TMP)) else {
-            return;
+            return (0, 0);
         };
-        for entry in entries.flatten() {
+        let entries: Vec<fs::DirEntry> = entries.flatten().collect();
+        let stopped: Vec<(String, PathBuf)> = entries
+            .iter()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let id = name.to_str()?.strip_prefix('.')?.strip_suffix(LOCK)?;
+                let free = is_id(id) && id != self.id && unlocked(&entry.path());
+                free.then(|| (id.to_owned(), entry.path()))
+            })
+            .collect();
+        let ids: Vec<&str> = stopped.iter().map(|(id, _)| id.as_str()).collect();
+        let mut swept = (0, 0);
+        for entry in &entries {
             let shard = entry.file_name().to_str().is_some_and(is_shard)
                 && entry.file_type().is_ok_and(|kind| kind.is_dir());
             if !shard {
-                self.sweep_one(&entry, now);
+                self.sweep_one(entry, now, &ids, &mut swept);
             } else if let Ok(inner) = fs::read_dir(entry.path()) {
                 for entry in inner.flatten() {
-                    self.sweep_one(&entry, now);
+                    self.sweep_one(&entry, now, &ids, &mut swept);
                 }
             }
         }
+        for (_, lock) in stopped {
+            let _ = self.placer.delete_file(&lock);
+        }
+        swept
     }
 
-    /// removes `entry` when it is an unfinished push file a day older than `now`.
-    fn sweep_one(&self, entry: &fs::DirEntry, now: SystemTime) {
-        let unfinished = entry.file_name().to_str().is_some_and(is_unfinished);
-        let old = entry
-            .metadata()
-            .and_then(|found| found.modified())
+    /// removes `entry` when it is an unfinished file of a push among `stopped`, or a day older
+    /// than `now`, adding it to `swept`.
+    fn sweep_one(
+        &self,
+        entry: &fs::DirEntry,
+        now: SystemTime,
+        stopped: &[&str],
+        swept: &mut (u64, u64),
+    ) {
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| is_unfinished(name)) else {
+            return;
+        };
+        let Ok(found) = entry.metadata() else {
+            return;
+        };
+        let old = found
+            .modified()
             .is_ok_and(|modified| now.duration_since(modified).is_ok_and(|age| age > STALE));
-        if unfinished && old {
-            let _ = self.placer.delete_file(&entry.path());
+        let orphan = writer(name).is_some_and(|id| stopped.contains(&id));
+        if (old || orphan) && self.placer.delete_file(&entry.path()).is_ok() {
+            swept.0 += 1;
+            swept.1 += found.len();
         }
     }
 
@@ -801,7 +913,7 @@ impl Target {
         let folder = self.root.join(TMP);
         let folder = shard.map_or_else(|| folder.clone(), |shard| folder.join(shard));
         loop {
-            let path = folder.join(format!(".{:016x}.part", fastrand::u64(..)));
+            let path = folder.join(format!(".{}-{:016x}.part", self.id, fastrand::u64(..)));
             match self.placer.create_file(&path, true) {
                 Ok(file) => {
                     return Ok(Temporary {
@@ -839,6 +951,15 @@ impl Temporary<'_> {
     }
 }
 
+impl Drop for Target {
+    fn drop(&mut self) {
+        if let Some((lock, file)) = self.held.take() {
+            drop(file);
+            let _ = self.placer.delete_file(&lock);
+        }
+    }
+}
+
 impl Drop for Temporary<'_> {
     fn drop(&mut self) {
         if !self.named {
@@ -854,12 +975,30 @@ fn is_shard(name: &str) -> bool {
     matches!(name.as_bytes(), [b'0'..=b'9' | b'a'..=b'f'])
 }
 
+/// whether `name` is a push's unfinished file: `.<16 hex>.part`, or `.<id>-<16 hex>.part` with
+/// the id of the push that writes it.
 fn is_unfinished(name: &str) -> bool {
     name.strip_prefix('.')
         .and_then(|name| name.strip_suffix(".part"))
-        .is_some_and(|random| {
-            random.len() == 16 && random.bytes().all(|byte| byte.is_ascii_hexdigit())
+        .is_some_and(|rest| match rest.split_once('-') {
+            Some((id, random)) => is_id(id) && is_id(random),
+            None => is_id(rest),
         })
+}
+
+/// the id of the push that writes the unfinished file `name`, when its name carries one.
+fn writer(name: &str) -> Option<&str> {
+    let (id, _) = name.strip_prefix('.')?.split_once('-')?;
+    is_id(id).then_some(id)
+}
+
+fn is_id(text: &str) -> bool {
+    text.len() == 16 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// whether nobody holds the lock at `path`, so the push that took it stopped without removing it.
+fn unlocked(path: &Path) -> bool {
+    read_unfollowed(path).is_ok_and(|file| file.try_lock().is_ok())
 }
 
 /// whether `name` is a plain file of `size` bytes, which a mirror's reader takes for its bytes
@@ -870,7 +1009,8 @@ fn holds(name: &Path, size: u64) -> bool {
 
 /// whether the folder mirror at `root` holds a plain file of `size` bytes for `digest`, unread.
 pub(crate) fn has(root: &Path, digest: &Sha256, size: u64) -> bool {
-    holds(&place(root, super::OBJECTS, digest), size)
+    let name = place(root, super::OBJECTS, digest);
+    below_real_folders(&Placer::in_named_folder(root), &name).is_ok() && holds(&name, size)
 }
 
 /// the files `wrote` gives, each in a slot a worker takes it from to name it, or the first that
@@ -1149,6 +1289,11 @@ pub(crate) mod tests {
         let paths: Vec<PathBuf> = fs::read_dir(root.join(TMP))
             .unwrap()
             .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(is_unfinished)
+            })
             .collect();
         for path in paths {
             let mut bytes = fs::read(&path).unwrap();
@@ -1225,6 +1370,56 @@ pub(crate) mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, bytes).unwrap();
         }
+    }
+
+    /// a fan folder a co-user swapped for a link, here into a cache that holds the same bytes, never
+    /// makes that file pass for the mirror's copy: checked, looked at again or counted, it is not
+    /// there, while the same copy below real folders is.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_below_a_linked_folder_is_no_copy() {
+        let folder = tempfile::tempdir().unwrap();
+        let bytes: &[u8] = b"pets";
+        let digest = crate::digest::sha256(bytes);
+        let hex = digest.hex();
+        let cache = Cache::open(folder.path().join("cache")).unwrap();
+        let object = cache.object_path(&digest);
+        fs::create_dir_all(object.parent().unwrap()).unwrap();
+        fs::write(&object, bytes).unwrap();
+        let root = folder.path().join("mirror");
+        mirror(&root, &[]);
+        fs::create_dir_all(root.join("objects")).unwrap();
+        std::os::unix::fs::symlink(
+            object.parent().unwrap(),
+            root.join("objects").join(&hex[..2]),
+        )
+        .unwrap();
+        let held = check_all(
+            &root,
+            &[wanted(bytes)],
+            Threads::default(),
+            &|_| {},
+            &Stop::default(),
+        )
+        .unwrap();
+        assert!(matches!(held[..], [Held::Damaged]), "{held:?}");
+        assert!(!has(&root, &digest, 4));
+        let seen = Seen::of(&fs::metadata(&object).unwrap());
+        assert!(!still(&root, &digest, &seen));
+        assert!(is_cache_copy(&root, &digest, &cache));
+        let real = folder.path().join("real");
+        mirror(&real, &[bytes]);
+        let held = check_all(
+            &real,
+            &[wanted(bytes)],
+            Threads::default(),
+            &|_| {},
+            &Stop::default(),
+        )
+        .unwrap();
+        assert!(matches!(held[..], [Held::Verified(_)]), "{held:?}");
+        assert!(has(&real, &digest, 4));
+        assert!(!is_cache_copy(&real, &digest, &cache));
     }
 
     fn wanted(bytes: &[u8]) -> Wanted {
@@ -1376,6 +1571,8 @@ pub(crate) mod tests {
                 found.push(path);
             }
         }
+        // the lock a push holds while it writes is no unfinished file
+        found.retain(|path| !path.to_string_lossy().ends_with(LOCK));
         found
     }
 
@@ -1585,6 +1782,48 @@ pub(crate) mod tests {
             assert!(!place(&target.root, OBJECTS, &crate::digest::sha256(bytes)).exists());
         }
         assert_eq!(unfinished(&target.root), Vec::<PathBuf>::new());
+    }
+
+    /// the unfinished files of a push whose lock nobody holds go at once, with its lock, and are
+    /// counted; a running push's, and a fresh one no lock accounts for, stay.
+    #[test]
+    fn a_stopped_pushs_unfinished_files_go_at_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().join("mirror");
+        let (mut target, _) = Target::open(&root, std::sync::Arc::default()).unwrap();
+        target.prepare(&[]).unwrap();
+        let tmp = root.join(TMP);
+        let (stopped, running) = ("0123456789abcdef", "fedcba9876543210");
+        fs::write(tmp.join(format!(".{stopped}{LOCK}")), b"").unwrap();
+        fs::write(
+            tmp.join(format!(".{stopped}-00000000000000aa.part")),
+            b"0123456789",
+        )
+        .unwrap();
+        let held = File::create(tmp.join(format!(".{running}{LOCK}"))).unwrap();
+        held.try_lock().unwrap();
+        fs::write(
+            tmp.join(format!(".{running}-00000000000000bb.part")),
+            b"live",
+        )
+        .unwrap();
+        fs::write(tmp.join(".00000000000000cc.part"), b"older fetchloom").unwrap();
+        assert_eq!(target.sweep(SystemTime::now()), (1, 10));
+        let mut left: Vec<String> = fs::read_dir(&tmp)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with(&format!(".{}", target.id)))
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                ".00000000000000cc.part",
+                ".fedcba9876543210-00000000000000bb.part",
+                ".fedcba9876543210.lock",
+            ]
+        );
+        drop(held);
     }
 
     /// each file stays under its temporary name, which no reader asks for and a later push sweeps.

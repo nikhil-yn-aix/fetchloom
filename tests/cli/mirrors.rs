@@ -261,7 +261,7 @@ fn empty_variables_clear_the_mirrors_and_push_folder_the_file_names() -> Result 
     assert_eq!(output.status.code(), Some(2), "{}", text(&output.stderr)?);
     assert_eq!(
         json(&output)?["errors"][0]["message"],
-        "push needs a folder to copy the files into"
+        "push needs a folder or an S3 bucket to copy the files into"
     );
     assert!(!lab.join("pushed").exists());
     Ok(())
@@ -510,6 +510,22 @@ fn mirror_only_mode_needs_a_mirror() -> Result {
     assert_eq!(
         document["errors"][0]["message"],
         "FETCHLOOM_MIRRORS_ONLY asks for mirrors alone, but no mirror is set"
+    );
+    assert_eq!(
+        document["errors"][0]["help"],
+        "name one with `fetchloom settings set mirrors <folder>` or FETCHLOOM_MIRRORS, give --mirror, or unset FETCHLOOM_MIRRORS_ONLY"
+    );
+    let settings = sandbox.work().join("only.toml");
+    std::fs::write(&settings, "mirrors_only = true\n")?;
+    let filed = json(
+        &sandbox
+            .command(&["--json", "settings"])
+            .env("FETCHLOOM_SETTINGS", &settings)
+            .output()?,
+    )?;
+    assert_eq!(
+        filed["errors"][0]["help"],
+        "name one with `fetchloom settings set mirrors <folder>` or FETCHLOOM_MIRRORS, give --mirror, or turn it off with `fetchloom settings unset mirrors_only`"
     );
     let output = sandbox
         .command(&["settings", "--mirror", "elsewhere"])

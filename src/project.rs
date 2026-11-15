@@ -24,6 +24,22 @@ const FOLDER: &str = ".fetchloom";
 /// the most an owner record is read for. one is a line of JSON naming a command and a process.
 const OWNER_CAP: u64 = 64 << 10;
 
+/// the most of a .gitignore fetchloom reads to add the data folder's rule to it, many times what
+/// a person writes.
+const GITIGNORE_CAP: u64 = 1 << 20;
+
+/// what the .gitignore of the git repository a project is in needs for its data folder.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Ignore {
+    /// nothing: the project is in no git repository, or .gitignore has the rule already.
+    Done,
+    /// .gitignore's text with the rule added.
+    Add(String),
+    /// .gitignore is `why`, as a link a clone holds, which fetchloom never reads or edits: the
+    /// rule a person adds to it by hand.
+    ByHand { rule: String, why: String },
+}
+
 pub(crate) struct Project {
     pub(crate) root: PathBuf,
 }
@@ -49,6 +65,30 @@ struct Owner {
     pid: u32,
     started: String,
     command: String,
+}
+
+/// the commands that hold a project, the only ones an owner record names.
+const HOLDING: [&str; 8] = [
+    "add", "build", "drop", "exclude", "lock", "path", "remove", "sync",
+];
+
+/// the systems fetchloom is built for, which an owner record names besides this one.
+const SYSTEMS: [&str; 3] = ["linux", "macos", "windows"];
+
+impl Owner {
+    /// the owner record `bytes` hold, when its every word is one fetchloom writes: a clone can
+    /// carry a record, which must neither put its own text in a message nor pass for one.
+    fn read(bytes: &[u8]) -> Option<Owner> {
+        let owner = serde_json::from_slice::<Owner>(bytes).ok()?;
+        let os = owner.os == std::env::consts::OS || SYSTEMS.contains(&owner.os.as_str());
+        let command = HOLDING.contains(&owner.command.as_str());
+        let started = owner.started.len() <= 40
+            && owner
+                .started
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || b"-:.TZ".contains(&byte));
+        (os && command && started).then_some(owner)
+    }
 }
 
 impl Held {
@@ -98,6 +138,10 @@ impl Held {
     }
 
     fn claim(mut self, path: &Path, command: &str, now: SystemTime) -> io::Result<Hold> {
+        debug_assert!(
+            HOLDING.contains(&command),
+            "{command} holds the project, so HOLDING lists it"
+        );
         let owner = Owner {
             os: std::env::consts::OS.to_owned(),
             pid: std::process::id(),
@@ -122,7 +166,7 @@ impl Held {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(err) => return Err(err),
             };
-            let owner = serde_json::from_slice::<Owner>(&bytes).ok();
+            let owner = Owner::read(&bytes);
             // an empty reservation may belong to a paused writer on another OS
             let stale = self.lock.is_some()
                 && owner
@@ -193,7 +237,7 @@ fn remove_stale_owner(path: &Path, bytes: &[u8], modified: SystemTime) -> io::Re
 /// the command the owner record at `path` names, as a waiting command tells it.
 fn holder(path: &Path) -> Option<String> {
     let (bytes, _) = read_owner(path).ok()?;
-    let owner = serde_json::from_slice::<Owner>(&bytes).ok()?;
+    let owner = Owner::read(&bytes)?;
     Some(format!("`fetchloom {}` (pid {})", owner.command, owner.pid))
 }
 
@@ -253,21 +297,10 @@ impl Project {
     /// data.toml's text, not yet parsed.
     pub(crate) fn manifest_text(&self) -> Result<String, Error> {
         let path = self.manifest_path();
-        // a folder or a pipe there would fail the read, or never end it
-        if let Ok(found) = fs::metadata(&path)
-            && !found.is_file()
-        {
-            let what = if found.is_dir() {
-                "a folder"
-            } else {
-                "a special file"
-            };
-            return Err(Error::new(
-                Kind::LocalIo,
-                format!("{} is {what}, not a file", path.display()),
-            )
-            .help("move it aside, then put the project's data.toml file there, or run the command in another folder"));
-        }
+        refuse_unreadable(
+            &path,
+            "move it aside, then put the project's data.toml file there, or run the command in another folder",
+        )?;
         fs::read_to_string(&path).map_err(|err| {
             if err.kind() == io::ErrorKind::InvalidData {
                 Error::new(Kind::ProjectInvalid, "data.toml is not UTF-8 text")
@@ -309,7 +342,12 @@ impl Project {
         read: impl FnOnce(&str) -> Result<Lock, Error>,
     ) -> Result<Option<(Lock, String)>, Error> {
         let span = tracing::debug_span!("read_lock", bytes = tracing::field::Empty).entered();
-        match fs::read_to_string(self.root.join(lock::FILE)) {
+        let path = self.root.join(lock::FILE);
+        refuse_unreadable(
+            &path,
+            "move it aside, then restore data.lock from git, or run `fetchloom lock`, which resolves every dataset again",
+        )?;
+        match fs::read_to_string(&path) {
             Ok(text) => {
                 span.record("bytes", text.len());
                 let lock =
@@ -735,26 +773,21 @@ impl Project {
     }
 
     /// adds the data folder to the .gitignore of the git repository the project is in, unless it is
-    /// there. says whether it was added.
-    pub(crate) fn ignore_in_git(&self, data_dir: &str) -> Result<bool, Error> {
-        let Some(updated) = self.ignored_in_git(data_dir)? else {
-            return Ok(false);
-        };
-        self.write(".gitignore", updated.as_bytes())?;
-        Ok(true)
+    /// there, and says what it found: [`Ignore::Add`] once it wrote the rule.
+    pub(crate) fn ignore_in_git(&self, data_dir: &str) -> Result<Ignore, Error> {
+        let ignore = self.ignored_in_git(data_dir)?;
+        if let Ignore::Add(updated) = &ignore {
+            self.write(".gitignore", updated.as_bytes())?;
+        }
+        Ok(ignore)
     }
 
-    /// the .gitignore that [`Project::ignore_in_git`] would write, or none when it writes nothing.
-    pub(crate) fn ignored_in_git(&self, data_dir: &str) -> Result<Option<String>, Error> {
+    /// what [`Project::ignore_in_git`] would do to the .gitignore of the git repository the
+    /// project is in.
+    pub(crate) fn ignored_in_git(&self, data_dir: &str) -> Result<Ignore, Error> {
         if Project::repository(&self.root).is_none() {
-            return Ok(None);
+            return Ok(Ignore::Done);
         }
-        let path = self.root.join(".gitignore");
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
-            Err(err) => return Err(self.unreadable(".gitignore", &err)),
-        };
         // git reads [, *, ? and \ in a rule as a pattern, so a folder named data[1] needs them
         // escaped to be ignored itself
         let literal: String = data_dir
@@ -765,6 +798,24 @@ impl Project {
             })
             .collect();
         let entry = format!("/{literal}/");
+        let path = self.root.join(".gitignore");
+        let text = match read_gitignore(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+                return Ok(Ignore::ByHand {
+                    rule: entry,
+                    why: "a link or a special file".to_owned(),
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::FileTooLarge => {
+                return Ok(Ignore::ByHand {
+                    rule: entry,
+                    why: format!("larger than {}", crate::units::size(GITIGNORE_CAP)),
+                });
+            }
+            Err(err) => return Err(self.unreadable(".gitignore", &err)),
+        };
         let present = text.lines().map(str::trim).any(|line| {
             [
                 entry.as_str(),
@@ -775,7 +826,7 @@ impl Project {
             .contains(&line)
         });
         if present {
-            return Ok(None);
+            return Ok(Ignore::Done);
         }
         let mut updated = text;
         if !updated.is_empty() && !updated.ends_with('\n') {
@@ -783,7 +834,7 @@ impl Project {
         }
         updated.push_str(&entry);
         updated.push('\n');
-        Ok(Some(updated))
+        Ok(Ignore::Add(updated))
     }
 
     /// the .fetchloom folder, which tells git to ignore it the first time it is made. one this call
@@ -848,6 +899,40 @@ impl Project {
 /// a submodule or worktree has.
 fn is_repository(folder: &Path) -> bool {
     folder.join(".git").exists()
+}
+
+/// .gitignore's text, read without following a link and only up to [`GITIGNORE_CAP`]: a link a
+/// clone holds would have the file it names copied in, and a pipe or a device never ends.
+/// `InvalidInput` for a link or a special file, `FileTooLarge` past the cap.
+fn read_gitignore(path: &Path) -> io::Result<String> {
+    let file = crate::volume::read_unfollowed(path)?;
+    let mut bytes = Vec::new();
+    file.take(GITIGNORE_CAP + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > GITIGNORE_CAP {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+/// refuses the project file at `path` when it is a folder or a special file, as a link a clone
+/// holds to a device or a pipe, which a read would fail on or never finish. `help` says what to do.
+fn refuse_unreadable(path: &Path, help: &str) -> Result<(), Error> {
+    let Ok(found) = fs::metadata(path) else {
+        return Ok(());
+    };
+    if found.is_file() {
+        return Ok(());
+    }
+    let what = if found.is_dir() {
+        "a folder"
+    } else {
+        "a special file"
+    };
+    Err(Error::new(
+        Kind::LocalIo,
+        format!("{} is {what}, not a file", path.display()),
+    )
+    .help(help))
 }
 
 /// the error for project file `name` when its `text` holds git's conflict lines at a line start,
@@ -1256,6 +1341,42 @@ mod tests {
         assert!(!path.exists());
     }
 
+    /// an owner record is read only with the words fetchloom writes in it, since a clone can carry
+    /// one: any other system, command or time reads as a record of another fetchloom, which waits
+    /// and names the file to delete, never the record's own text.
+    #[test]
+    fn an_owner_with_words_fetchloom_never_writes_is_not_shown() {
+        let (_dir, project) = project(&[(".fetchloom/owner", "")]);
+        let path = project.own_folder().join("owner");
+        for (os, command, started) in [
+            ("plan9", "sync", "2026-10-30T12:00:00Z"),
+            ("windows", "rm -rf ~", "2026-10-30T12:00:00Z"),
+            ("windows", "sync", "\u{1b}]52;c;aGk=\u{7}"),
+        ] {
+            let record = serde_json::json!({
+                "os": os,
+                "pid": 42,
+                "started": started,
+                "command": command,
+            });
+            fs::write(&path, record.to_string()).unwrap();
+            let modified = fs::metadata(&path).unwrap().modified().unwrap();
+            let now = modified + Duration::from_secs(60);
+            let Hold::Owner(message) = project.hold_at("remove", now).unwrap() else {
+                panic!("a record fetchloom never writes needs a person")
+            };
+            assert_eq!(
+                message,
+                format!(
+                    "for another fetchloom working in this project; if that process is gone, delete {}",
+                    path.display()
+                ),
+                "{os} {command} {started:?}"
+            );
+            assert_eq!(holder(&path), None, "{os} {command}");
+        }
+    }
+
     #[test]
     fn same_os_owner_is_taken_over_under_the_os_lock() {
         let (_dir, project) = project(&[(".fetchloom/owner", "")]);
@@ -1577,8 +1698,15 @@ mod tests {
     fn a_data_folder_named_like_a_pattern_is_ignored_as_itself() {
         let (dir, project) = project(&[("data.toml", "")]);
         fs::create_dir(dir.path().join(".git")).unwrap();
-        assert!(project.ignore_in_git("datasets[1]").unwrap());
-        assert!(!project.ignore_in_git("datasets[1]").unwrap(), "only once");
+        assert!(matches!(
+            project.ignore_in_git("datasets[1]").unwrap(),
+            Ignore::Add(_)
+        ));
+        assert_eq!(
+            project.ignore_in_git("datasets[1]").unwrap(),
+            Ignore::Done,
+            "only once"
+        );
         assert_eq!(
             fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
             "/datasets\\[1\\]/\n"
@@ -1588,13 +1716,21 @@ mod tests {
     #[test]
     fn gitignore_gains_the_data_folder_once_inside_git() {
         let (dir, project) = project(&[("data.toml", ""), (".gitignore", "target")]);
-        assert!(
-            !project.ignore_in_git("data").unwrap(),
+        assert_eq!(
+            project.ignore_in_git("data").unwrap(),
+            Ignore::Done,
             "outside git nothing changes"
         );
         fs::create_dir(dir.path().join(".git")).unwrap();
-        assert!(project.ignore_in_git("data").unwrap());
-        assert!(!project.ignore_in_git("data").unwrap(), "only once");
+        assert!(matches!(
+            project.ignore_in_git("data").unwrap(),
+            Ignore::Add(_)
+        ));
+        assert_eq!(
+            project.ignore_in_git("data").unwrap(),
+            Ignore::Done,
+            "only once"
+        );
         assert_eq!(
             fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
             "target\n/data/\n"
@@ -1798,6 +1934,28 @@ mod tests {
         );
     }
 
+    /// data.lock gets the check data.toml gets: a folder or a special file there, as a link a
+    /// clone holds to a device or a pipe, is refused before a read that would fail or never end.
+    #[cfg(unix)]
+    #[test]
+    fn a_data_lock_that_is_no_file_is_refused_unread() {
+        let (_dir, project) = project(&[("data.toml", "")]);
+        let path = project.root.join("data.lock");
+        std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+        let error = project.lock().unwrap_err();
+        assert_eq!(error.kind, Kind::LocalIo);
+        assert_eq!(
+            error.message,
+            format!("{} is a special file, not a file", path.display())
+        );
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(
+            project.lock().unwrap_err().message,
+            format!("{} is a folder, not a file", path.display())
+        );
+    }
+
     #[test]
     fn missing_and_unreadable_metadata_are_not_treated_as_parse_errors() {
         let (_dir, project) = project(&[]);
@@ -1968,7 +2126,7 @@ mod tests {
             };
             let text = format!("# existing\n  {entry}  \n");
             fs::write(project.root.join(".gitignore"), &text).unwrap();
-            assert!(!project.ignore_in_git("inputs/raw").unwrap());
+            assert_eq!(project.ignore_in_git("inputs/raw").unwrap(), Ignore::Done);
             assert_eq!(
                 fs::read_to_string(project.root.join(".gitignore")).unwrap(),
                 text
@@ -1978,7 +2136,10 @@ mod tests {
         let project = Project {
             root: dir.path().join("child"),
         };
-        assert!(project.ignore_in_git("inputs/raw").unwrap());
+        assert!(matches!(
+            project.ignore_in_git("inputs/raw").unwrap(),
+            Ignore::Add(_)
+        ));
         assert_eq!(
             fs::read(project.root.join(".gitignore")).unwrap(),
             b"/inputs/raw/\n"
@@ -1989,6 +2150,20 @@ mod tests {
             Kind::LocalIo
         );
         assert_eq!(fs::read(project.root.join(".gitignore")).unwrap(), [0xff]);
+        // read whole only up to a size no person writes, and else left for a person to edit
+        let large = "#".repeat(usize::try_from(GITIGNORE_CAP).unwrap() + 1);
+        fs::write(project.root.join(".gitignore"), &large).unwrap();
+        assert_eq!(
+            project.ignore_in_git("inputs/raw").unwrap(),
+            Ignore::ByHand {
+                rule: "/inputs/raw/".to_owned(),
+                why: "larger than 1.0 MiB".to_owned()
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(project.root.join(".gitignore")).unwrap(),
+            large
+        );
     }
 
     #[cfg(unix)]

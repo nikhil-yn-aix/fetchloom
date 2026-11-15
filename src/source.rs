@@ -263,35 +263,44 @@ pub(crate) struct Listing {
 
 impl Listing {
     /// the title a generated name may come from. a hugging face repository is known by its id,
-    /// such as `multi_nli`, more than by its card's title, so its name comes from the id.
+    /// such as `multi_nli`, more than by its card's title, and a release by its repository, as
+    /// `ripgrep`, since its title is often its tag alone, so their names come from the reference.
     pub(crate) fn naming_title(&self) -> Option<&str> {
         match self.resolved {
-            Reference::HuggingFace(_) | Reference::ArxivMonth(_) | Reference::S2Dataset(_) => None,
+            Reference::HuggingFace(_)
+            | Reference::ArxivMonth(_)
+            | Reference::S2Dataset(_)
+            | Reference::GitHub(_)
+            | Reference::GitLab(_) => None,
             _ => self.title.as_deref(),
         }
     }
 
     /// whether a generated name may come from the one file the listing holds. a paper is known by
     /// its title, and its file only by an id, as `1706.03762v7.pdf`; an arXiv month and a
-    /// semantic scholar dataset by their reference, and their files by ids and times; a bucket's
-    /// folder by its path, since folders often hold objects of one name, as `part_0000.gz`.
+    /// semantic scholar dataset by their reference, and their files by ids and times; a dandiset
+    /// by its title, its files by subject, as `sub-RAT123.nwb`; a bucket's folder by its path,
+    /// since folders often hold objects of one name, as `part_0000.gz`.
     pub(crate) fn names_its_file(&self) -> bool {
         match &self.resolved {
             Reference::Arxiv(_)
             | Reference::ArxivMonth(_)
             | Reference::S2Paper(_)
-            | Reference::S2Dataset(_) => false,
+            | Reference::S2Dataset(_)
+            | Reference::Dandi(_) => false,
             Reference::Bucket(prefix) => !prefix.names_a_folder(),
             _ => true,
         }
     }
 
-    /// whether the file at `path` stays out of a dataset unless a select pattern keeps it: a
-    /// hugging face repository's `.gitattributes`, which tells git how to store the files and
-    /// holds no data.
+    /// whether the file at `path` stays out of a dataset unless a select pattern keeps it: the
+    /// `.gitattributes` of a hugging face or openneuro repository, which tells git, or git-annex,
+    /// how to store the files and holds no data.
     pub(crate) fn kept_only_if_selected(&self, path: &str) -> bool {
-        matches!(self.resolved, Reference::HuggingFace(_))
-            && path.rsplit('/').next() == Some(".gitattributes")
+        matches!(
+            self.resolved,
+            Reference::HuggingFace(_) | Reference::OpenNeuro(_)
+        ) && path.rsplit('/').next() == Some(".gitattributes")
     }
 
     /// the paths select and exclude can match, including entries without downloadable bytes.
@@ -452,7 +461,13 @@ impl Reference {
                 bucket::Store::Azure,
                 rest,
             )?)),
-            _ => Err(unknown(text)),
+            other => Err(match site_named(other) {
+                Some(prefix) => unknown(text).help(format!(
+                    "did you mean {}?",
+                    crate::shown::mask_query(&format!("{prefix}:{rest}"))
+                )),
+                None => unknown(text),
+            }),
         }
     }
 
@@ -1168,6 +1183,32 @@ pub(crate) fn refused(host: &str, reference: &str) -> Error {
         None => error.help("if the dataset is private or restricted, ask its owner for a public link"),
     }
 }
+/// sites people call by another name than their prefix, as `huggingface` for `hf`.
+const SITE_NAMES: [(&str, &str); 3] = [
+    ("huggingface", "hf"),
+    ("semanticscholar", "s2"),
+    ("googledrive", "drive"),
+];
+
+/// the prefix a person meant by `scheme` when it is a site's name, or one typo from one, as
+/// `hugging-face` and `hugingface` are; letters alone count, whatever their case.
+fn site_named(scheme: &str) -> Option<&'static str> {
+    let word: String = scheme
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let name = SITE_NAMES
+        .iter()
+        .map(|(name, _)| *name)
+        .find(|name| *name == word)
+        .or_else(|| crate::name::sole_closest(&word, SITE_NAMES.map(|(name, _)| name)))?;
+    SITE_NAMES
+        .iter()
+        .find(|(site, _)| *site == name)
+        .map(|(_, prefix)| *prefix)
+}
+
 fn unknown(text: &str) -> Error {
     let text = crate::shown::mask_query(text);
     Error::new(Kind::ReferenceInvalid, format!("fetchloom cannot read \"{text}\" as a dataset"))
@@ -1187,6 +1228,42 @@ fn malformed(text: &str, expected: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a site's own name, or one typo from it, before the colon gets the prefix fetchloom reads.
+    #[test]
+    fn a_sites_name_as_a_prefix_suggests_its_own() {
+        for (typed, meant) in [
+            (
+                "huggingface:datasets/scikit-learn/iris",
+                "hf:datasets/scikit-learn/iris",
+            ),
+            (
+                "hugingface:datasets/scikit-learn/iris",
+                "hf:datasets/scikit-learn/iris",
+            ),
+            (
+                "Hugging-Face:datasets/mnist/mnist",
+                "hf:datasets/mnist/mnist",
+            ),
+            ("hugginface:org/data?token=abc", "hf:org/data?token=***"),
+            ("semantic-scholar:CorpusID:1", "s2:CorpusID:1"),
+        ] {
+            let error = Reference::parse(typed).unwrap_err();
+            assert_eq!(error.kind, Kind::ReferenceInvalid, "{typed}");
+            assert_eq!(
+                error.help.as_deref(),
+                Some(format!("did you mean {meant}?").as_str()),
+                "{typed}"
+            );
+        }
+        let error = Reference::parse("lab:iris").unwrap_err();
+        assert!(
+            error
+                .help
+                .is_some_and(|help| help.starts_with("use a name to search for")),
+            "a word near no site keeps the general help"
+        );
+    }
 
     /// a listing holds at most the files its run's network allows, here a test's few.
     #[test]
@@ -1867,6 +1944,38 @@ mod tests {
         );
     }
 
+    /// a release is named after its repository, whose title is often its tag alone, and a
+    /// dandiset after its title, not its one file, which is named by subject.
+    #[test]
+    fn a_release_and_a_dandiset_get_readable_names() {
+        let listed = |text: &str, title: &str| {
+            let mut listing =
+                single(&Url::parse("https://example.org/sub-RAT123/sub-RAT123.nwb").unwrap());
+            listing.resolved = parse(text).reference;
+            listing.title = Some(title.to_owned());
+            listing
+        };
+        for release in [
+            "github:BurntSushi/ripgrep@14.1.0",
+            "gitlab:gitlab-org/gitlab-runner@v19.3.6",
+        ] {
+            assert_eq!(listed(release, "14.1.0").naming_title(), None, "{release}");
+        }
+        assert_eq!(
+            crate::name::reference_name("github:BurntSushi/ripgrep@14.1.0").as_deref(),
+            Some("ripgrep")
+        );
+        let dandiset = listed("dandi:000027", "Test dataset for testing dandi-cli.");
+        assert!(!dandiset.names_its_file());
+        assert_eq!(
+            dandiset
+                .naming_title()
+                .and_then(crate::name::title_name)
+                .as_deref(),
+            Some("test-dataset-for-testing")
+        );
+    }
+
     /// a bucket's folder is named by its path even when it holds one object, so folders whose
     /// objects share a name, as openalex's date folders' `part_0000.gz`, stay apart; a reference
     /// to one object is named after it.
@@ -1994,6 +2103,31 @@ mod tests {
                 Kind::SourceInvalid,
                 "{bad:?}"
             );
+        }
+    }
+
+    /// a repository's `.gitattributes` is git's or git-annex's, at hugging face and openneuro
+    /// alike; a file of that name elsewhere is data like any other.
+    #[test]
+    fn a_gitattributes_file_is_kept_only_if_selected() {
+        let url = Url::parse("https://example.org/x").unwrap();
+        for (reference, kept_out) in [
+            ("hf:datasets/scikit-learn/iris", true),
+            ("openneuro:ds001037", true),
+            ("zenodo:3608990", false),
+        ] {
+            let listing = Listing {
+                resolved: parse(reference).reference,
+                ..single(&url)
+            };
+            for path in [".gitattributes", "sub-01/.gitattributes"] {
+                assert_eq!(
+                    listing.kept_only_if_selected(path),
+                    kept_out,
+                    "{reference} {path}"
+                );
+            }
+            assert!(!listing.kept_only_if_selected("README.md"), "{reference}");
         }
     }
 

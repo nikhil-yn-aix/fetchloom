@@ -328,13 +328,15 @@ pub(in crate::cli) fn read(given: &[String], settings: &Settings) -> Result<Mirr
         flagged.push(location);
     }
     let only = settings.mirrors_only;
-    let mirrors = Mirrors::new(flagged, &settings.mirrors.value, only.value);
+    let flagged = at_endpoints(flagged)?;
+    let listed = at_endpoints(settings.mirrors.value.clone())?;
+    let mirrors = Mirrors::new(flagged, &listed, only.value);
     if mirrors.only && mirrors.list.is_empty() {
         let variable = crate::settings::variable("mirrors_only");
         let (named, undo) = if only.origin == Origin::File {
             (
                 "mirrors_only in the settings file".to_owned(),
-                "remove mirrors_only from the settings file".to_owned(),
+                "turn it off with `fetchloom settings unset mirrors_only`".to_owned(),
             )
         } else {
             (variable.to_owned(), format!("unset {variable}"))
@@ -344,10 +346,36 @@ pub(in crate::cli) fn read(given: &[String], settings: &Settings) -> Result<Mirr
             format!("{named} asks for mirrors alone, but no mirror is set"),
         )
         .help(format!(
-            "list mirrors in the settings file or FETCHLOOM_MIRRORS, give --mirror, or {undo}"
+            "name one with `fetchloom settings set mirrors <folder>` or FETCHLOOM_MIRRORS, give --mirror, or {undo}"
         )));
     }
     Ok(mirrors)
+}
+
+/// `locations`, with each S3 mirror written as `s3://bucket` at the service the AWS settings send
+/// S3 requests to, as the aws cli takes it, once they name one; `usage` for an endpoint setting
+/// that is no link.
+fn at_endpoints(locations: Vec<Location>) -> Result<Vec<Location>, Error> {
+    let mut endpoint: Option<Option<url::Origin>> = None;
+    let mut homed = Vec::with_capacity(locations.len());
+    for location in locations {
+        let Location::S3(top) = location else {
+            homed.push(location);
+            continue;
+        };
+        if top.bucket().endpoint().is_some() {
+            homed.push(Location::S3(top));
+            continue;
+        }
+        let found = match &endpoint {
+            Some(found) => found.clone(),
+            None => endpoint
+                .insert(crate::auth::aws::s3_endpoint(&crate::machine::env)?)
+                .clone(),
+        };
+        homed.push(Location::S3(top.at(found.as_ref())));
+    }
+    Ok(homed)
 }
 
 /// the error for what only a source gives, `what`, while `mirrors_only` lets fetchloom ask its
@@ -363,7 +391,7 @@ pub(in crate::cli) fn refused(context: &Context, what: &str) -> Error {
 /// [`refused`], with `remedy` as what to do short of asking sources too.
 fn refusal(context: &Context, what: &str, remedy: &str) -> Error {
     let off = if context.settings.mirrors_only.origin == Origin::File {
-        "set mirrors_only = false in the settings file"
+        "run `fetchloom settings unset mirrors_only`"
     } else {
         "unset FETCHLOOM_MIRRORS_ONLY"
     };
@@ -815,11 +843,20 @@ async fn blocking<T: Send + 'static>(
 
 /// warns about the damaged copies `location` holds: the first few by name, the rest counted.
 fn tell_damaged(context: &Context, location: &Location, labels: &[String]) {
+    let help = match location {
+        Location::Folder(root) => format!(
+            "whoever keeps the mirror replaces it with `fetchloom push --verify --to {}`",
+            crate::suggested::shell_word(&root.display().to_string())
+        ),
+        Location::Web(_) | Location::S3(_) => {
+            "ask whoever keeps the mirror to replace it".to_owned()
+        }
+    };
     for label in labels.iter().take(NAMED) {
         context.output.warn_with(
             Warning::MirrorDamaged,
             &format!("the mirror {location} holds a damaged copy of {label}, so it was not used"),
-            "ask whoever keeps the mirror to replace it",
+            &help,
         );
     }
     if labels.len() > NAMED {
@@ -921,6 +958,15 @@ mod tests {
                 "iris/iris.csv: not asked on /mnt/lab",
                 "iris2/iris.csv: new, so no mirror can be asked for it"
             ]
+        );
+        // mirrors_only set in the settings file is turned off with the command that edits it
+        context.settings.mirrors_only.origin = Origin::File;
+        let error = refused(&context, "1 file is on no mirror");
+        assert_eq!(
+            error.help.as_deref(),
+            Some(
+                "ask whoever keeps the mirrors to add what is missing, or run `fetchloom settings unset mirrors_only` to ask sources too"
+            )
         );
     }
 }

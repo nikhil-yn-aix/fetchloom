@@ -136,19 +136,93 @@ struct Asking {
     dataset: String,
     access: Access,
     from: Vec<String>,
+    /// data.lock calls it public, but this machine keeps a key for where its files come from.
+    keyed: bool,
+}
+
+/// where this machine keeps a key: hosts with a saved login or token, a `.netrc` line or a site
+/// sign-in, and the buckets its settings list for signing. a file from one of them may have needed
+/// the key, so a push asks about it whatever data.lock, which a clone brings, says.
+#[derive(Default)]
+struct Keys {
+    hosts: HashSet<String>,
+    s3: Vec<crate::net::s3::Bucket>,
+    gcs: bool,
+    azure: bool,
+    drive: bool,
+}
+
+impl Keys {
+    fn read(context: &Context) -> Keys {
+        let var = &crate::machine::env;
+        let host = |named: &str| {
+            let named = named.to_ascii_lowercase();
+            named
+                .rsplit_once(':')
+                .filter(|(_, port)| port.bytes().all(|byte| byte.is_ascii_digit()))
+                .map_or_else(|| named.clone(), |(host, _)| host.to_owned())
+        };
+        let mut hosts: HashSet<String> = crate::auth::credentials(var)
+            .iter()
+            .map(|key| host(&key.host))
+            .collect();
+        hosts.extend(
+            crate::auth::site::sites(var)
+                .iter()
+                .map(|(site, _)| host(site)),
+        );
+        let settings = &context.settings;
+        Keys {
+            hosts,
+            s3: settings.s3_buckets.value.clone(),
+            gcs: !settings.gcs_buckets.value.is_empty(),
+            azure: !settings.azure_containers.value.is_empty(),
+            drive: !settings.drive_folders.value.is_empty(),
+        }
+    }
+
+    /// whether the file at `link` may have come with one of these keys.
+    fn open(&self, link: &str) -> bool {
+        let Ok(url) = url::Url::parse(link) else {
+            return false;
+        };
+        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+        self.hosts.contains(&host)
+            || crate::net::s3::Bucket::holding(&url).is_some_and(|bucket| self.s3.contains(&bucket))
+            || (self.gcs && host.ends_with("storage.googleapis.com"))
+            || (self.azure && host.ends_with(".blob.core.windows.net"))
+            || (self.drive && (host.ends_with("google.com") || host == "www.googleapis.com"))
+    }
+
+    /// what `locked` asks before a push, and whether a key of this machine made it ask: data.lock's
+    /// access, or an account's for a dataset it calls public whose files may have needed a key.
+    fn access(&self, locked: &crate::project::lock::Locked) -> (Access, bool) {
+        let keyed =
+            locked.access == Access::Public && locked.files.iter().any(|file| self.open(&file.url));
+        if keyed {
+            (Access::Login, true)
+        } else {
+            (locked.access, false)
+        }
+    }
 }
 
 /// where a push writes: a folder, or a prefix in an S3 bucket.
 #[derive(Clone)]
 enum To {
-    Folder(PathBuf),
+    /// a folder, and whether a copy of the right size there is read back and hashed before the
+    /// push takes it as the pinned file, as `--verify` asks.
+    Folder {
+        root: PathBuf,
+        verify: bool,
+    },
     Bucket(Arc<Pusher>),
 }
 
 impl std::fmt::Display for To {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            To::Folder(root) => write!(f, "{}", root.display()),
+            To::Folder { root, .. } => write!(f, "{}", root.display()),
             To::Bucket(pusher) => write!(f, "{}", pusher.top()),
         }
     }
@@ -191,7 +265,7 @@ pub(super) fn run(context: &Context, args: &args::Push) -> Result<Report, Error>
         };
         return Ok(Report::empty(target, args.dry.dry_run));
     }
-    let target = opened(context, target)?;
+    let target = opened(context, target, args.verify)?;
     let lock = project.lock()?;
     if let Some(lock) = &lock {
         lock.refuse_stated(datasets.iter().map(String::as_str))?;
@@ -287,7 +361,10 @@ fn target(context: &Context, args: &args::Push) -> Result<Location, Error> {
     let Some(to) = &args.to else {
         let push_to = &context.settings.push_to;
         return push_to.value.clone().ok_or_else(|| {
-            let error = Error::new(Kind::Usage, "push needs a folder to copy the files into");
+            let error = Error::new(
+                Kind::Usage,
+                "push needs a folder or an S3 bucket to copy the files into",
+            );
             let mirrors: Vec<String> = context
                 .settings
                 .mirrors
@@ -308,10 +385,10 @@ fn target(context: &Context, args: &args::Push) -> Result<Location, Error> {
             };
             // only an empty variable clears push_to with nothing in its place
             if push_to.origin == crate::settings::Origin::Environment {
-                error.help("FETCHLOOM_PUSH_TO is set empty, which clears push_to: give --to <folder>, or unset FETCHLOOM_PUSH_TO")
+                error.help("FETCHLOOM_PUSH_TO is set empty, which clears push_to: give --to <folder> or --to s3://bucket/prefix, or unset FETCHLOOM_PUSH_TO")
             } else {
                 error.help(
-                    "give --to <folder>, or save the folder for every push with `fetchloom settings set push_to <folder>`",
+                    "give --to <folder> or --to s3://bucket/prefix, or save it for every push with `fetchloom settings set push_to <folder>`",
                 )
             }
         });
@@ -332,16 +409,24 @@ fn target(context: &Context, args: &args::Push) -> Result<Location, Error> {
     }
 }
 
-/// where `target` is written: a folder as the system reaches it, or a bucket with the keys the
-/// AWS settings give for it.
-fn opened(context: &Context, target: Location) -> Result<To, Error> {
+/// where `target` is written: a folder as the system reaches it, its copies read back first when
+/// `verify` asks, or a bucket with the keys the AWS settings give for it.
+fn opened(context: &Context, target: Location, verify: bool) -> Result<To, Error> {
     match target {
+        Location::S3(top) if verify => Err(Error::new(
+            Kind::Usage,
+            format!("--verify reads back the copies on a folder mirror, and {top} is a bucket"),
+        )
+        .help("push to the bucket without --verify: S3 checked each file against its SHA-256 when push sent it")),
         Location::S3(top) => Ok(To::Bucket(Arc::new(Pusher::new(
             Arc::new(context.net()),
-            top,
+            top.at_endpoint(&crate::machine::env)?,
             Arc::clone(&context.stop),
         )?))),
-        Location::Folder(root) => Ok(To::Folder(reached(root))),
+        Location::Folder(root) => Ok(To::Folder {
+            root: reached(root),
+            verify,
+        }),
         Location::Web(base) => Err(web_refused(base.as_str())),
     }
 }
@@ -418,14 +503,18 @@ fn plan(
     let Wanted { needed, unknown } = needed(manifest, lock, cache, &datasets)?;
     let items: Vec<Item> = needed.iter().map(|needed| needed.item).collect();
     let (state, there) = match &target {
-        To::Folder(root) => {
+        To::Folder { root, verify } => {
             let state = folder::look(root).map_err(|refused| refusal(root, refused))?;
-            let there = folder::survey(root, state, &items, context.threads).map_err(|err| {
-                Error::io(
-                    format_args!("could not look in the mirror {}", root.display()),
-                    &err,
-                )
-            })?;
+            let mut there =
+                folder::survey(root, state, &items, context.threads).map_err(|err| {
+                    Error::io(
+                        format_args!("could not look in the mirror {}", root.display()),
+                        &err,
+                    )
+                })?;
+            if *verify {
+                read_back(context, root, &needed, &mut there)?;
+            }
             (state, there)
         }
         To::Bucket(pusher) => waiting(async {
@@ -442,7 +531,7 @@ fn plan(
         .map(|(needed, _)| needed.dataset.as_str())
         .chain(unknown.iter().map(|(dataset, _)| dataset.as_str()))
         .collect();
-    let asks = asking(manifest, lock, &datasets)
+    let asks = asking(manifest, lock, &datasets, &Keys::read(context))
         .into_iter()
         .filter(|ask| copying.contains(ask.dataset.as_str()))
         .collect();
@@ -460,6 +549,50 @@ fn plan(
         taking: Vec::new(),
         folder: DataFolder::default(),
     })
+}
+
+/// reads back and hashes each copy the folder mirror at `root` holds at the right size, as `there`
+/// says, and marks one whose bytes are not its pin's damaged, so the push replaces it. fails for a
+/// copy that cannot be read, or at a stop.
+fn read_back(
+    context: &Context,
+    root: &Path,
+    needed: &[Needed],
+    there: &mut [There],
+) -> Result<(), Error> {
+    let present: Vec<usize> = (0..there.len())
+        .filter(|at| there[*at] == There::Present)
+        .collect();
+    let items: Vec<Item> = present.iter().map(|at| needed[*at].item).collect();
+    let held =
+        folder::check_items(root, &items, context.threads, &context.stop).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                Stop::stopped()
+            } else {
+                Error::io(
+                    format_args!("could not read the mirror {}", root.display()),
+                    &err,
+                )
+            }
+        })?;
+    for (at, held) in present.into_iter().zip(held) {
+        there[at] = match held {
+            folder::Held::Verified(_) => There::Present,
+            folder::Held::Absent => There::Absent,
+            folder::Held::Damaged => There::Damaged,
+            folder::Held::Unreadable(err) => {
+                return Err(Error::io(
+                    format_args!(
+                        "could not read the copy of {} on the mirror {}",
+                        needed[at].label,
+                        root.display()
+                    ),
+                    &err,
+                ));
+            }
+        };
+    }
+    Ok(())
 }
 
 /// moves to `planned.taking` the files of `planned.lacked` the data folder holds: a `dry_run` only
@@ -804,21 +937,23 @@ fn missing(lacked: &[&Needed], unknown: &[(String, Fetch)]) -> Error {
 
 /// the datasets that ask before they are pushed: one whose source wanted an account or accepted
 /// terms or did not say, and a result made from one. `access` is a hint, never a licence check.
-fn asking(manifest: &Manifest, lock: &Lock, datasets: &[String]) -> Vec<Asking> {
+fn asking(manifest: &Manifest, lock: &Lock, datasets: &[String], keys: &Keys) -> Vec<Asking> {
     datasets
         .iter()
         .filter_map(|name| {
             if let Some(locked) = lock.get(name) {
-                return (locked.access != Access::Public).then(|| Asking {
+                let (access, keyed) = keys.access(locked);
+                return (access != Access::Public).then(|| Asking {
                     dataset: name.clone(),
-                    access: locked.access,
+                    access,
                     from: Vec::new(),
+                    keyed,
                 });
             }
             // anyone who reads a result reads what it was made from
             let from: Vec<(&str, Access)> = recipe::closure(&manifest.datasets, &[name.as_str()])
                 .into_iter()
-                .filter_map(|input| lock.get(input).map(|locked| (input, locked.access)))
+                .filter_map(|input| lock.get(input).map(|locked| (input, keys.access(locked).0)))
                 .filter(|(_, access)| *access != Access::Public)
                 .collect();
             let access = from
@@ -832,6 +967,7 @@ fn asking(manifest: &Manifest, lock: &Lock, datasets: &[String]) -> Vec<Asking> 
                     .into_iter()
                     .map(|(input, _)| input.to_owned())
                     .collect(),
+                keyed: false,
             })
         })
         .collect()
@@ -914,7 +1050,7 @@ fn ask_again(context: &Context, planned: &mut Planned, asked: &[String]) -> Resu
 fn reasons(asks: &[Asking]) -> String {
     let alike = |access: Access| -> Vec<&str> {
         asks.iter()
-            .filter(|ask| ask.access == access && ask.from.is_empty())
+            .filter(|ask| ask.access == access && ask.from.is_empty() && !ask.keyed)
             .map(|ask| ask.dataset.as_str())
             .collect()
     };
@@ -930,6 +1066,21 @@ fn reasons(asks: &[Asking]) -> String {
     let terms = alike(Access::Terms);
     if !terms.is_empty() {
         reasons.push(needs(&terms, "accepted terms"));
+    }
+    let keyed: Vec<&str> = asks
+        .iter()
+        .filter(|ask| ask.keyed)
+        .map(|ask| ask.dataset.as_str())
+        .collect();
+    match keyed.as_slice() {
+        [] => {}
+        [one] => reasons.push(format!(
+            "this machine signs in where {one}'s files come from, though data.lock calls it public"
+        )),
+        many => reasons.push(format!(
+            "this machine signs in where the files of {} come from, though data.lock calls them public",
+            named(many)
+        )),
     }
     match alike(Access::Unknown).as_slice() {
         [] => {}
@@ -951,7 +1102,7 @@ fn reasons(asks: &[Asking]) -> String {
 /// order. the first write that fails ends it; files written before keep their names.
 fn write(context: &Context, cache: &Cache, planned: &Planned) -> Result<(bool, Vec<Put>), Error> {
     let root = match &planned.target {
-        To::Folder(root) => root,
+        To::Folder { root, .. } => root,
         To::Bucket(pusher) => return write_bucket(context, cache, planned, pusher),
     };
     let (mut target, started) =
@@ -975,7 +1126,18 @@ fn write(context: &Context, cache: &Cache, planned: &Planned) -> Result<(bool, V
             &err,
         )
     })?;
-    target.sweep(SystemTime::now());
+    let (removed, bytes) = target.sweep(SystemTime::now());
+    if removed > 0 {
+        context.output.step(
+            "Removed",
+            &format!(
+                "{} \u{b7} {} that a stopped push left in {}",
+                units::count(removed, "unfinished file", "unfinished files"),
+                units::size(bytes),
+                root.join("tmp").display()
+            ),
+        );
+    }
     let (files, lists): (Vec<_>, Vec<_>) = copy
         .into_iter()
         .partition(|(needed, _)| !matches!(needed.source, Source::List(_)));
@@ -1471,15 +1633,9 @@ fn tell(context: &Context, planned: &Planned, report: &Report) {
         );
     }
     output.done("Ok", &everything(&planned.datasets));
-    let mirrors = toml_edit::Value::from(target.to_string());
-    let here = context
-        .settings
-        .file
-        .path
-        .as_deref()
-        .map_or_else(String::new, |path| format!(", here {}", units::path(path)));
     output.next(&format!(
-        "teammates add mirrors = [{mirrors}] to their settings file{here}; `fetchloom settings` shows where"
+        "teammates run `fetchloom settings set mirrors {}`, naming any mirrors they use already too",
+        crate::suggested::shell_word(&target.to_string())
     ));
 }
 
@@ -1661,13 +1817,14 @@ run = ["python3", "report.py", "{clean}", "{out}"]
             names: Vec::new(),
             to: None,
             inputs: false,
+            verify: false,
             dry: args::DryRun { dry_run: false },
         };
         let error = target(&context, &args).unwrap_err();
         assert_eq!(
             error.help.as_deref(),
             Some(
-                "give --to <folder>, or save the folder for every push with `fetchloom settings set push_to <folder>`"
+                "give --to <folder> or --to s3://bucket/prefix, or save it for every push with `fetchloom settings set push_to <folder>`"
             )
         );
         assert_eq!(error.details, Vec::<String>::new());
@@ -1703,11 +1860,14 @@ run = ["python3", "report.py", "{clean}", "{out}"]
         };
         let error = target(&context, &args).unwrap_err();
         assert_eq!(error.kind, Kind::Usage);
-        assert_eq!(error.message, "push needs a folder to copy the files into");
+        assert_eq!(
+            error.message,
+            "push needs a folder or an S3 bucket to copy the files into"
+        );
         assert_eq!(
             error.help.as_deref(),
             Some(
-                "FETCHLOOM_PUSH_TO is set empty, which clears push_to: give --to <folder>, or unset FETCHLOOM_PUSH_TO"
+                "FETCHLOOM_PUSH_TO is set empty, which clears push_to: give --to <folder> or --to s3://bucket/prefix, or unset FETCHLOOM_PUSH_TO"
             )
         );
     }
@@ -1780,7 +1940,12 @@ run = ["python3", "report.py", "{clean}", "{out}"]
             derived: Vec::new(),
             stated: Vec::new(),
         };
-        let asks = asking(&manifest, &lock, &["report".to_owned(), "other".to_owned()]);
+        let asks = asking(
+            &manifest,
+            &lock,
+            &["report".to_owned(), "other".to_owned()],
+            &Keys::default(),
+        );
         assert_eq!(asks.len(), 1);
         assert_eq!(asks[0].dataset, "report");
         assert_eq!(asks[0].access, Access::Login);
@@ -1793,7 +1958,45 @@ run = ["python3", "report.py", "{clean}", "{out}"]
             derived: Vec::new(),
             stated: Vec::new(),
         };
-        assert!(asking(&manifest, &public, &["report".to_owned()]).is_empty());
+        assert!(asking(&manifest, &public, &["report".to_owned()], &Keys::default()).is_empty());
+    }
+
+    /// a dataset data.lock calls public is asked about when this machine keeps a key for where its
+    /// files come from, since a clone's data.lock cannot vouch for that; so is a result made from it.
+    #[test]
+    fn a_key_for_a_files_host_asks_whatever_data_lock_says() {
+        let manifest = manifest();
+        let mut raw = locked("raw", Access::Public);
+        raw.files = vec![LockedFile {
+            path: "a.csv".to_owned(),
+            size: 1,
+            sha256: crate::digest::sha256(b"a"),
+            md5: None,
+            url: "https://data.lab.example/raw/a.csv".to_owned(),
+            unpacks_to: None,
+        }];
+        let lock = Lock {
+            datasets: vec![raw, locked("vault", Access::Public)],
+            derived: Vec::new(),
+            stated: Vec::new(),
+        };
+        let names = ["raw".to_owned(), "clean".to_owned(), "vault".to_owned()];
+        assert!(asking(&manifest, &lock, &names, &Keys::default()).is_empty());
+        let keys = Keys {
+            hosts: HashSet::from(["data.lab.example".to_owned()]),
+            ..Keys::default()
+        };
+        let asks = asking(&manifest, &lock, &names, &keys);
+        let asked: Vec<(&str, bool)> = asks
+            .iter()
+            .map(|ask| (ask.dataset.as_str(), ask.keyed))
+            .collect();
+        assert_eq!(asked, [("raw", true), ("clean", false)]);
+        assert_eq!(asks[1].from, ["raw"]);
+        assert_eq!(
+            reasons(&asks),
+            "this machine signs in where raw's files come from, though data.lock calls it public; clean is made from raw"
+        );
     }
 
     /// losing a list after the push planned is no disk failure, since the next push fetches it.
@@ -1867,6 +2070,7 @@ run = ["python3", "report.py", "{clean}", "{out}"]
             dataset: dataset.to_owned(),
             access,
             from: from.iter().map(|name| (*name).to_owned()).collect(),
+            keyed: false,
         }
     }
 

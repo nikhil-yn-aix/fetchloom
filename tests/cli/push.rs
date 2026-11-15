@@ -84,10 +84,10 @@ fn push_to_is_shown_with_where_it_came_from() -> Result {
     Ok(())
 }
 
-/// the closing `next:` line says where the settings file that names the mirror is.
+/// the closing `next:` line gives teammates the command that names the mirror in their settings.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_push_says_where_the_settings_file_is() -> Result {
+fn a_push_says_how_teammates_name_the_mirror() -> Result {
     let sandbox = Sandbox::new()?;
     project(&sandbox)?;
     let root = sandbox.folder("lab")?.join("mirror");
@@ -97,9 +97,9 @@ fn a_push_says_where_the_settings_file_is() -> Result {
     };
     assert!(
         screen.contains(&format!(
-            "next: teammates add mirrors = [\"{}\"] to their settings file, here ~/",
+            "next: teammates run `fetchloom settings set mirrors {}`, naming any mirrors they use already too\n",
             root.display()
-        )) && screen.contains("settings.toml; `fetchloom settings` shows where\n"),
+        )),
         "{screen}"
     );
     Ok(())
@@ -734,5 +734,141 @@ fn a_size_the_cached_bytes_do_not_have_sends_no_one_to_sync() -> Result {
         )
     );
     assert!(error["fix"].is_null(), "{error}");
+    Ok(())
+}
+
+/// a copy of the right size with other bytes counts as there until `--verify` reads it back and
+/// replaces it, which is what sync's warning about it says to run. a bucket takes no `--verify`.
+#[test]
+fn verify_replaces_a_damaged_copy_of_the_right_size() -> Result {
+    let sandbox = Sandbox::new()?;
+    // the source stays up, so the clone's sync takes the file from it
+    let _source = project(&sandbox)?;
+    let root = sandbox.folder("lab")?.join("mirror");
+    let push = |verify: bool| {
+        let mut command = sandbox.command(&["--json", "--yes", "push"]);
+        if verify {
+            command.arg("--verify");
+        }
+        command.arg("--to").arg(&root).output()
+    };
+    ok(&push(false)?)?;
+    let hex = sha256_hex(IRIS);
+    let copy = root.join("objects").join(&hex[..2]).join(&hex[2..]);
+    let mut damaged = IRIS.to_vec();
+    damaged[0] ^= 1;
+    edit(&copy, &damaged)?;
+    let trusted = push(false)?;
+    ok(&trusted)?;
+    assert_eq!(json(&trusted)?["result"]["replaced"], 0);
+    let (clone, cache) = cold(&sandbox, "clone")?;
+    let synced = sandbox
+        .command_in(&clone, &["sync", "--mirror"])
+        .arg(&root)
+        .env("FETCHLOOM_CACHE", &cache)
+        .output()?;
+    ok(&synced)?;
+    let stderr = text(&synced.stderr)?;
+    assert!(
+        stderr.contains(
+            "help: whoever keeps the mirror replaces it with `fetchloom push --verify --to "
+        ),
+        "{stderr}"
+    );
+    let verified = push(true)?;
+    ok(&verified)?;
+    let document = json(&verified)?;
+    assert_eq!(document["result"]["replaced"], 1, "{document}");
+    assert_eq!(document["result"]["present"], 5, "{document}");
+    assert_eq!(sha256_hex(&fs::read(&copy)?), hex);
+    let bucket = sandbox.run(&["--json", "push", "--verify", "--to", "s3://lab-data/m"])?;
+    assert_eq!(bucket.status.code(), Some(2), "{}", text(&bucket.stderr)?);
+    assert_eq!(
+        json(&bucket)?["errors"][0]["message"],
+        "--verify reads back the copies on a folder mirror, and s3://lab-data/m is a bucket"
+    );
+    Ok(())
+}
+
+/// the unfinished files of a push that was killed go with the next push, which says so.
+#[test]
+fn a_push_removes_what_a_killed_push_left_and_says_so() -> Result {
+    let sandbox = Sandbox::new()?;
+    project(&sandbox)?;
+    let root = sandbox.folder("lab")?.join("mirror");
+    let push = || {
+        sandbox
+            .command(&["--yes", "push", "--to"])
+            .arg(&root)
+            .output()
+    };
+    ok(&push()?)?;
+    // what a push killed while it wrote leaves: its lock, held by nobody now, and a part
+    let tmp = root.join("tmp");
+    fs::write(tmp.join(".0123456789abcdef.lock"), b"")?;
+    let part = tmp.join(".0123456789abcdef-00000000000000aa.part");
+    fs::write(&part, b"0123456789")?;
+    let again = push()?;
+    ok(&again)?;
+    let stderr = text(&again.stderr)?;
+    assert!(
+        stderr.contains(&format!(
+            "Removed 1 unfinished file \u{b7} 10 B that a stopped push left in {}",
+            tmp.display()
+        )),
+        "{stderr}"
+    );
+    assert!(!part.exists());
+    assert_eq!(fs::read_dir(&tmp)?.count(), 0);
+    Ok(())
+}
+
+/// data.lock comes with a clone, so its word that a dataset is public never skips the question
+/// when this machine signs in where the files come from, here through a `.netrc` line.
+#[test]
+fn a_public_claim_still_asks_when_this_machine_signs_in_there() -> Result {
+    let sandbox = Sandbox::new()?;
+    let source = project(&sandbox)?;
+    access(&sandbox, &[("iris", "public"), ("dataset", "public")])?;
+    let root = sandbox.folder("lab")?.join("mirror");
+    let push = || {
+        sandbox
+            .command(&["--json", "push", "--to"])
+            .arg(&root)
+            .output()
+    };
+    let unasked = push()?;
+    ok(&unasked)?;
+    assert_eq!(json(&unasked)?["result"]["asks"], serde_json::json!([]));
+    let netrc = sandbox.folder("keys")?.join("netrc");
+    let host = source
+        .url
+        .trim_start_matches("http://")
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    fs::write(
+        &netrc,
+        format!("machine {host} login lab password lab-secret\n"),
+    )?;
+    #[cfg(unix)]
+    fs::set_permissions(&netrc, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    let fresh = sandbox.folder("lab")?.join("second");
+    let output = sandbox
+        .command(&["--json", "push", "--to"])
+        .arg(&fresh)
+        .env("NETRC", &netrc)
+        .output()?;
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr)?);
+    let error = &json(&output)?["errors"][0];
+    assert_eq!(error["kind"], "unconfirmed");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("this machine signs in where")),
+        "{error}"
+    );
+    assert!(!fresh.join("objects").exists());
     Ok(())
 }
