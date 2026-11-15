@@ -26,6 +26,7 @@ fn cache_folders_cannot_be_links_to_another_folder() {
     }
     for name in [
         "objects", "partial", "urls", "stated", "unpacked", "projects", "tmp", "changed",
+        "imported", "builds",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("cache");
@@ -174,6 +175,51 @@ fn a_changed_folder_swapped_for_a_link_never_redirects_work() {
     assert_eq!(fs::read(kept).unwrap(), b"keep these bytes");
 }
 
+/// gc reads every list of imports and removes each that names no object it holds, so a link
+/// swapped in for `imported/` must not lead it to read or delete someone's files.
+#[test]
+fn an_imported_folder_swapped_for_a_link_keeps_what_it_points_at() {
+    let (dir, cache) = super::tests::cache();
+    if !hardlinks(dir.path()) {
+        return crate::test_skips::skip("hardlinks", "this disk makes no hardlinks");
+    }
+    let outside = dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let kept = outside.join("notes.txt");
+    fs::write(&kept, b"keep these bytes").unwrap();
+    let folder = cache.root.join("imported");
+    fs::create_dir_all(&folder).unwrap();
+    fs::rename(&folder, cache.root.join("old-imported")).unwrap();
+    crate::test_links::link_folder(&outside, &folder).unwrap();
+
+    assert_eq!(cache.imported(), std::collections::HashMap::new());
+    cache.forget_imported();
+
+    assert_eq!(fs::read(&kept).unwrap(), b"keep these bytes");
+}
+
+/// a removal inside the cache goes through a handle on its folder, so a folder swapped for a link
+/// after gc checked it, as by someone sharing the cache, sends it nowhere else.
+#[cfg(unix)]
+#[test]
+fn a_removal_inside_the_cache_never_follows_a_linked_folder() {
+    let (dir, cache) = super::tests::cache();
+    if !hardlinks(dir.path()) {
+        return crate::test_skips::skip("hardlinks", "this disk makes no hardlinks");
+    }
+    let outside = dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let kept = outside.join("notes.txt");
+    fs::write(&kept, b"keep these bytes").unwrap();
+    let folder = cache.root.join("imported");
+    fs::rename(&folder, cache.root.join("old-imported")).unwrap();
+    crate::test_links::link_folder(&outside, &folder).unwrap();
+
+    assert!(crate::place::remove_below(&cache.root, &folder.join("notes.txt")).is_err());
+
+    assert_eq!(fs::read(&kept).unwrap(), b"keep these bytes");
+}
+
 #[test]
 fn a_swept_folder_swapped_for_a_link_keeps_what_it_points_at() {
     let (dir, cache) = super::tests::cache();
@@ -230,6 +276,52 @@ fn a_staging_folder_reached_through_a_swapped_tmp_keeps_its_files() {
     assert_eq!(fs::read(&payload).unwrap(), b"keep these bytes");
     assert!(stage.join("lock").exists());
     assert_ne!(freed.not_removed, []);
+}
+
+/// a build's folder whose lock a sweep can take is cleared at once, so a `tmp/` swapped for a
+/// link must not lead the sweep to clear a folder of that name elsewhere.
+#[test]
+fn a_build_folder_reached_through_a_swapped_tmp_keeps_its_files() {
+    let (dir, cache) = super::tests::cache();
+    if !hardlinks(dir.path()) {
+        return crate::test_skips::skip("hardlinks", "this disk makes no hardlinks");
+    }
+    let outside = dir.path().join("outside");
+    let build = outside.join("0123456789abcdef.build");
+    fs::create_dir_all(&build).unwrap();
+    fs::write(build.join("lock"), b"").unwrap();
+    let payload = build.join("payload");
+    fs::write(&payload, b"keep these bytes").unwrap();
+    let folder = cache.root.join("tmp");
+    fs::create_dir_all(&folder).unwrap();
+    fs::rename(&folder, cache.root.join("old-tmp")).unwrap();
+    crate::test_links::link_folder(&outside, &folder).unwrap();
+
+    cache.sweep(&super::Needed::default(), std::time::SystemTime::now());
+
+    assert_eq!(fs::read(&payload).unwrap(), b"keep these bytes");
+    assert!(build.join("lock").exists());
+}
+
+/// a sweep clears a build folder through handles that never follow a link, so a folder in it
+/// swapped for a link to someone's folder keeps what that folder holds.
+#[cfg(unix)]
+#[test]
+fn clearing_a_build_folder_never_follows_a_link_inside_it() {
+    let (dir, cache) = super::tests::cache();
+    let outside = dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let kept = outside.join("notes.txt");
+    fs::write(&kept, b"keep these bytes").unwrap();
+    let build = cache.root.join("tmp/0123456789abcdef.build");
+    fs::create_dir_all(build.join("out")).unwrap();
+    fs::write(build.join("lock"), b"").unwrap();
+    std::os::unix::fs::symlink(&outside, build.join("linked")).unwrap();
+
+    cache.sweep(&super::Needed::default(), std::time::SystemTime::now());
+
+    assert!(!build.exists());
+    assert_eq!(fs::read(&kept).unwrap(), b"keep these bytes");
 }
 
 #[cfg(unix)]

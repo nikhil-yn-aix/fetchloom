@@ -1144,6 +1144,21 @@ pub(crate) enum FolderUse {
     Place { make: bool },
 }
 
+/// removes the file at `path` below `root` through a handle on its folder, opened from `root`
+/// without following a link, though `root` itself may be one, as a cache folder someone named.
+#[cfg(unix)]
+pub(crate) fn remove_below(root: &Path, path: &Path) -> io::Result<()> {
+    let below = path.strip_prefix(root).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not inside {}", path.display(), root.display()),
+        )
+    })?;
+    Parents::default()
+        .locate(root, below, false, false)?
+        .remove_file()
+}
+
 /// refuses links and files where a caller needs a real folder.
 pub(crate) fn real_folder(folder: &Path, usage: FolderUse) -> io::Result<()> {
     let found = match usage {
@@ -1373,7 +1388,7 @@ fn reflink(
 ) -> io::Result<io::Result<Metadata>> {
     use std::os::unix::fs::PermissionsExt;
     let source = read_unfollowed(object)?;
-    let mode = writable_as(source.metadata()?.permissions(), writable).mode() & 0o7777;
+    let mode = clone_mode(source.metadata()?.permissions(), writable);
     let metadata = publish_new(location, mode, |file| {
         if file.metadata()?.permissions().mode() & 0o7777 != mode {
             file.set_permissions(Permissions::from_mode(mode))?;
@@ -1381,6 +1396,14 @@ fn reflink(
         rustix::fs::ioctl_ficlone(file, &source).map_err(io::Error::from)
     })?;
     Ok(Ok(metadata))
+}
+
+/// the mode a clone of a file of `permissions` gets: its read and run bits, writable as asked,
+/// never the setuid, setgid or sticky bit, which would let others run a placed file as its owner.
+#[cfg(target_os = "linux")]
+fn clone_mode(permissions: Permissions, writable: bool) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    writable_as(permissions, writable).mode() & 0o777
 }
 
 #[cfg(target_os = "macos")]
