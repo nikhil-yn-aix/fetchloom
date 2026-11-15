@@ -185,8 +185,69 @@ fn habit(command: &str) -> Option<&'static str> {
             "`fetchloom lock --upgrade` looks for newer data, then `fetchloom sync`"
         }
         "delete" | "uninstall" => "`fetchloom remove <name>` removes a dataset from the project",
+        "config" | "configure" => {
+            "`fetchloom settings` shows each setting; `fetchloom settings set <key> <value>` changes one"
+        }
+        "clean" | "clear" => {
+            "`fetchloom cache gc` frees what no project needs; `fetchloom drop <name>` frees a dataset here"
+        }
+        "import" => "`fetchloom add <path>` adds files on this machine to the project",
+        "settings get" | "settings show" | "settings list" => {
+            "`fetchloom settings` shows each setting, its value and where it came from"
+        }
+        "show" | "info" => {
+            "`fetchloom list` shows the project's datasets; `fetchloom list <name>` one"
+        }
         _ => return None,
     })
+}
+
+/// `settings set jobs=4`, which gives the key and its value as one word: the line with them
+/// apart, as the help for the value it lacks.
+fn key_and_value(parent: Option<&str>, line: &[String]) -> Option<String> {
+    if parent != Some("settings set") {
+        return None;
+    }
+    let after = line.iter().position(|word| word == "set")?;
+    let joined = line[after + 1..]
+        .iter()
+        .find(|word| !word.starts_with('-') && word.contains('='))?;
+    let (key, value) = joined.split_once('=')?;
+    let shown = format!("fetchloom settings set {key} {}", super::shell_word(value));
+    let retyped = super::meant(&[joined], &[key, value], shown);
+    Some(format!(
+        "write the key and its value apart, as in `{retyped}`"
+    ))
+}
+
+/// `diff -HEAD`: a revision typed with a `-` before it, which clap reads as options. one whose
+/// first letter is no option of fetchloom's is taken as the revision meant.
+fn dashed_revision(err: &clap::Error, parent: Option<&str>, line: &[String]) -> Option<Error> {
+    if parent != Some("diff") || err.kind() != ErrorKind::UnknownArgument {
+        return None;
+    }
+    let read = typed(err, ContextKind::InvalidArg).into_iter().next()?;
+    let word = line
+        .iter()
+        .find(|word| !word.starts_with("--") && word.len() > 2 && word.starts_with(&read))?;
+    let revision = word.strip_prefix('-')?;
+    let letter = revision.chars().next()?;
+    let root = args::Args::command();
+    if root
+        .get_arguments()
+        .any(|arg| arg.get_short() == Some(letter))
+    {
+        return None;
+    }
+    let shown = format!("fetchloom diff {}", super::shell_word(revision));
+    let retyped = super::meant(&[word], &[revision], shown);
+    Some(
+        Error::new(
+            Kind::Usage,
+            format!("a revision cannot start with -, as \"{word}\" does"),
+        )
+        .help(format!("did you mean `{retyped}`?")),
+    )
 }
 
 /// what a missing argument of `command` may be, when that is a short closed list, as a help that
@@ -226,8 +287,10 @@ fn describe(
     (parent, line): (Option<&str>, &[String]),
     shell: Option<&std::ffi::OsStr>,
 ) -> Error {
-    if let Some((message, help)) = explained(err) {
-        return Error::new(Kind::Usage, message).help(help);
+    let explained =
+        explained(err).map(|(message, help)| Error::new(Kind::Usage, message).help(help));
+    if let Some(error) = explained.or_else(|| dashed_revision(err, parent, line)) {
+        return error;
     }
     let named = |kind| context_value(err, kind);
     // a missing or wrong value is easiest to fix next to the usage lines, one for each form
@@ -268,8 +331,11 @@ fn describe(
             misplaced_option(&arg, after.as_deref())
         })
         .flatten();
+    // a key and its value as one word is answered before the list of what a value may be
     let choices = (err.kind() == ErrorKind::MissingRequiredArgument)
-        .then(|| parent.and_then(|parent| choices(parent, shell)))
+        .then(|| {
+            key_and_value(parent, line).or_else(|| parent.and_then(|parent| choices(parent, shell)))
+        })
         .flatten();
     let help = if let Some(placement) = placement {
         placement
@@ -367,6 +433,10 @@ fn guess(err: &clap::Error, parent: Option<&str>) -> Option<String> {
 /// the command `parent` and those every command takes.
 fn option_meant(typed: &str, parent: Option<&str>) -> Option<String> {
     let long = typed.strip_prefix("--")?.to_lowercase();
+    // what other tools call it, which no spelling reaches
+    if parent == Some("add") && long == "name" {
+        return Some(super::meant(&[typed], &["--as"], "--as".to_owned()));
+    }
     let root = args::Args::command();
     let command = parent.map_or(Some(&root), |parent| {
         parent
@@ -485,8 +555,12 @@ fn misplaced_option(argument: &str, parent: Option<&str>) -> Option<String> {
             let _ = write!(example, " <{value}>");
         }
     }
-    // after a command that lacks it, the place was right and the command was not
+    // after a command that lacks it, the place was right and the command was not, unless the
+    // command has an option of a near spelling, as status has --sources for --source
     if let Some(parent) = parent.filter(|parent| !names.contains(parent)) {
+        if let Some(meant) = option_meant(argument, Some(parent)) {
+            return Some(format!("did you mean `{meant}`?"));
+        }
         return Some(format!(
             "{parent} has no --{long}; it is an option of {commands}, as in {example}"
         ));
@@ -627,6 +701,11 @@ mod tests {
                 "--force",
                 vec!["fetchloom", "--force"],
                 "--force is an option of sync, export and get, so it goes after the command, as in fetchloom sync --force",
+            ),
+            (
+                "--select",
+                vec!["fetchloom", "status", "--select", "*.csv"],
+                "status has no --select; it is an option of add and get, as in fetchloom add <link> --select \"*.csv\"",
             ),
         ] {
             let error = problem(&arguments)?;
@@ -811,6 +890,8 @@ mod tests {
             (&["fetchloom", "--ofline", "sync"], "--offline"),
             (&["fetchloom", "sync", "--Dry-Run"], "--dry-run"),
             (&["fetchloom", "--verison"], "--version"),
+            (&["fetchloom", "add", "--name", "x", "iris"], "--as"),
+            (&["fetchloom", "status", "--source"], "--sources"),
         ] {
             let error = problem(arguments)?;
             assert_eq!(
@@ -851,6 +932,35 @@ mod tests {
             assert_eq!(error.message, message, "{arguments:?}");
             assert_eq!(error.help.as_deref(), Some(help), "{arguments:?}");
         }
+        Ok(())
+    }
+
+    /// a key and its value written as one word, and a revision with a `-` before it, are each
+    /// answered with the line they meant.
+    #[test]
+    fn a_joined_setting_and_a_dashed_revision_get_the_line_meant()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let joined = problem(&["fetchloom", "settings", "set", "jobs=4"])?;
+        assert_eq!(joined.message, "settings set needs <key> <value>");
+        assert_eq!(
+            joined.help.as_deref(),
+            Some("write the key and its value apart, as in `fetchloom settings set jobs 4`")
+        );
+        for (revision, meant) in [("-HEAD", "HEAD"), ("-main", "main"), ("-HEAD~1", "HEAD~1")] {
+            let dashed = problem(&["fetchloom", "diff", revision])?;
+            assert_eq!(
+                dashed.message,
+                format!("a revision cannot start with -, as \"{revision}\" does")
+            );
+            assert_eq!(
+                dashed.help.as_deref(),
+                Some(format!("did you mean `fetchloom diff {meant}`?").as_str()),
+                "{revision}"
+            );
+        }
+        // a short option of fetchloom's own, as -v, is no revision
+        let option = problem(&["fetchloom", "diff", "-vx"])?;
+        assert!(!option.message.contains("revision"), "{}", option.message);
         Ok(())
     }
 
@@ -903,6 +1013,26 @@ mod tests {
                 "uninstall",
                 "`fetchloom remove <name>` removes a dataset from the project",
             ),
+            (
+                "config",
+                "`fetchloom settings` shows each setting; `fetchloom settings set <key> <value>` changes one",
+            ),
+            (
+                "clean",
+                "`fetchloom cache gc` frees what no project needs; `fetchloom drop <name>` frees a dataset here",
+            ),
+            (
+                "import",
+                "`fetchloom add <path>` adds files on this machine to the project",
+            ),
+            (
+                "show",
+                "`fetchloom list` shows the project's datasets; `fetchloom list <name>` one",
+            ),
+            (
+                "info",
+                "`fetchloom list` shows the project's datasets; `fetchloom list <name>` one",
+            ),
         ] {
             let error = problem(&["fetchloom", word])?;
             assert_eq!(
@@ -910,6 +1040,15 @@ mod tests {
                 format!("there is no command called \"{word}\"")
             );
             assert_eq!(error.help.as_deref(), Some(help), "{word}");
+        }
+        for word in ["get", "show", "list"] {
+            assert_eq!(
+                problem(&["fetchloom", "settings", word, "jobs"])?
+                    .help
+                    .as_deref(),
+                Some("`fetchloom settings` shows each setting, its value and where it came from"),
+                "{word}"
+            );
         }
         let status = problem(&["fetchloom", "auth", "status"])?;
         assert_eq!(status.message, "there is no command called \"status\"");

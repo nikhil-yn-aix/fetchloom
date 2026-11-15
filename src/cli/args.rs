@@ -62,6 +62,7 @@ on disk: writes data.lock and may add files to the cache. after a git merge, it 
   fetchloom build --check --json    # run every step again and compare
   fetchloom build --accept clean    # record the rebuild of clean a check kept
 
+`fetchloom build` and recipes are experimental: later versions may change them.
 to write a recipe in data.toml, see `fetchloom help recipes`
 
 on disk: runs each step that needs it in a folder of its own in the cache, writes data.lock and data.lock.d and places the results in data/. --dry-run writes nothing";
@@ -196,8 +197,8 @@ on disk: removes the saved key. asks first when other tools read it too";
 
     pub(super) const HELP: &str = "examples:
   fetchloom help concepts
+  fetchloom help agents
   fetchloom help recipes
-  fetchloom help exit-codes
   fetchloom help cache gc
 
 on disk: nothing";
@@ -207,6 +208,8 @@ on disk: nothing";
   fetchloom completions zsh > ~/.zfunc/_fetchloom
   fetchloom completions fish > ~/.config/fish/completions/fetchloom.fish
   fetchloom completions powershell | Out-String | Invoke-Expression
+
+the script completes fl too, the short name the installers make, when fl runs this fetchloom.
 
 on disk: nothing. it prints the script on stdout, for a file your shell loads";
 }
@@ -457,6 +460,7 @@ fn linked(root: clap::Command) -> clap::Command {
         root,
         format!(
             "help topics: `fetchloom help concepts`, `recipes`, `environment` or `exit-codes`\n\
+             for agents and scripts: `fetchloom help agents`, what --json and exit codes say\n\
              docs: {SITE}\nreport a bug: {}",
             crate::error::ISSUES
         ),
@@ -580,9 +584,7 @@ pub(crate) enum Command {
     #[command(override_usage = "fetchloom lock [options]", help_template = TEMPLATE, after_help = examples::LOCK)]
     Lock(Lock),
 
-    /// run the recipes and record their results in data.lock
-    ///
-    /// `fetchloom build` and recipes are experimental: later versions may change them.
+    /// run recipes and record their results in data.lock (experimental)
     #[command(override_usage = "fetchloom build [options] [name]...", help_template = TEMPLATE, mut_arg("dry_run", |arg| arg.help(BUILD_DRY_RUN)), after_help = examples::BUILD)]
     Build(Build),
 
@@ -709,16 +711,14 @@ impl Command {
         }
     }
 
-    /// whether a script may run the command a help names next: not one that deletes, overwrites or
-    /// repins what a person keeps, runs code, signs in or takes a web page, unless a dry run.
+    /// whether a script may run the command a help names next, with no person to choose: not one
+    /// that downloads into place, writes outside the project or publishes, nor one that deletes,
+    /// overwrites or repins what a person keeps, runs code or signs in, unless a dry run.
     pub(crate) fn harmless(&self) -> bool {
         match self {
-            Command::Add(add) => !add.web_page || add.dry.dry_run,
             Command::Status(_)
             | Command::Diff(_)
             | Command::List(_)
-            | Command::Path(_)
-            | Command::Push(_)
             | Command::Settings(Settings { action: None })
             | Command::Search(_)
             | Command::Completions(_)
@@ -727,21 +727,25 @@ impl Command {
                 action: None | Some(CacheAction::Verify),
             })
             | Command::Auth(Auth { action: None }) => true,
-            Command::Sync(sync) => (!sync.force && !sync.verify) || sync.dry.dry_run,
             Command::Lock(lock) => {
                 (lock.upgrade.is_none() && lock.ours.is_empty() && lock.theirs.is_empty())
                     || lock.dry.dry_run
             }
             Command::Export(export) => !export.force,
-            Command::Get(get) => (!get.force && !get.web_page) || get.dry.dry_run,
-            Command::Remove(Remove { dry, .. })
+            Command::Add(Add { dry, .. })
+            | Command::Get(Get { dry, .. })
+            | Command::Push(Push { dry, .. })
+            | Command::Sync(Sync { dry, .. })
+            | Command::Remove(Remove { dry, .. })
             | Command::Exclude(Exclude { dry, .. })
             | Command::Drop(Drop { dry, .. })
             | Command::Build(Build { dry, .. })
             | Command::Cache(Cache {
                 action: Some(CacheAction::Gc(Gc { dry, .. })),
             }) => dry.dry_run,
-            Command::Auth(Auth {
+            // path syncs the dataset it names when that is not ready, and has no dry run
+            Command::Path(_)
+            | Command::Auth(Auth {
                 action: Some(AuthAction::Login(_) | AuthAction::Logout(_)),
             })
             | Command::Settings(Settings { action: Some(_) }) => false,
@@ -1151,7 +1155,7 @@ pub(crate) enum SettingsAction {
 #[derive(Clone, Debug, clap::Args)]
 pub(crate) struct SetSetting {
     /// the setting, as `fetchloom settings` names it, such as `jobs` or `push_to`
-    #[arg(value_name = "key", help_heading = "arguments")]
+    #[arg(value_name = "key", value_parser = SettingKey, hide_possible_values = true, help_heading = "arguments")]
     pub(crate) key: String,
 
     /// its value. a list, such as mirrors, takes several, separated by spaces or commas, and
@@ -1164,8 +1168,34 @@ pub(crate) struct SetSetting {
 #[derive(Clone, Debug, clap::Args)]
 pub(crate) struct UnsetSetting {
     /// the setting, as `fetchloom settings` names it, such as `jobs` or `push_to`
-    #[arg(value_name = "key", help_heading = "arguments")]
+    #[arg(value_name = "key", value_parser = SettingKey, hide_possible_values = true, help_heading = "arguments")]
     pub(crate) key: String,
+}
+
+/// a setting's key, read as any text, since `settings set` and `unset` answer a wrong one
+/// themselves; its possible values are the keys the completion scripts offer.
+#[derive(Clone)]
+struct SettingKey;
+
+impl clap::builder::TypedValueParser for SettingKey {
+    type Value = String;
+
+    fn parse_ref(
+        &self,
+        command: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<String, clap::Error> {
+        clap::builder::StringValueParser::new().parse_ref(command, arg, value)
+    }
+
+    fn possible_values(
+        &self,
+    ) -> Option<Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>> {
+        Some(Box::new(
+            crate::settings::keys().map(clap::builder::PossibleValue::new),
+        ))
+    }
 }
 
 /// show what data.lock and its file lists changed between commits
@@ -1211,7 +1241,7 @@ pub(crate) struct Export {
     pub(crate) force: bool,
 }
 
-/// copy the files data.lock lists into a folder mirror
+/// copy the files data.lock lists into a folder or S3 bucket mirror
 #[derive(Clone, Debug, clap::Args)]
 pub(crate) struct Push {
     /// the datasets to push, by their names in data.toml; every dataset sync places when none
@@ -1356,7 +1386,7 @@ pub(crate) struct Completions {
 /// explain the ideas behind fetchloom, or one command
 #[derive(Clone, Debug, clap::Args)]
 pub(crate) struct Help {
-    /// concepts, recipes, environment, exit-codes, or a command such as add or cache gc
+    /// agents, concepts, recipes, environment, exit-codes, or a command such as add or cache gc
     #[arg(value_name = "topic", help_heading = "arguments")]
     pub(crate) topic: Vec<String>,
 }

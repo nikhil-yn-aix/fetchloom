@@ -29,6 +29,35 @@ pub(crate) fn clone(sandbox: &Sandbox, name: &str) -> Result<std::path::PathBuf>
     Ok(folder)
 }
 
+/// list tells apart two links that differ in a harmless query value, and hides a token.
+#[test]
+fn list_shows_a_harmless_query_and_hides_a_token() -> Result {
+    let sandbox = Sandbox::new()?;
+    fs::write(
+        sandbox.work().join("data.toml"),
+        "[datasets.one]\nref = \"https://lab.example/x.csv?n=1\"\n\n[datasets.two]\nref = \"https://lab.example/x.csv?n=2\"\n\n[datasets.private]\nref = \"https://lab.example/y.csv?n=3&access_token=canary\"\n",
+    )?;
+    let output = sandbox.run(&["--json", "list"])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+    let document = json(&output)?;
+    let refs: Vec<&str> = document["result"]["datasets"]
+        .as_array()
+        .ok_or("no datasets")?
+        .iter()
+        .filter_map(|dataset| dataset["ref"].as_str())
+        .collect();
+    assert_eq!(
+        refs,
+        [
+            "https://lab.example/x.csv?n=1",
+            "https://lab.example/y.csv?n=3&access_token=***",
+            "https://lab.example/x.csv?n=2"
+        ]
+    );
+    assert!(!text(&sandbox.run(&["list"])?.stdout)?.contains("canary"));
+    Ok(())
+}
+
 #[test]
 fn list_shows_each_dataset_with_its_source_and_size() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1419,6 +1448,33 @@ fn a_git_repository_inside_a_project_starts_its_own() -> Result {
     Ok(())
 }
 
+/// at the root of a repository whose project is in a folder below, the help names that folder
+/// and the command to run there, rather than starting a second project.
+#[test]
+fn a_project_below_the_repository_root_is_named() -> Result {
+    let sandbox = Sandbox::new()?;
+    let root = sandbox.work().join("mono");
+    fs::create_dir_all(root.join(".git"))?;
+    fs::create_dir_all(root.join("analysis"))?;
+    fs::write(root.join("analysis").join("data.toml"), "")?;
+    fs::create_dir_all(root.join(".hidden"))?;
+    fs::write(root.join(".hidden").join("data.toml"), "")?;
+    let refused = sandbox.command_in(&root, &["--json", "status"]).output()?;
+    assert_eq!(refused.status.code(), Some(50));
+    assert_eq!(
+        json(&refused)?["errors"][0]["help"],
+        "there is one in analysis/: run `fetchloom -C analysis --json status`"
+    );
+    fs::create_dir_all(root.join("paper").join("draft"))?;
+    fs::write(root.join("paper").join("data.toml"), "")?;
+    let refused = sandbox.command_in(&root, &["--json", "status"]).output()?;
+    assert_eq!(
+        json(&refused)?["errors"][0]["help"],
+        "there is one in each of analysis/ and paper/: give -C its folder, as in `fetchloom -C analysis --json status`"
+    );
+    Ok(())
+}
+
 /// the search for data.toml stops at the root of the git repository and says so.
 #[test]
 fn a_project_outside_the_git_repository_needs_its_folder_named() -> Result {
@@ -2715,6 +2771,8 @@ fn a_folder_in_place_of_a_file_fetchloom_keeps_is_named_with_the_fix() -> Result
         )),
         "{stderr}"
     );
+    // moving the cache elsewhere is no fix for a folder in it
+    assert!(!stderr.contains("FETCHLOOM_CACHE"), "{stderr}");
     fs::remove_dir(&lock)?;
     let state = sandbox.work().join(".fetchloom").join("state");
     delete(&state)?;

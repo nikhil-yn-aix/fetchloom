@@ -123,7 +123,7 @@ const ENVIRONMENT: &str = "fetchloom environment
   FETCHLOOM_LOG        a log filter such as fetchloom=debug, as -vv uses
   FETCHLOOM_TRACE      a file to write a timeline of the run to, for profiling
   FETCHLOOM_COLORS     other colors, as done=blue:accent=#d787ff
-  FETCHLOOM_NO_HINTS   true drops the hint: and next: lines
+  FETCHLOOM_NO_HINTS   true leaves out the hint: and next: lines
   FETCHLOOM_ACCESSIBLE true asks on plain lines, takes a choice by its number
                        and draws no live progress, for screen readers
   FETCHLOOM_KEYRING    false keeps keys out of the system's credential store
@@ -242,8 +242,9 @@ place of ref:
 
 from names the datasets it reads. run is the program and its words, which no
 shell reads: {iris} stands for a folder holding a copy of iris's files, and
-{out} for the folder the step writes its result in. code lists the files of
-the project the result depends on, such as the script, and
+{out} for the folder the step writes its result in. a brace a word holds for
+itself, as python code may, is written twice: {{ or }}. code lists the files
+of the project the result depends on, such as the script, and
 env = { NAME = \"value\" } sets variables for the step alone.
 
 a recipe can also read no dataset, as a seeded simulation does: leave from
@@ -264,8 +265,65 @@ place = false on iris keeps raw data that only recipes read out of data/.
 
 more: https://nikhil-yn-aix.github.io/fetchloom/user/reference/recipes/";
 
+/// `fetchloom help agents`: what an ai agent or a script needs to run fetchloom without a person,
+/// offline. a test holds its kinds and dry runs to the code.
+const AGENTS: &str = "fetchloom for agents and scripts
+
+an ai agent or a script can run every fetchloom command with nobody to
+answer it. the skill skills/fetchloom/SKILL.md, in fetchloom's repository,
+has the usual tasks.
+
+--json, on any command but completions, prints one JSON document on stdout:
+  schema    1
+  command   the command it ran, such as sync or cache gc
+  status    ok or error
+  result    what the command found or did, in fields of its own
+  warnings  each with kind, message, details and help
+  errors    none on success, else one, with kind, message, details, help
+            and fix
+`fetchloom help --json` describes every command and its options.
+
+errors[0].kind, and the exit code it gives:
+    1  unconfirmed, lock.outdated, data.not_ready
+    2  usage
+   10  reference.invalid, reference.unresolved, reference.ambiguous,
+       source.invalid
+   20  network.unreachable, network.status, network.rate_limited,
+       network.refused, offline.missing
+   30  integrity.mismatch
+   40  auth.required
+   50  local.io, local.not_empty, project.invalid, project.changed
+   60  build.needed, build.failed, build.differs
+  130  interrupted
+`fetchloom help exit-codes` says what to do about each.
+
+errors[0].fix is the command to run next, or null. it is safe to run
+without asking: it never downloads into place, writes outside the project,
+publishes, deletes, overwrites or repins your files, runs the project's
+code, signs in or answers a question for you, and in a --locked run it
+never writes data.lock. so add, sync, path, get and push are no fix but
+with --dry-run. help still names them, as steps for you to choose.
+
+nothing asks a question with --json, when stdin or stderr is no terminal,
+or where CI, AI_AGENT or a coding agent's own variable is set. a step that
+needs a yes then fails as unconfirmed and says what it would do. --yes
+answers yes, as to a large download or a project in the home folder, but
+never chooses for you: give add the reference of a dataset, which
+`fetchloom search <words> --json` finds, rather than words to pick from.
+
+--dry-run, on add, remove, exclude, drop, sync, lock, build, push, get and
+cache gc, says what would change and changes nothing.
+
+status, diff, list, search, help, lock --check, and settings, cache and
+auth without a subcommand, read and change nothing; export writes only the
+file -o names. path syncs the dataset it names first when that is not
+ready, and cache verify notes changed cached files.
+
+more: https://nikhil-yn-aix.github.io/fetchloom/user/reference/json-output/";
+
 /// help topics that are not commands, each with its text.
-const TOPICS: [(&str, &str); 4] = [
+const TOPICS: [(&str, &str); 5] = [
+    ("agents", AGENTS),
     ("concepts", CONCEPTS),
     ("environment", ENVIRONMENT),
     ("exit-codes", EXIT_CODES),
@@ -471,7 +529,13 @@ fn unknown(topic: &[String]) -> Error {
         Kind::Usage,
         format!("there is no help topic called \"{shown}\""),
     );
-    match name::closest(&asked, topics.iter().map(String::as_str)) {
+    // a short form, as `env` for environment, is too far from the whole name to be a typo
+    let begun = |topic: &&str| asked.len() >= 3 && topic.starts_with(asked.as_str());
+    let shortened = || {
+        let mut begun = topics.iter().map(String::as_str).filter(begun);
+        begun.next().filter(|_| begun.next().is_none())
+    };
+    match name::closest(&asked, topics.iter().map(String::as_str)).or_else(shortened) {
         Some(best) => {
             let typed: Vec<&str> = topic.iter().map(String::as_str).collect();
             let meant: Vec<&str> = best.split(' ').collect();
@@ -479,8 +543,8 @@ fn unknown(topic: &[String]) -> Error {
             error.help(format!("did you mean `{shown}`?"))
         }
         None => error
-            .detail("topics: concepts, recipes, environment, exit-codes")
-            .detail("or a command, such as add or cache gc")
+            .detail("topics: agents, concepts, environment, exit-codes,")
+            .detail("recipes, or a command, such as add or cache gc")
             .help("`fetchloom --help` lists the commands"),
     }
 }
@@ -639,7 +703,7 @@ fn agreed(text: &str) -> String {
 mod tests {
     use clap::CommandFactory;
 
-    use super::{CONCEPTS, ENVIRONMENT, EXIT_CODES, RECIPES, TOPICS, args, arguments};
+    use super::{AGENTS, CONCEPTS, ENVIRONMENT, EXIT_CODES, RECIPES, TOPICS, args, arguments};
 
     #[test]
     fn a_short_only_option_keeps_its_spelling_and_its_value() {
@@ -755,6 +819,74 @@ mod tests {
         }
     }
 
+    /// the agents topic gives every kind fetchloom has with its exit code, and no other.
+    #[test]
+    fn the_agents_topic_gives_every_kind_its_exit_code() {
+        let table: Vec<(u8, String)> = AGENTS
+            .lines()
+            .skip_while(|line| !line.starts_with("errors[0].kind"))
+            .skip(1)
+            .take_while(|line| line.starts_with("  "))
+            .scan(0, |code, line| {
+                let (number, kinds) = line.trim().split_once("  ").unwrap_or(("", line));
+                if let Ok(number) = number.parse() {
+                    *code = number;
+                }
+                Some((*code, kinds.trim().to_owned()))
+            })
+            .flat_map(|(code, kinds)| {
+                let names: Vec<String> = kinds
+                    .split(',')
+                    .map(|name| name.trim().to_owned())
+                    .filter(|name| !name.is_empty())
+                    .collect();
+                names.into_iter().map(move |name| (code, name))
+            })
+            .collect();
+        let mut listed = table.clone();
+        listed.sort();
+        let mut kinds: Vec<(u8, String)> = crate::error::tests::every()
+            .iter()
+            .map(|kind| (kind.exit_code(), kind.name().to_owned()))
+            .collect();
+        kinds.sort();
+        assert_eq!(listed, kinds);
+    }
+
+    /// the agents topic names each command that takes --dry-run, and only those.
+    #[test]
+    fn the_agents_topic_names_every_dry_run() {
+        let sentence: String = AGENTS
+            .split("\n\n")
+            .find(|paragraph| paragraph.starts_with("--dry-run, on "))
+            .unwrap()
+            .replace('\n', " ");
+        let named = sentence
+            .trim_start_matches("--dry-run, on ")
+            .split_once(", says")
+            .unwrap()
+            .0
+            .replace(" and ", ", ");
+        let mut named: Vec<&str> = named.split(", ").collect();
+        named.sort_unstable();
+        let root = args::Args::command();
+        let mut taking: Vec<String> = Vec::new();
+        for command in root.get_subcommands() {
+            let inner = command
+                .get_subcommands()
+                .map(|sub| (format!("{} {}", command.get_name(), sub.get_name()), sub));
+            for (name, command) in
+                std::iter::once((command.get_name().to_owned(), command)).chain(inner)
+            {
+                if command.get_arguments().any(|arg| arg.get_id() == "dry_run") {
+                    taking.push(name);
+                }
+            }
+        }
+        taking.sort_unstable();
+        assert_eq!(named, taking);
+    }
+
     /// a step finds a bare `python` on PATH, which has the project's own only while its venv is
     /// active, so the topic names the venv's python by its path, and uv's way.
     #[test]
@@ -768,19 +900,50 @@ mod tests {
         }
     }
 
-    /// build may still change, which its help, short or long, and the recipes topic say in one
-    /// line, rather than a warning on every run.
+    /// the brace error's help asks for {{ and }}, which the topic says how to write.
+    #[test]
+    fn the_recipes_topic_says_how_to_write_a_brace() {
+        assert!(RECIPES.contains("is written twice: {{ or }}"), "{RECIPES}");
+    }
+
+    /// build may still change, which the command list, its help, short or long, and the recipes
+    /// topic say, rather than a warning on every run.
     #[test]
     fn build_and_recipes_are_labelled_experimental() {
         let line =
             "`fetchloom build` and recipes are experimental: later versions may change them.";
-        let short = super::short(&["build".to_owned()]).unwrap_or_default();
         for (asked, text) in [
             ("build --help", full_help("build")),
-            ("build -h", short),
             ("help recipes", RECIPES.to_owned()),
         ] {
             assert_eq!(text.matches(line).count(), 1, "{asked}: {text}");
+        }
+        let label = "run recipes and record their results in data.lock (experimental)";
+        for (asked, text) in [
+            ("--help", args::command().render_long_help().to_string()),
+            (
+                "build -h",
+                super::short(&["build".to_owned()]).unwrap_or_default(),
+            ),
+        ] {
+            assert!(text.contains(label), "{asked}: {text}");
+        }
+    }
+
+    /// a second paragraph in a command's about made clap put each option's text on a line of
+    /// its own in `-h`, unlike every other command.
+    #[test]
+    fn every_short_help_puts_the_text_beside_each_option() {
+        let root = args::Args::command();
+        for command in root.get_subcommands() {
+            let name = command.get_name();
+            let text = super::short(&[name.to_owned()]).unwrap_or_default();
+            for line in text
+                .lines()
+                .filter(|line| line.trim_start().starts_with('-'))
+            {
+                assert!(line.trim().contains("  "), "{name} -h: {line}");
+            }
         }
     }
 
@@ -866,10 +1029,10 @@ mod tests {
             .unwrap_err()
             .render()
             .to_string();
-        let listed = full
+        let listed: String = full
             .lines()
-            .find(|line| line.starts_with("help topics: "))
-            .unwrap_or_default();
+            .filter(|line| line.starts_with("help topics: ") || line.starts_with("for agents"))
+            .collect();
         for (name, _) in TOPICS {
             assert!(argument.contains(name), "{argument} lacks {name}");
             assert!(details.contains(name), "{details} lacks {name}");
@@ -879,6 +1042,24 @@ mod tests {
         for line in lines.chain(unknown.help.as_deref()) {
             assert!(line.chars().count() <= 56, "{line}");
         }
+    }
+
+    /// a topic is found from a short form of its name, as `env`, when only one starts so.
+    #[test]
+    fn a_shortened_topic_is_suggested_whole() {
+        for (asked, meant) in [("env", "environment"), ("exit", "exit-codes")] {
+            let error = super::unknown(&[asked.to_owned()]);
+            assert_eq!(
+                error.help.as_deref(),
+                Some(format!("did you mean `fetchloom help {meant}`?").as_str()),
+                "{asked}"
+            );
+        }
+        // `co` starts concepts, completions and more; too short and too many to choose from
+        assert_eq!(
+            super::unknown(&["co".to_owned()]).help.as_deref(),
+            Some("`fetchloom --help` lists the commands")
+        );
     }
 
     /// moving the examples up keeps every line the help had, its arguments named as its usage

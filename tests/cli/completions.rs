@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::support::{Result, Sandbox, command_help, text};
 
 /// each shell, a line only its script has, and the text that completes `fl` the same way for
-/// every way the shell may load the script.
+/// every way the shell may load the script, where fl runs fetchloom.
 const SHELLS: [(&str, &str, &[&str]); 5] = [
     (
         "bash",
@@ -41,11 +41,44 @@ const SHELLS: [(&str, &str, &[&str]); 5] = [
     ),
 ];
 
+/// fl as a file on PATH.
+const SHORT: &str = if cfg!(windows) { "fl.exe" } else { "fl" };
+
+/// a folder holding fl as an installer makes it, a link to fetchloom, for PATH; on windows, where
+/// a link needs rights a test may lack, the python package's starter.
+fn linked_fl(sandbox: &Sandbox) -> Result<std::path::PathBuf> {
+    let linked = sandbox.folder("linked")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(crate::support::executable(), linked.join(SHORT))?;
+    #[cfg(not(unix))]
+    std::fs::write(linked.join(SHORT), "from fetchloom.__main__ import main\n")?;
+    Ok(linked)
+}
+
+/// each script completes fl only where fl runs this fetchloom, as the installers' link does; a
+/// program of someone else's called fl keeps its own completions.
 #[test]
 fn completions_print_a_script_for_each_shell() -> Result {
     let sandbox = Sandbox::new()?;
+    let linked = linked_fl(&sandbox)?;
+    let other = sandbox.folder("other")?;
+    std::fs::write(other.join(SHORT), "another program")?;
     for (shell, marker, short) in SHELLS {
-        let output = sandbox.run(&["completions", shell])?;
+        let elsewhere = sandbox
+            .command(&["completions", shell])
+            .env("PATH", &other)
+            .output()?;
+        let script = text(&elsewhere.stdout)?;
+        for line in short {
+            assert!(
+                !script.contains(line),
+                "{shell} completes another fl: {line}"
+            );
+        }
+        let output = sandbox
+            .command(&["completions", shell])
+            .env("PATH", &linked)
+            .output()?;
         assert!(
             output.status.success(),
             "{shell}: {}",
@@ -146,7 +179,11 @@ fn completions_have_their_own_help() -> Result {
 fn bash_loads_the_script() -> Result {
     let sandbox = Sandbox::new()?;
     let script = sandbox.folder("scripts")?.join("fetchloom.bash");
-    std::fs::write(&script, sandbox.run(&["completions", "bash"])?.stdout)?;
+    let printed = sandbox
+        .command(&["completions", "bash"])
+        .env("PATH", linked_fl(&sandbox)?)
+        .output()?;
+    std::fs::write(&script, printed.stdout)?;
     let complete = r#". "$1" && complete -p fetchloom && spec=$(complete -p fl) && echo "$spec" &&
         function=${spec#*-F } && function=${function%% *} &&
         COMP_WORDS=(fl ca) COMP_CWORD=1 COMP_LINE="fl ca" COMP_POINT=5 &&
@@ -246,9 +283,58 @@ fn bash_completes_the_dataset_names_data_toml_has() -> Result {
     assert_eq!(offered(&work, "fetchloom ca")?, ["cache"]);
     assert_eq!(offered(&work, "fetchloom sync --lo")?, ["--locked"]);
     assert_eq!(
+        offered(&work, "fetchloom settings set ca")?,
+        ["cache", "cache_budget"]
+    );
+    assert_eq!(offered(&work, "fetchloom settings unset jo")?, ["jobs"]);
+    // after `path <name>/`, what the dataset's folder holds, one folder at a time
+    let iris = work.join("data").join("iris");
+    std::fs::create_dir_all(iris.join("extra"))?;
+    for file in [
+        "Iris.csv",
+        "extra/a.csv",
+        ".hidden",
+        "ir$(echo RAN >&2)x.csv",
+    ] {
+        std::fs::write(iris.join(file), "x")?;
+    }
+    assert_eq!(
+        offered(&work, "fetchloom path iris/")?,
+        ["iris/Iris.csv", "iris/extra/"]
+    );
+    assert_eq!(offered(&work, "fetchloom path iris/ex")?, ["iris/extra/"]);
+    assert_eq!(
+        offered(&work, "fetchloom path iris/extra/")?,
+        ["iris/extra/a.csv"]
+    );
+    assert_eq!(
         offered(&elsewhere, "fetchloom path ir")?,
         Vec::<String>::new()
     );
+    Ok(())
+}
+
+/// a data.toml that is no file, such as a fifo, is never opened, so a tab never waits on it.
+#[cfg(unix)]
+#[test]
+fn names_never_open_a_data_toml_that_is_no_file() -> Result {
+    let sandbox = Sandbox::new()?;
+    let manifest = sandbox.work().join("data.toml");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&manifest)
+            .status()?
+            .success()
+    );
+    // a read of the fifo would wait for this writer, then offer the name it writes
+    std::thread::spawn(move || {
+        if let Ok(mut writer) = std::fs::OpenOptions::new().write(true).open(manifest) {
+            let _ = std::io::Write::write_all(&mut writer, b"[datasets.iris]\nref = \"x\"\n");
+        }
+    });
+    let output = sandbox.run(&["completions", "bash", "--names=ir", "--", "path"])?;
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stdout)?);
+    assert!(output.stdout.is_empty(), "{}", text(&output.stdout)?);
     Ok(())
 }
 
