@@ -52,6 +52,12 @@ pub(super) struct AddProject {
 }
 
 impl AddProject {
+    /// whether the add begins the project, its first pins: there was no data.lock when it read
+    /// the project, as with a hand-written data.toml or none.
+    pub(super) fn begins(&self) -> bool {
+        self.lock_text.is_none()
+    }
+
     /// reads data.toml and data.lock as the add finds them once it holds the project.
     fn read(&mut self) -> Result<(), Error> {
         if self.project.manifest_path().is_file() {
@@ -701,7 +707,7 @@ async fn add_held(
         &[],
     )
     .await
-    .map_err(|error| some_missing(error, &names[0], kept))
+    .map_err(|error| page_by_flag(some_missing(error, &names[0], kept), &names[0]))
     .map_err(|error| on_lines(error, None, std::slice::from_ref(&typed_line)))?;
     let [name] = names;
     let private = private_origins(&work, [&parsed.reference]);
@@ -711,7 +717,7 @@ async fn add_held(
         &new_manifest,
         (&name, has_files),
         here,
-        starting,
+        (starting, adding.begins()),
         &private,
     )?;
     Ok(Report {
@@ -860,6 +866,25 @@ fn typed(mut error: Error, several: bool) -> Error {
             .as_deref()
             .and_then(|help| typed_help(help, several))
         {
+            failure.help = Some(help);
+        }
+    }
+    error
+}
+
+/// `error` of the add's downloads with its help saying to ask for a web page through `name`'s
+/// data.toml entry, which this add did not write: the add's own flag asks for it instead.
+fn page_by_flag(mut error: Error, name: &str) -> Error {
+    let entry = super::fetch::page_entry(name);
+    let flagged = |help: &str| {
+        help.contains(&entry)
+            .then(|| help.replace(&entry, super::fetch::PAGE_FLAG))
+    };
+    if let Some(help) = error.help.as_deref().and_then(flagged) {
+        error = error.help(help);
+    }
+    for failure in &mut error.failures {
+        if let Some(help) = failure.help.as_deref().and_then(flagged) {
             failure.help = Some(help);
         }
     }
@@ -1137,6 +1162,10 @@ async fn preview_add(
 /// brings the project in line with `manifest`, the add's data.toml, `updated` its text when the add
 /// changes it. every byte goes into the cache before data.toml or data.lock is written, so an add
 /// cut off while it downloads has changed nothing; a later failure or stop puts both back.
+#[expect(
+    clippy::too_many_lines,
+    reason = "each step guards the next write, so they read best in order"
+)]
 pub(super) async fn sync_add(
     work: &Loop<'_>,
     adding: &AddProject,
@@ -1167,8 +1196,9 @@ pub(super) async fn sync_add(
     }
     // a lock whose files cannot all land is refused before anything is written, so data.lock
     // never pins what no sync can place
-    let plan = plan::from_cache_adding(manifest, &lock, &work.cache, names)?;
-    let placing = work.prepare(manifest, &lock, plan, false, survey).await?;
+    let placed = super::drop::placed_adding(manifest, names, &survey);
+    let plan = plan::from_cache_adding(&placed, &lock, &work.cache, names)?;
+    let placing = work.prepare(&placed, &lock, plan, false, survey).await?;
     if pinning.is_none() {
         pinning = pinning_line(work, names);
     }
@@ -1291,17 +1321,18 @@ fn lock_changed_meanwhile() -> Error {
     .help("your change is kept. run the same add again; what it downloaded is in the cache")
 }
 
-/// the last lines of an add of the dataset `added`, a name and whether it has files.
+/// the last lines of an add of the dataset `added`, a name and whether it has files, in a project
+/// it is `starting`, or whose first pins it `begins`, as [`AddProject::begins`] tells.
 pub(super) fn render_add(
     work: &Loop<'_>,
     manifest: &Manifest,
     added: (&str, bool),
     here: &Path,
-    starting: bool,
+    (starting, begins): (bool, bool),
     private: &[url::Origin],
 ) -> Result<(), Error> {
     tell_started(work, starting);
-    ignore_data(work, manifest, starting)?;
+    ignore_data(work, manifest, starting || begins)?;
     tell_added(work, manifest, added, here, private);
     Ok(())
 }
@@ -1369,13 +1400,13 @@ fn close(work: &Loop<'_>, private: &[url::Origin]) {
         ));
         return;
     }
-    let quoted: Vec<String> = private
+    let words: Vec<String> = private
         .iter()
-        .map(|origin| format!("\"{}\"", origin.ascii_serialization()))
+        .map(|origin| crate::suggested::shell_word(&origin.ascii_serialization()).into_owned())
         .collect();
     context.output.next(&format!(
-        "commit {committed}; anyone who clones adds `allowed_origins = [{}]` to their settings file, then runs `fetchloom sync`",
-        quoted.join(", ")
+        "commit {committed}; anyone who clones runs `fetchloom settings set allowed_origins {}`, with any origins they list already, then `fetchloom sync`",
+        words.join(" ")
     ));
 }
 

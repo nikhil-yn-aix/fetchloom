@@ -69,11 +69,11 @@ impl Report {
 }
 
 /// says what [`ignore_data`] would add to .gitignore, or what a person adds by hand. a project
-/// with no data.toml yet, as a dry run of its start leaves it, is told as one starting.
+/// with no data.lock yet, as a dry run leaves it, is told as one the run begins.
 pub(super) fn preview_ignore(work: &Loop<'_>, manifest: &Manifest) -> Result<(), Error> {
     let output = &work.context.output;
-    let starting = std::fs::symlink_metadata(work.project.manifest_path()).is_err();
-    match work.project.ignored_in_git(&manifest.data_dir, starting)? {
+    let begins = std::fs::symlink_metadata(work.project.root.join(lock::FILE)).is_err();
+    match work.project.ignored_in_git(&manifest.data_dir, begins)? {
         Ignore::Add(_) => output.step(
             "Would add",
             &format!(
@@ -86,15 +86,11 @@ pub(super) fn preview_ignore(work: &Loop<'_>, manifest: &Manifest) -> Result<(),
     Ok(())
 }
 
-/// adds the data folder's rule to .gitignore inside git, and outside it for a project `starting`,
-/// saying so only when it added the line.
-pub(super) fn ignore_data(
-    work: &Loop<'_>,
-    manifest: &Manifest,
-    starting: bool,
-) -> Result<(), Error> {
+/// adds the data folder's rule to .gitignore inside git, and outside it for a run that `begins`
+/// the project, its first pins, saying so only when it added the line.
+pub(super) fn ignore_data(work: &Loop<'_>, manifest: &Manifest, begins: bool) -> Result<(), Error> {
     let output = &work.context.output;
-    match work.project.ignore_in_git(&manifest.data_dir, starting)? {
+    match work.project.ignore_in_git(&manifest.data_dir, begins)? {
         Ignore::Add(_) => output.step(
             "Ignored",
             &format!(
@@ -107,18 +103,26 @@ pub(super) fn ignore_data(
     Ok(())
 }
 
-/// warns, where `ignore` says .gitignore is one fetchloom never edits, with the line that keeps
-/// the data folder out of git.
+/// warns, where `ignore` says fetchloom leaves the data folder's line out of .gitignore, why and
+/// what a person can do: add the line by hand, or give the data a folder of its own.
 fn by_hand(output: &Output, manifest: &Manifest, ignore: &Ignore) {
-    if let Ignore::ByHand { rule, why } = ignore {
-        output.warn_with(
+    let data_dir = &manifest.data_dir;
+    match ignore {
+        Ignore::ByHand { rule, why } => output.warn_with(
             Warning::GitIgnoreUnedited,
             &format!(".gitignore is {why}, which fetchloom never edits"),
+            &format!("to keep {data_dir}/ out of git, add the line {rule} to it by hand"),
+        ),
+        Ignore::Tracked { rule } => output.warn_with(
+            Warning::GitIgnoreUnedited,
             &format!(
-                "to keep {}/ out of git, add the line {rule} to it by hand",
-                manifest.data_dir
+                "git tracks files in {data_dir}/, so fetchloom leaves it out of .gitignore, which would hide new files there from git"
             ),
-        );
+            &format!(
+                "set data_dir in [project] in data.toml to a folder that holds only data, or add the line {rule} to .gitignore yourself"
+            ),
+        ),
+        Ignore::Done | Ignore::Add(_) => {}
     }
 }
 
@@ -435,6 +439,8 @@ async fn sync_held(
             .await
             .map(|report| (report, None));
     }
+    // no data.lock yet means this sync begins the project, which outside git still wants the rule
+    let begins = read.is_none();
     let old = read.map(|(lock, _)| lock);
     let work = Loop::new(context, &project, Arc::new(context.net()), open_cache()?)
         .within(scope)
@@ -457,7 +463,7 @@ async fn sync_held(
     )
     .await?;
     // a project that became a git repository after its add gets its ignore rule now
-    ignore_data(&work, &manifest, false)?;
+    ignore_data(&work, &manifest, begins)?;
     let closing = closing(
         &project,
         &manifest,
@@ -1054,7 +1060,7 @@ async fn preview_lock(
         .jobs
         .iter()
         .map(|job| Download {
-            path: job.label.clone(),
+            path: super::fetch::foreseen(job),
             size: job.fetch.expect.size,
         })
         .collect();
@@ -1417,8 +1423,9 @@ async fn sync_surveyed(
         verify: _,
         read,
     } = run;
-    super::drop::brought_back(&mut survey, &work.scope);
-    let left_out = super::drop::placed_by(manifest, &work.scope, &survey.state.dropped);
+    let named = work.named();
+    super::drop::brought_back(&mut survey, &named);
+    let left_out = super::drop::placed_naming(manifest, &work.scope, &named, &survey.state.dropped);
     let manifest = &*left_out;
     let seen = match read {
         Read::Settled(seen) => {
@@ -1789,7 +1796,18 @@ pub(super) async fn hold_until<T>(
             return Ok(Waited::Ready(answer));
         }
         match project.hold(command)? {
-            Hold::Held(held) => return Ok(Waited::Held(held)),
+            Hold::Held(mut held) => {
+                if let Some(path) = held.removed_unread() {
+                    context.output.warn(
+                        Warning::ProjectOwnerRemoved,
+                        &format!(
+                            "removed {}, which no fetchloom wrote, as a cloned project can hold, and went on",
+                            path.display()
+                        ),
+                    );
+                }
+                return Ok(Waited::Held(held));
+            }
             Hold::Busy(holder) if !told => {
                 // the line about the other fetchloom says what the wait is
                 drop(setup.take());
