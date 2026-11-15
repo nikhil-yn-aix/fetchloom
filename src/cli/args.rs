@@ -18,7 +18,7 @@ mod examples {
   fetchloom add ./flowers    # files on this machine, copied into the cache
   fetchloom add -i links.txt    # a dataset for each link in a list
 
-on disk: writes data.toml, data.lock and data/<name>, and adds data/ to a git project's .gitignore. an imported folder is only read. --dry-run writes nothing";
+on disk: writes data.toml, data.lock and data/<name>, and adds data/ to a git project's .gitignore. an imported folder is only read. --no-sync writes only data.toml and data.lock. --dry-run writes nothing";
 
     pub(super) const REMOVE: &str = "examples:
   fetchloom remove iris
@@ -33,6 +33,12 @@ on disk: edits data.toml and data.lock, and deletes the unchanged files it place
   fetchloom exclude data/eeg/sub-07 --json
 
 on disk: edits data.toml, and data.lock for files a source lists, and deletes the unchanged files it names from data/. --dry-run writes nothing";
+
+    pub(super) const DROP: &str = "examples:
+  fetchloom drop pets    # free its space here; data.toml and data.lock keep it
+  fetchloom drop pets --dry-run    # check where its files are, freeing nothing
+
+on disk: deletes the unchanged files fetchloom placed for the datasets in data/ and their files in the cache that no other dataset or project needs, and notes in .fetchloom/state that they are dropped here. it first asks the mirrors and sources whether they still have each file. `fetchloom sync <name>` brings one back. --dry-run writes nothing";
 
     pub(super) const SYNC: &str = "examples:
   fetchloom sync    # put every file data.lock lists in the data folder
@@ -67,6 +73,14 @@ on disk: runs each step that needs it in a folder of its own in the cache, write
   fetchloom status --json
 
 on disk: nothing. it reads data.toml, data.lock and data/. --sources also asks each mirror and source over the network, one small request a file";
+
+    pub(super) const DIFF: &str = "examples:
+  fetchloom diff    # data.lock now against HEAD's, file lists too
+  fetchloom diff main    # this branch and its uncommitted work against main
+  fetchloom diff HEAD~1 HEAD --json    # what the last commit changed
+  fetchloom diff -q origin/main    # a line for each dataset alone
+
+on disk: nothing. it reads data.lock and data.lock.d from git's objects, and from the project folder when no second commit is named";
 
     pub(super) const LIST: &str = "examples:
   fetchloom list
@@ -103,8 +117,23 @@ on disk: nothing when the dataset is ready. otherwise it syncs that dataset alon
     pub(super) const SETTINGS: &str = "examples:
   fetchloom settings
   fetchloom settings --json
+  fetchloom settings set push_to /mnt/lab/fetchloom
+  fetchloom settings unset jobs
 
-on disk: nothing. it reads the FETCHLOOM_* variables and the settings file";
+on disk: nothing. it reads the FETCHLOOM_* variables and the settings file. `settings set` and `settings unset` change the settings file";
+
+    pub(super) const SET: &str = "examples:
+  fetchloom settings set jobs 16
+  fetchloom settings set push_to /mnt/lab/fetchloom
+  fetchloom settings set mirrors /mnt/lab/fetchloom https://data.lab.example
+
+on disk: writes the one setting into the settings file, which FETCHLOOM_SETTINGS names, else settings.toml in fetchloom's folder, making both when missing. comments and other settings stay. a value runs would refuse writes nothing";
+
+    pub(super) const UNSET: &str = "examples:
+  fetchloom settings unset jobs
+  fetchloom settings unset mirrors
+
+on disk: takes the one setting out of the settings file. comments and other settings stay";
 
     pub(super) const CACHE: &str = "examples:
   fetchloom cache
@@ -397,6 +426,7 @@ fn linked(root: clap::Command) -> clap::Command {
         "cache gc" => format!("{SITE}user/commands/cache/#gc"),
         "cache verify" => format!("{SITE}user/commands/cache/#verify"),
         "auth login" | "auth logout" => format!("{SITE}user/commands/auth/"),
+        "settings set" | "settings unset" => format!("{SITE}user/commands/settings/"),
         _ => format!("{SITE}user/commands/{name}/"),
     };
     let append = |command: clap::Command, line: String| {
@@ -537,6 +567,10 @@ pub(crate) enum Command {
     #[command(override_usage = "fetchloom exclude [options] <path>...", help_template = TEMPLATE, mut_arg("dry_run", |arg| arg.help(LOCAL_DRY_RUN)), after_help = examples::EXCLUDE)]
     Exclude(Exclude),
 
+    /// free a dataset's space here, keeping it in data.lock
+    #[command(override_usage = "fetchloom drop [options] <name>...", help_template = TEMPLATE, mut_arg("dry_run", |arg| arg.help(DROP_DRY_RUN)), after_help = examples::DROP)]
+    Drop(Drop),
+
     /// put the files data.lock lists into the data folder
     #[command(override_usage = "fetchloom sync [options] [name]...", help_template = TEMPLATE, after_help = examples::SYNC)]
     Sync(Sync),
@@ -546,12 +580,18 @@ pub(crate) enum Command {
     Lock(Lock),
 
     /// run the recipes and record their results in data.lock
+    ///
+    /// `fetchloom build` and recipes are experimental: later versions may change them.
     #[command(override_usage = "fetchloom build [options] [name]...", help_template = TEMPLATE, mut_arg("dry_run", |arg| arg.help(BUILD_DRY_RUN)), after_help = examples::BUILD)]
     Build(Build),
 
     /// list files that are missing, changed locally or extra
     #[command(override_usage = "fetchloom status [options]", help_template = TEMPLATE, after_help = examples::STATUS)]
     Status(Status),
+
+    /// show what data.lock and its file lists changed between commits
+    #[command(override_usage = "fetchloom diff [options] [from] [to]", help_template = TEMPLATE, after_help = examples::DIFF)]
+    Diff(Diff),
 
     /// list the project's datasets: source, size and folder
     #[command(override_usage = "fetchloom list [options] [name]", help_template = TEMPLATE, after_help = examples::LIST)]
@@ -573,8 +613,8 @@ pub(crate) enum Command {
     #[command(override_usage = "fetchloom cache [options] [command]", help_template = TEMPLATE, subcommand_help_heading = "commands", subcommand_value_name = "command", after_help = examples::CACHE)]
     Cache(Cache),
 
-    /// show each setting, its value and where it came from
-    #[command(override_usage = "fetchloom settings [options]", help_template = TEMPLATE, after_help = examples::SETTINGS)]
+    /// show each setting, or change one in the settings file
+    #[command(override_usage = "fetchloom settings [options] [command]", help_template = TEMPLATE, subcommand_help_heading = "commands", subcommand_value_name = "command", after_help = examples::SETTINGS)]
     Settings(Settings),
 
     /// fetch something once, without a project
@@ -604,10 +644,12 @@ impl Command {
             Command::Add(_) => "add",
             Command::Remove(_) => "remove",
             Command::Exclude(_) => "exclude",
+            Command::Drop(_) => "drop",
             Command::Sync(_) => "sync",
             Command::Lock(_) => "lock",
             Command::Build(_) => "build",
             Command::Status(_) => "status",
+            Command::Diff(_) => "diff",
             Command::List(_) => "list",
             Command::Export(_) => "export",
             Command::Push(_) => "push",
@@ -619,7 +661,13 @@ impl Command {
             Command::Cache(Cache {
                 action: Some(CacheAction::Verify),
             }) => "cache verify",
-            Command::Settings(_) => "settings",
+            Command::Settings(Settings { action: None }) => "settings",
+            Command::Settings(Settings {
+                action: Some(SettingsAction::Set(_)),
+            }) => "settings set",
+            Command::Settings(Settings {
+                action: Some(SettingsAction::Unset(_)),
+            }) => "settings unset",
             Command::Get(_) => "get",
             Command::Search(_) => "search",
             Command::Auth(Auth { action: None }) => "auth",
@@ -666,10 +714,11 @@ impl Command {
         match self {
             Command::Add(add) => !add.web_page || add.dry.dry_run,
             Command::Status(_)
+            | Command::Diff(_)
             | Command::List(_)
             | Command::Path(_)
             | Command::Push(_)
-            | Command::Settings(_)
+            | Command::Settings(Settings { action: None })
             | Command::Search(_)
             | Command::Completions(_)
             | Command::Help(_)
@@ -686,13 +735,15 @@ impl Command {
             Command::Get(get) => (!get.force && !get.web_page) || get.dry.dry_run,
             Command::Remove(Remove { dry, .. })
             | Command::Exclude(Exclude { dry, .. })
+            | Command::Drop(Drop { dry, .. })
             | Command::Build(Build { dry, .. })
             | Command::Cache(Cache {
                 action: Some(CacheAction::Gc(Gc { dry, .. })),
             }) => dry.dry_run,
             Command::Auth(Auth {
                 action: Some(AuthAction::Login(_) | AuthAction::Logout(_)),
-            }) => false,
+            })
+            | Command::Settings(Settings { action: Some(_) }) => false,
         }
     }
 }
@@ -853,6 +904,10 @@ pub(crate) struct Filter {
 /// `--dry-run` help for commands that never ask a source anything.
 const LOCAL_DRY_RUN: &str = "show what would change on disk without changing it";
 
+/// `--dry-run` help for `drop`, which still asks the mirrors and sources.
+const DROP_DRY_RUN: &str =
+    "ask where each file is found and show what would be freed, deleting nothing";
+
 /// `--dry-run` help for `build`, which says what would run.
 const BUILD_DRY_RUN: &str =
     "say what each step would run, what it reads and where its result goes; run nothing";
@@ -907,6 +962,12 @@ pub(crate) struct Add {
     #[arg(long, help_heading = "options")]
     pub(crate) web_page: bool,
 
+    /// download nothing: record each file in data.lock by the size and SHA-256 or MD5 its
+    /// source states, for a later `fetchloom sync` to download and check. refused when the
+    /// source states neither for some file, and for files on this machine
+    #[arg(long, conflicts_with = "input_file", help_heading = "options")]
+    pub(crate) no_sync: bool,
+
     #[command(flatten)]
     pub(crate) dry: DryRun,
 }
@@ -929,6 +990,20 @@ pub(crate) struct Exclude {
     /// already
     #[arg(value_name = "path", required = true, help_heading = "arguments")]
     pub(crate) paths: Vec<PathBuf>,
+
+    #[command(flatten)]
+    pub(crate) dry: DryRun,
+}
+
+/// free a dataset's space here, keeping it in data.lock
+#[derive(Clone, Debug, clap::Args)]
+pub(crate) struct Drop {
+    /// the datasets' names in data.toml. each is freed only once every one of its files is
+    /// found elsewhere: on a folder mirror whose copy still hashes right, or at a web mirror or
+    /// its source at its size; a recipe's result, or a dataset added from a folder, only on a
+    /// mirror
+    #[arg(value_name = "name", required = true, help_heading = "arguments")]
+    pub(crate) names: Vec<String>,
 
     #[command(flatten)]
     pub(crate) dry: DryRun,
@@ -994,7 +1069,8 @@ pub(crate) struct Status {
 /// bring data.lock in line with data.toml
 #[derive(Clone, Debug, clap::Args)]
 pub(crate) struct Lock {
-    /// check sources again for newer data, keeping any version data.toml names
+    /// check sources again for newer data, keeping any version data.toml names. without it, a
+    /// dataset keeps the version data.lock records, even once data.toml names none
     #[arg(long, value_name = "name", num_args = 0.., help_heading = "options")]
     pub(crate) upgrade: Option<Vec<String>>,
 
@@ -1052,9 +1128,58 @@ pub(crate) struct Build {
     pub(crate) dry: DryRun,
 }
 
-/// show each setting, its value and where it came from
+/// show each setting, its value and where it came from, or change one in the settings file
 #[derive(Clone, Debug, clap::Args)]
-pub(crate) struct Settings {}
+pub(crate) struct Settings {
+    #[command(subcommand)]
+    pub(crate) action: Option<SettingsAction>,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub(crate) enum SettingsAction {
+    /// save a setting in the settings file, for every run on this machine
+    #[command(override_usage = "fetchloom settings set [options] <key> <value>...", help_template = TEMPLATE, after_help = examples::SET)]
+    Set(SetSetting),
+
+    /// take a setting out of the settings file, so its default holds again
+    #[command(override_usage = "fetchloom settings unset [options] <key>", help_template = TEMPLATE, after_help = examples::UNSET)]
+    Unset(UnsetSetting),
+}
+
+/// options of `settings set`.
+#[derive(Clone, Debug, clap::Args)]
+pub(crate) struct SetSetting {
+    /// the setting, as `fetchloom settings` names it, such as `jobs` or `push_to`
+    #[arg(value_name = "key", help_heading = "arguments")]
+    pub(crate) key: String,
+
+    /// its value. a list, such as mirrors, takes several, separated by spaces or commas, and
+    /// they replace the whole list. a relative folder is taken from the current folder
+    #[arg(value_name = "value", required = true, num_args = 1.., help_heading = "arguments")]
+    pub(crate) values: Vec<String>,
+}
+
+/// options of `settings unset`.
+#[derive(Clone, Debug, clap::Args)]
+pub(crate) struct UnsetSetting {
+    /// the setting, as `fetchloom settings` names it, such as `jobs` or `push_to`
+    #[arg(value_name = "key", help_heading = "arguments")]
+    pub(crate) key: String,
+}
+
+/// show what data.lock and its file lists changed between commits
+#[derive(Clone, Debug, clap::Args)]
+pub(crate) struct Diff {
+    /// the commit to compare from, as git names it, such as HEAD~1, main or a tag; HEAD when
+    /// none is named
+    #[arg(value_name = "from", help_heading = "arguments")]
+    pub(crate) from: Option<String>,
+
+    /// the commit to compare with; the project folder as it is now, uncommitted changes and
+    /// all, when none is named
+    #[arg(value_name = "to", help_heading = "arguments")]
+    pub(crate) to: Option<String>,
+}
 
 /// list the project's datasets, or the files of one
 #[derive(Clone, Debug, clap::Args)]

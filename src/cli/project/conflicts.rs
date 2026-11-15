@@ -1,16 +1,22 @@
 //! `fetchloom lock` where a git merge left both sides in data.toml or data.lock, merged a dataset
 //! at a time, each side whole from git where it can tell, with nothing resolved or downloaded.
 
+use std::fmt::Write as _;
+use std::path::Path;
+
 use super::{Changes, Report, committed, dry_run_done};
 use crate::cli::Context;
 use crate::cli::args;
+use crate::cli::sync::{Scope, tell_stale};
 use crate::error::{Error, Kind};
 use crate::output::Warning;
+use crate::project::Project;
+use crate::project::git::{self, Operation};
 use crate::project::lock::merge::markers::{self, Sides};
 use crate::project::lock::merge::{self, Choices, Merged, Side, Summary};
 use crate::project::lock::{self, Lock};
 use crate::project::manifest::{self, Manifest};
-use crate::project::{Project, git};
+use crate::units;
 
 /// data.toml and data.lock as a merge left them, with sides for each holding conflict lines.
 struct Conflicted {
@@ -43,20 +49,42 @@ pub(super) fn merge(
     let Some(conflicted) = read(project)? else {
         return Ok(None);
     };
+    let program = std::env::var_os("PATH").and_then(|path| git::find(Some(&path), &project.root));
     if conflicted.manifest_sides.is_none() && conflicted.lock_sides.is_none() {
         if choices.is_empty() {
             return Ok(None);
         }
-        return Err(Error::new(
-            Kind::Usage,
-            "--ours and --theirs choose a side in a merge, and neither data.toml nor data.lock holds git's conflict lines",
-        )
-        .help("run `fetchloom lock` without them"));
+        return Err(nothing_to_choose(
+            &conflicted,
+            program.as_deref(),
+            &project.root,
+        ));
     }
     let (manifest, lock) = sides(project, &conflicted);
     let told = |line: &str| context.output.detail(line);
-    let merged = merge::merge(&manifest, lock.as_ref(), &choices, &project.root, &told)
-        .map_err(|error| in_project(error, project))?;
+    let committed = |side: Side, part: &str| {
+        git::in_commit(
+            program.as_deref()?,
+            &project.root,
+            part,
+            side == Side::Theirs,
+        )
+    };
+    let merged = merge::merge(
+        &manifest,
+        lock.as_ref(),
+        &choices,
+        &project.root,
+        &told,
+        program.is_some().then_some(&committed),
+    )
+    .map_err(|error| {
+        whose(
+            in_project(error, project),
+            program.as_deref(),
+            &project.root,
+        )
+    })?;
     for warning in &merged.warnings {
         context.output.warn(Warning::MergeFormatting, warning);
     }
@@ -87,6 +115,36 @@ pub(super) fn merge(
         changes: args.dry.dry_run.then(Changes::default),
         merge: Some(merged.summary),
     }))
+}
+
+/// the refusal of `--ours` or `--theirs` where neither file holds git's conflict lines, as after a
+/// side was chosen: while git is still in the merge, `git checkout -m` brings the lines back.
+fn nothing_to_choose(conflicted: &Conflicted, git: Option<&Path>, root: &Path) -> Error {
+    let error = Error::new(
+        Kind::Usage,
+        "--ours and --theirs choose a side in a merge, and neither data.toml nor data.lock holds git's conflict lines",
+    );
+    let Some(operation) = git.and_then(|git| git::operation(git, root)) else {
+        return error.help("run `fetchloom lock` without them");
+    };
+    let operation = match operation {
+        Operation::Merge => "merge",
+        Operation::Rebase => "rebase",
+        Operation::CherryPick => "cherry-pick",
+        Operation::Revert => "revert",
+    };
+    let files = if conflicted.lock.is_some() {
+        "data.toml data.lock"
+    } else {
+        "data.toml"
+    };
+    error
+        .detail(format!(
+            "the git {operation} is still under way, so a side chosen before can be chosen again"
+        ))
+        .help(format!(
+            "bring back git's conflict lines with `git checkout -m {files}`, then run the same command again"
+        ))
 }
 
 fn choices(args: &args::Lock) -> Result<Choices, Error> {
@@ -180,6 +238,44 @@ fn same(text: &str, whole: Option<[String; 2]>) -> Sides {
     }
 }
 
+/// `error`, a merge that needs a choice, with whose each side is and its commit, since a rebase
+/// turns git's ours and theirs around from the branch a person is on. any other error stays as
+/// it is.
+fn whose(mut error: Error, git: Option<&Path>, root: &Path) -> Error {
+    let Some((git, operation)) = git
+        .filter(|_| error.kind == Kind::Unconfirmed)
+        .and_then(|git| Some((git, git::operation(git, root)?)))
+    else {
+        return error;
+    };
+    let [our_role, their_role] = match operation {
+        Operation::Merge => ["the branch you are on", "the branch you are merging"],
+        Operation::Rebase => [
+            "the branch you are rebasing onto",
+            "your commit being replayed",
+        ],
+        Operation::CherryPick => ["the branch you are on", "the commit you are picking"],
+        Operation::Revert => [
+            "the branch you are on",
+            "the commit before the one you are reverting",
+        ],
+    };
+    for (side, role, commit) in [
+        ("ours", our_role, "HEAD"),
+        ("theirs", their_role, operation.theirs()),
+    ] {
+        let mut line = format!("{side} is {role}");
+        if let Some(commit) = git::commit(git, root, commit) {
+            let _ = write!(line, ": {}", units::clip(&commit, SUBJECT, "\u{2026}"));
+        }
+        error = error.detail(line);
+    }
+    error
+}
+
+/// the most columns a commit's short name and subject take in a message.
+const SUBJECT: usize = 72;
+
 /// `error` with the project beside what the merge found, so `--json` names both.
 fn in_project(error: Error, project: &Project) -> Error {
     let Some(result) = error.result.clone() else {
@@ -201,11 +297,14 @@ fn write(
         project.write(manifest::FILE, merged.manifest.as_bytes())?;
     }
     let mut written = Vec::new();
-    if let (Some(lock), Some(text)) = (&merged.lock, rendered) {
-        // the lists first, so data.lock never names a part that is not there yet
+    if let Some(lock) = &merged.lock {
+        // the lists first, so data.lock never names a part that is not there yet, and a part the
+        // git merge deleted, which the side kept still names, comes back
         written = project.write_lists(lock)?;
-        project.write(lock::FILE, text.as_bytes())?;
-        project.sweep_lists(lock);
+        if let Some(text) = rendered {
+            project.write(lock::FILE, text.as_bytes())?;
+            project.sweep_lists(lock);
+        }
     }
     Ok(written)
 }
@@ -224,12 +323,17 @@ fn tell(context: &Context, project: &Project, merged: &Merged, files: &str, dry_
             "{names} {are} not pinned, as neither side of data.lock pins {them} as data.toml now asks"
         ));
     }
+    let manifest = Manifest::parse(&merged.manifest).ok();
+    // a recipe's result taken from one side may be made from inputs the other side changed
+    if let (Some(manifest), Some(lock)) = (&manifest, &merged.lock) {
+        tell_stale(output, &project.root, manifest, lock, &Scope::All);
+    }
     if dry_run {
         dry_run_done(output, None);
         return;
     }
-    let data_dir = Manifest::parse(&merged.manifest).map_or_else(
-        |_| manifest::DATA_DIR.to_owned(),
+    let data_dir = manifest.map_or_else(
+        || manifest::DATA_DIR.to_owned(),
         |manifest| manifest.data_dir,
     );
     let sync = if unpinned.is_empty() {

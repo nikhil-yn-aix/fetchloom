@@ -6,6 +6,8 @@ mod auth;
 mod build;
 mod cache;
 mod completions;
+mod diff;
+mod drop;
 mod exclude;
 mod export;
 mod fetch;
@@ -742,6 +744,14 @@ pub(crate) fn run() -> ExitCode {
     };
     settings::warn_misnamed(&context.output, std::env::vars_os().map(|(name, _)| name));
     settings::warn_unread(&context.output, &var);
+    // set and unset read the settings file themselves, so one that would stop a run can be fixed
+    if let args::Command::Settings(args::Settings {
+        action: Some(action),
+    }) = &command
+    {
+        let outcome = settings::change(&context, action, global.no_config, &var);
+        return finish(&context, name, outcome, started);
+    }
     if let Err(error) = read_switches(&mut context, global.offline, &var) {
         return finish::<()>(&context, name, Err(error), started);
     }
@@ -847,6 +857,7 @@ fn reminds(command: &args::Command) -> bool {
         args::Command::Add(args) => !args.dry.dry_run,
         args::Command::Remove(args) => !args.dry.dry_run,
         args::Command::Exclude(args) => !args.dry.dry_run,
+        args::Command::Drop(args) => !args.dry.dry_run,
         args::Command::Sync(args) => !args.dry.dry_run,
         args::Command::Get(_) => true,
         _ => false,
@@ -860,6 +871,7 @@ fn spends(command: &args::Command) -> bool {
         args::Command::Add(_)
             | args::Command::Remove(_)
             | args::Command::Exclude(_)
+            | args::Command::Drop(_)
             | args::Command::Sync(_)
             | args::Command::Lock(_)
             | args::Command::Build(_)
@@ -873,6 +885,7 @@ fn spends(command: &args::Command) -> bool {
     )
 }
 
+#[expect(clippy::too_many_lines, reason = "an arm for each command")]
 fn dispatch(context: &Arc<Context>, command: args::Command, started: Instant) -> ExitCode {
     let name = Some(command.name());
     if command.locked() {
@@ -892,6 +905,10 @@ fn dispatch(context: &Arc<Context>, command: args::Command, started: Instant) ->
         }
         args::Command::Exclude(args) => {
             let outcome = block_on(context, exclude::run(context, args));
+            finish(context, name, outcome, started)
+        }
+        args::Command::Drop(args) => {
+            let outcome = block_on(context, drop::run(context, args));
             finish(context, name, outcome, started)
         }
         args::Command::Sync(args) => {
@@ -926,6 +943,7 @@ fn dispatch(context: &Arc<Context>, command: args::Command, started: Instant) ->
             });
             finish(context, name, outcome, started)
         }
+        args::Command::Diff(args) => finish(context, name, diff::run(context, args), started),
         args::Command::Export(args) => {
             // with -o, export writes a file, and with --force moves the one there aside first
             let effect = if args.output.is_some() {

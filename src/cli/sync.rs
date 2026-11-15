@@ -4,6 +4,7 @@
 mod cache_budget;
 pub(super) mod disk;
 mod draft;
+mod fill;
 pub(super) mod place;
 pub(super) mod rename;
 pub(super) mod unpack;
@@ -52,7 +53,7 @@ pub(super) enum Upgrade {
 }
 
 impl Upgrade {
-    fn includes(&self, name: &str) -> bool {
+    pub(super) fn includes(&self, name: &str) -> bool {
         match self {
             Upgrade::Nothing => false,
             Upgrade::All => true,
@@ -120,6 +121,8 @@ pub(super) struct Loop<'a> {
     readying: &'static str,
     /// whether placing follows relocking, so the first downloads tell what placing adds.
     places: AtomicBool,
+    /// whether relocking downloads the datasets only their sources' digests pin, as a sync does.
+    fills: bool,
     /// what relocking told ahead and fetched, which placing's downloads finish telling.
     ahead: Mutex<Option<Ahead>>,
 }
@@ -162,8 +165,15 @@ impl<'a> Loop<'a> {
             past_budget: AtomicBool::new(false),
             readying: "build",
             places: AtomicBool::new(false),
+            fills: false,
             ahead: Mutex::default(),
         }
+    }
+
+    /// relocking downloads each dataset in scope only its source's digests pin, and pins it whole.
+    pub(super) fn filling(mut self) -> Self {
+        self.fills = true;
+        self
     }
 
     /// says placing follows the next relock, so downloads that learn hashes tell placing's too.
@@ -290,7 +300,7 @@ impl<'a> Loop<'a> {
         let (said, them) = match unbuilt.as_slice() {
             [name] => (
                 format!(
-                    "{name}'s pinned result is not on this machine or a mirror, so it is left out"
+                    "the pinned result of {name} is not on this machine or a mirror, so it is left out"
                 ),
                 "it",
             ),
@@ -359,6 +369,7 @@ impl<'a> Loop<'a> {
                 .cloned()
                 .collect(),
             derived: Vec::new(),
+            stated: Vec::new(),
         };
         let planned = plan::inputs(manifest, &sources, &self.cache)?;
         let unknown: Vec<(String, &LockedFile)> = planned
@@ -470,6 +481,7 @@ impl<'a> Loop<'a> {
         given: Vec<Given>,
     ) -> Result<(Lock, Before), Error> {
         let existed = old.is_some();
+        let (old, given, carried) = self.stated(manifest, old, upgrade, given, true).await?;
         let Drafted {
             kept,
             mut drafts,
@@ -544,7 +556,8 @@ impl<'a> Loop<'a> {
             locked.timestamp.clone_from(&now);
             locked
         }));
-        let (lock, kept) = settled(&others, kept, drafted, results);
+        let (mut lock, kept) = settled(&others, kept, drafted, results);
+        carried.back(&mut lock);
         Ok((
             lock,
             Before {
@@ -566,6 +579,7 @@ impl<'a> Loop<'a> {
         given: Vec<Given>,
     ) -> Result<DryRelock, Error> {
         let existed = old.is_some();
+        let (old, given, carried) = self.stated(manifest, old, upgrade, given, false).await?;
         let Drafted {
             kept,
             mut drafts,
@@ -601,7 +615,8 @@ impl<'a> Loop<'a> {
             locked.timestamp.clone_from(&now);
             drafted.push(locked);
         }
-        let (lock, kept) = settled(&others, kept, drafted, results);
+        let (mut lock, kept) = settled(&others, kept, drafted, results);
+        carried.back(&mut lock);
         let before = Before {
             existed,
             others,
@@ -626,8 +641,7 @@ impl<'a> Loop<'a> {
         upgrade: &Upgrade,
         given: Vec<Given>,
     ) -> Result<Drafted, Error> {
-        let mut listed = Vec::new();
-        let mut whole = Vec::new();
+        let (mut listed, mut whole) = (Vec::new(), Vec::new());
         for given in given {
             match given {
                 Given::Listing(name, listing) => listed.push((name, listing)),
@@ -657,6 +671,7 @@ impl<'a> Loop<'a> {
         let others = Lock {
             datasets: others,
             derived: dropped,
+            stated: Vec::new(),
         };
         let mut asks = Vec::new();
         for (name, entry) in &manifest.datasets {
@@ -670,6 +685,7 @@ impl<'a> Loop<'a> {
             if self.scope.includes(name)
                 && !is_kept
                 && !is_whole
+                && !old.stated.iter().any(|stated| stated.name() == name)
                 && !drafts.iter().any(|(drafted, _)| drafted == name)
             {
                 asks.push((
@@ -1089,6 +1105,7 @@ impl<'a> Loop<'a> {
             .map_err(|error| self.as_left(error))?;
         if ahead.is_empty() {
             self.tell_downloaded(&fetched, started);
+            fetch::tell_found(&self.context.output, &called, &planned, &fetched);
             return Ok(Batch {
                 fetched,
                 ahead: None,
@@ -1718,7 +1735,7 @@ pub(super) fn tell_stale(
 pub(super) fn unbuilt_here(names: &[String]) -> Error {
     let (message, them) = match names {
         [name] => (
-            format!("{name}'s pinned result is not on this machine or a mirror"),
+            format!("the pinned result of {name} is not on this machine or a mirror"),
             "it",
         ),
         many => (
@@ -1797,6 +1814,7 @@ fn settled(
         Lock {
             datasets,
             derived: results,
+            stated: Vec::new(),
         },
         kept,
     )
@@ -2090,15 +2108,26 @@ pub(super) fn resolves_locally(reference: &Reference) -> bool {
     matches!(reference, Reference::Url(_) | Reference::Dropbox(_))
 }
 
-/// what to resolve for a changed entry: a changed filter resolves the version already locked, so
-/// tidying data.toml never moves data, while a new ref or an upgrade asks for the newest.
+/// what to resolve for a changed entry: a changed filter, or a version taken out of the ref,
+/// resolves the version already locked, so tidying data.toml never moves data, as uv keeps a
+/// locked version, while a new ref or an upgrade asks for the newest.
 fn pinned(source: &Source, previous: Option<&Locked>, upgrading: bool) -> String {
     match previous {
-        Some(locked) if !upgrading && locked.reference == source.reference => {
+        Some(locked)
+            if !upgrading
+                && (locked.reference == source.reference || keeps_version(locked, source)) =>
+        {
             locked.resolved.clone()
         }
         _ => source.reference.clone(),
     }
+}
+
+/// whether `source`'s ref is the one `locked` was pinned for with its version taken out, and
+/// `locked` pins a version of that same dataset, which a lock then keeps until an upgrade.
+pub(super) fn keeps_version(locked: &Locked, source: &Source) -> bool {
+    Reference::version_left_out(&locked.reference, &source.reference)
+        && Reference::version_left_out(&locked.resolved, &source.reference)
 }
 
 /// the download of one locked file. when its recorded link is dead, the source is asked again
@@ -2231,7 +2260,7 @@ pub(super) fn tell_raw(output: &Output, typed: &str, parsed: &Reference) {
 }
 
 /// a reference pinned to a 40-digit commit, shown cut to 7 digits as git does; data.lock keeps 40.
-fn short_revision(reference: String) -> String {
+pub(super) fn short_revision(reference: String) -> String {
     match reference.rsplit_once('@') {
         Some((head, revision))
             if revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
@@ -2302,7 +2331,12 @@ fn tell_facts(output: &Output, listing: &Listing, kept: &[Remote]) {
             "unfetchable entries",
         ));
     }
-    facts.extend(listing.license.clone());
+    facts.extend(
+        listing
+            .license
+            .as_ref()
+            .map(|license| format!("license {license}")),
+    );
     output.step("Resolved", &facts.join(" · "));
     if let Some(license) = &listing.license
         && let Some(limit) = restriction(license)
@@ -2489,6 +2523,83 @@ mod tests {
         assert!(!selected.includes("other"));
         assert!(Upgrade::All.includes("other"));
         assert!(!Upgrade::Nothing.includes("set"));
+    }
+
+    /// a version taken out of a ref resolves the one data.lock pins until an upgrade; another
+    /// version, another dataset, an `@` in a link, which names other data, or a pin of something
+    /// else than that dataset asks anew.
+    #[test]
+    fn a_version_taken_out_resolves_the_locked_one_unless_upgrading() {
+        let manifest = Manifest::parse("[datasets.set]\nref = 'kaggle:uciml/iris'\n").unwrap();
+        let entry = manifest.datasets["set"].source().unwrap();
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        for (before, resolved, now, kept) in [
+            (
+                "kaggle:uciml/iris@1",
+                "kaggle:uciml/iris@1",
+                "kaggle:uciml/iris",
+                true,
+            ),
+            (
+                "hf:datasets/x/y@main",
+                &format!("hf:datasets/x/y@{commit}"),
+                "hf:datasets/x/y",
+                true,
+            ),
+            (
+                "openneuro:ds000001@1.0.0",
+                "openneuro:ds000001@1.0.0",
+                "openneuro:ds000001",
+                true,
+            ),
+            (
+                "kaggle:uciml/iris@1",
+                "kaggle:uciml/iris@1",
+                "kaggle:uciml/iris@2",
+                false,
+            ),
+            (
+                "kaggle:uciml/iris@1",
+                "kaggle:uciml/iris@1",
+                "kaggle:uciml/wine",
+                false,
+            ),
+            (
+                "kaggle:uciml/iris",
+                "kaggle:uciml/iris@3",
+                "kaggle:uciml/iris@1",
+                false,
+            ),
+            (
+                "https://example.org/data@2",
+                "https://example.org/data@2",
+                "https://example.org/data",
+                false,
+            ),
+            (
+                "kaggle:uciml/iris@1",
+                "https://example.org/elsewhere",
+                "kaggle:uciml/iris",
+                false,
+            ),
+        ] {
+            let mut previous = locked("set");
+            previous.reference = before.to_owned();
+            previous.resolved = resolved.to_owned();
+            let mut source = entry.clone();
+            source.reference = now.to_owned();
+            let expected = if kept { resolved } else { now };
+            assert_eq!(
+                pinned(&source, Some(&previous), false),
+                expected,
+                "{before} to {now}"
+            );
+            assert_eq!(
+                pinned(&source, Some(&previous), true),
+                now,
+                "{before} to {now}"
+            );
+        }
     }
 
     #[test]
@@ -2822,6 +2933,7 @@ mod tests {
         let old = Lock {
             datasets: vec![raw],
             derived: vec![result],
+            stated: Vec::new(),
         };
         let relock = |manifest: &Manifest| {
             block_on(runner.relock(manifest, Some(old.clone()), &Upgrade::Nothing, Vec::new()))
@@ -2993,6 +3105,40 @@ mod tests {
             ),
             ["moved"],
             "only a new version is told when the bytes are a guess"
+        );
+    }
+
+    /// a license is told with its label, since a source's own may be a bare `unknown`.
+    #[test]
+    fn the_resolved_line_labels_the_license() {
+        let output = Output::new(
+            Style {
+                color: false,
+                unicode: true,
+                interactive: false,
+                watched: false,
+                links: false,
+                accessible: false,
+            },
+            Level::Normal,
+            false,
+            false,
+        );
+        let listing = Listing {
+            within: Vec::new(),
+            access: source::Access::Unknown,
+            resolved: Reference::parse("zenodo:3608990").unwrap().reference,
+            title: Some("Movie reviews".to_owned()),
+            license: Some("unknown".to_owned()),
+            doi: None,
+            files: Vec::new(),
+            unavailable: Vec::new(),
+            warnings: Vec::new(),
+        };
+        tell_resolved(&output, &listing);
+        assert_eq!(
+            output.said(),
+            ["   Resolved zenodo:3608990 · Movie reviews · 0 files · 0 B · license unknown"]
         );
     }
 

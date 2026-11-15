@@ -142,7 +142,8 @@ memory, most_files, the archive_ settings, allowed_origins, s3_buckets,
 gcs_buckets, azure_containers, drive_folders, mirrors, mirrors_only, push_to,
 build_floor and cache_budget for every run, one per line, as jobs = 16. a
 variable wins over the file.
-fetchloom settings shows each value and where it came from.
+fetchloom settings shows each value and where it came from, and
+fetchloom settings set jobs 16 saves one.
 
 keys are read as each source's own tools read them, and a variable wins over
 a key fetchloom auth login saved:
@@ -219,6 +220,8 @@ more: https://nikhil-yn-aix.github.io/fetchloom/user/reference/exit-codes/";
 /// docs page has the details; a test reads the example as data.toml.
 const RECIPES: &str = "fetchloom recipes
 
+`fetchloom build` and recipes are experimental: later versions may change them.
+
 a recipe makes a dataset from others with a command of yours, such as a
 script that cleans a raw table. write it in data.toml with from and run in
 place of ref:
@@ -237,6 +240,9 @@ shell reads: {iris} stands for a folder holding a copy of iris's files, and
 {out} for the folder the step writes its result in. code lists the files of
 the project the result depends on, such as the script, and
 env = { NAME = \"value\" } sets variables for the step alone.
+
+a recipe can also read no dataset, as a seeded simulation does: leave from
+out, and a build runs it again only when its run, code or env changes.
 
 run finds a bare program name on PATH, so for a project's own python write
 \".venv/bin/python\", on windows \".venv/Scripts/python.exe\", or start run
@@ -737,6 +743,22 @@ mod tests {
             "\"uv\", \"run\", \"python\"",
         ] {
             assert!(RECIPES.contains(named), "{named}");
+        }
+    }
+
+    /// build may still change, which its help, short or long, and the recipes topic say in one
+    /// line, rather than a warning on every run.
+    #[test]
+    fn build_and_recipes_are_labelled_experimental() {
+        let line =
+            "`fetchloom build` and recipes are experimental: later versions may change them.";
+        let short = super::short(&["build".to_owned()]).unwrap_or_default();
+        for (asked, text) in [
+            ("build --help", full_help("build")),
+            ("build -h", short),
+            ("help recipes", RECIPES.to_owned()),
+        ] {
+            assert_eq!(text.matches(line).count(), 1, "{asked}: {text}");
         }
     }
 

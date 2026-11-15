@@ -133,7 +133,7 @@ fn lock_check_and_sync_locked_report_recipe_drift() -> Result {
     assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
     assert!(
         text(&synced.stderr)?.contains(
-            "clean's pinned result is not on this machine or a mirror, so it is left out"
+            "the pinned result of clean is not on this machine or a mirror, so it is left out"
         ),
         "{}",
         text(&synced.stderr)?
@@ -170,6 +170,11 @@ fn status_names_what_changed() -> Result {
         &format!("{COPY_CODE}env = {{ SEED = \"1\" }}\n"),
     )?;
     fs::write(sandbox.work().join("clean.py"), "print('before')\n")?;
+    let unbuilt = text(&sandbox.run(&["status"])?.stdout)?;
+    assert!(
+        unbuilt.contains("    Unbuilt clean · not built yet\n"),
+        "{unbuilt}"
+    );
     assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
     fs::write(sandbox.work().join("clean.py"), "print('after')\n")?;
     let manifest = sandbox.work().join("data.toml");
@@ -179,7 +184,7 @@ fn status_names_what_changed() -> Result {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
     let stdout = text(&output.stdout)?;
     assert!(
-        stdout.contains("Unlocked clean · clean.py changed; env changed\n"),
+        stdout.contains("Stale clean · clean.py changed; env changed since it was built\n"),
         "{stdout}"
     );
     let stderr = text(&output.stderr)?;
@@ -834,7 +839,7 @@ fn a_result_file_changed_through_its_link_is_named_and_one_build_repairs_it() ->
         "{stderr}"
     );
     assert!(
-        stderr.contains("warning: data/clean/b.txt is linked to the cache's copy, which was changed, and only a build makes clean's pinned bytes again\n  help: run `fetchloom build clean` to make them and put the file back\n"),
+        stderr.contains("warning: data/clean/b.txt is linked to the cache's copy, which was changed, and only a build makes the pinned bytes of clean again\n  help: run `fetchloom build clean` to make them and put the file back\n"),
         "{stderr}"
     );
     let repaired = build(&sandbox, &["build", "clean"])?;
@@ -901,7 +906,7 @@ fn a_result_left_out_after_a_pull_leaves_none_of_its_files() -> Result {
     assert_eq!(synced.status.code(), Some(0), "{stderr}");
     assert!(
         stderr.contains(
-            "clean's pinned result is not on this machine or a mirror, so it is left out"
+            "the pinned result of clean is not on this machine or a mirror, so it is left out"
         ),
         "{stderr}"
     );
@@ -1036,7 +1041,7 @@ fn a_rebuild_that_makes_the_pinned_files_says_it_matches() -> Result {
     assert_eq!(runs(&sandbox.work())?, 2, "the step ran again");
     assert_eq!(fs::read(sandbox.work().join("data.lock"))?, lock);
     assert!(
-        told.contains("         Ok clean's result matches data.lock\n"),
+        told.contains("         Ok the result of clean matches data.lock\n"),
         "{told}"
     );
     assert!(!told.contains("pinned"), "{told}");
@@ -1804,7 +1809,7 @@ fn a_term_after_the_build_marks_its_work_lets_it_finish() -> Result {
     );
     assert!(!stderr.contains("Stopping"), "{stderr}");
     assert!(
-        stderr.contains("         Ok pinned clean's result in data.lock\n"),
+        stderr.contains("         Ok pinned the result of clean in data.lock\n"),
         "{stderr}"
     );
     assert_eq!(fs::read(sandbox.work().join("data/clean/iris.csv"))?, IRIS);
@@ -1864,7 +1869,7 @@ fn a_term_after_accept_marks_its_work_lets_it_finish() -> Result {
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert!(!stderr.contains("Stopping"), "{stderr}");
     assert!(
-        stderr.contains("         Ok pinned clean's kept rebuild in data.lock\n"),
+        stderr.contains("         Ok pinned the kept rebuild of clean in data.lock\n"),
         "{stderr}"
     );
     assert_ne!(pins(&sandbox.work())?, pinned);
@@ -2085,10 +2090,18 @@ fn a_rebuild_with_other_files_keeps_the_pin_and_the_rebuild() -> Result {
     assert_eq!(files(&sandbox.work().join("data"))?, data);
     let status = json(&there(&["--json", "status"])?)?;
     assert_eq!(kept_names(&status), ["clean"]);
-    let told = text(&there(&["status"])?.stdout)?;
+    let status = there(&["status"])?;
+    let told = text(&status.stdout)?;
     assert!(
         told.contains("       Kept clean · a rebuild that differs from data.lock; `fetchloom build --accept clean` pins it\n"),
         "{told}"
+    );
+    // another build here makes the same files again
+    let hints = text(&status.stderr)?;
+    assert!(!hints.contains("makes it on this machine"), "{hints}");
+    assert!(
+        hints.contains("hint: a build here made other files than data.lock pins for clean: build it where the programs and libraries match the ones that made the pins, sync from a mirror that holds them, or pin the rebuild with `fetchloom build --accept clean`\n"),
+        "{hints}"
     );
     let document = json(&output)?;
     let (kind, message, details, help, fix) = error(&document);
@@ -2735,7 +2748,7 @@ fn sync_places_a_result_and_never_builds_it() -> Result {
     assert_eq!(kind, "build.needed");
     assert_eq!(
         message,
-        "clean's pinned result is not on this machine or a mirror"
+        "the pinned result of clean is not on this machine or a mirror"
     );
     assert_eq!(help, "run `fetchloom build clean` to make it here");
     assert_eq!(fix, &Value::Null, "building runs the project's code");
@@ -2788,7 +2801,7 @@ fn a_plain_sync_leaves_out_a_result_found_nowhere() -> Result {
         document["result"]["placement"]["unbuilt"],
         serde_json::json!(["clean"])
     );
-    let warned = "clean's pinned result is not on this machine or a mirror, so it is left out; run `fetchloom build clean` to make it here, or whoever built it can share it with `fetchloom push`";
+    let warned = "the pinned result of clean is not on this machine or a mirror, so it is left out; run `fetchloom build clean` to make it here, or whoever built it can share it with `fetchloom push`";
     assert!(
         crate::support::warned(&document)
             .iter()

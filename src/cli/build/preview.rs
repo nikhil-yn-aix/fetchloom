@@ -124,6 +124,9 @@ pub(super) fn preview(
         let scope = Scope::Only(closure.iter().map(|name| (*name).to_owned()).collect());
         pinned_as_asked(project, manifest, read.as_ref(), instead, &scope)?;
     }
+    if let Some((lock, _)) = &read {
+        lock.refuse_stated(closure.iter().copied())?;
+    }
     let lock = read.map(|(lock, _)| lock).unwrap_or_default();
     let cache = peek_cache()?;
     let ahead = Ahead::new(context, project, manifest, &cache);
@@ -268,6 +271,7 @@ impl<'a> Ahead<'a> {
                 .cloned()
                 .collect(),
             derived: Vec::new(),
+            stated: Vec::new(),
         };
         let planned = plan::inputs(manifest, &sources, self.cache)?;
         let mut added = Vec::new();
@@ -406,7 +410,7 @@ fn waiting(
 ) -> String {
     let named = |name: &str| {
         moved.iter().any(|change| {
-            matches!(change, Change::Input(input) | Change::Unmade(input) if input == name)
+            matches!(change, Change::Input(input) | Change::Unmade(input) | Change::Renamed(_, input) if input == name)
         })
     };
     let results: Vec<&str> = waits
@@ -432,7 +436,7 @@ fn waiting(
     match (changes.is_empty(), found) {
         (true, Some(Found::Here(_))) if !results.is_empty() => {
             return match results.as_slice() {
-                [one] => format!("runs again if {one}'s result changes"),
+                [one] => format!("runs again if the result of {one} changes"),
                 many => format!(
                     "runs again if the results of {} change",
                     units::listed(many, "and")
@@ -529,6 +533,11 @@ fn tell(output: &Output, steps: &[Planned]) {
             .map(|input| input.name.as_str())
             .chain(step.code.iter().map(String::as_str))
             .collect();
+        let read = if read.is_empty() {
+            "nothing".to_owned()
+        } else {
+            units::listed(&read, "and")
+        };
         let with = if step.env.is_empty() {
             String::new()
         } else {
@@ -539,11 +548,7 @@ fn tell(output: &Output, steps: &[Planned]) {
                 .collect();
             format!(", with {}", pairs.join(" "))
         };
-        output.item(&format!(
-            "reads {}{with}; writes {}",
-            units::listed(&read, "and"),
-            step.output
-        ));
+        output.item(&format!("reads {read}{with}; writes {}", step.output));
     }
     if steps.is_empty() {
         output.done(
@@ -707,7 +712,7 @@ mod tests {
         let changed = Manifest::parse(&TOML.replace("[\"t\", \"{raw}\"", "[\"u\", \"{raw}\""));
         let moved = Manifest::parse(&TOML.replace("zenodo:1", "zenodo:2"));
         let (changed, moved) = (changed.unwrap(), moved.unwrap());
-        let again = "runs again if clean's result changes";
+        let again = "runs again if the result of clean changes";
         let nowhere = format!("{NOWHERE}; it reads clean, which runs first");
         for (manifest, tidied, clean, said) in [
             (&changed, true, (Action::WouldRun, "run changed"), again),

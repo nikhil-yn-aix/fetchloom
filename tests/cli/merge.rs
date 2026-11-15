@@ -228,8 +228,10 @@ fn lock_reads_the_merge_base_from_git_or_asks_for_choices() -> Result {
     let error = &json(&output)?["errors"][0];
     assert_eq!(error["kind"], "unconfirmed");
     assert!(
-        error["details"][2]
-            .as_str()
+        error["details"]
+            .as_array()
+            .and_then(|details| details.last())
+            .and_then(serde_json::Value::as_str)
             .is_some_and(|detail| detail.starts_with("no merge base was found")),
         "{error}"
     );
@@ -304,18 +306,18 @@ fn lock_stops_on_competing_upgrades_and_takes_the_side_a_person_names() -> Resul
         conflicted,
         "nothing is written"
     );
-    // -v shows what each side pins, so the choice is not blind, and still chooses nothing
-    let verbose = run(&sandbox, &["-v", "lock"])?;
-    assert_eq!(verbose.status.code(), Some(1));
-    let told = text(&verbose.stderr)?;
+    // the refusal shows what each side pins, so the choice is not blind, and chooses nothing
+    let refused = run(&sandbox, &["lock"])?;
+    assert_eq!(refused.status.code(), Some(1));
+    let told = text(&refused.stderr)?;
     for (side, bytes) in [("ours", b"2,left\n".as_slice()), ("theirs", b"3,right\n")] {
-        assert!(told.contains(&format!("version, {side}: 1 file")), "{told}");
-        let file = format!(
-            "version.csv · {} B · sha256 {}",
+        let pinned = format!(
+            "version on {side}: 1 file · {} B; version.csv · {} B · sha256 {}",
+            bytes.len(),
             bytes.len(),
             &sha256_hex(bytes)[..12]
         );
-        assert!(told.contains(&file), "{told}");
+        assert!(told.contains(&pinned), "{told}");
     }
     assert_eq!(
         fs::read_to_string(sandbox.work().join("data.lock"))?,
@@ -455,8 +457,7 @@ fn lock_reads_the_base_around_lines_zdiff3_moved_out_of_a_conflict() -> Result {
     let document = json(&output)?;
     let error = &document["errors"][0];
     assert_eq!(
-        error["details"],
-        serde_json::json!(["labels: each side added it its own way"]),
+        error["details"][0], "labels: each side added it its own way",
         "{error}"
     );
     let merge = &document["result"]["merge"];
@@ -572,12 +573,12 @@ fn removal_meets_a_new_pin(
         let document = json(&asked)?;
         let error = &document["errors"][0];
         assert_eq!(error["kind"], "unconfirmed", "{meeting:?}: {error}");
-        assert_eq!(
-            error["details"],
-            serde_json::json!([format!(
-                "{name}: one side changed it and the other removed it"
-            )]),
-            "{meeting:?}"
+        let details = error["details"].as_array().ok_or("no details")?;
+        let why = format!("{name}: one side changed it and the other removed it");
+        let gone = format!("{name} on {removal_side}: not in data.toml");
+        assert!(
+            details[0] == why && details.contains(&gone.into()),
+            "{meeting:?}: {error}"
         );
         assert_eq!(error["fix"], serde_json::Value::Null, "only a person picks");
         let merge = &document["result"]["merge"];
@@ -803,15 +804,10 @@ fn lock_merges_a_rebuilt_recipe_beside_a_new_dataset_by_itself() -> Result {
     Ok(())
 }
 
-/// a changes b-mk's command and b upgrades its input, and git merges b's input into a's side of
-/// the conflict, which would pin a's files as made from b's input.
-#[test]
-fn a_choice_takes_the_whole_pin_its_branch_committed() -> Result {
-    let sandbox = Sandbox::new()?;
-    let input = upstream()?;
-    sandbox.allow(&input.url);
-    if rebuilt_on_b(&sandbox, &input)?.is_none() {
-        return Ok(());
+/// [`rebuilt_on_b`], and branch a makes b-mk another way, built and committed. none without git.
+fn remade_on_a(sandbox: &Sandbox, server: &Server) -> Result<Option<()>> {
+    if rebuilt_on_b(sandbox, server)?.is_none() {
+        return Ok(None);
     }
     let manifest = sandbox.work().join("data.toml");
     let text = fs::read_to_string(&manifest)?.replace(
@@ -819,9 +815,22 @@ fn a_choice_takes_the_whole_pin_its_branch_committed() -> Result {
         "\"write\", \"made.txt\", \"by a\", \"{a-src}\"",
     );
     fs::write(&manifest, text)?;
-    succeeded(&building(&sandbox, &["build"])?)?;
-    ok(&sandbox, &["add", "."])?;
-    ok(&sandbox, &["commit", "-qm", "make b-mk another way"])?;
+    succeeded(&building(sandbox, &["build"])?)?;
+    ok(sandbox, &["add", "."])?;
+    ok(sandbox, &["commit", "-qm", "make b-mk another way"])?;
+    Ok(Some(()))
+}
+
+/// a changes b-mk's command and b upgrades its input, and git merges b's input into a's side of
+/// the conflict, which would pin a's files as made from b's input.
+#[test]
+fn a_choice_takes_the_whole_pin_its_branch_committed() -> Result {
+    let sandbox = Sandbox::new()?;
+    let input = upstream()?;
+    sandbox.allow(&input.url);
+    if remade_on_a(&sandbox, &input)?.is_none() {
+        return Ok(());
+    }
     let asked = input.requests().len();
     for (side, branch) in [("ours", "a"), ("theirs", "b")] {
         stopped(&sandbox, &["merge", "-q", "b"])?;
@@ -840,5 +849,271 @@ fn a_choice_takes_the_whole_pin_its_branch_committed() -> Result {
         abandon(&sandbox)?;
     }
     assert_eq!(input.requests().len(), asked, "a merge asks no server");
+    Ok(())
+}
+
+/// a project making b-mk from a-src by copying it, built and committed on main. branch b runs the
+/// step another way that makes the same files, so b-mk's list keeps its name; branch a makes other
+/// files, so its rebuild replaces the list and its commit deletes the old one. none without git.
+fn relisted_on_a(sandbox: &Sandbox, server: &Server) -> Result<Option<String>> {
+    if git(sandbox, &sandbox.work(), &["init", "-q"])?.is_none() {
+        return Ok(None);
+    }
+    succeeded(&run(sandbox, &["add", &server.url, "--as", "a-src"])?)?;
+    let manifest = sandbox.work().join("data.toml");
+    let text = fs::read_to_string(&manifest)?;
+    let step = "run = [\"recipe-step\", \"copy\", \"{a-src}\", \"{out}\"]";
+    fs::write(
+        &manifest,
+        format!("{text}\n[datasets.b-mk]\nfrom = [\"a-src\"]\n{step}\n"),
+    )?;
+    succeeded(&building(sandbox, &["build"])?)?;
+    ok(sandbox, &["add", "."])?;
+    ok(sandbox, &["commit", "-qm", "recipe"])?;
+    let parts = || -> Result<Vec<String>> {
+        let mut parts: Vec<String> = fs::read_dir(sandbox.work().join("data.lock.d"))?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_>>()?;
+        parts.sort();
+        Ok(parts)
+    };
+    let listed = parts()?;
+    let rewrite = |run: &str, why: &str| -> Result {
+        let text = fs::read_to_string(&manifest)?.replace(step, run);
+        fs::write(&manifest, text)?;
+        succeeded(&building(sandbox, &["build"])?)?;
+        ok(sandbox, &["add", "."])?;
+        ok(sandbox, &["commit", "-qm", why])?;
+        Ok(())
+    };
+    ok(sandbox, &["checkout", "-qb", "b"])?;
+    rewrite(
+        "run = [\"recipe-step\", \"say\", \"1\", \"{a-src}\", \"{out}\"]",
+        "say more, make the same",
+    )?;
+    assert_eq!(parts()?, listed, "the same files keep their list");
+    ok(sandbox, &["checkout", "-qb", "a", "main"])?;
+    rewrite(
+        "run = [\"recipe-step\", \"write\", \"made.txt\", \"by a\", \"{a-src}\", \"{out}\"]",
+        "make other files",
+    )?;
+    let [old] = listed.as_slice() else {
+        return Err("b-mk has one list part".into());
+    };
+    assert!(!parts()?.contains(old), "a's rebuild replaced {old}");
+    Ok(Some(format!("data.lock.d/{old}")))
+}
+
+/// git's merge deletes the list a's rebuild replaced, which b's b-mk still names. keeping b's
+/// side, as ours or theirs in a merge or a rebase, brings the list back from b's commit.
+#[test]
+fn keeping_a_side_brings_back_the_list_the_merge_deleted() -> Result {
+    let sandbox = Sandbox::new()?;
+    let input = Server::start("/in.txt", vec![file(b"one\n", "\"1\"")])?;
+    sandbox.allow(&input.url);
+    let Some(old) = relisted_on_a(&sandbox, &input)? else {
+        return Ok(());
+    };
+    let b = shown(&sandbox, "b:data.lock")?;
+    let meetings: [(&str, &[&str], &str); 3] = [
+        ("a", &["merge", "-q", "b"], "theirs"),
+        ("b", &["merge", "-q", "a"], "ours"),
+        ("b", &["rebase", "-q", "a"], "theirs"),
+    ];
+    for (on, meeting, b_side) in meetings {
+        ok(&sandbox, &["checkout", "-q", on])?;
+        stopped(&sandbox, meeting)?;
+        assert!(!sandbox.work().join(&old).exists(), "{meeting:?}");
+        let output = run(&sandbox, &["lock", &format!("--{b_side}"), "b-mk"])?;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{meeting:?}: {}",
+            text(&output.stderr)?
+        );
+        let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
+        assert_eq!(table(&lock, "b-mk")?, table(&b, "b-mk")?, "{meeting:?}");
+        assert!(sandbox.work().join(&old).is_file(), "{meeting:?}");
+        succeeded(&run(&sandbox, &["lock", "--check"])?)?;
+        abandon(&sandbox)?;
+    }
+    Ok(())
+}
+
+/// a project importing kappa, committed on main, then placed in tables-tom on branch tom and in
+/// tables-priya on main, each in a commit of its own. none without git.
+fn placed_apart(sandbox: &Sandbox) -> Result<Option<()>> {
+    fs::write(sandbox.folder("base")?.join("k.csv"), "k")?;
+    if git(sandbox, &sandbox.work(), &["init", "-q"])?.is_none() {
+        return Ok(None);
+    }
+    succeeded(&run(sandbox, &["add", "../base", "--as", "kappa"])?)?;
+    ok(sandbox, &["add", "."])?;
+    ok(sandbox, &["commit", "-qm", "kappa"])?;
+    let manifest = sandbox.work().join("data.toml");
+    let place = |folder: &str, why: &str| -> Result {
+        let text = fs::read_to_string(&manifest)?;
+        fs::write(&manifest, format!("{text}path = \"{folder}\"\n"))?;
+        ok(sandbox, &["commit", "-qam", why])?;
+        Ok(())
+    };
+    ok(sandbox, &["checkout", "-qb", "tom"])?;
+    place("tables-tom", "tom keeps the tables apart")?;
+    ok(sandbox, &["checkout", "-q", "main"])?;
+    place("tables-priya", "priya keeps the tables apart")?;
+    Ok(Some(()))
+}
+
+/// `what`'s commit as `git log --oneline` shows it, such as `main`'s.
+fn oneline(sandbox: &Sandbox, what: &str) -> Result<String> {
+    let output = git(
+        sandbox,
+        &sandbox.work(),
+        &["log", "-1", "--format=%h %s", what],
+    )?
+    .ok_or("git went away")?;
+    assert!(output.status.success(), "{what}: {}", text(&output.stderr)?);
+    Ok(text(&output.stdout)?.trim().to_owned())
+}
+
+/// a dataset each side changed its own way is shown as each side holds it, beside whose each side
+/// is and its commit, in the refusal and in `--json`: a rebase turns git's ours and theirs around.
+#[test]
+fn a_needed_choice_shows_what_each_side_holds_and_whose_it_is() -> Result {
+    let sandbox = Sandbox::new()?;
+    if placed_apart(&sandbox)?.is_none() {
+        return Ok(());
+    }
+    let (priya, tom) = (oneline(&sandbox, "main")?, oneline(&sandbox, "tom")?);
+    let (priyas, toms) = ("path = \"tables-priya\"", "path = \"tables-tom\"");
+    let meetings = [
+        (
+            "merge",
+            [
+                ("the branch you are on", &priya, priyas),
+                ("the branch you are merging", &tom, toms),
+            ],
+        ),
+        (
+            "rebase",
+            [
+                ("the branch you are rebasing onto", &tom, toms),
+                ("your commit being replayed", &priya, priyas),
+            ],
+        ),
+    ];
+    for (
+        meeting,
+        [
+            (our_role, our_commit, ours),
+            (their_role, their_commit, theirs),
+        ],
+    ) in meetings
+    {
+        stopped(&sandbox, &[meeting, "-q", "tom"])?;
+        let output = run(&sandbox, &["--json", "lock"])?;
+        assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr)?);
+        let document = json(&output)?;
+        assert_eq!(
+            document["errors"][0]["details"],
+            serde_json::json!([
+                "kappa: each side changed it its own way",
+                format!("kappa on ours: {ours}"),
+                format!("kappa on theirs: {theirs}"),
+                format!("ours is {our_role}: {our_commit}"),
+                format!("theirs is {their_role}: {their_commit}"),
+            ]),
+            "{meeting}"
+        );
+        assert_eq!(
+            document["result"]["merge"]["sides"]["kappa"],
+            serde_json::json!({ "ours": [ours], "theirs": [theirs] }),
+            "{meeting}"
+        );
+        let refused = text(&run(&sandbox, &["lock"])?.stderr)?;
+        assert!(
+            refused.contains(&format!("theirs is {their_role}: {their_commit}")),
+            "{refused}"
+        );
+        abandon(&sandbox)?;
+        ok(&sandbox, &["checkout", "-q", "main"])?;
+    }
+    Ok(())
+}
+
+/// after a wrong choice, data.toml and data.lock hold no conflict lines, so a second choice is
+/// refused with how to bring them back while the rebase is under way; outside one, plain lock.
+#[test]
+fn a_side_chosen_wrong_is_chosen_again_after_git_checkout_m() -> Result {
+    let sandbox = Sandbox::new()?;
+    if placed_apart(&sandbox)?.is_none() {
+        return Ok(());
+    }
+    stopped(&sandbox, &["rebase", "-q", "tom"])?;
+    succeeded(&run(&sandbox, &["lock", "--ours", "kappa"])?)?;
+    let again = run(&sandbox, &["--json", "lock", "--theirs", "kappa"])?;
+    assert_eq!(again.status.code(), Some(2), "{}", text(&again.stderr)?);
+    let error = &json(&again)?["errors"][0];
+    assert_eq!(
+        error["details"],
+        serde_json::json!([
+            "the git rebase is still under way, so a side chosen before can be chosen again"
+        ]),
+        "{error}"
+    );
+    assert_eq!(
+        error["help"],
+        "bring back git's conflict lines with `git checkout -m data.toml data.lock`, then run `fetchloom --json lock --theirs kappa` again",
+        "{error}"
+    );
+    assert_eq!(error["fix"], serde_json::Value::Null, "git goes first");
+    ok(&sandbox, &["checkout", "-m", "data.toml", "data.lock"])?;
+    succeeded(&run(&sandbox, &["lock", "--theirs", "kappa"])?)?;
+    let manifest = fs::read_to_string(sandbox.work().join("data.toml"))?;
+    assert!(
+        manifest.ends_with("path = \"tables-priya\"\n"),
+        "{manifest}"
+    );
+    abandon(&sandbox)?;
+
+    let outside = run(&sandbox, &["lock", "--theirs", "kappa"])?;
+    assert_eq!(outside.status.code(), Some(2), "{}", text(&outside.stderr)?);
+    assert!(
+        text(&outside.stderr)?.contains("help: run `fetchloom lock` without them"),
+        "{}",
+        text(&outside.stderr)?
+    );
+    Ok(())
+}
+
+/// a's b-mk was made from the a-src that b upgraded, so keeping it beside b's a-src leaves it
+/// stale, and the merge says so with the build that makes it again; b's b-mk is not stale.
+#[test]
+fn a_merge_names_the_recipes_it_left_stale() -> Result {
+    let sandbox = Sandbox::new()?;
+    let input = upstream()?;
+    sandbox.allow(&input.url);
+    if remade_on_a(&sandbox, &input)?.is_none() {
+        return Ok(());
+    }
+    for (side, stale) in [("ours", true), ("theirs", false)] {
+        stopped(&sandbox, &["merge", "-q", "b"])?;
+        let output = run(&sandbox, &["--json", "lock", &format!("--{side}"), "b-mk"])?;
+        succeeded(&output)?;
+        let document = json(&output)?;
+        let warned = document["warnings"]
+            .as_array()
+            .ok_or("no warnings")?
+            .iter()
+            .any(|warning| {
+                warning["kind"] == "build.changed"
+                    && warning["message"] == "b-mk changed since it was built: a-src changed"
+            });
+        assert_eq!(warned, stale, "--{side}: {document}");
+        abandon(&sandbox)?;
+    }
+    stopped(&sandbox, &["merge", "-q", "b"])?;
+    let told = text(&run(&sandbox, &["lock", "--ours", "b-mk"])?.stderr)?;
+    assert!(told.contains("run `fetchloom build b-mk`"), "{told}");
     Ok(())
 }

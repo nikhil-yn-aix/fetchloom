@@ -371,9 +371,16 @@ async fn sync_held(
     }
     let manifest = Project::parse_manifest(&text)?;
     let scope = selected(&manifest, &args.names, "sync")?;
+    let dropped = project.dropped();
+    super::drop::tell_left_out(&context.output, &manifest, &scope, &dropped);
+    let manifest = super::drop::placed_by(&manifest, &scope, &dropped).into_owned();
+    // a named dataset dropped here comes back, which the last sync's word that all was in place
+    // left out
+    let back = super::drop::names_any(&scope, &dropped);
     if !dry_run
         && !args.locked
         && !args.verify
+        && !back
         && let Some((report, closing)) = settled_named(context, &project, &manifest, &text, &scope)?
     {
         return Ok((report, Some(closing)));
@@ -395,12 +402,15 @@ async fn sync_held(
             .map(|(_, text)| digest::sha256(text.as_bytes())),
     };
     if dry_run {
-        return preview_sync(context, &project, &manifest, read, &seen, &args, scope)
+        let seen = (!back).then_some(&seen);
+        return preview_sync(context, &project, &manifest, read, seen, &args, scope)
             .await
             .map(|report| (report, None));
     }
     let old = read.map(|(lock, _)| lock);
-    let work = Loop::new(context, &project, Arc::new(context.net()), open_cache()?).within(scope);
+    let work = Loop::new(context, &project, Arc::new(context.net()), open_cache()?)
+        .within(scope)
+        .filling();
     let Outcome {
         lock_changed,
         pins,
@@ -474,13 +484,17 @@ async fn sync_plain(
             .map(|(_, text)| digest::sha256(text.as_bytes())),
     };
     let old = lock.map(|(lock, _)| lock);
-    let work = Loop::new(context, project, Arc::new(context.net()), open_cache()?);
+    let work = Loop::new(context, project, Arc::new(context.net()), open_cache()?).filling();
     let survey = surveyed(&work, &plain.data_dir, false)?;
+    let dropped = survey.state.dropped.clone();
+    super::drop::tell_left_out(&context.output, plain, &Scope::All, &dropped);
+    let plain = &*super::drop::placed_by(plain, &Scope::All, &dropped);
     let (whole, outcome) =
         if let Some(outcome) = settle(&work, plain, &survey, &seen, old.as_ref())? {
             (None, outcome)
         } else {
             let whole = Project::parse_manifest(text)?;
+            let whole = super::drop::placed_by(&whole, &Scope::All, &dropped).into_owned();
             let run = Run {
                 upgrade: Upgrade::Nothing,
                 force: args.force,
@@ -839,12 +853,14 @@ async fn preview_sync(
     project: &Project,
     manifest: &Manifest,
     read: Option<(Lock, String)>,
-    seen: &Seen,
+    seen: Option<&Seen>,
     args: &args::Sync,
     scope: Scope,
 ) -> Result<Report, Error> {
     let old = read.map(|(lock, _)| lock);
-    let work = Loop::new(context, project, Arc::new(context.net()), peek_cache()?).within(scope);
+    let work = Loop::new(context, project, Arc::new(context.net()), peek_cache()?)
+        .within(scope)
+        .filling();
     let outcome = preview_all(
         &work,
         manifest,
@@ -852,7 +868,7 @@ async fn preview_sync(
         args.force,
         args.verify,
         Vec::new(),
-        Some(seen),
+        seen,
     )
     .await?;
     preview_ignore(&work, manifest)?;
@@ -912,6 +928,7 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
     if args.dry.dry_run {
         return preview_lock(context, &project, &manifest, old, &upgrade).await;
     }
+    let kept_versions = versions_kept(&manifest, old.as_ref(), &upgrade);
     let work = Loop::new(context, &project, Arc::new(context.net()), open_cache()?);
     let (lock, before) = work.relock(&manifest, old, &upgrade, Vec::new()).await?;
     // a stop asked while the datasets were resolved leaves data.lock as it was
@@ -928,6 +945,18 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
         "Upgraded",
         &std::collections::HashSet::new(),
     );
+    for (name, resolved) in kept_versions {
+        if lock
+            .get(&name)
+            .is_some_and(|locked| locked.resolved == resolved)
+        {
+            context.output.hint(&format!(
+                "data.toml names no version of {name}, so it stays at {}, as data.lock pins it; `{}` takes the newest",
+                engine::short_revision(resolved),
+                command(&format!("lock --upgrade {name}"))
+            ));
+        }
+    }
     let pins = engine::repinned(&before, &lock);
     if changed {
         context.output.done("Locked", "data.toml into data.lock");
@@ -951,6 +980,27 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
         placement: None,
         ..Report::default()
     })
+}
+
+/// each dataset of `old` that a lock keeps at the version data.lock pins, though data.toml took
+/// that version out of its ref, with the reference of that version.
+fn versions_kept(
+    manifest: &Manifest,
+    old: Option<&Lock>,
+    upgrade: &Upgrade,
+) -> Vec<(String, String)> {
+    let pins = old.map_or(&[][..], |old| &old.datasets[..]);
+    pins.iter()
+        .filter(|locked| !upgrade.includes(&locked.name))
+        .filter(|locked| {
+            manifest
+                .datasets
+                .get(&locked.name)
+                .and_then(manifest::Entry::source)
+                .is_some_and(|source| engine::keeps_version(locked, source))
+        })
+        .map(|locked| (locked.name.clone(), locked.resolved.clone()))
+        .collect()
 }
 
 /// said instead of "up to date" when a lock changed nothing but the recipes `stale` need a build.
@@ -1088,7 +1138,21 @@ pub(super) fn locked(
         .map_err(|error| match error.kind {
             Kind::Outdated => error.help(help),
             _ => error,
-        })
+        })?;
+    // filling in what only a source's digests pin changes data.lock, which --locked forbids
+    let stated: Vec<&lock::Stated> = lock
+        .stated
+        .iter()
+        .filter(|stated| scope.includes(stated.name()))
+        .collect();
+    match lock::stated_error(&stated) {
+        Some(error) => Err(Error {
+            kind: Kind::Outdated,
+            message: format!("data.lock would change: {}", error.message),
+            ..error
+        }),
+        None => Ok(()),
+    }
 }
 
 /// `lock --check`, without network or writing. a recipe not built as it would be now is
@@ -1119,9 +1183,14 @@ fn check(
             }
             continue;
         }
-        match old.get(name).map(|locked| locked.drift(entry)) {
+        // a pin by its source's digests counts as locked until data.toml changes
+        let stated = old.stated(name).map(|stated| &stated.pin);
+        match old.get(name).or(stated).map(|locked| locked.drift(entry)) {
             None => stale.push(format!("{name} is not in data.lock yet")),
             Some(Some(Drift::Spec)) => stale.push(format!("{name} changed in data.toml")),
+            Some(Some(Drift::Extract)) if stated.is_some() => {
+                stale.push(format!("{name} changed in data.toml"));
+            }
             Some(Some(Drift::Extract)) => stale.push(format!(
                 "{name} changed extract in data.toml; `fetchloom lock` needs no network for it while its archives are cached"
             )),
@@ -1129,7 +1198,11 @@ fn check(
         }
     }
     let names = old.datasets.iter().map(|dataset| &dataset.name);
-    for name in names.chain(old.derived.iter().map(|result| &result.name)) {
+    let stated = old.stated.iter().map(|stated| &stated.pin.name);
+    for name in names
+        .chain(old.derived.iter().map(|result| &result.name))
+        .chain(stated)
+    {
         if !scope.includes(name) {
             continue;
         }
@@ -1354,6 +1427,9 @@ async fn sync_surveyed(
         verify: _,
         read,
     } = run;
+    super::drop::brought_back(&mut survey, &work.scope);
+    let left_out = super::drop::placed_by(manifest, &work.scope, &survey.state.dropped);
+    let manifest = &*left_out;
     let seen = match read {
         Read::Settled(seen) => {
             if let Some(outcome) = settle(work, manifest, &survey, seen, old.as_ref())? {

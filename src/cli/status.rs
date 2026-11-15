@@ -40,6 +40,8 @@ pub(super) struct Status {
     unlocked: Vec<String>,
     /// datasets still in data.lock whose entries were removed from data.toml.
     removed: Vec<String>,
+    /// datasets data.lock pins by what their sources state, which a sync downloads and checks.
+    not_downloaded: Vec<String>,
     missing: Vec<String>,
     /// files fetchloom placed that changed since.
     edited: Vec<String>,
@@ -61,6 +63,8 @@ pub(super) struct Status {
     unbuilt: Vec<String>,
     /// datasets data.toml keeps out of the data folder with `place = false`.
     unplaced: Vec<String>,
+    /// datasets `fetchloom drop` freed on this machine, which a plain sync leaves out.
+    dropped: Vec<String>,
     /// entries in the way of files data.lock places, by path, at a file's path or where a folder on
     /// its way belongs; `sync --force` replaces them, except a folder that holds anything.
     #[serde(serialize_with = "blocker_paths")]
@@ -99,12 +103,15 @@ pub(super) struct Status {
     /// damaged files only hashing every placed file found, which a plain sync cannot see.
     #[serde(skip)]
     hashed_only: HashSet<String>,
+    /// what pins each of `not_downloaded`, as its row names it, such as its source's MD5.
+    #[serde(skip)]
+    pinned_by: HashMap<String, &'static str>,
     /// outdated files that are links to the cache's copy someone made writable.
     #[serde(skip)]
     unsealed: HashSet<String>,
     /// recipes among `unlocked` with what moved since each was built, which only a build fixes.
     #[serde(skip)]
-    building: BTreeMap<String, String>,
+    building: BTreeMap<String, Vec<recipe::Change>>,
     /// the datasets among `unlocked` that data.lock pins under another name data.toml does not
     /// have, which a sync carries over, each with that name.
     #[serde(skip)]
@@ -216,17 +223,7 @@ pub(super) fn run(
                 super::project::command("build --dry-run")
             ));
         }
-        match status.unbuilt.as_slice() {
-            [] => {}
-            [name] => output.hint(&format!(
-                "`{}` makes it on this machine",
-                super::project::command(&format!("build {name}"))
-            )),
-            names => output.hint(&format!(
-                "`{}` makes them on this machine",
-                super::project::command(&format!("build {}", names.join(" ")))
-            )),
-        }
+        hint_unbuilt(output, &status);
     }
     for kept in status.candidates.iter().filter(|kept| kept.stale) {
         output.hint(&super::build::again(&kept.name));
@@ -268,6 +265,42 @@ fn checked(status: &Status, sources: bool) -> Result<(), Error> {
         Some(found) => sources::ready(found),
         None if sources => ready::ready(&[ready::Unready::Unpinned(None)]),
         None => ready::ready(&ready::of_status(status)),
+    }
+}
+
+/// how to get each recipe's result data.lock pins that is not on this machine: a build, unless a
+/// build here already made other files.
+fn hint_unbuilt(output: &Output, status: &Status) {
+    // a build that made other files than the pins would make them again
+    let (differed, unbuilt): (Vec<&str>, Vec<&str>) =
+        status.unbuilt.iter().map(String::as_str).partition(|name| {
+            status
+                .candidates
+                .iter()
+                .any(|kept| kept.name == *name && !kept.stale)
+        });
+    match unbuilt.as_slice() {
+        [] => {}
+        [name] => output.hint(&format!(
+            "`{}` makes it on this machine",
+            super::project::command(&format!("build {name}"))
+        )),
+        names => output.hint(&format!(
+            "`{}` makes them on this machine",
+            super::project::command(&format!("build {}", names.join(" ")))
+        )),
+    }
+    if !differed.is_empty() {
+        let (them, rebuild) = if differed.len() == 1 {
+            ("it", "the rebuild")
+        } else {
+            ("them", "the rebuilds")
+        };
+        output.hint(&format!(
+            "a build here made other files than data.lock pins for {}: build {them} where the programs and libraries match the ones that made the pins, sync from a mirror that holds them, or pin {rebuild} with `{}`",
+            units::listed(&differed, "and"),
+            super::project::command(&format!("build --accept {}", differed.join(" ")))
+        ));
     }
 }
 
@@ -433,6 +466,7 @@ fn out_of_date(manifest: &Manifest, lock: &Lock) -> (Vec<String>, Vec<String>) {
             entry.source().is_some()
                 && lock
                     .get(name)
+                    .or(lock.stated(name).map(|stated| &stated.pin))
                     .is_none_or(|locked| locked.drift(entry).is_some())
         })
         .map(|(name, _)| name.clone())
@@ -440,10 +474,37 @@ fn out_of_date(manifest: &Manifest, lock: &Lock) -> (Vec<String>, Vec<String>) {
     let names = lock.datasets.iter().map(|dataset| &dataset.name);
     let removed = names
         .chain(lock.derived.iter().map(|result| &result.name))
+        .chain(lock.stated.iter().map(|stated| &stated.pin.name))
         .filter(|name| !manifest.datasets.contains_key(*name))
         .cloned()
         .collect();
     (unlocked, removed)
+}
+
+/// the datasets of data.toml that data.lock pins by their sources' digests alone, but those
+/// `unlocked`, with what pins each.
+fn not_downloaded(
+    manifest: &Manifest,
+    lock: &Lock,
+    unlocked: &[String],
+) -> (Vec<String>, HashMap<String, &'static str>) {
+    let pinned: Vec<&crate::project::lock::Stated> = lock
+        .stated
+        .iter()
+        .filter(|stated| {
+            manifest.datasets.contains_key(stated.name())
+                && !unlocked.iter().any(|name| name == stated.name())
+        })
+        .collect();
+    let names = pinned
+        .iter()
+        .map(|stated| stated.name().to_owned())
+        .collect();
+    let by = pinned
+        .iter()
+        .map(|stated| (stated.name().to_owned(), stated.digests()))
+        .collect();
+    (names, by)
 }
 
 /// each stale recipe, with what moved since it was built.
@@ -451,7 +512,7 @@ fn unbuilt(
     project: &Project,
     manifest: &Manifest,
     lock: &Lock,
-) -> Result<BTreeMap<String, String>, Error> {
+) -> Result<BTreeMap<String, Vec<recipe::Change>>, Error> {
     let mut building = BTreeMap::new();
     for (name, entry) in &manifest.datasets {
         if entry.recipe().is_none() {
@@ -459,7 +520,7 @@ fn unbuilt(
         }
         let changes = recipe::drift(&project.root, manifest, lock, name)?;
         if !changes.is_empty() {
-            building.insert(name.clone(), super::project::said(&changes));
+            building.insert(name.clone(), changes);
         }
     }
     Ok(building)
@@ -498,12 +559,15 @@ fn check(
     unlocked.extend(renamed.keys().cloned());
     unlocked.sort();
     unlocked.dedup();
+    let (not_downloaded, pinned_by) = not_downloaded(&manifest, &lock, &unlocked);
     let mut status = Status {
         project: project.root.clone(),
         verified: verify.is_some(),
         lockless,
         unlocked,
         removed,
+        not_downloaded,
+        pinned_by,
         building,
         renamed,
         unplaced: manifest
@@ -516,6 +580,7 @@ fn check(
     };
     let cache = super::peek_cache()?;
     let mut survey = Survey::read(project, &manifest.data_dir, threads, stop)?;
+    let manifest = dropped_here(&mut status, &manifest, &survey);
     status.unfinished = survey.leftovers().count();
     status.candidates = survey
         .state
@@ -574,6 +639,18 @@ fn check(
     let listed: HashSet<&String> = status.damaged.iter().collect();
     status.hashed_only.retain(|path| listed.contains(path));
     Ok(status)
+}
+
+/// `manifest` as a plain sync places it, without the datasets dropped here, which `status` names:
+/// a dataset dropped here is no difference, since a plain sync leaves it out.
+fn dropped_here(status: &mut Status, manifest: &Manifest, survey: &Survey) -> Manifest {
+    status.dropped = manifest
+        .datasets
+        .keys()
+        .filter(|name| survey.state.dropped.contains(*name))
+        .cloned()
+        .collect();
+    super::drop::placed_by(manifest, &Scope::All, &survey.state.dropped).into_owned()
 }
 
 /// the files a sync of `status` would download, once each, by the link it starts at: one neither
@@ -982,6 +1059,7 @@ impl Status {
     /// whether a sync has more to do than remove what no dataset needs: pin, place or put back.
     fn places(&self) -> bool {
         !self.removed.is_empty()
+            || !self.not_downloaded.is_empty()
             || self
                 .unlocked
                 .iter()
@@ -995,6 +1073,19 @@ impl Status {
                 .damaged
                 .iter()
                 .any(|path| !self.hashed_only.contains(path))
+    }
+}
+
+/// a faint line on stderr for each dataset dropped on this machine.
+fn tell_dropped(output: &Output, status: &Status) {
+    for name in &status.dropped {
+        output.faint_step(
+            "Dropped",
+            &format!(
+                "{name} · freed on this machine; `{}` brings it back",
+                super::project::command(&format!("sync {name}"))
+            ),
+        );
     }
 }
 
@@ -1025,32 +1116,63 @@ fn tell_unplaced(output: &Output, status: &Status) {
     }
 }
 
-/// a row on stdout per difference, so a pipe or file gets rows and stderr the story; a script gets
-/// every file, a terminal one row per folder gone whole and at most `SHOWN` per kind.
-fn list(output: &Output, status: &Status) {
-    let shown = output.answer_width().map(|_| SHOWN);
-    tell_unplaced(output, status);
+/// a row for each dataset only its source's digests pin, saying which sync downloads it.
+fn tell_not_downloaded(output: &Output, status: &Status) {
+    for name in &status.not_downloaded {
+        let by = status.pinned_by.get(name).copied().unwrap_or("digests");
+        output.report(
+            "To download",
+            &format!(
+                "{name} · pinned by its source's {by}, not downloaded yet; `{}` downloads and checks it",
+                super::project::command(&format!("sync {name}"))
+            ),
+        );
+    }
+}
+
+/// a row per dataset data.lock does not pin as data.toml has it now.
+fn tell_unlocked(output: &Output, status: &Status) {
     let unpinned = if status.lockless {
         "data.lock does not exist"
     } else {
         "data.toml changed since data.lock was written"
     };
     for name in &status.unlocked {
-        let reason = match (status.building.get(name), status.renamed.get(name)) {
-            (Some(moved), _) => moved.clone(),
-            (None, Some(old)) => format!(
-                "data.lock pins it as {old}, which data.toml does not have, and `fetchloom sync` keeps that pin under this name without asking the source"
+        // a recipe that moved has its pin; only a build makes it again
+        let (verb, reason) = match (status.building.get(name), status.renamed.get(name)) {
+            (Some(moved), _) if moved.first() == Some(&recipe::Change::Unbuilt) => {
+                ("Unbuilt", super::project::said(moved))
+            }
+            (Some(moved), _) => (
+                "Stale",
+                format!("{} since it was built", super::project::said(moved)),
             ),
-            (None, None) => unpinned.to_owned(),
+            (None, Some(old)) => (
+                "Unlocked",
+                format!(
+                    "data.lock pins it as {old}, which data.toml does not have, and `fetchloom sync` keeps that pin under this name without asking the source"
+                ),
+            ),
+            (None, None) => ("Unlocked", unpinned.to_owned()),
         };
-        output.report("Unlocked", &format!("{name} · {reason}"));
+        output.report(verb, &format!("{name} · {reason}"));
     }
+}
+
+/// a row on stdout per difference, so a pipe or file gets rows and stderr the story; a script gets
+/// every file, a terminal one row per folder gone whole and at most `SHOWN` per kind.
+fn list(output: &Output, status: &Status) {
+    let shown = output.answer_width().map(|_| SHOWN);
+    tell_unplaced(output, status);
+    tell_dropped(output, status);
+    tell_unlocked(output, status);
     for name in &status.removed {
         output.report(
             "Removed",
             &format!("{name} · not in data.toml, so `fetchloom sync` takes it out of data.lock"),
         );
     }
+    tell_not_downloaded(output, status);
     for kept in &status.candidates {
         tell_kept(output, kept, shown);
     }
@@ -1204,6 +1326,7 @@ fn report_detail(output: &Output, text: &str) {
 fn sum_up(output: &Output, status: &Status) -> bool {
     let differences = status.removed.len()
         + status.unlocked.len()
+        + status.not_downloaded.len()
         + status.not_unpacked.len()
         + status.unbuilt.len()
         + status.blocked.len()

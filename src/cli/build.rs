@@ -267,6 +267,9 @@ impl<'a> Building<'a> {
         if let Some(instead) = current {
             pinned_as_asked(project, &manifest, read.as_ref(), instead, &scope)?;
         }
+        if let (Some((lock, _)), Scope::Only(names)) = (&read, &scope) {
+            lock.refuse_stated(names.iter().map(String::as_str))?;
+        }
         let old = read.map(|(lock, text)| (lock, digest::sha256(text.as_bytes())));
         let work =
             Loop::new(context, project, Arc::new(context.net()), open_cache()?).within(scope);
@@ -389,7 +392,7 @@ impl<'a> Building<'a> {
                 output.mark(
                     "Skipped",
                     &format!(
-                        "{name} · it reads {}'s result as data.lock pins it, which is not on this machine or a mirror",
+                        "{name} · it reads the result of {} as data.lock pins it, which is not on this machine or a mirror",
                         read.name
                     ),
                 );
@@ -465,10 +468,12 @@ impl<'a> Building<'a> {
                 .map(|read| read.name.as_str())
                 .collect();
             self.ready(&sources).await?;
-            output.step(
-                "Prepared",
-                &format!("{name} · what it reads is on this machine"),
-            );
+            let said = if step.inputs.is_empty() {
+                "it reads no dataset"
+            } else {
+                "what it reads is on this machine"
+            };
+            output.step("Prepared", &format!("{name} · {said}"));
             let (tree, files) = match pinned {
                 Some(pinned) => (Some(pinned.tree), pinned.files.as_slice()),
                 None => (None, &[][..]),
@@ -528,6 +533,7 @@ impl<'a> Building<'a> {
                 .cloned()
                 .collect(),
             derived: Vec::new(),
+            stated: Vec::new(),
         };
         let project = self.work.project;
         let cache = &self.work.cache;
@@ -1004,7 +1010,7 @@ fn closing(built: &[&str], repinned: &[String]) -> String {
     let recipes = |names: &[&str]| units::count(names.len() as u64, "recipe", "recipes");
     let pinned = match pinned.as_slice() {
         [] => None,
-        [name] => Some(format!("pinned {name}'s result in data.lock")),
+        [name] => Some(format!("pinned the result of {name} in data.lock")),
         many => Some(format!(
             "pinned the results of {} in data.lock",
             recipes(many)
@@ -1012,7 +1018,7 @@ fn closing(built: &[&str], repinned: &[String]) -> String {
     };
     let matched = match matched.as_slice() {
         [] => None,
-        [name] => Some(format!("{name}'s result matches data.lock")),
+        [name] => Some(format!("the result of {name} matches data.lock")),
         many => Some(format!("the results of {} match data.lock", recipes(many))),
     };
     match (pinned, matched) {
@@ -1093,14 +1099,22 @@ fn keyed(step: &Step) -> Result<Sha256, Error> {
     }
     let name = &step.name;
     if let Some((path, _)) = step.code.iter().find(|(_, code)| code.is_none()) {
+        let help = if recipe::is_pattern(path) {
+            format!(
+                "{} such as {path}: list each file the step reads, or the folder that holds them",
+                recipe::NO_PATTERNS
+            )
+        } else {
+            format!(
+                "bring {path} back: `git restore {}` if git has it, else ask whoever built {name} to commit it; take it out of code in data.toml only once the step no longer reads it",
+                super::shell_word(path)
+            )
+        };
         return Err(Error::new(
             Kind::ProjectInvalid,
             format!("{name} cannot be built: its code {path} is not in the project"),
         )
-        .help(format!(
-            "bring {path} back: `git restore {}` if git has it, else ask whoever built {name} to commit it; take it out of code in data.toml only once the step no longer reads it",
-            super::shell_word(path)
-        )));
+        .help(help));
     }
     let unpinned: Vec<&str> = step
         .inputs
@@ -1380,7 +1394,7 @@ fn taken(name: &str, fault: Fault) -> Error {
             "pack small files into archives in the step, or raise most_files in the settings file or FETCHLOOM_MOST_FILES",
         ),
         Refused::Changed(path) => (
-            format!("{name}'s {path} changed while fetchloom read it"),
+            format!("{name} wrote {path}, which changed while fetchloom read it"),
             "make sure nothing the step started still writes into {out} once it ends",
         ),
     };
@@ -1452,11 +1466,11 @@ fn differs(manifest: &Manifest, steps: &[Done]) -> Error {
     let status = super::project::command("status -v");
     error.help(match names.as_slice() {
         [name] => format!(
-            "the step made other files from the same inputs, command and code. another version of a program or library it uses can do that, as can the time or an unseeded random number; data.lock and {} are as they were. the rebuild is kept for you to compare; for example, `{status}` says where its files are. once you choose it, {accept} pins it",
+            "the step made other files from the same inputs, command and code. a likely cause is another version of a program or library it uses, since pyarrow and other python packages write their version into the parquet, arrow and zip files they make; the time or an unseeded random number can do it too. data.lock and {} are as they were. the rebuild is kept for you to compare; for example, `{status}` says where its files are. once you choose it, {accept} pins it",
             plan::folder(manifest, name)
         ),
         _ => format!(
-            "the steps made other files from the same inputs, commands and code. another version of a program or library they use can do that, as can the time or an unseeded random number; data.lock and the data folder are as they were. the rebuilds are kept for you to compare; for example, `{status}` says where their files are. once you choose them, {accept} pins them"
+            "the steps made other files from the same inputs, commands and code. a likely cause is another version of a program or library they use, since pyarrow and other python packages write their version into the parquet, arrow and zip files they make; the time or an unseeded random number can do it too. data.lock and the data folder are as they were. the rebuilds are kept for you to compare; for example, `{status}` says where their files are. once you choose them, {accept} pins them"
         ),
     })
 }
@@ -1500,8 +1514,8 @@ mod tests {
         let repinned = ["clean".to_owned(), "tidy".to_owned()];
         for (built, said) in [
             (&[][..], "every recipe is built as data.lock pins it"),
-            (&["clean"], "pinned clean's result in data.lock"),
-            (&["raw"], "raw's result matches data.lock"),
+            (&["clean"], "pinned the result of clean in data.lock"),
+            (&["raw"], "the result of raw matches data.lock"),
             (
                 &["clean", "tidy"],
                 "pinned the results of 2 recipes in data.lock",
@@ -1512,10 +1526,40 @@ mod tests {
             ),
             (
                 &["raw", "clean"],
-                "pinned clean's result in data.lock; raw's result matches data.lock",
+                "pinned the result of clean in data.lock; the result of raw matches data.lock",
             ),
         ] {
             assert_eq!(closing(built, &repinned), said, "{built:?}");
+        }
+    }
+
+    /// code takes files and folders, so a pattern that is not a file gets no `git restore`, which
+    /// would restore every file it matches, but the way to name what the step reads.
+    #[test]
+    fn missing_code_that_is_a_pattern_is_told_to_name_files() {
+        let step = |path: &str| Step {
+            name: "clean".to_owned(),
+            inputs: Vec::new(),
+            run: vec!["python3".to_owned()],
+            code: vec![(path.to_owned(), None)],
+            env: std::collections::BTreeMap::new(),
+        };
+        for (path, help) in [
+            (
+                "*.py",
+                "code takes files and folders, not patterns such as *.py: list each file the step reads, or the folder that holds them",
+            ),
+            (
+                "clean.py",
+                "bring clean.py back: `git restore clean.py` if git has it, else ask whoever built clean to commit it; take it out of code in data.toml only once the step no longer reads it",
+            ),
+        ] {
+            let error = keyed(&step(path)).unwrap_err();
+            assert_eq!(
+                error.message,
+                format!("clean cannot be built: its code {path} is not in the project")
+            );
+            assert_eq!(error.help.unwrap_or_default().into_string(), help);
         }
     }
 
@@ -1557,8 +1601,9 @@ mod tests {
         );
     }
 
-    /// the help names possible causes, not one: another version of what a step uses, the time and
-    /// random numbers. then comes `status -v`, and `--accept` last, for one step and several.
+    /// the help names likely causes, not one: another version of what a step uses, as python
+    /// packages write their version into the files they make, the time and random numbers. then
+    /// comes `status -v`, and `--accept` last, for one step and several.
     #[test]
     fn a_differing_rebuild_is_compared_before_it_is_accepted() {
         let manifest = Manifest::parse("").unwrap();
@@ -1580,11 +1625,11 @@ mod tests {
         };
         assert_eq!(
             help(&[differing("emb")]),
-            "the step made other files from the same inputs, command and code. another version of a program or library it uses can do that, as can the time or an unseeded random number; data.lock and data/emb are as they were. the rebuild is kept for you to compare; for example, `fetchloom status -v` says where its files are. once you choose it, `fetchloom build --accept emb` pins it"
+            "the step made other files from the same inputs, command and code. a likely cause is another version of a program or library it uses, since pyarrow and other python packages write their version into the parquet, arrow and zip files they make; the time or an unseeded random number can do it too. data.lock and data/emb are as they were. the rebuild is kept for you to compare; for example, `fetchloom status -v` says where its files are. once you choose it, `fetchloom build --accept emb` pins it"
         );
         assert_eq!(
             help(&[differing("emb"), differing("tok")]),
-            "the steps made other files from the same inputs, commands and code. another version of a program or library they use can do that, as can the time or an unseeded random number; data.lock and the data folder are as they were. the rebuilds are kept for you to compare; for example, `fetchloom status -v` says where their files are. once you choose them, `fetchloom build --accept emb tok` pins them"
+            "the steps made other files from the same inputs, commands and code. a likely cause is another version of a program or library they use, since pyarrow and other python packages write their version into the parquet, arrow and zip files they make; the time or an unseeded random number can do it too. data.lock and the data folder are as they were. the rebuilds are kept for you to compare; for example, `fetchloom status -v` says where their files are. once you choose them, `fetchloom build --accept emb tok` pins them"
         );
     }
 

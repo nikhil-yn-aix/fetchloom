@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use super::derived::{self, Code, Derived, Input};
 use super::lists::Listed;
-use super::{Locked, LockedFile, Parsed, VERSION, prefixed};
+use super::{Locked, LockedFile, Parsed, Stated, StatedFile, VERSION, prefixed};
 use crate::digest::{Md5, Sha256};
 use crate::name;
 use crate::source::Access;
@@ -202,27 +202,7 @@ fn dataset(lines: &mut Lines, keep: &dyn Fn(&str) -> bool) -> Option<Parsed> {
             .find(|access| access.word() == word)?;
     }
     let timestamp = lines.value("locked")?;
-    let mut files: Vec<LockedFile> = Vec::new();
-    let mut listed = None;
-    match lines.next()? {
-        "files = []" => {}
-        "files = [" if !keep(&name) && lines.pass_files() => {}
-        "files = [" => loop {
-            let line = lines.next()?;
-            if line == "]" {
-                break;
-            }
-            let file = file(line)?;
-            if files.last().is_some_and(|last| last.path >= file.path)
-                || name::escapes(&file.path).is_some()
-            {
-                return None;
-            }
-            files.push(file);
-        },
-        line => listed = Some(list(line, lines)?),
-    }
-    let locked = Locked {
+    let mut locked = Locked {
         name,
         reference,
         spec,
@@ -234,9 +214,62 @@ fn dataset(lines: &mut Lines, keep: &dyn Fn(&str) -> bool) -> Option<Parsed> {
         doi,
         access,
         timestamp,
-        files,
+        files: Vec::new(),
     };
+    if lines.sets("downloaded") {
+        if lines.next()? != "downloaded = false" {
+            return None;
+        }
+        return stated(locked, lines, keep);
+    }
+    let mut listed = None;
+    match lines.next()? {
+        "files = []" => {}
+        "files = [" if !keep(&locked.name) && lines.pass_files() => {}
+        "files = [" => loop {
+            let line = lines.next()?;
+            if line == "]" {
+                break;
+            }
+            let file = file(line)?;
+            if locked
+                .files
+                .last()
+                .is_some_and(|last| last.path >= file.path)
+                || name::escapes(&file.path).is_some()
+            {
+                return None;
+            }
+            locked.files.push(file);
+        },
+        line => listed = Some(list(line, lines)?),
+    }
     Some(Parsed::Source(locked, listed))
+}
+
+/// a dataset not downloaded yet, after its `downloaded = false`: its files inline, each with the
+/// digests its source states. a source `keep` refuses is read with no files, as in [`dataset`].
+fn stated(pin: Locked, lines: &mut Lines, keep: &dyn Fn(&str) -> bool) -> Option<Parsed> {
+    let mut files: Vec<StatedFile> = Vec::new();
+    match lines.next()? {
+        "files = []" => {}
+        "files = [" if !keep(&pin.name) && lines.pass_files() => {}
+        "files = [" => loop {
+            let line = lines.next()?;
+            if line == "]" {
+                break;
+            }
+            let file = stated_file(line)?;
+            if files.last().is_some_and(|last| last.path >= file.path)
+                || name::escapes(&file.path).is_some()
+            {
+                return None;
+            }
+            files.push(file);
+        },
+        _ => return None,
+    }
+    Some(Parsed::Stated(Stated { pin, files }))
 }
 
 /// a list kept beside data.lock: the line `files_in = ["…", "…"]`, then the lines of
@@ -250,27 +283,29 @@ fn list(line: &str, lines: &mut Lines) -> Option<Listed> {
     })
 }
 
-/// a dataset a recipe made, after its name: `from` and `code` a line an entry, `run` on one line,
-/// `env` when it has variables, then `key`, `locked`, `tree` and the list of its files.
+/// a dataset a recipe made, after its name: `from` and `code` a line an entry, or `[]` with none,
+/// `run` on one line, `env` when it has variables, then `key`, `locked`, `tree` and the list of
+/// its files.
 fn recipe(name: String, lines: &mut Lines) -> Option<Parsed> {
-    if lines.next()? != "from = [" {
-        return None;
-    }
     let mut from = Vec::new();
-    loop {
-        let line = lines.next()?;
-        if line == "]" {
-            break;
-        }
-        let (input, rest) = string(line.strip_prefix("  { name = ")?)?;
-        let (content, rest) = string(rest.strip_prefix(", content = ")?)?;
-        if rest != " }," {
-            return None;
-        }
-        from.push(Input {
-            name: input.into_owned(),
-            content: prefixed(&content)?,
-        });
+    match lines.next()? {
+        "from = []" => {}
+        "from = [" => loop {
+            let line = lines.next()?;
+            if line == "]" {
+                break;
+            }
+            let (input, rest) = string(line.strip_prefix("  { name = ")?)?;
+            let (content, rest) = string(rest.strip_prefix(", content = ")?)?;
+            if rest != " }," {
+                return None;
+            }
+            from.push(Input {
+                name: input.into_owned(),
+                content: prefixed(&content)?,
+            });
+        },
+        _ => return None,
     }
     let run = strings(lines.next()?.strip_prefix("run = ")?)?;
     let mut code = Vec::new();
@@ -398,6 +433,41 @@ fn file(line: &str) -> Option<LockedFile> {
     })
 }
 
+/// one line of the files of a dataset not downloaded yet: `  { path = "…", size = 1, sha256 =
+/// "…", md5 = "…", url = "…" },`, with at least one of `sha256` and `md5`.
+fn stated_file(line: &str) -> Option<StatedFile> {
+    let (path, rest) = string(line.strip_prefix("  { path = ")?)?;
+    let rest = rest.strip_prefix(", size = ")?;
+    let digits = rest.find(|c: char| !c.is_ascii_digit())?;
+    let size = integer(&rest[..digits])?;
+    let rest = &rest[digits..];
+    let (sha256, rest) = match rest.strip_prefix(", sha256 = ") {
+        Some(rest) => {
+            let (sha256, rest) = string(rest)?;
+            (Some(Sha256::from_hex(&sha256)?), rest)
+        }
+        None => (None, rest),
+    };
+    let (md5, rest) = match rest.strip_prefix(", md5 = ") {
+        Some(rest) => {
+            let (md5, rest) = string(rest)?;
+            (Some(Md5::from_hex(&md5)?), rest)
+        }
+        None => (None, rest),
+    };
+    if sha256.is_none() && md5.is_none() {
+        return None;
+    }
+    let (url, rest) = string(rest.strip_prefix(", url = ")?)?;
+    (rest == " },").then(|| StatedFile {
+        path: path.into_owned(),
+        size,
+        sha256,
+        md5,
+        url: url.into_owned(),
+    })
+}
+
 /// a size as the writer prints it: digits without a leading zero, no larger than TOML allows.
 fn integer(digits: &str) -> Option<u64> {
     if digits.is_empty() || (digits.len() > 1 && digits.starts_with('0')) {
@@ -514,11 +584,13 @@ mod tests {
                     dataset("c", &files[3..], false),
                 ],
                 derived: vec![recipe("b-small", 2), recipe("d", 0)],
+                stated: Vec::new(),
             },
         ]
     }
 
-    /// a result of `count` files, escapes and unicode in its command, code and variables.
+    /// a result of `count` files, escapes and unicode in its command, code and variables; with no
+    /// files it reads no dataset and has no code.
     fn recipe(name: &str, count: usize) -> Derived {
         let files: Vec<Member> = (0..count)
             .map(|index| Member {
@@ -527,18 +599,17 @@ mod tests {
                 sha256: digest::sha256(&[u8::try_from(index).unwrap()]),
             })
             .collect();
+        let input = |name: &str| Input {
+            name: name.to_owned(),
+            content: digest::sha256(name.as_bytes()),
+        };
         Derived {
             name: name.to_owned(),
-            from: vec![
-                Input {
-                    name: "b".to_owned(),
-                    content: digest::sha256(b"b"),
-                },
-                Input {
-                    name: "a".to_owned(),
-                    content: digest::sha256(b"a"),
-                },
-            ],
+            from: if count == 0 {
+                Vec::new()
+            } else {
+                vec![input("b"), input("a")]
+            },
             run: vec![
                 "python3".to_owned(),
                 "say \"hi\"\t{b}".to_owned(),
@@ -578,6 +649,12 @@ mod tests {
 
     #[test]
     fn the_writers_form_reads_as_the_toml_reader_reads_it() {
+        assert!(
+            samples()[2]
+                .render()
+                .contains("name = \"d\"\nfrom = []\nrun = "),
+            "a recipe that reads no dataset is in the samples"
+        );
         for lock in samples() {
             let text = lock.render();
             assert_eq!(read(&text, false), Some(full(&text)), "{text}");
