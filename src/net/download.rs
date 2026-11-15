@@ -13,7 +13,7 @@ use serde::Serialize;
 use url::Url;
 
 use super::failure::{self, Failure, Retry};
-use super::headers::{self, if_range};
+use super::headers::{self, NoVersion, if_range};
 use super::{Net, Splitting, host};
 use crate::cache::{Cache, Claim, Partial, PartialWriter, Stored, UrlRecord, Validators};
 use crate::digest::{Md5, Sha256};
@@ -220,23 +220,24 @@ pub(crate) enum Resumable {
     /// the server said it sends no parts, so a later run starts over.
     No,
     /// nothing proves the bytes are one file, neither a hash a pin or the source states nor a
-    /// version the server named, so a later run starts over.
-    Unproven,
+    /// version the server named, for the reason it holds, so a later run starts over.
+    Unproven(NoVersion),
 }
 
 impl Resumable {
-    /// what an answer of `status` with `head` allows, for bytes `proven` to be one file. asked for
-    /// the rest of kept bytes with validators `asked`, a whole answer of that version means the
-    /// server sends no parts, whatever its `Accept-Ranges` says, since the next run asks it the
-    /// same; one of another version is a restart that says nothing about parts.
+    /// what an answer of `status` with `head` allows, for bytes proven to be one file unless
+    /// `unproven` says why not. asked for the rest of kept bytes with validators `asked`, a whole
+    /// answer of that version means the server sends no parts, whatever its `Accept-Ranges` says,
+    /// since the next run asks it the same; one of another version is a restart that says nothing
+    /// about parts.
     fn answered(
         status: StatusCode,
         head: &header::HeaderMap,
-        proven: bool,
+        unproven: Option<NoVersion>,
         asked: Option<&Validators>,
     ) -> Resumable {
-        if !proven {
-            return Resumable::Unproven;
+        if let Some(why) = unproven {
+            return Resumable::Unproven(why);
         }
         let ignored = status == StatusCode::OK
             && asked.is_some_and(|kept| headers::same_version(kept, &headers::validators(head)));
@@ -253,13 +254,18 @@ impl Resumable {
 
     /// what bytes an earlier run kept allow before any server answers: whatever the record
     /// proves, since the record does not say whether the server sends parts.
-    fn kept(proven: bool) -> Resumable {
-        if proven {
-            Resumable::Maybe
-        } else {
-            Resumable::Unproven
-        }
+    fn kept(unproven: Option<NoVersion>) -> Resumable {
+        unproven.map_or(Resumable::Maybe, Resumable::Unproven)
     }
+}
+
+/// why bytes under `validators` are not proven one file, unless a hash `expect` states proves
+/// them or the validators name a version a request for the rest may name.
+fn unproven(expect: &Expect, validators: &Validators) -> Option<NoVersion> {
+    if expect.proves() {
+        return None;
+    }
+    headers::version(validators).err()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -404,6 +410,9 @@ struct Body {
     md5: bool,
     /// keep the ranges an earlier split download finished past `offset`.
     keep: bool,
+    /// take the bytes before `offset` of a part no record names, which a stated hash checks once
+    /// the file is in.
+    unrecorded: bool,
     hashing: crate::cache::Hashing,
 }
 
@@ -729,12 +738,23 @@ impl Net {
             continuable: AtomicBool::new(true),
             done: false,
         };
+        let continuable =
+            |resumable: &Resumable| !matches!(resumable, Resumable::No | Resumable::Unproven(_));
         let heard = |event: Event| {
-            if let Event::Kept { resumable, .. } | Event::Started { resumable, .. } = &event {
-                let continuable = !matches!(resumable, Resumable::No | Resumable::Unproven);
-                unfinished.continuable.store(continuable, Ordering::Relaxed);
+            if let Event::Kept { resumable, .. } = &event {
+                let kept = continuable(resumable);
+                unfinished.continuable.store(kept, Ordering::Relaxed);
             }
-            on(event)
+            let started = match &event {
+                Event::Started { resumable, .. } => Some(continuable(resumable)),
+                _ => None,
+            };
+            on(event)?;
+            // a start refused at its question cut no byte, so the verdict before it still holds
+            if let Some(started) = started {
+                unfinished.continuable.store(started, Ordering::Relaxed);
+            }
+            Ok(())
         };
         let done = self.transfer(fetch, cache, &partial, known, &heard).await;
         unfinished.done = done.is_ok();
@@ -954,7 +974,8 @@ impl Net {
     ) -> Result<Answer, Failure> {
         let earlier = partial
             .resumable()
-            .filter(|(_, validators)| fetch.expect.proves() || if_range(validators).is_some());
+            .filter(|(_, validators)| fetch.expect.proves() || if_range(validators).is_some())
+            .or_else(|| unrecorded(fetch, partial));
         let length = earlier.as_ref().and_then(|_| partial.length());
         // bytes kept that are all of the file ask for their last byte alone: an answer of the same
         // version says they still are, and names the file as a whole answer does
@@ -985,15 +1006,23 @@ impl Net {
             return Ok(Answer::NotModified);
         }
         if let Some((received, kept)) = &earlier
-            && let Some(size) = confirmed(status, &head, (*received, kept), length, &validators)
+            && let Some(size) = confirmed(
+                status,
+                &head,
+                (*received, kept),
+                length,
+                (&validators, fetch.expect.proves()),
+            )
         {
             // a refusal's headers tell of the refusal, not of the file
+            let describes = status != StatusCode::RANGE_NOT_SATISFIABLE;
             let told = Told {
-                name: match status {
-                    StatusCode::PARTIAL_CONTENT => describe_response(&response, &fetch.url, on)?,
-                    _ => None,
+                name: if describes {
+                    describe_response(&response, &fetch.url, on)?
+                } else {
+                    None
                 },
-                page: status == StatusCode::PARTIAL_CONTENT && headers::is_html(&head),
+                page: describes && headers::is_html(&head),
             };
             refuse_other_length(fetch, Some(size))?;
             // the bytes are all here, so the slots go to other files before the check
@@ -1002,14 +1031,24 @@ impl Net {
                 .finish_kept(fetch, partial, (size, kept.clone()), told, on)
                 .await;
         }
+        if let Some((received, kept)) = &earlier
+            && let Some(stated) = length.filter(|stated| stated > received)
+            && status == StatusCode::RANGE_NOT_SATISFIABLE
+            && headers::total_length(&head, StatusCode::PARTIAL_CONTENT) == Some(*received)
+            && !other_version(kept, &validators)
+        {
+            // no answer this server gives can tell which length is the file's
+            partial.discard();
+            return Err(Failure::Final(two_lengths(&fetch.url, stated, *received)));
+        }
         let Some(offset) =
-            self.starting_offset(from, status, &head, asked.as_ref(), &validators)?
+            self.starting_offset(from, status, &head, asked.as_ref(), length, &validators)?
         else {
             state.sent_whole = status == StatusCode::PARTIAL_CONTENT
                 && headers::range_start(&head) == Some(0)
                 && earlier
                     .as_ref()
-                    .is_some_and(|(_, kept)| !headers::changed(kept, &validators));
+                    .is_some_and(|(_, kept)| !other_version(kept, &validators));
             return Ok(Answer::StartOver);
         };
         let total = headers::total_length(&head, status);
@@ -1018,7 +1057,8 @@ impl Net {
             page: headers::is_html(&head),
         };
         refuse_other_length(fetch, total)?;
-        let proven = fetch.expect.proves() || if_range(&validators).is_some();
+        let unproven = unproven(&fetch.expect, &validators);
+        let proven = unproven.is_none();
         let splits = state.split && self.may_split(total, status, &head, proven);
         tracing::debug!(
             splits,
@@ -1037,23 +1077,31 @@ impl Net {
                 && status == StatusCode::PARTIAL_CONTENT
                 && earlier.is_some()
                 && total.is_some(),
+            unrecorded: fetch.expect.proves(),
             hashing: self.hashing.clone(),
         };
-        let Some(writer) = open(partial, body).await? else {
-            return Ok(Answer::StartOver);
-        };
-        let kept = writer.kept();
         let resumable = if std::mem::take(&mut state.sent_whole) {
             Resumable::No
         } else {
             Resumable::answered(
                 status,
                 &head,
-                proven,
+                unproven,
                 earlier.as_ref().map(|(_, kept)| kept),
             )
         };
-        self.started(on, total, offset + kept, resumable)?;
+        // a start from the first byte may ask a question first, which must find the bytes an
+        // earlier run or try kept as they were: they are cut only once it goes on
+        if offset == 0 {
+            self.started(on, total, 0, resumable)?;
+        }
+        let Some(writer) = open(partial, body).await? else {
+            return Ok(Answer::StartOver);
+        };
+        let kept = writer.kept();
+        if offset > 0 {
+            self.started(on, total, offset + kept, resumable)?;
+        }
         // ranges kept past the prefix leave gaps that only the split path fills, which adds no
         // stream to an answer that may not split
         let at_once = self.split.when == Splitting::Always || kept > 0;
@@ -1155,6 +1203,7 @@ impl Net {
             validators: validators.clone(),
             md5: fetch.expect.needs_md5(),
             keep: false,
+            unrecorded: fetch.expect.proves(),
             hashing: self.hashing.clone(),
         };
         let Some(mut writer) = open(partial, body).await? else {
@@ -1614,8 +1663,10 @@ fn served_name(response: &reqwest::Response, url: &Url) -> Result<Option<String>
     Ok(name)
 }
 
-/// how an answer identified its bytes. a range continuing kept bytes is the S3 version the
-/// answer that sent them named, whether or not this one names it again.
+/// how an answer identified its bytes. a range continuing kept bytes is of the version its
+/// `If-Range` named, so a validator it leaves off is the one the kept bytes came with: RFC 9110
+/// lets a 206 leave `Last-Modified` off, and some servers leave every one off. a date goes with
+/// the `Last-Modified` it dates.
 fn answered(
     head: &header::HeaderMap,
     status: StatusCode,
@@ -1623,25 +1674,42 @@ fn answered(
 ) -> Validators {
     let mut validators = headers::validators(head);
     if status == StatusCode::PARTIAL_CONTENT
-        && validators.version.is_none()
         && let Some((_, kept)) = earlier
     {
-        validators.version.clone_from(&kept.version);
+        if validators.etag.is_none() {
+            validators.etag.clone_from(&kept.etag);
+        }
+        if validators.last_modified.is_none() {
+            validators.last_modified.clone_from(&kept.last_modified);
+            validators.date.clone_from(&kept.date);
+        }
+        if validators.version.is_none() {
+            validators.version.clone_from(&kept.version);
+        }
     }
     validators
 }
 
 /// the size of the file when an answer says the bytes kept, `received` of them under validators
 /// `kept`, still are all of it: the last of them sent alone, as asked for when the record's stated
-/// `length` says they are all of it, or a refusal of the range past bytes of no stated length
-/// that states their size. either of the same version.
+/// `length` says they are all of it, a refusal of the range past bytes of no stated length that
+/// states their size, either of the same version, or the whole file as long as the bytes kept from
+/// a server that ignored the range: of the version `If-Range` named, or under hashes that check
+/// the bytes once they are in, as `hashed` says.
 fn confirmed(
     status: StatusCode,
     head: &header::HeaderMap,
     (received, kept): (u64, &Validators),
     length: Option<u64>,
-    validators: &Validators,
+    (validators, hashed): (&Validators, bool),
 ) -> Option<u64> {
+    if status == StatusCode::OK {
+        let total =
+            headers::total_length(head, status).filter(|total| *total == received && *total > 0)?;
+        let named = if_range(validators).is_some_and(|named| if_range(kept) == Some(named))
+            && !headers::changed(kept, validators);
+        return ((hashed || named) && length.is_none_or(|length| length == total)).then_some(total);
+    }
     // a refused range states the size as a part does
     let total = headers::total_length(head, StatusCode::PARTIAL_CONTENT)
         .filter(|total| *total == received && *total > 0)?;
@@ -1652,25 +1720,32 @@ fn confirmed(
         (StatusCode::RANGE_NOT_SATISFIABLE, None) => true,
         _ => false,
     };
-    (alone && !headers::changed(kept, validators)).then_some(total)
+    (alone && !other_version(kept, validators)).then_some(total)
 }
 
 impl Net {
-    /// accepts a full body or a range that continues the same representation at the saved offset.
+    /// accepts a full body or a range that continues the same representation at the saved offset,
+    /// of a file `length` long when the kept bytes' answer stated that.
     fn starting_offset(
         &self,
         from: &Url,
         status: StatusCode,
         head: &header::HeaderMap,
         earlier: Option<&(u64, Validators)>,
+        length: Option<u64>,
         validators: &Validators,
     ) -> Result<Option<u64>, Failure> {
         match status {
             StatusCode::OK => Ok(Some(0)),
-            // a server that ignores If-Range sends the rest of whatever version it holds now
+            // a server that ignores If-Range sends the rest of whatever version it holds now, and
+            // one that names no version on its part can still show another by its length
             StatusCode::PARTIAL_CONTENT => match (earlier, headers::range_start(head)) {
                 (Some((received, recorded)), Some(start))
-                    if start == *received && !headers::changed(recorded, validators) =>
+                    if start == *received
+                        && !other_version(recorded, validators)
+                        && length.is_none_or(|length| {
+                            headers::total_length(head, status) == Some(length)
+                        }) =>
                 {
                     Ok(Some(*received))
                 }
@@ -1825,6 +1900,25 @@ fn wrong_size(url: &Url, expected: u64, got: Option<u64>) -> Error {
     .detail(detail)
 }
 
+/// the error for a server that said the file at `url` is `stated` bytes long, sent `received` of
+/// them, then said those are all of it.
+fn two_lengths(url: &Url, stated: u64, received: u64) -> Error {
+    Error::new(
+        Kind::IntegrityMismatch,
+        format!(
+            "{} said the file is {} and sent {}, then said that is all of {}",
+            host(url),
+            units::size(stated),
+            units::size(received),
+            crate::shown::Shown(url)
+        ),
+    )
+    .detail(format!(
+        "stated {stated} bytes, sent {received}, then Content-Range: bytes */{received}"
+    ))
+    .help("the server states two lengths for the file, so neither can be trusted: ask its owner to fix the length it states, or download the file from another link")
+}
+
 /// whether a pinned version could not be read: refused, 401 or 403, or gone, 404 or 410.
 fn unreadable(error: &Error) -> bool {
     matches!(error.kind, Kind::AuthRequired | Kind::ReferenceUnresolved)
@@ -1887,16 +1981,34 @@ fn kept_before(
     partial: &Partial,
     on: Listener<'_>,
 ) -> Result<Option<(u64, Validators)>, Error> {
-    let Some((received, validators)) = partial.resumable() else {
+    let Some((received, validators)) = partial.resumable().or_else(|| unrecorded(fetch, partial))
+    else {
         return Ok(None);
     };
-    let proven = fetch.expect.proves() || if_range(&validators).is_some();
     on(Event::Kept {
-        bytes: received,
-        resumable: Resumable::kept(proven),
+        bytes: received + partial.kept_past(),
+        resumable: Resumable::kept(unproven(&fetch.expect, &validators)),
     })?;
-    let whole = fetch.expect.pins() && received > 0 && partial.length() == Some(received);
+    let stated = partial.length().or(fetch.expect.size);
+    let whole = fetch.expect.pins() && received > 0 && stated == Some(received);
     Ok(whole.then_some((received, validators)))
+}
+
+/// the bytes of a part no record names, as kept bytes no server named, for a download whose stated
+/// hash checks them once the file is in: nothing else can.
+fn unrecorded(fetch: &Fetch, partial: &Partial) -> Option<(u64, Validators)> {
+    if !fetch.expect.proves() {
+        return None;
+    }
+    partial
+        .unrecorded()
+        .map(|bytes| (bytes, Validators::default()))
+}
+
+/// whether an answer states another version than kept bytes came with. bytes kept with no `ETag`
+/// or `Last-Modified`, which only a stated hash proves, name no version for one to differ from.
+fn other_version(kept: &Validators, stated: &Validators) -> bool {
+    (kept.etag.is_some() || kept.last_modified.is_some()) && headers::changed(kept, stated)
 }
 
 /// the headers that ask for the rest of an earlier download, which `If-Range` keeps to the
@@ -1932,11 +2044,12 @@ async fn open(partial: &Partial, body: Body) -> Result<Option<PartialWriter>, Fa
         validators,
         md5,
         keep,
+        unrecorded,
         hashing,
     } = body;
     let partial = partial.clone();
     let opened = tokio::task::spawn_blocking(move || {
-        partial.writer_with(offset, total, validators, md5, keep, &hashing)
+        partial.writer_with(offset, total, validators, md5, (keep, unrecorded), &hashing)
     })
     .await
     .map_err(|err| Failure::Final(local(&io::Error::other(err))))?;
