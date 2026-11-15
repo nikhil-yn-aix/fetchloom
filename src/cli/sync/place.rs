@@ -15,13 +15,13 @@ use serde::Serialize;
 
 use self::put::put_all;
 use self::tell::tell;
-pub(crate) use self::tell::{emptied, holding, tell_preview};
+pub(crate) use self::tell::{emptied, holding, restored_aside, tell_preview};
 use super::Scope;
 use super::disk::{Blocker, Entry, Freeing, LeftBehind, Retired, Survey};
 use crate::cache::{Cache, Doubt};
 use crate::digest::{Block, Sha256};
 use crate::error::{Error, Kind};
-use crate::output::Output;
+use crate::output::{Output, Warning};
 use crate::place::{self, Method, Placer};
 use crate::plan::{self, Target};
 use crate::project::lock::{Lock, LockedFile};
@@ -87,6 +87,10 @@ pub(crate) struct Placement {
     /// files `--force` moved aside to replace them, kept until what replaces them is in place.
     #[serde(skip)]
     set_aside: Vec<SetAside>,
+    /// the hidden name each file `--force` moves aside takes, by the path it has, both paths in
+    /// the project, written to the state before settling moves any.
+    #[serde(skip)]
+    aside_names: HashMap<String, String>,
     /// folders no dataset uses now that still hold files fetchloom did not place, so they stay.
     #[serde(skip)]
     pub(crate) retired: Vec<Retired>,
@@ -131,7 +135,10 @@ impl Placement {
             .iter()
             .zip(actions)
             .filter(|(target, action)| {
-                matches!(action, Action::Place) && survey.state.files.contains_key(&target.path)
+                matches!(action, Action::Place)
+                    && survey.state.files.contains_key(&target.path)
+                    // one a run cut off at once was replacing went by fetchloom's hand
+                    && !survey.state.replacing.contains(&target.path)
             })
             .map(|(target, _)| target.path.clone())
             .collect();
@@ -577,6 +584,89 @@ impl<'a> Placing<'a> {
             .collect()
     }
 
+    /// hashes, for `--verify`, each cached object placing takes, and marks one whose bytes changed
+    /// though its size did not, as a cache restored from elsewhere can hold one, so the run fetches
+    /// it again rather than placing it, with a warning naming a file it was for. a link the survey
+    /// found changed is that object, already fetched again. `output` shows a bar of the bytes; an
+    /// object that cannot be read stops the check.
+    pub(crate) fn check_cached(&self, cache: &Cache, output: &Output) -> Result<(), Error> {
+        let mut unique = HashSet::new();
+        let objects: Vec<(Sha256, u64, &str)> = self
+            .targets
+            .iter()
+            .zip(&self.actions)
+            .filter(|(target, action)| {
+                needs_bytes(action)
+                    && !self.survey.elsewhere.contains(&target.path)
+                    && unique.insert(target.sha256)
+            })
+            .map(|(target, _)| (target.sha256, target.size, target.path.as_str()))
+            .filter(|(digest, size, _)| {
+                fs::symlink_metadata(cache.object_path(digest))
+                    .is_ok_and(|found| found.is_file() && found.len() == *size)
+            })
+            .collect();
+        if objects.is_empty() {
+            return Ok(());
+        }
+        let total = objects
+            .iter()
+            .fold(0_u64, |sum, (_, size, _)| sum.saturating_add(*size));
+        let _span = tracing::debug_span!("check_cached", objects = objects.len()).entered();
+        let what = crate::units::count(objects.len() as u64, "cached file", "cached files");
+        let bar = output.bar("Checking", what.clone());
+        bar.start(Some(total), 0);
+        let ticker = output.ticker("Checking", what, [Some(total)]);
+        let read = |bytes| {
+            bar.advance(bytes);
+            ticker.advance(bytes);
+        };
+        let path: place::FilePath<'_, (Sha256, u64, &str)> =
+            &|(digest, ..)| std::borrow::Cow::Owned(cache.object_path(digest));
+        let ahead = place::ReadAhead::when_cold(&objects, path);
+        let intact = place::run_hashes(
+            &objects,
+            total,
+            self.survey.threads,
+            ahead.as_ref(),
+            |(digest, size, _)| {
+                let file = crate::volume::read_unfollowed(&cache.object_path(digest))?;
+                let block = Block::sized(size.saturating_add(1));
+                Sha256::of_reader_telling(file, block, &read).map(|actual| actual == *digest)
+            },
+        );
+        drop((bar, ticker));
+        for ((digest, _, path), intact) in objects.iter().zip(intact) {
+            let object = cache.object_path(digest);
+            match intact {
+                Ok(true) => {}
+                Ok(false) => {
+                    cache.mark_changed(digest).map_err(|error| {
+                        doubtful(&Doubt {
+                            object,
+                            changed: true,
+                            error,
+                        })
+                    })?;
+                    output.warn(
+                        Warning::CacheChanged,
+                        &format!("the cache's copy of {path} changed, so it is downloaded again"),
+                    );
+                }
+                // a file gone since the look is missing, which the run fetches
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(doubtful(&Doubt {
+                        object,
+                        changed: false,
+                        error,
+                    }));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// what [`Placing::missing`] lists, found without sealing or marking any cached object, for
     /// a dry run, less the objects `held` names, which come from elsewhere than a download.
     pub(crate) fn missing_as_is(
@@ -850,7 +940,8 @@ impl<'a> Placing<'a> {
                     }
                     restore(&self.survey, &target.path, placement);
                     if !matches!(action, Action::Unblock(_))
-                        && self.survey.elsewhere.contains(&target.path)
+                        && (self.survey.elsewhere.contains(&target.path)
+                            || self.survey.damaged.contains(&target.path))
                         && let Some(kept_as) = aside_names(&target.path, &taken).find(|name| {
                             fs::symlink_metadata(native(&self.project.root, name)).is_err()
                         })
@@ -1045,6 +1136,9 @@ impl<'a> Placing<'a> {
         placement.notice(
             manifest, &targets, &actions, &survey, &scope, &unknown, &unlisted,
         );
+        // the state written ahead must not vouch for the size and time an edit kept
+        survey.smudge_edited();
+        write_ahead(project, &mut survey, (&targets, &actions), &mut placement)?;
         // a settling that fails ends as a failed placing does, recording the files it removed
         let (todo, adopted, unsettled) = match settle(
             project,
@@ -1088,24 +1182,27 @@ impl<'a> Placing<'a> {
                     .is_some_and(|placed| placed.checked == checked && placed.sha256 == *sha256)
         });
         let (kept_aside, moved_away) = track_aside(&project.root, state, stays);
+        let replaced = forget_replaced(&project.root, state, checked);
         tell::set_aside(output, manifest, &state.aside);
         let undone = (stopped || failure.is_some() || flushed.is_err())
             && adding
                 .is_some_and(|adding| undo(project, &data_dir, threads, state, &adding, checked));
-        flushed?;
+        // a run that ends early tells no placement, so its error says where each changed copy went
+        let ended = |error: Error| kept_copies(error, &placement.changed_copies);
+        flushed.map_err(ended)?;
         // a run of named datasets vouches for the others only as its caller says, else the next
         // sync looks at all
         let whole = vouched && unknown.is_empty() && placement.unbuilt.is_empty();
         let complete = whole && !stopped && failure.is_none() && placement.kept.is_empty();
         let synced = synced.map(|synced| Synced { complete, ..synced });
         let recorded = removed || adopted || undone || kept_aside || !tallies.is_empty();
-        let dropped = state.forget_removed(manifest) || moved_away;
-        record(project, state, synced, recorded, needs_writing || dropped)?;
+        let dropped = state.forget_removed(manifest) || moved_away || replaced;
+        record(project, state, synced, recorded, needs_writing || dropped).map_err(ended)?;
         if stopped {
-            return Err(Stop::stopped());
+            return Err(ended(Stop::stopped()));
         }
         if let Some(error) = failure {
-            return Err(error);
+            return Err(ended(error));
         }
         tell(
             output, manifest, &placer, &tallies, &placement, told, &scope,
@@ -1170,6 +1267,17 @@ impl<'a> Placing<'a> {
         }
         Ok(placement)
     }
+}
+
+/// `error` with a line for each changed copy of a cache link the run kept beside its file, which a
+/// run that ends in an error tells nowhere else.
+fn kept_copies(error: Error, copies: &[ChangedCopy]) -> Error {
+    copies.iter().fold(error, |error, copy| {
+        error.detail(format!(
+            "the changed copy of {} is kept as {}",
+            copy.path, copy.kept_as
+        ))
+    })
 }
 
 /// writes `synced` and what a run did to the state. what it placed, removed or took as placed,
@@ -1247,6 +1355,7 @@ pub(crate) fn untouched(
         || !survey.vouched.is_empty()
         || survey.leftovers().next().is_some()
         || !state.aside.is_empty()
+        || !state.replacing.is_empty()
         || state.files.iter().any(|(path, placed)| {
             survey.disk.get(path) != Some(&placed.look)
                 // a drop cut short left the files of a dataset dropped here
@@ -1447,8 +1556,129 @@ fn track_aside(root: &Path, state: &mut State, stays: Vec<(String, String)>) -> 
     let before = state.aside.len();
     state
         .aside
-        .retain(|hidden, _| now(&root.join(hidden)).is_some());
+        .retain(|hidden, _| now(&native(root, hidden)).is_some());
     (recorded, state.aside.len() != before)
+}
+
+/// forgets each file `state` records as being replaced that this run placed, `checked` being the
+/// start of its scan, whose record went, or that is there again; says whether any went.
+fn forget_replaced(root: &Path, state: &mut State, checked: u64) -> bool {
+    let before = state.replacing.len();
+    let files = &state.files;
+    state.replacing.retain(|path| {
+        files
+            .get(path)
+            .is_some_and(|placed| placed.checked != checked)
+            && now(&native(root, path)).is_none()
+    });
+    state.replacing.len() != before
+}
+
+/// gives each file `--force` moved aside its name back where a run cut off at once left it
+/// hidden and nothing took the name since, in any dataset, and returns those names; with `dry`,
+/// only the survey sees them back. a record whose hidden file is gone is forgotten, and one whose
+/// name is taken stays, for sync and status to say where the file is.
+pub(crate) fn restore_aside(
+    project: &Project,
+    data_dir: &str,
+    survey: &mut Survey,
+    dry: bool,
+) -> Vec<String> {
+    if survey.state.aside.is_empty() {
+        return Vec::new();
+    }
+    let placer = Placer::new(&native(&project.root, data_dir));
+    let aside: Vec<(String, String)> = survey
+        .state
+        .aside
+        .iter()
+        .map(|(hidden, path)| (hidden.clone(), path.clone()))
+        .collect();
+    let mut restored = Vec::new();
+    for (hidden, path) in aside {
+        let Some(look) = survey.disk.get(&hidden).copied() else {
+            survey.state.aside.remove(&hidden);
+            survey.needs_writing = true;
+            continue;
+        };
+        if !survey.is_free(&path) {
+            continue;
+        }
+        if !dry {
+            let back = placer.move_back(
+                &native(&project.root, &hidden),
+                &native(&project.root, &path),
+            );
+            if let Err(err) = back {
+                tracing::debug!(%path, %err, "could not give a file --force moved aside its name back");
+                continue;
+            }
+            survey.state.aside.remove(&hidden);
+            survey.needs_writing = true;
+        }
+        survey.disk.remove(&hidden);
+        survey.disk.insert(path.clone(), look);
+        if survey.writable.remove(&hidden) {
+            survey.writable.insert(path.clone());
+        }
+        restored.push(path);
+    }
+    restored
+}
+
+/// the hidden name written down for the file at `path`, which `--force` moves out of the way,
+/// before settling began. a file with none is never moved.
+fn planned_aside(
+    project: &Project,
+    placement: &Placement,
+    path: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    placement
+        .aside_names
+        .get(path)
+        .map(|hidden| native(&project.root, hidden))
+        .ok_or_else(|| std::io::Error::other("no hidden name was written down for it first"))
+}
+
+/// writes to the state, before settling moves or removes anything, the hidden name each file
+/// `--force` moves out of the way takes, and the files fetchloom placed that it removes to place
+/// the pinned ones, so a run cut off at once leaves each moved file findable by the name it had
+/// and no removal of fetchloom's own told as someone's. writes nothing when settling moves and
+/// removes nothing.
+fn write_ahead(
+    project: &Project,
+    survey: &mut Survey,
+    (targets, actions): (&[Target], &[Action]),
+    placement: &mut Placement,
+) -> Result<(), Error> {
+    let mut replacing = Vec::new();
+    for (target, action) in targets.iter().zip(actions) {
+        let moved = match action {
+            Action::Overwrite(_) => &target.path,
+            Action::Unblock(blocker) if blocker.found == Entry::File => &blocker.path,
+            Action::Replace if survey.state.files.contains_key(&target.path) => {
+                replacing.push(target.path.clone());
+                continue;
+            }
+            _ => continue,
+        };
+        if !placement.aside_names.contains_key(moved) {
+            let hidden = match moved.rsplit_once('/') {
+                Some((folder, _)) => format!("{folder}/{}", place::aside_name()),
+                None => place::aside_name(),
+            };
+            placement.aside_names.insert(moved.clone(), hidden);
+        }
+    }
+    if placement.aside_names.is_empty() && replacing.is_empty() {
+        return Ok(());
+    }
+    let state = &mut survey.state;
+    for (path, hidden) in &placement.aside_names {
+        state.aside.insert(hidden.clone(), path.clone());
+    }
+    state.replacing.extend(replacing);
+    project.write_state(state)
 }
 
 /// carries out every decision short of placing: counts what stays, records files found holding the
@@ -1690,23 +1920,42 @@ fn make_way(
             path: path.to_owned(),
             kept_as,
         });
+        // so a CLI test can stop the run with a changed copy kept beside its file
+        #[cfg(debug_assertions)]
+        crate::stop::hold("FETCHLOOM_TEST_HOLD_KEPT");
+        return Ok(());
+    }
+    // what changed under its size and time may be someone's edit, so it moves aside, kept
+    if survey.damaged.contains(path) {
+        let kept_as = keep_moved(project, placer, taken, path)?;
+        placement.changed_copies.push(ChangedCopy {
+            path: path.to_owned(),
+            kept_as,
+        });
         return Ok(());
     }
     let destination = native(&project.root, path);
     if forced {
-        let aside = placer
-            .move_aside(&destination)
+        let aside = planned_aside(project, placement, path)
+            .and_then(|aside| placer.move_aside_to(&destination, &aside).map(|()| aside))
             .map_err(|err| local(&destination, &err))?;
         placement.set_aside.push(SetAside {
             path: path.to_owned(),
             aside,
             stead: vec![(path.to_owned(), target.sha256)],
         });
+        // so a CLI test can cut the run off with a person's file under its hidden name
+        #[cfg(debug_assertions)]
+        crate::stop::hold("FETCHLOOM_TEST_HOLD_ASIDE");
         return Ok(());
     }
     placer
         .remove(&destination, false, method)
-        .map_err(|err| local(&destination, &err))
+        .map_err(|err| local(&destination, &err))?;
+    // so a CLI test can cut the run off with a replaced file gone and its stead not placed yet
+    #[cfg(debug_assertions)]
+    crate::stop::hold("FETCHLOOM_TEST_HOLD_REPLACE");
+    Ok(())
 }
 
 /// the names a changed copy of `path` may be kept under, in the order tried: `<path>.changed`,
@@ -1723,10 +1972,10 @@ fn aside_names<'n>(path: &'n str, taken: &'n HashSet<&str>) -> impl Iterator<Ite
         .filter(move |name| !taken.contains(name.as_str()))
 }
 
-/// the paths of `targets` when a file of the survey was changed through another of its links,
-/// which [`aside_names`] passes over, and none otherwise.
+/// the paths of `targets` when a file of the survey was changed through another of its links or
+/// under its size and time, which [`aside_names`] passes over, and none otherwise.
 fn taken_paths<'t>(survey: &Survey, targets: &'t [Target<'_>]) -> HashSet<&'t str> {
-    if survey.elsewhere.is_empty() {
+    if survey.elsewhere.is_empty() && survey.damaged.is_empty() {
         return HashSet::new();
     }
     targets.iter().map(|target| target.path.as_str()).collect()
@@ -1769,6 +2018,29 @@ fn keep_aside(
     Err(local(&from, &full))
 }
 
+/// moves the changed file at `path`, which has no other name, to the first free name of
+/// [`aside_names`], never replacing one, and returns that name.
+fn keep_moved(
+    project: &Project,
+    placer: &mut Placer,
+    taken: &HashSet<&str>,
+    path: &str,
+) -> Result<String, Error> {
+    let from = native(&project.root, path);
+    for name in aside_names(path, taken) {
+        match placer.move_aside_to(&from, &native(&project.root, &name)) {
+            Ok(()) => return Ok(name),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(local(&from, &err)),
+        }
+    }
+    let full = std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("{MOST_KEPT} changed copies are already kept beside it"),
+    );
+    Err(local(&from, &full))
+}
+
 /// removes the entry in the way, without following it, if it is still what the survey listed: a
 /// link, special file, empty folder or unchanged file. a file is moved aside until the files in its
 /// stead are in place. says whether it is gone.
@@ -1796,17 +2068,21 @@ fn clear(
         return Ok(false);
     }
     if blocker.found == Entry::File {
-        let aside = placer.move_aside(&path).map_err(|err| {
-            Error::io(
-                format_args!("could not move {}, which is in the way", path.display()),
-                &err,
-            )
-        })?;
+        let aside = planned_aside(project, placement, &blocker.path)
+            .and_then(|aside| placer.move_aside_to(&path, &aside).map(|()| aside))
+            .map_err(|err| {
+                Error::io(
+                    format_args!("could not move {}, which is in the way", path.display()),
+                    &err,
+                )
+            })?;
         placement.set_aside.push(SetAside {
             path: blocker.path.clone(),
             aside,
             stead: Vec::new(),
         });
+        #[cfg(debug_assertions)]
+        crate::stop::hold("FETCHLOOM_TEST_HOLD_ASIDE");
         return Ok(true);
     }
     let removed = if blocker.found == Entry::Folder {
@@ -2388,6 +2664,61 @@ mod tests {
             aside_names("data/a.csv", &HashSet::new()).next().as_deref(),
             Some("data/a.csv.changed")
         );
+    }
+
+    /// windows reads no `/` as a separator in a path that starts `\\?\`, as a project's root can, so
+    /// the file a person's work is kept under is looked for by native separators.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_kept_aside_is_found_under_a_verbatim_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        assert!(
+            root.to_string_lossy().starts_with(r"\\?\"),
+            "{}",
+            root.display()
+        );
+        let hidden = "data/d/.fetchloom-0123456789abcdef.old";
+        fs::create_dir_all(root.join("data").join("d")).unwrap();
+        fs::write(native(&root, hidden), b"mine").unwrap();
+        let mut state = State::default();
+        let stays = vec![(hidden.to_owned(), "data/d/sub".to_owned())];
+        assert_eq!(track_aside(&root, &mut state, stays), (true, false));
+        assert_eq!(state.aside.len(), 1);
+    }
+
+    /// a file recorded as being replaced stays so only while its old record stands and nothing
+    /// is at its path: placed by this run, its record gone or a file there again, it is forgotten.
+    #[test]
+    fn a_replacement_is_forgotten_once_it_is_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let record = |checked| Placed {
+            dataset: "d".to_owned(),
+            sha256: crate::digest::sha256(b"d"),
+            method: Method::Copy,
+            look: Look {
+                size: 1,
+                modified: 1,
+            },
+            writable: false,
+            checked,
+            adopted: false,
+            racy_intact: std::sync::OnceLock::new(),
+        };
+        let mut state = State::default();
+        for (path, checked) in [("data/placed", 7), ("data/gone", 3), ("data/back", 3)] {
+            state.files.insert(path.to_owned(), record(checked));
+        }
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::write(root.join("data").join("back"), b"d").unwrap();
+        state.replacing = ["placed", "unrecorded", "gone", "back"]
+            .into_iter()
+            .map(|name| format!("data/{name}"))
+            .collect();
+        assert!(forget_replaced(root, &mut state, 7));
+        assert_eq!(state.replacing, BTreeSet::from(["data/gone".to_owned()]));
+        assert!(!forget_replaced(root, &mut state, 8));
     }
 
     /// the index finds the first file set aside from a path, as a search from the start would,

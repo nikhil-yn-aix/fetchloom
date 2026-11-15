@@ -345,12 +345,8 @@ impl Survey {
         let mut entries = HashMap::new();
         let mut others = Vec::new();
         let start = vec![(native(root, folder), folder.to_owned())];
-        let made_by_system = |path: &str| {
-            path.strip_prefix(folder)
-                .unwrap_or(path)
-                .split('/')
-                .any(name::made_by_system)
-        };
+        let made_by_system =
+            |path: &str| name::system_file(path.rsplit('/').next().unwrap_or(path));
         // one folder outside the data folder, listed while placing, which looks at the stop itself
         visit_files(
             start,
@@ -446,16 +442,13 @@ impl Survey {
     }
 
     /// whether the file at `path` is one an operating system made rather than fetchloom or a
-    /// person: unplaced, with a name [`name::made_by_system`] knows, its own or a folder's below
-    /// the data folder, as `.DS_Store` or `__MACOSX/._a.csv`. none is a difference.
+    /// person: unplaced, with a name [`name::system_file`] knows, as `.DS_Store` or
+    /// `__MACOSX/._a.csv`. none is a difference. what a system's folder holds otherwise, as a
+    /// disk's trash, may be a person's.
     pub(crate) fn made_by_system(&self, path: &str) -> bool {
-        let below = path
-            .strip_prefix(self.data_dir.as_str())
-            .and_then(|rest| rest.strip_prefix('/'))
-            .unwrap_or(path);
         self.disk.contains_key(path)
             && !self.state.files.contains_key(path)
-            && below.split('/').any(name::made_by_system)
+            && name::system_file(path.rsplit('/').next().unwrap_or(path))
     }
 
     /// windows listings keep a hardlink's size, time and read-only flag as this name last saw
@@ -638,15 +631,27 @@ impl Survey {
         })
     }
 
+    /// whether nothing stands at `path` or on its way, so a file can take that name.
+    pub(crate) fn is_free(&self, path: &str) -> bool {
+        !self.disk.contains_key(path)
+            && !self.entries.contains_key(path)
+            && self.blocker(path).is_none()
+    }
+
     /// what removing the files in `going`, with the folders that leaves empty, takes out of the
-    /// way, worked out once for every blocker a run asks about.
+    /// way, worked out once for every blocker a run asks about. files a system made go with the
+    /// folder their last other file leaves, so they keep none.
     pub(crate) fn freeing<'s>(&'s self, going: &'s HashSet<String>) -> Freeing<'s> {
         let mut holding_going = HashSet::new();
         for path in going.iter().filter(|path| self.disk.contains_key(*path)) {
             gather_folders(&mut holding_going, path);
         }
         let mut holding_others = HashSet::new();
-        for path in self.disk.keys().filter(|path| !going.contains(*path)) {
+        for path in self
+            .disk
+            .keys()
+            .filter(|path| !going.contains(*path) && !self.made_by_system(path))
+        {
             gather_folders(&mut holding_others, path);
         }
         for (path, entry) in &self.entries {

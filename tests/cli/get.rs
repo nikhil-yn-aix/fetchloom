@@ -928,8 +928,9 @@ fn a_stopped_get_says_so_in_a_plain_line() -> Result {
     Ok(())
 }
 
-/// a server like python's http.server, which names no version and sends whole files, cannot
-/// continue, so the rerun starts over and says so once, though a broken connection restarts it.
+/// a server that names no version, by an `ETag` or a `Last-Modified`, leaves nothing to show that
+/// kept bytes are the same file, so the rerun starts over and says why once, though a broken
+/// connection restarts it.
 #[cfg(unix)]
 #[test]
 fn a_stop_promises_only_what_the_server_allows() -> Result {
@@ -965,7 +966,7 @@ fn a_stop_promises_only_what_the_server_allows() -> Result {
     assert!(
         kept.starts_with("            the ")
             && kept.ends_with(
-                " downloaded so far is deleted, since the server cannot continue from it"
+                " downloaded so far is deleted, since nothing shows it is the same file: the server sent no ETag or Last-Modified"
             ),
         "{stderr}"
     );
@@ -979,7 +980,7 @@ fn a_stop_promises_only_what_the_server_allows() -> Result {
     // the stop deleted what it could not go on from, so only this run's own broken try restarts
     assert!(
         matches!(restarts.as_slice(), [line] if line.starts_with(" Restarting big.bin · the ")
-            && line.ends_with(" downloaded so far cannot be continued, since the server cannot continue from them")),
+            && line.ends_with(" downloaded so far cannot be continued, since nothing shows they are the same file: the server sent no ETag or Last-Modified")),
         "{stderr}"
     );
     assert_eq!(server.requests().len(), 3, "{stderr}");
@@ -2390,6 +2391,60 @@ fn a_download_the_cache_disk_cannot_hold_asks_first() -> Result {
         .env("FETCHLOOM_TEST_FREE", "1000")
         .output()?;
     assert!(output.status.success(), "{}", text(&output.stderr)?);
+    Ok(())
+}
+
+/// a get, which has no project, past the `cache_budget` is told what frees room without one: with
+/// --yes it warns without the refusal's `add --yes`, and a cache past its budget before the
+/// download is said to be, not to leave the download 0 B.
+#[test]
+fn a_get_past_the_budget_is_told_what_frees_room_without_a_project() -> Result {
+    let sandbox = Sandbox::new()?;
+    let body = vec![b'x'; 4096];
+    // without a length, the body ends when the server hangs up
+    let server = Server::start(
+        PATH,
+        vec![reply("200 OK", &[], &body), reply("200 OK", &[], &body)],
+    )?;
+    let get = |args: &[&str]| {
+        sandbox
+            .command(args)
+            .env("FETCHLOOM_CACHE_BUDGET", "1B")
+            .output()
+    };
+    let gone_on = get(&["--json", "get", "--yes", &server.url])?;
+    let document = json(&gone_on)?;
+    assert_eq!(gone_on.status.code(), Some(0), "{document}");
+    let warned = crate::support::warning(&document, "cache.over_budget");
+    assert_eq!(
+        warned["message"],
+        "downloading iris.csv took all of the 1 B cache_budget, and its server never said its size; --yes goes on while the disk has room",
+        "{document}"
+    );
+    assert_eq!(
+        warned["help"],
+        "`fetchloom cache gc --now` frees what no project needs, or raise FETCHLOOM_CACHE_BUDGET",
+        "{document}"
+    );
+    let refused = get(&["--json", "get", "-o", "again.csv", &server.url])?;
+    let document = json(&refused)?;
+    assert_eq!(refused.status.code(), Some(1), "{document}");
+    let error = &document["errors"][0];
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with("the cache already held ")
+            && message.ends_with(
+                ", past its 1 B cache_budget, before downloading iris.csv, and its server never said its size"
+            ),
+        "{document}"
+    );
+    let help = error["help"].as_str().unwrap_or_default();
+    assert!(
+        help.starts_with(
+            "`fetchloom cache gc --now` frees what no project needs, or raise FETCHLOOM_CACHE_BUDGET, then run "
+        ) && help.ends_with(" again. add --yes to go on anyway"),
+        "{document}"
+    );
     Ok(())
 }
 

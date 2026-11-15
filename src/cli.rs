@@ -85,6 +85,8 @@ struct Context {
     lists: std::sync::Mutex<Vec<(std::path::PathBuf, String)>>,
     /// what this machine remembers of each host's speed, and what this run's transfers add.
     speeds: net::speeds::Speeds,
+    /// whether the command works with no project, as `get` does, so no advice names a dataset.
+    projectless: bool,
     /// how the run's downloads hash, read from its settings once, shared by every download.
     hashing: crate::cache::Hashing,
 }
@@ -124,6 +126,7 @@ impl Context {
             building: None,
             lists: std::sync::Mutex::default(),
             speeds: net::speeds::Speeds::default(),
+            projectless: false,
             hashing: crate::cache::Hashing::default(),
         }
     }
@@ -668,7 +671,7 @@ fn peek_cache() -> Result<Cache, Error> {
 
 /// for a command that only frees or checks a cache, as gc and verify do: the default cache folder
 /// when it holds no cache yet, which the first command that needs one makes there, or none when a
-/// cache is there. a folder FETCHLOOM_CACHE or the cache setting names that holds none is refused,
+/// cache is there. a folder `FETCHLOOM_CACHE` or the cache setting names that holds none is refused,
 /// so a mistyped one never becomes an empty cache that answers Ok, and the help names where it was
 /// set, which is where a typo would be.
 fn absent_cache(nothing: &str) -> Result<Option<std::path::PathBuf>, Error> {
@@ -752,6 +755,10 @@ fn share(settings: &Settings) {
     sync::disk::set_level(settings.resources.value);
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the arguments, settings and output are set up in the order each needs the last"
+)]
 pub(crate) fn run() -> ExitCode {
     let started = Instant::now();
     let _ = TYPED.set(std::env::args_os().skip(1).collect());
@@ -773,6 +780,7 @@ pub(crate) fn run() -> ExitCode {
         context.output.warn(Warning::TraceUnwritable, refused);
     }
     context.yes = global.yes;
+    context.projectless = matches!(args.command, Some(args::Command::Get(_)));
     context.speeds = net::speeds::Speeds::at(net::speeds::folder(&var));
     context.building = var("FETCHLOOM_BUILDING")
         .filter(|value| !value.is_empty())

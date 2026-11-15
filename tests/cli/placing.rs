@@ -2427,6 +2427,239 @@ fn a_file_force_could_not_put_back_is_named_until_it_is_moved() -> Result {
     Ok(())
 }
 
+/// `command` run until the hold `variable` names stops it, then killed, as a second ctrl-c, a
+/// kill or a crash ends a run at once.
+fn cut_off_at(sandbox: &Sandbox, args: &[&str], variable: &str, what: &str) -> Result {
+    use crate::support::{Running, wait_until};
+    let release = sandbox.folder("hold")?.join("release");
+    let held = sandbox.folder("hold")?.join("release.held");
+    let mut command = sandbox.command(args);
+    command.env(variable, &release);
+    let mut running = Running::start(&mut command)?;
+    wait_until(what, || Ok(held.exists()))?;
+    running.kill()?;
+    running.wait()?;
+    fs::remove_file(held)?;
+    Ok(())
+}
+
+/// a file `--force` could not put back stays named by later runs though the run that kept it could
+/// not write the state at its end, as on a full disk: its name was written before it moved.
+#[cfg(unix)]
+#[test]
+fn a_file_force_kept_aside_stays_named_when_the_last_state_write_fails() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::support::{Running, wait_until, warning};
+    if rustix::process::geteuid().is_root() {
+        return skipped("unprivileged", "root ignores file permissions");
+    }
+    let sandbox = Sandbox::new()?;
+    let bytes = zip_of(&[
+        ("top.csv", b"top\n"),
+        ("sub/a.csv", b"first\n"),
+        ("sub/b.csv", b"second\n"),
+    ])?;
+    let server = Server::start("/files.zip", vec![file(&bytes, "\"v1\"")])?;
+    sandbox.allow(&server.url);
+    fs::write(
+        sandbox.work().join("data.toml"),
+        format!("[datasets.d]\nref = \"{}\"\ncopy = true\n", server.url),
+    )?;
+    let folder = sandbox.work().join("data").join("d");
+    fs::create_dir_all(&folder)?;
+    fs::write(folder.join("sub"), b"my notes\n")?;
+    let blocked = sandbox.run(&["sync"])?;
+    assert_eq!(blocked.status.code(), Some(0), "{}", text(&blocked.stderr)?);
+    // b.csv cannot be placed, so sub cannot go back once a.csv made the folder
+    let object = crate::recipes::object(&sandbox.cache(), b"second\n");
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o000))?;
+    let own = sandbox.work().join(".fetchloom");
+    let release = sandbox.folder("hold")?.join("release");
+    let held = sandbox.folder("hold")?.join("release.held");
+    let mut forced = sandbox.command(&["sync", "--force", "--offline"]);
+    forced.env("FETCHLOOM_TEST_HOLD_ASIDE", &release);
+    let running = Running::start(&mut forced)?;
+    wait_until("sub to be moved aside", || Ok(held.exists()))?;
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o555))?;
+    fs::write(&release, b"")?;
+    let output = running.finish();
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o444))?;
+    let output = output?;
+    assert_ne!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+
+    let again = sandbox.run(&["--json", "sync", "--offline"])?;
+    let document = json(&again)?;
+    let found = warning(&document, "place.set_aside");
+    assert!(
+        found["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("data/d/sub")),
+        "{document}"
+    );
+    Ok(())
+}
+
+/// a `sync --force` cut off at once after it moved a person's edit aside leaves the edit's name on
+/// record: status names it, and the next sync puts it back and blames no one.
+#[test]
+fn a_force_cut_off_at_once_loses_no_name_it_moved_aside() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    copy_iris(&sandbox, &server)?;
+    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
+    edit(&placed, b"my own notes\n")?;
+    cut_off_at(
+        &sandbox,
+        &["sync", "--force", "--offline"],
+        "FETCHLOOM_TEST_HOLD_ASIDE",
+        "the edit to be moved aside",
+    )?;
+    assert!(!placed.exists(), "the edit is under a hidden name");
+
+    let status = text(&sandbox.run(&["status"])?.stdout)?;
+    assert!(
+        status.contains(
+            ".old · data/iris/iris.csv, which a `sync --force` cut off before its end moved out of the way: `fetchloom sync` moves it back"
+        ),
+        "{status}"
+    );
+    let synced = sandbox.run(&["sync", "--offline"])?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    assert_eq!(fs::read(&placed)?, b"my own notes\n", "{stderr}");
+    assert!(
+        stderr.contains("Moved back data/iris/iris.csv · a `sync --force` cut off"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("deleted or moved"), "{stderr}");
+    let status = json(&sandbox.run(&["--json", "status"])?)?;
+    assert_eq!(status["result"]["extra"], serde_json::json!([]), "{status}");
+    assert_eq!(
+        status["result"]["edited"],
+        serde_json::json!(["data/iris/iris.csv"]),
+        "{status}"
+    );
+    Ok(())
+}
+
+/// a sync cut off at once after it removed a file it placed for an older pin, before the new one
+/// is in place, leaves no later run saying someone deleted or moved it.
+#[test]
+fn a_replacement_cut_off_after_the_old_file_went_blames_no_one() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(
+        "/files/iris.csv",
+        vec![file(V1, "\"v1\""), file(V2, "\"v2\"")],
+    )?;
+    copy_iris(&sandbox, &server)?;
+    let upgraded = sandbox.run(&["lock", "--upgrade", "iris"])?;
+    let stderr = text(&upgraded.stderr)?;
+    assert_eq!(upgraded.status.code(), Some(0), "{stderr}");
+    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
+    cut_off_at(
+        &sandbox,
+        &["sync", "--offline"],
+        "FETCHLOOM_TEST_HOLD_REPLACE",
+        "the old file to be removed",
+    )?;
+    assert!(
+        !placed.exists(),
+        "the old file went before the new one came"
+    );
+
+    let synced = sandbox.run(&["--json", "sync", "--offline"])?;
+    let document = json(&synced)?;
+    assert_eq!(synced.status.code(), Some(0), "{document}");
+    assert_eq!(
+        document["result"]["placement"]["put_back"],
+        serde_json::json!([]),
+        "{document}"
+    );
+    assert_eq!(fs::read(&placed)?, V2, "{document}");
+    Ok(())
+}
+
+/// an edit that kept its file's size and time, found by hashing it, stays an edit when a
+/// `sync --force` that moved it aside is cut off at once: the state written before the move does
+/// not vouch for the size and time the edit kept.
+#[test]
+fn a_force_cut_off_at_once_keeps_an_edit_that_kept_its_look() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    copy_iris(&sandbox, &server)?;
+    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
+    let time = fs::metadata(&placed)?.modified()?;
+    let edited = b"sepal_length,species\n5.1,SETOSA\n";
+    assert_eq!(edited.len(), V1.len());
+    fs::write(&placed, edited)?;
+    fs::File::options()
+        .write(true)
+        .open(&placed)?
+        .set_modified(time)?;
+    // a state as new as the file, as on a clock as coarse as fat's, cannot vouch for its look
+    fs::File::options()
+        .write(true)
+        .open(sandbox.work().join(".fetchloom").join("state"))?
+        .set_modified(time)?;
+    cut_off_at(
+        &sandbox,
+        &["sync", "--force", "--offline"],
+        "FETCHLOOM_TEST_HOLD_ASIDE",
+        "the edit to be moved aside",
+    )?;
+    assert!(!placed.exists(), "the edit is under a hidden name");
+
+    let synced = sandbox.run(&["sync", "--offline"])?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    assert_eq!(fs::read(&placed)?, edited, "{stderr}");
+    let status = json(&sandbox.run(&["--json", "status"])?)?;
+    assert_eq!(
+        status["result"]["edited"],
+        serde_json::json!(["data/iris/iris.csv"]),
+        "{status}"
+    );
+    Ok(())
+}
+
+/// a folder whose path data.lock now gives a file goes with its files, though finder left a
+/// `.DS_Store` in it, which goes with it, so the file takes its place in the same run.
+#[test]
+fn a_folder_holding_only_system_files_frees_the_path_it_held() -> Result {
+    let sandbox = Sandbox::new()?;
+    let before = zip_of(&[("top.csv", b"top\n"), ("x/a.csv", b"first\n")])?;
+    let after = zip_of(&[("top.csv", b"top\n"), ("x", b"a file now\n")])?;
+    let server = Server::start(
+        "/files.zip",
+        vec![file(&before, "\"v1\""), file(&after, "\"v2\"")],
+    )?;
+    sandbox.allow(&server.url);
+    fs::write(
+        sandbox.work().join("data.toml"),
+        format!("[datasets.d]\nref = \"{}\"\n", server.url),
+    )?;
+    let synced = sandbox.run(&["sync"])?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    let x = sandbox.work().join("data").join("d").join("x");
+    fs::write(x.join(".DS_Store"), b"finder")?;
+    let upgraded = sandbox.run(&["lock", "--upgrade", "d"])?;
+    assert_eq!(
+        upgraded.status.code(),
+        Some(0),
+        "{}",
+        text(&upgraded.stderr)?
+    );
+
+    let output = sandbox.run(&["sync", "--offline"])?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("warning"), "{stderr}");
+    assert_eq!(fs::read(&x)?, b"a file now\n", "{stderr}");
+    Ok(())
+}
+
 #[test]
 fn status_names_a_file_in_a_folders_way_once() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2769,6 +3002,15 @@ fn verify_finds_and_puts_back_a_change_that_kept_its_size_and_time() -> Result {
         ),
         "{stderr}"
     );
+    let kept = sandbox.run(&["status", "--verify"])?;
+    let rows = text(&kept.stdout)?;
+    assert!(
+        rows.contains(
+            "Extra data/iris/iris.csv.changed · a changed copy sync kept of data/iris/iris.csv"
+        ),
+        "{rows}"
+    );
+    delete(&placed.with_file_name("iris.csv.changed"))?;
     let after = sandbox.run(&["status", "--verify"])?;
     assert_eq!(
         text(&after.stderr)?,
@@ -2780,6 +3022,135 @@ fn verify_finds_and_puts_back_a_change_that_kept_its_size_and_time() -> Result {
         "         Ok all pinned files are in place, checked byte for byte; nothing to do\n"
     );
     assert_eq!(server.requests().len(), 1, "the cache still held iris");
+    Ok(())
+}
+
+/// a sync stopped once it kept a changed link's copy beside its file says where the copy is,
+/// though a run that ends early tells no placement.
+#[cfg(unix)]
+#[test]
+fn a_stopped_sync_says_where_it_kept_a_changed_copy() -> Result {
+    use crate::support::{Running, wait_until};
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(
+        "/files/iris.csv",
+        vec![file(V1, "\"v1\""), file(V1, "\"v1\"")],
+    )?;
+    let Some(_) = shared_and_edited(&sandbox, &server)? else {
+        return Ok(());
+    };
+    let release = sandbox.folder("hold")?.join("release");
+    let held = sandbox.folder("hold")?.join("release.held");
+    let mut command = sandbox.command(&["sync"]);
+    command.env("FETCHLOOM_TEST_HOLD_KEPT", &release);
+    let running = Running::start(&mut command)?;
+    wait_until("the changed copy to be kept", || Ok(held.exists()))?;
+    running.interrupt()?;
+    running.wait_for("Stopping")?;
+    fs::write(&release, b"")?;
+    let output = running.finish()?;
+
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(130), "{stderr}");
+    let kept = sandbox
+        .work()
+        .join("data")
+        .join("iris")
+        .join("iris.csv.changed");
+    assert!(kept.exists(), "{stderr}");
+    assert!(
+        stderr.contains(
+            "the changed copy of data/iris/iris.csv is kept as data/iris/iris.csv.changed"
+        ),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// a fresh clone's `sync --locked --verify` checks the cached bytes it places: an object changed
+/// under its size and time, as a cache restored from elsewhere can hold, is fetched again, never
+/// placed.
+#[test]
+fn verify_checks_the_cached_bytes_a_fresh_clone_places() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(
+        "/files/iris.csv",
+        vec![file(V1, "\"v1\""), file(V1, "\"v1\"")],
+    )?;
+    sandbox.allow(&server.url);
+    fs::write(
+        sandbox.work().join("data.toml"),
+        format!("[datasets.iris]\nref = \"{}\"\n", server.url),
+    )?;
+    let synced = sandbox.run(&["sync"])?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    let clone = sandbox.folder("clone")?;
+    for name in ["data.toml", "data.lock"] {
+        fs::copy(sandbox.work().join(name), clone.join(name))?;
+    }
+    let object = crate::recipes::object(&sandbox.cache(), V1);
+    let modified = fs::metadata(&object)?.modified()?;
+    let mut changed = V1.to_vec();
+    changed[0] = b'S';
+    edit(&object, &changed)?;
+    set_time(&object, modified)?;
+    let mut sealed = fs::metadata(&object)?.permissions();
+    sealed.set_readonly(true);
+    fs::set_permissions(&object, sealed)?;
+    let placed = clone.join("data").join("iris").join("iris.csv");
+
+    let offline = sandbox
+        .command_in(&clone, &["sync", "--locked", "--verify", "--offline"])
+        .output()?;
+    let stderr = text(&offline.stderr)?;
+    assert_eq!(offline.status.code(), Some(20), "{stderr}");
+    assert!(!placed.exists(), "{stderr}");
+    assert!(
+        stderr
+            .contains("the cache's copy of data/iris/iris.csv changed, so it is downloaded again"),
+        "{stderr}"
+    );
+    let verified = sandbox
+        .command_in(&clone, &["sync", "--locked", "--verify"])
+        .output()?;
+
+    let stderr = text(&verified.stderr)?;
+    assert_eq!(verified.status.code(), Some(0), "{stderr}");
+    assert_eq!(fs::read(&placed)?, V1, "{stderr}");
+    assert_eq!(
+        server.requests().len(),
+        2,
+        "the changed copy is fetched again"
+    );
+    Ok(())
+}
+
+/// the bytes of a copy `sync --verify` puts back may be someone's edit that kept its size and
+/// time, so they stay beside it, as a changed link's do.
+#[test]
+fn verify_keeps_the_changed_bytes_of_a_copy_it_puts_back() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    let placed = quietly_changed_copy(&sandbox, &server)?;
+    let changed = fs::read(&placed)?;
+    let planned = sandbox.run(&["sync", "--verify", "--dry-run"])?;
+    let stderr = text(&planned.stderr)?;
+    assert!(
+        stderr.contains("the changed copy would be kept as data/iris/iris.csv.changed"),
+        "{stderr}"
+    );
+
+    let repaired = sandbox.run(&["sync", "--verify"])?;
+
+    let stderr = text(&repaired.stderr)?;
+    assert_eq!(repaired.status.code(), Some(0), "{stderr}");
+    assert_eq!(fs::read(&placed)?, V1, "{stderr}");
+    let kept = placed.with_file_name("iris.csv.changed");
+    assert_eq!(fs::read(&kept)?, changed, "{stderr}");
+    assert!(
+        stderr.contains("the changed copy is kept as data/iris/iris.csv.changed"),
+        "{stderr}"
+    );
     Ok(())
 }
 
