@@ -747,27 +747,40 @@ fn a_file_already_in_place_is_not_called_different_before_the_download() -> Resu
     Ok(())
 }
 
-/// a dry get, like a dry add, tells an unstated size and an archive's files as unknown, makes no
-/// cache folder or request, and fails offline as the get would.
+/// a dry get, like a dry add, asks each link's server for the file's first byte, where the get
+/// downloads it, so it tells the size the server states and fails where the get would, as for a
+/// link with nothing behind it; an archive's files stay unknown, it makes no cache folder, and it
+/// fails offline as the get would.
 #[test]
 fn get_dry_run_tells_what_it_would_fetch_and_changes_nothing() -> Result {
     let sandbox = Sandbox::new()?;
-    let csv = Server::start(PATH, Vec::new())?;
-    let zip = Server::start("/files/flowers.zip", Vec::new())?;
+    let csv = Server::start(PATH, vec![file(IRIS, "\"i\""), file(IRIS, "\"i\"")])?;
+    let zipped = b"PK\x03\x04 a zip as its server sends it";
+    let zip = Server::start("/files/flowers.zip", vec![file(zipped, "\"z\"")])?;
+    let gone = Server::start(
+        "/files/gone.csv",
+        vec![reply("404 Not Found", &[("Content-Length", "0")], b"")],
+    )?;
     let work = tree(&sandbox.work())?;
     let output = sandbox.run(&["get", &csv.url, "--dry-run"])?;
     let stderr = text(&output.stderr)?;
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert_eq!(
         stderr,
-        "      Would fetch iris.csv · size unknown\n      Would put 1 file in iris\n         Ok dry run, nothing was changed\n"
+        format!(
+            "      Would fetch iris.csv · {} B\n      Would put 1 file in iris\n         Ok dry run, nothing was changed\n",
+            IRIS.len()
+        )
     );
     let output = sandbox.run(&["get", &zip.url, "-n"])?;
     let stderr = text(&output.stderr)?;
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert_eq!(
         stderr,
-        "      Would fetch flowers.zip · size unknown\n      Would open flowers.zip\n  hint: an archive's files are known once it is unpacked, so they are not counted\n      Would put its files in flowers\n         Ok dry run, nothing was changed\n"
+        format!(
+            "      Would fetch flowers.zip · {} B\n      Would open flowers.zip\n  hint: an archive's files are known once it is unpacked, so they are not counted\n      Would put its files in flowers\n         Ok dry run, nothing was changed\n",
+            zipped.len()
+        )
     );
     let document = json(&sandbox.run(&["--json", "get", &csv.url, "-n", "-o", "iris.csv"])?)?;
     let result = &document["result"];
@@ -782,12 +795,16 @@ fn get_dry_run_tells_what_it_would_fetch_and_changes_nothing() -> Result {
             "place": ["iris.csv"],
             "replace": [],
             "remove": [],
-            "download": [{"path": "iris.csv", "size": null}],
+            "download": [{"path": "iris.csv", "size": IRIS.len()}],
             "unpack": [],
-            "to_download": {"files": 1, "bytes": 0, "sizes_unknown": 1, "time": null},
+            "to_download": {"files": 1, "bytes": IRIS.len(), "sizes_unknown": 0, "time": null},
         })
     );
     assert_eq!(result["files"], serde_json::json!([]));
+    let missing = sandbox.run(&["get", &gone.url, "-n"])?;
+    let stderr = text(&missing.stderr)?;
+    assert_eq!(missing.status.code(), Some(10), "{stderr}");
+    assert!(stderr.contains("has nothing at"), "{stderr}");
     let offline = sandbox.run(&["--json", "--offline", "get", &csv.url, "-n"])?;
     assert_eq!(
         offline.status.code(),
@@ -798,7 +815,15 @@ fn get_dry_run_tells_what_it_would_fetch_and_changes_nothing() -> Result {
     assert_eq!(json(&offline)?["errors"][0]["kind"], "offline.missing");
     assert_eq!(tree(&sandbox.work())?, work, "nothing was written");
     assert!(!sandbox.cache().exists(), "no cache folder was made");
-    assert!(csv.requests().is_empty() && zip.requests().is_empty());
+    assert_eq!(
+        (
+            csv.requests().len(),
+            zip.requests().len(),
+            gone.requests().len()
+        ),
+        (2, 1, 1),
+        "a first byte for each dry run"
+    );
     Ok(())
 }
 
@@ -961,5 +986,69 @@ fn a_dry_run_tells_a_download_the_disk_has_no_room_for() -> Result {
         "{stderr}"
     );
     assert!(stderr.contains(", which has 1000 B free\n"), "{stderr}");
+    Ok(())
+}
+
+/// a dry add or get judges a web page where a file was asked as the download does, by the first
+/// bytes it asks for: a page under a data file's name and one that names no file fail as the add
+/// fails, while a csv its server calls a page, or a page `--web-page` asks for, is the file.
+#[test]
+fn a_dry_run_judges_a_web_page_as_the_download_does() -> Result {
+    let sandbox = Sandbox::new()?;
+    let page = b"<!doctype html><html><body>sign in</body></html>\n";
+    let length = page.len().to_string();
+    let html = [
+        ("Content-Type", "text/html; charset=utf-8"),
+        ("Content-Length", length.as_str()),
+    ];
+    let csv_length = IRIS.len().to_string();
+    let labelled = [
+        ("Content-Type", "text/html"),
+        ("Content-Length", csv_length.as_str()),
+    ];
+    let source = Routes::start(vec![
+        ("/page/x.csv".to_owned(), reply("200 OK", &html, page)),
+        ("/page/listing".to_owned(), reply("200 OK", &html, page)),
+        (
+            "/files/labelled.csv".to_owned(),
+            reply("200 OK", &labelled, IRIS),
+        ),
+    ])?;
+    sandbox.allow(&source.url);
+    let link = |path: &str| format!("{}{path}", source.url);
+    let signed = "answered with a web page, such as a sign-in page, not a data file";
+    let listing = "answered with a web page, such as a folder listing, not a file";
+    for (command, path, said) in [
+        ("add", "/page/x.csv", signed),
+        ("add", "/page/listing", listing),
+        ("get", "/page/x.csv", signed),
+        ("get", "/page/listing", listing),
+    ] {
+        let output = sandbox.run(&[command, &link(path), "--dry-run"])?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(10), "{command} {path}: {stderr}");
+        assert!(stderr.contains(said), "{command} {path}: {stderr}");
+    }
+    // the add itself fails the same way
+    let added = sandbox.run(&["add", &link("/page/x.csv")])?;
+    assert_eq!(added.status.code(), Some(10), "{}", text(&added.stderr)?);
+    assert!(text(&added.stderr)?.contains(signed));
+    for args in [
+        vec!["add", "--dry-run", "--web-page"],
+        vec!["get", "--dry-run", "--web-page"],
+    ] {
+        let mut args = args.clone();
+        let page_link = link("/page/x.csv");
+        args.push(&page_link);
+        let output = sandbox.run(&args)?;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            text(&output.stderr)?
+        );
+    }
+    let output = sandbox.run(&["add", &link("/files/labelled.csv"), "--dry-run"])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
     Ok(())
 }

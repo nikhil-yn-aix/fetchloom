@@ -2006,6 +2006,16 @@ fn clear(
         return Ok(true);
     }
     let removed = if blocker.found == Entry::Folder {
+        // what a system made there goes with the folder, as it would with its last other file;
+        // one that changed or will not go keeps the folder, which then stays
+        for made in survey.made_by_system_in(&blocker.path) {
+            let file = native(&project.root, made);
+            if now(&file).is_some_and(|look| survey.disk.get(made) == Some(&look))
+                && let Err(err) = placer.remove(&file, false, None)
+            {
+                tracing::debug!(%made, %err, "could not delete a file the system made");
+            }
+        }
         placer.delete_folder(&path)
     } else {
         // windows removes a link to a folder as a folder
@@ -2398,11 +2408,19 @@ fn adoption(target: &Target, look: Look, path: &Path, cache: &Cache, checked: u6
     }
 }
 
+/// whether the file at `path`, seen as `look`, holds the target's bytes, or why it could not be
+/// read; only a file of the target's size is read.
+pub(crate) fn reads_as_target(target: &Target, look: &Look, path: &Path) -> std::io::Result<bool> {
+    if look.size != target.size {
+        return Ok(false);
+    }
+    hash_plain(path, Block::sized(look.size.saturating_add(1)))
+        .map(|digest| digest == target.sha256)
+}
+
 /// whether the file at `path` holds the target's bytes; only a readable file of its size is hashed.
 pub(crate) fn holds_target(target: &Target, look: &Look, path: &Path) -> bool {
-    look.size == target.size
-        && hash_plain(path, Block::sized(look.size.saturating_add(1)))
-            .is_ok_and(|digest| digest == target.sha256)
+    reads_as_target(target, look, path).unwrap_or(false)
 }
 
 /// what a file fetchloom placed holds once it no longer looks as placed.
