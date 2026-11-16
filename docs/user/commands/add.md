@@ -59,8 +59,8 @@ a typed link to this machine or your network, such as a lab server, is trusted f
       Added cows, its files are in data/cows
   hint: scripts can find it with `fetchloom path cows`
 warning: a later run downloads from http://127.0.0.1:19450, a private address, only once allowed_origins lists it
-  help: put `allowed_origins = ["http://127.0.0.1:19450"]` in ~/.config/fetchloom/settings.toml, or set `FETCHLOOM_ALLOWED_ORIGINS=http://127.0.0.1:19450` for one run
-  next: commit data.toml, data.lock and .gitignore; anyone who clones adds `allowed_origins = ["http://127.0.0.1:19450"]` to their settings file, then runs `fetchloom sync`
+  help: save it with `fetchloom settings set allowed_origins http://127.0.0.1:19450`, or set `FETCHLOOM_ALLOWED_ORIGINS=http://127.0.0.1:19450` for one run
+  next: commit data.toml, data.lock and .gitignore; anyone who clones runs `fetchloom settings set allowed_origins http://127.0.0.1:19450`, with any origins they list already, then `fetchloom sync`
 ```
 
 a new link with nothing at it, or an id its source does not know, is fixed on the command line, since data.toml has no entry for it yet. from a real run in an empty folder:
@@ -205,7 +205,7 @@ a first add that ends without adding anything, because it failed, was stopped or
 
 `add <path> --dry-run` reads no file's bytes: it names the files it would import, their count and size, and the dataset it would add, and lists their places in `changes.place`. it cannot tell yet whether the same files are in data.toml already.
 
-the plan covers the datasets the add adds, as the real addition does. a file whose hash only a download can tell counts as one to place, or as one to check, under `Would check`, when a file already stands where it goes. an archive not yet unpacked here is listed with `Would open`, without its members. a link whose file name only the server gives, as a plain link's, is asked for the file's first byte, so the dry run names the dataset and its file as the add will, with the size the server states, and fails where the add would, as when nothing is at the link; with `--select` or `--exclude`, whose patterns match the link's own name, it keeps naming the file after the link. what only the download tells, such as a web page in place of a file, shows in the real add, as [URLs and DOIs](../sources/urls-and-dois.md#dry-runs) shows. JSON adds `dry_run` and `changes` to the usual result, as [JSON output](../reference/json-output.md#dry-runs) describes.
+the plan covers the datasets the add adds, as the real addition does. a file whose hash only a download can tell counts as one to place, or as one to check, under `Would check`, when a file already stands where it goes. an archive not yet unpacked here is listed with `Would open`, without its members. a link whose file name only the server gives, as a plain link's, is asked for the file's first byte, so the dry run names the dataset and its file as the add will, with the size the server states, and fails where the add would, as when nothing is at the link; with `--select` or `--exclude`, whose patterns match the link's own name, it keeps naming the file after the link. downloads the cache's disk lacks room for get a `space.short` warning, as the question the add would ask before them says. what only the download tells, such as a web page in place of a file, shows in the real add, as [URLs and DOIs](../sources/urls-and-dois.md#dry-runs) shows. JSON adds `dry_run` and `changes` to the usual result, as [JSON output](../reference/json-output.md#dry-runs) describes.
 
 ## generated names
 
