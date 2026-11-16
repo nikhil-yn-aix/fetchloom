@@ -94,6 +94,7 @@ impl<'a> Pinned<'a> {
             digest: self.sha256?,
             size: self.size,
             label: self.label(),
+            link: None,
         })
     }
 
@@ -109,8 +110,9 @@ impl<'a> Pinned<'a> {
                 })
     }
 
-    /// the request for its first byte at its source, as a sync asks for the file, or why it has
-    /// none: an import names no link, and a broken link names nothing.
+    /// the request for its first byte at its source, as a sync asks for the file, its retry lines
+    /// naming it as its dataset does, or why it has none: an import names no link, and a broken
+    /// link names nothing.
     fn request(&self) -> Result<Fetch, Lack> {
         if self.url.is_empty() {
             return Err(Lack::Imported);
@@ -128,6 +130,7 @@ impl<'a> Pinned<'a> {
                 size: Some(self.size),
             },
             page: self.page,
+            label: Some(self.label()),
             ..crate::source::fetch_plan(&url)
         })
     }
@@ -227,7 +230,7 @@ fn sized(size: u64, other: u64) -> String {
 /// which places [`find`] asks, in what order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::cli) enum Ask {
-    /// as `status --sources` asks: each file's source, then for a file its source does not serve
+    /// as `audit` asks: each file's source, then for a file its source does not serve
     /// at its size, the mirrors, a folder mirror's copy by its size and an unpacked archive by the
     /// list of its files a mirror keeps, as push leaves it.
     Sources,
@@ -389,8 +392,13 @@ async fn held_on(
             })
         })),
         Look::Ask(request) => {
+            // a retry line names the file, not the mirror's name for its bytes
             let probed = each(context, net, asked, |at| {
-                files[at].wanted().map(|wanted| request(&wanted))
+                let wanted = files[at].wanted()?;
+                Some(Fetch {
+                    label: Some(wanted.label.clone()),
+                    ..request(&wanted)
+                })
             })
             .await?;
             let mut held: Vec<bool> = asked

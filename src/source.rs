@@ -20,7 +20,9 @@ mod github;
 mod gitlab;
 mod hf;
 mod ia;
+mod invenio;
 pub(crate) mod kaggle;
+pub(crate) mod list;
 pub(crate) mod local;
 mod mendeley;
 mod openneuro;
@@ -29,8 +31,6 @@ mod osf;
 pub(crate) mod recorded;
 mod s2;
 pub(crate) mod search;
-
-mod zenodo;
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -149,7 +149,8 @@ fn env(name: &str) -> Option<OsString> {
 pub(crate) enum Reference {
     Url(Url),
     Doi(doi::Doi),
-    Zenodo(zenodo::Record),
+    /// a record of an invenioRDM install, zenodo's among them.
+    Invenio(invenio::Record),
     Dryad(dryad::Dataset),
     Mendeley(mendeley::Dataset),
     GitHub(github::Release),
@@ -175,6 +176,8 @@ pub(crate) enum Reference {
     ArxivMonth(arxiv::Month),
     /// one paper semantic scholar knows, at the open-access pdf it links.
     S2Paper(s2::Paper),
+    /// the files a list names, a checksum list or a list of links, at a link or in the project.
+    List(list::List),
     /// a dataset of a semantic scholar release, at that release or the newest.
     S2Dataset(s2::Dataset),
     /// files imported from a machine with `fetchloom add <path>`, which no source lists: data.lock
@@ -226,7 +229,7 @@ impl Parsed {
             Reference::Url(url) if key == "key" => {
                 error.help(signing_in(url).unwrap_or_else(|| without.to_owned()))
             }
-            Reference::Url(_) | Reference::Dropbox(_) => error.help(without),
+            Reference::Url(_) | Reference::Dropbox(_) | Reference::List(_) => error.help(without),
             read => error.help(format!(
                 "leave {key} out of the link: fetchloom reads {read} without it, with your saved key where its source asks for one"
             )),
@@ -289,7 +292,8 @@ impl Listing {
             | Reference::ArxivMonth(_)
             | Reference::S2Paper(_)
             | Reference::S2Dataset(_)
-            | Reference::Dandi(_) => false,
+            | Reference::Dandi(_)
+            | Reference::List(_) => false,
             Reference::Bucket(prefix) => !prefix.names_a_folder(),
             _ => true,
         }
@@ -367,11 +371,12 @@ pub(crate) struct Remote {
 }
 
 /// the prefixes [`Reference::parse`] reads before a `:`, which a guess at a typo picks from.
-pub(crate) const SCHEMES: [&str; 24] = [
+pub(crate) const SCHEMES: [&str; 26] = [
     "http",
     "https",
     "doi",
     "zenodo",
+    "invenio",
     "dryad",
     "mendeley",
     "github",
@@ -392,6 +397,7 @@ pub(crate) const SCHEMES: [&str; 24] = [
     "s3",
     "gs",
     "azure",
+    "list",
 ];
 
 impl Reference {
@@ -435,7 +441,8 @@ impl Reference {
         match scheme.to_ascii_lowercase().as_str() {
             "http" | "https" => link(text),
             "doi" => whole(Reference::Doi(doi::Doi::parse(rest)?)),
-            "zenodo" => whole(Reference::Zenodo(zenodo::Record::parse(rest)?)),
+            "zenodo" => whole(Reference::Invenio(invenio::Record::zenodo(rest)?)),
+            "invenio" => whole(Reference::Invenio(invenio::Record::parse(rest)?)),
             "dryad" => whole(Reference::Dryad(dryad::Dataset::parse(rest)?)),
             "mendeley" => whole(Reference::Mendeley(mendeley::Dataset::parse(rest)?)),
             "github" => whole(Reference::GitHub(github::Release::parse(rest)?)),
@@ -465,6 +472,15 @@ impl Reference {
                 bucket::Store::Azure,
                 rest,
             )?)),
+            "list" => {
+                let (list, secret) = list::List::parse(rest)?;
+                Ok(Parsed {
+                    reference: Reference::List(list),
+                    file: None,
+                    folder: None,
+                    secret,
+                })
+            }
             other => Err(match site_named(other) {
                 Some(prefix) => unknown(text).help(format!(
                     "did you mean {}?",
@@ -481,10 +497,24 @@ impl Reference {
         match self {
             Reference::Url(url) => Some(url.origin()),
             Reference::Dataverse(dataset) => dataset.origin(),
+            Reference::Invenio(record) => record.origin(),
             Reference::GitLab(release) => release.origin(),
             Reference::Bucket(prefix) => prefix.written_origin(),
+            Reference::List(list) => list.written_origin(),
             _ => None,
         }
+    }
+
+    /// the host of the origin this reference names, with its port when that is not https's own,
+    /// as a key for it is saved: a host a person or a project's data.toml chose.
+    pub(crate) fn chosen_host(&self) -> Option<String> {
+        let url::Origin::Tuple(_, host, port) = self.written_origin()? else {
+            return None;
+        };
+        Some(match port {
+            443 => host.to_string(),
+            port => format!("{host}:{port}"),
+        })
     }
 
     /// whether this names a paper, as arXiv's and semantic scholar's do, rather than a dataset.
@@ -544,10 +574,20 @@ impl Reference {
             && version.is_some_and(|version| !version.is_empty())
     }
 
+    /// the text a dataset's name is made from when no file or title names it: the reference
+    /// itself, or for a list its folder or its own name.
+    pub(crate) fn naming(&self) -> String {
+        match self {
+            Reference::List(list) => list.naming(),
+            other => other.to_string(),
+        }
+    }
+
     /// the reference as messages and logs show it, a secret in a link masked.
     pub(crate) fn shown(&self) -> String {
         match self {
             Reference::Url(url) => crate::shown::Shown(url).to_string(),
+            Reference::List(list::List::Link(url)) => format!("list:{}", crate::shown::Shown(url)),
             other => crate::shown::mask_query(&other.to_string()).into_owned(),
         }
     }
@@ -571,10 +611,27 @@ impl Reference {
                 Reference::Doi(doi) => {
                     let scoped = access::Scoped::new(api, &access::DOI, None, self.shown());
                     let target = doi.locate(&scoped).await?;
-                    let mut listing = target
-                        .resolve_direct(api, select)
-                        .await
-                        .map_err(|error| error.via(doi.to_string()))?;
+                    let listing = match &target {
+                        // a page another invenioRDM install made for the DOI, which only its
+                        // answer for the record there can confirm
+                        Reference::Url(url) => match invenio::Record::behind(url) {
+                            Some((record, named)) => {
+                                let scoped = access::Scoped::new(
+                                    api,
+                                    &access::INVENIO,
+                                    record.origin(),
+                                    target.shown(),
+                                );
+                                record
+                                    .recognized(&scoped, named.as_deref())
+                                    .await
+                                    .and_then(|listing| listing.ok_or_else(|| doi.not_listed(url)))
+                            }
+                            None => Err(doi.not_listed(url)),
+                        },
+                        other => other.resolve_direct(api, select).await,
+                    };
+                    let mut listing = listing.map_err(|error| error.via(doi.to_string()))?;
                     listing.doi.get_or_insert_with(|| doi.name().to_owned());
                     Ok(listing)
                 }
@@ -597,8 +654,18 @@ impl Reference {
         check(self, listing, api.most_files())
     }
 
-    /// asks this reference's own source, which may ask only the origins its descriptor names.
+    /// asks this reference's own source, which may ask only the origins its descriptor names. a
+    /// link to a record's page on an invenioRDM install is that record once one request for it
+    /// there says so, and otherwise the plain link it is.
     async fn resolve_direct(&self, api: &impl Api, select: &[Glob]) -> Result<Listing, Error> {
+        if let Reference::Url(url) = self
+            && let Some((record, named)) = invenio::Record::behind(url)
+        {
+            let scoped = access::Scoped::new(api, &access::INVENIO, record.origin(), self.shown());
+            if let Ok(Some(listing)) = record.recognized(&scoped, named.as_deref()).await {
+                return Ok(listing);
+            }
+        }
         let api = &access::Scoped::new(api, self.access(), self.written_origin(), self.shown());
         match self {
             Reference::Url(url) => Ok(single(url)),
@@ -607,7 +674,7 @@ impl Reference {
                 format!("{doi} leads to another DOI, which fetchloom does not follow"),
             )
             .help("open the DOI in a browser and use the dataset page or a direct file link")),
-            Reference::Zenodo(record) => record.resolve(api).await,
+            Reference::Invenio(record) => record.resolve(api).await,
             Reference::Dryad(dataset) => dataset.resolve(api).await,
             Reference::Mendeley(dataset) => dataset.resolve(api).await,
             Reference::GitHub(release) => release.resolve(api).await,
@@ -633,6 +700,7 @@ impl Reference {
             Reference::ArxivMonth(month) => month.resolve(api).await,
             Reference::S2Paper(paper) => paper.resolve(api).await,
             Reference::S2Dataset(dataset) => dataset.resolve(api).await,
+            Reference::List(list) => list.resolve(api).await,
             Reference::Local => Err(local::unlisted()),
         }
     }
@@ -643,7 +711,7 @@ impl fmt::Display for Reference {
         match self {
             Reference::Url(url) => write!(f, "{url}"),
             Reference::Doi(doi) => write!(f, "{doi}"),
-            Reference::Zenodo(record) => write!(f, "{record}"),
+            Reference::Invenio(record) => write!(f, "{record}"),
             Reference::Dryad(dataset) => write!(f, "{dataset}"),
             Reference::Mendeley(dataset) => write!(f, "{dataset}"),
             Reference::GitHub(release) => write!(f, "{release}"),
@@ -666,6 +734,7 @@ impl fmt::Display for Reference {
             Reference::ArxivMonth(month) => write!(f, "{month}"),
             Reference::S2Paper(paper) => write!(f, "{paper}"),
             Reference::S2Dataset(dataset) => write!(f, "{dataset}"),
+            Reference::List(list) => write!(f, "{list}"),
             Reference::Local => f.write_str(local::IMPORTED),
         }
     }
@@ -769,7 +838,8 @@ impl Reference {
         match self {
             Reference::Url(_) => &access::LINK,
             Reference::Doi(_) => &access::DOI,
-            Reference::Zenodo(_) => &access::ZENODO,
+            Reference::Invenio(record) if record.is_elsewhere() => &access::INVENIO,
+            Reference::Invenio(_) => &access::ZENODO,
             Reference::Dryad(_) => &access::DRYAD,
             Reference::Mendeley(_) => &access::MENDELEY,
             Reference::GitHub(_) => &access::GITHUB,
@@ -790,6 +860,7 @@ impl Reference {
             Reference::Bucket(_) => &access::BUCKET,
             Reference::Arxiv(_) | Reference::ArxivMonth(_) => &access::ARXIV,
             Reference::S2Paper(_) | Reference::S2Dataset(_) => &access::S2,
+            Reference::List(_) => &access::LIST,
             Reference::Local => &access::LOCAL,
         }
     }
@@ -820,29 +891,7 @@ impl Remote {
 
 /// a link pasted from a browser, matched to the source that serves it by its host.
 fn link(text: &str) -> Result<Parsed, Error> {
-    let url = Url::parse(text).map_err(|err| {
-        Error::new(
-            Kind::ReferenceInvalid,
-            format!("\"{}\" is not a valid link: {err}", crate::shown::mask_query(text)),
-        )
-        .help("copy the whole link again from the browser's address bar, and keep it in double quotes on the command line")
-    })?;
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(Error::new(
-            Kind::ReferenceInvalid,
-            "this link carries a user name or password, which would end up in files and logs",
-        )
-        .help("remove the user name and password from the link. for a private dataset, sign in with `fetchloom auth login`"));
-    }
-    if url.host_str().is_none_or(str::is_empty) {
-        return Err(Error::new(
-            Kind::ReferenceInvalid,
-            format!("\"{}\" names no host", crate::shown::mask_query(text)),
-        )
-        .help(
-            "copy the complete link from your browser, including https:// and the website name",
-        ));
-    }
+    let url = plain_url(text)?;
     let secret = crate::shown::secret(&url);
     let parsed = |reference, file| Parsed {
         reference,
@@ -859,8 +908,8 @@ fn link(text: &str) -> Result<Parsed, Error> {
     let routed = doi::Doi::from_link(&url)
         .map(|doi| parsed(Reference::Doi(doi), None))
         .or_else(|| {
-            zenodo::Record::from_link(&url)
-                .map(|(record, file)| parsed(Reference::Zenodo(record), file))
+            invenio::Record::from_link(&url)
+                .map(|(record, file)| parsed(Reference::Invenio(record), file))
         })
         .or_else(|| {
             repository_link(&url).map(|(reference, folder)| Parsed {
@@ -915,9 +964,41 @@ fn link(text: &str) -> Result<Parsed, Error> {
             )
             .help(other_page_help(source)));
         }
-        return Ok(parsed(Reference::Url(raw_link(&url).unwrap_or(url)), None));
+        let url = raw_link(&url).unwrap_or(url);
+        // a checksum list's link names the files it lists, beside it
+        let reference = list::List::from_link(&url).map_or(Reference::Url(url), Reference::List);
+        return Ok(parsed(reference, None));
     };
     Ok(routed)
+}
+
+/// `text` read as a plain link: one with a host and no user name or password, which would end up
+/// in data.toml, data.lock and logs.
+fn plain_url(text: &str) -> Result<Url, Error> {
+    let url = Url::parse(text).map_err(|err| {
+        Error::new(
+            Kind::ReferenceInvalid,
+            format!("\"{}\" is not a valid link: {err}", crate::shown::mask_query(text)),
+        )
+        .help("copy the whole link again from the browser's address bar, and keep it in double quotes on the command line")
+    })?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Error::new(
+            Kind::ReferenceInvalid,
+            "this link carries a user name or password, which would end up in files and logs",
+        )
+        .help("remove the user name and password from the link. for a private dataset, sign in with `fetchloom auth login`"));
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(Error::new(
+            Kind::ReferenceInvalid,
+            format!("\"{}\" names no host", crate::shown::mask_query(text)),
+        )
+        .help(
+            "copy the complete link from your browser, including https:// and the website name",
+        ));
+    }
+    Ok(url)
 }
 
 /// a pasted link to a page of a repository whose links name no single file: the dataset the

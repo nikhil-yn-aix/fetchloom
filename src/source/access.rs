@@ -147,6 +147,19 @@ pub(crate) static ZENODO: Access = Access {
     pace: &[],
 };
 
+/// an invenioRDM install other than zenodo.org, at the origin its reference names. its key is the
+/// token `auth login <host> --token` saves for that host alone, which goes with every request to
+/// it.
+pub(crate) static INVENIO: Access = Access {
+    name: "invenioRDM",
+    api: Origins::Written,
+    files: Origins::Written,
+    key: None,
+    sites: &[],
+    pages: no_page,
+    pace: &[],
+};
+
 pub(crate) static DRYAD: Access = Access {
     name: "dryad",
     api: Origins::Fixed(&["https://datadryad.org"]),
@@ -422,6 +435,18 @@ pub(crate) static S2: Access = Access {
     }],
 };
 
+/// a list of files, at its link or in the project: its own link and the links it gives are plain
+/// links, trusted no more than any other, and no key goes with them for the list's sake.
+pub(crate) static LIST: Access = Access {
+    name: "a list",
+    api: Origins::Written,
+    files: Origins::Public,
+    key: None,
+    sites: &[],
+    pages: no_page,
+    pace: &[],
+};
+
 /// files imported from a machine, which no source lists.
 pub(crate) static LOCAL: Access = Access {
     name: "imported files",
@@ -434,8 +459,9 @@ pub(crate) static LOCAL: Access = Access {
 };
 
 /// every source, in the order a link's page is matched to one.
-pub(super) static ALL: [&Access; 24] = [
+pub(super) static ALL: [&Access; 26] = [
     &ZENODO,
+    &INVENIO,
     &DRYAD,
     &MENDELEY,
     &GEO,
@@ -458,6 +484,7 @@ pub(super) static ALL: [&Access; 24] = [
     &DATAVERSE,
     &BUCKET,
     &LINK,
+    &LIST,
     &LOCAL,
 ];
 

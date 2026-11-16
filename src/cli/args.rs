@@ -59,10 +59,18 @@ on disk: writes data.lock and may add files to the cache. after a git merge, it 
     pub(super) const STATUS: &str = "examples:
   fetchloom status
   fetchloom status --verify
-  fetchloom status --sources --check    # for ci: fail if a source lost a file
+  fetchloom status --check    # for scripts: fail while the data is not ready
   fetchloom status --json
 
-on disk: nothing. it reads data.toml, data.lock and data/. --sources also asks each mirror and source over the network, one small request a file";
+on disk: nothing. it reads data.toml, data.lock and data/, and asks no server";
+
+    pub(super) const AUDIT: &str = "examples:
+  fetchloom audit
+  fetchloom audit iris
+  fetchloom audit --check    # for ci: fail if a source lost a file or changed
+  fetchloom audit --json
+
+on disk: nothing. it reads data.toml and data.lock and asks each source and mirror over the network: one small request a file, and one or two a dataset";
 
     pub(super) const DIFF: &str = "examples:
   fetchloom diff    # data.lock now against HEAD's, file lists too
@@ -83,8 +91,9 @@ on disk: nothing. it reads data.toml, data.lock and what the cache recorded of e
   fetchloom export > data.sha256    # for sha256sum -c
   fetchloom export --format links iris    # each file's link and SHA-256
   fetchloom export --format aria2 -o sources.aria2    # for aria2c -i
+  fetchloom export --format bibtex -o data.bib    # a citation of each dataset
 
-on disk: nothing, or the one file -o names, which it never replaces without --force. it reads data.toml, data.lock and what the cache recorded of each archive";
+on disk: nothing, or the one file -o names, which it never replaces without --force. it reads data.toml, data.lock and what the cache recorded of each archive. bibtex, csl and ris ask doi.org once for each DOI, and nothing offline";
 
     pub(super) const PUSH: &str = "examples:
   fetchloom push --to /mnt/lab/fetchloom
@@ -574,6 +583,10 @@ pub(crate) enum Command {
     #[command(override_usage = "fetchloom status [options]", help_template = TEMPLATE, after_help = examples::STATUS)]
     Status(Status),
 
+    /// ask the sources if data.lock's files are still served or changed
+    #[command(override_usage = "fetchloom audit [options] [name]...", help_template = TEMPLATE, after_help = examples::AUDIT)]
+    Audit(Audit),
+
     /// show what data.lock and its file lists changed between commits
     #[command(override_usage = "fetchloom diff [options] [from] [to]", help_template = TEMPLATE, after_help = examples::DIFF)]
     Diff(Diff),
@@ -582,7 +595,7 @@ pub(crate) enum Command {
     #[command(override_usage = "fetchloom list [options] [name]", help_template = TEMPLATE, after_help = examples::LIST)]
     List(List),
 
-    /// write the SHA-256 or link of each file, for other tools
+    /// write the SHA-256 or link of each file, or citations of datasets
     #[command(override_usage = "fetchloom export [options] [name]...", help_template = TEMPLATE, after_help = examples::EXPORT)]
     Export(Export),
 
@@ -634,6 +647,7 @@ impl Command {
             Command::Sync(_) => "sync",
             Command::Lock(_) => "lock",
             Command::Status(_) => "status",
+            Command::Audit(_) => "audit",
             Command::Diff(_) => "diff",
             Command::List(_) => "list",
             Command::Export(_) => "export",
@@ -695,6 +709,7 @@ impl Command {
     pub(crate) fn harmless(&self) -> bool {
         match self {
             Command::Status(_)
+            | Command::Audit(_)
             | Command::Diff(_)
             | Command::List(_)
             | Command::Settings(Settings { action: None })
@@ -904,15 +919,9 @@ pub(crate) struct Add {
     #[arg(long = "as", value_name = "name", help_heading = "options")]
     pub(crate) name: Option<String>,
 
-    /// add a dataset for each link in <file>, one per line, or in stdin for -. a SHA-256
-    /// after a link checks its one file. blank lines and lines starting with # are skipped
-    #[arg(
-        short,
-        long,
-        value_name = "file",
-        conflicts_with_all = ["name", "select", "exclude"],
-        help_heading = "options"
-    )]
+    /// add the files the list in <file> names as one dataset: a file's link a line, then its
+    /// MD5 or SHA-256 if known. the list stays in the project, where data.toml names it
+    #[arg(short, long, value_name = "file", help_heading = "options")]
     pub(crate) input_file: Option<PathBuf>,
 
     #[command(flatten)]
@@ -1022,12 +1031,20 @@ pub(crate) struct Status {
     /// sync --strict does, for scripts. it still changes nothing
     #[arg(long, help_heading = "options")]
     pub(crate) check: bool,
+}
 
-    /// also ask whether a mirror or its source still serves each file in data.lock, by asking for
-    /// its first byte, so nothing is downloaded. with --check, fail when a file is served nowhere
-    /// or could not be checked, so ci can run it on a fresh clone
+/// ask the sources if data.lock's files are still served or changed
+#[derive(Clone, Debug, clap::Args)]
+pub(crate) struct Audit {
+    /// the datasets to audit, by their names in data.toml; all of them when none is named
+    #[arg(value_name = "name", help_heading = "arguments")]
+    pub(crate) names: Vec<String>,
+
+    /// fail when a source no longer serves a file data.lock lists, lists a newer version, or
+    /// changed a dataset's title, license or access, naming each, so ci can run it on a fresh
+    /// clone
     #[arg(long, help_heading = "options")]
-    pub(crate) sources: bool,
+    pub(crate) check: bool,
 }
 
 /// bring data.lock in line with data.toml
@@ -1142,7 +1159,7 @@ pub(crate) struct List {
     pub(crate) name: Option<String>,
 }
 
-/// write the SHA-256 or link of each file, for other tools
+/// write the SHA-256 or link of each file, or citations of datasets
 #[derive(Clone, Debug, clap::Args)]
 pub(crate) struct Export {
     /// the datasets to export, by their names in data.toml; all of them when none is named
@@ -1150,7 +1167,10 @@ pub(crate) struct Export {
     pub(crate) names: Vec<String>,
 
     /// sha256 for each file in the data folder, as `sha256sum -c` reads them; links for each
-    /// file downloaded, with its SHA-256; aria2 for an `aria2c -i` input file
+    /// file downloaded, with its SHA-256; aria2 for an `aria2c -i` input file; bibtex, csl or ris
+    /// for a citation of each dataset, from the record of its DOI at doi.org where it has one,
+    /// else from data.lock; statement for a data availability paragraph with the SHA-256 of each
+    /// file
     #[arg(long, value_enum, value_name = "format", default_value_t = Format::Sha256, hide_default_value = true, hide_possible_values = true, help_heading = "options")]
     pub(crate) format: Format,
 
@@ -1197,6 +1217,22 @@ pub(crate) enum Format {
     Links,
     /// each file downloaded, as an aria2c input file with `out=` and `checksum=`.
     Aria2,
+    /// a BibTeX entry for each dataset.
+    Bibtex,
+    /// a CSL-JSON item for each dataset, as citation processors read them.
+    Csl,
+    /// an RIS record for each dataset.
+    Ris,
+    /// a data availability paragraph for a paper: each dataset with its DOI or link, and the
+    /// SHA-256 of each of its files.
+    Statement,
+}
+
+impl Format {
+    /// whether it cites each dataset, from its DOI's record where it has one.
+    pub(crate) fn cites(self) -> bool {
+        matches!(self, Format::Bibtex | Format::Csl | Format::Ris)
+    }
 }
 
 /// print where a dataset or a file in it is
@@ -1249,8 +1285,8 @@ pub(crate) struct Get {
     #[arg(short, long, value_name = "folder", help_heading = "options")]
     pub(crate) dir: Option<PathBuf>,
 
-    /// read links from <file>, one per line, or from stdin for -. a SHA-256 after a link
-    /// checks its one file. blank lines and lines starting with # are skipped
+    /// read links from <file>, one per line, or from stdin for -. an MD5 or SHA-256 after a
+    /// link checks its one file. blank lines and lines starting with # are skipped
     #[arg(short, long, value_name = "file", help_heading = "options")]
     pub(crate) input_file: Option<PathBuf>,
 

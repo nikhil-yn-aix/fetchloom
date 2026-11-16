@@ -12,6 +12,9 @@ use super::{Reference, malformed};
 use crate::error::{Error, Kind};
 use crate::net::Api;
 
+/// what [`Doi::csl`] asks doi.org for.
+const CSL: crate::net::Extra = &[("accept", "application/vnd.citationstyles.csl+json")];
+
 /// a DOI such as `10.5281/zenodo.3608990`, lowercased, since DOIs ignore case.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Doi(String);
@@ -78,6 +81,37 @@ impl Doi {
         self.target(&location)
     }
 
+    /// what the DOI's registration agency says of it, as CSL-JSON: one GET to doi.org with an
+    /// `Accept` header, which doi.org sends on to the agency's own service, as datacite's or
+    /// crossref's. no key goes with it.
+    ///
+    /// # Errors
+    ///
+    /// no answer, an answer other than 200, or one that is not JSON, as a landing page an agency
+    /// without CSL-JSON sends.
+    pub(crate) async fn csl(&self, api: &impl Api) -> Result<serde_json::Value, Error> {
+        let mut url = Url::parse("https://doi.org/")
+            .map_err(|_| self.invalid("the doi.org URL is invalid"))?;
+        // a DOI is opaque, so its slashes, query marks and fragments belong to one path segment
+        url.path_segments_mut()
+            .map_err(|()| self.invalid("the doi.org URL has no path"))?
+            .pop_if_empty()
+            .push(&self.0);
+        let scoped = super::access::Scoped::new(api, &super::access::DOI, None, self.to_string());
+        let response = scoped.get_with(&url, CSL).await?;
+        match response.status {
+            200 => response.json(),
+            404 | 410 => Err(Self::unresolved(&format!("doi.org does not know {self}"))),
+            status => Err(Error::new(
+                Kind::NetworkStatus,
+                format!(
+                    "{} answered {status} for {self}",
+                    crate::net::host(&response.url)
+                ),
+            )),
+        }
+    }
+
     /// the link doi.org's record holds.
     fn location(&self, answer: Handle) -> Result<String, Error> {
         match answer.code {
@@ -124,10 +158,11 @@ impl Doi {
             }
         })?;
         match parsed.reference {
-            Reference::Url(url) => Err(Self::unresolved(&format!(
-                "{self} points to {}, which fetchloom cannot list",
-                url.host_str().unwrap_or_default()
-            ))),
+            // a page of a record on an invenioRDM install, which its answer may confirm
+            Reference::Url(url) if super::invenio::Record::behind(&url).is_some() => {
+                Ok(Reference::Url(url))
+            }
+            Reference::Url(url) => Err(self.not_listed(&url)),
             Reference::Doi(_) => Err(Self::unresolved(&format!(
                 "{self} points to another DOI rather than a repository"
             ))),
@@ -138,6 +173,14 @@ impl Doi {
             ))),
             reference => Ok(reference),
         }
+    }
+
+    /// the error for a DOI that points to `url`, a page fetchloom cannot list.
+    pub(super) fn not_listed(&self, url: &Url) -> Error {
+        Self::unresolved(&format!(
+            "{self} points to {}, which fetchloom cannot list",
+            url.host_str().unwrap_or_default()
+        ))
     }
 
     fn unresolved(message: &str) -> Error {

@@ -222,6 +222,14 @@ fn tell_changed(
                 &format!("the folder {shown} does not exist yet, so the first push makes it"),
                 "check its name before you push",
             );
+        } else if key == "reuse" {
+            output.warn_with(
+                Warning::SettingsMissingFolder,
+                &format!(
+                    "the folder {shown} does not exist, so runs read nothing there until it does"
+                ),
+                "check its name, or mount the disk that holds it",
+            );
         } else {
             output.warn_with(
                 Warning::SettingsMissingFolder,
@@ -513,14 +521,17 @@ fn rows(context: &Context) -> Vec<Shown> {
     shown.push(targets("azure_containers", &settings.azure_containers));
     shown.push(targets("drive_folders", &settings.drive_folders));
     shown.push(mirrors(&context.mirrors.mirrors, settings.mirrors.origin));
-    shown.push(Shown {
-        name: "mirrors_only",
-        value: json!(settings.mirrors_only.value),
-        origin: vec![settings.mirrors_only.origin],
-        variable: crate::settings::variable("mirrors_only"),
-        said: settings.mirrors_only.value.to_string(),
-        only_variable: false,
-    });
+    shown.push(switch("mirrors_only", settings.mirrors_only));
+    shown.push(switch("web_archives", settings.web_archives));
+    shown.push(list(
+        "reuse",
+        settings
+            .reuse
+            .value
+            .iter()
+            .map(|folder| folder.path.display().to_string()),
+        vec![settings.reuse.origin],
+    ));
     let push_to = settings.push_to.value.as_ref();
     shown.push(Shown {
         name: "push_to",
@@ -584,6 +595,18 @@ fn variables(context: &Context) -> Vec<Shown> {
         only_variable: true,
     });
     shown
+}
+
+/// a setting that is true or false.
+fn switch(name: &'static str, set: Set<bool>) -> Shown {
+    Shown {
+        name,
+        value: json!(set.value),
+        origin: vec![set.origin],
+        variable: crate::settings::variable(name),
+        said: set.value.to_string(),
+        only_variable: false,
+    }
 }
 
 fn count<N>(name: &'static str, value: N, origin: Origin) -> Shown

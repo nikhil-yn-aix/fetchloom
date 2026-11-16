@@ -51,6 +51,9 @@ pub(crate) enum Warning {
     DownloadUnnamed,
     /// a link meant for a data file answered with a web page.
     DownloadWebPage,
+    /// a citation `export` writes is built from data.lock alone, so it lacks what only a DOI's
+    /// record gives, such as authors and a year: offline, doi.org gave nothing, or no DOI.
+    ExportIncomplete,
     /// a list `export` writes leaves out files no link holds.
     ExportLeftOut,
     /// fetchloom left the data folder's rule out of .gitignore, which is a link, a special file or
@@ -130,6 +133,8 @@ pub(crate) enum Warning {
     SettingsSwitchUnread,
     /// a variable set is one typo from one fetchloom reads.
     SettingsUnknownVariable,
+    /// a file is gone from its link in data.lock, or changed there, and came from a web archive.
+    SourceArchived,
     /// a file is gone from its link in data.lock and came from where the source lists it now.
     SourceMoved,
     /// what a source lists may not be all of the dataset.
@@ -161,6 +166,7 @@ impl Warning {
             Warning::DownloadEncoded => "download.encoded",
             Warning::DownloadUnnamed => "download.unnamed",
             Warning::DownloadWebPage => "download.web_page",
+            Warning::ExportIncomplete => "export.incomplete",
             Warning::ExportLeftOut => "export.left_out",
             Warning::GitIgnoreUnedited => "git.ignore_unedited",
             Warning::GitImportInTree => "git.import_in_tree",
@@ -198,6 +204,7 @@ impl Warning {
             Warning::SettingsOverridden => "settings.overridden",
             Warning::SettingsSwitchUnread => "settings.switch_unread",
             Warning::SettingsUnknownVariable => "settings.unknown_variable",
+            Warning::SourceArchived => "source.archived",
             Warning::SourceMoved => "source.moved",
             Warning::SourcePartial => "source.partial",
             Warning::SpaceShort => "space.short",
@@ -245,6 +252,7 @@ mod tests {
             DownloadEncoded,
             DownloadUnnamed,
             DownloadWebPage,
+            ExportIncomplete,
             ExportLeftOut,
             GitIgnoreUnedited,
             GitImportInTree,
@@ -282,6 +290,7 @@ mod tests {
             SettingsOverridden,
             SettingsSwitchUnread,
             SettingsUnknownVariable,
+            SourceArchived,
             SourceMoved,
             SourcePartial,
             SpaceShort,

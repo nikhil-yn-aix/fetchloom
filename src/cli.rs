@@ -2,6 +2,7 @@
 
 mod add;
 mod args;
+mod audit;
 mod auth;
 mod cache;
 mod completions;
@@ -79,6 +80,10 @@ struct Context {
     cautioned: Arc<std::sync::atomic::AtomicBool>,
     /// the mirrors asked for pinned files before their sources, and what they answered.
     mirrors: fetch::mirrors::Mirrored,
+    /// the folders read for pinned files before any mirror, such as hugging face's cache.
+    reuse: fetch::reuse::Reused,
+    /// what the run may ask web archives for a pinned file no source gives any more.
+    archived: Arc<fetch::archived::Archived>,
     /// the parts of file lists this run wrote anew into a project's data.lock.d, with the
     /// project's folder, so the run can end by naming those git does not have.
     lists: std::sync::Mutex<Vec<(std::path::PathBuf, String)>>,
@@ -123,6 +128,8 @@ impl Context {
             unsaved: std::sync::Mutex::default(),
             cautioned: Arc::default(),
             mirrors: fetch::mirrors::Mirrored::default(),
+            reuse: fetch::reuse::Reused::default(),
+            archived: Arc::default(),
             lists: std::sync::Mutex::default(),
             speeds: net::speeds::Speeds::default(),
             projectless: false,
@@ -136,6 +143,8 @@ impl Context {
         if let Some(threads) = settings.threads {
             self.threads = self.threads.at_most(threads.value);
         }
+        self.reuse = fetch::reuse::Reused::new(settings.reuse.value.clone());
+        self.archived = Arc::new(fetch::archived::Archived::new(&settings));
         share(&settings);
         self.rate = settings
             .rate
@@ -1041,6 +1050,7 @@ fn spends(command: &args::Command) -> bool {
             | args::Command::Sync(_)
             | args::Command::Lock(_)
             | args::Command::Status(_)
+            | args::Command::Audit(_)
             | args::Command::Path(_)
             | args::Command::Push(_)
             | args::Command::Get(_)
@@ -1050,6 +1060,7 @@ fn spends(command: &args::Command) -> bool {
     )
 }
 
+#[expect(clippy::too_many_lines, reason = "an arm for each command")]
 fn dispatch(context: &Arc<Context>, command: args::Command, started: Instant) -> ExitCode {
     let name = Some(command.name());
     if command.locked() {
@@ -1085,8 +1096,12 @@ fn dispatch(context: &Arc<Context>, command: args::Command, started: Instant) ->
         }
         args::Command::Status(args) => {
             let outcome = blocking(context, Effect::Reads, move |context| {
-                status::run(context, args.verify, args.check, args.sources)
+                status::run(context, args.verify, args.check)
             });
+            finish(context, name, outcome, started)
+        }
+        args::Command::Audit(args) => {
+            let outcome = block_on(context, audit::run(context, args));
             finish(context, name, outcome, started)
         }
         args::Command::Path(args) => {
