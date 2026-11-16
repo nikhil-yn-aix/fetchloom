@@ -101,13 +101,9 @@ fn settings_show_each_value_and_where_it_came_from() -> Result {
     Ok(())
 }
 
-/// moving the cache says the one before keeps what it cached and what deleting it frees, which a
-/// project's link to a cached file keeps; a folder of a person's own files, which the setting
-/// named by mistake, was never a cache and gets no such word.
-#[test]
-fn a_moved_cache_says_what_deleting_the_old_one_frees() -> Result {
-    let sandbox = Sandbox::new()?;
-    let path = settings_file(&sandbox)?;
+/// a cache as fetchloom lays one out, in the sandbox's old-cache folder: 13 bytes a project's
+/// data/ links to, and 11 no other name holds.
+fn old_cache(sandbox: &Sandbox) -> Result<PathBuf> {
     let old = sandbox.folder("old-cache")?;
     for (bytes, linked) in [(&b"kept in data/"[..], true), (&b"only cached"[..], false)] {
         let hex = sha256_hex(bytes);
@@ -123,6 +119,30 @@ fn a_moved_cache_says_what_deleting_the_old_one_frees() -> Result {
         old.join("CACHEDIR.TAG"),
         "Signature: 8a477f597d28d172789f06886806bc55\n# a cache made by fetchloom. backup tools can skip this folder.\n",
     )?;
+    Ok(old)
+}
+
+/// `settings set cache <folder>` with the settings file at `path` holding `before` as its cache:
+/// its stderr, once it saved.
+fn moved(sandbox: &Sandbox, path: &std::path::Path, before: &str, folder: &str) -> Result<String> {
+    std::fs::write(path, format!("cache = '{before}'\n"))?;
+    let moved = sandbox
+        .command(&["settings", "set", "cache", folder])
+        .env_remove("FETCHLOOM_CACHE")
+        .output()?;
+    let stderr = text(&moved.stderr)?;
+    assert_eq!(moved.status.code(), Some(0), "{stderr}");
+    Ok(stderr)
+}
+
+/// moving the cache says the one before keeps what it cached and what deleting it frees, which a
+/// project's link to a cached file keeps; a folder of a person's own files, which the setting
+/// named by mistake, was never a cache and gets no such word.
+#[test]
+fn a_moved_cache_says_what_deleting_the_old_one_frees() -> Result {
+    let sandbox = Sandbox::new()?;
+    let path = settings_file(&sandbox)?;
+    let old = old_cache(&sandbox)?;
     let documents = sandbox.folder("documents")?;
     std::fs::write(documents.join("thesis.tex"), b"mine\n")?;
     let new = sandbox.folder("place")?.join("new-cache");
@@ -136,18 +156,80 @@ fn a_moved_cache_says_what_deleting_the_old_one_frees() -> Result {
         ),
         (&documents, None),
     ] {
-        std::fs::write(&path, format!("cache = '{}'\n", before.display()))?;
-        let moved = sandbox
-            .command(&["settings", "set", "cache", &new.display().to_string()])
-            .env_remove("FETCHLOOM_CACHE")
-            .output()?;
-        let stderr = text(&moved.stderr)?;
-        assert_eq!(moved.status.code(), Some(0), "{stderr}");
+        let stderr = moved(
+            &sandbox,
+            &path,
+            &before.display().to_string(),
+            &new.display().to_string(),
+        )?;
         match told {
             Some(told) => assert!(stderr.contains(&told), "{stderr}"),
             None => assert!(!stderr.contains("keeps"), "{stderr}"),
         }
     }
+    Ok(())
+}
+
+/// another spelling of the cache in use, through `x/..`, a link to it or, on windows, other
+/// letter case, moves nothing, so deleting it is never offered; a cache holding the only copy of
+/// bytes imported from files says deleting it would lose them, as gc and remove ask first.
+#[test]
+fn a_cache_in_use_or_holding_imports_is_never_called_free_to_delete() -> Result {
+    let sandbox = Sandbox::new()?;
+    let path = settings_file(&sandbox)?;
+    let old = old_cache(&sandbox)?;
+    std::fs::create_dir(old.join("x"))?;
+    let shown = old.display().to_string();
+    let mut spellings = vec![old.join("x").join("..").display().to_string()];
+    #[cfg(unix)]
+    {
+        let link = sandbox.folder("place")?.join("link");
+        std::os::unix::fs::symlink(&old, &link)?;
+        spellings.push(link.display().to_string());
+    }
+    #[cfg(windows)]
+    spellings.push(shown.to_uppercase());
+    for spelled in spellings {
+        let stderr = moved(&sandbox, &path, &shown, &spelled)?;
+        assert!(!stderr.contains("keeps"), "{spelled}: {stderr}");
+    }
+    // the 11 bytes no other name holds were imported from files
+    let list = format!("{}\n", sha256_hex(b"only cached"));
+    std::fs::create_dir_all(old.join("imported"))?;
+    std::fs::write(old.join("imported").join(sha256_hex(list.as_bytes())), list)?;
+    let new = sandbox.folder("place")?.join("new-cache");
+    let stderr = moved(&sandbox, &path, &shown, &new.display().to_string())?;
+    assert!(
+        stderr.contains(&format!(
+            "hint: {shown} keeps the 24 B it cached, since fetchloom moves no cache; 11 B of it was imported from files, which no source gives back, so deleting it would lose those bytes unless a data/ folder holds a copy: move it to {} instead, before a run makes a new cache there\n",
+            new.display()
+        )),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// a relative cache folder in a settings file reached through a link, as from a folder of
+/// dotfiles, is taken from the link's folder, as every run takes it, so the cache runs used is
+/// the one told about.
+#[cfg(unix)]
+#[test]
+fn a_relative_cache_in_a_linked_settings_file_is_the_one_runs_used() -> Result {
+    let sandbox = Sandbox::new()?;
+    let path = settings_file(&sandbox)?;
+    let dotfiles = sandbox.folder("dotfiles")?;
+    std::fs::write(dotfiles.join("settings.toml"), "")?;
+    std::os::unix::fs::symlink(dotfiles.join("settings.toml"), &path)?;
+    let folder = path.parent().ok_or("no settings folder")?;
+    let old = old_cache(&sandbox)?;
+    std::fs::rename(&old, folder.join("cache"))?;
+    let new = sandbox.folder("place")?.join("new-cache");
+    let stderr = moved(&sandbox, &path, "cache", &new.display().to_string())?;
+    // shown from the home folder, as ~/.config/fetchloom/cache on linux
+    assert!(
+        stderr.contains("fetchloom/cache keeps the 24 B it cached"),
+        "{stderr}"
+    );
     Ok(())
 }
 
@@ -162,24 +244,14 @@ fn a_cache_folder_runs_refuse_is_not_saved() -> Result {
     let blocker = sandbox.folder("place")?.join("blocker");
     std::fs::write(&blocker, b"a file\n")?;
     let other = "it holds other files and is not a fetchloom cache";
+    let inside = "choose an empty folder or a new one, as in `fetchloom settings set cache ";
     for (given, why, help) in [
-        (
-            "~".to_owned(),
-            other.to_owned(),
-            "choose an empty folder or a new one, such as".to_owned(),
-        ),
-        (
-            documents.display().to_string(),
-            other.to_owned(),
-            format!(
-                "choose an empty folder or a new one, such as {}",
-                documents.join("fetchloom-cache").display()
-            ),
-        ),
+        ("~".to_owned(), other.to_owned(), inside),
+        (documents.display().to_string(), other.to_owned(), inside),
         (
             blocker.join("cache").display().to_string(),
             format!("{} is a file, not a folder", blocker.display()),
-            "choose an empty folder or a new one\n".to_owned(),
+            "choose an empty folder or a new one with `fetchloom settings set cache <folder>`\n",
         ),
     ] {
         let set = sandbox
@@ -189,7 +261,12 @@ fn a_cache_folder_runs_refuse_is_not_saved() -> Result {
         let stderr = text(&set.stderr)?;
         assert_eq!(set.status.code(), Some(2), "{stderr}");
         assert!(
-            stderr.contains(&why) && stderr.contains("nothing was saved") && stderr.contains(&help),
+            stderr.contains(&why) && stderr.contains("nothing was saved") && stderr.contains(help),
+            "{stderr}"
+        );
+        assert_eq!(
+            help == inside,
+            stderr.contains("fetchloom-cache"),
             "{stderr}"
         );
         assert!(!path.exists(), "{stderr}");
@@ -916,6 +993,60 @@ fn settings_set_refuses_a_file_every_run_would_stop_at() -> Result {
         "{warned:?}"
     );
     assert_eq!(std::fs::read_to_string(&path)?, "jbos = 4\njobs = 8\n");
+    Ok(())
+}
+
+/// a cache folder runs refuse, named in the settings file, stops only the runs that open the
+/// cache, so a change of another key says so, with the command that moves it; a change that
+/// brings a failure of its own is refused, though the file stopped runs for another reason
+/// before, in either order of the two.
+#[test]
+fn settings_set_tells_a_new_stop_from_one_the_file_had() -> Result {
+    let sandbox = Sandbox::new()?;
+    let path = settings_file(&sandbox)?;
+    let documents = sandbox.folder("documents")?;
+    std::fs::write(documents.join("thesis.tex"), b"mine\n")?;
+    let refused_cache = format!("cache = '{}'\n", documents.display());
+    std::fs::write(&path, &refused_cache)?;
+    let saved = json(&sandbox.run(&["--json", "settings", "set", "jobs", "4"])?)?;
+    assert_eq!(saved["result"]["changed"], true, "{saved}");
+    let warning = crate::support::warning(&saved, "settings.broken");
+    assert_eq!(
+        warning["message"],
+        format!(
+            "cache cannot take the folder {}: it holds other files and is not a fetchloom cache, and fetchloom makes its cache only in an empty folder or a new one, so every run that opens the cache still stops there",
+            documents.display()
+        ),
+        "{saved}"
+    );
+    let help = warning["help"].as_str().unwrap_or_default();
+    assert!(
+        help.starts_with(
+            "choose an empty folder or a new one, as in `fetchloom settings set cache "
+        ) && help.contains("fetchloom-cache"),
+        "{help}"
+    );
+    for (before, key, value, told) in [
+        (
+            "mirrors_only = true\n".to_owned(),
+            "cache",
+            documents.display().to_string(),
+            "nothing was saved, since every run that opens the cache would stop at this",
+        ),
+        (
+            refused_cache,
+            "mirrors_only",
+            "true".to_owned(),
+            "mirrors_only in the settings file asks for mirrors alone, but no mirror is set\n  nothing was saved, since every run would stop at this",
+        ),
+    ] {
+        std::fs::write(&path, &before)?;
+        let refused = sandbox.run(&["settings", "set", key, &value])?;
+        let stderr = text(&refused.stderr)?;
+        assert_eq!(refused.status.code(), Some(2), "{key}: {stderr}");
+        assert!(stderr.contains(told), "{key}: {stderr}");
+        assert_eq!(std::fs::read_to_string(&path)?, before, "{key}");
+    }
     Ok(())
 }
 

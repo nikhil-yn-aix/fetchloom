@@ -3274,6 +3274,41 @@ fn a_read_only_project_with_nothing_to_do_syncs() -> Result {
     Ok(())
 }
 
+/// a synced checkout that must place a file again, on a mount it may not write, names the folder
+/// it cannot write, as one never synced does.
+#[cfg(unix)]
+#[test]
+fn a_read_only_synced_project_that_must_write_names_its_folder() -> Result {
+    if rustix::process::geteuid().is_root() {
+        return crate::support::skipped("unprivileged", "root ignores file permissions");
+    }
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let work = sandbox.work();
+    delete(&work.join("data").join("iris").join("iris.csv"))?;
+    writable(&work, false)?;
+    let output = sandbox.run(&["--json", "sync"]);
+    writable(&work, true)?;
+    let output = output?;
+    assert_eq!(output.status.code(), Some(50), "{}", text(&output.stderr)?);
+    let error = &json(&output)?["errors"][0];
+    assert_eq!(
+        error["message"],
+        format!(
+            "could not lock the project with {}: the project folder {} is read-only",
+            work.join(".fetchloom").join("lock").display(),
+            work.display()
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        error["help"],
+        "make that folder writable for you, then run `fetchloom --json sync` again"
+    );
+    Ok(())
+}
+
 /// an add places what it adds alone, and a project settled before it stays settled, so a sync
 /// on a checkout it may not write has nothing to do.
 #[cfg(unix)]
@@ -4503,6 +4538,28 @@ fn clone_without_big(sandbox: &Sandbox) -> Result<(std::path::PathBuf, String)> 
         assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
     }
     clone_without(sandbox, "big")
+}
+
+/// the git command that brings back a list deleted in this clone, told to a run given -C from
+/// another folder, names the clone, as every command a help names does after -C.
+#[test]
+fn a_missing_list_names_the_clone_in_its_git_command() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (clone, _) = clone_without_big(&sandbox)?;
+    let clone_folder = clone.display().to_string();
+    let checked = listing_in(
+        &sandbox,
+        &sandbox.work(),
+        &["--json", "-C", &clone_folder, "lock", "--check"],
+    )?;
+    let document = json(&checked)?;
+    assert_eq!(checked.status.code(), Some(50), "{document}");
+    let help = document["errors"][0]["help"].as_str().unwrap_or_default();
+    assert!(
+        help.contains("`git -C ") && help.ends_with(" checkout -- data.lock.d`"),
+        "{help}"
+    );
+    Ok(())
 }
 
 /// a sync while big waits leaves the project unsettled, so once big's list is back with data.lock

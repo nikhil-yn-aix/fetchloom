@@ -2,7 +2,9 @@
 //! setting names, holds: taken into the cache before any mirror or source is asked, as a clone
 //! where the disk makes one, else as a copy, once their bytes hash to the pin. those folders are
 //! only read. a file another tool keeps is never linked, so deleting it there leaves the cache
-//! whole, and a link would seal that tool's file read-only.
+//! whole, and a link would seal that tool's file read-only. the caches read by default give what
+//! their own layout names alone; any file of a pinned size is looked at only in folders a person
+//! lists, since that walk costs every run that downloads something.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
@@ -26,6 +28,8 @@ const COPIES: usize = 8;
 #[derive(Default)]
 pub(in crate::cli) struct Reused {
     folders: Vec<Folder>,
+    /// whether a person listed the folders, so every file of a pinned size in them is looked at.
+    listed: bool,
     /// each folder's hugging face repository folders, read once a run: none for a folder that is
     /// no hugging face cache.
     repositories: OnceLock<Vec<Vec<PathBuf>>>,
@@ -50,9 +54,10 @@ struct Got {
 }
 
 impl Reused {
-    pub(in crate::cli) fn new(folders: Vec<Folder>) -> Reused {
+    pub(in crate::cli) fn new(folders: Vec<Folder>, listed: bool) -> Reused {
         Reused {
             folders,
+            listed,
             ..Reused::default()
         }
     }
@@ -115,8 +120,9 @@ impl Reused {
     }
 
     /// takes into the cache each of `wanted` a folder holds, and returns the rest: first from
-    /// where a tool keeps it, then from any file of its size a scan of the folders finds, each
-    /// once its bytes hash to the pin. fails at a stop or when the cache cannot be written.
+    /// where a tool keeps it, then, in folders a person listed, from any file of its size a scan
+    /// finds, each once its bytes hash to the pin. fails at a stop or when the cache cannot be
+    /// written.
     pub(in crate::cli) fn take(
         &self,
         context: &Context,
@@ -156,7 +162,68 @@ impl Reused {
             .collect())
     }
 
-    /// takes in what the shortcuts find of `ask`, then what a scan finds of the rest.
+    /// the pins of `wanted` the folders hold, found as [`Reused::take`] finds them but taking in
+    /// nothing: each candidate's bytes are hashed and none is copied, as a dry run needs. fails
+    /// at a stop.
+    pub(in crate::cli) fn holding(
+        &self,
+        context: &Context,
+        cache: &Cache,
+        wanted: &[Wanted],
+    ) -> Result<HashSet<Sha256>, Error> {
+        let (threads, stop) = (context.threads.at_most(COPIES), &context.stop);
+        let hashed = |path: &Path, size: u64| crate::cache::sha256_of(path, size, stop);
+        let held = || -> io::Result<HashSet<Sha256>> {
+            if self.folders.is_empty() || wanted.is_empty() {
+                return Ok(HashSet::new());
+            }
+            let shortcut = crate::place::run_all(wanted, threads, |want| {
+                for (_, path) in self.shortcuts(want) {
+                    if hashed(&path, want.size)? == Some(want.digest) {
+                        return Ok(true);
+                    }
+                }
+                Ok::<_, io::Error>(false)
+            });
+            let mut held = HashSet::new();
+            let mut rest = HashSet::new();
+            for (want, found) in wanted.iter().zip(shortcut) {
+                if found? {
+                    held.insert(want.digest);
+                } else {
+                    rest.insert(want.digest);
+                }
+            }
+            if self.listed && !rest.is_empty() {
+                let sizes: HashSet<u64> = wanted
+                    .iter()
+                    .filter(|want| rest.contains(&want.digest))
+                    .map(|want| want.size)
+                    .collect();
+                let found = reuse::scan(&self.folders, &sizes, cache.root(), stop)?;
+                let candidates: Vec<(u64, &Path)> = found
+                    .iter()
+                    .flat_map(|(size, paths)| paths.iter().map(|(_, path)| (*size, path.as_path())))
+                    .collect();
+                let digests =
+                    crate::place::run_all(&candidates, threads, |(size, path)| hashed(path, *size));
+                for digest in digests {
+                    held.extend(digest?.filter(|digest| rest.contains(digest)));
+                }
+            }
+            Ok(held)
+        };
+        held().map_err(|err| {
+            if err.kind() == io::ErrorKind::Interrupted {
+                Stop::stopped()
+            } else {
+                Error::io("could not read a reuse folder", &err)
+            }
+        })
+    }
+
+    /// takes in what the shortcuts find of `ask`, then what a scan of listed folders finds of the
+    /// rest.
     fn take_all(&self, context: &Context, cache: &Cache, ask: &[&Wanted]) -> io::Result<Vec<Got>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let batch = if ask.len() > crate::volume::MOST_FLUSHED_ALONE {
@@ -189,7 +256,7 @@ impl Reused {
                 None => rest.push(*want),
             }
         }
-        if !rest.is_empty() {
+        if self.listed && !rest.is_empty() {
             taken.extend(self.scanned(context, cache, &rest, flush)?);
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]

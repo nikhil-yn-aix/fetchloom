@@ -24,7 +24,7 @@ fn settings(
 }
 
 /// a check past reading that every settings file passes.
-const FINE: Usable<'static> = &|_| Ok(());
+const FINE: Usable<'static> = &|_| Vec::new();
 
 fn values(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
@@ -332,6 +332,22 @@ fn an_unknown_key_names_the_nearest_setting() {
             "unset FETCHLOOM_SPLIT where it is set, as in your shell's profile",
         ),
     ] {
+        assert_eq!(error.message, message);
+        assert_eq!(error.help.as_deref(), Some(help));
+    }
+    // data_dir is the project's, so data.toml holds it, with the value given when there is one
+    let message = "data_dir belongs to the project, so data.toml holds it, not the settings file";
+    for (error, help) in [
+        (
+            set(&var, "data_dir", &values(&["inputs"]), None, FINE).unwrap_err(),
+            "put data_dir = \"inputs\" under [project] in data.toml",
+        ),
+        (
+            unset(&var, "data_dir", FINE).unwrap_err(),
+            "take data_dir out of [project] in data.toml, and the data folder is data again",
+        ),
+    ] {
+        assert_eq!(error.kind, Kind::Usage);
         assert_eq!(error.message, message);
         assert_eq!(error.help.as_deref(), Some(help));
     }

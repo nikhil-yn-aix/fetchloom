@@ -122,18 +122,30 @@ fn typed(err: &clap::Error, kind: ContextKind) -> Vec<String> {
     }
 }
 
-/// a conflict whose reason one sentence gives better than clap's words, as message and help.
-fn explained(err: &clap::Error) -> Option<(&'static str, &'static str)> {
+/// a conflict whose reason one sentence gives better than clap's words: --force with --dir, or an
+/// option with a value given twice, which clap calls a conflict with itself, where which value
+/// was meant is the person's to say.
+fn explained(err: &clap::Error) -> Option<Error> {
     if err.kind() != ErrorKind::ArgumentConflict {
         return None;
     }
     let arg = context_value(err, ContextKind::InvalidArg)?;
     let prior = context_value(err, ContextKind::PriorArg)?;
     let pair = [bare(&arg), bare(&prior)];
-    (pair.contains(&"--force") && pair.contains(&"--dir")).then_some((
-        "--force replaces only the file -o names, so it cannot go with --dir",
-        "leave out --force and give --dir an empty folder, or write one file with -o <file> --force",
-    ))
+    if pair[0] == pair[1] {
+        let option = pair[0];
+        return Some(
+            Error::new(Kind::Usage, format!("{option} was given twice"))
+                .help(format!("give {option} once, with the value you mean")),
+        );
+    }
+    (pair.contains(&"--force") && pair.contains(&"--dir")).then(|| {
+        Error::new(
+            Kind::Usage,
+            "--force replaces only the file -o names, so it cannot go with --dir",
+        )
+        .help("leave out --force and give --dir an empty folder, or write one file with -o <file> --force")
+    })
 }
 
 /// the error line, in fetchloom's words where clap's are stiff.
@@ -229,6 +241,44 @@ fn key_and_value(parent: Option<&str>, line: &[String]) -> Option<String> {
     ))
 }
 
+/// `err` where a sentence of fetchloom's own says it better than clap's words: a conflict
+/// [`explained`] knows, several keys for `settings unset`, or a revision typed with a `-`.
+fn special(err: &clap::Error, parent: Option<&str>, line: &[String]) -> Option<Error> {
+    explained(err)
+        .or_else(|| several_keys(err, parent, line))
+        .or_else(|| dashed_revision(err, parent, line))
+}
+
+/// `settings unset` given several keys, which takes out one at a time, as `settings set` saves one.
+fn several_keys(err: &clap::Error, parent: Option<&str>, line: &[String]) -> Option<Error> {
+    if parent != Some("settings unset") || err.kind() != ErrorKind::UnknownArgument {
+        return None;
+    }
+    let keys: Vec<&str> = line
+        .iter()
+        .skip_while(|word| *word != "unset")
+        .skip(1)
+        .filter(|word| !word.starts_with('-'))
+        .map(String::as_str)
+        .collect();
+    let [first, _, ..] = keys.as_slice() else {
+        return None;
+    };
+    Some(
+        Error::new(
+            Kind::Usage,
+            format!(
+                "settings unset takes out one key at a time, and was given {}",
+                crate::units::listed(&keys, "and")
+            ),
+        )
+        .help(format!(
+            "run `{}`, then unset the next",
+            crate::suggested::anywhere(&format!("settings unset {}", super::shell_word(first)))
+        )),
+    )
+}
+
 /// `diff -HEAD`: a revision typed with a `-` before it, which clap reads as options. one whose
 /// first letter is no option of fetchloom's is taken as the revision meant.
 fn dashed_revision(err: &clap::Error, parent: Option<&str>, line: &[String]) -> Option<Error> {
@@ -296,9 +346,7 @@ fn describe(
     (parent, line): (Option<&str>, &[String]),
     shell: Option<&std::ffi::OsStr>,
 ) -> Error {
-    let explained =
-        explained(err).map(|(message, help)| Error::new(Kind::Usage, message).help(help));
-    if let Some(error) = explained.or_else(|| dashed_revision(err, parent, line)) {
+    if let Some(error) = special(err, parent, line) {
         return error;
     }
     let named = |kind| context_value(err, kind);
@@ -1063,6 +1111,37 @@ mod tests {
         assert_eq!(
             status.help.as_deref(),
             Some("`fetchloom auth` alone lists each account and whether it is signed in")
+        );
+        Ok(())
+    }
+
+    /// an option with a value given twice is told as that, as which value was meant is the
+    /// person's to say, never as a clash with itself.
+    #[test]
+    fn an_option_given_twice_is_told_as_twice() -> Result<(), Box<dyn std::error::Error>> {
+        let error = problem(&["fetchloom", "push", "--to", "/mnt/a", "--to", "/mnt/b"])?;
+        assert_eq!(error.kind, Kind::Usage);
+        assert_eq!(error.message, "--to was given twice");
+        assert_eq!(
+            error.help.as_deref(),
+            Some("give --to once, with the value you mean")
+        );
+        Ok(())
+    }
+
+    /// `settings unset` takes out one key at a time, as `settings set` saves one, so a second key
+    /// is told as that, with the first unset to run.
+    #[test]
+    fn settings_unset_of_two_keys_takes_one_at_a_time() -> Result<(), Box<dyn std::error::Error>> {
+        let error = problem(&["fetchloom", "settings", "unset", "cache_budget", "cache"])?;
+        assert_eq!(error.kind, Kind::Usage);
+        assert_eq!(
+            error.message,
+            "settings unset takes out one key at a time, and was given cache_budget and cache"
+        );
+        assert_eq!(
+            error.help.as_deref(),
+            Some("run `fetchloom settings unset cache_budget`, then unset the next")
         );
         Ok(())
     }

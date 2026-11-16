@@ -19,8 +19,16 @@ use crate::machine::{Machine, Var};
 const WORDS: [&str; 3] = ["cache", "push_to", "resources"];
 
 /// what a run checks of its settings past reading each one, as that `mirrors_only` has mirrors to
-/// ask, so a change that would leave every run stopping there is refused.
-pub(crate) type Usable<'a> = &'a dyn Fn(&Settings) -> Result<(), Error>;
+/// ask: each check that fails, so a change that would leave runs stopping there is refused.
+pub(crate) type Usable<'a> = &'a dyn Fn(&Settings) -> Vec<Stops>;
+
+/// a check of the settings that fails: what a run says, and which runs stop at it.
+#[derive(Debug)]
+pub(crate) struct Stops {
+    pub(crate) error: Error,
+    /// the runs it stops, as "every run" or "every run that opens the cache".
+    pub(crate) runs: &'static str,
+}
 
 /// what `set` or `unset` did to the settings file.
 #[derive(Debug)]
@@ -28,6 +36,9 @@ pub(crate) struct Changed {
     pub(crate) key: String,
     /// the settings file, past a link to it.
     pub(crate) path: PathBuf,
+    /// where runs find the settings file: a link's own path, whose folder a relative folder in
+    /// it is taken from, not the folder of the file it names.
+    pub(crate) found_at: PathBuf,
     /// the key's value as the file held it, and as it holds it now; none where it holds none.
     pub(crate) before: Option<toml_edit::Value>,
     pub(crate) after: Option<toml_edit::Value>,
@@ -35,8 +46,8 @@ pub(crate) struct Changed {
     pub(crate) written: bool,
     /// whether the change made the file.
     pub(crate) created: bool,
-    /// what still stops every run reading the file, which was there before the change.
-    pub(crate) broken: Option<Error>,
+    /// what still stops runs reading the file, which was there before the change.
+    pub(crate) broken: Option<Stops>,
     /// the mirror or push folders the new value names that are not there.
     pub(crate) missing: Vec<PathBuf>,
 }
@@ -52,7 +63,7 @@ pub(crate) fn set(
     here: Option<&Path>,
     usable: Usable<'_>,
 ) -> Result<Changed, Error> {
-    let key = known(name, "set")?;
+    let key = known(name, "set", values.first().map(String::as_str))?;
     let home = crate::machine::home(var);
     let places = Places {
         here,
@@ -62,6 +73,7 @@ pub(crate) fn set(
     let after = written_as(key, &value);
     let Opened {
         path,
+        found_at,
         text,
         found,
         held: _held,
@@ -72,6 +84,7 @@ pub(crate) fn set(
     let mut changed = Changed {
         key: key.to_owned(),
         path,
+        found_at,
         before: before.clone(),
         after: Some(after.clone()),
         written: false,
@@ -80,7 +93,7 @@ pub(crate) fn set(
         missing: missing(key, &value),
     };
     if before.is_some() && before.as_ref().and_then(read_as) == read_as(&after) {
-        changed.broken = whole(&changed.path, &text, &text, usable)?;
+        changed.broken = whole(&changed.found_at, &text, &text, usable)?;
         return Ok(changed);
     }
     match document.get_mut(key) {
@@ -94,7 +107,7 @@ pub(crate) fn set(
         None => appended(&mut document, key, after),
     }
     let written = document.to_string();
-    changed.broken = whole(&changed.path, &text, &written, usable)?;
+    changed.broken = whole(&changed.found_at, &text, &written, usable)?;
     write(&changed.path, &written, found)?;
     changed.written = true;
     Ok(changed)
@@ -106,13 +119,14 @@ pub(crate) fn set(
 pub(crate) fn unset(var: Var<'_>, name: &str, usable: Usable<'_>) -> Result<Changed, Error> {
     let Opened {
         path,
+        found_at,
         text,
         found,
         held: _held,
     } = open(var, false)?;
     let mut document = document(&path, &text)?;
     if !document.contains_key(name) {
-        known(name, "unset")?;
+        known(name, "unset", None)?;
     }
     // a table, as a `[mystuff]` the file holds, shows as the inline table it would be
     let before = document
@@ -121,6 +135,7 @@ pub(crate) fn unset(var: Var<'_>, name: &str, usable: Usable<'_>) -> Result<Chan
     let mut changed = Changed {
         key: name.to_owned(),
         path,
+        found_at,
         before,
         after: None,
         written: false,
@@ -129,44 +144,76 @@ pub(crate) fn unset(var: Var<'_>, name: &str, usable: Usable<'_>) -> Result<Chan
         missing: Vec::new(),
     };
     if !removed(&mut document, name) {
-        changed.broken = whole(&changed.path, &text, &text, usable)?;
+        changed.broken = whole(&changed.found_at, &text, &text, usable)?;
         return Ok(changed);
     }
     let written = document.to_string();
-    changed.broken = whole(&changed.path, &text, &written, usable)?;
+    changed.broken = whole(&changed.found_at, &text, &written, usable)?;
     write(&changed.path, &written, found)?;
     changed.written = true;
     Ok(changed)
 }
 
-/// what stops every run reading the settings file at `path` once it holds `after`, where it was
-/// there with `before` too, so a change cannot be blamed for it; a usage error where the change
-/// brings it, so nothing is written.
+/// what stops runs reading the settings file at `path` once it holds `after`, where it was there
+/// with `before` too, so a change cannot be blamed for it; a usage error where the change brings
+/// a stop of its own, though the file stopped runs for another reason before, so nothing is
+/// written.
 fn whole(
     path: &Path,
     before: &str,
     after: &str,
     usable: Usable<'_>,
-) -> Result<Option<Error>, Error> {
-    let Err(stops) = reads(path, after, usable) else {
+) -> Result<Option<Stops>, Error> {
+    let mut stops = reads(path, after, usable);
+    if stops.is_empty() {
         return Ok(None);
-    };
-    if before == after || reads(path, before, usable).is_err() {
-        return Ok(Some(stops));
     }
-    Err(stops.detail("nothing was saved, since every run would stop at this"))
+    // a stop the file had before is told, by what it says; one the change brings is refused
+    let brought = if before == after {
+        None
+    } else {
+        let had = reads(path, before, usable);
+        stops.iter().position(|stop| {
+            !had.iter()
+                .any(|old| old.error.message == stop.error.message)
+        })
+    };
+    match brought {
+        Some(at) => {
+            let stop = stops.swap_remove(at);
+            Err(stop.error.detail(format!(
+                "nothing was saved, since {} would stop at this",
+                stop.runs
+            )))
+        }
+        None => Ok(Some(stops.swap_remove(0))),
+    }
 }
 
 /// reads the settings as a run would from a settings file at `path` holding `text`, with no
-/// variable set, then checks them as `usable` does.
-fn reads(path: &Path, text: &str, usable: Usable<'_>) -> Result<(), Error> {
+/// variable set, then checks them as `usable` does: each check that fails. a file that does not
+/// read stops every run, and is checked no further.
+fn reads(path: &Path, text: &str, usable: Usable<'_>) -> Vec<Stops> {
+    let every = |error| {
+        vec![Stops {
+            error,
+            runs: "every run",
+        }]
+    };
+    let values = match parse(path, text) {
+        Ok(values) => values,
+        Err(error) => return every(error),
+    };
     let file = File {
         path: Some(path.to_owned()),
-        values: parse(path, text)?,
+        values,
         found: true,
         bypassed: None,
     };
-    usable(&Settings::read(&|_| None, file, Machine::default())?)
+    match Settings::read(&|_| None, file, Machine::default()) {
+        Ok(settings) => usable(&settings),
+        Err(error) => every(error),
+    }
 }
 
 /// the variable that gives `key` a value for this run in place of the settings file, when one is
@@ -180,9 +227,27 @@ pub(crate) fn overridden(var: Var<'_>, key: &str) -> Option<&'static str> {
 
 /// `name` as a key the settings file takes, or a usage error naming the nearest one, or the
 /// variable that sets it when only a variable does, which `doing`, `set` or `unset`, then names.
-fn known(name: &str, doing: &str) -> Result<&'static str, Error> {
+/// `data_dir`, the project's own, is told where data.toml takes it, with the `value` given.
+fn known(name: &str, doing: &str, value: Option<&str>) -> Result<&'static str, Error> {
     if let Some((key, _)) = KEYS.iter().find(|(key, _)| *key == name) {
         return Ok(key);
+    }
+    if name == "data_dir" {
+        let help = match value {
+            Some(value) => format!(
+                "put data_dir = {} under [project] in data.toml",
+                toml_edit::Value::from(value)
+            ),
+            None => {
+                "take data_dir out of [project] in data.toml, and the data folder is data again"
+                    .to_owned()
+            }
+        };
+        return Err(Error::new(
+            Kind::Usage,
+            "data_dir belongs to the project, so data.toml holds it, not the settings file",
+        )
+        .help(help));
     }
     let variable = format!("FETCHLOOM_{}", name.to_ascii_uppercase());
     if OTHERS.contains(&variable.as_str()) {
@@ -363,6 +428,8 @@ fn from(key: &str, text: String, places: Places<'_>) -> Result<String, Error> {
 struct Opened {
     /// where it is, past a link to it.
     path: PathBuf,
+    /// where runs find it, a link's own path.
+    found_at: PathBuf,
     /// its text, empty while it is not there.
     text: String,
     found: bool,
@@ -383,6 +450,7 @@ fn open(var: Var<'_>, making: bool) -> Result<Opened, Error> {
         )
         .help("set FETCHLOOM_SETTINGS to the file to keep the settings in")
     })?;
+    let found_at = path.clone();
     // a link, as from a folder of dotfiles, stays a link, and the file it names changes
     let path = match fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(&path).map_err(|err| {
@@ -394,9 +462,10 @@ fn open(var: Var<'_>, making: bool) -> Result<Opened, Error> {
         _ => path,
     };
     let unread = |err: &io::Error| {
-        Error::io(
+        Error::io_at(
             format_args!("could not read the settings file {}", path.display()),
             err,
+            &path,
         )
     };
     // what is no file to change is told as such, before a lock is made beside it
@@ -412,6 +481,7 @@ fn open(var: Var<'_>, making: bool) -> Result<Opened, Error> {
     };
     Ok(Opened {
         path,
+        found_at,
         text,
         found,
         held,
