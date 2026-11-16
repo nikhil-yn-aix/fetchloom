@@ -18,6 +18,7 @@ use self::manifest::Manifest;
 use self::state::{Folder, Look, State, Synced};
 use crate::cache::names;
 use crate::error::{Error, Kind};
+use crate::volume::Volume;
 
 const FOLDER: &str = ".fetchloom";
 
@@ -408,8 +409,8 @@ impl Project {
         folders: &[String],
         keep: &dyn Fn(&str) -> bool,
     ) -> (State, u64) {
-        self.read_opened(self.open_state(), |file, _| {
-            State::read_within(file, folders, keep)
+        self.read_opened(self.open_state(), |file, _, ours| {
+            State::read_within(file, folders, keep, ours)
         })
     }
 
@@ -433,24 +434,33 @@ impl Project {
 
     /// the state as `read` makes it from the opened file and its length, and when it was written.
     /// a missing or unreadable state is empty, and so is one written for another folder, as a
-    /// clone or a copy of the project brings it: every file is then checked by its hash.
+    /// clone or a copy of the project brings it: every file is then checked by its hash. `read`
+    /// gets whether a folder a state names is this one, so it reads no record of another's.
     pub(crate) fn read_opened(
         &self,
         opened: io::Result<(fs::File, Look)>,
-        read: impl FnOnce(&mut fs::File, u64) -> io::Result<(State, u64)>,
+        read: impl FnOnce(
+            &mut fs::File,
+            u64,
+            &dyn Fn(Option<&Folder>) -> bool,
+        ) -> io::Result<(State, u64)>,
     ) -> (State, u64) {
         static TOLD: std::sync::Once = std::sync::Once::new();
         let span = tracing::debug_span!("read_state", bytes = tracing::field::Empty).entered();
+        let here = Folder::of(&self.root);
+        let is_ours = |recorded: Option<&Folder>| {
+            recorded
+                .zip(here.as_ref())
+                .is_some_and(|(recorded, here)| recorded.matches(here))
+        };
         let (state, written) = opened
             .and_then(|(mut file, found)| {
-                let (state, bytes) = read(&mut file, found.size)?;
+                let (state, bytes) = read(&mut file, found.size, &is_ours)?;
                 span.record("bytes", bytes);
                 Ok((state, found.modified))
             })
             .unwrap_or_default();
-        let here = Folder::of(&self.root);
-        let ours = (state.folder.as_ref().zip(here.as_ref()))
-            .is_some_and(|(recorded, here)| recorded.matches(here));
+        let ours = is_ours(state.folder.as_ref());
         if !state.was_read() || ours {
             return (state, written);
         }
@@ -550,8 +560,9 @@ impl Project {
     }
 
     /// removes the parts of file lists `lock` no longer names, and any a run left half written,
-    /// and their folder once it is empty. other files there stay. a part that cannot be removed
-    /// is left for the next write, and a data.lock.d that is a link or a file is left alone.
+    /// and their folder once it is empty. other files there stay. a read-only part goes too, on
+    /// every disk. a part that cannot be removed is left for the next write, and a data.lock.d
+    /// that is a link or a file is left alone.
     pub(crate) fn sweep_lists(&self, lock: &Lock) {
         let Ok(folder) = lock::lists::folder(&self.root) else {
             return;
@@ -559,6 +570,7 @@ impl Project {
         let Ok(entries) = fs::read_dir(&folder) else {
             return;
         };
+        let volume = Volume::new(self.own_folder());
         // the parts there of a list that waits for another stay with it
         let named: std::collections::HashSet<String> = lock
             .lists()
@@ -574,7 +586,7 @@ impl Project {
             let unnamed = lock::lists::is_part(&file)
                 && !named.contains(&format!("{}/{file}", lock::lists::FOLDER));
             if (unnamed || lock::lists::is_unfinished(&file))
-                && let Err(err) = fs::remove_file(entry.path())
+                && let Err(err) = volume.remove(&entry.path())
             {
                 tracing::debug!(%err, file, "could not remove a file list data.lock no longer names");
             }
@@ -768,15 +780,18 @@ impl Project {
     }
 
     /// removes what a write killed between staging a file in `.fetchloom` and naming it left
-    /// there. only a command that holds the project stages one, so none is being written now.
+    /// there, read-only as one stopped while naming a read-only file. only a command that holds
+    /// the project stages one, so none is being written now.
     fn sweep_staged(&self) {
-        let Ok(entries) = fs::read_dir(self.own_folder()) else {
+        let own = self.own_folder();
+        let Ok(entries) = fs::read_dir(&own) else {
             return;
         };
+        let volume = Volume::new(own);
         for entry in entries.flatten() {
             let staged = entry.file_name().to_str().is_some_and(is_staged)
                 && entry.file_type().is_ok_and(|found| found.is_file());
-            if staged && let Err(err) = fs::remove_file(entry.path()) {
+            if staged && let Err(err) = volume.remove(&entry.path()) {
                 tracing::debug!(%err, path = %entry.path().display(), "could not remove what a stopped write left");
             }
         }
@@ -1247,8 +1262,9 @@ fn replace(temporary: &Path, path: &Path, _: Option<&fs::Permissions>) -> io::Re
     fs::rename(temporary, path)
 }
 
-/// renames `temporary` onto `path`, which windows refuses while `path` is read-only: one that is
-/// gets the attribute back on the new file.
+/// renames `temporary` onto `path`, which windows refuses while `path` is read-only, so one that
+/// is turns writable just before. the new file is read-only already, so no stop after the rename
+/// leaves it writable; only the old bytes can be left so, by a stop right before it.
 #[cfg(not(unix))]
 #[expect(
     clippy::permissions_set_readonly_false,
@@ -1260,15 +1276,21 @@ fn replace(temporary: &Path, path: &Path, kept: Option<&fs::Permissions>) -> io:
     };
     let mut writable = kept.clone();
     writable.set_readonly(false);
-    fs::set_permissions(path, writable)?;
-    if let Err(err) = fs::rename(temporary, path) {
-        let _ = fs::set_permissions(path, kept.clone());
-        return Err(err);
+    fs::set_permissions(temporary, kept.clone())?;
+    let renamed = fs::set_permissions(path, writable.clone()).and_then(|()| {
+        fs::rename(temporary, path).inspect_err(|_| {
+            let _ = fs::set_permissions(path, kept.clone());
+        })
+    });
+    if renamed.is_err() {
+        // windows removes no read-only file, and the caller removes this one
+        let _ = fs::set_permissions(temporary, writable);
     }
-    if let Err(err) = fs::set_permissions(path, kept.clone()) {
-        tracing::debug!(%err, path = %path.display(), "could not make a rewritten file read-only again");
+    #[cfg(test)]
+    if renamed.is_ok() {
+        tests::renamed(path);
     }
-    Ok(())
+    renamed
 }
 
 /// flushes the entries of the folder `path`, as [`crate::volume::sync_directory`] does, where
@@ -1910,6 +1932,26 @@ mod tests {
         }
         for name in kept {
             assert!(own.join(name).exists(), "{name}");
+        }
+    }
+
+    /// a write stopped as it named a read-only file leaves its staged copy read-only, and a person
+    /// may make a part so: fat and exfat remove neither until the flag is cleared.
+    #[cfg(windows)]
+    #[test]
+    fn a_sweep_removes_read_only_files_on_every_disk() {
+        let staged = ".fetchloom/.data.toml.0123abcd.tmp";
+        let part = "data.lock.d/old.0123456789ab.tsv.zst";
+        let (_dir, project) = project(&[(staged, "x"), (part, "x")]);
+        for file in [staged, part] {
+            crate::volume::set_read_only(&project.root.join(file), true).unwrap();
+        }
+        let Hold::Held(_held) = project.hold("sync").unwrap() else {
+            panic!("free")
+        };
+        project.sweep_lists(&Lock::default());
+        for file in [staged, part] {
+            assert!(!project.root.join(file).exists(), "{file} was left");
         }
     }
 
@@ -2563,6 +2605,41 @@ mod tests {
             Kind::ProjectInvalid
         );
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    #[cfg(not(unix))]
+    thread_local! {
+        /// a look at a rewritten file right as its new bytes take its name.
+        static RENAMED: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn renamed(path: &Path) {
+        if let Some(look) = RENAMED.take() {
+            look(path);
+        }
+    }
+
+    /// a read-only file is read-only the moment its new bytes take its name, so no stop right
+    /// after the rename leaves it writable.
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_file_is_read_only_as_its_new_bytes_take_its_name() {
+        let (_dir, project) = project(&[("data.toml", "# before\n")]);
+        let path = project.root.join(manifest::FILE);
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+        RENAMED.set(Some(|path: &Path| {
+            assert!(
+                fs::metadata(path).unwrap().permissions().readonly(),
+                "{} was writable once renamed",
+                path.display()
+            );
+        }));
+        project.write(manifest::FILE, b"# after\n").unwrap();
+        assert!(RENAMED.take().is_none(), "the rename was not looked at");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# after\n");
     }
 
     #[cfg(unix)]
