@@ -74,10 +74,10 @@ const SYSTEM_NAMES: [&str; 7] = [
 ];
 
 /// refuses `root` as the cache unless it holds fetchloom's tag, or nothing but what a system keeps
-/// there and what a first run stopped before its tag was whole leaves: the start of the tag and
-/// macos's mark against indexing. gc clears old files from tmp/, and the tag tells backup tools to
-/// skip the whole folder, which a folder of a person's own files must not get, as a home named by
-/// mistake, or a scratch folder whose folders have a cache's names.
+/// there, fetchloom's own state and what a first run stopped before its tag was whole leaves: the
+/// start of the tag and macos's mark against indexing. gc clears old files from tmp/, and the tag
+/// tells backup tools to skip the whole folder, which a folder of a person's own files must not
+/// get, as a home named by mistake, or a scratch folder whose folders have a cache's names.
 fn adoptable(root: &Path) -> io::Result<()> {
     if is_cache(root) {
         return Ok(());
@@ -164,6 +164,7 @@ fn lost_its_tag(root: &Path) -> bool {
         system(name)
             || (FOLDERS.contains(&name.as_str()) && found.is_dir())
             || (["gc.lock", "reminded", NEVER_INDEX].contains(&name.as_str()) && found.is_file())
+            || own_state(root, std::ffi::OsStr::new(name))
     }) && fs::symlink_metadata(root.join("objects")).is_ok_and(|found| found.is_dir())
         && within("objects", &|name, found| found.is_dir() && hex(name, 2))
         && within("projects", &|name, found| {
@@ -229,12 +230,31 @@ pub(crate) fn refused(root: &Path) -> Option<String> {
     })
 }
 
-/// whether `name` in `root` is what a system keeps in a folder, or what a first run stopped
-/// before its tag was whole leaves: the start of the tag and macos's mark against indexing.
+/// whether `name` in `root` is what a system keeps in a folder, fetchloom's own state, or what a
+/// first run stopped before its tag was whole leaves: the start of the tag and macos's mark against
+/// indexing.
 fn left_before_tag(root: &Path, name: &std::ffi::OsStr) -> bool {
     SYSTEM_NAMES.iter().any(|system| name == *system)
         || name == NEVER_INDEX
         || (name == "CACHEDIR.TAG" && tag_begun(root))
+        || own_state(root, name)
+}
+
+/// whether `name` in `root` is the folder fetchloom keeps what it remembers on this machine in,
+/// which windows keeps in the default cache folder, `%LOCALAPPDATA%\fetchloom\state`, so a run with
+/// the cache elsewhere makes it before any cache there: a real folder holding only its files.
+fn own_state(root: &Path, name: &std::ffi::OsStr) -> bool {
+    let folder = root.join(name);
+    name == crate::machine::STATE
+        && fs::symlink_metadata(&folder).is_ok_and(|found| found.is_dir())
+        && fs::read_dir(&folder).is_ok_and(|mut entries| {
+            entries.all(|entry| {
+                entry.is_ok_and(|entry| {
+                    crate::machine::kept_in_state(&entry.file_name())
+                        && entry.file_type().is_ok_and(|kind| kind.is_file())
+                })
+            })
+        })
 }
 
 /// whether `root` holds no cache yet: it is missing, or holds no tag and nothing but what
@@ -485,6 +505,131 @@ fn meanwhile() {
     }
 }
 
+/// has `swap` happen once a test's next record or object is looked at, as [`meanwhile`] runs it,
+/// for a test outside the cache's own.
+#[cfg(all(test, unix))]
+pub(crate) fn swap_meanwhile(swap: impl FnOnce() + 'static) {
+    MEANWHILE.set(Some(Box::new(swap)));
+}
+
+/// whether the swap a test asked [`swap_meanwhile`] for happened.
+#[cfg(all(test, unix))]
+pub(crate) fn swapped() -> bool {
+    MEANWHILE.with_borrow(Option::is_none)
+}
+
+/// the room the cache's disk had free as the archives this run unpacks at once began, which they
+/// share, so archives unpacking together never each count on all of it.
+#[derive(Debug, Default)]
+pub(crate) struct Room {
+    state: std::sync::Mutex<Rooms>,
+    /// what a test says the disk has free.
+    #[cfg(test)]
+    said: Option<u64>,
+}
+
+/// the unpacks running at once, the room the disk had free as the first began, and the whole
+/// blocks they took of it.
+#[derive(Debug, Default)]
+struct Rooms {
+    running: usize,
+    free: Option<u64>,
+    taken: u64,
+}
+
+impl Room {
+    /// a part of the room for one unpack, measured by `free` when no other unpack is running.
+    pub(crate) fn share(&self, free: impl FnOnce() -> Option<u64>) -> Share<'_> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(test)]
+        let said = self.said;
+        #[cfg(not(test))]
+        let said = None;
+        if state.running == 0 {
+            state.free = said.or_else(free);
+            state.taken = 0;
+        }
+        state.running += 1;
+        Share {
+            room: self,
+            free: state.free,
+            own: std::cell::Cell::new(0),
+            kept: std::cell::Cell::new(false),
+        }
+    }
+}
+
+/// one unpack's part of a [`Room`]: what it took is given back unless [`Share::keep`] says its
+/// files were kept.
+#[derive(Debug)]
+pub(crate) struct Share<'r> {
+    room: &'r Room,
+    free: Option<u64>,
+    own: std::cell::Cell<u64>,
+    kept: std::cell::Cell<bool>,
+}
+
+impl Share<'_> {
+    /// what the disk had free as the first of the unpacks running at once began, none unknown.
+    pub(crate) fn free(&self) -> Option<u64> {
+        self.free
+    }
+
+    /// takes `more` bytes of the room; false, with them taken still, once the unpacks running at
+    /// once took more than the disk had free, and whether others took any of it.
+    pub(crate) fn take(&self, more: u64) -> (bool, bool) {
+        let mut state = self
+            .room
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.taken = state.taken.saturating_add(more);
+        self.own.set(self.own.get().saturating_add(more));
+        let fits = self.free.is_none_or(|free| state.taken <= free);
+        (fits, state.taken > self.own.get())
+    }
+
+    /// keeps what this unpack took counted, as the files it wrote stay in the cache.
+    pub(crate) fn keep(&self) {
+        self.kept.set(true);
+    }
+}
+
+impl Drop for Share<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .room
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.running = state.running.saturating_sub(1);
+        if !self.kept.get() {
+            state.taken = state.taken.saturating_sub(self.own.get());
+        }
+    }
+}
+
+impl Cache {
+    /// a part of the room the cache's disk has for one unpack, which archives this run unpacks at
+    /// once share.
+    pub(crate) fn share_room(&self) -> Share<'_> {
+        self.room.share(|| crate::space::free(&self.root))
+    }
+
+    /// this cache, as if its disk had `free` bytes free for unpacking.
+    #[cfg(test)]
+    pub(crate) fn with_free_room(self, free: u64) -> Cache {
+        let room = Arc::new(Room {
+            said: Some(free),
+            ..Room::default()
+        });
+        Cache { room, ..self }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Cache {
     root: PathBuf,
@@ -497,6 +642,8 @@ pub(crate) struct Cache {
     held: Option<Arc<File>>,
     /// the url records as this run read them, shared by every clone.
     urls: Arc<urls::Shards>,
+    /// the room the cache's disk had free for the archives this run unpacks at once.
+    room: Arc<Room>,
     /// on windows, what removes the cache's files, shared by every clone.
     #[cfg(not(unix))]
     remover: Arc<Remover>,
@@ -667,6 +814,7 @@ impl Cache {
             deferred: Arc::default(),
             held: None,
             urls: Arc::default(),
+            room: Arc::default(),
             #[cfg(not(unix))]
             remover: Arc::default(),
             #[cfg(test)]
@@ -703,6 +851,7 @@ impl Cache {
             deferred: Arc::default(),
             held: None,
             urls: Arc::default(),
+            room: Arc::default(),
             #[cfg(not(unix))]
             remover: Arc::default(),
             #[cfg(test)]
@@ -786,6 +935,35 @@ impl Cache {
             return None;
         }
         Some(path)
+    }
+
+    /// the object holding `digest`'s bytes, opened to read through its fan folder held from the
+    /// cache's root, never through a link, and judged as [`Cache::find`] judges an object, by the
+    /// file opened: one that also has another name, as a hardlink someone sharing the cache put
+    /// there has, must hash to its name too. `NotFound` when the cache does not hold the bytes,
+    /// `InvalidData` when the file there no longer hashes to its name, which is then marked.
+    pub(crate) fn open_object(&self, digest: &Sha256, size: Option<u64>) -> io::Result<File> {
+        let hex = digest.hex();
+        let gone = || io::Error::from(io::ErrorKind::NotFound);
+        let folder = folder::Folder::existing(&self.root, &Path::new("objects").join(&hex[..2]))?;
+        let file = folder.read_file(&hex[2..])?;
+        let metadata = file.metadata()?;
+        if size.is_some_and(|size| metadata.len() != size) {
+            return Err(gone());
+        }
+        let marked = self.changed_at(digest).map_err(|_| gone())?;
+        if (changed::doubted(&folder.join(&hex[2..]), &metadata, marked) || name_count(&file)? > 1)
+            && Sha256::of_reader(&file, Block::sized(metadata.len().saturating_add(1)))? != *digest
+        {
+            // so the next look at it doubts it and it downloads again, not trusted by its name
+            let _ = self.mark_changed(digest);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "its bytes no longer hash to its name",
+            ));
+        }
+        meanwhile();
+        Ok(file)
     }
 
     /// a new object in `staging` with the bytes `source`, a person's file opened without following
@@ -1867,12 +2045,15 @@ pub(crate) mod tests {
     /// tag.
     #[test]
     fn a_folder_of_other_files_never_becomes_the_cache() {
-        let folders: [&[&str]; 5] = [
+        let folders: [&[&str]; 8] = [
             &["tmp/important.txt", "thesis.tex"],
             &["tmp/important.txt"],
             &["tmp/notes.txt", "objects/pack1"],
             &["projects/myapp/main.py"],
             &["objects/ab/cdef", "partial/0/", "gc.lock"],
+            &["state/speeds.json", "state/notes.txt"],
+            &["state/old/speeds.json"],
+            &["state"],
         ];
         for files in folders {
             let dir = tempfile::tempdir().unwrap();
@@ -1939,6 +2120,37 @@ pub(crate) mod tests {
         }
     }
 
+    /// windows keeps fetchloom's state folder in the default cache folder, so a run with the cache
+    /// elsewhere can write it there before any cache: that folder is still no cache yet, and
+    /// becomes the cache with the state kept.
+    #[test]
+    fn fetchloom_state_alone_leaves_a_folder_free_for_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("fetchloom");
+        let state = root.join("state");
+        let speeds = crate::net::speeds::Speeds::at(Some(state.clone()));
+        speeds
+            .run
+            .answered("zenodo.org", std::time::Duration::from_millis(5));
+        speeds.save();
+        // what a run stopped while it wrote the file leaves
+        fs::write(state.join(".speeds.json.x7Yz2q.tmp"), b"{").unwrap();
+        let before = entries(&root);
+        Cache::unopened(root.clone()).unwrap();
+        assert!(absent(&root));
+        assert_eq!(entries(&root), before);
+        Cache::open(root.clone()).unwrap();
+        assert!(tagged(&root));
+        assert!(state.join("speeds.json").is_file());
+        #[cfg(unix)]
+        {
+            let linked = dir.path().join("linked");
+            fs::create_dir(&linked).unwrap();
+            std::os::unix::fs::symlink(&state, linked.join("state")).unwrap();
+            assert!(Cache::open(linked).is_err(), "a link is no state folder");
+        }
+    }
+
     /// a new cache gets its tag before any of its folders, so a first run stopped while writing
     /// the tag leaves only the tag's start, which the next run still takes for its cache.
     #[test]
@@ -1964,6 +2176,9 @@ pub(crate) mod tests {
         let (_dir, cache) = cache();
         store(&cache, b"abc");
         fs::remove_file(cache.root.join("CACHEDIR.TAG")).unwrap();
+        // windows keeps fetchloom's state folder in the default cache folder
+        fs::create_dir(cache.root.join("state")).unwrap();
+        fs::write(cache.root.join("state").join("speeds.json"), b"{}").unwrap();
         let stopped = tempfile::tempdir().unwrap();
         for folder in FOLDERS {
             fs::create_dir(stopped.path().join(folder)).unwrap();
