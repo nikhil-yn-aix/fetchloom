@@ -212,8 +212,10 @@ fn an_object_link_names_the_bucket_holding_it() {
     }
 }
 
+/// a single object's link, and a link to a storage service no bucket is read at, stays a plain
+/// link, or a folder a web server lists when it ends in `/`.
 #[test]
-fn single_objects_and_other_storage_links_stay_plain_links() {
+fn single_objects_and_other_storage_links_are_no_buckets() {
     for text in [
         "https://openneuro.org.s3.amazonaws.com/ds000001/participants.tsv",
         "https://s3.amazonaws.com/openneuro.org/ds000001/participants.tsv",
@@ -228,7 +230,10 @@ fn single_objects_and_other_storage_links_stay_plain_links() {
         "https://example.org/folder/",
     ] {
         let parsed = Reference::parse(text).unwrap();
-        assert!(matches!(parsed.reference, Reference::Url(_)), "{text}");
+        assert!(
+            matches!(parsed.reference, Reference::Url(_) | Reference::Folder(_)),
+            "{text}"
+        );
     }
 }
 
@@ -284,6 +289,7 @@ fn s3_pages_follow_continuation_tokens_through_the_path_for_dotted_buckets() {
             .unwrap(),
             named_by_server: false,
             etag: Some("\"1beeac62f1ded905f45c6d6d20a4688b\"".to_owned()),
+            blob: None,
         }
     );
     let participants = listing
@@ -1142,6 +1148,7 @@ fn gcs_pages_list_generations_and_md5_hashes() {
             url: Url::parse("https://storage.googleapis.com/cloud-samples-data/bigquery/us-states/2021-07-02T16%3A04%3A48_70344/2021-07-02T16%3A04%3A48_70344.overall_export_metadata?generation=1625246960472434").unwrap(),
             named_by_server: false,
             etag: None,
+            blob: None,
         }
     );
     let csv = listing

@@ -360,8 +360,13 @@ async fn links(context: &Context, args: &Get) -> Result<Vec<Asked>, Error> {
     let Some(path) = &args.input_file else {
         return Ok(asked);
     };
-    let (name, text) = links::read(path, &context.output, &context.stop).await?;
-    let listed = links::listed(&name, &text, context.settings.most_files.value)?;
+    let listed = links::read(
+        path,
+        context.settings.most_files.value,
+        &context.output,
+        &context.stop,
+    )
+    .await?;
     asked.extend(listed.into_iter().map(|listed| Asked {
         expected: listed.checksum.map(|checksum| Expected {
             checksum,
@@ -406,8 +411,9 @@ async fn one_link(
     if is_search(&link) {
         link = super::search::pick(context, net.as_ref(), &link, "get").await?;
     }
-    let parsed =
+    let mut parsed =
         Reference::parse(&link).map_err(|error| super::typed::scheme_meant(error, &link, "get"))?;
+    parsed.reference = parsed.reference.taking_page(args.web_page);
     engine::tell_raw(&context.output, &link, &parsed.reference);
     let cache = open_cache()?;
     let key = remembered::key(args, &parsed);
@@ -623,13 +629,14 @@ async fn resolve_all(
     let mut tasks = JoinSet::new();
     let mut asked = Vec::new();
     for (index, link) in links.iter().enumerate() {
-        let parsed = match Reference::parse(link) {
+        let mut parsed = match Reference::parse(link) {
             Ok(parsed) => parsed,
             Err(error) => {
                 results[index] = Some(Err(error));
                 continue;
             }
         };
+        parsed.reference = parsed.reference.taking_page(args.web_page);
         engine::tell_raw(&context.output, link, &parsed.reference);
         // offline, what the link kept last time stands in for a listing only its source can give
         if let Some(listing) = remembered::key(args, &parsed)
@@ -1572,8 +1579,9 @@ fn unwrapped(files: &[Remote], names: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// where the files go: the folder asked for, else one named after the file or the dataset,
-/// inside the folder asked for when there are several links.
+/// where the files go: the folder asked for, else one named after the file when the link names one
+/// file or the dataset holds only it, else after the dataset, inside the folder asked for when
+/// there are several links.
 fn folder_for(
     chosen: Option<&Path>,
     parent: Option<&Path>,
@@ -1584,8 +1592,10 @@ fn folder_for(
     if let Some(chosen) = chosen {
         return chosen.to_path_buf();
     }
+    // the one file a select kept of several is still the dataset's
+    let one_file = parsed.file.is_some() || (listing.files.len() == 1 && listing.within.is_empty());
     let name = match paths {
-        [only] if listing.names_its_file() => {
+        [only] if one_file && listing.names_its_file() => {
             name::folder_for(only.rsplit('/').next().unwrap_or(only))
         }
         _ => listing
@@ -1759,6 +1769,7 @@ mod tests {
             url: url::Url::parse("https://example.org/iris.csv").unwrap(),
             named_by_server: false,
             etag: None,
+            blob: None,
         };
         assert_eq!(
             fetched_step(
@@ -1799,6 +1810,7 @@ mod tests {
             url: url::Url::parse("https://example.org/0.bin").unwrap(),
             named_by_server: false,
             etag: None,
+            blob: None,
         };
         assert_eq!(
             fetched_step(
@@ -1825,6 +1837,7 @@ mod tests {
                 url: url::Url::parse(&format!("https://example.org/{path}")).unwrap(),
                 named_by_server: false,
                 etag: None,
+                blob: None,
             };
             fetch::listed_job(&remote, path, extract)
         };
@@ -1905,6 +1918,7 @@ mod tests {
             url: url::Url::parse("https://example.org/large.zip").unwrap(),
             named_by_server: false,
             etag: None,
+            blob: None,
         };
         let mut context = approval_context();
         let mut jobs = vec![fetch::listed_job(&remote, &remote.path, true)];
@@ -1932,6 +1946,7 @@ mod tests {
             url: url::Url::parse("https://example.org/cached.zip").unwrap(),
             named_by_server: false,
             etag: None,
+            blob: None,
         };
         let mut jobs = vec![fetch::listed_job(&remote, &remote.path, true)];
         remote.path = "missing.bin".to_owned();
@@ -1963,6 +1978,7 @@ mod tests {
             url: url::Url::parse("https://example.org/large.bin").unwrap(),
             named_by_server: false,
             etag: None,
+            blob: None,
         };
         let mut jobs = vec![fetch::listed_job(&remote, &remote.path, false)];
         let context = approval_context();
@@ -1995,6 +2011,7 @@ mod tests {
                     url: url::Url::parse(&format!("https://example.org/{path}")).unwrap(),
                     named_by_server: false,
                     etag: None,
+                    blob: None,
                 })
                 .collect(),
             unavailable: Vec::new(),

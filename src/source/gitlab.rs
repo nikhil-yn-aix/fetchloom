@@ -13,6 +13,7 @@ use url::Url;
 use super::git::{Entry, Held, Listed};
 use super::{Access, Listing, Reference, Remote, Unavailable, invalid, malformed};
 use crate::account::Account;
+use crate::digest::BlobId;
 use crate::error::{Error, Kind};
 use crate::net::Api;
 
@@ -222,6 +223,7 @@ impl Release {
                     url,
                     named_by_server: false,
                     etag: None,
+                    blob: None,
                 }),
                 Err(reason) => unavailable.push(Unavailable {
                     path,
@@ -270,12 +272,24 @@ impl Release {
     }
 
     fn no_release(&self) -> Error {
-        let message = match &self.tag {
-            Some(tag) => format!("{} has no release at the tag {tag}", self.page()),
-            None => format!("{} has no release", self.page()),
+        let (message, instead) = match &self.tag {
+            Some(tag) => (
+                format!("{} has no release at the tag {tag}", self.page()),
+                format!(
+                    "to pin the project's own files at that tag instead, run `{}`",
+                    self.project.adding(Some(tag))
+                ),
+            ),
+            None => (
+                format!("{} has no release", self.page()),
+                format!(
+                    "to pin the project's own files at its default branch instead, run `{}`",
+                    self.project.adding(None)
+                ),
+            ),
         };
         Error::new(Kind::ReferenceUnresolved, message).help(format!(
-            "check the releases at {}/-/releases; a tag without a release has no files to list",
+            "check the releases at {}/-/releases; a tag without a release has no files to list. {instead}",
             self.page()
         ))
     }
@@ -423,6 +437,28 @@ impl Project {
     /// the project's page on its server.
     pub(super) fn page(&self) -> String {
         format!("https://{}/{}", self.host(), self.path)
+    }
+
+    /// the command that adds the project's own files at `tag`, or at its default branch: on
+    /// gitlab.com its page, which names that branch, and elsewhere its tree at `HEAD`, since
+    /// nothing in a bare link to another server says it runs gitlab.
+    fn adding(&self, tag: Option<&str>) -> String {
+        let mut link =
+            Url::parse(&self.page()).unwrap_or_else(|_| unreachable!("a project's page is a link"));
+        let reference = match tag {
+            Some(tag) => Some(tag),
+            None if self.is_elsewhere() => Some(super::git::DEFAULT_BRANCH),
+            None => None,
+        };
+        if let Some(reference) = reference
+            && let Ok(mut segments) = link.path_segments_mut()
+        {
+            segments.extend(["-", "tree"]).extend(reference.split('/'));
+        }
+        crate::suggested::command(&format!(
+            "add {}",
+            crate::suggested::shell_word(link.as_str())
+        ))
     }
 
     /// the commit `reference`, a branch, a tag or a commit, names in the project, or none when it
@@ -584,6 +620,28 @@ fn token_command(host: &str) -> String {
     format!("{} --token", Account::Login(host.to_owned()).command())
 }
 
+/// `error`, a rate limit that stopped a request to `url` that went with no key, naming the key
+/// that lifts it when `url` is gitlab.com's or another gitlab server's: gitlab counts requests
+/// without a key by the address they come from, which everyone behind it shares, and a key's by
+/// its account.
+pub(super) fn keyless_limit(url: &Url, error: Error) -> Error {
+    if url.host_str() == Some(GITLAB_COM) {
+        return error
+            .help("gitlab.com limits the requests that come without a key by the address they come from: set GITLAB_TOKEN to a gitlab.com token, or sign in with `fetchloom auth login gitlab`, for a limit of your own; or run the same command again later")
+            .needs(Account::GitLab, None);
+    }
+    let gitlab = url.path().contains("/-/raw/") || url.path().starts_with("/api/v4/projects/");
+    match server_of(url).filter(|_| gitlab) {
+        Some(server) => error
+            .help(format!(
+                "{server} limits the requests that come without a key by the address they come from: save a key for it with `{}`, for a limit of your own; or run the same command again later",
+                token_command(&server)
+            ))
+            .needs_site(server),
+        None => error,
+    }
+}
+
 /// where a link's file is downloaded from: the link's own address, since its gitlab.com address
 /// answers a program with a warning page for a link to another host. an address that is not
 /// https, or that holds a secret, is not kept.
@@ -632,7 +690,7 @@ impl TreeEntry {
             ("tree", _) => Held::Folder(self.id.clone()),
             ("commit", _) => Held::Submodule,
             ("blob", "120000") => Held::Link,
-            ("blob", _) => Held::File(None),
+            ("blob", _) => Held::File(None, BlobId::from_hex(&self.id)),
             _ => return None,
         })
     }

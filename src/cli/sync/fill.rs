@@ -1,18 +1,24 @@
 //! datasets `add --no-sync` pinned by what their sources state, as relocking meets them. a sync
 //! downloads each one it covers, checks every stated digest and size, and pins it whole as if its
-//! source listed it again; every other run carries it as it is. one data.toml changed or no longer
-//! has, or an upgrade asks for, goes the way of any changed pin.
+//! source listed it again; every other run carries it as it is, as an offline sync carries one
+//! whose files this machine lacks. one data.toml changed or no longer has, or an upgrade asks for,
+//! goes the way of any changed pin.
 
 use std::collections::HashSet;
+use std::sync::PoisonError;
 
 use url::Url;
 
 use super::draft::{self, Unit};
-use super::{Given, Loop, Upgrade};
-use crate::cli::fetch::{Again, Job};
+use super::{Given, Loop, Upgrade, in_cache};
+use crate::cli::fetch::data_folder::DataFolder;
+use crate::cli::fetch::{self, Again, Job};
+use crate::cli::probe::{self, Ask, Found, Pinned};
+use crate::digest::Sha256;
 use crate::error::{Error, Kind};
+use crate::mirror::Wanted;
 use crate::net::{Expect, Fetch};
-use crate::project::lock::{Lock, Locked, Stated, Waiting};
+use crate::project::lock::{Lock, Locked, Stated, StatedFile, Waiting};
 use crate::project::manifest::Manifest;
 use crate::source::{self, Listing, Reference, Remote};
 
@@ -50,8 +56,9 @@ impl Carried {
 impl Loop<'_> {
     /// readies `old` for relocking. a dataset its source's digests pin that this run fills becomes
     /// a listing in `given`, its files first downloaded and checked when `download`, else as its
-    /// source states them, for a dry run. one data.toml changed or no longer has, or an upgrade
-    /// asks for, is relocked as any changed pin is. the rest are carried as they are.
+    /// source states them, for a dry run; offline, only one whose files this machine has. one
+    /// data.toml changed or no longer has, or an upgrade asks for, is relocked as any changed pin
+    /// is. the rest are carried as they are.
     pub(super) async fn stated(
         &self,
         manifest: &Manifest,
@@ -83,7 +90,7 @@ impl Loop<'_> {
                 Given::Locked(locked) => locked.name.clone(),
             })
             .collect();
-        let mut filling = Vec::new();
+        let (mut relocked, mut filling) = (Vec::new(), Vec::new());
         for stated in std::mem::take(&mut old.stated) {
             let name = stated.name().to_owned();
             if !self.scope.includes(&name) {
@@ -97,25 +104,34 @@ impl Loop<'_> {
             let changed = current.is_none() || upgrade.includes(&name) || named.contains(&name);
             if !changed && !self.fills {
                 carried.stated.push(stated);
-                continue;
-            }
-            // a pin with no files and a spec no entry has, so relocking replaces or drops it
-            // whole and tells its change as of any pin
-            old.datasets.push(Locked {
-                spec: String::new(),
-                ..stated.pin.clone()
-            });
-            if !changed {
+            } else if changed {
+                relocked.push(stated);
+            } else {
                 filling.push(stated);
             }
         }
+        let mut listings = filling
+            .iter()
+            .map(listing)
+            .collect::<Result<Vec<_>, Error>>()?;
+        if self.net.offline().enabled() && !filling.is_empty() {
+            (filling, listings) = self
+                .held_offline(manifest, filling, listings, &mut carried, download)
+                .await?;
+        } else if !download && self.context.mirrors.mirrors.only && !filling.is_empty() {
+            self.refuse_unmirrored_dry(manifest, &filling, &listings)
+                .await?;
+        }
+        // a pin with no files and a spec no entry has, so relocking replaces or drops it whole and
+        // tells its change as of any pin
+        old.datasets
+            .extend(relocked.iter().chain(&filling).map(|stated| Locked {
+                spec: String::new(),
+                ..stated.pin.clone()
+            }));
         old.datasets.sort_by(|a, b| a.name.cmp(&b.name));
         old.stated.clone_from(&carried.stated);
         if !filling.is_empty() {
-            let mut listings = filling
-                .iter()
-                .map(listing)
-                .collect::<Result<Vec<_>, Error>>()?;
             if download {
                 self.fill(manifest, &filling, &mut listings).await?;
             }
@@ -138,11 +154,7 @@ impl Loop<'_> {
     ) -> Result<(), Error> {
         let mut jobs = Vec::new();
         for (stated, listing) in filling.iter().zip(listings.iter()) {
-            let extract = manifest
-                .datasets
-                .get(stated.name())
-                .is_some_and(|entry| entry.source.extract);
-            jobs.extend(self::jobs(stated, listing, extract));
+            jobs.extend(self::jobs(stated, listing, extracts(manifest, stated)));
         }
         let fetched = self.download(jobs).await?;
         let files = listings.iter_mut().flat_map(|listing| &mut listing.files);
@@ -151,6 +163,148 @@ impl Loop<'_> {
         }
         Ok(())
     }
+
+    /// the pins of `filling`, with their `listings`, whose every file an offline run has: in the
+    /// cache, a reuse folder or a mirror it may read, which a run that may `download` takes them
+    /// from and a dry run only looks at. each other pin goes to `carried` as it is, and the files
+    /// it lacks wait for the refusal that names every file the run lacks, with placing's own.
+    async fn held_offline(
+        &self,
+        manifest: &Manifest,
+        filling: Vec<Stated>,
+        listings: Vec<Listing>,
+        carried: &mut Carried,
+        download: bool,
+    ) -> Result<(Vec<Stated>, Vec<Listing>), Error> {
+        let mut jobs = Vec::new();
+        let mut ends = Vec::with_capacity(filling.len());
+        for (stated, listing) in filling.iter().zip(&listings) {
+            jobs.extend(self::jobs(stated, listing, extracts(manifest, stated)));
+            ends.push(jobs.len());
+        }
+        let elsewhere = if download {
+            fetch::mirrors::fill(
+                self.context,
+                &self.net,
+                &self.cache,
+                &DataFolder::default(),
+                || fetch::mirrors::pinned(&jobs, &self.cache),
+            )
+            .await
+            .map_err(|error| self.as_left(error))?;
+            HashSet::new()
+        } else {
+            self.stated_elsewhere(&filling).await?
+        };
+        let (mut held, mut lacked) = ((Vec::new(), Vec::new()), Vec::new());
+        let mut start = 0;
+        for ((stated, listing), end) in filling.into_iter().zip(listings).zip(ends) {
+            let lacking: Vec<Unfilled> = jobs[start..end]
+                .iter()
+                .filter(|job| !in_cache(&self.cache, &job.fetch) && !elsewhere.contains(&job.label))
+                .map(|job| Unfilled {
+                    dataset: stated.name().to_owned(),
+                    label: job.label.clone(),
+                    unlearned: job.fetch.expect.sha256.is_none(),
+                })
+                .collect();
+            start = end;
+            if lacking.is_empty() {
+                held.0.push(stated);
+                held.1.push(listing);
+            } else {
+                lacked.extend(lacking);
+                carried.stated.push(stated);
+            }
+        }
+        *self.unfilled.lock().unwrap_or_else(PoisonError::into_inner) = lacked;
+        Ok(held)
+    }
+
+    /// refuses, for a dry run that may ask the mirrors alone, the files of `filling`, with their
+    /// `listings`, that its run's download would refuse: those the cache lacks and no reuse folder
+    /// or mirror holds, looked at without taking anything.
+    async fn refuse_unmirrored_dry(
+        &self,
+        manifest: &Manifest,
+        filling: &[Stated],
+        listings: &[Listing],
+    ) -> Result<(), Error> {
+        let elsewhere = self.stated_elsewhere(filling).await?;
+        let jobs: Vec<Job> = filling
+            .iter()
+            .zip(listings)
+            .flat_map(|(stated, listing)| self::jobs(stated, listing, extracts(manifest, stated)))
+            .collect();
+        self.refuse_unmirrored(
+            jobs.iter().filter(|job| {
+                !in_cache(&self.cache, &job.fetch) && !elsewhere.contains(&job.label)
+            }),
+        )
+    }
+
+    /// the labels of the files of `filling` the cache lacks that a reuse folder or a mirror holds
+    /// by the SHA-256 their source states, looked at without taking anything.
+    async fn stated_elsewhere(&self, filling: &[Stated]) -> Result<HashSet<String>, Error> {
+        let label = |name: &str, file: &StatedFile| format!("{name}/{}", file.path);
+        let files: Vec<(&str, &StatedFile, Sha256)> = filling
+            .iter()
+            .flat_map(|stated| stated.files.iter().map(move |file| (stated.name(), file)))
+            .filter_map(|(name, file)| Some((name, file, file.sha256?)))
+            .filter(|(_, file, digest)| self.cache.find(digest, Some(file.size)).is_none())
+            .collect();
+        if files.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let wanted: Vec<Wanted> = files
+            .iter()
+            .map(|(name, file, digest)| Wanted {
+                digest: *digest,
+                size: file.size,
+                label: label(name, file),
+                link: Some(file.url.clone()),
+            })
+            .collect();
+        let in_reuse = self
+            .context
+            .reuse
+            .holding(self.context, &self.cache, &wanted)?;
+        let (reused, asked): (Vec<_>, Vec<_>) = files
+            .into_iter()
+            .partition(|(_, _, digest)| in_reuse.contains(digest));
+        let asked: Vec<Pinned<'_>> = asked
+            .into_iter()
+            .map(|(name, file, _)| Pinned::stated(name, file, false))
+            .collect();
+        let found = probe::find(self.context, &self.net, &asked, Ask::Mirrors).await?;
+        let mirrored = asked
+            .iter()
+            .zip(found)
+            .filter(|(_, found)| matches!(found, Found::Mirror { .. }))
+            .map(|(pinned, _)| pinned.label());
+        Ok(reused
+            .into_iter()
+            .map(|(name, file, _)| label(name, file))
+            .chain(mirrored)
+            .collect())
+    }
+}
+
+/// a file of a pin by what its source states that an offline run lacks, so the pin stays as it is.
+pub(super) struct Unfilled {
+    pub(super) dataset: String,
+    /// the file as messages name it, `<dataset>/<path>`.
+    pub(super) label: String,
+    /// whether its source states no SHA-256, which only a download learns.
+    pub(super) unlearned: bool,
+}
+
+/// whether data.toml asks to unpack the archives of the dataset `stated` pins.
+fn extracts(manifest: &Manifest, stated: &Stated) -> bool {
+    manifest
+        .datasets
+        .get(stated.name())
+        .is_some_and(|entry| entry.source.extract)
 }
 
 /// what the source of `stated` listed, as data.lock keeps it: the version, its facts and each
@@ -174,6 +328,7 @@ fn listing(stated: &Stated) -> Result<Listing, Error> {
                 url,
                 named_by_server: false,
                 etag: None,
+                blob: None,
             })
         })
         .collect::<Result<_, Error>>()?;

@@ -27,6 +27,16 @@ fn teammate_sync(
     routes: &Routes,
     args: &[&str],
 ) -> Result<(std::path::PathBuf, std::process::Output)> {
+    teammate_sync_with(sandbox, routes, args, &[])
+}
+
+/// [`teammate_sync`] with the variables `envs` set too.
+fn teammate_sync_with(
+    sandbox: &Sandbox,
+    routes: &Routes,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Result<(std::path::PathBuf, std::process::Output)> {
     let teammate = sandbox.folder("teammate")?;
     for name in ["data.toml", "data.lock"] {
         fs::copy(sandbox.work().join(name), teammate.join(name))?;
@@ -35,6 +45,7 @@ fn teammate_sync(
         .command_in(&teammate, args)
         .env("FETCHLOOM_TEST_HOSTS", &routes.url)
         .env("FETCHLOOM_CACHE", sandbox.folder("teammate-cache")?)
+        .envs(envs.iter().copied())
         .output()?;
     Ok((teammate, synced))
 }
@@ -59,6 +70,11 @@ const DRYAD: &str = "/datadryad.org/api/v2";
 /// dryad's answers for doi:10.5061/dryad.j1fd7, its newest version listing `(path, bytes, md5)`
 /// files with the MD5 stated, and the bytes behind each file's download link in its API.
 fn dryad(files: &[(&str, &[u8], &str)]) -> Result<Routes> {
+    dryad_stating("md5", files)
+}
+
+/// [`dryad`] stating each file's `(path, bytes, digest)` digest as `kind`, as `md5` or `sha-256`.
+fn dryad_stating(kind: &str, files: &[(&str, &[u8], &str)]) -> Result<Routes> {
     let listed: Vec<_> = files
         .iter()
         .enumerate()
@@ -73,7 +89,7 @@ fn dryad(files: &[(&str, &[u8], &str)]) -> Result<Routes> {
                 "size": body.len(),
                 "status": "created",
                 "digest": md5,
-                "digestType": "md5",
+                "digestType": kind,
             })
         })
         .collect();
@@ -1016,7 +1032,7 @@ const GEO_FILELIST: &[u8] = b"#Archive/File\tName\tTime\tSize\tType\n";
 /// NCBI's file server for GSE1000: its folder, and the folders in it holding `(path, bytes)`
 /// files, as `matrix/GSE1000_series_matrix.txt.gz`, each index rounding sizes as NCBI's do.
 fn geo(files: &[(&str, &[u8])]) -> Result<Routes> {
-    let index = |parent: &str, entries: &[String]| -> Vec<Part> {
+    let index = |folder: &str, parent: &str, entries: &[String]| -> Vec<Part> {
         let links = entries
             .iter()
             .map(|entry| format!("<a href=\"{entry}\">{entry}</a>  2026-10-05 16:24  1.3M\n"))
@@ -1025,7 +1041,7 @@ fn geo(files: &[(&str, &[u8])]) -> Result<Routes> {
         reply(
             "200 OK",
             &[("Content-Type", "text/html;charset=UTF-8")],
-            format!("<pre><a href=\"{parent}\">Parent Directory</a>\n{links}</pre>").as_bytes(),
+            format!("<html><head><title>Index of {folder}</title></head><body><pre><a href=\"{parent}\">Parent Directory</a>\n{links}</pre>").as_bytes(),
         )
     };
     let mut folders: Vec<String> = Vec::new();
@@ -1038,6 +1054,7 @@ fn geo(files: &[(&str, &[u8])]) -> Result<Routes> {
     let mut routes = vec![(
         format!("{GEO_SERIES}/"),
         index(
+            "/geo/series/GSE1nnn/GSE1000",
             "/geo/series/GSE1nnn/",
             &folders
                 .iter()
@@ -1052,7 +1069,11 @@ fn geo(files: &[(&str, &[u8])]) -> Result<Routes> {
             .collect();
         routes.push((
             format!("{GEO_SERIES}/{folder}/"),
-            index("/geo/series/GSE1nnn/GSE1000/", &names),
+            index(
+                &format!("/geo/series/GSE1nnn/GSE1000/{folder}"),
+                "/geo/series/GSE1nnn/GSE1000/",
+                &names,
+            ),
         ));
     }
     for (path, body) in files {
@@ -2148,6 +2169,223 @@ fn an_offline_sync_of_a_stated_pin_says_to_run_it_online() -> Result {
         error["help"], "run it again without --offline to download it",
         "{error}"
     );
+    Ok(())
+}
+
+/// offline, one refusal names every file a sync lacks: those pinned by what their source states,
+/// which one download must learn the SHA-256 of, and those data.lock names that the cache lacks.
+/// the dry run names them the same way, and nothing asks either server.
+#[test]
+fn an_offline_sync_names_every_file_it_lacks_in_one_refusal() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = dryad(&[("rows.csv", ROWS, &md5_hex(ROWS))])?;
+    added_unsynced(&sandbox, &routes)?;
+    let files = Routes::start(vec![("/files/notes.txt".to_owned(), file(NOTES, "\"n1\""))])?;
+    sandbox.allow(&files.url);
+    ok(&sandbox.run(&["add", &format!("{}/files/notes.txt", files.url)])?)?;
+    let asked = (routes.requests().len(), files.requests().len());
+    for args in [
+        &["--json", "--offline", "sync"][..],
+        &["--json", "--offline", "sync", "--dry-run"],
+    ] {
+        let (_, synced) = teammate_sync(&sandbox, &routes, args)?;
+        assert_eq!(synced.status.code(), Some(20), "{}", text(&synced.stderr)?);
+        let document = json(&synced)?;
+        let errors = document["errors"].as_array().cloned().unwrap_or_default();
+        let [error] = errors.as_slice() else {
+            return Err(format!("{args:?}: one error, not {document}").into());
+        };
+        assert_eq!(error["kind"], "offline.missing", "{args:?}: {error}");
+        assert_eq!(
+            error["message"],
+            "offline, and 2 files are not in the cache: 1 data.lock names, and 1 pinned by what its source states, which must be downloaded once to learn its SHA-256",
+            "{args:?}: {error}"
+        );
+        assert_eq!(
+            error["details"],
+            serde_json::json!(["archiving/rows.csv", "notes/notes.txt"]),
+            "{args:?}"
+        );
+        assert_eq!(
+            error["help"],
+            "run it again without --offline to download them, or set FETCHLOOM_CACHE to a cache folder that already holds them",
+            "{args:?}"
+        );
+    }
+    assert_eq!(
+        (routes.requests().len(), files.requests().len()),
+        asked,
+        "offline asks nothing"
+    );
+    Ok(())
+}
+
+/// offline, a pin by its source's MD5 that this machine cannot fill waits, as a dataset missing
+/// files does: the sync still places the datasets it has whole, and says which pin waits.
+#[test]
+fn an_offline_sync_places_what_it_has_while_a_stated_pin_waits() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = dryad(&[("rows.csv", ROWS, &md5_hex(ROWS))])?;
+    let unsynced = added_unsynced(&sandbox, &routes)?;
+    let files = Routes::start(vec![("/files/notes.txt".to_owned(), file(NOTES, "\"n1\""))])?;
+    sandbox.allow(&files.url);
+    ok(&sandbox.run(&["add", &format!("{}/files/notes.txt", files.url)])?)?;
+    // a clone on this machine, whose cache holds notes but never downloaded archiving
+    let clone = sandbox.folder("clone")?;
+    for name in ["data.toml", "data.lock"] {
+        fs::copy(sandbox.work().join(name), clone.join(name))?;
+    }
+    let synced = sandbox
+        .command_in(&clone, &["--json", "--offline", "sync"])
+        .output()?;
+    assert_eq!(synced.status.code(), Some(20), "{}", text(&synced.stderr)?);
+    let error = &json(&synced)?["errors"][0];
+    assert_eq!(
+        error["message"],
+        "offline, and a file pinned by what its source states, not by a SHA-256, must be downloaded once to learn it",
+        "{error}"
+    );
+    assert_eq!(
+        error["details"],
+        serde_json::json!([
+            "archiving/rows.csv",
+            "placed notes, whose files are all on this machine",
+            "archiving waits for files this run could not get"
+        ]),
+        "{error}"
+    );
+    assert_eq!(fs::read(clone.join("data/notes/notes.txt"))?, NOTES);
+    assert!(!clone.join("data/archiving").exists());
+    let lock = fs::read_to_string(clone.join("data.lock"))?;
+    let pin = &unsynced[unsynced.find("[[dataset]]").unwrap_or_default()..];
+    assert!(lock.contains(pin), "the pin stays as it is:\n{lock}");
+    Ok(())
+}
+
+/// a dry run promises nothing its run does not do: a pin by its source's MD5 that the run cannot
+/// fill, offline, alone or beside a file data.lock names that the cache lacks, or with only a
+/// folder mirror to ask, which keeps no file by its MD5, is not told as one it would lock, and the
+/// dry run refuses with its run's words and exit code.
+#[test]
+fn a_dry_run_refuses_as_its_run_does_and_promises_no_lock() -> Result {
+    for (beside, mirrors_only) in [(false, false), (true, false), (false, true)] {
+        let sandbox = Sandbox::new()?;
+        let routes = dryad(&[("rows.csv", ROWS, &md5_hex(ROWS))])?;
+        added_unsynced(&sandbox, &routes)?;
+        if beside {
+            let files =
+                Routes::start(vec![("/files/notes.txt".to_owned(), file(NOTES, "\"n1\""))])?;
+            sandbox.allow(&files.url);
+            ok(&sandbox.run(&["add", &format!("{}/files/notes.txt", files.url)])?)?;
+        }
+        let root = sandbox.folder("mirror")?;
+        fs::write(root.join("fetchloom-mirror"), "fetchloom mirror 1\n")?;
+        let mirror = root.to_string_lossy().into_owned();
+        let (args, envs): (&[&str], &[(&str, &str)]) = if mirrors_only {
+            (
+                &["--mirror", &mirror, "sync"],
+                &[("FETCHLOOM_MIRRORS_ONLY", "1")],
+            )
+        } else {
+            (&["--offline", "sync"], &[])
+        };
+        let case = format!("beside a missing file: {beside}, mirrors only: {mirrors_only}");
+        let (teammate, run) = teammate_sync_with(&sandbox, &routes, args, envs)?;
+        let refused = if mirrors_only { 10 } else { 20 };
+        assert_eq!(
+            run.status.code(),
+            Some(refused),
+            "{case}: {}",
+            text(&run.stderr)?
+        );
+        assert_eq!(
+            fs::read(teammate.join("data.lock"))?,
+            fs::read(sandbox.work().join("data.lock"))?,
+            "{case}: the run locks nothing"
+        );
+        let dry = [args, &["--dry-run"]].concat();
+        let (_, dry) = teammate_sync_with(&sandbox, &routes, &dry, envs)?;
+        assert_eq!(
+            (dry.status.code(), text(&dry.stderr)?),
+            (run.status.code(), text(&run.stderr)?),
+            "{case}"
+        );
+    }
+    Ok(())
+}
+
+/// offline, a pin by the SHA-256 its source states fills from a folder mirror that holds the file,
+/// and its dry run, which only looks at the mirror, says it would lock the pin rather than refuse.
+#[test]
+fn an_offline_dry_run_counts_a_stated_file_a_mirror_holds_as_its_run_does() -> Result {
+    let sandbox = Sandbox::new()?;
+    let digest = sha256_hex(ROWS);
+    let routes = dryad_stating("sha-256", &[("rows.csv", ROWS, &digest)])?;
+    added_unsynced(&sandbox, &routes)?;
+    let root = sandbox.folder("mirror")?;
+    fs::write(root.join("fetchloom-mirror"), "fetchloom mirror 1\n")?;
+    let fan = root.join("objects").join(&digest[..2]);
+    fs::create_dir_all(&fan)?;
+    fs::write(fan.join(&digest[2..]), ROWS)?;
+    let mirror = root.to_string_lossy().into_owned();
+    let (_, dry) = teammate_sync(
+        &sandbox,
+        &routes,
+        &["--offline", "--mirror", &mirror, "sync", "--dry-run"],
+    )?;
+    let said = text(&dry.stderr)?;
+    assert_eq!(dry.status.code(), Some(0), "{said}");
+    assert!(said.contains("Would lock archiving"), "{said}");
+    let (teammate, run) = teammate_sync(
+        &sandbox,
+        &routes,
+        &["--offline", "--mirror", &mirror, "sync"],
+    )?;
+    assert_eq!(run.status.code(), Some(0), "{}", text(&run.stderr)?);
+    assert_eq!(fs::read(teammate.join("data/archiving/rows.csv"))?, ROWS);
+    Ok(())
+}
+
+/// offline, a pin by the SHA-256 its source states fills from a folder `reuse` lists that holds
+/// the file under any name, and its dry run, which only looks there, says the same: the same exit
+/// code, and the lock the run makes or the refusal it gives.
+#[test]
+fn an_offline_dry_run_counts_a_stated_file_a_reuse_folder_holds_as_its_run_does() -> Result {
+    let sandbox = Sandbox::new()?;
+    let digest = sha256_hex(ROWS);
+    let routes = dryad_stating("sha-256", &[("rows.csv", ROWS, &digest)])?;
+    added_unsynced(&sandbox, &routes)?;
+    let folder = sandbox.folder("downloads")?;
+    fs::write(folder.join("sites.csv"), ROWS)?;
+    let reuse = folder.to_string_lossy().into_owned();
+    let envs = [("FETCHLOOM_REUSE", reuse.as_str())];
+    // the dry run first, while the teammate's cache lacks the file and only the folder holds it
+    let (_, dry) = teammate_sync_with(
+        &sandbox,
+        &routes,
+        &["--offline", "sync", "--dry-run"],
+        &envs,
+    )?;
+    let (teammate, run) = teammate_sync_with(&sandbox, &routes, &["--offline", "sync"], &envs)?;
+    let (dry_said, run_said) = (text(&dry.stderr)?, text(&run.stderr)?);
+    // the lock line, by the run's verb, and every line of a refusal
+    let told = |said: &str| -> Vec<String> {
+        let refused = said.lines().skip_while(|line| !line.starts_with("error:"));
+        said.lines()
+            .map(str::trim)
+            .filter(|line| line.ends_with(" in data.lock"))
+            .map(|line| line.replacen("Would lock", "Locked", 1))
+            .chain(refused.map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(
+        (dry.status.code(), told(&dry_said)),
+        (run.status.code(), told(&run_said)),
+        "dry run:\n{dry_said}\nrun:\n{run_said}"
+    );
+    if run.status.success() {
+        assert_eq!(fs::read(teammate.join("data/archiving/rows.csv"))?, ROWS);
+    }
     Ok(())
 }
 

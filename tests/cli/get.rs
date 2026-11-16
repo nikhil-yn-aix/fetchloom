@@ -4,8 +4,8 @@ use std::fs;
 use std::process::{Child, Stdio};
 
 use crate::support::{
-    Part, Result, Sandbox, Server, delete_folder, file, json, link_folder, partial_files, reply,
-    text, wait_until, zip_of,
+    Part, Result, Running, Sandbox, Server, delete_folder, file, json, link_folder, partial_files,
+    reply, text, wait_until, zip_of,
 };
 
 const IRIS: &[u8] =
@@ -25,6 +25,87 @@ fn a_link_lands_in_a_folder_named_after_its_file() -> Result {
     sandbox
         .placed_filters(&stderr)?
         .bind(|| insta::assert_snapshot!(stderr));
+    Ok(())
+}
+
+/// a hugging face dataset, `lab/flowers`, holding a card, `Iris.csv` and `data/train.csv`: its
+/// hub, which lists the whole tree or the `data` folder alone, and the server of `Iris.csv`.
+#[cfg(debug_assertions)]
+pub(crate) fn flowers() -> Result<(crate::support::Routes, crate::support::Routes)> {
+    let card = b"# flowers\n".as_slice();
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let answer = |body: serde_json::Value| {
+        reply(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            body.to_string().as_bytes(),
+        )
+    };
+    let hub = crate::support::Routes::start(vec![
+        (
+            "/api/datasets/lab/flowers/revision/main?expand=sha&expand=gated&expand=private&expand=tags&expand=cardData".to_owned(),
+            answer(serde_json::json!({"id": "lab/flowers", "sha": commit, "tags": []})),
+        ),
+        (
+            format!("/api/datasets/lab/flowers/tree/{commit}?recursive=true"),
+            answer(serde_json::json!([
+                {"type": "file", "oid": "1", "size": card.len(), "path": "README.md"},
+                {"type": "file", "oid": "2", "size": IRIS.len(), "path": "Iris.csv"},
+                {"type": "file", "oid": "3", "size": IRIS.len(), "path": "data/train.csv"},
+            ])),
+        ),
+        (
+            format!("/api/datasets/lab/flowers/tree/{commit}/data?recursive=true"),
+            answer(serde_json::json!([
+                {"type": "file", "oid": "3", "size": IRIS.len(), "path": "data/train.csv"},
+            ])),
+        ),
+    ])?;
+    let files = crate::support::Routes::start(vec![(
+        format!("/huggingface.co/datasets/lab/flowers/resolve/{commit}/Iris.csv"),
+        file(IRIS, "\"r\""),
+    )])?;
+    Ok((hub, files))
+}
+
+/// `--select` keeping one file of a dataset puts it in a folder named after the dataset, as a get
+/// of the whole dataset does, and the dry run says the same folder, also when the source listed
+/// only the selected file's folder; a link to that one file still names the folder after the
+/// file, as any link to one file does.
+#[cfg(debug_assertions)]
+#[test]
+fn a_file_selected_from_a_dataset_lands_in_the_datasets_folder() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (hub, files) = flowers()?;
+    let folder = |args: &[&str]| -> Result<String> {
+        let output = sandbox
+            .command(args)
+            .env("FETCHLOOM_TEST_HF_API", &hub.url)
+            .env("FETCHLOOM_TEST_HOSTS", &files.url)
+            .output()?;
+        let document = json(&output)?;
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {document}");
+        Ok(document["result"]["folder"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned())
+    };
+    let dataset = "hf:datasets/lab/flowers";
+    let flowers = sandbox.work().join("flowers");
+    for select in ["Iris.csv", "data/train.csv"] {
+        let dry = ["--json", "get", dataset, "--select", select, "--dry-run"];
+        assert_eq!(folder(&dry)?, flowers.display().to_string(), "{select}");
+    }
+    let selected = ["--json", "get", dataset, "--select", "Iris.csv"];
+    assert_eq!(folder(&selected)?, flowers.display().to_string());
+    assert_eq!(fs::read(flowers.join("Iris.csv"))?, IRIS);
+    let link = "https://huggingface.co/datasets/lab/flowers/blob/main/Iris.csv";
+    let named = sandbox.work().join("Iris");
+    assert_eq!(
+        folder(&["--json", "get", link])?,
+        named.display().to_string()
+    );
+    assert_eq!(fs::read(named.join("Iris.csv"))?, IRIS);
     Ok(())
 }
 
@@ -1019,8 +1100,9 @@ fn output_refuses_a_file_holding_other_bytes_until_force() -> Result {
     Ok(())
 }
 
-/// the first run trickles for over a second, so the checkpoint it writes once a second keeps a
-/// range for the second run to continue from.
+/// the first run trickles for over a second and is killed once its once-a-second save records
+/// 1 MiB, so the second run continues with a range from that save. bytes on disk alone can come
+/// from a full buffer before any save, which no rerun can go on from.
 #[test]
 fn a_killed_download_continues_with_a_range_from_its_last_second() -> Result {
     let body: Vec<u8> = (0..1_048_576u32).flat_map(u32::to_le_bytes).collect();
@@ -1032,12 +1114,13 @@ fn a_killed_download_continues_with_a_range_from_its_last_second() -> Result {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    let on_disk = part_reaches(&sandbox, &server, 1024 * 1024, &mut child)?;
+    let saved = download_reaches(&sandbox, &server, &mut child, (1024 * 1024, bytes_saved))?;
+    let on_disk = bytes_on_disk(&sandbox);
     child.kill()?;
     child.wait()?;
     assert!(
-        on_disk >= 1024 * 1024,
-        "the first run ended before the kill"
+        saved >= 1024 * 1024 && on_disk >= saved,
+        "the first run ended before the kill: {saved} bytes saved, {on_disk} on disk"
     );
 
     let output = sandbox.run(&["--json", "get", &server.url])?;
@@ -1046,8 +1129,8 @@ fn a_killed_download_continues_with_a_range_from_its_last_second() -> Result {
     assert_eq!(work["resumes"], 1, "{work}");
     let continued = body.len() as u64 - work["bytes_down"].as_u64().unwrap_or_default();
     assert!(
-        continued > 0 && on_disk.saturating_sub(continued) <= 2 * 640 * 1024,
-        "{on_disk} bytes were on disk and the download continued from {continued}"
+        continued >= saved && on_disk.saturating_sub(continued) <= 2 * 640 * 1024,
+        "{on_disk} bytes were on disk, {saved} saved, and the download continued from {continued}"
     );
     let asked = &server.requests()[1];
     assert!(
@@ -1059,23 +1142,90 @@ fn a_killed_download_continues_with_a_range_from_its_last_second() -> Result {
     Ok(())
 }
 
+/// a server that goes quiet in the middle of a file has every byte it sent recorded within a
+/// second, though they are fewer than a stream hands its writer at once, so a run killed while it
+/// waits, as a job a scheduler ends is, loses none of them: the next run asks for the rest alone.
+#[test]
+fn a_run_killed_while_its_server_is_quiet_keeps_every_byte_it_got() -> Result {
+    let body: Vec<u8> = (0..65_536u32).flat_map(u32::to_le_bytes).collect();
+    let sent = 96 * 1024;
+    let sandbox = Sandbox::new()?;
+    let (release, quiet) = std::sync::mpsc::channel();
+    let length = body.len().to_string();
+    let mut first = reply(
+        "200 OK",
+        &[
+            ("Content-Length", &length),
+            ("ETag", "\"v1\""),
+            ("Accept-Ranges", "bytes"),
+        ],
+        &body[..sent],
+    );
+    first.push(Part::Wait(quiet));
+    let rest = (body.len() - sent).to_string();
+    let range = format!("bytes {sent}-{}/{}", body.len() - 1, body.len());
+    let second = reply(
+        "206 Partial Content",
+        &[
+            ("Content-Length", &rest),
+            ("Content-Range", &range),
+            ("ETag", "\"v1\""),
+        ],
+        &body[sent..],
+    );
+    let server = Server::start("/big.bin", vec![first, second])?;
+    // the run would wait ten minutes for the quiet server before it gave up on the answer
+    let mut running = Running::start(
+        sandbox
+            .command(&["get", &server.url])
+            .env("FETCHLOOM_TIMEOUT", "600"),
+    )?;
+    server.wait_for_requests(1)?;
+    wait_until("a record of every byte the quiet server sent", || {
+        Ok(recorded(&sandbox) == Some(sent as u64))
+    })?;
+    running.kill()?;
+    running.wait()?;
+    release.send(())?;
+
+    let output = sandbox.run(&["--json", "get", &server.url])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+    let asked = &server.requests()[1];
+    assert!(asked.contains(&format!("range: bytes={sent}-")), "{asked}");
+    assert!(asked.contains("if-range: \"v1\""), "{asked}");
+    assert_eq!(fs::read(sandbox.work().join("big").join("big.bin"))?, body);
+    Ok(())
+}
+
+/// how many bytes the record of the one unfinished download in the sandbox's cache says it
+/// received, once it has one.
+fn recorded(sandbox: &Sandbox) -> Option<u64> {
+    partial_files(&sandbox.cache())
+        .into_iter()
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .find_map(|path| {
+            let record: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+            record["received"].as_u64()
+        })
+}
+
 /// a stop the person asked for is no error: a note offers a second ctrl-c, then a `Stopped` line
 /// says where and a dim line what the download kept, with exit code 130.
 #[cfg(unix)]
 #[test]
 fn a_stopped_get_says_so_in_a_plain_line() -> Result {
-    // more than the writer gathers before it writes: its once-a-second save needs bytes still
-    // arriving, and on a busy machine they can all arrive within its first second, then stop
-    let body: Vec<u8> = (0..2u32 << 20).map(|n| (n % 251) as u8).collect();
     let sandbox = Sandbox::new()?;
-    let server = Server::held_file("/big.bin", body)?;
+    let server = Server::held_file("/big.bin")?;
     let mut child = sandbox
         .command(&["get", &server.url])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
-    let arrived = part_reaches(&sandbox, &server, 1, &mut child)?;
+    let arrived = download_reaches(&sandbox, &server, &mut child, (1, bytes_on_disk))?;
     let sent = std::process::Command::new("kill")
         .args(["-INT", &child.id().to_string()])
         .status()?;
@@ -1129,7 +1279,7 @@ fn a_stop_promises_only_what_the_server_allows() -> Result {
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
-    let arrived = part_reaches(&sandbox, &server, 1, &mut child)?;
+    let arrived = download_reaches(&sandbox, &server, &mut child, (1, bytes_on_disk))?;
     let sent = std::process::Command::new("kill")
         .args(["-INT", &child.id().to_string()])
         .status()?;
@@ -1164,28 +1314,54 @@ fn a_stop_promises_only_what_the_server_allows() -> Result {
     Ok(())
 }
 
-/// waits until `server` has the run's request, then until an unfinished download in the cache
-/// holds `size` bytes, or the run ends, and says how many it holds. a slow start counts against
-/// the first wait only.
-fn part_reaches(sandbox: &Sandbox, server: &Server, size: u64, run: &mut Child) -> Result<u64> {
+/// waits until `server` has the run's request, then until `count` finds `size` bytes of an
+/// unfinished download in the cache, or the run ends, and says how many it found. a slow start
+/// counts against the first wait only.
+fn download_reaches(
+    sandbox: &Sandbox,
+    server: &Server,
+    run: &mut Child,
+    (size, count): (u64, fn(&Sandbox) -> u64),
+) -> Result<u64> {
     server.wait_for_requests(1)?;
-    let mut on_disk = 0;
-    wait_until(&format!("{size} bytes of the download on disk"), || {
-        // the size a folder listing shows lags behind a file another process still writes on
-        // windows, so each file is asked directly
-        on_disk = partial_files(&sandbox.cache())
-            .into_iter()
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "part")
-            })
-            .filter_map(|path| fs::metadata(path).ok())
-            .map(|metadata| metadata.len())
-            .max()
-            .unwrap_or_default();
-        Ok(on_disk >= size || run.try_wait()?.is_some())
+    let mut found = 0;
+    wait_until(&format!("{size} bytes of the download"), || {
+        found = count(sandbox);
+        Ok(found >= size || run.try_wait()?.is_some())
     })?;
-    Ok(on_disk)
+    Ok(found)
+}
+
+/// the most bytes the file of an unfinished download in the cache holds.
+fn bytes_on_disk(sandbox: &Sandbox) -> u64 {
+    // the size a folder listing shows lags behind a file another process still writes on
+    // windows, so each file is asked directly
+    partial_files(&sandbox.cache())
+        .into_iter()
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "part")
+        })
+        .filter_map(|path| fs::metadata(path).ok())
+        .map(|metadata| metadata.len())
+        .max()
+        .unwrap_or_default()
+}
+
+/// the most bytes the record of an unfinished download in the cache counts, which only its
+/// once-a-second save writes, so a rerun can go on from them.
+fn bytes_saved(sandbox: &Sandbox) -> u64 {
+    partial_files(&sandbox.cache())
+        .into_iter()
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .filter_map(|path| fs::read(path).ok())
+        .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .filter_map(|record| record["received"].as_u64())
+        .max()
+        .unwrap_or_default()
 }
 
 #[test]
@@ -1954,7 +2130,7 @@ fn a_link_that_answers_with_a_web_page_is_refused_before_the_cache() -> Result {
         assert_eq!(
             document["errors"][0]["message"],
             format!(
-                "{} answered with a web page, such as a folder listing, not a file",
+                "{} answered with a web page, not a file or a folder listing fetchloom reads",
                 server.url
             )
         );

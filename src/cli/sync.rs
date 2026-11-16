@@ -126,6 +126,9 @@ pub(super) struct Loop<'a> {
     verifies: bool,
     /// what relocking told ahead and fetched, which placing's downloads finish telling.
     ahead: Mutex<Option<Ahead>>,
+    /// the files of pins by what their sources state that relocking offline could not fill, which
+    /// the run's refusal names with every other file it lacks.
+    unfilled: Mutex<Vec<fill::Unfilled>>,
 }
 
 /// downloads a run told before its first batch: the hashes placing downloads later, and what
@@ -169,6 +172,7 @@ impl<'a> Loop<'a> {
             fills: false,
             verifies: false,
             ahead: Mutex::default(),
+            unfilled: Mutex::default(),
         }
     }
 
@@ -312,12 +316,16 @@ impl<'a> Loop<'a> {
         survey.elsewhere.extend(elsewhere);
         let plan = plan::from_cache(manifest, lock, &self.cache)?;
         let placing = Placing::from_plan(self.project, manifest, plan, force, &self.scope, survey)?;
-        // a dataset whose bytes a download that failed was to bring waits with it
+        // a dataset whose bytes a download that failed was to bring waits with it, as one whose
+        // pin by what its source states this run could not fill does
+        let unfilled = self.unfilled.lock().unwrap_or_else(PoisonError::into_inner);
         let waiting: BTreeSet<String> = placing
             .short(|digest, size| self.cache.find(digest, Some(size)).is_some())
             .into_iter()
             .chain(placing.unknown().into_iter().map(|(dataset, _)| dataset))
+            .chain(unfilled.iter().map(|file| file.dataset.clone()))
             .collect();
+        drop(unfilled);
         // one waiting for its file list has nothing to place either, which the run warns of
         let whole: BTreeSet<String> = manifest
             .datasets
@@ -378,7 +386,7 @@ impl<'a> Loop<'a> {
                 placing = self.placed_again(manifest, lock, force, placing)?;
             }
             let found = self
-                .missing_after_fill(manifest, &mut placing, &unknown)
+                .missing_after_fill(manifest, &placing, &unknown)
                 .await?;
             failed = first_left(
                 failed,
@@ -394,7 +402,7 @@ impl<'a> Loop<'a> {
         }
         let missing = match missing {
             Some(missing) => missing,
-            None => self.missing_after_fill(manifest, &mut placing, &[]).await?,
+            None => self.missing_after_fill(manifest, &placing, &[]).await?,
         };
         let (unpacking, files): (Vec<_>, Vec<_>) = missing
             .into_iter()
@@ -431,9 +439,8 @@ impl<'a> Loop<'a> {
         manifest: &'p Manifest,
         lock: &'p Lock,
         force: bool,
-        mut placing: Placing<'p>,
+        placing: Placing<'p>,
     ) -> Result<Placing<'p>, Error> {
-        let proven = placing.take_proven();
         let survey = placing.into_survey();
         let mut placing = Placing::new(
             self.project,
@@ -445,7 +452,6 @@ impl<'a> Loop<'a> {
             survey,
         )?;
         placing.listed(self.unlisted());
-        placing.proven(proven);
         Ok(placing)
     }
 
@@ -455,7 +461,7 @@ impl<'a> Loop<'a> {
     async fn missing_after_fill<'f>(
         &self,
         manifest: &Manifest,
-        placing: &mut Placing<'f>,
+        placing: &Placing<'f>,
         unknown: &[(String, Archive<'_>)],
     ) -> Result<Vec<(String, &'f LockedFile)>, Error> {
         let folder = DataFolder::found(self.project, manifest, placing.holding());
@@ -476,7 +482,6 @@ impl<'a> Loop<'a> {
         })
         .await
         .map_err(|error| self.as_left(error))?;
-        placing.proven(folder.taken());
         placing.missing(&self.cache)
     }
 
@@ -805,11 +810,7 @@ impl<'a> Loop<'a> {
             .map(|((draft, _), _)| *draft)
             .collect();
         let batch = self.download_with(jobs, ahead).await?;
-        for ((draft, file), fetched) in slots.into_iter().zip(&batch.fetched) {
-            if let Some(file) = file {
-                drafts[draft].learn(file, fetched, &self.cache);
-            }
-        }
+        self.learn_fetched(&mut drafts, slots, &batch.fetched)?;
         if let Some((digests, started)) = batch.ahead {
             *self.ahead.lock().unwrap_or_else(PoisonError::into_inner) = Some(Ahead {
                 digests,
@@ -839,6 +840,31 @@ impl<'a> Loop<'a> {
         let (mut lock, kept) = settled(&others, kept, drafted);
         let gone = carried.back(&mut lock);
         Ok((lock, Before::new(existed, others, gone, kept, renamed)))
+    }
+
+    /// tells each draft what the download of its file in `slots` fetched, then records the blobs
+    /// of git repositories those downloads brought.
+    fn learn_fetched(
+        &self,
+        drafts: &mut [Draft],
+        slots: Vec<(usize, Option<usize>)>,
+        fetched: &[Fetched],
+    ) -> Result<(), Error> {
+        let mut learned = Vec::new();
+        for ((draft, file), fetched) in slots.into_iter().zip(fetched) {
+            if let Some(file) = file {
+                drafts[draft].learn(file, fetched, &self.cache);
+                if let Some(blob) = drafts[draft].blob(file) {
+                    learned.push((blob.clone(), fetched.digest, fetched.size));
+                }
+            }
+        }
+        draft::remember_blobs(
+            &self.cache,
+            &learned,
+            self.context.threads,
+            &self.context.stop,
+        )
     }
 
     /// the lock [`Loop::relock`] would make, found without downloading or unpacking, and that work;
@@ -971,7 +997,7 @@ impl<'a> Loop<'a> {
             let entry = &manifest.datasets[&name];
             let source = &entry.source;
             self.note_unlisted(&name, source, &listing);
-            let draft = Draft::new(
+            let mut draft = Draft::new(
                 &name,
                 entry,
                 source,
@@ -980,6 +1006,7 @@ impl<'a> Loop<'a> {
                 upgrade.includes(&name),
                 &self.cache,
             )?;
+            draft.recall_blobs(&self.cache, self.context.threads, &self.context.stop)?;
             // an upgrade of an unchanged entry told its hint when it was new
             if others
                 .get(&name)
@@ -1157,6 +1184,8 @@ impl<'a> Loop<'a> {
         };
         let gettable = |job: &Job| available(job) || elsewhere.contains(&job.label);
         self.refuse_offline_with(&jobs, gettable)?;
+        // a pin relocking could not fill is refused though nothing else lacks, as placing does
+        self.refuse_unreachable(manifest, &[])?;
         self.refuse_unmirrored(jobs.iter().filter(|job| !gettable(job)))?;
         self.refuse_unasked(jobs.iter().map(|job| &job.fetch.from))?;
         // the run itself would ask before downloads the cache's disk may lack room for
@@ -1368,8 +1397,9 @@ impl<'a> Loop<'a> {
             }
             let net = self.net.clone();
             let select = select.clone();
+            let reference = parsed.reference.taking_page(entry.source.web_page);
             tasks.spawn(async move {
-                let listing = parsed.reference.resolve_in(&*net, &select).await;
+                let listing = reference.resolve_in(&*net, &select).await;
                 (name, listing)
             });
         }
@@ -1389,7 +1419,7 @@ impl<'a> Loop<'a> {
                     format!("resolving stopped unexpectedly: {err}"),
                 )
             })?;
-            let listing = listing?;
+            let listing = listing.map_err(|error| fetch::page_in_entry(error, &name))?;
             // the files the dataset keeps, counted as an add counts them
             match filter(&name, &manifest.datasets[&name], &listing) {
                 Ok(kept) => tell_kept(&self.context.output, &listing, &kept),
@@ -1856,40 +1886,33 @@ impl<'a> Loop<'a> {
         if !self.net.offline().enabled() {
             return Ok(());
         }
-        let missing: Vec<&str> = jobs
-            .iter()
-            .filter(|job| !available(job))
-            .map(|job| job.label.as_str())
-            .collect();
-        if missing.is_empty() {
+        let lacking: Vec<&Job> = jobs.iter().filter(|job| !available(job)).collect();
+        if lacking.is_empty() {
             return Ok(());
         }
-        // a new link has no fingerprint yet, so the cache cannot be asked for it
-        let unlearned: Vec<&Job> = jobs
-            .iter()
-            .filter(|job| job.fetch.expect.sha256.is_none() && !available(job))
-            .collect();
-        if !unlearned.is_empty() {
-            let offline = self.net.offline();
-            // a pin data.lock keeps by what its source states, an md5 or a size, is no new link
-            let stated = unlearned
+        let unfilled = self.unfilled.lock().unwrap_or_else(PoisonError::into_inner);
+        // a new link has no fingerprint yet, so the cache cannot be asked for it. a pin data.lock
+        // keeps by what its source states, an md5 or a size, is no new link
+        let new = |expect: &Expect| {
+            expect.sha256.is_none() && expect.md5.is_none() && expect.size.is_none()
+        };
+        if lacking.iter().any(|job| new(&job.fetch.expect)) {
+            let missing: Vec<&str> = lacking
                 .iter()
-                .all(|job| job.fetch.expect.md5.is_some() || job.fetch.expect.size.is_some());
-            let (said, help) = if stated {
-                (
-                    "offline, and a file pinned by what its source states, not by a SHA-256, must be downloaded once to learn it",
-                    format!("{} to download it", offline.retry()),
-                )
-            } else {
-                (
-                    "offline, and a new link must be downloaded once to learn its SHA-256",
-                    offline.unlearned_help(),
-                )
-            };
+                .map(|job| job.label.as_str())
+                .chain(unfilled.iter().map(|file| file.label.as_str()))
+                .collect();
+            let said = "offline, and a new link must be downloaded once to learn its SHA-256";
             let error = Error::new(Kind::OfflineMissing, said).details_up_to(&missing, NAMED);
-            return Err(error.help(help));
+            return Err(error.help(self.net.offline().unlearned_help()));
         }
-        Err(self.offline_missing(&missing))
+        let (unlearned, missing) = split_lacking(
+            &unfilled,
+            lacking
+                .iter()
+                .map(|job| (job.label.as_str(), job.fetch.expect.sha256.is_none())),
+        );
+        Err(self.offline_missing(&unlearned, &missing))
     }
 
     /// refuses, before any link is read, what `lacking` still lacks after the data folder and
@@ -1919,7 +1942,8 @@ impl<'a> Loop<'a> {
             })
             .map(|(dataset, file)| (format!("{dataset}/{}", file.path), Some(file.sha256)))
             .collect();
-        if self.net.offline().enabled() && !named.is_empty() {
+        let unfilled = self.unfilled.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.net.offline().enabled() && !(named.is_empty() && unfilled.is_empty()) {
             if let Some(import) = lacking
                 .iter()
                 .filter(|(_, file)| file.url.is_empty())
@@ -1928,8 +1952,9 @@ impl<'a> Loop<'a> {
             {
                 return Err(self.offline_imported(manifest, import, lacking));
             }
-            let labels: Vec<&str> = named.iter().map(|(label, _)| label.as_str()).collect();
-            return Err(self.offline_missing(&labels));
+            let labels = named.iter().map(|(label, _)| (label.as_str(), false));
+            let (unlearned, missing) = split_lacking(&unfilled, labels);
+            return Err(self.offline_missing(&unlearned, &missing));
         }
         fetch::mirrors::sources_allowed(self.context, &named)
     }
@@ -1975,22 +2000,51 @@ impl<'a> Loop<'a> {
         )
     }
 
-    /// the error for files an offline run lacks, with ways that need no network. offline asks no
-    /// web mirror, so the help says so rather than leave the mirror looking empty.
-    fn offline_missing(&self, missing: &[&str]) -> Error {
-        let mut error = Error::new(
-            Kind::OfflineMissing,
-            format!(
+    /// the error for files an offline run lacks, `unlearned` first: those pinned by what their
+    /// sources state with no SHA-256, which only a download learns, then `missing`, which
+    /// data.lock names by theirs, with ways that need no network. offline asks no web mirror, so
+    /// the help says so rather than leave the mirror looking empty.
+    fn offline_missing(&self, unlearned: &[&str], missing: &[&str]) -> Error {
+        let offline = self.net.offline();
+        if missing.is_empty() {
+            return Error::new(
+                Kind::OfflineMissing,
+                "offline, and a file pinned by what its source states, not by a SHA-256, must be downloaded once to learn it",
+            )
+            .details_up_to(unlearned, NAMED)
+            .help(format!("{} to download it", offline.retry()));
+        }
+        let message = match unlearned.len() {
+            0 => format!(
                 "offline, and {} data.lock names {} not in the cache",
                 units::count(missing.len() as u64, "file", "files"),
                 if missing.len() == 1 { "is" } else { "are" }
             ),
-        );
-        error = error.details_up_to(missing, NAMED);
-        let help = format!(
-            "{}, or name a folder mirror that holds them with `--mirror <folder>`",
-            self.net.offline().missing_help("them")
-        );
+            stated => {
+                let (whose, their) = if stated == 1 {
+                    ("its source states", "its")
+                } else {
+                    ("their sources state", "their")
+                };
+                format!(
+                    "offline, and {} files are not in the cache: {} data.lock names, and {} pinned by what {whose}, which must be downloaded once to learn {their} SHA-256",
+                    units::grouped((missing.len() + stated) as u64),
+                    units::grouped(missing.len() as u64),
+                    units::grouped(stated as u64)
+                )
+            }
+        };
+        let lacking: Vec<&str> = unlearned.iter().chain(missing).copied().collect();
+        let error = Error::new(Kind::OfflineMissing, message).details_up_to(&lacking, NAMED);
+        // a folder mirror is read by SHA-256, which an unlearned file has none of yet
+        let help = if unlearned.is_empty() {
+            format!(
+                "{}, or name a folder mirror that holds them with `--mirror <folder>`",
+                offline.missing_help("them")
+            )
+        } else {
+            offline.missing_help("them")
+        };
         let remote: Vec<&crate::mirror::Location> = self
             .context
             .mirrors
@@ -2547,6 +2601,26 @@ struct Partial {
     placed: Vec<String>,
     waiting: Vec<String>,
     placement: Placement,
+}
+
+/// the labels of the files an offline run lacks, `unfilled`'s, then `others` with whether only a
+/// download learns each one's SHA-256: those it must learn, and those data.lock names by theirs.
+fn split_lacking<'l>(
+    unfilled: &'l [fill::Unfilled],
+    others: impl Iterator<Item = (&'l str, bool)>,
+) -> (Vec<&'l str>, Vec<&'l str>) {
+    let mut split = (Vec::new(), Vec::new());
+    let unfilled = unfilled
+        .iter()
+        .map(|file| (file.label.as_str(), file.unlearned));
+    for (label, unlearned) in unfilled.chain(others) {
+        if unlearned {
+            split.0.push(label);
+        } else {
+            split.1.push(label);
+        }
+    }
+    split
 }
 
 /// whether `error` stopped a run from getting files, which a later run may get: a source or the
@@ -3129,6 +3203,36 @@ mod tests {
         assert_eq!(context.work.counts().requests, 0);
     }
 
+    /// an offline refusal of files of both kinds counts each kind, and names first those whose
+    /// SHA-256 only a download learns, so they show though many others are missing too.
+    #[test]
+    fn an_offline_refusal_counts_each_kind_and_names_the_unlearned_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project {
+            root: dir.path().to_path_buf(),
+        };
+        let cache = Cache::open(dir.path().join("cache")).unwrap();
+        let context = context();
+        let runner = Loop::new(&context, &project, Arc::new(context.net()), cache);
+        let missing = ["a/1.csv", "a/2.csv", "a/3.csv", "a/4.csv"];
+        let error = runner.offline_missing(&["z/1.csv", "z/2.csv"], &missing);
+        assert_eq!(
+            error.message,
+            "offline, and 6 files are not in the cache: 4 data.lock names, and 2 pinned by what their sources state, which must be downloaded once to learn their SHA-256"
+        );
+        assert_eq!(
+            error.details,
+            [
+                "z/1.csv",
+                "z/2.csv",
+                "a/1.csv",
+                "a/2.csv",
+                "a/3.csv",
+                "and 1 more"
+            ]
+        );
+    }
+
     #[test]
     fn resolving_reports_manifest_locations_without_echoing_secrets() {
         let dir = tempfile::tempdir().unwrap();
@@ -3474,6 +3578,7 @@ mod tests {
             url: Url::parse(&format!("https://example.org/{index}.csv")).unwrap(),
             named_by_server: false,
             etag: None,
+            blob: None,
         };
         let listing = Listing {
             within: Vec::new(),

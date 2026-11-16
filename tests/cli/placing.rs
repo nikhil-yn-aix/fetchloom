@@ -2029,6 +2029,141 @@ fn copies_asked_for_and_hidden_edits_are_never_linked() -> Result {
     Ok(())
 }
 
+/// a file of a dataset that asks for copies stays a copy when sync takes it as placed though it
+/// was made read-only meanwhile, as a tool that guards its inputs makes them, and so it stays
+/// at the next sync.
+#[test]
+fn a_copy_asked_for_made_read_only_while_sync_takes_it_stays_a_copy() -> Result {
+    use crate::support::{Running, wait_until};
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    copy_iris(&sandbox, &server)?;
+    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
+    // the same bytes written again at a later time, so sync reads the file and takes it as placed
+    sandbox.wait_for_a_later_time(fs::metadata(&placed)?.modified()?)?;
+    fs::write(&placed, V1)?;
+    let release = sandbox.folder("hold")?.join("release");
+    let held = sandbox.folder("hold")?.join("release.held");
+    let mut command = sandbox.command(&["sync"]);
+    command.env("FETCHLOOM_TEST_HOLD_ADOPT", &release);
+    let running = Running::start(&mut command)?;
+    wait_until("sync to take the copy as placed", || Ok(held.exists()))?;
+    let mut permissions = fs::metadata(&placed)?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&placed, permissions)?;
+    fs::write(&release, b"")?;
+    let output = running.finish()?;
+
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("Linked "), "{stderr}");
+    let object = iris_object(&sandbox, &sandbox.work())?;
+    assert!(!same_file::is_same_file(&placed, &object)?, "{stderr}");
+    assert_eq!(
+        placed_method(&sandbox.work(), "data/iris/iris.csv")?,
+        "copy"
+    );
+    let again = sandbox.run(&["sync"])?;
+    let told = text(&again.stderr)?;
+    assert_eq!(again.status.code(), Some(0), "{told}");
+    assert!(!told.contains("Linked "), "{told}");
+    assert_eq!(
+        placed_method(&sandbox.work(), "data/iris/iris.csv")?,
+        "copy",
+        "{told}"
+    );
+    assert_eq!(fs::read(&placed)?, V1, "{told}");
+    Ok(())
+}
+
+/// a drive that makes no links says so when sync copies files there: fat and exfat refuse both
+/// links, macos on exfat with its own ENOTSUP, which counts as a refusal too.
+#[test]
+fn a_drive_that_links_nothing_says_files_were_copied() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    sandbox.allow(&server.url);
+
+    let added = sandbox.run(&["add", &server.url])?;
+
+    let stderr = text(&added.stderr)?;
+    assert_eq!(added.status.code(), Some(0), "{stderr}");
+    let links = sandbox.links()?;
+    assert_eq!(
+        stderr.contains("cannot link files"),
+        !links.reflink && !links.hardlink,
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// a file sync takes from the data folder into a cache that lacks its bytes, for another path
+/// that needs them, is read again before sync links it, as any copy is: an edit made since the
+/// take, though it kept the file's size and time, stays.
+#[test]
+fn a_file_taken_into_the_cache_is_read_again_before_it_is_linked() -> Result {
+    use crate::support::{Running, wait_until};
+    let sandbox = Sandbox::new()?;
+    // only a placed hardlink can lose its link and be linked again; a clone or a copy stays
+    if !sandbox.links()?.hardlinks_read_only() {
+        return skipped(
+            "placed-hardlinks",
+            "this disk places no read-only file as a hardlink",
+        );
+    }
+    let routes = crate::support::Routes::start(vec![
+        ("/iris.csv".to_owned(), file(V1, "\"v1\"")),
+        ("/twin.csv".to_owned(), file(V1, "\"v1\"")),
+    ])?;
+    sandbox.allow(&routes.url);
+    fs::write(
+        sandbox.work().join("data.toml"),
+        format!(
+            "[datasets.iris]\nref = \"{0}/iris.csv\"\n\n[datasets.twin]\nref = \"{0}/twin.csv\"\n",
+            routes.url
+        ),
+    )?;
+    let synced = sandbox.run(&["sync"])?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    // a later state vouches for the files, so no read of a file as new as it proves one
+    let state = sandbox.work().join(".fetchloom").join("state");
+    sandbox.wait_for_a_later_time(fs::metadata(&state)?.modified()?)?;
+    let settled = sandbox.run(&["sync"])?;
+    assert_eq!(settled.status.code(), Some(0), "{}", text(&settled.stderr)?);
+    let data = sandbox.work().join("data");
+    let backup = sandbox.folder("backup")?;
+    crate::support::copy_apart(&data, &backup)?;
+    delete_folder(&data)?;
+    crate::support::copy_apart(&backup, &data)?;
+    let iris = data.join("iris").join("iris.csv");
+    let twin = data.join("twin").join("twin.csv");
+    delete(&twin)?;
+    let empty = sandbox.folder("empty cache")?;
+    let release = sandbox.folder("hold")?.join("release");
+    let held = sandbox.folder("hold")?.join("release.held");
+    let mut command = sandbox.command(&["sync", "--offline"]);
+    command
+        .env("FETCHLOOM_CACHE", &empty)
+        .env("FETCHLOOM_TEST_HOLD_LINK", &release);
+    let running = Running::start(&mut command)?;
+    wait_until("sync to link the copies", || Ok(held.exists()))?;
+    edit_keeping_look(&iris, b"sepal_length,species\n5.1,SETOSA\n")?;
+    fs::write(&release, b"")?;
+    let output = running.finish()?;
+
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("from data into the cache"), "{stderr}");
+    assert_eq!(fs::read(&twin)?, V1, "{stderr}");
+    assert_eq!(
+        fs::read(&iris)?,
+        b"sepal_length,species\n5.1,SETOSA\n",
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Linked data/iris"), "{stderr}");
+    Ok(())
+}
+
 /// a program reading a copy while sync links it keeps reading the bytes it opened: the link takes
 /// the copy's name in one step, and the copy lasts while it is open.
 #[test]

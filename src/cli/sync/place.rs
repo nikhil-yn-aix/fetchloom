@@ -414,9 +414,6 @@ pub(crate) struct Placing<'a> {
     /// were settled before the run, as [`Placing::vouch_rest`] says. only then does placing every
     /// file settle the project.
     vouched: bool,
-    /// files of the data folder this run read and found holding their pinned bytes, as taking
-    /// them into the cache does, so linking them to the cache reads none again.
-    proven: HashSet<String>,
 }
 
 impl<'a> Placing<'a> {
@@ -496,7 +493,6 @@ impl<'a> Placing<'a> {
             scope: scope.clone(),
             unlisted: plan::Unlisted::new(),
             vouched: *scope == Scope::All,
-            proven: HashSet::new(),
         })
     }
 
@@ -511,17 +507,6 @@ impl<'a> Placing<'a> {
     /// as reaching into an archive, since data.lock keeps no file an exclude left out.
     pub(crate) fn listed(&mut self, unlisted: plan::Unlisted) {
         self.unlisted = unlisted;
-    }
-
-    /// notes the files of the data folder this run read and found holding their pinned bytes, as
-    /// taking them into the cache reads them, so linking them to the cache reads none again.
-    pub(crate) fn proven(&mut self, paths: HashSet<String>) {
-        self.proven.extend(paths);
-    }
-
-    /// the files [`Placing::proven`] noted, for a placing decided again from the same survey.
-    pub(crate) fn take_proven(&mut self) -> HashSet<String> {
-        std::mem::take(&mut self.proven)
     }
 
     /// what the data folder held when this placing was decided, to decide again from.
@@ -1028,7 +1013,6 @@ impl<'a> Placing<'a> {
             scope,
             unlisted,
             vouched,
-            proven,
         } = self;
         let data_dir = project.data_dir(manifest)?;
         let mut placement = Placement::default();
@@ -1052,7 +1036,7 @@ impl<'a> Placing<'a> {
         let folders = swept(&scope, &targets, &actions);
         sweep(project, &mut placer, &survey, &wanted, folders.as_ref());
         let adding = told.map(|names| added_here(names, &targets, &actions));
-        let found = copies_to_link(&targets, &actions, &survey, &proven);
+        let found = copies_to_link(&targets, &actions, &survey);
         placement.notice(
             manifest, &targets, &actions, &survey, &scope, &unknown, &unlisted,
         );
@@ -1332,18 +1316,15 @@ struct ToLink<'t, 'a> {
 
 /// the files of `targets` that may be copies of their own sync can link to the cache, as
 /// `actions` leave them: kept files the state records as copies or as hardlinks that lost their
-/// other name, and files this run read and took as placed. those of a dataset that asks for copies
-/// stay as they are. `proven` names the files this run took into the cache, which it read too.
+/// other name, and files this run read and took as placed.
 fn copies_to_link<'t, 'a>(
     targets: &'t [Target<'a>],
     actions: &[Action],
     survey: &Survey,
-    proven: &HashSet<String>,
 ) -> Vec<ToLink<'t, 'a>> {
     targets
         .iter()
         .zip(actions)
-        .filter(|(target, _)| !target.copy)
         .filter_map(|(target, action)| match action {
             Action::Keep => {
                 let placed = survey.state.files.get(&target.path)?;
@@ -1351,7 +1332,7 @@ fn copies_to_link<'t, 'a>(
                 is_copy(placed, alone).then(|| ToLink {
                     target,
                     seen: placed.look,
-                    proven: placed.racy_intact.get().is_some() || proven.contains(&target.path),
+                    proven: placed.racy_intact.get().is_some(),
                     alone,
                 })
             }
@@ -1376,7 +1357,9 @@ fn copies_to_link<'t, 'a>(
 /// whether the file `placed` records is a copy of its own of its cached object that sync may
 /// link: placed read-only as a copy, or as a hardlink that is now `alone`, with no other name,
 /// and never found to hold other bytes or refused a link. a clone shares its blocks with the
-/// cache's copy already, and no look tells it from a copy, so it stays as it is.
+/// cache's copy already, and no look tells it from a copy, so it stays as it is. a dataset that
+/// asks for copies has each of its copies recorded writable, placed so or taken as placed while
+/// writable, so none is ever linked.
 fn is_copy(placed: &Placed, alone: bool) -> bool {
     !placed.writable
         && !placed.unlinkable
@@ -1397,13 +1380,12 @@ fn links_possible(folder: &Path, cache: &Path) -> bool {
 }
 
 /// whether a sync of `scope` with nothing else to do would link a file to the cache: a copy of its
-/// own, as [`is_copy`] tells, of a dataset placed by link, looking as recorded, whose object the
-/// cache holds out of doubt, where [`links_possible`]. the state and the survey tell which files
-/// may be such copies; a project with none pays nothing, and one that cannot link a look at two
-/// folders. a cache found holding none of their objects is noted in the state when `remember`, so
-/// later syncs look at the folders those objects would sit in rather than at every object, until
-/// the cache takes one; a folder changed in the last two seconds may change again within its
-/// clock's tick, so it is not noted.
+/// own, as [`is_copy`] tells, looking as recorded, whose object the cache holds out of doubt, where
+/// [`links_possible`]. the state and the survey tell which files may be such copies; a project
+/// with none pays nothing, and one that cannot link a look at two folders. a cache found holding
+/// none of their objects is noted in the state when `remember`, so later syncs look at the folders
+/// those objects would sit in rather than at every object, until the cache takes one; a folder
+/// changed in the last two seconds may change again within its clock's tick, so it is not noted.
 pub(crate) fn links_copies(
     project: &Project,
     manifest: &Manifest,
@@ -1423,10 +1405,6 @@ pub(crate) fn links_copies(
                     placed,
                     placed.method == Method::Hardlink && found.is_alone(path),
                 )
-                && manifest
-                    .datasets
-                    .get(&placed.dataset)
-                    .is_some_and(|entry| !entry.copy)
                 && found.disk.get(*path) == Some(&placed.look)
         })
         .map(|(_, placed)| placed)
@@ -1541,6 +1519,9 @@ fn link_copies(
         return changed;
     }
     let _span = tracing::debug_span!("link_copies", files = chosen.len()).entered();
+    // so a CLI test can change a copy between what proved its bytes and its link
+    #[cfg(debug_assertions)]
+    crate::stop::hold("FETCHLOOM_TEST_HOLD_LINK");
     let relinked = placer.relink_all(
         chosen.len(),
         |index| place::Relink {
@@ -2014,7 +1995,12 @@ fn adopt(
     placement: &mut Placement,
 ) {
     let destination = native(&project.root, &target.path);
-    let mut found = adoption(target, seen, &destination, cache, survey.started);
+    // so a CLI test can change the file between the plan that took it and its record
+    #[cfg(debug_assertions)]
+    crate::stop::hold("FETCHLOOM_TEST_HOLD_ADOPT");
+    // the plan takes a file of a dataset that asks for copies only while it is writable; a mode
+    // changed since is the person's, as after the run
+    let mut found = adoption(target, seen, &destination, cache, survey.started, true);
     if found.method != Method::Hardlink && !survey.state.files.contains_key(&target.path) {
         found.adopted = true;
         placement
@@ -2047,7 +2033,8 @@ pub(crate) fn take_in_place(
         };
         let destination = native(&project.root, &target.path);
         if holds_target(target, &seen, &destination) {
-            let mut found = adoption(target, seen, &destination, cache, survey.started);
+            let writable = now_writable(&destination);
+            let mut found = adoption(target, seen, &destination, cache, survey.started, writable);
             found.adopted = found.method != Method::Hardlink;
             survey.state.files.insert(target.path.clone(), found);
         } else {
@@ -2646,15 +2633,21 @@ fn placed(target: &Target, method: Method, look: Look, writable: bool, checked: 
 }
 
 /// the record of a file at `path` holding the target's bytes, a hardlink when it is the cached
-/// object, as a cut-off run leaves it, so the audit covers it and its read-only flag stays. a copy
-/// is recorded writable only for `copy = true`, so [`fits`] never replaces a file taken as placed
-/// for being writable.
-fn adoption(target: &Target, look: Look, path: &Path, cache: &Cache, checked: u64) -> Placed {
+/// object, as a cut-off run leaves it, so the audit covers it and its read-only flag stays, else a
+/// copy, found `writable` or not. a copy is recorded writable only for `copy = true`, so [`fits`]
+/// never replaces a file taken as placed for being writable.
+fn adoption(
+    target: &Target,
+    look: Look,
+    path: &Path,
+    cache: &Cache,
+    checked: u64,
+    writable: bool,
+) -> Placed {
     if same_file::is_same_file(path, cache.object_path(&target.sha256)).unwrap_or(false) {
         placed(target, Method::Hardlink, look, false, checked)
     } else {
-        let writable = target.copy && now_writable(path);
-        placed(target, Method::Copy, look, writable, checked)
+        placed(target, Method::Copy, look, target.copy && writable, checked)
     }
 }
 
@@ -3072,7 +3065,7 @@ mod tests {
                 copy,
                 file: &locked,
             };
-            let record = adoption(&target, now(&path).unwrap(), &path, &cache, 0);
+            let record = adoption(&target, now(&path).unwrap(), &path, &cache, 0, true);
             assert_eq!((record.method, record.writable), (Method::Copy, copy));
         }
     }
@@ -3136,7 +3129,6 @@ mod tests {
             scope: Scope::All,
             unlisted: plan::Unlisted::new(),
             vouched: true,
-            proven: HashSet::new(),
         };
 
         placing
@@ -3332,7 +3324,6 @@ mod tests {
             scope: Scope::All,
             unlisted: plan::Unlisted::new(),
             vouched: true,
-            proven: HashSet::new(),
         };
         placing
             .apply(
@@ -3402,7 +3393,6 @@ mod tests {
                 scope: Scope::All,
                 unlisted: plan::Unlisted::new(),
                 vouched: true,
-                proven: HashSet::new(),
             };
 
             let placed = placing.apply(
@@ -3476,7 +3466,6 @@ mod tests {
                 scope: Scope::All,
                 unlisted: plan::Unlisted::new(),
                 vouched: true,
-                proven: HashSet::new(),
             };
 
             let placed = placing.apply(
@@ -3555,7 +3544,6 @@ mod tests {
             scope: Scope::All,
             unlisted: plan::Unlisted::new(),
             vouched: true,
-            proven: HashSet::new(),
         };
 
         placing
@@ -3714,7 +3702,6 @@ mod tests {
             scope: Scope::All,
             unlisted: plan::Unlisted::new(),
             vouched: true,
-            proven: HashSet::new(),
         };
         let holding: Vec<String> = placing
             .holding()

@@ -12,7 +12,7 @@ use url::Url;
 
 use crate::account::{self, Account, KeyShape};
 use crate::error::{Error, Kind};
-use crate::net::{Api, Extra, Response};
+use crate::net::{Api, Extra, Response, Through};
 
 /// what one source may ask and link to, and the key it takes.
 pub(crate) struct Access {
@@ -453,6 +453,18 @@ pub(crate) static LIST: Access = Access {
     pace: &[],
 };
 
+/// a folder a web server lists, at its link: its listings and its files on the folder's own
+/// origin alone, and no key goes with them for the folder's sake.
+pub(crate) static FOLDER: Access = Access {
+    name: "a folder listing",
+    api: Origins::Written,
+    files: Origins::Written,
+    key: None,
+    sites: &[],
+    pages: no_page,
+    pace: &[],
+};
+
 /// files imported from a machine, which no source lists.
 pub(crate) static LOCAL: Access = Access {
     name: "imported files",
@@ -465,7 +477,7 @@ pub(crate) static LOCAL: Access = Access {
 };
 
 /// every source, in the order a link's page is matched to one.
-pub(super) static ALL: [&Access; 26] = [
+pub(super) static ALL: [&Access; 27] = [
     &ZENODO,
     &INVENIO,
     &DRYAD,
@@ -491,6 +503,7 @@ pub(super) static ALL: [&Access; 26] = [
     &BUCKET,
     &LINK,
     &LIST,
+    &FOLDER,
     &LOCAL,
 ];
 
@@ -639,6 +652,18 @@ impl<A: Api> Api for Scoped<'_, A> {
         async move {
             allowed?;
             self.api.get_once(url).await
+        }
+    }
+
+    fn get_through(
+        &self,
+        url: &Url,
+        through: &mut impl Through,
+    ) -> impl Future<Output = Result<Response, Error>> + Send {
+        let allowed = self.allows(url);
+        async move {
+            allowed?;
+            self.api.get_through(url, through).await
         }
     }
 
