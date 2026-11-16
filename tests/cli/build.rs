@@ -2136,6 +2136,43 @@ fn a_build_short_of_room_asks_first() -> Result {
     Ok(())
 }
 
+/// a step that removes the folder `{out}` stands for and puts a link to another folder in its
+/// place made no result: the build fails as for a link in the result, exit 60, and nothing of the
+/// other folder is taken in. on windows the folder is held while the step runs, so the step
+/// cannot remove it and fails itself.
+#[test]
+fn a_step_that_replaces_its_result_folder_fails_the_build() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let elsewhere = sandbox.folder("elsewhere")?;
+    fs::write(elsewhere.join("theirs.csv"), "someone's own bytes")?;
+    with(
+        &sandbox,
+        &server,
+        &recipe(&["replace-out", &word(&elsewhere)]),
+    )?;
+    let pinned = pins(&sandbox.work())?;
+
+    let output = build(&sandbox, &["--json", "build"])?;
+
+    assert_eq!(output.status.code(), Some(60), "{}", text(&output.stdout)?);
+    let document = json(&output)?;
+    let (kind, message, _, _, _) = error(&document);
+    assert_eq!(kind, "build.failed");
+    if cfg!(unix) {
+        assert_eq!(
+            message,
+            "clean put a link in place of the folder {out} stands for, so it made no result"
+        );
+    }
+    assert_eq!(pins(&sandbox.work())?, pinned);
+    assert_eq!(
+        fs::read(elsewhere.join("theirs.csv"))?,
+        b"someone's own bytes"
+    );
+    Ok(())
+}
+
 /// a step would stop at its first look at a disk below the floor, so the build refuses with
 /// `--yes` too, and its help never offers it.
 #[test]
@@ -2167,6 +2204,93 @@ fn a_build_below_the_floor_stops_before_any_step() -> Result {
     }
     assert_eq!(pins(&sandbox.work())?, pinned);
     assert_eq!(files(&sandbox.work().join("data"))?, data);
+    Ok(())
+}
+
+/// a step in a cache others may write runs in the folder TMPDIR names: when that is on another
+/// disk than the cache, the build says what its steps may take there too, their copies of what
+/// they read and their results, as it does for the cache's disk.
+#[cfg(unix)]
+#[test]
+fn a_build_says_what_it_takes_on_tmpdirs_disk() -> Result {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let sandbox = Sandbox::new()?;
+    let other = Path::new("/dev/shm");
+    let another = fs::metadata(other).is_ok_and(|found| {
+        found.is_dir() && fs::metadata(sandbox.work()).is_ok_and(|work| work.dev() != found.dev())
+    });
+    if !another {
+        return crate::support::skipped("another-disk", "/dev/shm is no other disk here");
+    }
+    let scratch = tempfile::tempdir_in(other)?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, COPY)?;
+    fs::set_permissions(sandbox.cache(), fs::Permissions::from_mode(0o770))?;
+
+    let output = building_in(&sandbox, &sandbox.work(), &["--yes", "build"])?
+        .env("TMPDIR", scratch.path())
+        .env("FETCHLOOM_TEST_FREE", "1000")
+        .env("FETCHLOOM_BUILD_FLOOR", "1B")
+        .output()?;
+
+    let told = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{told}");
+    assert!(
+        told.contains(
+            "      Needs what clean writes on the disk holding the cache, which has 1000 B free\n"
+        ),
+        "{told}"
+    );
+    assert!(
+        told.contains("      Needs up to 32 B, besides what clean writes, on the disk holding TMPDIR, which has 1000 B free\n"),
+        "{told}"
+    );
+    Ok(())
+}
+
+/// a result copied into the cache, as a step's is in a cache others may write, where the step
+/// runs in TMPDIR, and every step's is on windows, is weighed against `build_floor` before it is
+/// taken in: one that would leave less free on the cache's disk stops the build, as the floor
+/// stops a step, and data.lock stays as it was.
+#[test]
+fn a_result_that_would_pass_the_floor_is_not_taken_in() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    with(
+        &sandbox,
+        &server,
+        &recipe(&["write", "made.csv", "made by the step"]),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(sandbox.cache(), fs::Permissions::from_mode(0o770))?;
+    }
+    let pinned = pins(&sandbox.work())?;
+
+    let output = building_in(&sandbox, &sandbox.work(), &["--json", "--yes", "build"])?
+        .env("FETCHLOOM_TEST_FREE", "100")
+        .env("FETCHLOOM_BUILD_FLOOR", "90B")
+        .output()?;
+
+    assert_eq!(output.status.code(), Some(50), "{}", text(&output.stdout)?);
+    let document = json(&output)?;
+    let (kind, message, details, help, _) = error(&document);
+    assert_eq!(kind, "local.io", "{message}");
+    assert_eq!(
+        message,
+        "stopped clean: taking in the 16 B it made would leave the disk holding the cache less than the 90 B build_floor keeps free"
+    );
+    let free = format!(
+        "100 B is free on the disk holding {}",
+        sandbox.cache().display()
+    );
+    assert_eq!(details, [free.as_str()]);
+    assert!(
+        help.ends_with("data.lock and data/clean are as they were"),
+        "{help}"
+    );
+    assert_eq!(pins(&sandbox.work())?, pinned);
     Ok(())
 }
 
@@ -2352,6 +2476,53 @@ fn a_term_after_accept_marks_its_work_lets_it_finish() -> Result {
         "{stderr}"
     );
     assert_ne!(pins(&sandbox.work())?, pinned);
+    Ok(())
+}
+
+/// an accept stopped before it writes data.lock leaves the cache as it was: the kept rebuild is
+/// not recorded as its key's newest result, which a build with no pin, as in another clone, would
+/// take though no one accepted it.
+#[cfg(unix)]
+#[test]
+fn a_stopped_accept_records_no_result() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    with(&sandbox, &server, &recipe(&["random"]))?;
+    assert_eq!(build(&sandbox, &["build"])?.status.code(), Some(0));
+    let checked = json(&build(&sandbox, &["--json", "build", "--check"])?)?;
+    let step = &checked["result"]["steps"][0];
+    let hex = |field: &Value| {
+        field
+            .as_str()
+            .and_then(|text| text.strip_prefix("sha256:"))
+            .map(str::to_owned)
+            .ok_or_else(|| format!("no sha256 in {step}"))
+    };
+    let record = sandbox
+        .cache()
+        .join("builds")
+        .join(hex(&step["key"])?)
+        .join(hex(&step["candidate"])?);
+    let pinned = pins(&sandbox.work())?;
+    let release = sandbox.folder("hold")?.join("release");
+    let mut command = building_in(&sandbox, &sandbox.work(), &["build", "--accept"])?;
+    command.env("FETCHLOOM_TEST_HOLD_ACCEPT", &release);
+    let running = Running::start(&mut command)?;
+    let mut held = release.as_os_str().to_owned();
+    held.push(".held");
+    wait_until("the accept to pin the rebuild", || {
+        Ok(Path::new(&held).exists())
+    })?;
+
+    running.signal("-TERM")?;
+    running.wait_for("Stopping")?;
+    fs::write(&release, b"")?;
+
+    let output = running.finish()?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(130), "{stderr}");
+    assert_eq!(pins(&sandbox.work())?, pinned);
+    assert!(!record.exists(), "{} was recorded", record.display());
     Ok(())
 }
 

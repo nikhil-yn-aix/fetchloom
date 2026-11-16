@@ -268,13 +268,41 @@ fn tag(root: &Path, write: impl FnOnce(&Path, &[u8]) -> io::Result<()>) -> io::R
     }
 }
 
-/// writes `bytes` over the start of the file at `path`, made if missing, never through a link. a
-/// tag a stopped run cut short holds the start of the same bytes, so the file never holds others,
-/// whichever runs write it at once.
+/// writes `bytes` over the start of the file at `path`, made if missing, never through a link nor
+/// into a file with another name. a tag a stopped run cut short holds the start of the same bytes,
+/// so the file never holds others, whichever runs write it at once.
 fn write_over(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = open_unfollowed(path, true)?;
+    // a co-user of an empty shared cache, where anyone may link any file, could link one of yours
+    if name_count(&file)? > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} has another name, as a hardlink to a file elsewhere does, so fetchloom never writes it",
+                path.display()
+            ),
+        ));
+    }
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+/// how many names the open `file` has.
+fn name_count(file: &File) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(file.metadata()?.nlink())
+    }
+    #[cfg(windows)]
+    {
+        Ok(winapi_util::file::information(file)?.number_of_links())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(1)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -691,7 +719,11 @@ impl Cache {
 
     /// [`Cache::stated_md5`], with the S3 version the bytes were.
     pub(crate) fn stated(&self, md5: &Md5, url: &str) -> Option<Stated> {
-        let text = fs::read_to_string(self.stated_path(md5, url)).ok()?;
+        // a record is a line; one someone put there as a link or a pipe is none
+        let mut text = String::new();
+        read_unfollowed(&self.stated_path(md5, url))
+            .and_then(|file| file.take(4096).read_to_string(&mut text))
+            .ok()?;
         let mut words = text.split_whitespace();
         Some(Stated {
             digest: Sha256::from_hex(words.next()?)?,
@@ -1527,6 +1559,28 @@ pub(crate) mod tests {
         assert!(!tag.exists());
     }
 
+    /// a tag that has another name, as a hardlink a co-user of an empty shared cache put there
+    /// to a file of this user's would, is never written, so the other file stays as it was.
+    #[test]
+    fn a_tag_with_another_name_is_never_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let mine = dir.path().join("mine.txt");
+        fs::write(&mine, b"").unwrap();
+        let root = dir.path().join("cache");
+        fs::create_dir(&root).unwrap();
+        if fs::hard_link(&mine, root.join("CACHEDIR.TAG")).is_err() {
+            return crate::test_skips::skip("hardlinks", "this disk makes no hardlinks");
+        }
+
+        let refused = Cache::open(root).err().unwrap();
+
+        assert!(
+            refused.to_string().contains("has another name"),
+            "{refused}"
+        );
+        assert_eq!(fs::read(&mine).unwrap(), b"");
+    }
+
     #[test]
     fn unknown_files_in_the_cache_do_not_affect_upkeep() {
         let (_dir, cache) = cache();
@@ -2132,6 +2186,24 @@ pub(crate) mod tests {
             assert_eq!(cache.stated(&md5, url), Some(stated));
         }
         assert_eq!(cache.stated_md5(&md5, "https://example.org/other"), None);
+    }
+
+    /// a stated record someone put in a shared cache as a link, as to a pipe that would hold every
+    /// run reading it, is no record: it is never followed.
+    #[cfg(unix)]
+    #[test]
+    fn a_stated_md5_record_that_is_a_link_is_no_record() {
+        let (dir, cache) = cache();
+        let stored = store(&cache, b"abc");
+        let md5 = Md5::from_hex("900150983cd24fb0d6963f7d28e17f72").unwrap();
+        let url = "https://example.org/abc";
+        let theirs = dir.path().join("theirs");
+        fs::write(&theirs, format!("{} 3\n", stored.digest)).unwrap();
+        let path = cache.stated_path(&md5, url);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&theirs, &path).unwrap();
+
+        assert_eq!(cache.stated(&md5, url), None);
     }
 
     #[test]

@@ -841,11 +841,10 @@ impl<'a> Building<'a> {
         let ran = self.run(step, &staging)?;
         self.same_code(step)?;
         let most = self.context.settings.most_files.value;
-        let out = staging
-            .out_folder()
-            .map_err(|err| taken(name, err.into()))?;
+        let out = staging.out_folder().map_err(|fault| taken(name, fault))?;
         let found = capture::read(&out, most, threads, &self.context.stop)
             .map_err(|fault| taken(name, fault))?;
+        self.room_for(name, found.copies(cache))?;
         capture::publish(
             cache,
             &found,
@@ -853,7 +852,7 @@ impl<'a> Building<'a> {
             &self.context.stop,
             &self.context.work,
         )
-        .map_err(|fault| taken(name, fault))?;
+        .map_err(|fault| published(name, fault, cache))?;
         if expected.is_none_or(|expected| expected == found.tree) {
             cache.record_result(&key, &found.members).map_err(|err| {
                 Error::io(
@@ -938,6 +937,36 @@ impl<'a> Building<'a> {
             #[cfg(unix)]
             ended @ Ended::Signaled(_) => Err(failed(name, program, ended, &ran, &folder)),
         }
+    }
+
+    /// fails when taking `bytes` of the result of `name` into the cache, as copies, would leave
+    /// less free on the cache's disk than the floor: a step in TMPDIR wrote on another disk, which
+    /// the step's own watch looked at, and windows copies every file of a result in.
+    fn room_for(&self, name: &str, bytes: u64) -> Result<(), Error> {
+        let cache = self.work.cache.root();
+        let free = crate::space::free(cache);
+        let Some(free) = free.filter(|free| bytes > 0 && *free < bytes.saturating_add(self.floor))
+        else {
+            return Ok(());
+        };
+        Err(Error::new(
+            Kind::LocalIo,
+            format!(
+                "stopped {name}: taking in the {} it made would leave the disk holding the cache less than the {} build_floor keeps free",
+                units::size(bytes),
+                units::size(self.floor)
+            ),
+        )
+        .detail(format!(
+            "{} is free on the disk holding {}",
+            units::size(free),
+            cache.display()
+        ))
+        .help(format!(
+            "free space on that disk, or {}; data.lock and {} are as they were",
+            room::LOWER_FLOOR,
+            plan::folder(&self.manifest, name)
+        )))
     }
 
     /// fails when `step` changed its own code while it ran, since its result would answer code
@@ -1443,8 +1472,42 @@ fn taken(name: &str, fault: Fault) -> Error {
             format!("{name} wrote {path}, which changed while fetchloom read it"),
             "make sure nothing the step started still writes into {out} once it ends",
         ),
+        Refused::Replaced(did) => (
+            format!("{name} {did} the folder {{out}} stands for, so it made no result"),
+            "write the result into the folder {out} stands for, and leave the folder itself in place",
+        ),
     };
     Error::new(Kind::BuildFailed, message).help(help)
+}
+
+/// the error for a result of `name` that could not be put in `cache`: a disk or a quota that ran
+/// out is the cache's, which is said, since the step may have written on another, TMPDIR's.
+fn published(name: &str, fault: Fault, cache: &Cache) -> Error {
+    let full = |err: &io::Error| {
+        matches!(
+            err.kind(),
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+        )
+    };
+    let err = match fault {
+        Fault::Io(err) if full(&err) => err,
+        fault => return taken(name, fault),
+    };
+    let help = if err.kind() == io::ErrorKind::QuotaExceeded {
+        "free some of your files on the disk holding the cache, or ask for a larger disk quota there, then run the command again"
+    } else {
+        "free some space on the disk holding the cache, or set FETCHLOOM_CACHE to a folder on a bigger one, then run the command again"
+    };
+    let err = cache.explained(cache.root(), err);
+    Error::new(
+        Kind::LocalIo,
+        format!(
+            "could not take in what {name} wrote, copying it into the cache at {}: {}",
+            cache.root().display(),
+            crate::error::said(&err)
+        ),
+    )
+    .help(help)
 }
 
 /// how many of the files data.lock pins a rerun made as they are, with `against` after the count,
@@ -1535,6 +1598,38 @@ fn differs(manifest: &Manifest, steps: &[Done]) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a disk or a quota that runs out while a result is taken in is said to be the cache's, with
+    /// what to do there, since the step may have written on another disk, TMPDIR's.
+    #[test]
+    fn a_full_cache_is_named_when_a_result_is_taken_in() {
+        let (_dir, cache) = crate::cache::tests::cache();
+        for (kind, said, help) in [
+            (
+                io::ErrorKind::QuotaExceeded,
+                "disk quota exceeded",
+                "free some of your files on the disk holding the cache, or ask for a larger disk quota there, then run the command again",
+            ),
+            (
+                io::ErrorKind::StorageFull,
+                "no space left on device",
+                "free some space on the disk holding the cache, or set FETCHLOOM_CACHE to a folder on a bigger one, then run the command again",
+            ),
+        ] {
+            let full = io::Error::new(kind, said);
+
+            let error = published("bigout", Fault::Io(full), &cache);
+
+            assert_eq!(
+                error.message,
+                format!(
+                    "could not take in what bigout wrote, copying it into the cache at {}: {said}",
+                    cache.root().display()
+                )
+            );
+            assert_eq!(error.help.as_deref(), Some(help));
+        }
+    }
 
     /// a step runs in the project folder, so a relative TMPDIR, which fetchloom would take from its
     /// own working folder, would name another folder there, and an empty one names none: both count
