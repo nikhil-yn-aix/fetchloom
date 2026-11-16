@@ -4407,3 +4407,514 @@ fn a_lock_a_newer_fetchloom_wrote_asks_for_that_fetchloom() -> Result {
     }
     Ok(())
 }
+
+/// a project whose data.toml asks for a newer fetchloom in `required_version` stops every
+/// command that reads it with both versions and how to update, before any other key is read and
+/// with nothing written; a version in its range works as before.
+#[test]
+fn a_project_needing_a_newer_fetchloom_stops_every_command() -> Result {
+    let sandbox = Sandbox::new()?;
+    let folder = sandbox.folder("flowers")?;
+    fs::write(folder.join("sepals.csv"), b"length\n5.1\n")?;
+    let added = sandbox.run(&["add", "../flowers"])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let path = sandbox.work().join("data.toml");
+    let manifest = fs::read_to_string(&path)?;
+    let running = env!("CARGO_PKG_VERSION");
+    fs::write(
+        &path,
+        format!("required_version = \">={running}\"\n{manifest}"),
+    )?;
+    for command in [&["status", "--check"][..], &["sync"], &["lock", "--check"]] {
+        let output = sandbox.run(command)?;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{command:?}: {}",
+            text(&output.stderr)?
+        );
+    }
+    let needing = format!(
+        "required_version = \">=999.0\"\n{manifest}citation = \"a key a newer fetchloom reads\"\n"
+    );
+    fs::write(&path, &needing)?;
+    let lock = fs::read(sandbox.work().join("data.lock"))?;
+    let mirror = sandbox.folder("mirror")?;
+    let mirror = mirror.to_string_lossy();
+    for command in [
+        &["status"][..],
+        &["sync"],
+        &["lock"],
+        &["list"],
+        &["path", "flowers"],
+        &["add", "../flowers", "--as", "petals"],
+        &["remove", "flowers"],
+        &["exclude", "data/flowers/sepals.csv"],
+        &["drop", "flowers"],
+        &["export"],
+        &["push", "--to", &mirror],
+    ] {
+        let output = sandbox.run(&[&["--json"][..], command].concat())?;
+        assert_eq!(output.status.code(), Some(50), "{command:?}");
+        let error = &json(&output)?["errors"][0];
+        assert_eq!(error["kind"], "project.invalid", "{command:?}");
+        assert_eq!(
+            error["message"],
+            format!("this project needs fetchloom >=999.0, and this one is {running}"),
+            "{command:?}"
+        );
+        let help = error["help"].as_str().unwrap_or_default();
+        assert!(
+            help.starts_with(
+                "update fetchloom to a version that matches >=999.0, as https://nikhil-yn-aix.github.io/fetchloom/user/start/install/ shows, then run `fetchloom --json "
+            ),
+            "{command:?}: {help}"
+        );
+        assert_eq!(fs::read_to_string(&path)?, needing, "{command:?}");
+        assert_eq!(
+            fs::read(sandbox.work().join("data.lock"))?,
+            lock,
+            "{command:?}"
+        );
+    }
+    let output = sandbox.run(&["status"])?;
+    assert_eq!(
+        text(&output.stderr)?,
+        format!(
+            "error: this project needs fetchloom >=999.0, and this one is {running}\n  data.toml:1   required_version = \">=999.0\"\n  help: update fetchloom to a version that matches >=999.0, as https://nikhil-yn-aix.github.io/fetchloom/user/start/install/ shows, then run `fetchloom status` again\n"
+        )
+    );
+    Ok(())
+}
+
+/// big, imported from files, and small, each with its list in data.lock.d, then a clone that
+/// lacks big's list: gives the clone's folder and the part it lacks.
+fn clone_without_big(sandbox: &Sandbox) -> Result<(std::path::PathBuf, String)> {
+    for (name, files) in [("big", &["a.csv", "b.csv"][..]), ("small", &["c.csv"])] {
+        let folder = sandbox.folder(name)?;
+        for each in files {
+            fs::write(folder.join(each), each)?;
+        }
+        let added = listing_in(
+            sandbox,
+            &sandbox.work(),
+            &["add", &folder.to_string_lossy(), "--as", name],
+        )?;
+        assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    }
+    clone_without(sandbox, "big")
+}
+
+/// a sync while big waits leaves the project unsettled, so once big's list is back with data.lock
+/// as it was, as pulling the commit that adds data.lock.d brings it, status finds big missing and
+/// the next sync places it.
+#[test]
+fn a_list_that_comes_back_is_placed_by_the_next_sync() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (clone, part) = clone_without_big(&sandbox)?;
+    let synced = listing_in(&sandbox, &clone, &["sync"])?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    let lock = fs::read(clone.join("data.lock"))?;
+    fs::copy(sandbox.work().join(&part), clone.join(&part))?;
+    let checked = listing_in(&sandbox, &clone, &["status", "--check"])?;
+    assert_eq!(checked.status.code(), Some(1), "{}", text(&checked.stdout)?);
+    let synced = listing_in(&sandbox, &clone, &["sync"])?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        fs::read(clone.join("data/big/a.csv"))?,
+        b"a.csv",
+        "{stderr}"
+    );
+    assert_eq!(fs::read(clone.join("data.lock"))?, lock);
+    let checked = listing_in(&sandbox, &clone, &["status", "--check"])?;
+    assert_eq!(checked.status.code(), Some(0), "{}", text(&checked.stdout)?);
+    Ok(())
+}
+
+/// a waiting dataset whose table data.toml no longer has, deleted, renamed or changed, is no pin
+/// data.toml asks for: `lock` takes its entry out and says so, pins a new or changed table from
+/// its source, and `lock --check` passes after it, rather than `lock` saying all is up to date
+/// while `--check` fails.
+#[test]
+fn a_waiting_dataset_data_toml_no_longer_asks_for_goes() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = crate::support::Routes::start(vec![
+        (PATH.to_owned(), file(IRIS, "\"v1\"")),
+        ("/files/b.csv".to_owned(), file(b"b\n", "\"b1\"")),
+    ])?;
+    sandbox.allow(&routes.url);
+    for (name, path) in [("iris", PATH), ("b", "/files/b.csv")] {
+        let link = format!("{}{path}", routes.url);
+        let added = listing_in(&sandbox, &sandbox.work(), &["add", &link, "--as", name])?;
+        assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    }
+    let (clone, _) = clone_without(&sandbox, "iris")?;
+    // what iris serves now gives its list another name than the one the clone lacks
+    routes.change(vec![
+        (PATH.to_owned(), file(b"sepal_length\n9.9\n", "\"v2\"")),
+        ("/files/b.csv".to_owned(), file(b"b\n", "\"b1\"")),
+    ]);
+    let manifest = clone.join("data.toml");
+    let text_of = fs::read_to_string(&manifest)?;
+    let table = format!("[datasets.iris]\nref = \"{}{PATH}\"\n", routes.url);
+    assert!(text_of.contains(&table), "{text_of}");
+    let lock = fs::read(clone.join("data.lock"))?;
+    let selected = text_of.replace(&table, &format!("{table}select = \"*.csv\"\n"));
+    for (edited, would, said, pinned) in [
+        (
+            text_of.replace(&table, ""),
+            "Would remove iris from data.lock",
+            "Removed iris from data.lock",
+            None,
+        ),
+        (
+            text_of.replace("[datasets.iris]", "[datasets.flowers]"),
+            "Would remove iris from data.lock",
+            "Removed iris from data.lock",
+            Some("flowers"),
+        ),
+        (selected, "Would pin iris", "Pinned iris", Some("iris")),
+    ] {
+        fs::write(clone.join("data.lock"), &lock)?;
+        fs::write(&manifest, &edited)?;
+        let dry = listing_in(&sandbox, &clone, &["lock", "--dry-run"])?;
+        let stderr = text(&dry.stderr)?;
+        assert_eq!(dry.status.code(), Some(0), "{stderr}");
+        assert!(stderr.contains(would), "{stderr}");
+        let locked = listing_in(&sandbox, &clone, &["lock"])?;
+        let stderr = text(&locked.stderr)?;
+        assert_eq!(locked.status.code(), Some(0), "{stderr}");
+        assert!(stderr.contains(said), "{stderr}");
+        let written = fs::read_to_string(clone.join("data.lock"))?;
+        match pinned {
+            Some(name) => assert!(written.contains(&format!("name = \"{name}\"")), "{written}"),
+            None => assert!(!written.contains("name = \"iris\""), "{written}"),
+        }
+        let checked = listing_in(&sandbox, &clone, &["lock", "--check"])?;
+        assert_eq!(checked.status.code(), Some(0), "{}", text(&checked.stderr)?);
+    }
+    Ok(())
+}
+
+/// a sync that cannot get one dataset's files while big waits for its list places small alone:
+/// its error never counts big as placed, and it warns that big waits for its list.
+#[test]
+fn a_partial_sync_never_counts_a_waiting_dataset_as_placed() -> Result {
+    let sandbox = Sandbox::new()?;
+    let two = vec![b'y'; 1024];
+    let server = Server::start("/two.bin", vec![file(&two, "\"b\"")])?;
+    sandbox.allow(&server.url);
+    let added = listing_in(&sandbox, &sandbox.work(), &["add", &server.url])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let (clone, _) = clone_without_big(&sandbox)?;
+    delete(&crate::support::object(&sandbox.cache(), &two))?;
+    let output = listing_in(&sandbox, &clone, &["--json", "sync", "--offline"])?;
+    let document = json(&output)?;
+    assert_eq!(output.status.code(), Some(20), "{document}");
+    let details = document["errors"][0]["details"].to_string();
+    assert!(
+        details.contains("placed small, whose files are all on this machine")
+            && details.contains("two waits for files this run could not get"),
+        "{document}"
+    );
+    let result = &document["result"];
+    assert_eq!(
+        result["datasets"],
+        serde_json::json!(["small"]),
+        "{document}"
+    );
+    assert_eq!(result["waiting"], serde_json::json!(["two"]), "{document}");
+    assert!(
+        crate::support::warned(&document)
+            .iter()
+            .any(|warning| warning
+                .contains("the file list of big, which is not there, so big waits for it")),
+        "{document}"
+    );
+    assert_eq!(fs::read(clone.join("data/small/c.csv"))?, b"c.csv");
+    assert!(!clone.join("data/big").exists());
+    Ok(())
+}
+
+/// `list big` while big waits for its list says so, as status does, and never that data.lock has
+/// no pin of it or that a sync would lock it; `--json` names the part it waits for.
+#[test]
+fn list_of_a_waiting_dataset_says_it_waits() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (clone, part) = clone_without_big(&sandbox)?;
+    let listed = listing_in(&sandbox, &clone, &["list", "big"])?;
+    let shown = format!("{}{}", text(&listed.stdout)?, text(&listed.stderr)?);
+    assert_eq!(listed.status.code(), Some(0), "{shown}");
+    assert!(
+        shown.contains(&format!("Waiting big · its file list {part} is not there")),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("Unlocked") && !shown.contains("to lock it"),
+        "{shown}"
+    );
+    let listed = listing_in(&sandbox, &clone, &["--json", "list", "big"])?;
+    let document = json(&listed)?;
+    assert_eq!(
+        document["result"]["datasets"][0]["waiting"],
+        part.as_str(),
+        "{document}"
+    );
+    let listed = listing_in(&sandbox, &clone, &["--json", "list", "small"])?;
+    let document = json(&listed)?;
+    assert!(
+        document["result"]["datasets"][0].get("waiting").is_none(),
+        "{document}"
+    );
+    Ok(())
+}
+
+/// `add <folder>` of the files of big, an import that waits for its list, supplies big as `add
+/// <folder> --as big` does: its own files pin it again to the same list, which comes back, and
+/// other files are refused with the list it waits for, never told that big pins other files with
+/// help to remove it.
+#[test]
+fn adding_the_folder_of_a_waiting_import_supplies_it() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (clone, part) = clone_without_big(&sandbox)?;
+    let lock = fs::read_to_string(clone.join("data.lock"))?;
+    let other = sandbox.folder("elsewhere")?.join("big");
+    fs::create_dir(&other)?;
+    fs::write(other.join("a.csv"), "other bytes")?;
+    let own = sandbox.folder("big")?;
+    for (folder, code) in [(&other, 50), (&own, 0)] {
+        let folder = folder.to_string_lossy();
+        for args in [
+            &["--json", "add", &*folder][..],
+            &["--json", "add", &*folder, "--as", "big"],
+        ] {
+            delete(&clone.join(&part)).ok();
+            let added = listing_in(&sandbox, &clone, args)?;
+            let document = json(&added)?;
+            assert_eq!(added.status.code(), Some(code), "{args:?}: {document}");
+            // a pin made again takes the time it was made
+            let pins = |lock: &str| -> String {
+                lock.lines()
+                    .filter(|line| !line.starts_with("locked = "))
+                    .collect()
+            };
+            let written = fs::read_to_string(clone.join("data.lock"))?;
+            assert_eq!(pins(&written), pins(&lock), "{args:?}");
+            if code == 0 {
+                assert!(clone.join(&part).is_file(), "{args:?}: {document}");
+                continue;
+            }
+            assert_eq!(written, lock, "{args:?}");
+            let error = &document["errors"][0];
+            assert_eq!(error["kind"], "project.invalid", "{args:?}: {document}");
+            assert_eq!(
+                error["message"],
+                format!("data.lock names {part}, the file list of big, which is not there"),
+                "{args:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `add <link>` of iris, which data.toml has and which waits for its list, stops as `sync iris`
+/// does, naming the list it waits for, never saying its archives hold no files.
+#[test]
+fn adding_the_link_of_a_waiting_dataset_says_it_waits() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = crate::support::Routes::start(vec![
+        (PATH.to_owned(), file(IRIS, "\"v1\"")),
+        ("/files/b.csv".to_owned(), file(b"b\n", "\"b1\"")),
+    ])?;
+    sandbox.allow(&routes.url);
+    let link = format!("{}{PATH}", routes.url);
+    for (name, link) in [
+        ("iris", link.clone()),
+        ("b", format!("{}/files/b.csv", routes.url)),
+    ] {
+        let added = listing_in(&sandbox, &sandbox.work(), &["add", &link, "--as", name])?;
+        assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    }
+    let (clone, part) = clone_without(&sandbox, "iris")?;
+    let lock = fs::read(clone.join("data.lock"))?;
+    for args in [
+        &["--json", "add", &*link][..],
+        &["--json", "add", &*link, "--as", "iris"],
+    ] {
+        let added = listing_in(&sandbox, &clone, args)?;
+        let document = json(&added)?;
+        assert_eq!(added.status.code(), Some(50), "{args:?}: {document}");
+        assert_eq!(
+            document["errors"][0]["message"],
+            format!("data.lock names {part}, the file list of iris, which is not there"),
+            "{args:?}"
+        );
+        assert_eq!(fs::read(clone.join("data.lock"))?, lock, "{args:?}");
+    }
+    Ok(())
+}
+
+/// `lock --upgrade` while iris waits for its list never says every pin is up to date: iris was
+/// not asked, and its closing line says so.
+#[test]
+fn an_upgrade_names_a_waiting_dataset_it_did_not_ask() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = crate::support::Routes::start(vec![
+        (PATH.to_owned(), file(IRIS, "\"v1\"")),
+        ("/files/b.csv".to_owned(), file(b"b\n", "\"b1\"")),
+    ])?;
+    sandbox.allow(&routes.url);
+    for (name, path) in [("iris", PATH), ("b", "/files/b.csv")] {
+        let link = format!("{}{path}", routes.url);
+        let added = listing_in(&sandbox, &sandbox.work(), &["add", &link, "--as", name])?;
+        assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    }
+    let (clone, _) = clone_without(&sandbox, "iris")?;
+    let lock = fs::read(clone.join("data.lock"))?;
+    let upgraded = listing_in(&sandbox, &clone, &["lock", "--upgrade"])?;
+    let stderr = text(&upgraded.stderr)?;
+    assert_eq!(upgraded.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(
+            "Ok data.lock is already up to date, but iris waits for its file list and was not asked"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("nothing to do"), "{stderr}");
+    assert_eq!(fs::read(clone.join("data.lock"))?, lock);
+    Ok(())
+}
+
+/// big, waiting for its list, taken out of data.toml by hand: status says the next sync takes it
+/// out of data.lock, as for any dataset data.toml no longer has, and that sync does, so no later
+/// run warns that it waits.
+#[test]
+fn a_waiting_dataset_taken_out_of_data_toml_goes_at_the_next_sync() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (clone, _) = clone_without_big(&sandbox)?;
+    let synced = listing_in(&sandbox, &clone, &["sync"])?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    let manifest = clone.join("data.toml");
+    let kept: String = fs::read_to_string(&manifest)?
+        .split_inclusive("\n\n")
+        .filter(|table| !table.contains("[datasets.big]"))
+        .collect();
+    assert!(kept.contains("[datasets.small]"), "{kept}");
+    fs::write(&manifest, kept)?;
+    let status = listing_in(&sandbox, &clone, &["--json", "status"])?;
+    let document = json(&status)?;
+    assert_eq!(
+        document["result"]["removed"],
+        serde_json::json!(["big"]),
+        "{document}"
+    );
+    let status = listing_in(&sandbox, &clone, &["status"])?;
+    let shown = text(&status.stdout)?;
+    assert!(
+        shown.contains(
+            "Removed big · not in data.toml, so `fetchloom sync` takes it out of data.lock"
+        ),
+        "{shown}"
+    );
+    let synced = listing_in(&sandbox, &clone, &["sync"])?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("Removed big from data.lock"), "{stderr}");
+    assert!(!fs::read_to_string(clone.join("data.lock"))?.contains("name = \"big\""));
+    let again = listing_in(&sandbox, &clone, &["sync"])?;
+    let stderr = text(&again.stderr)?;
+    assert!(!stderr.contains("waits"), "{stderr}");
+    let checked = listing_in(&sandbox, &clone, &["status", "--check"])?;
+    assert_eq!(checked.status.code(), Some(0), "{}", text(&checked.stdout)?);
+    Ok(())
+}
+
+/// `push` of every dataset while big waits for its list pushes the rest and warns that big waits,
+/// as sync places the rest; `push big` stops at its missing list.
+#[test]
+fn a_push_of_every_dataset_leaves_a_waiting_one_out() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (clone, part) = clone_without_big(&sandbox)?;
+    let folder = sandbox.folder("mirror")?;
+    let mirror = folder.to_string_lossy();
+    for args in [
+        &["--json", "push", "--to", &*mirror, "--dry-run"][..],
+        &["--json", "push", "--to", &*mirror, "--yes"],
+    ] {
+        let pushed = listing_in(&sandbox, &clone, args)?;
+        let document = json(&pushed)?;
+        assert_eq!(pushed.status.code(), Some(0), "{args:?}: {document}");
+        assert!(
+            crate::support::warned(&document)
+                .iter()
+                .any(|warning| warning.contains("so big waits for it;")),
+            "{args:?}: {document}"
+        );
+    }
+    let object = crate::support::object(&folder, b"c.csv");
+    assert!(object.is_file(), "small's file is on the mirror");
+    let named = listing_in(
+        &sandbox,
+        &clone,
+        &["--json", "push", "big", "--to", &*mirror],
+    )?;
+    let document = json(&named)?;
+    assert_eq!(named.status.code(), Some(50), "{document}");
+    assert_eq!(
+        document["errors"][0]["message"],
+        format!("data.lock names {part}, the file list of big, which is not there")
+    );
+    Ok(())
+}
+
+/// `add <link> --as iris`, with or without `--no-sync`, while iris waits for its list stops at
+/// that list before asking its source, rather than resolving it and meeting the check every
+/// data.lock write makes.
+#[test]
+fn adding_as_a_waiting_dataset_asks_no_source() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = crate::support::Routes::start(vec![
+        (PATH.to_owned(), file(IRIS, "\"v1\"")),
+        ("/files/b.csv".to_owned(), file(b"b\n", "\"b1\"")),
+    ])?;
+    sandbox.allow(&routes.url);
+    let link = format!("{}{PATH}", routes.url);
+    for (name, link) in [
+        ("iris", link.clone()),
+        ("b", format!("{}/files/b.csv", routes.url)),
+    ] {
+        let added = listing_in(&sandbox, &sandbox.work(), &["add", &link, "--as", name])?;
+        assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    }
+    let (clone, part) = clone_without(&sandbox, "iris")?;
+    let asked = routes.requests().len();
+    for args in [
+        &["--json", "add", &*link, "--as", "iris", "--no-sync"][..],
+        &["--json", "add", &*link, "--as", "iris"],
+    ] {
+        let added = listing_in(&sandbox, &clone, args)?;
+        let document = json(&added)?;
+        assert_eq!(added.status.code(), Some(50), "{args:?}: {document}");
+        assert_eq!(
+            document["errors"][0]["message"],
+            format!("data.lock names {part}, the file list of iris, which is not there"),
+            "{args:?}"
+        );
+        assert_eq!(
+            routes.requests().len(),
+            asked,
+            "{args:?}: {:?}",
+            routes.requests()
+        );
+    }
+    // without --as the link is resolved first, to find which dataset it is
+    let added = listing_in(&sandbox, &clone, &["--json", "add", &link, "--no-sync"])?;
+    let document = json(&added)?;
+    assert_eq!(added.status.code(), Some(50), "{document}");
+    assert_eq!(
+        document["errors"][0]["message"],
+        format!("data.lock names {part}, the file list of iris, which is not there")
+    );
+    Ok(())
+}

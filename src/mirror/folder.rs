@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use super::{LARGEST_TREE, MARKER, MARKER_LINE, Wanted, below, is_marker};
+#[cfg(test)]
+use super::LARGEST_TREE;
+use super::{MARKER, MARKER_LINE, Wanted, below, is_marker, largest_tree};
 use crate::cache::{Cache, Copied, Stored};
 use crate::digest::{Block, Hasher, Sha256};
 use crate::place::Placer;
@@ -132,7 +134,7 @@ pub(crate) fn copy_all(
 
 /// the tree whose bytes hash to `tree` on the folder mirror at `root`, opened through the mirror's
 /// real folders as [`check_all`] opens a copy, read a block at a time and never past
-/// [`LARGEST_TREE`]. it fails on a read or a stop.
+/// [`largest_tree`]. it fails on a read or a stop.
 pub(crate) fn read_tree(root: &Path, tree: &Sha256, stop: &Stop) -> io::Result<Tree> {
     let path = place(root, "trees", tree);
     let mut file = match Placer::in_named_folder(root).open_read(&path) {
@@ -155,7 +157,7 @@ pub(crate) fn read_tree(root: &Path, tree: &Sha256, stop: &Stop) -> io::Result<T
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         };
-        if (bytes.len() + read) as u64 > LARGEST_TREE {
+        if (bytes.len() + read) as u64 > largest_tree() {
             tracing::debug!(path = %path.display(), "a tree past 64 MiB, so the archive itself is needed");
             return Ok(Tree::Absent);
         }
@@ -480,7 +482,11 @@ pub(crate) fn look(root: &Path) -> Result<State, Refused> {
     }
     let mut names = Vec::new();
     for entry in fs::read_dir(root).map_err(Refused::Failed)? {
-        names.push(entry.map_err(Refused::Failed)?.file_name());
+        let name = entry.map_err(Refused::Failed)?.file_name();
+        // finder and explorer write these into any folder opened, a usb disk's root holds others
+        if !name.to_str().is_some_and(crate::name::made_by_system) {
+            names.push(name);
+        }
     }
     let tmp = || fs::symlink_metadata(root.join(TMP)).is_ok_and(|found| found.is_dir());
     if names.is_empty() || (names.len() == 1 && names[0] == TMP && tmp()) {
@@ -578,6 +584,8 @@ pub(crate) struct Target {
     /// `tmp/` under them while it writes, which tells a later push whether it stopped.
     id: String,
     held: Option<(PathBuf, File)>,
+    /// the mirror's disk gives no locks, so this push writes without one, as add and sync do.
+    lockless: bool,
 }
 
 impl Target {
@@ -593,6 +601,7 @@ impl Target {
             sharded: false,
             id: push_id(),
             held: None,
+            lockless: false,
         };
         if state == State::Mirror {
             return Ok((target, false));
@@ -670,7 +679,7 @@ impl Target {
     /// name, as one started at the same moment can draw the same id, this push takes a new id and
     /// leaves the other's lock as it is.
     fn hold(&mut self) -> io::Result<()> {
-        if self.held.is_some() {
+        if self.held.is_some() || self.lockless {
             return Ok(());
         }
         loop {
@@ -678,8 +687,16 @@ impl Target {
             match self.placer.create_file(&lock, false) {
                 Ok(file) => {
                     // a push that sweeps may hold it a moment to see whether it is free
-                    file.lock()?;
-                    self.held = Some((lock, file));
+                    match crate::volume::lock(&file) {
+                        Ok(()) => self.held = Some((lock, file)),
+                        // its files then go by their age alone, as a stopped push's do
+                        Err(err) if crate::volume::gives_no_locks(&err) => {
+                            drop(file);
+                            let _ = self.placer.delete_file(&lock);
+                            self.lockless = true;
+                        }
+                        Err(err) => return Err(err),
+                    }
                     return Ok(());
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
@@ -695,13 +712,19 @@ impl Target {
     fn publish(&self, temp: &mut Temporary<'_>, item: &Item, there: There) -> Result<Put, Fault> {
         let name = place(&self.root, item.folder, &item.digest);
         let aside = match there {
-            There::Damaged => match self.placer.move_aside(&name) {
+            There::Damaged => match self.move_aside(&name) {
                 Ok(aside) => Some(aside),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => None,
                 Err(err) => return Err(Fault::Mirror(err)),
             },
             There::Absent | There::Present => None,
         };
+        #[cfg(test)]
+        if aside.is_some() && tests::killed_aside() {
+            return Err(Fault::Mirror(io::Error::other(
+                "killed between the renames",
+            )));
+        }
         let named = self.placer.move_back(&temp.path, &name);
         if named.is_ok() {
             temp.named = true;
@@ -720,6 +743,21 @@ impl Target {
             Ok(()) => Ok(Put::Copied),
             Err(_) if taken && holds(&name, item.size) => Ok(Put::Present),
             Err(err) => Err(Fault::Mirror(err)),
+        }
+    }
+
+    /// moves the damaged copy at `name` into `tmp/` under a name of this push's unfinished files,
+    /// so a kill before it goes leaves it where the next push's sweep removes it.
+    fn move_aside(&self, name: &Path) -> io::Result<PathBuf> {
+        loop {
+            let aside =
+                self.root
+                    .join(TMP)
+                    .join(format!(".{}-{:016x}.part", self.id, fastrand::u64(..)));
+            match self.placer.move_aside_to(name, &aside) {
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                moved => return moved.map(|()| aside),
+            }
         }
     }
 
@@ -850,32 +888,48 @@ impl Target {
     }
 
     /// removes the unfinished files pushes left in `tmp/` and the folders below it: at once those
-    /// of a push whose lock nobody holds now, which stopped, and any other a day older than `now`.
-    /// a link in place of such a folder is never followed. says how many went, and their bytes.
+    /// of a push whose lock nobody holds now, which stopped, and any other a day older than `now`
+    /// but those of a push whose lock is held, which is still writing. a link in place of such a
+    /// folder is never followed. says how many went, and their bytes.
     pub(crate) fn sweep(&self, now: SystemTime) -> (u64, u64) {
         let Ok(entries) = fs::read_dir(self.root.join(TMP)) else {
             return (0, 0);
         };
         let entries: Vec<fs::DirEntry> = entries.flatten().collect();
-        let stopped: Vec<(String, PathBuf)> = entries
-            .iter()
-            .filter_map(|entry| {
-                let name = entry.file_name();
-                let id = name.to_str()?.strip_prefix('.')?.strip_suffix(LOCK)?;
-                let free = is_id(id) && id != self.id && unlocked(&entry.path());
-                free.then(|| (id.to_owned(), entry.path()))
-            })
-            .collect();
+        let mut stopped: Vec<(String, PathBuf)> = Vec::new();
+        let mut writing = Vec::new();
+        for entry in &entries {
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix('.')?.strip_suffix(LOCK))
+                .filter(|id| is_id(id) && *id != self.id)
+            else {
+                continue;
+            };
+            if unlocked(&entry.path()) {
+                stopped.push((id.to_owned(), entry.path()));
+            } else {
+                writing.push(id.to_owned());
+            }
+        }
         let ids: Vec<&str> = stopped.iter().map(|(id, _)| id.as_str()).collect();
-        let mut swept = (0, 0);
+        let writing: Vec<&str> = writing.iter().map(String::as_str).collect();
+        let (mut swept, writers) = (
+            (0, 0),
+            Writers {
+                stopped: &ids,
+                writing: &writing,
+            },
+        );
         for entry in &entries {
             let shard = entry.file_name().to_str().is_some_and(is_shard)
                 && entry.file_type().is_ok_and(|kind| kind.is_dir());
             if !shard {
-                self.sweep_one(entry, now, &ids, &mut swept);
+                self.sweep_one(entry, now, &writers, &mut swept);
             } else if let Ok(inner) = fs::read_dir(entry.path()) {
                 for entry in inner.flatten() {
-                    self.sweep_one(&entry, now, &ids, &mut swept);
+                    self.sweep_one(&entry, now, &writers, &mut swept);
                 }
             }
         }
@@ -885,13 +939,13 @@ impl Target {
         swept
     }
 
-    /// removes `entry` when it is an unfinished file of a push among `stopped`, or a day older
-    /// than `now`, adding it to `swept`.
+    /// removes `entry` when it is an unfinished file of a push `writers` found stopped, or a day
+    /// older than `now` and of no push they found writing, adding it to `swept`.
     fn sweep_one(
         &self,
         entry: &fs::DirEntry,
         now: SystemTime,
-        stopped: &[&str],
+        writers: &Writers<'_>,
         swept: &mut (u64, u64),
     ) {
         let name = entry.file_name();
@@ -901,10 +955,14 @@ impl Target {
         let Ok(found) = entry.metadata() else {
             return;
         };
+        let id = writer(name);
+        if id.is_some_and(|id| writers.writing.contains(&id)) {
+            return;
+        }
         let old = found
             .modified()
             .is_ok_and(|modified| now.duration_since(modified).is_ok_and(|age| age > STALE));
-        let orphan = writer(name).is_some_and(|id| stopped.contains(&id));
+        let orphan = id.is_some_and(|id| writers.stopped.contains(&id));
         if (old || orphan) && self.placer.delete_file(&entry.path()).is_ok() {
             swept.0 += 1;
             swept.1 += found.len();
@@ -1021,9 +1079,21 @@ fn is_id(text: &str) -> bool {
     text.len() == 16 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// the pushes whose locks a sweep found in `tmp/`: stopped, their lock free, or still writing.
+struct Writers<'a> {
+    stopped: &'a [&'a str],
+    writing: &'a [&'a str],
+}
+
 /// whether nobody holds the lock at `path`, so the push that took it stopped without removing it.
 fn unlocked(path: &Path) -> bool {
-    read_unfollowed(path).is_ok_and(|file| file.try_lock().is_ok())
+    // nfs and smb lock byte ranges, so an exclusive lock needs a handle open to write; another
+    // account's lock file only opens to read, which is enough on a local disk
+    let file = match crate::volume::open_unfollowed(path, false) {
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => read_unfollowed(path),
+        opened => opened,
+    };
+    file.is_ok_and(|file| crate::volume::try_lock(&file).is_ok())
 }
 
 /// whether `name` is a plain file of `size` bytes, which a mirror's reader takes for its bytes
@@ -1270,6 +1340,14 @@ pub(crate) mod tests {
         /// what another push does to a mirror's folder between a look that found none and the
         /// next, once.
         static BETWEEN_LOOKS: Cell<Option<fn(&Path)>> = const { Cell::new(None) };
+        /// whether a push is killed once it moved a damaged copy aside, before the new copy takes
+        /// its name.
+        static KILLED_ASIDE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// whether a test kills the push between moving a damaged copy aside and naming the new one.
+    pub(super) fn killed_aside() -> bool {
+        KILLED_ASIDE.get()
     }
 
     /// runs what a test has another push do between two looks at `root`.
@@ -1695,6 +1773,21 @@ pub(crate) mod tests {
         ));
     }
 
+    /// what a system writes by itself, as finder's `.DS_Store` once the folder is opened or a usb
+    /// disk's own folders, leaves a folder that looks empty in finder or explorer new.
+    #[test]
+    fn a_folder_holding_only_what_the_system_wrote_is_new() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().join("usb");
+        fs::create_dir_all(root.join(".Spotlight-V100")).unwrap();
+        fs::create_dir_all(root.join(".fseventsd")).unwrap();
+        fs::write(root.join(".DS_Store"), b"finder").unwrap();
+        fs::write(root.join("Thumbs.db"), b"explorer").unwrap();
+        assert_eq!(look(&root).unwrap(), State::New);
+        fs::write(root.join("notes.txt"), b"mine").unwrap();
+        assert!(matches!(look(&root), Err(Refused::NotEmpty)));
+    }
+
     /// another push makes the folder, or the whole mirror, between this one's looks; this one takes
     /// it as new or as that mirror, and a later push finds one mirror with its marker.
     #[test]
@@ -1775,6 +1868,38 @@ pub(crate) mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(names, [wrong_name.file_name().unwrap()]);
+    }
+
+    /// a push killed after it moved a damaged copy aside leaves it where the next push's sweep
+    /// finds it, as it finds the rest a stopped push left, never beside the mirror's objects.
+    #[test]
+    fn a_damaged_copy_a_killed_push_moved_aside_goes_with_its_files() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().join("mirror");
+        mirror(&root, &[b"good"]);
+        let wrong = item(b"wrong");
+        let wrong_name = place(&root, OBJECTS, &wrong.digest);
+        fs::create_dir_all(wrong_name.parent().unwrap()).unwrap();
+        fs::write(&wrong_name, b"wrong, and longer").unwrap();
+        let (mut killed, _) = Target::open(&root, Arc::default()).unwrap();
+        killed.prepare(&[wrong]).unwrap();
+        KILLED_ASIDE.set(true);
+        let put = put_one(&killed, &wrong, b"wrong", There::Damaged);
+        KILLED_ASIDE.set(false);
+        assert!(put.is_err());
+        // a kill lets go of the push's lock and leaves its file
+        let (_, lock) = killed.held.take().unwrap();
+        drop(lock);
+        drop(killed);
+        let (mut next, _) = Target::open(&root, Arc::default()).unwrap();
+        next.prepare(&[wrong]).unwrap();
+        let swept = next.sweep(SystemTime::now());
+        assert_eq!(swept, (1, 17));
+        let fan: Vec<_> = fs::read_dir(wrong_name.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(fan, Vec::<std::ffi::OsString>::new());
     }
 
     /// when two pushes of one file run at once, the second to finish keeps the first one's copy.
@@ -1911,6 +2036,68 @@ pub(crate) mod tests {
             ]
         );
         drop(held);
+    }
+
+    /// a push still writing, its lock held, keeps every file it wrote, however long ago: a push of
+    /// a few terabytes to a usb disk writes for more than a day, and a second push meanwhile must
+    /// not take its files away.
+    #[test]
+    fn a_running_pushs_files_stay_however_old() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().join("mirror");
+        let (mut target, _) = Target::open(&root, std::sync::Arc::default()).unwrap();
+        target.prepare(&[]).unwrap();
+        let tmp = root.join(TMP);
+        let running = "fedcba9876543210";
+        let held = File::create(tmp.join(format!(".{running}{LOCK}"))).unwrap();
+        held.try_lock().unwrap();
+        let part = tmp.join(format!(".{running}-00000000000000bb.part"));
+        fs::write(&part, b"written a day ago").unwrap();
+        File::options()
+            .write(true)
+            .open(&part)
+            .unwrap()
+            .set_modified(SystemTime::now() - STALE * 2)
+            .unwrap();
+        assert_eq!(target.sweep(SystemTime::now()), (0, 0));
+        assert!(part.exists());
+        drop(held);
+    }
+
+    /// nfs and smb lock byte ranges, so a lock through a handle open only to read is refused: a
+    /// stopped push's lock is taken through one open to write, and its files still go at once.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_pushs_files_go_where_locks_need_a_writer() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().join("mirror");
+        let (mut target, _) = Target::open(&root, std::sync::Arc::default()).unwrap();
+        target.prepare(&[]).unwrap();
+        let tmp = root.join(TMP);
+        let stopped = "0123456789abcdef";
+        fs::write(tmp.join(format!(".{stopped}{LOCK}")), b"").unwrap();
+        let part = tmp.join(format!(".{stopped}-00000000000000aa.part"));
+        fs::write(&part, b"0123456789").unwrap();
+        crate::volume::LOCKS_NEED_A_WRITER.set(true);
+        let swept = target.sweep(SystemTime::now());
+        crate::volume::LOCKS_NEED_A_WRITER.set(false);
+        assert_eq!(swept, (1, 10));
+        assert!(!part.exists());
+    }
+
+    /// a disk that gives no locks, as lustre mounted with noflock, takes a push as add and sync
+    /// run there: without its lock, rather than failing to write anything.
+    #[test]
+    fn a_push_writes_on_a_disk_that_gives_no_locks() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().join("mirror");
+        let (mut target, _) = Target::open(&root, std::sync::Arc::default()).unwrap();
+        crate::volume::NO_LOCKS.set(true);
+        let prepared = target.prepare(&[]);
+        crate::volume::NO_LOCKS.set(false);
+        prepared.unwrap();
+        let lock = root.join(TMP).join(format!(".{}{LOCK}", target.id));
+        assert!(!lock.exists());
     }
 
     /// a push that drew the id of a push still writing, as two started together can, takes

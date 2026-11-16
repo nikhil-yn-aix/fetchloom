@@ -342,23 +342,22 @@ async fn sync_held(
         .within(scope)
         .filling()
         .verifying(args.verify);
+    let run = Run {
+        upgrade: Upgrade::Nothing,
+        force: args.force,
+        verify: args.verify,
+        read: Read::Settled(&seen),
+    };
     let Outcome {
         lock_changed,
         pins,
         placed: placement,
-    } = sync_all(
-        &work,
-        &manifest,
-        old,
-        None,
-        Run {
-            upgrade: Upgrade::Nothing,
-            force: args.force,
-            verify: args.verify,
-            read: Read::Settled(&seen),
-        },
-    )
-    .await?;
+    } = waited(
+        &context.output,
+        &waiting,
+        &work.scope,
+        sync_all(&work, &manifest, old, None, run).await,
+    )?;
     // a project that became a git repository after its add gets its ignore rule now
     ignore_data(&work, &manifest, begins)?;
     let closing = closing(
@@ -385,6 +384,20 @@ async fn sync_held(
 /// the datasets of `lock` that wait for their file list.
 fn waiting_in(lock: &Lock) -> Vec<lock::Waiting> {
     lock.still_waiting().cloned().collect()
+}
+
+/// `result`, having warned of `waiting` in `scope` first when it failed, as the report of a run
+/// that ends well does.
+fn waited<T>(
+    output: &Output,
+    waiting: &[lock::Waiting],
+    scope: &Scope,
+    result: Result<T, Error>,
+) -> Result<T, Error> {
+    if result.is_err() {
+        tell_waiting(output, waiting, scope);
+    }
+    result
 }
 
 /// data.toml's `text` as [`manifest::read_plain`] reads it, with its SHA-256, for a plain sync of
@@ -439,8 +452,11 @@ async fn sync_plain(
             verify: false,
             read: Read::Settled(&seen),
         };
-        let outcome = sync_surveyed(&work, &whole, old, None, run, survey).await?;
-        (Some(whole), outcome)
+        let outcome = sync_surveyed(&work, &whole, old, None, run, survey).await;
+        (
+            Some(whole),
+            waited(&context.output, &waiting, &work.scope, outcome)?,
+        )
     };
     let manifest = whole.as_ref().unwrap_or(plain);
     let Outcome {
@@ -698,8 +714,9 @@ fn closing(
     Closing { verb, text, next }
 }
 
-/// the datasets a sync of every dataset places that wait for their file lists, which have nothing
-/// in place, as their warning says; none for a sync of named datasets.
+/// the datasets a sync of every dataset places that wait for their file lists, whose files, any
+/// placed before included, it leaves as they are, as their warning says; none for a sync of named
+/// datasets.
 fn waiting_named(waiting: &[lock::Waiting], manifest: &Manifest, scope: &Scope) -> Vec<String> {
     if *scope != Scope::All {
         return Vec::new();
@@ -712,7 +729,7 @@ fn waiting_named(waiting: &[lock::Waiting], manifest: &Manifest, scope: &Scope) 
 }
 
 /// the last line of a sync of `scope` that changed something, as its verb and text. the datasets
-/// `waiting` for their file lists placed nothing, so they are named apart.
+/// `waiting` for their file lists were left as they were, so they are named apart.
 fn synced(
     manifest: &Manifest,
     scope: &Scope,
@@ -913,9 +930,23 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
             committed(&project)
         ));
     } else {
-        context
-            .output
-            .done("Ok", "data.lock is already up to date, nothing to do");
+        // an upgrade asks no source of a dataset waiting for its list
+        let unasked: Vec<&str> = lock
+            .still_waiting()
+            .map(|waiting| waiting.name.as_str())
+            .filter(|name| upgrade.includes(name))
+            .collect();
+        let text = match unasked.as_slice() {
+            [] => "data.lock is already up to date, nothing to do".to_owned(),
+            [one] => format!(
+                "data.lock is already up to date, but {one} waits for its file list and was not asked"
+            ),
+            many => format!(
+                "data.lock is already up to date, but {} wait for their file lists and were not asked",
+                units::listed(many, "and")
+            ),
+        };
+        context.output.done("Ok", &text);
     }
     Ok(Report {
         project: project.root,

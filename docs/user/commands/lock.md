@@ -46,6 +46,8 @@ a passing `lock --check` ends with `Ok data.lock matches data.toml` on stderr, a
 
 an [import](add.md#files-on-this-machine) has no source with a newer version: `--upgrade <name>` naming one exits 10 with `reference.unresolved`, and `--upgrade` alone keeps it as data.lock pins it and says so with a `Skipped` line.
 
+a dataset that [waits for its file list](../reference/data-lock.md#big-datasets) is not asked either: `--upgrade <name>` naming one stops with `project.invalid`, exit 50, and `--upgrade` alone keeps it and, when nothing else changed, ends `Ok data.lock is already up to date, but iris waits for its file list and was not asked`.
+
 a change of `select` or `exclude` lists the version data.lock already resolved, not a newer one. an `extract` change alone keeps the pinned files and lists nothing again; it needs the network only for archives the cache lacks. changing `ref`, deleting the lock or an upgrade resolves the reference in data.toml anew. [the spec hash](../reference/data-lock.md#the-spec-hash) defines these rules.
 
 after an upgrade, run `fetchloom sync` to place the new inputs, and commit `data.lock`. a pin that did not change keeps its `locked` time.
@@ -61,6 +63,6 @@ after an upgrade, run `fetchloom sync` to place the new inputs, and commit `data
 | 0 | pins were updated, a merge was written or a check passed |
 | 1 | `lock.outdated`: a stale lock under `--check`; `unconfirmed`: a merge that needs a choice |
 | 2 | incompatible options, or `--ours` and `--theirs` without conflict lines or naming a dataset that needs no choice |
-| 50 | `project.invalid`: conflict lines out of git's order, a side that does not read, a pin read from the conflict lines that does not read whole, or a `[project]` part that differs on both sides |
+| 50 | `project.invalid`: a dataset whose file list `data.lock.d` lacks, under `--check` or named by `--upgrade`; conflict lines out of git's order, a side that does not read, a pin read from the conflict lines that does not read whole, or a `[project]` part that differs on both sides |
 
 resolution, download and local failures use the [shared exit codes](../reference/exit-codes.md).
