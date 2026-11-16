@@ -157,15 +157,18 @@ pub(super) fn remind_lists(context: &Context) {
     } else {
         ""
     };
+    let add = crate::suggested::git(root, "add data.lock.d");
     if output.shows_next() {
         output.next(&format!(
-            "run `git add data.lock.d` before you commit: git does not have {named}{since}"
+            "run `{add}` before you commit: git does not have {named}{since}"
         ));
     } else {
         output.warn_detailed(
             Warning::GitLockPartUntracked,
             &format!("git does not have {named}{since}"),
-            Some("run `git add data.lock.d` before you commit, since `git commit -a` leaves new files out"),
+            Some(&format!(
+                "run `{add}` before you commit, since `git commit -a` leaves new files out"
+            )),
             &missing,
         );
     }
@@ -275,7 +278,7 @@ pub(super) fn warn_recipe_code(output: &Output, project: &Project, manifest: &Ma
         .filter(|file| !in_git(&known.tracked, &file.file, ""))
         .partition(|file| in_git(&known.untracked, &file.file, "/"));
     for (files, ignored) in [(untracked, false), (ignored, true)] {
-        let Some((said, help)) = uncommitted(&files, ignored) else {
+        let Some((said, help)) = uncommitted(&project.root, &files, ignored) else {
             continue;
         };
         output.warn_detailed(
@@ -301,7 +304,7 @@ fn in_git(listed: &std::collections::HashSet<String>, file: &str, end: &str) -> 
             .any(|(at, _)| listed.contains(&format!("{}{end}", &file[..at])))
 }
 
-fn uncommitted(files: &[Uncommitted<'_>], ignored: bool) -> Option<(String, String)> {
+fn uncommitted(root: &Path, files: &[Uncommitted<'_>], ignored: bool) -> Option<(String, String)> {
     let first = files.first()?;
     let mut recipes: Vec<&str> = files
         .iter()
@@ -327,16 +330,20 @@ fn uncommitted(files: &[Uncommitted<'_>], ignored: bool) -> Option<(String, Stri
         words.join(" ")
     };
     let since = format!("a clone without {it} cannot build {recipes} from the same code");
+    let git = |words: String| crate::suggested::git(root, &words);
     if ignored {
         let add = if files.len() <= NAMED_CODE {
             format!(
-                "`git add -f {}`",
-                words(&mut files.iter().map(|file| &*file.file))
+                "`{}`",
+                git(format!(
+                    "add -f {}",
+                    words(&mut files.iter().map(|file| &*file.file))
+                ))
             )
         } else {
             format!(
-                "`git add -f`, as `git add -f {}`",
-                super::shell_word(&first.file)
+                "`git add -f`, as `{}`",
+                git(format!("add -f {}", super::shell_word(&first.file)))
             )
         };
         return Some((
@@ -351,7 +358,10 @@ fn uncommitted(files: &[Uncommitted<'_>], ignored: bool) -> Option<(String, Stri
     };
     Some((
         format!("git does not have {what}"),
-        format!("run `git add {add}`, then commit {it}, since {since}"),
+        format!(
+            "run `{}`, then commit {it}, since {since}",
+            git(format!("add {add}"))
+        ),
     ))
 }
 
@@ -1305,7 +1315,8 @@ fn check(
                 stale.push(format!("{name} changed in data.toml"));
             }
             Some(Some(Drift::Extract)) => stale.push(format!(
-                "{name} changed extract in data.toml; `fetchloom lock` needs no network for it while its archives are cached"
+                "{name} changed extract in data.toml; `{}` needs no network for it while its archives are cached",
+                super::project::command("lock")
             )),
             Some(None) => {}
         }
@@ -1818,7 +1829,7 @@ pub(super) fn find(output: &Output) -> Result<Project, Error> {
             );
             let below = projects_below(&here);
             let Some(first) = below.first() else {
-                return error.help("run `fetchloom add <link>` to start a project here, or give -C the folder of a project outside this repository, as in `fetchloom -C <folder> <command>`");
+                return error.help(format!("run `{}` to start a project here, or give -C the folder of a project outside this repository, as in `fetchloom -C <folder> <command>`", command("add <link>")));
             };
             // after -C, the folder below it is named whole, as the run's own folder is
             let run = super::typed::in_folder(first).map_or_else(
@@ -1843,7 +1854,7 @@ pub(super) fn find(output: &Output) -> Result<Project, Error> {
             Kind::ProjectInvalid,
             "there is no data.toml in this folder or any folder above it",
         )
-        .help("run `fetchloom add <link>` to start a project here"),
+        .help(format!("run `{}` to start a project here", command("add <link>"))),
     })?;
     tracing::debug!(root = %project.root.display(), "found data.toml");
     if project.root != here {

@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// the folder a run given `-C` works in, quoted for a shell. unset without `-C`, as in tests.
@@ -29,6 +30,23 @@ pub(crate) fn command(words: &str) -> String {
         Some(directory) => format!("fetchloom -C {directory} {words}"),
         None => format!("fetchloom {words}"),
     })
+}
+
+/// whether the run was given `-C`, so a path from the folder it worked in names another file
+/// from the folder the person ran it in.
+pub(crate) fn ran_elsewhere() -> bool {
+    DIRECTORY.get().is_some()
+}
+
+/// `git` and `words` for the project at `root`, the paths in `words` given from there: after a
+/// run given `-C`, with git's own `-C` and the project's folder, so it finds the same repository
+/// from the folder the person ran in.
+pub(crate) fn git(root: &std::path::Path, words: &str) -> String {
+    if ran_elsewhere() {
+        format!("git -C {} {words}", shell_folder_path(root))
+    } else {
+        format!("git {words}")
+    }
 }
 
 /// `fetchloom` and `words`, for a command that reads no project, as `auth` and `help` do, so it
@@ -140,6 +158,15 @@ pub(crate) fn shell_folder(word: &str) -> Cow<'_, str> {
     shell_word(word)
 }
 
+/// [`shell_folder`] for a folder as the system names it: one whose name is not UTF-8 text is
+/// withheld, since a command could only name another, and its line shows it as near as text can.
+pub(crate) fn shell_folder_path(folder: &std::path::Path) -> String {
+    match folder.to_str() {
+        Some(folder) => shell_folder(folder).into_owned(),
+        None => withhold(FOLDER, &folder.to_string_lossy()),
+    }
+}
+
 /// every word withheld so far, between its marks, as [`withhold`] wrote it: marks a name in a
 /// listing or a project file holds outside a command are text, which [`withheld`] leaves be.
 static SPANS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
@@ -206,62 +233,101 @@ pub(crate) fn safe_on_windows(word: &str) -> bool {
     ])
 }
 
-/// `text` with each word [`shell_word`] withheld named by a placeholder, `<file>`, `<folder>` or
-/// `<name>`, which no shell runs and `--json`'s fix never offers, and a line for each saying which
-/// name it stands for. marks a name holds outside a command stay as they are.
+/// `text` with each word [`shell_word`] withheld named by a placeholder, as [`Withheld::place`]
+/// names it, and a line for each saying which name it stands for.
 pub(crate) fn withheld(text: &str) -> (Cow<'_, str>, Vec<String>) {
-    if !text.contains(OPEN) {
-        return (Cow::Borrowed(text), Vec::new());
+    Withheld::default().place(text, &[])
+}
+
+/// the words withheld from the commands of one error, warning or run, with the placeholder that
+/// names each, so all its texts name one word alike and say once which word it stands for.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Withheld {
+    /// each word, its placeholder, and whether a line said which word it stands for yet.
+    named: Vec<(String, String, bool)>,
+}
+
+impl Withheld {
+    /// `text` with each word [`shell_word`] withheld named by a placeholder, `<file>`, `<folder>`
+    /// or `<name>`, in double quotes, so no shell reads it as a redirection from a file of its
+    /// name, and `--json`'s fix never offers it, and a line for each word no line named yet. a
+    /// placeholder `text` or `others`, the other texts of the same error, hold already, as an
+    /// example does, names another word. marks a name holds outside a command stay as they are.
+    pub(crate) fn place<'t>(
+        &mut self,
+        text: &'t str,
+        others: &[&str],
+    ) -> (Cow<'t, str>, Vec<String>) {
+        if !text.contains(OPEN) {
+            return (Cow::Borrowed(text), Vec::new());
+        }
+        let mut shown = String::with_capacity(text.len());
+        let mut lines = Vec::new();
+        let mut rest = text;
+        while let Some(start) = rest.find(OPEN) {
+            shown.push_str(&rest[..start]);
+            let Some(span) = span_at(&rest[start..]) else {
+                shown.push(OPEN);
+                rest = &rest[start + OPEN.len_utf8()..];
+                continue;
+            };
+            let mut marked = span[OPEN.len_utf8()..span.len() - CLOSE.len_utf8()].chars();
+            let base = match marked.next() {
+                Some(FILE) => "file",
+                Some(FOLDER) => "folder",
+                _ => "name",
+            };
+            let word = marked.as_str();
+            let known = self.named.iter().position(|(seen, _, _)| seen == word);
+            let at = known.unwrap_or_else(|| {
+                // each placeholder taken needs a `<` in some text or a word named before, so one
+                // past their count is free
+                let taken = std::iter::once(text)
+                    .chain(others.iter().copied())
+                    .map(|other| other.matches('<').count())
+                    .sum::<usize>()
+                    + self.named.len();
+                let free = |placeholder: &String| {
+                    std::iter::once(text)
+                        .chain(others.iter().copied())
+                        .all(|other| !other.contains(placeholder.as_str()))
+                        && self.named.iter().all(|(_, given, _)| given != placeholder)
+                };
+                let placeholder = (1..=taken + 1)
+                    .map(|count| match count {
+                        1 => format!("<{base}>"),
+                        count => format!("<{base} {count}>"),
+                    })
+                    .find(free)
+                    .unwrap_or_default();
+                self.named.push((word.to_owned(), placeholder, false));
+                self.named.len() - 1
+            });
+            let (word, placeholder, told) = &mut self.named[at];
+            if !*told {
+                lines.push(format!(
+                    "{placeholder} is {word}, which no command here can hold safely"
+                ));
+                *told = true;
+            }
+            let _ = write!(shown, "\"{placeholder}\"");
+            rest = &rest[start + span.len()..];
+        }
+        shown.push_str(rest);
+        (Cow::Owned(shown), lines)
     }
-    let mut shown = String::with_capacity(text.len());
-    let mut named: Vec<(&str, String)> = Vec::new();
-    let mut lines = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find(OPEN) {
-        shown.push_str(&rest[..start]);
-        let Some(span) = span_at(&rest[start..]) else {
-            shown.push(OPEN);
-            rest = &rest[start + OPEN.len_utf8()..];
-            continue;
-        };
-        let after = &rest[start + OPEN.len_utf8()..];
-        let end = span.len() - OPEN.len_utf8() - CLOSE.len_utf8();
-        let mut marked = after[..end].chars();
-        let base = match marked.next() {
-            Some(FILE) => "file",
-            Some(FOLDER) => "folder",
-            _ => "name",
-        };
-        let word = marked.as_str();
-        let seen = named
-            .iter()
-            .find(|(seen, _)| *seen == word)
-            .map(|(_, placeholder)| placeholder.clone());
-        let placeholder = seen.unwrap_or_else(|| {
-            // one the text holds already, as a help told before does, names another word; each
-            // taken one needs a `<`, so one past their count is free
-            let taken = text.matches('<').count() + named.len();
-            let placeholder = (1..=taken + 1)
-                .map(|count| match count {
-                    1 => format!("<{base}>"),
-                    count => format!("<{base} {count}>"),
-                })
-                .find(|placeholder| {
-                    !text.contains(placeholder.as_str())
-                        && named.iter().all(|(_, taken)| taken != placeholder)
-                })
-                .unwrap_or_default();
-            lines.push(format!(
-                "{placeholder} is {word}, which no command here can hold safely"
-            ));
-            named.push((word, placeholder.clone()));
-            placeholder
-        });
-        shown.push_str(&placeholder);
-        rest = &after[end + CLOSE.len_utf8()..];
+
+    /// the same placeholders, each said again in the next text that shows it, as a failure of
+    /// its own needs.
+    pub(crate) fn untold(&self) -> Withheld {
+        Withheld {
+            named: self
+                .named
+                .iter()
+                .map(|(word, placeholder, _)| (word.clone(), placeholder.clone(), false))
+                .collect(),
+        }
     }
-    shown.push_str(rest);
-    (Cow::Owned(shown), lines)
 }
 
 /// `text` with each word [`shell_word`] withheld given back as it is, for a name shown where no
@@ -551,7 +617,7 @@ pub(crate) mod tests {
         let (shown, lines) = withheld(&help);
         assert_eq!(
             shown,
-            "run `fetchloom -C <folder> exclude <file>`, then `fetchloom -C <folder> sync`; or `fetchloom get <name>`"
+            r#"run `fetchloom -C "<folder>" exclude "<file>"`, then `fetchloom -C "<folder>" sync`; or `fetchloom get "<name>"`"#
         );
         assert_eq!(
             lines,
@@ -569,7 +635,7 @@ pub(crate) mod tests {
         assert_eq!(
             withheld(&again),
             (
-                Cow::Owned(format!("{shown}; then run `fetchloom path <file 2>`")),
+                Cow::Owned(format!("{shown}; then run `fetchloom path \"<file 2>\"`")),
                 vec!["<file 2> is data/a&b.csv, which no command here can hold safely".to_owned()]
             )
         );
@@ -595,7 +661,7 @@ pub(crate) mod tests {
             assert_eq!(
                 withheld(&command),
                 (
-                    Cow::Owned("run `fetchloom exclude <file>`".to_owned()),
+                    Cow::Owned(r#"run `fetchloom exclude "<file>"`"#.to_owned()),
                     vec![format!(
                         "<file> is {written}, which no command here can hold safely"
                     )]
@@ -606,7 +672,7 @@ pub(crate) mod tests {
         assert_eq!(
             withheld(&format!("in {}", shell_folder(&format!("a{OPEN}b")))),
             (
-                Cow::Owned("in <folder>".to_owned()),
+                Cow::Owned(r#"in "<folder>""#.to_owned()),
                 vec![r"<folder> is a\u{f8e0}b, which no command here can hold safely".to_owned()]
             )
         );
@@ -631,7 +697,7 @@ pub(crate) mod tests {
             withheld(&help),
             (
                 Cow::Owned(format!(
-                    "bring data/a{OPEN}b back: run `fetchloom exclude <name>`"
+                    "bring data/a{OPEN}b back: run `fetchloom exclude \"<name>\"`"
                 )),
                 vec!["<name> is x&y.csv, which no command here can hold safely".to_owned()]
             )
@@ -658,7 +724,7 @@ pub(crate) mod tests {
         assert_eq!(
             withheld(&help),
             (
-                Cow::Owned("run `git rm <file> <file 2>`, then commit".to_owned()),
+                Cow::Owned(r#"run `git rm "<file>" "<file 2>"`, then commit"#.to_owned()),
                 vec![
                     r"<file> is data.lock.d/a\u{f8e0}b.aaaaaaaaaaaa.tsv.zst, which no command here can hold safely".to_owned(),
                     r#"<file 2> is data.lock.d/c\u{f8e1}$(mkdir PWNED)"'.bbbbbbbbbbbb.tsv.zst, which no command here can hold safely"#.to_owned(),
@@ -667,13 +733,59 @@ pub(crate) mod tests {
         );
     }
 
+    /// a placeholder stands where a name was, as `exclude "<file>" after` shows it, and a shell
+    /// reads it as a word, never as a redirection from a file of its name into the word after it.
+    #[cfg(unix)]
+    #[test]
+    fn a_placeholder_redirects_nothing_in_a_unix_shell() {
+        let folder = tempfile::tempdir().unwrap();
+        let there = ["file", "folder", "name"];
+        for name in there {
+            std::fs::write(folder.path().join(name), "mine").unwrap();
+        }
+        let crafted = format!("data/a{OPEN}b.csv");
+        let printed = format!("printf '%s\\n' {} after", shell_word(&crafted));
+        let (line, _) = withheld(&printed);
+        for shell in [
+            &["bash", "--norc", "--noprofile", "-c"][..],
+            &["sh", "-c"],
+            &["zsh", "-f", "-c"],
+            &["fish", "--no-config", "-c"],
+        ] {
+            let ran = std::process::Command::new(shell[0])
+                .args(&shell[1..])
+                .arg(line.as_ref())
+                .current_dir(folder.path())
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output();
+            let Ok(ran) = ran else {
+                crate::test_skips::skip(shell[0], &format!("{} cannot start", shell[0]));
+                continue;
+            };
+            let told = String::from_utf8_lossy(&ran.stdout);
+            assert_eq!(told, "<file>\nafter\n", "{}: {line}", shell[0]);
+            let mut made: Vec<_> = std::fs::read_dir(folder.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            made.sort();
+            assert_eq!(made, there, "{}: {line}", shell[0]);
+        }
+    }
+
     /// each word's command as fetchloom prints it on windows, pasted into powershell and into cmd,
-    /// runs nothing it does not show: no folder appears from a name that tries to make one, and
-    /// powershell reads a word fetchloom quotes back whole.
+    /// runs nothing it does not show: no folder appears from a name that tries to make one, a
+    /// placeholder redirects nothing in cmd though files of its name are there, and powershell
+    /// reads a word fetchloom quotes back whole.
     #[cfg(windows)]
     #[test]
     fn a_printed_command_runs_nothing_more_in_powershell_or_cmd() {
         let folder = tempfile::tempdir().unwrap();
+        let there = ["file", "folder", "name"];
+        for name in there {
+            std::fs::write(folder.path().join(name), "mine").unwrap();
+        }
         let tries = [
             "p$ & mkdir PWNED-cmd7 & q",
             "x | mkdir PWNED-pipe",
@@ -686,7 +798,7 @@ pub(crate) mod tests {
             .map(|(word, _, quoted)| (*word, quoted.is_some()))
             .chain(tries.iter().map(|word| (*word, false)));
         for (word, quoted) in words {
-            let printed = format!("echo {}", shell_word_for(word, true));
+            let printed = format!("echo {} after", shell_word_for(word, true));
             let line = withheld(&printed).0.into_owned();
             let shells: [(&str, &[&str]); 2] = [
                 (
@@ -705,14 +817,19 @@ pub(crate) mod tests {
                     .unwrap();
                 if shell == "powershell.exe" && quoted {
                     let told = String::from_utf8_lossy(&output.stdout);
-                    assert_eq!(told.trim_end(), word, "{shell}: {line}");
+                    assert_eq!(told.lines().next(), Some(word), "{shell}: {line}");
                 }
             }
-            let made: Vec<_> = std::fs::read_dir(folder.path())
+            let mut made: Vec<_> = std::fs::read_dir(folder.path())
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name())
                 .collect();
-            assert!(made.is_empty(), "{word}: {line} made {made:?}");
+            made.sort();
+            assert_eq!(made, there, "{word}: {line}");
+            for name in there {
+                let kept = std::fs::read_to_string(folder.path().join(name)).unwrap();
+                assert_eq!(kept, "mine", "{word}: {line}");
+            }
         }
     }
 
@@ -731,6 +848,168 @@ pub(crate) mod tests {
             command_words("fetchloom get 'a\u{201c}b'", true).unwrap(),
             ["fetchloom", "get", "a\u{201c}b"],
         );
+    }
+
+    /// a command a help names for this project goes through [`command`], so after `-C` it names
+    /// the folder the run worked in: a literal one, as "run `fetchloom sync`", sends a person who
+    /// pasted it from the folder they ran in to another project or none. the ones below are run
+    /// elsewhere or are no line to run: by another person or in another project or clone, a
+    /// command's name alone, an example of a link, `--help`.
+    #[test]
+    fn helps_name_this_projects_commands_through_command() {
+        const PROJECT: [&str; 13] = [
+            "add", "remove", "exclude", "drop", "sync", "lock", "build", "status", "diff", "list",
+            "export", "push", "path",
+        ];
+        let elsewhere = [
+            ("src/cli/add.rs", "fetchloom sync"),
+            ("src/cli/add.rs", "fetchloom sync"),
+            ("src/cli/cache.rs", "fetchloom add <folder> --as <name>"),
+            ("src/cli/cache.rs", "fetchloom sync"),
+            ("src/cli/cache.rs", "fetchloom sync"),
+            ("src/cli/cache.rs", "fetchloom sync"),
+            ("src/cli/cache.rs", "fetchloom sync"),
+            ("src/cli/cache.rs", "fetchloom sync"),
+            ("src/cli/exclude.rs", "fetchloom sync"),
+            ("src/cli/fetch.rs", "fetchloom push --to <folder>"),
+            ("src/cli/fetch.rs", "fetchloom push --verify --to {}"),
+            (
+                "src/cli/fetch/mirrors.rs",
+                "fetchloom push --verify --to {}",
+            ),
+            ("src/cli/project.rs", "fetchloom build"),
+            ("src/cli/remove.rs", "fetchloom remove --help"),
+            ("src/cli/remove.rs", "fetchloom sync"),
+            ("src/cli/search.rs", "fetchloom sync --offline"),
+            ("src/cli/settings.rs", "fetchloom push --to {}"),
+            ("src/net/failure.rs", "fetchloom add"),
+            (
+                "src/source.rs",
+                "fetchloom add https://huggingface.co/datasets/scikit-learn/iris",
+            ),
+            (
+                "src/source.rs",
+                "fetchloom add https://zenodo.org/records/3608990",
+            ),
+            ("src/source/drive/folder.rs", "fetchloom add"),
+            ("src/source/drive/folder.rs", "fetchloom add"),
+            ("src/source/drive/private.rs", "fetchloom add"),
+        ];
+        let found: Vec<(String, String)> = literal("fetchloom")
+            .into_iter()
+            .filter(|(_, command)| {
+                let word = command["fetchloom ".len()..].split(' ').next();
+                word.is_some_and(|word| PROJECT.contains(&word))
+            })
+            .collect();
+        assert_eq!(
+            found,
+            sorted(&elsewhere),
+            "route new ones through suggested::command"
+        );
+    }
+
+    /// a git command a help gives for this project goes through [`git`], so after `-C` it names
+    /// the project's folder. the ones below are names in a sentence, run in another clone, or
+    /// built where the project's folder is not known.
+    #[test]
+    fn helps_give_git_commands_through_git() {
+        let elsewhere = [
+            ("src/cli/build.rs", "git restore {}"),
+            ("src/cli/diff.rs", "git commit -a"),
+            ("src/cli/project.rs", "git add -f"),
+            ("src/cli/project.rs", "git commit -a"),
+            ("src/cli/status.rs", "git rm"),
+            ("src/project/lock/lists.rs", "git add {FOLDER}"),
+            ("src/project/lock/lists.rs", "git checkout -- {FOLDER}"),
+            ("src/project/lock/lists.rs", "git commit -a"),
+            ("src/project/lock/merge.rs", "git add"),
+            ("src/project/lock/merge.rs", "git add"),
+            ("src/project/lock/merge.rs", "git checkout HEAD -- {part}"),
+            (
+                "src/project/lock/merge.rs",
+                "git checkout MERGE_HEAD -- {part}",
+            ),
+            (
+                "src/project/lock/merge.rs",
+                "git checkout REBASE_HEAD -- {part}",
+            ),
+            (
+                "src/project/lock/merge.rs",
+                "git config merge.conflictStyle zdiff3",
+            ),
+        ];
+        assert_eq!(
+            literal("git"),
+            sorted(&elsewhere),
+            "route new ones through suggested::git"
+        );
+    }
+
+    fn sorted(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(file, command)| ((*file).to_owned(), (*command).to_owned()))
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
+    /// each `` `program …` `` the code below src/ writes outside comments and tests, with its
+    /// file, sorted. clap's help and the usage errors, which come before `-C` moves anything, are
+    /// left out.
+    fn literal(program: &str) -> Vec<(String, String)> {
+        let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        let mut folders = vec![crate_root.join("src")];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    if name != "tests" {
+                        folders.push(path);
+                    }
+                } else if path.extension().is_some_and(|ext| ext == "rs")
+                    && !name.ends_with("tests.rs")
+                {
+                    files.push(path);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        for path in files {
+            let relative = path.strip_prefix(crate_root).unwrap();
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            if ["src/cli/args.rs", "src/cli/help.rs", "src/cli/usage.rs"].contains(&&*relative) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            // a file's own tests come last, in a module of their own
+            let tests = [
+                "\n#[cfg(test)]\nmod tests {",
+                "\n#[cfg(test)]\npub(crate) mod tests {",
+            ]
+            .iter()
+            .filter_map(|start| text.find(start))
+            .min()
+            .unwrap_or(text.len());
+            let code = &text[..tests];
+            for line in code
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+            {
+                for (at, _) in line.match_indices(&format!("`{program} ")) {
+                    let quoted = &line[at + 1..];
+                    let Some(end) = quoted.find('`') else {
+                        continue;
+                    };
+                    found.push((relative.clone(), quoted[..end].to_owned()));
+                }
+            }
+        }
+        found.sort();
+        found
     }
 
     #[test]

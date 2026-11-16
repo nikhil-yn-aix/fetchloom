@@ -255,6 +255,9 @@ impl Sandbox {
             // file count as inside the profile, as a person's do
             .env("FETCHLOOM_TEST_PROFILE", std::env::temp_dir())
             .env("FETCHLOOM_TEST_TICKER", "off")
+            // no test asks this machine's own google metadata server; one that wants a stand-in
+            // names it
+            .env("FETCHLOOM_TEST_GOOGLE_METADATA", "none")
             // a build's floor would follow the free space of the disk the tests run on; a test
             // of the floor sets its own
             .env("FETCHLOOM_BUILD_FLOOR", "1B")
@@ -516,6 +519,26 @@ pub(crate) fn zip_of(entries: &[(&str, &[u8])]) -> Result<Vec<u8>> {
 
 pub(crate) fn json(output: &Output) -> Result<serde_json::Value> {
     Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+/// the help's way to let one run reach `value`, the whole list of allowed origins, as the shell
+/// fetchloom writes for sets a variable: before the command in bash, zsh and fish, with `$env:` in
+/// powershell.
+pub(crate) fn allowed_for_one_run(value: &str) -> String {
+    if cfg!(windows) {
+        format!("run `$env:FETCHLOOM_ALLOWED_ORIGINS = '{value}'` first for this terminal alone")
+    } else {
+        format!("put `FETCHLOOM_ALLOWED_ORIGINS={value}` before the command for that run alone")
+    }
+}
+
+/// [`allowed_for_one_run`] while the variable sets the list, the one way the help gives then.
+pub(crate) fn allowed_by_variable(value: &str) -> String {
+    if cfg!(windows) {
+        format!("run `$env:FETCHLOOM_ALLOWED_ORIGINS = '{value}'` first")
+    } else {
+        format!("put `FETCHLOOM_ALLOWED_ORIGINS={value}` before the command")
+    }
 }
 
 /// each warning of a `--json` document as one sentence, its help after a semicolon. the copy note
