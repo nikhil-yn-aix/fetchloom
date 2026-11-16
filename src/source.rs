@@ -50,6 +50,8 @@ use crate::name;
 use crate::net::{self, Api, Fetch, Response};
 
 pub(crate) use git::Blob;
+pub(crate) use git::is_unserved;
+pub(crate) use github::PRIVATE_LFS;
 
 /// about the memory one listed file takes while a run works, from its listing to its placing,
 /// which sizes the most files a dataset may list from the memory a run may use.
@@ -139,14 +141,29 @@ pub(crate) fn too_many(subject: impl fmt::Display, most: usize, instead: &str) -
     ))
 }
 
-/// the environment a source reads to tell whether its requests go signed in. unit tests read an
-/// empty one, so a key saved on the machine running them changes nothing.
+/// the environment a source reads to tell whether its requests go signed in. unit tests read the
+/// variables their own thread sets in `TEST_VARIABLES`, none unless one does, so a key saved on
+/// the machine running them changes nothing.
 fn env(name: &str) -> Option<OsString> {
-    if cfg!(test) {
-        None
-    } else {
+    #[cfg(test)]
+    {
+        TEST_VARIABLES.with_borrow(|set| {
+            set.iter()
+                .find(|(set_name, _)| *set_name == name)
+                .map(|(_, value)| OsString::from(value))
+        })
+    }
+    #[cfg(not(test))]
+    {
         crate::machine::env(name)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// the variables a unit test gives the sources on its own thread, as a key a run has.
+    pub(crate) static TEST_VARIABLES: std::cell::RefCell<Vec<(&'static str, &'static str)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// where a dataset comes from, parsed once where it enters.
@@ -312,14 +329,26 @@ impl Listing {
         }
     }
 
-    /// whether the file at `path` stays out of a dataset unless a select pattern keeps it: the
-    /// `.gitattributes` of a hugging face, openneuro, github or gitlab repository, which tells
-    /// git, or git-annex, how to store the files and holds no data.
+    /// whether the file at `path` stays out of a dataset unless a select pattern keeps it: git's
+    /// own files, which tell git, git-annex or a repository's host how to store, ignore or build
+    /// the files and hold no data. that is the `.gitattributes` of a hugging face, openneuro,
+    /// github or gitlab repository, the `.gitignore` of a github or gitlab one, and at its top
+    /// folder its `.gitmodules`, `.gitlab-ci.yml` and what `.github/` and `.gitlab/` hold.
     pub(crate) fn kept_only_if_selected(&self, path: &str) -> bool {
-        matches!(
-            self.resolved,
-            Reference::HuggingFace(_) | Reference::OpenNeuro(_) | Reference::GitFolder(_)
-        ) && path.rsplit('/').next() == Some(".gitattributes")
+        match &self.resolved {
+            Reference::HuggingFace(_) | Reference::OpenNeuro(_) => {
+                path.rsplit('/').next() == Some(".gitattributes")
+            }
+            Reference::GitFolder(folder) => {
+                let name = path.rsplit('/').next();
+                matches!(name, Some(".gitattributes" | ".gitignore"))
+                    || folder.is_top()
+                        && (matches!(path, ".gitmodules" | ".gitlab-ci.yml")
+                            || path.starts_with(".github/")
+                            || path.starts_with(".gitlab/"))
+            }
+            _ => false,
+        }
     }
 
     /// the paths select and exclude can match, including entries without downloadable bytes.
@@ -876,7 +905,7 @@ pub(crate) fn rules() -> net::Rules {
         relink,
         link_expired,
         refused_download,
-        lfs_link,
+        lfs_help,
         drive_search: |net, root| {
             Box::pin(async move {
                 let net = access::Scoped::new(net, &access::DRIVE, None, root.to_string());
@@ -890,7 +919,9 @@ pub(crate) fn rules() -> net::Rules {
             })
         },
         account_at: access::account_at,
-        keyless_limit: gitlab::keyless_limit,
+        keyless_limit,
+        accept: github::accept,
+        keyless: github::keyless,
     }
 }
 
@@ -968,11 +999,13 @@ pub(crate) fn paced_as(host: &str) -> String {
     access::paced_as(host).map_or_else(|| host.to_owned(), str::to_owned)
 }
 
-/// a source's own error for a download it refused, when it says more than the status.
+/// a source's own error for a download it refused, or answered 404 for, when it says more than
+/// the status.
 pub(crate) fn refused_download(url: &Url, status: u16) -> Option<Error> {
     match status {
         401 => dryad::refused_download(url),
         403 => kaggle::refused_download(url).or_else(|| dryad::refused_download(url)),
+        404 => git::unserved(url),
         _ => None,
     }
 }
@@ -1173,6 +1206,25 @@ fn raw_link(url: &Url) -> Option<Url> {
     parts[marker + 1] = "raw";
     raw.set_path(&format!("/{}", parts.join("/")));
     Some(raw)
+}
+
+/// a rate limit that stopped a request to `url` that went with no key, in the words of the source
+/// whose host limits such requests: the key that lifts it.
+fn keyless_limit(url: &Url, error: Error) -> Error {
+    match github::keyless_limit(url) {
+        Some(limited) => limited.detail(error.message),
+        None => gitlab::keyless_limit(url, error),
+    }
+}
+
+/// what to do about the git-lfs pointer `url` answered with: a private github repository's file
+/// cannot be downloaded, and a raw repository link's is served at [`lfs_link`].
+fn lfs_help(url: &Url) -> Option<String> {
+    github::lfs_help(url).or_else(|| {
+        lfs_link(url).map(|link| {
+            format!("git-lfs keeps that file apart from the repository: use {link} instead")
+        })
+    })
 }
 
 /// the link that serves the file git-lfs keeps for a raw repository link: github's media host,
@@ -2329,6 +2381,7 @@ mod tests {
                 drive: None,
                 signed: None,
                 endpoint: None,
+                remaining: None,
                 body: std::sync::Arc::new(b"not json".to_vec()),
             };
             let error = json::<serde_json::Value>(&reference, &response).unwrap_err();
@@ -2421,7 +2474,8 @@ mod tests {
     }
 
     /// a repository's `.gitattributes` is git's or git-annex's, at hugging face and openneuro
-    /// alike; a file of that name elsewhere is data like any other.
+    /// alike, and a github or gitlab repository's files of git's and its host's are theirs too; a
+    /// file of such a name elsewhere is data like any other.
     #[test]
     fn a_gitattributes_file_is_kept_only_if_selected() {
         let url = Url::parse("https://example.org/x").unwrap();
@@ -2442,6 +2496,38 @@ mod tests {
                 );
             }
             assert!(!listing.kept_only_if_selected("README.md"), "{reference}");
+        }
+        // a repository's own files of git's, at any depth or at its top alone
+        for (reference, kept_out, kept_in) in [
+            (
+                "https://github.com/lab/survey",
+                &[
+                    ".gitignore",
+                    "data/.gitignore",
+                    ".gitattributes",
+                    ".gitmodules",
+                    ".gitlab-ci.yml",
+                    ".github/workflows/scrape.yml",
+                    ".gitlab/issue_templates/bug.md",
+                ][..],
+                &["README.md", ".githubx/notes.txt", "data/.gitmodules"][..],
+            ),
+            (
+                "https://gitlab.com/lab/group/survey/-/tree/main/data",
+                &[".gitignore", "raw/.gitattributes"][..],
+                &[".gitmodules", ".gitlab-ci.yml", ".github/notes.yml"][..],
+            ),
+        ] {
+            let listing = Listing {
+                resolved: parse(reference).reference,
+                ..single(&url)
+            };
+            for path in kept_out {
+                assert!(listing.kept_only_if_selected(path), "{reference} {path}");
+            }
+            for path in kept_in {
+                assert!(!listing.kept_only_if_selected(path), "{reference} {path}");
+            }
         }
     }
 

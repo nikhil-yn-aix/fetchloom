@@ -1,6 +1,6 @@
-//! a folder a web server lists, as apache, nginx, lighttpd and python's http.server do, as one
-//! dataset: every file below it, each pinned by its SHA-256, its listing read again only by
-//! `lock --upgrade`.
+//! a folder a web server lists, as apache, nginx, lighttpd, rclone and python's http.server do,
+//! as one dataset: every file below it, each pinned by its SHA-256, its listing read again only
+//! by `lock --upgrade`.
 
 use std::fs;
 
@@ -44,6 +44,75 @@ fn nginx(folder: &str, entries: &[&str]) -> Vec<Part> {
     ))
 }
 
+/// a listing as nginx's autoindex writes it, as dwd's states each file's size in bytes.
+fn nginx_sized(folder: &str, entries: &[&str]) -> Vec<Part> {
+    let rows = entries
+        .iter()
+        .map(|entry| {
+            let size = [("iris.csv", IRIS), ("tips.csv", TIPS), ("new.csv", NEW)]
+                .iter()
+                .find(|(name, _)| name == entry)
+                .map_or_else(|| "-".to_owned(), |(_, bytes)| bytes.len().to_string());
+            format!(
+                "<a href=\"{entry}\">{entry}</a>{:>40}{size:>20}\r\n",
+                "16-Nov-2026 09:00:07"
+            )
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    page(&format!(
+        "<html>\r\n<head><title>Index of {folder}</title></head>\r\n<body>\r\n<h1>Index of {folder}</h1><hr><pre><a href=\"../\">../</a>\r\n{rows}</pre><hr></body>\r\n</html>\r\n"
+    ))
+}
+
+/// a listing as ncei's apache writes it: a folder's link without its `/`, under its name with
+/// one, and the folder above as `..`.
+fn ncei(folder: &str, entries: &[&str]) -> Vec<Part> {
+    let rows = entries
+        .iter()
+        .map(|entry| {
+            let href = entry.strip_suffix('/').unwrap_or(entry);
+            format!(
+                "<tr>\n<td><a href=\"{href}\">{entry}</a></td>\n<td align=\"right\">2026-11-16 10:00</td>\n<td align=\"right\">-</td>\n<td> </td>\n</tr>\n"
+            )
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    page(&format!(
+        "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 3.2 Final//EN\">\n<html>\n<head>\n<title>Index of {folder}</title>\n</head>\n<body>\n<h1>Index of {folder}</h1>\n<table><tbody>\n<tr>\n<th>Name</th>\n<th>Last modified</th>\n<th>Size</th>\n<th>Description</th>\n</tr>\n<tr>\n<td><a href=\"..\">Parent Directory</a></td>\n<td> </td>\n<td align=\"right\">-</td>\n<td> </td>\n</tr>\n{rows}</tbody></table>\n</body>\n</html>\n"
+    ))
+}
+
+/// a listing as apache writes it inside a page psl's site titles with nothing, as noaa's psl,
+/// gml and star do: known by its link to the folder above, which reads "Parent Directory".
+fn psl(folder: &str, entries: &[&str]) -> Vec<Part> {
+    let parent = folder
+        .trim_end_matches('/')
+        .rsplit_once('/')
+        .map_or("/", |(above, _)| above);
+    let rows = entries
+        .iter()
+        .map(|entry| format!("<tr><td class=\"indexcolname\"><a href=\"{entry}\">{entry}</a></td><td class=\"indexcolsize\"> 1K</td></tr>\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    page(&format!(
+        "<!DOCTYPE html>\n<html>\n<head>\n<title></title>\n</head>\n<body>\n<ul class=\"nav\"><li><a href=\"/about/\">About Us</a></li></ul>\n<table id=\"indexlist\">\n<tr class=\"indexhead\"><th class=\"indexcolname\"><a href=\"?C=N;O=D\">Name</a></th><th class=\"indexcolsize\"><a href=\"?C=S;O=A\">Size</a></th></tr>\n<tr><td class=\"indexcolname\"><a href=\"{parent}/\">Parent Directory</a></td><td class=\"indexcolsize\">  - </td></tr>\n{rows}</table>\n</body>\n</html>\n"
+    ))
+}
+
+/// a listing as `rclone serve http` writes it, titled with the folder's path.
+fn rclone(folder: &str, entries: &[&str]) -> Vec<Part> {
+    let rows = entries
+        .iter()
+        .map(|entry| format!("<tr class=\"file\"><td class=\"name\"><a href=\"./{entry}\">{entry}</a></td><td class=\"size\">&mdash;</td></tr>\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    page(&format!(
+        "<!DOCTYPE html>\n<html>\n<head>\n<title>{}</title>\n</head>\n<body>\n<h1><a href=\"../\">/</a></h1>\n<table>\n<tr><td class=\"name\"><a href=\"..\">Go up</a></td></tr>\n{rows}</table>\n</body>\n</html>\n",
+        folder.trim_end_matches('/')
+    ))
+}
+
 /// a web page answered with 200.
 fn page(html: &str) -> Vec<Part> {
     reply(
@@ -81,7 +150,7 @@ fn pin(path: &str, bytes: &[u8], url: &str) -> String {
 /// alone and never asks for a listing.
 #[test]
 fn a_listed_folder_is_one_dataset_of_every_file_below_it() -> Result {
-    for lister in [python as Lister, nginx] {
+    for lister in [python as Lister, nginx, ncei, psl, rclone] {
         let sandbox = Sandbox::new()?;
         let server = served(lister)?;
         let folder = format!("{}/data/", server.url);
@@ -237,7 +306,7 @@ fn a_page_that_is_no_listing_is_refused() -> Result {
     );
     assert_eq!(
         error["help"],
-        "fetchloom reads the folder listings apache, nginx, lighttpd and python's http.server make, and this page is none of them. open it in a browser, copy the link of each file you want, and give fetchloom those links. if the page itself is the data, add --web-page"
+        "fetchloom reads the folder listings apache, nginx, lighttpd, caddy, rclone and python's http.server make, and this page is none of them. open it in a browser, copy the link of each file you want, and give fetchloom those links. if the page itself is the data, add --web-page"
     );
     assert_eq!(server.targets(), ["/lab/"]);
     assert!(!sandbox.work().join("data.toml").exists());
@@ -301,7 +370,8 @@ fn lock_upgrade_pins_a_file_the_folder_gained() -> Result {
 
 /// a dry run of an add tells the files the add then pins and places, and fails where the add
 /// fails, in its words: at a page that is no listing, and at a folder's link without its `/`,
-/// which the server sends on to the folder, where the help offers the link with its `/`.
+/// which the server sends on to the folder, where the help offers the link with its `/`. a page
+/// its server sends on nowhere is offered no `/`.
 #[test]
 fn a_dry_run_of_a_folder_tells_what_the_add_does() -> Result {
     let sandbox = Sandbox::new()?;
@@ -309,6 +379,10 @@ fn a_dry_run_of_a_folder_tells_what_the_add_does() -> Result {
     server.change(vec![
         (
             "/lab/".to_owned(),
+            page("<!DOCTYPE html><html><head><title>Our lab</title></head><body></body></html>"),
+        ),
+        (
+            "/lab".to_owned(),
             page("<!DOCTYPE html><html><head><title>Our lab</title></head><body></body></html>"),
         ),
         (
@@ -339,6 +413,7 @@ fn a_dry_run_of_a_folder_tells_what_the_add_does() -> Result {
     );
     for (link, offers) in [
         (format!("{}/lab/", server.url), false),
+        (format!("{}/lab", server.url), false),
         (format!("{}/data", server.url), true),
     ] {
         let dry = sandbox.run(&["--json", "add", &link, "--as", "page", "--dry-run"])?;
@@ -351,6 +426,283 @@ fn a_dry_run_of_a_folder_tells_what_the_add_does() -> Result {
         assert_eq!(dry["help"], run["help"], "{link}");
         let help = run["help"].as_str().unwrap_or_default();
         assert_eq!(help.starts_with(&offered), offers, "{help}");
+        assert_eq!(help.contains("with a / at the end"), offers, "{help}");
+    }
+    Ok(())
+}
+
+/// a git repository's page on a forge fetchloom reads no folders of, as codeberg's, is refused
+/// with what works there, with its `/` or without, and never offered its link with a `/`.
+#[test]
+fn a_forge_page_says_what_works_there() -> Result {
+    let sandbox = Sandbox::new()?;
+    let folder = "/codeberg.org/Codeberg/Documentation/src/branch/main/content";
+    let forge = || {
+        page(
+            "<!DOCTYPE html><html><head><title>Documentation/content at main</title></head><body><table><tr><td><a href=\"/Codeberg/Documentation/src/branch/main/content/a.md\">a.md</a></td></tr></table></body></html>",
+        )
+    };
+    let routes = Routes::start(vec![
+        (folder.to_owned(), forge()),
+        (format!("{folder}/"), forge()),
+    ])?;
+    let link = "https://codeberg.org/Codeberg/Documentation/src/branch/main/content";
+    for link in [link.to_owned(), format!("{link}/")] {
+        let added = sandbox
+            .command(&["--json", "add", &link, "--dry-run"])
+            .env("FETCHLOOM_TEST_HOSTS", &routes.url)
+            .output()?;
+        assert_eq!(added.status.code(), Some(10), "{}", text(&added.stdout)?);
+        let document = json(&added)?;
+        let error = &document["errors"][0];
+        assert_eq!(
+            error["message"],
+            format!(
+                "{link} answered with a web page of a git repository on codeberg.org, not a file or a folder listing"
+            )
+        );
+        assert_eq!(
+            error["help"],
+            "fetchloom reads the folders of github and gitlab repositories. for one on codeberg.org, give fetchloom the repository's archive link, the .zip or .tar.gz of a branch its page offers to download, or clone the repository with git, then pin the folder from your clone with `fetchloom add <folder> --as <name>`"
+        );
+    }
+    Ok(())
+}
+
+/// ncei links each folder inside a listing without its `/`, under its name with one, and the
+/// folder above as `..`: the dry run tells the files of the folders inside as the add then pins
+/// them, neither asks for a folder as a file, and neither warns of the folder above.
+#[test]
+fn a_folder_linked_without_its_slash_is_listed_as_ncei_writes_it() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = served(ncei)?;
+    server.change(vec![(
+        "/data/sub".to_owned(),
+        reply(
+            "301 Moved Permanently",
+            &[("Location", "/data/sub/"), ("Content-Length", "0")],
+            b"",
+        ),
+    )]);
+    let folder = format!("{}/data/", server.url);
+    let dry = sandbox.run(&["--json", "add", &folder, "--dry-run"])?;
+    assert_eq!(dry.status.code(), Some(0), "{}", text(&dry.stdout)?);
+    let dry = json(&dry)?;
+    assert_eq!(
+        dry["result"]["changes"]["place"],
+        serde_json::json!(["data/data/iris.csv", "data/data/sub/tips.csv"])
+    );
+    let added = sandbox.run(&["--json", "add", &folder])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stdout)?);
+    let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
+    assert_eq!(
+        pinned(&lock, "data"),
+        [
+            pin("iris.csv", IRIS, &format!("{folder}iris.csv")),
+            pin("sub/tips.csv", TIPS, &format!("{folder}sub/tips.csv")),
+        ]
+    );
+    for document in [&dry, &json(&added)?] {
+        assert_eq!(
+            warning(document, "source.partial"),
+            &serde_json::Value::Null
+        );
+    }
+    let targets = server.targets();
+    assert!(!targets.contains(&"/data/sub".to_owned()), "{targets:?}");
+    Ok(())
+}
+
+/// a listing that states each file's size in bytes, as nginx's does, sizes the folder before
+/// anything downloads: the dry run tells each file's size and their sum, past `ask_above` the
+/// add asks before its first download, and the add pins the files at those sizes.
+#[test]
+fn a_listing_that_states_sizes_sizes_the_folder_before_it_downloads() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = served(nginx_sized)?;
+    let folder = format!("{}/data/", server.url);
+    let dry = sandbox.run(&["--json", "add", &folder, "--dry-run"])?;
+    assert_eq!(dry.status.code(), Some(0), "{}", text(&dry.stdout)?);
+    let changes = &json(&dry)?["result"]["changes"];
+    assert_eq!(
+        changes["download"],
+        serde_json::json!([
+            {"path": "data/iris.csv", "size": IRIS.len()},
+            {"path": "data/sub/tips.csv", "size": TIPS.len()},
+        ])
+    );
+    assert_eq!(changes["to_download"]["bytes"], IRIS.len() + TIPS.len());
+    assert_eq!(changes["to_download"]["sizes_unknown"], 0);
+
+    let before = server.targets().len();
+    let asked = sandbox
+        .command(&["--json", "add", &folder])
+        .env("FETCHLOOM_ASK_ABOVE", "30B")
+        .output()?;
+    assert_eq!(asked.status.code(), Some(1), "{}", text(&asked.stdout)?);
+    assert_eq!(
+        json(&asked)?["errors"][0]["message"],
+        "downloading 2 files needs 40 B, and fetchloom cannot ask you here"
+    );
+    let later = &server.targets()[before..];
+    assert!(
+        later.iter().all(|target| target.ends_with('/')),
+        "nothing downloads before the question: {later:?}"
+    );
+    assert!(!sandbox.work().join("data.lock").exists());
+
+    let added = sandbox.run(&["add", &folder])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
+    assert_eq!(
+        pinned(&lock, "data"),
+        [
+            pin("iris.csv", IRIS, &format!("{folder}iris.csv")),
+            pin("sub/tips.csv", TIPS, &format!("{folder}sub/tips.csv")),
+        ]
+    );
+    Ok(())
+}
+
+/// files whose sizes only their server states, as a listing that gives none leaves them, count
+/// together against `ask_above` and `cache_budget`, as a sync from data.lock counts the sizes it
+/// knows: three files of 1 MiB at 2 MiB stop an add no one can answer, naming them all.
+#[test]
+fn sizes_only_a_server_states_count_together() -> Result {
+    let big = vec![b'x'; 1 << 20];
+    let names = ["a.bin", "b.bin", "c.bin"];
+    let mut routes = vec![("/big/".to_owned(), python("/big/", &names))];
+    for (index, name) in names.iter().enumerate() {
+        routes.push((format!("/big/{name}"), file(&big, &format!("\"{index}\""))));
+    }
+    let server = Routes::start(routes)?;
+    let folder = format!("{}/big/", server.url);
+    for (setting, message) in [
+        (
+            "FETCHLOOM_ASK_ABOVE",
+            "downloading 3 files needs more than 2.0 MiB, and fetchloom cannot ask you here",
+        ),
+        (
+            "FETCHLOOM_CACHE_BUDGET",
+            "downloading 3 files would bring the cache to 3.0 MiB, past the 2.0 MiB cache_budget",
+        ),
+    ] {
+        let sandbox = Sandbox::new()?;
+        let added = sandbox
+            .command(&["--json", "add", &folder])
+            .env(setting, "2M")
+            .output()?;
+        assert_eq!(added.status.code(), Some(1), "{}", text(&added.stdout)?);
+        assert_eq!(json(&added)?["errors"][0]["message"], message, "{setting}");
+        assert!(!sandbox.work().join("data.lock").exists(), "{setting}");
+    }
+    Ok(())
+}
+
+/// a machine that only synced a folder keeps what each file's server sent, as the machine that
+/// added it does, so its first `lock --upgrade` asks each server whether its file changed, and a
+/// server's "not modified" downloads nothing again.
+#[test]
+fn a_synced_folder_upgrades_by_asking_whether_its_files_changed() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = served(python)?;
+    let folder = format!("{}/data/", server.url);
+    let added = sandbox.run(&["add", &folder])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let (clone, cache) = crate::mirrors::cold(&sandbox, "clone")?;
+    sandbox.allow(&server.url);
+    let run = |args: &[&str]| {
+        sandbox
+            .command_in(&clone, args)
+            .env("FETCHLOOM_CACHE", &cache)
+            .output()
+    };
+    let synced = run(&["sync"])?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+
+    let unchanged = |etag: &str| reply("304 Not Modified", &[("ETag", etag)], b"");
+    server.change(vec![
+        ("/data/iris.csv".to_owned(), unchanged("\"i1\"")),
+        ("/data/sub/tips.csv".to_owned(), unchanged("\"t1\"")),
+    ]);
+    let before = server.requests().len();
+    let upgraded = run(&["--json", "lock", "--upgrade"])?;
+    assert_eq!(
+        upgraded.status.code(),
+        Some(0),
+        "{}",
+        text(&upgraded.stdout)?
+    );
+    assert_eq!(json(&upgraded)?["result"]["lock_changed"], false);
+    let asked = &server.requests()[before..];
+    for (file, etag) in [
+        ("/data/iris.csv", "\"i1\""),
+        ("/data/sub/tips.csv", "\"t1\""),
+    ] {
+        let head = asked
+            .iter()
+            .find(|head| head.starts_with(&format!("get {file} ")))
+            .ok_or_else(|| format!("{file} was not asked: {asked:?}"))?;
+        assert!(
+            head.contains(&format!("if-none-match: {etag}")),
+            "{file} was asked without its etag: {head}"
+        );
+    }
+    Ok(())
+}
+
+/// a sync keeps what the server said of each file only that server vouches for, a folder's, so an
+/// upgrade can ask whether it changed; a file its source pins by a checksum, as a SHA256SUMS
+/// list's, needs no such record, and the sync keeps none.
+#[test]
+fn a_sync_keeps_records_only_of_files_their_server_vouches_for() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = served(python)?;
+    // the list's files hold other bytes than the folder's, so a record names one file alone
+    let (rows, notes): (&[u8], &[u8]) = (b"site,count\na,1\n", b"collected in 2020\n");
+    let sums = format!(
+        "{}  rows.csv\n{}  notes.txt\n",
+        sha256_hex(rows),
+        sha256_hex(notes)
+    );
+    server.change(vec![
+        ("/sums/rows.csv".to_owned(), file(rows, "\"r1\"")),
+        ("/sums/notes.txt".to_owned(), file(notes, "\"n1\"")),
+        (
+            "/sums/SHA256SUMS".to_owned(),
+            file(sums.as_bytes(), "\"s1\""),
+        ),
+    ]);
+    for link in [
+        format!("{}/data/", server.url),
+        format!("{}/sums/SHA256SUMS", server.url),
+    ] {
+        let added = sandbox.run(&["add", &link])?;
+        assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    }
+    let (clone, cache) = crate::mirrors::cold(&sandbox, "clone")?;
+    sandbox.allow(&server.url);
+    let synced = sandbox
+        .command_in(&clone, &["sync"])
+        .env("FETCHLOOM_CACHE", &cache)
+        .output()?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    assert_eq!(fs::read(clone.join("data/sums/rows.csv"))?, rows);
+    let mut records = String::new();
+    for entry in fs::read_dir(cache.join("urls"))? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|extension| extension == "log") {
+            records.push_str(&fs::read_to_string(path)?);
+        }
+    }
+    let kept = |bytes: &[u8]| records.contains(&format!("\"sha256\":\"{}\"", sha256_hex(bytes)));
+    for (path, bytes, vouched) in [
+        ("data/iris.csv", IRIS, true),
+        ("data/sub/tips.csv", TIPS, true),
+        ("sums/rows.csv", rows, false),
+        ("sums/notes.txt", notes, false),
+    ] {
+        assert_eq!(kept(bytes), vouched, "{path}: {records}");
     }
     Ok(())
 }

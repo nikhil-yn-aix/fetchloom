@@ -86,6 +86,10 @@ pub(crate) struct Fetch {
     /// ask the server whether the file changed since the last download, instead of trusting the
     /// cache. for links fetched outside a project, where nothing pins the bytes.
     pub(crate) revalidate: bool,
+    /// keep what the server sent with the bytes, as a revalidated download does, though nothing
+    /// asks it now: for a pinned file only its server vouches for, which a later upgrade asks
+    /// whether it changed.
+    pub(crate) record: bool,
     /// the bytes a revalidated download may find unchanged, in the cache or a caller's file such
     /// as `get -o` wrote. when the url's record names them, the server is asked whether they
     /// changed, and a large file asks about its size only once the server sends it.
@@ -148,6 +152,7 @@ impl Fetch {
             expired: None,
             expect: Expect::default(),
             revalidate: false,
+            record: false,
             held: None,
             unpack: false,
             mirror: false,
@@ -192,8 +197,11 @@ pub(crate) enum Event {
         resumed: u64,
         resumable: Resumable,
     },
+    /// a web page came, under the name its server gave, if any. `slashed` says the server sent
+    /// the link on to itself with a `/` added, as servers send a folder's link on to the folder.
     WebPage {
         name: Option<String>,
+        slashed: bool,
     },
     /// the server named the file, by its answer's `Content-Disposition` or a redirect's, before
     /// any byte flows.
@@ -700,6 +708,7 @@ impl Net {
             expired: fetch.expired,
             expect: fetch.expect,
             revalidate: false,
+            record: fetch.record,
             held: None,
             unpack: fetch.unpack,
             mirror: fetch.mirror,
@@ -1302,7 +1311,7 @@ impl Net {
         {
             return Err(Failure::Final(lfs_pointer(
                 &fetch.url,
-                (self.rules.lfs_link)(&fetch.url),
+                (self.rules.lfs_help)(&fetch.url),
             )));
         }
         Ok(())
@@ -1690,7 +1699,7 @@ impl Net {
         {
             tracing::debug!(%err, "could not record the stated md5");
         }
-        if fetch.revalidate {
+        if fetch.revalidate || fetch.record {
             let record = UrlRecord {
                 url: fetch.url.as_str().to_owned(),
                 sha256: stored.digest,
@@ -1724,7 +1733,11 @@ fn describe_response(
 ) -> Result<Option<String>, Failure> {
     let name = served_name(response, url).map_err(Failure::Final)?;
     if headers::is_html(response.headers()) {
-        on(Event::WebPage { name: name.clone() }).map_err(Failure::Final)?;
+        on(Event::WebPage {
+            name: name.clone(),
+            slashed: slashed(url, response.url()),
+        })
+        .map_err(Failure::Final)?;
     }
     if let Some(given) = &name {
         on(Event::Named(given.clone())).map_err(Failure::Final)?;
@@ -1733,6 +1746,19 @@ fn describe_response(
         on(Event::Encoded(encoding)).map_err(Failure::Final)?;
     }
     Ok(name)
+}
+
+/// whether `answered`, where a request for `asked` ended, is `asked` with a `/` added, as a
+/// server sends a folder's link without its `/` on to the folder, over https where asked over
+/// http, as most do.
+pub(super) fn slashed(asked: &Url, answered: &Url) -> bool {
+    let schemes = (asked.scheme(), answered.scheme());
+    !asked.path().ends_with('/')
+        && (schemes.0 == schemes.1 || schemes == ("http", "https"))
+        && answered.host() == asked.host()
+        && answered.port() == asked.port()
+        && answered.path().strip_suffix('/') == Some(asked.path())
+        && answered.query() == asked.query()
 }
 
 /// the name the server gives the file it answers the link `url` with: the one its answer states,
@@ -1939,24 +1965,19 @@ fn is_lfs_pointer(head: &[u8]) -> bool {
     head.starts_with(LFS_POINTER)
 }
 
-/// the error for `url`, which answered with a git-lfs pointer rather than the file, with `link`,
-/// where its site serves the file itself, when its source knows.
-fn lfs_pointer(url: &Url, link: Option<String>) -> Error {
-    let error = Error::new(
+/// the error for `url`, which answered with a git-lfs pointer rather than the file, with `help`,
+/// its source's words for what to do, when its source knows.
+fn lfs_pointer(url: &Url, help: Option<String>) -> Error {
+    Error::new(
         Kind::SourceInvalid,
         format!(
             "{} sent a git-lfs pointer, not the file it stands for",
             crate::shown::Shown(url)
         ),
-    );
-    match link {
-        Some(link) => error.help(format!(
-            "git-lfs keeps that file apart from the repository: use {link} instead"
-        )),
-        None => error.help(
-            "git-lfs keeps that file apart from the repository: use the link its site gives to download the file itself",
-        ),
-    }
+    )
+    .help(help.unwrap_or_else(|| {
+        "git-lfs keeps that file apart from the repository: use the link its site gives to download the file itself".to_owned()
+    }))
 }
 
 /// a pinned size bounds the download, so an answer stating another length is refused unread.
@@ -2068,6 +2089,7 @@ fn recalled(record: UrlRecord, origin: Origin, on: Listener<'_>) -> Result<Fetch
     if record.page {
         on(Event::WebPage {
             name: record.name.clone(),
+            slashed: false,
         })?;
     }
     Ok(fetched(record, origin))

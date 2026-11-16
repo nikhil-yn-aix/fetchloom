@@ -755,7 +755,7 @@ impl<'a> Loop<'a> {
             others,
             renamed,
         } = self
-            .draft(manifest, old.unwrap_or_default(), upgrade, given)
+            .draft(manifest, old.unwrap_or_default(), upgrade, given, true)
             .await?;
         let mut jobs = Vec::new();
         let mut slots = Vec::new();
@@ -885,7 +885,7 @@ impl<'a> Loop<'a> {
             others,
             renamed,
         } = self
-            .draft(manifest, old.unwrap_or_default(), upgrade, given)
+            .draft(manifest, old.unwrap_or_default(), upgrade, given, false)
             .await?;
         let mut jobs = Vec::new();
         let mut unpack = Vec::new();
@@ -932,6 +932,7 @@ impl<'a> Loop<'a> {
         old: Lock,
         upgrade: &Upgrade,
         given: Vec<Given>,
+        download: bool,
     ) -> Result<Drafted, Error> {
         let (mut listed, mut whole) = (Vec::new(), Vec::new());
         for given in given {
@@ -1006,7 +1007,12 @@ impl<'a> Loop<'a> {
                 upgrade.includes(&name),
                 &self.cache,
             )?;
-            draft.recall_blobs(&self.cache, self.context.threads, &self.context.stop)?;
+            draft.recall_blobs(
+                &self.cache,
+                (others.get(&name), download),
+                self.context.threads,
+                &self.context.stop,
+            )?;
             // an upgrade of an unchanged entry told its hint when it was new
             if others
                 .get(&name)
@@ -2465,20 +2471,22 @@ fn first_pin(output: &Output, locked: &Locked, sizeless: &HashSet<String>) -> St
             .map(|title| output.clip(title, TITLE)),
     );
     facts.push(units::count(locked.files.len() as u64, "file", "files"));
-    let known = !locked
-        .files
-        .iter()
-        .any(|file| sizeless.contains(&format!("{}/{}", locked.name, file.path)));
-    facts.push(if known {
-        units::size(
-            locked
-                .files
-                .iter()
-                .map(|file| file.size)
-                .fold(0, u64::saturating_add),
-        )
-    } else {
-        "size unknown".to_owned()
+    let (mut unknown, mut size) = (0, 0_u64);
+    for file in &locked.files {
+        if sizeless.contains(&format!("{}/{}", locked.name, file.path)) {
+            unknown += 1;
+        } else {
+            size = size.saturating_add(file.size);
+        }
+    }
+    facts.push(match unknown {
+        0 => units::size(size),
+        _ if unknown == locked.files.len() => "size unknown".to_owned(),
+        count => format!(
+            "{} and {} of unknown size",
+            units::size(size),
+            units::grouped(count as u64)
+        ),
     });
     format!(
         "{}, new in {}: {}",
@@ -2576,6 +2584,8 @@ fn make_job(lock: &Lock, dataset: &str, file: &LockedFile, url: &Url, page: bool
                 size: Some(file.size),
             },
             revalidate: false,
+            record: pinned
+                .is_some_and(|locked| draft::vouched_by_server(&locked.resolved, &file.url)),
             unpack: false,
             page,
             ..source::fetch_plan(url)
@@ -2736,6 +2746,24 @@ pub(super) fn tell_resolved(output: &Output, listing: &Listing) {
 /// when they are fewer than it lists, as `1 of 4 files`, with their size alone.
 pub(super) fn tell_kept(output: &Output, listing: &Listing, kept: &[Remote]) {
     tell_facts(output, listing, kept);
+    // a hugging face repository's .gitattributes, which every one holds, goes unsaid
+    if matches!(listing.resolved, Reference::GitFolder(_)) {
+        let unselected: Vec<&str> = listing
+            .files
+            .iter()
+            .filter(|file| {
+                listing.kept_only_if_selected(&file.path)
+                    && !kept.iter().any(|held| held.path == file.path)
+            })
+            .map(|file| file.path.as_str())
+            .collect();
+        if !unselected.is_empty() {
+            output.hint(&format!(
+                "git's own files hold no data, so these are left out unless a select pattern keeps them: {}",
+                units::some_of(&unselected, 10)
+            ));
+        }
+    }
     for warning in &listing.warnings {
         output.warn(Warning::SourcePartial, warning);
     }

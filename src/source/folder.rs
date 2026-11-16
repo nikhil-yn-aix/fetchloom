@@ -1,10 +1,11 @@
 //! folders a web server lists, each one dataset by its link ending in `/`: every file in it and
 //! in the folders inside it, at its path there, pinned by the SHA-256 its download gives. one
-//! reader takes the listings apache, nginx, lighttpd and python's http.server write, NCBI's that
-//! GEO's folders have among them. a listing is a page anyone could have written, so only links on
-//! the folder's own origin and below it are followed, each once, and a name no file may have
-//! stops it.
+//! reader takes the listings apache, nginx, lighttpd, caddy, rclone and python's http.server
+//! write, under any title a site gives apache's, NCBI's that GEO's folders have among them. a
+//! listing is a page anyone could have written, so only links on the folder's own origin and
+//! below it are followed, each once, and a name no file may have stops it.
 
+use std::cmp::Reverse;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -17,7 +18,7 @@ use super::drive::html::unescape;
 use super::{Access, Listing, Reference, Remote};
 use crate::error::{Error, Kind};
 use crate::glob::Glob;
-use crate::net::{Api, Response};
+use crate::net::{Api, Extra, Response};
 use crate::shown::Shown;
 
 /// how a refusal of a web page says to keep the page itself, where no entry of data.toml asks
@@ -31,13 +32,18 @@ const TITLES: [&str; 3] = [
     "directory listing of /",
 ];
 
+/// what a request for a listing accepts: a web page before anything else, since caddy answers a
+/// request that prefers json, as fetchloom's do, with its listing as json.
+const LISTING: Extra = &[("accept", "text/html, */*;q=0.1")];
+
 /// the elements a server writes the entries of a listing in: nginx's and apache's `<pre>`,
 /// apache's and lighttpd's `<table>`, python's `<ul>`.
 const LISTS: [&str; 3] = ["pre", "table", "ul"];
 
 /// one entry of a listing: a file, or a folder, whose link ends in `/`, by its name with its
-/// character references and percent escapes undone, its link, and the size its row ends with
-/// when that is in bytes, as `621`; one rounded, as `1.3M`, is none.
+/// character references and percent escapes undone, its link, and the size in bytes its row
+/// states, as nginx's `621` at a row's end or ncei's in a size column; one rounded, as `1.3M`,
+/// is none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Entry {
     pub(super) name: String,
@@ -57,18 +63,42 @@ pub(super) struct Index {
 }
 
 /// a link of a list on a listing's page: its `href`, its character references undone, the link
-/// it makes against the page, none for one that makes none, and the size its row states.
+/// it makes against the page, none for one that makes none, whether its text reads "Parent
+/// Directory" and whether it reads as a way up at all, and the size its row states. a link whose
+/// text names a folder, ending in `/`, while its `href` does not, as ncei's do, makes the
+/// folder's link, with the `/`.
 struct Link {
     href: String,
     url: Option<Url>,
+    names_parent: bool,
+    goes_up: bool,
     size: Option<u64>,
+}
+
+impl Link {
+    /// the link `anchor` makes against `page`.
+    fn of(anchor: Anchor, page: &Url) -> Link {
+        let slashed = anchor.names_folder && !anchor.href.is_empty() && !anchor.href.ends_with('/');
+        let url = if slashed {
+            page.join(&format!("{}/", anchor.href))
+        } else {
+            page.join(&anchor.href)
+        };
+        Link {
+            url: url.ok(),
+            href: anchor.href,
+            names_parent: anchor.names_parent,
+            goes_up: anchor.goes_up,
+            size: anchor.size,
+        }
+    }
 }
 
 /// why a page is no listing to read.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Unread {
-    /// no server made it as a listing: its title names no folder, or it has no list of links,
-    /// or one that does not end, as a page cut short.
+    /// no server made it as a listing: nothing on it says it lists the folder, or it has no list
+    /// of links, or one that does not end, as a page cut short.
     NoListing,
     /// an entry has a name no file may have, decoded.
     Name(String),
@@ -78,39 +108,60 @@ pub(super) enum Unread {
 /// its list of entries, their character references undone, each read against `page`.
 pub(super) fn read(html: &str, page: &Url, folder: &Url) -> Result<Index, Unread> {
     let lower = html.to_ascii_lowercase();
-    if !titled(html, &lower) {
-        return Err(Unread::NoListing);
-    }
     let parent = folder.join("..").ok();
     // each link of each list, read against the page, but those a query or a fragment marks
     let lists: Vec<Vec<Link>> = lists(&lower)
         .into_iter()
-        .map(|(start, end)| {
-            links(&html[start..end], &lower[start..end])
+        .map(|(tag, start, end)| {
+            links(&html[start..end], &lower[start..end], tag)
                 .into_iter()
-                .filter(|(href, _)| !href.contains(['?', '#']))
-                .map(|(href, size)| Link {
-                    url: page.join(&href).ok(),
-                    href,
-                    size,
-                })
+                .filter(|anchor| !anchor.href.contains(['?', '#']))
+                .map(|anchor| Link::of(anchor, page))
                 .collect()
         })
         .collect();
-    // the link to the folder above ends in `/`, as `../` or the parent's path
-    let above = |link: &Link| link.href.ends_with('/') && parent.is_some() && link.url == parent;
-    // a header a server shows above its listing may be a list too, so the listing is the list
-    // that links the folder above, as apache's, nginx's and lighttpd's do, else the first with a
-    // link, as python's has no such link
+    // the link to the folder above, as `../` or the parent's path, or `..` under words that go
+    // up, as ncei's "Parent Directory": a file's name over a link up is no way up
+    let above = |link: &Link| {
+        parent.is_some() && link.url == parent && (link.href.ends_with('/') || link.goes_up)
+    };
+    let entries = |links: &[Link]| {
+        links
+            .iter()
+            .filter(|link| {
+                !above(link)
+                    && link
+                        .url
+                        .as_ref()
+                        .and_then(|url| below(url, folder))
+                        .is_some()
+            })
+            .count()
+    };
+    // a page may show lists above its listing, as a notice or a trail of the folders above, so
+    // the listing is the list with the most entries, then one that links the folder above
+    let linked = lists.iter().filter(|links| !links.is_empty()).count();
     let chosen = lists
         .iter()
-        .position(|links| links.iter().any(above))
-        .or_else(|| lists.iter().position(|links| !links.is_empty()))
-        .or_else(|| (!lists.is_empty()).then_some(0))
+        .enumerate()
+        .max_by_key(|(at, links)| {
+            let count = if linked > 1 {
+                entries(links)
+            } else {
+                links.len()
+            };
+            (count, links.iter().any(above), Reverse(*at))
+        })
+        .map(|(at, _)| at)
         .ok_or(Unread::NoListing)?;
+    let listing = &lists[chosen];
+    let parent_row = listing.iter().any(|link| link.names_parent && above(link));
+    if !parent_row && !titled(html, &lower, folder, listing.iter().any(above)) {
+        return Err(Unread::NoListing);
+    }
     let mut index = Index::default();
     let mut seen = HashSet::new();
-    for each in &lists[chosen] {
+    for each in listing {
         if above(each) {
             continue;
         }
@@ -118,6 +169,7 @@ pub(super) fn read(html: &str, page: &Url, folder: &Url) -> Result<Index, Unread
             href,
             url: Some(link),
             size,
+            ..
         } = each
         else {
             index
@@ -125,24 +177,10 @@ pub(super) fn read(html: &str, page: &Url, folder: &Url) -> Result<Index, Unread
                 .push(crate::name::escaped(&each.href).into_owned());
             continue;
         };
-        let same_origin = link.scheme() == folder.scheme()
-            && link.host_str() == folder.host_str()
-            && link.port_or_known_default() == folder.port_or_known_default();
-        let rest = same_origin
-            .then(|| link.path().strip_prefix(folder.path()))
-            .flatten()
-            .filter(|rest| !rest.is_empty());
-        let Some((name, is_folder)) = rest.map(|rest| match rest.strip_suffix('/') {
-            Some(name) => (name, true),
-            None => (rest, false),
-        }) else {
+        let Some((name, is_folder)) = below(link, folder) else {
             index.elsewhere.push(Shown(link).to_string());
             continue;
         };
-        if name.contains('/') {
-            index.elsewhere.push(Shown(link).to_string());
-            continue;
-        }
         let decoded = percent_decode_str(name)
             .decode_utf8()
             .map_err(|_| Unread::Name(crate::name::escaped(href).into_owned()))?;
@@ -161,30 +199,85 @@ pub(super) fn read(html: &str, page: &Url, folder: &Url) -> Result<Index, Unread
     Ok(index)
 }
 
-/// whether the page's title says a server listed a folder there, as `Index of /data/` does.
-fn titled(html: &str, lower: &str) -> bool {
-    let Some(open) = opening(lower, 0, "title") else {
+/// the name, as `link` writes it, of the entry `link` makes of `folder`, and whether it is a
+/// folder, its link ending in `/`: one on the folder's own origin, one step below its path. none
+/// for any other link.
+fn below<'a>(link: &'a Url, folder: &Url) -> Option<(&'a str, bool)> {
+    let same_origin = link.scheme() == folder.scheme()
+        && link.host_str() == folder.host_str()
+        && link.port_or_known_default() == folder.port_or_known_default();
+    let rest = link
+        .path()
+        .strip_prefix(folder.path())
+        .filter(|rest| same_origin && !rest.is_empty())?;
+    let (name, is_folder) = match rest.strip_suffix('/') {
+        Some(name) => (name, true),
+        None => (rest, false),
+    };
+    (!name.contains('/')).then_some((name, is_folder))
+}
+
+/// whether the page says it lists `folder` in words: its title or first heading begins as a
+/// server's listing does, as `Index of /data/`, or its title is the folder's path, decoded, as
+/// rclone's `/data` is, or, where its list `links_above` the folder, the folder's name, as
+/// caddy's `data` is.
+fn titled(html: &str, lower: &str, folder: &Url, links_above: bool) -> bool {
+    let begins = |text: &String| {
+        let text = text.to_lowercase();
+        TITLES.iter().any(|words| text.starts_with(words))
+    };
+    let title = inner(html, lower, "title");
+    if title.as_ref().is_some_and(begins) || inner(html, lower, "h1").as_ref().is_some_and(begins) {
+        return true;
+    }
+    let Some(title) = title else {
         return false;
     };
-    let Some(start) = lower[open..].find('>').map(|end| open + end + 1) else {
-        return false;
-    };
-    let Some(end) = lower[start..].find("</title").map(|end| start + end) else {
-        return false;
-    };
-    let title = unescape(&html[start..end]);
-    let title = title
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    TITLES.iter().any(|words| title.starts_with(words))
+    let path = words(&percent_decode_str(folder.path()).decode_utf8_lossy());
+    let name = path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    (title.starts_with('/') && title.trim_end_matches('/') == path.trim_end_matches('/'))
+        || (links_above && !name.is_empty() && title == name)
+}
+
+/// the text of the first element `tag` of the page, without the tags inside it, its character
+/// references undone and its spaces as one; `lower` is the page in lowercase.
+fn inner(html: &str, lower: &str, tag: &str) -> Option<String> {
+    let open = opening(lower, 0, tag)?;
+    let start = lower[open..].find('>').map(|end| open + end + 1)?;
+    let end = lower[start..]
+        .find(&format!("</{tag}"))
+        .map(|end| start + end)?;
+    Some(stripped(html, lower, start, end))
+}
+
+/// the text of `html` from `from` to `to`, without its tags, its character references undone and
+/// its spaces as one; `lower` is `html` in lowercase.
+fn stripped(html: &str, lower: &str, from: usize, to: usize) -> String {
+    let mut text = String::new();
+    let mut at = from;
+    while let Some(offset) = lower[at..to].find('<') {
+        text.push_str(&html[at..at + offset]);
+        at = lower[at + offset..to]
+            .find('>')
+            .map_or(to, |close| at + offset + close + 1);
+    }
+    text.push_str(&html[at..to]);
+    words(&unescape(&text))
+}
+
+/// `text` with its spaces as one, none at its ends.
+fn words(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// where each list of the lowercase page `lower` holds its entries, between its tags, in order,
 /// up to its last whole list, so a list a page cut short leaves open is none. one pass reads
 /// the page, so a page of many lists takes no longer than its length.
-fn lists(lower: &str) -> Vec<(usize, usize)> {
+fn lists(lower: &str) -> Vec<(&'static str, usize, usize)> {
     let mut found = Vec::new();
     let mut at = 0;
     while let Some(offset) = lower[at..].find('<') {
@@ -202,7 +295,7 @@ fn lists(lower: &str) -> Vec<(usize, usize)> {
         else {
             break;
         };
-        found.push((start, end));
+        found.push((*tag, start, end));
         at = end;
     }
     found
@@ -232,33 +325,307 @@ fn starts_tag(lower: &str, open: usize, tag: &str) -> bool {
             .is_none_or(|next| *next == b'>' || *next == b'/' || next.is_ascii_whitespace())
 }
 
-/// the `href` of each link in `list`, in order, its character references undone, with the size
-/// its row states; `lower` is the list in lowercase.
-fn links(list: &str, lower: &str) -> Vec<(String, Option<u64>)> {
+/// a link as a list writes it: its `href`, its character references undone, what its text says,
+/// and the size its row states.
+struct Anchor {
+    href: String,
+    names_folder: bool,
+    names_parent: bool,
+    goes_up: bool,
+    size: Option<u64>,
+}
+
+/// each link in `list`, a list written as the element `tag`, in order; `lower` is the list in
+/// lowercase. a row's size is its own when a table heads a column "Size", or in a `<pre>` list
+/// whose first line heads no description and none of whose rows ends in words, as apache's
+/// descriptions, which may end in a number too, would end them. one pass reads the list.
+fn links(list: &str, lower: &str, tag: &str) -> Vec<Anchor> {
+    let mut described =
+        tag == "pre" && lower[..lower.find('\n').unwrap_or(lower.len())].contains("description");
+    let mut rows = (tag == "table").then(Rows::default);
     let mut found = Vec::new();
     let mut at = 0;
-    while let Some(open) = opening(lower, at, "a") {
+    while let Some(open) = next_byte(lower, b'<', at, lower.len()) {
+        if !starts_tag(lower, open, "a") {
+            if let Some(rows) = &mut rows {
+                rows.tag(list, lower, open, &mut found);
+            }
+            at = open + 1;
+            continue;
+        }
         let (href, end) = href(list, lower, open + 2);
         if let Some(href) = href {
-            found.push((unescape(href), size(&lower[end..])));
+            // where the link's text ends, when no tag sits in it, as in most
+            let close = next_byte(lower, b'<', end, lower.len())
+                .filter(|&close| starts_tag(lower, close, "/a"));
+            let Says {
+                names_folder,
+                names_parent,
+                goes_up,
+            } = text_says(list, lower, end, close);
+            let size = match (tag == "pre").then(|| ending(lower, close)) {
+                Some(Ending::Bytes(bytes)) => Some(bytes),
+                Some(Ending::Words) => {
+                    described = true;
+                    None
+                }
+                _ => None,
+            };
+            found.push(Anchor {
+                href: unescape(href),
+                names_folder,
+                names_parent,
+                goes_up,
+                size,
+            });
         }
         at = end;
+    }
+    if let Some(rows) = &mut rows {
+        rows.end(list, lower, lower.len(), &mut found);
+    }
+    if described {
+        for anchor in &mut found {
+            anchor.size = None;
+        }
     }
     found
 }
 
-/// the size in bytes a row states after a link whose text, then the rest of its row, `row`
-/// holds: the row's last word up to the next tag or line, as NCBI and nginx write `621`. a link
-/// whose text holds a tag, a rounded size, as `1.3M`, and a folder's `-` state none.
-fn size(row: &str) -> Option<u64> {
-    let close = row.find('<')?;
-    let rest = row[close..].strip_prefix("</a>")?;
-    let words = &rest[..rest.find(['<', '\n']).unwrap_or(rest.len())];
-    words
-        .split_ascii_whitespace()
-        .next_back()
-        .filter(|word| word.bytes().all(|byte| byte.is_ascii_digit()))
-        .and_then(|word| word.parse().ok())
+/// a table's rows as [`links`] reads them, in its pass: the column the table heads "Size", as
+/// apache, lighttpd, rclone and caddy head theirs, once its heading is read, and the row being
+/// read. a cell there that is a whole number, as `3659`, is the size of the row's links; any
+/// other, as `9.3K`, `20 B` or `-`, states none, and so do rows above the heading.
+#[derive(Default)]
+struct Rows {
+    column: Option<usize>,
+    /// where the row's cells open, while no heading was read.
+    cells: Vec<usize>,
+    /// how many of the row's cells opened so far.
+    opened: usize,
+    /// where the row's cell in the size column opens, until it ends, and the size it holds.
+    sized: Option<usize>,
+    size: Option<u64>,
+    /// the row's first link among those found.
+    first: usize,
+}
+
+impl Rows {
+    /// takes in the tag that opens at `open` of the lowercase table `lower`: a row's or a cell's.
+    fn tag(&mut self, list: &str, lower: &str, open: usize, found: &mut [Anchor]) {
+        // most tags of a row close something, as `</td>`, so one byte rules them out
+        if lower.as_bytes().get(open + 1) != Some(&b't') {
+            return;
+        }
+        if starts_tag(lower, open, "tr") {
+            self.end(list, lower, open, found);
+        } else if starts_tag(lower, open, "td") || starts_tag(lower, open, "th") {
+            self.close(lower, open);
+            if self.column.is_none() {
+                self.cells.push(open);
+            } else if self.column == Some(self.opened) {
+                self.sized = Some(open);
+            }
+            self.opened += 1;
+        }
+    }
+
+    /// ends the row at `end`, giving its links its size, or reading the heading in it, and starts
+    /// the next row there.
+    fn end(&mut self, list: &str, lower: &str, end: usize, found: &mut [Anchor]) {
+        self.close(lower, end);
+        if let Some(size) = self.size.take() {
+            for anchor in &mut found[self.first..] {
+                anchor.size = Some(size);
+            }
+        }
+        if self.column.is_none() {
+            let cells = &self.cells;
+            self.column = (0..cells.len()).find(|&index| {
+                let (start, stop) = (cells[index], cells.get(index + 1).copied().unwrap_or(end));
+                starts_tag(lower, start, "th")
+                    && stripped(list, lower, start, stop)
+                        .trim_end_matches(':')
+                        .eq_ignore_ascii_case("size")
+            });
+        }
+        self.cells.clear();
+        self.opened = 0;
+        self.first = found.len();
+    }
+
+    /// ends the size column's cell at `end`, if it is open, reading the size it holds.
+    fn close(&mut self, lower: &str, end: usize) {
+        if let Some(start) = self.sized.take() {
+            self.size = number(lower, start, end);
+        }
+    }
+}
+
+/// the words servers write on a link to the folder above, lowercase: apache's, nginx's, caddy's
+/// and rclone's.
+const UP: [&str; 5] = ["parent directory", "..", "../", "up", "go up"];
+
+/// what the text of a link says: whether it ends in `/`, as a folder's name does, whether it
+/// reads "Parent Directory", as apache's link to the folder above does, and whether it reads as
+/// any server's link to the folder above.
+struct Says {
+    names_folder: bool,
+    names_parent: bool,
+    goes_up: bool,
+}
+
+impl Says {
+    /// what `text`, its spaces as one and none at its ends, says.
+    fn of(text: &str) -> Says {
+        Says {
+            names_folder: text.ends_with('/'),
+            names_parent: text.eq_ignore_ascii_case(UP[0]),
+            goes_up: UP.iter().any(|up| text.eq_ignore_ascii_case(up)),
+        }
+    }
+}
+
+/// what the text of the link whose tag ends at `at` in `list` says; `lower` is the list in
+/// lowercase. a text that `close`s with no tag in it and is [`plain`], as most are, is read where
+/// it is.
+fn text_says(list: &str, lower: &str, at: usize, close: Option<usize>) -> Says {
+    if let Some(close) = close {
+        let text = list[at..close].trim_ascii();
+        if plain(text) {
+            return Says::of(text);
+        }
+    }
+    Says::of(&words(&unescape(&text(list, lower, at))))
+}
+
+/// whether `text` reads the same with its character references undone and its spaces as one: it
+/// holds no `&`, line break or tab and no two spaces in a row. one pass over its bytes tells, as
+/// `str::contains("  ")` on a text this short calls `memcmp` for each pair of its bytes.
+fn plain(text: &str) -> bool {
+    let mut space = false;
+    text.bytes().all(|byte| {
+        let run = space && byte == b' ';
+        space = byte == b' ';
+        !run && !matches!(byte, b'&' | b'\n' | b'\r' | b'\t')
+    })
+}
+
+/// the text of the link whose tag ends at `at` in `list`, without the tags inside it, up to where
+/// the link closes or the next one opens; `lower` is the list in lowercase.
+fn text(list: &str, lower: &str, at: usize) -> String {
+    let mut text = String::new();
+    let mut from = at;
+    while let Some(offset) = lower[from..].find('<') {
+        let open = from + offset;
+        text.push_str(&list[from..open]);
+        if starts_tag(lower, open, "/a") || starts_tag(lower, open, "a") {
+            return text;
+        }
+        let Some(close) = lower[open..].find('>') else {
+            return text;
+        };
+        from = open + close + 1;
+    }
+    text.push_str(&list[from..]);
+    text
+}
+
+/// what a row of a `<pre>` list holds after a link: its last word up to the next tag or line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ending {
+    /// a size in bytes, as NCBI and nginx write `621`.
+    Bytes(u64),
+    /// words, as apache's description of a file, so no row's last word is sure to be its size.
+    Words,
+    /// a rounded size, as `1.3M`, a folder's `-`, nothing, or a link whose text holds a tag.
+    Other,
+}
+
+/// what the row of the lowercase list `lower` whose link's text `close`s with no tag in it ends
+/// with; a link whose text holds a tag states none.
+fn ending(lower: &str, close: Option<usize>) -> Ending {
+    let Some(rest) = close.and_then(|close| lower[close..].strip_prefix("</a>")) else {
+        return Ending::Other;
+    };
+    let words = &rest[..rest
+        .bytes()
+        .position(|byte| byte == b'<' || byte == b'\n')
+        .unwrap_or(rest.len())];
+    let Some(last) = words.split_ascii_whitespace().next_back() else {
+        return Ending::Other;
+    };
+    if let Some(bytes) = whole(last) {
+        Ending::Bytes(bytes)
+    } else if last == "-" || rounded(last) {
+        Ending::Other
+    } else {
+        Ending::Words
+    }
+}
+
+/// the bytes `text` states when it is a whole number, as `3659`.
+fn whole(text: &str) -> Option<u64> {
+    (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+/// whether `word` is a size rounded to a unit, as apache and nginx write `9.3K` or `34M`.
+fn rounded(word: &str) -> bool {
+    let number = word.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit = &word[number.len()..];
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, "0"));
+    !whole.is_empty()
+        && whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|byte| byte.is_ascii_digit())
+        && matches!(
+            unit.to_ascii_lowercase().as_str(),
+            "k" | "m"
+                | "g"
+                | "t"
+                | "p"
+                | "kb"
+                | "mb"
+                | "gb"
+                | "tb"
+                | "pb"
+                | "kib"
+                | "mib"
+                | "gib"
+                | "tib"
+                | "pib"
+        )
+}
+
+/// the whole number a cell that opens at `open` and ends by `to` holds as its one text, as
+/// `3659`; `lower` is the table in lowercase.
+fn number(lower: &str, open: usize, to: usize) -> Option<u64> {
+    let mut at = next_byte(lower, b'>', open, to).map_or(to, |end| end + 1);
+    let mut found = None;
+    while at < to {
+        let next = next_byte(lower, b'<', at, to).unwrap_or(to);
+        let text = lower[at..next].trim_ascii();
+        if !text.is_empty() {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(whole(text)?);
+        }
+        at = next_byte(lower, b'>', next, to).map_or(to, |close| close + 1);
+    }
+    found
+}
+
+/// where the next `byte` of `lower` is, from `at` up to `to`. tags sit a few bytes apart in a
+/// listing, closer than a search that skips ahead in long strides gains on.
+fn next_byte(lower: &str, byte: u8, at: usize, to: usize) -> Option<usize> {
+    lower.as_bytes()[at..to]
+        .iter()
+        .position(|&each| each == byte)
+        .map(|offset| at + offset)
 }
 
 /// the `href` the tag whose attributes start at `at` has, and where the tag ends. a value is in
@@ -357,7 +724,7 @@ impl Folder {
     /// the folders the `select` patterns may reach, when each says where its files lie. a link
     /// ending in `/` that answers with a file, not a page, is that file's plain link.
     pub(super) async fn resolve(&self, api: &impl Api, select: &[Glob]) -> Result<Listing, Error> {
-        let response = api.get(&self.url).await?;
+        let response = api.get_with(&self.url, LISTING).await?;
         self.answered(&response, &self.url, "")?;
         let text = response.text();
         let page = text
@@ -385,7 +752,7 @@ impl Folder {
         };
         walk.add("", &self.url, index)?;
         while let Some((path, url)) = walk.folders.pop_front() {
-            let response = api.get(&url).await?;
+            let response = api.get_with(&url, LISTING).await?;
             self.answered(&response, &url, &path)?;
             let index = self.listed(&response.text(), &response, &url, &path)?;
             walk.add(&path, &url, index)?;
@@ -459,10 +826,19 @@ impl Folder {
         url: &Url,
         path: &str,
     ) -> Result<Index, Error> {
+        let inside =
+            response.url.origin() == url.origin() && response.url.path().starts_with(url.path());
         let index = match read(text, &response.url, url) {
-            Ok(index) => index,
+            Ok(index) if inside => index,
+            Ok(_) => return Err(sent_outside(url, &response.url)),
+            // a redirect can hide a listing its site titled, as http to https does, so a page from
+            // outside is told by where it came from. a forge's page is none wherever it came from
             Err(Unread::NoListing) if path.is_empty() => {
-                return Err(no_listing(&self.url, PAGE_FLAG));
+                return Err(if inside || forge(url).is_some() {
+                    no_listing(&self.url, PAGE_FLAG)
+                } else {
+                    sent_outside(url, &response.url)
+                });
             }
             Err(Unread::NoListing) => {
                 return Err(Error::new(
@@ -485,19 +861,6 @@ impl Folder {
                 return Err(super::refused_name(&self.shown(), &at, reason));
             }
         };
-        let inside =
-            response.url.origin() == url.origin() && response.url.path().starts_with(url.path());
-        if !inside {
-            return Err(Error::new(
-                Kind::SourceInvalid,
-                format!(
-                    "{} sends fetchloom on to {}, outside the folder",
-                    Shown(url),
-                    Shown(&response.url)
-                ),
-            )
-            .help("fetchloom reads no listing outside the folder it was given. if that is the same folder, give its link instead"));
-        }
         Ok(index)
     }
 
@@ -512,9 +875,41 @@ impl fmt::Display for Folder {
     }
 }
 
+/// the refusal of the folder `url`, whose server sent fetchloom on to `answered`, outside it, as
+/// to the page of an S3 bucket, whose folders fetchloom lists by their s3 links.
+fn sent_outside(url: &Url, answered: &Url) -> Error {
+    let sent = format!("{} sends fetchloom on to {}", Shown(url), Shown(answered));
+    if let Some(bucket) = bucket_of(answered) {
+        return Error::new(
+            Kind::SourceInvalid,
+            format!("{sent}, a page of the S3 bucket {bucket}, not a folder listing"),
+        )
+        .help(format!(
+            "fetchloom lists a bucket's folder by its s3 link: run `{}` with the folder's path in the bucket, which that page shows",
+            crate::suggested::command(&format!("add s3://{bucket}/<folder>/"))
+        ));
+    }
+    Error::new(Kind::SourceInvalid, format!("{sent}, outside the folder"))
+        .help("fetchloom reads no listing outside the folder it was given. if that is the same folder, give its link instead")
+}
+
 /// the refusal of the web page `link`, a folder's link, answered with that is no listing
-/// fetchloom reads, with `asked` saying how to keep the page itself.
+/// fetchloom reads, with `asked` saying how to keep the page itself. a git repository's page on a
+/// forge fetchloom reads no folders of says what works there instead.
 pub(crate) fn no_listing(link: &Url, asked: &str) -> Error {
+    if let Some(host) = forge(link) {
+        return Error::new(
+            Kind::SourceInvalid,
+            format!(
+                "{} answered with a web page of a git repository on {host}, not a file or a folder listing",
+                Shown(link)
+            ),
+        )
+        .help(format!(
+            "fetchloom reads the folders of github and gitlab repositories. for one on {host}, give fetchloom the repository's archive link, the .zip or .tar.gz of a branch its page offers to download, or clone the repository with git, then pin the folder from your clone with `{}`",
+            crate::suggested::command("add <folder> --as <name>")
+        ));
+    }
     Error::new(
         Kind::SourceInvalid,
         format!(
@@ -523,8 +918,39 @@ pub(crate) fn no_listing(link: &Url, asked: &str) -> Error {
         ),
     )
     .help(format!(
-        "fetchloom reads the folder listings apache, nginx, lighttpd and python's http.server make, and this page is none of them. open it in a browser, copy the link of each file you want, and give fetchloom those links. if the page itself is the data, {asked}"
+        "fetchloom reads the folder listings apache, nginx, lighttpd, caddy, rclone and python's http.server make, and this page is none of them. open it in a browser, copy the link of each file you want, and give fetchloom those links. if the page itself is the data, {asked}"
     ))
+}
+
+/// the host of the forge whose git repository's page `link` is, as its path shows one: gitea's and
+/// forgejo's, as codeberg's `/<owner>/<repo>/src/branch/<branch>/…`, on any host; gogs's,
+/// gin's and bitbucket's `/<owner>/<repo>/src/<ref>/…` on their own hosts; and sourcehut's
+/// `/~<owner>/<repo>/tree/…`. fetchloom reads the folders of none of them.
+pub(crate) fn forge(link: &Url) -> Option<&str> {
+    let host = link.host_str()?;
+    let parts: Vec<&str> = link.path_segments()?.collect();
+    let page = match parts.as_slice() {
+        [_, _, "src", "branch" | "tag" | "commit", ..] => true,
+        [_, _, "src", _, ..] => matches!(
+            host,
+            "bitbucket.org" | "gin.g-node.org" | "codeberg.org" | "gitea.com" | "notabug.org"
+        ),
+        [owner, _, "tree", ..] => host == "git.sr.ht" && owner.starts_with('~'),
+        _ => false,
+    };
+    page.then_some(host)
+}
+
+/// the S3 bucket whose page `url` is, as `noaa-global-hourly-pds.s3.amazonaws.com/index.html`
+/// and `s3.amazonaws.com/noaa-global-hourly-pds/index.html` are that bucket's, by a name S3
+/// allows, which a shell runs nothing in.
+fn bucket_of(url: &Url) -> Option<&str> {
+    let (named, _) = crate::net::s3::s3_host(url.host_str()?)?;
+    let bucket = named.or_else(|| {
+        let mut path = url.path_segments()?;
+        path.next().filter(|_| path.next().is_some())
+    })?;
+    crate::net::s3::is_bucket(bucket).then_some(bucket)
 }
 
 /// a folder's walk: the files listed so far, the folders still to list, by path and link, and
@@ -562,11 +988,9 @@ impl Walk<'_> {
                     self.folders.push_back((at, entry.link));
                 }
             } else if self.keeps(&at) {
-                // apache may end a row with a file's description, so a row's last word is no
-                // size to hold a download to
                 self.files.push(Remote {
                     path: at,
-                    size: None,
+                    size: entry.size,
                     sha256: None,
                     md5: None,
                     url: entry.link,

@@ -3,6 +3,7 @@
 #![cfg(debug_assertions)]
 
 use std::fs;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::support::{Part, Result, Routes, Sandbox, file, hex, json, ok, reply, sha256_hex, text};
 
@@ -230,6 +231,87 @@ fn placed(folder: &std::path::Path) -> Result<Vec<String>> {
 /// a 2 KiB file, which github's tree states the size of, since no git-lfs pointer is that large.
 fn large() -> Vec<u8> {
     (0..2048u32).map(|n| (n % 251) as u8).collect()
+}
+
+/// a dry run states the size of the files the tree states one for, beside the count of those it
+/// states none for, whose size a git-lfs pointer's would misstate.
+#[test]
+fn a_dry_run_states_the_sizes_the_tree_states() -> Result {
+    let sandbox = Sandbox::new()?;
+    let big = large();
+    let routes = Routes::start(github(
+        "main",
+        FIRST,
+        &[
+            ("data/rows.csv", Held::File(ROWS)),
+            ("data/notes.txt", Held::File(NOTES)),
+            ("data/big.bin", Held::File(&big)),
+        ],
+    )?)?;
+    let link = "https://github.com/lab/survey/tree/main/data";
+    let output = run(
+        &sandbox,
+        &routes,
+        &["add", link, "--as", "survey", "--dry-run"],
+    )?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "Would pin survey, new in data.lock: https://github.com/lab/survey/tree/{}/data · 3 files · 2.0 KiB and 2 of unknown size\n",
+            &FIRST[..7]
+        )),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// a repository's own link leaves out git's own files, which hold no data: `.gitignore` and
+/// `.gitattributes` at any depth, and at its top `.gitmodules`, `.github/`, `.gitlab/` and
+/// `.gitlab-ci.yml`, which a folder inside it holds as data; the dry run names what it leaves out,
+/// and a select pattern keeps one.
+#[test]
+fn a_repository_link_leaves_out_gits_own_files() -> Result {
+    let sandbox = Sandbox::new()?;
+    let held = [
+        (".github/workflows/scrape.yml", Held::File(b"on: push\n")),
+        (".gitignore", Held::File(b"*.tmp\n")),
+        (".gitlab-ci.yml", Held::File(b"test:\n")),
+        (".gitmodules", Held::File(b"[submodule]\n")),
+        ("data/.gitignore", Held::File(b"*\n")),
+        ("data/.github/notes.yml", Held::File(NOTES)),
+        ("data/rows.csv", Held::File(ROWS)),
+        ("requirements.txt", Held::File(b"pandas\n")),
+    ];
+    let routes = Routes::start(github("HEAD", FIRST, &held)?)?;
+    let link = "https://github.com/lab/survey";
+    let dry = run(&sandbox, &routes, &["add", link, "--dry-run"])?;
+    let stderr = text(&dry.stderr)?;
+    assert_eq!(dry.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(
+            "hint: git's own files hold no data, so these are left out unless a select pattern keeps them: .github/workflows/scrape.yml, .gitignore, .gitlab-ci.yml, .gitmodules and data/.gitignore\n"
+        ),
+        "{stderr}"
+    );
+    assert!(stderr.contains(" · 3 of 8 files"), "{stderr}");
+    ok(&run(&sandbox, &routes, &["add", link])?)?;
+    assert_eq!(
+        placed(&sandbox.work().join("data/survey"))?,
+        [
+            "data/.github/notes.yml",
+            "data/rows.csv",
+            "requirements.txt"
+        ]
+    );
+    let kept = sandbox.folder("kept")?;
+    let output = sandbox
+        .command_in(&kept, &["add", link, "--select", ".gitignore"])
+        .env("FETCHLOOM_TEST_HOSTS", &routes.url)
+        .output()?;
+    ok(&output)?;
+    assert_eq!(placed(&kept.join("data/survey"))?, [".gitignore"]);
+    Ok(())
 }
 
 /// a pasted folder link at a branch pins the folder's every file, subfolders included, at the
@@ -475,59 +557,588 @@ fn an_upgrade_moves_a_branch_folder_to_its_newer_commit_and_a_commit_stays() -> 
     Ok(())
 }
 
-/// github shows a private repository to a key that can read it, but serves its files only where
-/// fetchloom sends no key, so the folder is refused before anything is pinned; without a key,
-/// github shows no such repository at all.
-#[test]
-fn a_private_github_repository_is_refused_and_says_why() -> Result {
-    let sandbox = Sandbox::new()?;
-    let routes = Routes::start(vec![
-        (
-            "/api.github.com/repos/lab/secret".to_owned(),
-            answer(
-                &serde_json::json!({"full_name": "lab/secret", "private": true, "visibility": "private"}),
-            )?,
+const SECRET_API: &str = "/api.github.com/repos/lab/secret";
+/// a github key, which reads lab/secret.
+const KEY: &str = "ghp_test_key_that_is_never_printed";
+
+/// the line of a request's head, lowercased, that carries [`KEY`].
+fn key_line() -> String {
+    format!("authorization: bearer {}", KEY.to_ascii_lowercase())
+}
+
+/// whether the request `head`, lowercased, holds the header line `line`.
+fn holds(head: &str, line: &str) -> bool {
+    head.lines().any(|held| held.trim() == line)
+}
+
+/// the target of the request `head`.
+fn target(head: &str) -> &str {
+    head.split(' ').nth(1).unwrap_or_default()
+}
+
+/// github's answers for the private repository lab/secret with `main` at the first commit, whose
+/// tree holds `held`, all at its api, which answers them only to a request with [`KEY`]: the
+/// repository, which says it is private, the commit, the tree, and each file's blob, which git
+/// holds, a pointer for a file git-lfs keeps. github.com and its storage serve nothing of it.
+fn secret(held: &[(&str, Held)]) -> Result<Routes> {
+    let routes = Routes::start(secret_at(FIRST, held)?)?;
+    routes.keyed(SECRET_API, &key_line());
+    Ok(routes)
+}
+
+/// [`secret`]'s answers with `main` at `commit`.
+fn secret_at(commit: &str, held: &[(&str, Held)]) -> Result<Vec<(String, Vec<Part>)>> {
+    let paths: Vec<&str> = held.iter().map(|(path, _)| *path).collect();
+    let mut tree: Vec<serde_json::Value> = folders(&paths)
+        .into_iter()
+        .map(|folder| serde_json::json!({"path": folder, "mode": "040000", "type": "tree", "sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"}))
+        .collect();
+    let mut routes = Vec::new();
+    for (path, kind) in held {
+        let stored = match kind {
+            Held::File(bytes) => bytes.to_vec(),
+            Held::Lfs(bytes) => pointer(bytes),
+            Held::Link(_) | Held::Submodule => continue,
+        };
+        let id = blob_id(&stored);
+        tree.push(serde_json::json!({"path": path, "mode": "100644", "type": "blob", "sha": id, "size": stored.len()}));
+        routes.push((
+            format!("{SECRET_API}/git/blobs/{id}"),
+            file(&stored, "W/\"blob\""),
+        ));
+    }
+    routes.push((
+        SECRET_API.to_owned(),
+        answer(
+            &serde_json::json!({"full_name": "lab/secret", "private": true, "visibility": "private"}),
+        )?,
+    ));
+    routes.push((
+        format!("{SECRET_API}/commits/main"),
+        reply(
+            "200 OK",
+            &[("Content-Type", "application/vnd.github.sha; charset=utf-8")],
+            commit.as_bytes(),
         ),
-        (
-            "/api.github.com/repos/lab/secret/commits/main".to_owned(),
-            reply(
-                "404 Not Found",
-                &[("Content-Type", "application/json")],
-                br#"{"message":"Not Found","status":"404"}"#,
-            ),
-        ),
-    ])?;
-    let link = "https://github.com/lab/secret/tree/main/data";
+    ));
+    routes.push((
+        format!("{SECRET_API}/git/trees/{commit}?recursive=1"),
+        answer(&serde_json::json!({"sha": commit, "tree": tree, "truncated": false}))?,
+    ));
+    Ok(routes)
+}
+
+/// the files of lab/secret's folder `data`, at their paths inside it.
+fn secret_files(big: &[u8]) -> [(&'static str, Vec<u8>); 3] {
+    [
+        ("rows.csv", ROWS.to_vec()),
+        ("2020/field notes.txt", NOTES.to_vec()),
+        ("big.bin", big.to_vec()),
+    ]
+}
+
+/// lab/secret, whose folder `data` holds [`secret_files`], added in the sandbox's work folder as
+/// `secret` with [`KEY`].
+fn added_secret(sandbox: &Sandbox, big: &[u8]) -> Result<Routes> {
+    let files = secret_files(big);
+    let held: Vec<(String, Held)> = files
+        .iter()
+        .map(|(path, bytes)| (format!("data/{path}"), Held::File(bytes)))
+        .collect();
+    let held: Vec<(&str, Held)> = held
+        .iter()
+        .map(|(path, kind)| (path.as_str(), *kind))
+        .collect();
+    let routes = secret(&held)?;
     let output = sandbox
-        .command(&["--json", "add", link])
+        .command(&[
+            "add",
+            "https://github.com/lab/secret/tree/main/data",
+            "--as",
+            "secret",
+        ])
         .env("FETCHLOOM_TEST_HOSTS", &routes.url)
-        .env("GH_TOKEN", "ghp_test_key_that_is_never_printed")
+        .env("GH_TOKEN", KEY)
+        .output()?;
+    ok(&output)?;
+    let said = format!("{}{}", text(&output.stdout)?, text(&output.stderr)?);
+    assert!(!said.contains(KEY), "{said}");
+    Ok(routes)
+}
+
+/// a key that reads a private repository pins its folder's files at github's api, each by its
+/// blob and in its raw bytes, with the access github states, and the key goes to the api alone; a
+/// key that cannot read the repository is told so.
+#[test]
+fn a_private_github_folder_pins_at_the_api_and_the_key_goes_there_alone() -> Result {
+    let sandbox = Sandbox::new()?;
+    let big = large();
+    let routes = added_secret(&sandbox, &big)?;
+    let work = sandbox.work();
+    let lock = fs::read_to_string(work.join("data.lock"))?;
+    assert!(lock.contains("access = \"login\"\n"), "{lock}");
+    for (path, bytes) in secret_files(&big) {
+        assert!(
+            lock.contains(&format!(
+                "{{ path = \"{path}\", size = {}, sha256 = \"{}\", url = \"https://api.github.com/repos/lab/secret/git/blobs/{}\" }}",
+                bytes.len(),
+                sha256_hex(&bytes),
+                blob_id(&bytes)
+            )),
+            "{path}: {lock}"
+        );
+        assert_eq!(
+            fs::read(work.join("data/secret").join(path))?,
+            bytes,
+            "{path}"
+        );
+    }
+    let heads = routes.requests();
+    for head in &heads {
+        assert!(target(head).starts_with(SECRET_API), "{head}");
+        assert!(holds(head, &key_line()), "{head}");
+    }
+    let blobs: Vec<&String> = heads
+        .iter()
+        .filter(|head| target(head).contains("/git/blobs/"))
+        .collect();
+    assert_eq!(blobs.len(), 3, "{heads:?}");
+    for head in blobs {
+        assert!(
+            holds(head, "accept: application/vnd.github.raw+json"),
+            "{head}"
+        );
+    }
+
+    let other = sandbox.folder("other")?;
+    let output = sandbox
+        .command_in(
+            &other,
+            &[
+                "--json",
+                "add",
+                "https://github.com/lab/secret/tree/main/data",
+            ],
+        )
+        .env("FETCHLOOM_TEST_HOSTS", &routes.url)
+        .env("GH_TOKEN", "ghp_another_key_that_cannot_read_it")
+        .output()?;
+    assert_eq!(output.status.code(), Some(40), "{}", text(&output.stderr)?);
+    assert_eq!(
+        json(&output)?["errors"][0]["message"],
+        "github has no repository lab/secret, or this key cannot see it"
+    );
+
+    let saved = sandbox.folder("saved")?;
+    let login = &["auth", "login", "github", "--with-token", "--offline"];
+    ok(&crate::auth::with_stdin(
+        sandbox.command_in(&saved, login),
+        "ghp_another_key_that_cannot_read_it\n",
+    )?)?;
+    let output = sandbox
+        .command_in(
+            &saved,
+            &[
+                "--json",
+                "add",
+                "https://github.com/lab/secret/tree/main/data",
+            ],
+        )
+        .env("FETCHLOOM_TEST_HOSTS", &routes.url)
         .output()?;
     assert_eq!(output.status.code(), Some(40), "{}", text(&output.stderr)?);
     let error = &json(&output)?["errors"][0];
-    assert_eq!(error["kind"], "auth.required", "{error}");
-    assert_eq!(
-        error["message"],
-        "github keeps lab/secret private, and fetchloom downloads the files of public repositories alone"
-    );
     assert_eq!(
         error["help"],
-        "github serves a private repository's files only with a key, and fetchloom sends a github key to api.github.com alone. clone the repository with git, then pin the folder from your clone with `fetchloom add <folder> --as <name>`"
+        "check the name at https://github.com/lab/secret. if it is right, the key has no access to it: `fetchloom auth` shows where it comes from and whose it is"
     );
-    assert_eq!(routes.targets(), ["/api.github.com/repos/lab/secret"]);
-    assert!(!sandbox.work().join("data.toml").exists());
+    assert_eq!(error["fix"], "fetchloom auth");
+    Ok(())
+}
 
-    let output = run(&sandbox, &routes, &["--json", "add", link])?;
-    assert_eq!(output.status.code(), Some(40), "{}", text(&output.stderr)?);
+/// a teammate without a github key asks github's api for a private repository's files without
+/// one, and github's 404 is told as the key they take, with nothing asked again; one whose key
+/// cannot read the repository is told that; with the key, the files come from github's api.
+#[test]
+fn a_teammate_without_the_key_is_told_which_when_github_refuses() -> Result {
+    let sandbox = Sandbox::new()?;
+    let big = large();
+    let routes = added_secret(&sandbox, &big)?;
+    let teammate = sandbox.folder("teammate")?;
+    for name in ["data.toml", "data.lock"] {
+        fs::copy(sandbox.work().join(name), teammate.join(name))?;
+    }
+    let sync = |cache: &str, key: Option<&str>| -> Result<std::process::Output> {
+        let mut command = sandbox.command_in(&teammate, &["sync", "--locked"]);
+        command
+            .env("FETCHLOOM_TEST_HOSTS", &routes.url)
+            .env("FETCHLOOM_CACHE", sandbox.folder(cache)?);
+        if let Some(key) = key {
+            command.env("GH_TOKEN", key);
+        }
+        Ok(command.output()?)
+    };
+    let asked = routes.requests().len();
+    let refused = sync("keyless-cache", None)?;
+    let stderr = text(&refused.stderr)?;
+    assert_eq!(refused.status.code(), Some(40), "{stderr}");
+    assert!(
+        stderr.contains(
+            "error: github serves the files of the private repository lab/secret only to a key that can read it\n"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("help: set GH_TOKEN or GITHUB_TOKEN to a github token that can read it, or sign in with `fetchloom auth login github`"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("404"), "{stderr}");
+    let refusing = &routes.requests()[asked..];
+    assert!(!refusing.is_empty(), "github answers for itself");
+    let mut targets: Vec<&str> = refusing.iter().map(|head| target(head)).collect();
+    targets.sort_unstable();
+    targets.dedup();
+    assert_eq!(targets.len(), refusing.len(), "{refusing:?}");
+    for head in refusing {
+        assert!(
+            target(head).starts_with(&format!("{SECRET_API}/git/blobs/")),
+            "{head}"
+        );
+        assert!(!head.contains("authorization:"), "{head}");
+    }
+
+    let unread = sync("unread-cache", Some("ghp_another_key_that_cannot_read_it"))?;
+    let stderr = text(&unread.stderr)?;
+    assert_eq!(unread.status.code(), Some(40), "{stderr}");
+    assert!(
+        stderr.contains("error: github has no repository lab/secret, or this key cannot see it\n"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("the key in GH_TOKEN went with the request\n"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("help: check the name at https://github.com/lab/secret. a private repository's files need a key that can read it: if the key in GH_TOKEN is old or wrong, set GH_TOKEN to a current one from https://github.com/settings/tokens\n"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("if it moved"), "{stderr}");
+
+    let asked = routes.requests().len();
+    ok(&sync("teammate-cache", Some(KEY))?)?;
+    assert_eq!(fs::read(teammate.join("data/secret/big.bin"))?, big);
+    let synced = &routes.requests()[asked..];
+    assert_eq!(synced.len(), 3, "{synced:?}");
+    for head in synced {
+        assert!(
+            target(head).starts_with(&format!("{SECRET_API}/git/blobs/")),
+            "{head}"
+        );
+        assert!(holds(head, &key_line()), "{head}");
+    }
+    Ok(())
+}
+
+/// a pin made while its repository was private stays good once github shows the repository to
+/// anyone: a run without a key asks github's api for each file without one, and github's limit on
+/// such requests, 60 an hour, is told as the key that lifts it.
+#[test]
+fn a_private_pin_downloads_without_a_key_once_its_repository_is_public() -> Result {
+    let sandbox = Sandbox::new()?;
+    let big = large();
+    let routes = added_secret(&sandbox, &big)?;
+    routes.unkeyed(SECRET_API);
+    let asked = routes.requests().len();
+    let (teammate, synced) = teammate_sync(&sandbox, &routes)?;
+    ok(&synced)?;
+    for (path, bytes) in secret_files(&big) {
+        assert_eq!(
+            fs::read(teammate.join("data/secret").join(path))?,
+            bytes,
+            "{path}"
+        );
+    }
+    let public = &routes.requests()[asked..];
+    assert_eq!(public.len(), 3, "{public:?}");
+    for head in public {
+        assert!(
+            target(head).starts_with(&format!("{SECRET_API}/git/blobs/")),
+            "{head}"
+        );
+        assert!(!head.contains("authorization:"), "{head}");
+    }
+
+    let reset = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 3600;
+    let used_up = || {
+        reply(
+            "403 Forbidden",
+            &[
+                ("Content-Type", "application/json"),
+                ("x-ratelimit-limit", "60"),
+                ("x-ratelimit-remaining", "0"),
+                ("x-ratelimit-reset", &reset.to_string()),
+            ],
+            br#"{"message":"API rate limit exceeded for 203.0.113.7."}"#,
+        )
+    };
+    routes.change(
+        secret_files(&big)
+            .iter()
+            .map(|(_, bytes)| {
+                (
+                    format!("{SECRET_API}/git/blobs/{}", blob_id(bytes)),
+                    used_up(),
+                )
+            })
+            .collect(),
+    );
+    let reader = sandbox.folder("reader")?;
+    for name in ["data.toml", "data.lock"] {
+        fs::copy(sandbox.work().join(name), reader.join(name))?;
+    }
+    let asked = routes.requests().len();
+    let limited = sandbox
+        .command_in(&reader, &["sync", "--locked"])
+        .env("FETCHLOOM_TEST_HOSTS", &routes.url)
+        .env("FETCHLOOM_CACHE", sandbox.folder("reader-cache")?)
+        .output()?;
+    let stderr = text(&limited.stderr)?;
+    assert_eq!(limited.status.code(), Some(20), "{stderr}");
+    assert!(
+        stderr.contains(
+            "error: github allows 60 requests an hour without a key, and they are used up\n"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("help: set GH_TOKEN or GITHUB_TOKEN to a github token, or sign in with `fetchloom auth login github`, which raises the limit to 5,000 an hour"),
+        "{stderr}"
+    );
+    for head in &routes.requests()[asked..] {
+        assert!(!head.contains("authorization:"), "{head}");
+    }
+    Ok(())
+}
+
+/// a private repository's release pins its assets at github's api by their ids; the api sends a
+/// download on to github's storage, and the key never goes along that redirect.
+#[test]
+fn a_private_release_downloads_through_the_api_and_its_redirect_carries_no_key() -> Result {
+    let sandbox = Sandbox::new()?;
+    let storage = "/release-assets.githubusercontent.com/github-production-release-asset/42?sig=signed&se=2099";
+    let routes = Routes::start(vec![
+        (
+            SECRET_API.to_owned(),
+            answer(&serde_json::json!({"full_name": "lab/secret", "private": true}))?,
+        ),
+        (
+            format!("{SECRET_API}/releases/tags/v1"),
+            answer(&serde_json::json!({
+                "tag_name": "v1",
+                "name": "v1",
+                "assets": [{
+                    "id": 42,
+                    "name": "rows.csv",
+                    "size": ROWS.len(),
+                    "state": "uploaded",
+                    "digest": format!("sha256:{}", sha256_hex(ROWS)),
+                    "browser_download_url": "https://github.com/lab/secret/releases/download/v1/rows.csv",
+                }],
+            }))?,
+        ),
+        (
+            format!("{SECRET_API}/releases/assets/42"),
+            moved(&format!("https:/{storage}")),
+        ),
+        (storage.to_owned(), file(ROWS, "\"asset\"")),
+    ])?;
+    routes.keyed(SECRET_API, &key_line());
+    let output = sandbox
+        .command(&["add", "github:lab/secret@v1", "--as", "release"])
+        .env("FETCHLOOM_TEST_HOSTS", &routes.url)
+        .env("GH_TOKEN", KEY)
+        .output()?;
+    ok(&output)?;
+    let work = sandbox.work();
+    assert_eq!(fs::read(work.join("data/release/rows.csv"))?, ROWS);
+    let lock = fs::read_to_string(work.join("data.lock"))?;
+    assert!(
+        lock.contains("url = \"https://api.github.com/repos/lab/secret/releases/assets/42\""),
+        "{lock}"
+    );
+    assert!(lock.contains("access = \"login\"\n"), "{lock}");
+    assert!(
+        !lock.contains("signed") && !lock.contains("release-assets"),
+        "{lock}"
+    );
+    let heads = routes.requests();
+    let asset = heads
+        .iter()
+        .find(|head| target(head) == format!("{SECRET_API}/releases/assets/42"))
+        .ok_or("the asset was never asked for")?;
+    assert!(holds(asset, &key_line()), "{asset}");
+    assert!(holds(asset, "accept: application/octet-stream"), "{asset}");
+    let stored = heads
+        .iter()
+        .find(|head| target(head) == storage)
+        .ok_or("the storage was never asked")?;
+    assert!(!stored.contains("authorization"), "{stored}");
+    for head in &heads {
+        assert_eq!(
+            holds(head, &key_line()),
+            target(head).starts_with("/api.github.com/"),
+            "{head}"
+        );
+    }
+    Ok(())
+}
+
+/// github serves the files git-lfs keeps for a private repository only through github.com, where
+/// fetchloom sends no github key, so such a file is named with the reason and left out by its
+/// pattern, and the folder's other files pin.
+#[test]
+fn a_git_lfs_file_of_a_private_repository_is_refused_by_name() -> Result {
+    let sandbox = Sandbox::new()?;
+    let model = large().repeat(3);
+    let routes = secret(&[
+        ("data/rows.csv", Held::File(ROWS)),
+        ("data/model.bin", Held::Lfs(&model)),
+    ])?;
+    let link = "https://github.com/lab/secret/tree/main/data";
+    let add = |extra: &[&str]| {
+        let args = [&["--json", "add", link, "--as", "secret"][..], extra].concat();
+        sandbox
+            .command(&args)
+            .env("FETCHLOOM_TEST_HOSTS", &routes.url)
+            .env("GH_TOKEN", KEY)
+            .output()
+    };
+    let output = add(&[])?;
+    assert_eq!(output.status.code(), Some(10), "{}", text(&output.stderr)?);
     let error = &json(&output)?["errors"][0];
     assert_eq!(
-        error["message"],
-        "github has no repository lab/secret, or it is private"
-    );
-    assert_eq!(
         error["help"],
-        "check the name at https://github.com/lab/secret. fetchloom downloads the folders of public repositories alone, since it sends a github key to api.github.com and nowhere else"
+        "git-lfs keeps model.bin, and github serves the files git-lfs keeps for a private repository only through github.com, where fetchloom sends no github key. the other files are in the cache. to add secret without it, run the add again with --exclude \"model.bin\""
     );
+    ok(&add(&["--exclude", "model.bin"])?)?;
+    assert_eq!(fs::read(sandbox.work().join("data/secret/rows.csv"))?, ROWS);
+    assert!(!sandbox.work().join("data/secret/model.bin").exists());
+    assert!(
+        routes
+            .requests()
+            .iter()
+            .all(|head| target(head).starts_with(SECRET_API)),
+        "{:?}",
+        routes.requests()
+    );
+    Ok(())
+}
+
+/// an upgrade that meets a new file git-lfs keeps for a private repository says how to upgrade
+/// without it, as an add does: the pattern to add to the dataset's exclude in data.toml, which an
+/// upgrade then follows.
+#[test]
+fn an_upgrade_meeting_a_private_lfs_file_names_its_exclude() -> Result {
+    let sandbox = Sandbox::new()?;
+    let big = large();
+    let routes = added_secret(&sandbox, &big)?;
+    let model = large().repeat(3);
+    let files = secret_files(&big);
+    let mut held: Vec<(String, Held)> = files
+        .iter()
+        .map(|(path, bytes)| (format!("data/{path}"), Held::File(bytes)))
+        .collect();
+    held.push(("data/weights/model.bin".to_owned(), Held::Lfs(&model)));
+    let held: Vec<(&str, Held)> = held
+        .iter()
+        .map(|(path, kind)| (path.as_str(), *kind))
+        .collect();
+    routes.change(secret_at(SECOND, &held)?);
+    let upgrade = || {
+        sandbox
+            .command(&["lock", "--upgrade", "secret"])
+            .env("FETCHLOOM_TEST_HOSTS", &routes.url)
+            .env("GH_TOKEN", KEY)
+            .output()
+    };
+    let refused = upgrade()?;
+    let stderr = text(&refused.stderr)?;
+    assert_eq!(refused.status.code(), Some(10), "{stderr}");
+    assert!(
+        stderr.contains("help: git-lfs keeps weights/model.bin, and github serves the files git-lfs keeps for a private repository only through github.com, where fetchloom sends no github key. to upgrade secret without it, add \"weights/model.bin\" to exclude in datasets.secret in data.toml, then run `fetchloom lock --upgrade secret` again\n"),
+        "{stderr}"
+    );
+
+    let manifest = sandbox.work().join("data.toml");
+    let written = fs::read_to_string(&manifest)?;
+    let entry = "[datasets.secret]\n";
+    assert!(written.contains(entry), "{written}");
+    fs::write(
+        &manifest,
+        written.replace(
+            entry,
+            &format!("{entry}exclude = [\"weights/model.bin\"]\n"),
+        ),
+    )?;
+    ok(&upgrade()?)?;
+    let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
+    assert!(lock.contains(SECOND), "{lock}");
+    assert!(!lock.contains("model.bin"), "{lock}");
+    Ok(())
+}
+
+/// a key that reads a public repository changes nothing about its files: they come from github's
+/// storage, which takes no key, as without one, and the access is public, as github says.
+#[test]
+fn a_public_repository_keeps_its_raw_links_with_a_key() -> Result {
+    let sandbox = Sandbox::new()?;
+    let big = large();
+    let mut served = github(
+        "main",
+        FIRST,
+        &[
+            ("data/rows.csv", Held::File(ROWS)),
+            ("data/big.bin", Held::File(&big)),
+        ],
+    )?;
+    served.push((
+        GITHUB_API.to_owned(),
+        answer(&serde_json::json!({"full_name": "lab/survey", "private": false}))?,
+    ));
+    let routes = Routes::start(served)?;
+    let output = sandbox
+        .command(&[
+            "add",
+            "https://github.com/lab/survey/tree/main/data",
+            "--as",
+            "survey",
+        ])
+        .env("FETCHLOOM_TEST_HOSTS", &routes.url)
+        .env("GH_TOKEN", KEY)
+        .output()?;
+    ok(&output)?;
+    let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
+    assert!(lock.contains("access = \"public\"\n"), "{lock}");
+    assert!(
+        lock.contains(&format!(
+            "url = \"https://github.com/lab/survey/raw/{FIRST}/data/rows.csv\""
+        )),
+        "{lock}"
+    );
+    assert!(
+        lock.contains(&format!(
+            "url = \"https://raw.githubusercontent.com/lab/survey/{FIRST}/data/big.bin\""
+        )),
+        "{lock}"
+    );
+    assert!(!lock.contains("api.github.com"), "{lock}");
+    for head in routes.requests() {
+        assert_eq!(
+            holds(&head, &key_line()),
+            target(&head).starts_with("/api.github.com/"),
+            "{head}"
+        );
+    }
     Ok(())
 }
 
@@ -535,6 +1146,15 @@ fn a_private_github_repository_is_refused_and_says_why() -> Result {
 /// `data` listed, and each of `files` served raw at the commit, as gitlab serves a file git-lfs
 /// keeps too. a listing in pages, which a stand-in cannot link, is the unit tests' to show.
 fn gitlab(host: &str, files: &[(&str, &[u8])]) -> Result<Vec<(String, Vec<Part>)>> {
+    gitlab_at(host, FIRST, files)
+}
+
+/// [`gitlab`]'s answers with `main` at `commit`.
+fn gitlab_at(
+    host: &str,
+    commit: &str,
+    files: &[(&str, &[u8])],
+) -> Result<Vec<(String, Vec<Part>)>> {
     let api = format!("/{host}/api/v4/projects/lab%2Fgroup%2Fsurvey");
     let entry = |path: &str, bytes: &[u8]| serde_json::json!({"id": blob_id(bytes), "name": path.rsplit('/').next(), "type": "blob", "path": path, "mode": "100644"});
     let mut listed = vec![
@@ -545,19 +1165,19 @@ fn gitlab(host: &str, files: &[(&str, &[u8])]) -> Result<Vec<(String, Vec<Part>)
         (
             format!("{api}/repository/commits/main"),
             answer(
-                &serde_json::json!({"id": FIRST, "short_id": &FIRST[..8], "title": "add the survey"}),
+                &serde_json::json!({"id": commit, "short_id": &commit[..8], "title": "add the survey"}),
             )?,
         ),
         (
             format!(
-                "{api}/repository/tree?path=data&ref={FIRST}&recursive=true&per_page=100&pagination=keyset"
+                "{api}/repository/tree?path=data&ref={commit}&recursive=true&per_page=100&pagination=keyset"
             ),
             answer(&serde_json::Value::from(listed))?,
         ),
     ];
     for (path, bytes) in files {
         routes.push((
-            format!("/{host}/lab/group/survey/-/raw/{FIRST}/{}", encoded(path)),
+            format!("/{host}/lab/group/survey/-/raw/{commit}/{}", encoded(path)),
             file(bytes, "\"git\""),
         ));
     }
@@ -624,6 +1244,165 @@ fn a_listed_file_its_server_has_no_bytes_for_is_left_out_by_name() -> Result {
         "{stderr}"
     );
     assert!(!stderr.contains("if it moved"), "{stderr}");
+    Ok(())
+}
+
+/// a link at a commit never moves, so its 404 never says it may have: not in a get, nor in an
+/// upgrade, which say why its server may have no bytes for the file, nor in a sync of a dataset of
+/// that one file, which says how to keep the pinned bytes.
+#[test]
+fn a_commit_links_404_never_says_it_moved() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = Routes::start(gitlab(
+        "gitlab.com",
+        &[("data/rows.csv", ROWS), ("data/lfs_object.iso", NOTES)],
+    )?)?;
+    let api = "/gitlab.com/api/v4/projects/lab%2Fgroup%2Fsurvey";
+    let gone = |commit: &str, path: &str| {
+        (
+            format!("/gitlab.com/lab/group/survey/-/raw/{commit}/data/{path}"),
+            reply("404 Not Found", &[("Content-Length", "0")], b""),
+        )
+    };
+    routes.change(vec![
+        (
+            format!("{api}/repository/commits/{FIRST}"),
+            answer(&serde_json::json!({"id": FIRST, "short_id": &FIRST[..8], "title": "add the survey"}))?,
+        ),
+        gone(FIRST, "lfs_object.iso"),
+    ]);
+    let link = "https://gitlab.com/lab/group/survey/-/tree/main/data";
+    let reason = |commit: &str, path: &str| {
+        format!(
+            "help: a link at a commit never moves, so gitlab.com has no bytes for data/{path} at {}: git-lfs may keep it with its object missing, or the commit may not hold it\n",
+            &commit[..7]
+        )
+    };
+
+    let other = sandbox.folder("other")?;
+    let got = sandbox
+        .command_in(&other, &["get", link])
+        .env("FETCHLOOM_TEST_HOSTS", &routes.url)
+        .output()?;
+    let stderr = text(&got.stderr)?;
+    assert_eq!(got.status.code(), Some(10), "{stderr}");
+    assert!(
+        stderr.contains(&reason(FIRST, "lfs_object.iso")),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("moved"), "{stderr}");
+
+    ok(&run(
+        &sandbox,
+        &routes,
+        &["add", link, "--as", "survey", "--select", "rows.csv"],
+    )?)?;
+    routes.change(vec![gone(FIRST, "rows.csv")]);
+    let (_, synced) = teammate_sync(&sandbox, &routes)?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(10), "{stderr}");
+    assert!(
+        stderr.contains("help: to keep the pinned bytes"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("moved"), "{stderr}");
+
+    routes.change(gitlab_at(
+        "gitlab.com",
+        SECOND,
+        &[("data/rows.csv", NOTES), ("data/lfs_object.iso", NOTES)],
+    )?);
+    routes.change(vec![gone(SECOND, "rows.csv")]);
+    let upgraded = run(&sandbox, &routes, &["lock", "--upgrade", "survey"])?;
+    let stderr = text(&upgraded.stderr)?;
+    assert_eq!(upgraded.status.code(), Some(10), "{stderr}");
+    assert!(stderr.contains(&reason(SECOND, "rows.csv")), "{stderr}");
+    assert!(!stderr.contains("moved"), "{stderr}");
+    Ok(())
+}
+
+/// gitlab lists a folder in pages, each naming the next in a `Link` header: a page on the host
+/// that answered is asked, and the folder pins whole; one on any other origin, by its scheme, its
+/// host or its port, stops the add with both named, and is never asked, rather than pin part of
+/// the folder.
+#[test]
+fn a_listings_next_page_on_another_origin_stops_the_add() -> Result {
+    let sandbox = Sandbox::new()?;
+    let api = "gitlab.com/api/v4/projects/lab%2Fgroup%2Fsurvey";
+    let query = format!("path=data&ref={FIRST}&recursive=true&per_page=100&pagination=keyset");
+    let first = format!("/{api}/repository/tree?{query}");
+    let second = format!("/{api}/repository/tree?page_token=b2Zm&{query}");
+    let entry = |path: &str, bytes: &[u8]| serde_json::json!({"id": blob_id(bytes), "name": path.rsplit('/').next(), "type": "blob", "path": path, "mode": "100644"});
+    let paged = |origin: &str| -> Result<Vec<(String, Vec<Part>)>> {
+        let link = format!(
+            "<{origin}{}>; rel=\"next\"",
+            &second[1 + "gitlab.com".len()..]
+        );
+        Ok(vec![(
+            first.clone(),
+            reply(
+                "200 OK",
+                &[("Content-Type", "application/json"), ("Link", &link)],
+                &serde_json::to_vec(&serde_json::json!([
+                    {"id": "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "name": "2020", "type": "tree", "path": "data/2020", "mode": "040000"},
+                    entry("data/rows.csv", ROWS)
+                ]))?,
+            ),
+        )])
+    };
+    let mut served = vec![
+        (
+            format!("/{api}/repository/commits/main"),
+            answer(&serde_json::json!({"id": FIRST, "short_id": &FIRST[..8]}))?,
+        ),
+        (
+            second.clone(),
+            answer(&serde_json::json!([entry("data/2020/notes.txt", NOTES)]))?,
+        ),
+    ];
+    for (path, bytes) in [("data/rows.csv", ROWS), ("data/2020/notes.txt", NOTES)] {
+        served.push((
+            format!("/gitlab.com/lab/group/survey/-/raw/{FIRST}/{path}"),
+            file(bytes, "\"git\""),
+        ));
+    }
+    let routes = Routes::start(served)?;
+    let link = "https://gitlab.com/lab/group/survey/-/tree/main/data";
+    for origin in [
+        "http://gitlab.com",
+        "https://gitlab.com:8443",
+        "https://elsewhere.example",
+    ] {
+        routes.change(paged(origin)?);
+        let asked = routes.targets().len();
+        let folder = sandbox.folder(&format!("other-{}", origin.len()))?;
+        let output = sandbox
+            .command_in(&folder, &["add", link, "--as", "survey"])
+            .env("FETCHLOOM_TEST_HOSTS", &routes.url)
+            .output()?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(10), "{origin}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "error: https://gitlab.com named its next page on {origin}; fetchloom follows a listing only on the host that answered, so it stops rather than pin part of it\n"
+            )),
+            "{origin}: {stderr}"
+        );
+        assert!(!folder.join("data.toml").exists(), "{origin}");
+        assert!(
+            routes.targets()[asked..]
+                .iter()
+                .all(|target| !target.contains("page_token")),
+            "{origin}: {:?}",
+            &routes.targets()[asked..]
+        );
+    }
+    routes.change(paged("https://gitlab.com")?);
+    ok(&run(&sandbox, &routes, &["add", link, "--as", "survey"])?)?;
+    assert_eq!(
+        placed(&sandbox.work().join("data/survey"))?,
+        ["2020/notes.txt", "rows.csv"]
+    );
     Ok(())
 }
 
@@ -799,6 +1578,30 @@ fn a_folder_on_another_gitlab_server_asks_that_server_alone() -> Result {
     );
     let said = format!("{}{}", text(&output.stdout)?, text(&output.stderr)?);
     assert!(!said.contains("never-printed"), "{said}");
+
+    routes.change(vec![(
+        "/code.example.org/api/v4/projects/lab%2Fgroup%2Fhidden/repository/commits/main".to_owned(),
+        reply(
+            "404 Not Found",
+            &[("Content-Type", "application/json")],
+            br#"{"message":"404 Project Not Found"}"#,
+        ),
+    )]);
+    let hidden = "https://code.example.org/lab/group/hidden/-/tree/main/data";
+    let output = run(&sandbox, &routes, &["add", hidden, "--as", "hidden"])?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(40), "{stderr}");
+    assert!(
+        stderr.contains(
+            "error: code.example.org has no project lab/group/hidden, or this key cannot see it\n"
+        ),
+        "{stderr}"
+    );
+    assert!(stderr.contains("went with the request\n"), "{stderr}");
+    assert!(
+        stderr.contains("help: check the path at https://code.example.org/lab/group/hidden. a private project's files need a key that can read it: if the key saved for code.example.org is old or wrong, save a current one with `fetchloom auth login code.example.org --token`\n"),
+        "{stderr}"
+    );
     Ok(())
 }
 
@@ -1278,6 +2081,179 @@ fn a_cache_that_never_held_the_old_commit_downloads_each_file_once() -> Result {
     Ok(())
 }
 
+/// a teammate's cache that synced data.lock holds the commit it pins, so their first upgrade to a
+/// commit that changed one file downloads that file alone: the others are proven by their blob
+/// ids, computed from the bytes the sync brought, and recorded, so a later commit that moves one
+/// finds it by its blob alone.
+#[test]
+fn a_teammate_who_synced_downloads_only_what_the_new_commit_changed() -> Result {
+    let sandbox = Sandbox::new()?;
+    let big = large();
+    let routes = Routes::start(github(
+        "main",
+        FIRST,
+        &[
+            ("data/rows.csv", Held::File(ROWS)),
+            ("data/big.bin", Held::File(&big)),
+        ],
+    )?)?;
+    ok(&run(
+        &sandbox,
+        &routes,
+        &[
+            "add",
+            "https://github.com/lab/survey/tree/main/data",
+            "--as",
+            "survey",
+        ],
+    )?)?;
+    let (teammate, synced) = teammate_sync(&sandbox, &routes)?;
+    ok(&synced)?;
+    let cache = sandbox.folder("teammate-cache")?;
+    let upgrade = || -> Result<()> {
+        ok(&sandbox
+            .command_in(&teammate, &["lock", "--upgrade"])
+            .env("FETCHLOOM_TEST_HOSTS", &routes.url)
+            .env("FETCHLOOM_CACHE", &cache)
+            .output()?)
+    };
+    let api = |commit: &str| {
+        vec![
+            format!("{GITHUB_API}/commits/main"),
+            format!("{GITHUB_API}/git/trees/{commit}?recursive=1"),
+        ]
+    };
+
+    routes.change(github(
+        "main",
+        SECOND,
+        &[
+            ("data/rows.csv", Held::File(NOTES)),
+            ("data/big.bin", Held::File(&big)),
+        ],
+    )?);
+    let before = routes.targets().len();
+    upgrade()?;
+    let mut expected = api(SECOND);
+    expected.extend(served_from(SECOND, "rows.csv", true));
+    expected.sort();
+    assert_eq!(asked_since(&routes, before), expected);
+    assert_eq!(
+        pins(&teammate, "survey")?,
+        pinned_as(&[("rows.csv", NOTES), ("big.bin", &big)])
+    );
+
+    routes.change(github(
+        "main",
+        THIRD,
+        &[
+            ("data/rows.csv", Held::File(NOTES)),
+            ("data/moved.bin", Held::File(&big)),
+        ],
+    )?);
+    let before = routes.targets().len();
+    upgrade()?;
+    let mut expected = api(THIRD);
+    expected.sort();
+    assert_eq!(asked_since(&routes, before), expected);
+    assert_eq!(
+        pins(&teammate, "survey")?,
+        pinned_as(&[("rows.csv", NOTES), ("moved.bin", &big)])
+    );
+    Ok(())
+}
+
+/// a teammate who synced a private repository's folder upgrades it as one who synced a public
+/// folder does: each file whose blob the new commit keeps is proven from the cache, though every
+/// pin's link names a blob of the one repository, and only the changed file's blob is asked.
+#[test]
+fn a_teammate_who_synced_a_private_folder_downloads_only_what_changed() -> Result {
+    let sandbox = Sandbox::new()?;
+    let big = large();
+    let routes = added_secret(&sandbox, &big)?;
+    let teammate = sandbox.folder("teammate")?;
+    for name in ["data.toml", "data.lock"] {
+        fs::copy(sandbox.work().join(name), teammate.join(name))?;
+    }
+    let cache = sandbox.folder("teammate-cache")?;
+    let keyed = |args: &[&str]| -> Result<std::process::Output> {
+        Ok(sandbox
+            .command_in(&teammate, args)
+            .env("FETCHLOOM_TEST_HOSTS", &routes.url)
+            .env("FETCHLOOM_CACHE", &cache)
+            .env("GH_TOKEN", KEY)
+            .output()?)
+    };
+    ok(&keyed(&["sync", "--locked"])?)?;
+    let changed: &[u8] = b"site,count\na,1\nb,2\nc,3\n";
+    let held = [
+        ("data/rows.csv", Held::File(changed)),
+        ("data/2020/field notes.txt", Held::File(NOTES)),
+        ("data/big.bin", Held::File(&big)),
+    ];
+    routes.change(secret_at(SECOND, &held)?);
+    let before = routes.targets().len();
+    ok(&keyed(&["lock", "--upgrade"])?)?;
+    let blobs: Vec<String> = asked_since(&routes, before)
+        .into_iter()
+        .filter(|target| target.contains("/git/blobs/"))
+        .collect();
+    assert_eq!(
+        blobs,
+        [format!("{SECRET_API}/git/blobs/{}", blob_id(changed))]
+    );
+    let lock = fs::read_to_string(teammate.join("data.lock"))?;
+    for (path, bytes) in [
+        ("rows.csv", changed),
+        ("2020/field notes.txt", NOTES),
+        ("big.bin", &big),
+    ] {
+        assert!(lock.contains(&sha256_hex(bytes)), "{path}: {lock}");
+    }
+    Ok(())
+}
+
+/// data.lock's pins stand only for files of their own repository: a dataset whose link moves from
+/// a fork to the repository downloads each file again, though the fork holds the very same blobs,
+/// since one repository's ids never vouch for another's bytes.
+#[test]
+fn a_pin_of_a_fork_never_stands_for_a_file_of_the_repository() -> Result {
+    let sandbox = Sandbox::new()?;
+    let big = large();
+    let held = [
+        ("data/rows.csv", Held::File(ROWS)),
+        ("data/big.bin", Held::File(&big)),
+    ];
+    let mut served = on_github("lab/fork", "main", FIRST, &held)?;
+    served.extend(github("main", FIRST, &held)?);
+    let routes = Routes::start(served)?;
+    ok(&run(
+        &sandbox,
+        &routes,
+        &[
+            "add",
+            "https://github.com/lab/fork/tree/main/data",
+            "--as",
+            "survey",
+        ],
+    )?)?;
+    fs::write(
+        sandbox.work().join("data.toml"),
+        "[datasets.survey]\nref = \"https://github.com/lab/survey/tree/main/data\"\n",
+    )?;
+    let before = routes.targets().len();
+    ok(&run(&sandbox, &routes, &["lock"])?)?;
+    let mut expected = vec![
+        format!("{GITHUB_API}/commits/main"),
+        format!("{GITHUB_API}/git/trees/{FIRST}?recursive=1"),
+    ];
+    expected.extend(served_from(FIRST, "rows.csv", true));
+    expected.extend(served_from(FIRST, "big.bin", false));
+    expected.sort();
+    assert_eq!(asked_since(&routes, before), expected);
+    Ok(())
+}
+
 /// rewrites each record in the cache at `cache` that names the bytes `bytes` as `rewrite` makes
 /// its json, keeping its check, so the record is damaged, or making it again when `checked`, as
 /// someone else sharing the cache could write a record of their own.
@@ -1320,9 +2296,9 @@ fn rewrite_records(
 }
 
 /// a record that names other bytes than its blob's never places them: a damaged one is no
-/// record, and the bytes a foreign one names, which the cache holds, do not have the blob's id,
-/// so each of their files downloads and is pinned by its own bytes, while the rest come from
-/// the cache.
+/// record, and the bytes a foreign one names, which the cache holds, do not have the blob's id.
+/// so the notes, moved where data.lock pins nothing, and the file of the foreign record download
+/// and are pinned by their own bytes, while the rest come from the cache.
 #[test]
 fn a_damaged_or_foreign_record_never_places_other_bytes() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1366,14 +2342,21 @@ fn a_damaged_or_foreign_record_never_places_other_bytes() -> Result {
         false,
     )?;
 
-    routes.change(github("main", SECOND, &held)?);
+    // the notes move, so no pin of data.lock stands for them at the new commit
+    let moved = [
+        ("data/rows.csv", Held::File(ROWS)),
+        ("data/moved.txt", Held::File(NOTES)),
+        ("data/big.bin", Held::File(&big)),
+        ("data/other.bin", Held::File(&other)),
+    ];
+    routes.change(github("main", SECOND, &moved)?);
     let before = routes.targets().len();
     ok(&run(&sandbox, &routes, &["lock", "--upgrade"])?)?;
     let mut expected = vec![
         format!("{GITHUB_API}/commits/main"),
         format!("{GITHUB_API}/git/trees/{SECOND}?recursive=1"),
     ];
-    expected.extend(served_from(SECOND, "notes.txt", true));
+    expected.extend(served_from(SECOND, "moved.txt", true));
     expected.extend(served_from(SECOND, "big.bin", false));
     expected.sort();
     assert_eq!(asked_since(&routes, before), expected);
@@ -1382,7 +2365,7 @@ fn a_damaged_or_foreign_record_never_places_other_bytes() -> Result {
         pins(&work, "survey")?,
         pinned_as(&[
             ("rows.csv", ROWS),
-            ("notes.txt", NOTES),
+            ("moved.txt", NOTES),
             ("big.bin", &big),
             ("other.bin", &other),
         ])

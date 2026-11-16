@@ -264,6 +264,11 @@ impl Folder {
         }
     }
 
+    /// whether the folder is the repository's top folder, as its own link names it.
+    pub(super) fn is_top(&self) -> bool {
+        self.rest.len() <= 1
+    }
+
     /// whether the link names a commit by its full id, which no push changes.
     pub(super) fn is_at_commit(&self) -> bool {
         self.rest
@@ -293,17 +298,17 @@ impl Folder {
     }
 
     /// [`Folder::resolve`], where `signed_in` says whether a key goes with the requests to the
-    /// host's api.
+    /// host's api. github shows a key whether it keeps the repository private, whose files then
+    /// download from its api, with the key.
     async fn listing(&self, api: &impl Api, signed_in: bool) -> Result<Listing, Error> {
-        if let Host::GitHub(repo) = &self.host
-            && signed_in
-        {
-            repo.public(api).await?;
-        }
+        let private = match &self.host {
+            Host::GitHub(repo) if signed_in => repo.private(api).await?,
+            _ => false,
+        };
         let (reference, commit, folder) = self.commit(api, signed_in).await?;
-        let listed = match &self.host {
+        let (listed, remaining) = match &self.host {
             Host::GitHub(repo) => repo.tree(api, &commit, &folder, signed_in).await?,
-            Host::GitLab(project) => project.tree(api, &commit, &folder).await?,
+            Host::GitLab(project) => (project.tree(api, &commit, &folder).await?, None),
         };
         let entries = match listed {
             Listed::Entries(entries) => entries,
@@ -316,11 +321,8 @@ impl Folder {
         for Entry { path, held } in entries {
             match held {
                 Held::File(size, id) => {
-                    let blob = id.map(|id| Blob {
-                        repository: Arc::clone(&repository),
-                        id,
-                    });
-                    files.push(self.remote(&commit, &folder, path, size, blob));
+                    let file = (path, size, id);
+                    files.push(self.remote(&commit, &folder, file, &repository, private)?);
                 }
                 Held::Folder(_) => {}
                 Held::Link => left.push((path, "symbolic link")),
@@ -330,6 +332,16 @@ impl Folder {
         left.sort();
         if files.is_empty() {
             return Err(self.only_links(&left));
+        }
+        let mut warnings: Vec<String> = self.left_out(&left).into_iter().collect();
+        if let Some(remaining) =
+            remaining.filter(|remaining| private && *remaining < files.len() as u64)
+        {
+            warnings.push(format!(
+                "each file of a private repository takes one of github's api requests, and this key has {} left this hour for the folder's {}: the rest wait for github's limit to start over",
+                crate::units::grouped(remaining),
+                crate::units::count(files.len() as u64, "file", "files")
+            ));
         }
         let rest = std::iter::once(commit)
             .chain(
@@ -342,13 +354,14 @@ impl Folder {
         Ok(Listing {
             within: Vec::new(),
             // a key may have gone to gitlab's server, and a private project's files with it;
-            // github's are listed only for a repository anyone may read
+            // github says which of its repositories it keeps private
             access: match &self.host {
+                Host::GitHub(_) if private => super::Access::Login,
                 Host::GitLab(_) if signed_in => super::Access::Unknown,
                 _ => super::Access::Public,
             },
             unavailable: Vec::new(),
-            warnings: self.left_out(&left).into_iter().collect(),
+            warnings,
             resolved: Reference::GitFolder(Folder {
                 host: self.host.clone(),
                 rest,
@@ -418,25 +431,37 @@ impl Folder {
         }
     }
 
-    /// a file of the folder at `path` inside it, of `size` when the host states one, and of `blob`.
+    /// a file of the folder at `path` inside it, of `size` when the host states one, and of the
+    /// blob `id` in `repository`, whose bytes github's api serves for a `private` one: a blob's
+    /// size is the size of those bytes.
     fn remote(
         &self,
         commit: &str,
         folder: &str,
-        path: String,
-        size: Option<u64>,
-        blob: Option<Blob>,
-    ) -> Remote {
+        (path, size, id): (String, Option<u64>, Option<BlobId>),
+        repository: &Arc<str>,
+        private: bool,
+    ) -> Result<Remote, Error> {
         let whole = if folder.is_empty() {
             path.clone()
         } else {
             format!("{folder}/{path}")
         };
-        let (url, size) = match &self.host {
-            Host::GitHub(repo) => repo.file(commit, &whole, size),
-            Host::GitLab(project) => (project.file(commit, &whole), None),
+        let (url, size) = match (&self.host, id) {
+            (Host::GitHub(repo), Some(id)) if private => (repo.blob(&id), size),
+            (Host::GitHub(_), None) if private => {
+                return Err(super::invalid(
+                    self,
+                    &format!(
+                        "it gives \"{}\" no blob id its api serves the file by",
+                        whole.escape_debug()
+                    ),
+                ));
+            }
+            (Host::GitHub(repo), _) => repo.file(commit, &whole, size),
+            (Host::GitLab(project), _) => (project.file(commit, &whole), None),
         };
-        Remote {
+        Ok(Remote {
             path,
             size,
             sha256: None,
@@ -444,8 +469,11 @@ impl Folder {
             url,
             named_by_server: false,
             etag: None,
-            blob,
-        }
+            blob: id.map(|id| Blob {
+                repository: Arc::clone(repository),
+                id,
+            }),
+        })
     }
 
     /// the one line that names the entries git keeps as links rather than files, `left` with
@@ -639,6 +667,46 @@ pub(super) fn relative(entries: Vec<Entry>, folder: &str) -> Vec<Entry> {
             })
         })
         .collect()
+}
+
+/// how a download's help begins when its link, at a commit, has no bytes on its server.
+const UNSERVED: &str = "a link at a commit never moves, so ";
+
+/// the error for `url`, a file's link at a commit of a github or gitlab repository, which its
+/// server answered 404 for: the link cannot have moved, so the server has no bytes for the file,
+/// as for one git-lfs keeps whose object is missing. none for any other link.
+pub(super) fn unserved(url: &Url) -> Option<Error> {
+    if url.scheme() != "https" {
+        return None;
+    }
+    let parts = parts(url)?;
+    let (commit, path) = match (url.host_str()?, parts.as_slice()) {
+        ("github.com", [_, _, "raw", commit, path @ ..])
+        | ("raw.githubusercontent.com", [_, _, commit, path @ ..]) => (*commit, path),
+        _ => {
+            let raw = parts.windows(2).position(|pair| pair == ["-", "raw"])?;
+            let (commit, path) = parts.get(raw + 2..)?.split_first()?;
+            (raw > 0).then_some((*commit, path))?
+        }
+    };
+    let commit = commit_id(commit)?;
+    let path = decoded(path)?.join("/");
+    let host = crate::net::host(url);
+    Some(
+        Error::new(
+            Kind::ReferenceUnresolved,
+            format!("{host} has nothing at {} (404)", crate::shown::Shown(url)),
+        )
+        .help(format!(
+            "{UNSERVED}{host} has no bytes for {path} at {}: git-lfs may keep it with its object missing, or the commit may not hold it",
+            &commit[..7]
+        )),
+    )
+}
+
+/// whether `help` is a download's for a link at a commit whose server has no bytes for its file.
+pub(crate) fn is_unserved(help: &str) -> bool {
+    help.starts_with(UNSERVED)
 }
 
 /// a repository's name in its link, without the `.git` the link git clones ends in.

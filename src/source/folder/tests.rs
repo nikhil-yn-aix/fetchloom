@@ -3,6 +3,12 @@ use crate::source::recorded::{Recorded, block_on, fixture_bytes};
 
 const DATA: &str = "https://example.org/data/";
 
+/// the folder `folder/ncei.html` lists, as ncei's server sent it.
+const NCEI: &str = "https://www.ncei.noaa.gov/pub/data/ghcn/daily/";
+
+/// where ncei's global-hourly folder sends a request: its bucket's page on S3.
+const S3_PAGE: &str = "https://noaa-global-hourly-pds.s3.amazonaws.com/index.html";
+
 fn url(text: &str) -> Url {
     Url::parse(text).unwrap()
 }
@@ -24,6 +30,11 @@ fn names(index: &Index) -> Vec<(&str, bool)> {
         .iter()
         .map(|entry| (entry.name.as_str(), entry.folder))
         .collect()
+}
+
+/// how a recorded network says the listing at `link` was asked for: as a web page.
+fn listed(link: &str) -> String {
+    format!("{link} accept: text/html, */*;q=0.1")
 }
 
 fn read_at(html: &str, folder: &str) -> Result<Index, Unread> {
@@ -49,72 +60,87 @@ fn nested() -> Recorded {
         .fixture(&format!("{DATA}sub/"), "folder/data-sub.html")
 }
 
+/// reads the recorded listing `fixture` of `folder`, which must show `entries`, each a name and
+/// whether it is a folder, and no link elsewhere.
+fn reads_as(fixture: &str, folder: &str, entries: &[(&str, bool)]) -> Index {
+    let html = String::from_utf8(fixture_bytes(fixture)).unwrap();
+    let index = read_at(&html, folder).unwrap();
+    assert_eq!(names(&index), entries, "{fixture}");
+    assert_eq!(index.elsewhere, Vec::<String>::new(), "{fixture}");
+    index
+}
+
 /// the listings apache, nginx, lighttpd, python's http.server and NCBI's file server sent, as
 /// recorded, read as the files and folders they show, past the links to the folder above, the
-/// sort links and a readme's links lighttpd shows below its listing.
+/// sort links and a readme's links lighttpd shows below its listing; ncei's links a folder
+/// without its `/` and the folder above as `..`, and lp daac's shows a notice above it.
 #[test]
 fn every_servers_listing_reads_as_the_entries_it_shows() {
     let gtf = "Saccharomyces_cerevisiae.R64-1-1.113";
+    let (abinitio, annotation) = (format!("{gtf}.abinitio.gtf.gz"), format!("{gtf}.gtf.gz"));
     for (fixture, folder, entries) in [
         (
             "folder/apache.html",
             "https://ftp.ensembl.org/pub/release-113/gtf/saccharomyces_cerevisiae/",
-            vec![
-                ("CHECKSUMS".to_owned(), false),
-                ("README".to_owned(), false),
-                (format!("{gtf}.abinitio.gtf.gz"), false),
-                (format!("{gtf}.gtf.gz"), false),
-            ],
+            &[
+                ("CHECKSUMS", false),
+                ("README", false),
+                (abinitio.as_str(), false),
+                (annotation.as_str(), false),
+            ][..],
         ),
         (
             "folder/nginx.html",
             "https://opendata.dwd.de/climate_environment/CDC/observations_germany/climate/annual/kl/",
-            vec![
-                ("historical".to_owned(), true),
-                ("recent".to_owned(), true),
-                ("timeseries_overview".to_owned(), true),
+            &[
+                ("historical", true),
+                ("recent", true),
+                ("timeseries_overview", true),
             ],
         ),
         (
             "folder/lighttpd.html",
             "https://download.lighttpd.net/lighttpd/",
-            vec![
-                ("security".to_owned(), true),
-                ("snapshots-2.0.x".to_owned(), true),
-                ("snapshots-1.4.x".to_owned(), true),
-                ("releases-1.4.x".to_owned(), true),
-                ("README.txt".to_owned(), false),
+            &[
+                ("security", true),
+                ("snapshots-2.0.x", true),
+                ("snapshots-1.4.x", true),
+                ("releases-1.4.x", true),
+                ("README.txt", false),
             ],
         ),
         (
             "folder/python.html",
             "http://127.0.0.1:19340/data/",
-            vec![
-                ("a&b c.csv".to_owned(), false),
-                ("iris.csv".to_owned(), false),
-                ("sub".to_owned(), true),
-            ],
+            &[("a&b c.csv", false), ("iris.csv", false), ("sub", true)],
         ),
         (
             "geo/series.html",
             "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE1nnn/GSE1000/",
-            vec![
-                ("matrix".to_owned(), true),
-                ("miniml".to_owned(), true),
-                ("soft".to_owned(), true),
-                ("suppl".to_owned(), true),
+            &[
+                ("matrix", true),
+                ("miniml", true),
+                ("soft", true),
+                ("suppl", true),
             ],
         ),
+        (
+            "folder/ncei.html",
+            NCEI,
+            &[
+                ("all", true),
+                ("papers", true),
+                ("ghcnd-countries.txt", false),
+                ("ghcnd_all.tar.gz", false),
+            ],
+        ),
+        (
+            "folder/lpdaac.html",
+            "https://e4ftl01.cr.usgs.gov/",
+            &[("ASTT", true)],
+        ),
     ] {
-        let html = String::from_utf8(fixture_bytes(fixture)).unwrap();
-        let index = read_at(&html, folder).unwrap();
-        let read: Vec<(String, bool)> = index
-            .entries
-            .iter()
-            .map(|entry| (entry.name.clone(), entry.folder))
-            .collect();
-        assert_eq!(read, entries, "{fixture}");
-        assert_eq!(index.elsewhere, Vec::<String>::new(), "{fixture}");
+        reads_as(fixture, folder, entries);
     }
     let python = String::from_utf8(fixture_bytes("folder/python.html")).unwrap();
     let index = read_at(&python, "http://127.0.0.1:19340/data/").unwrap();
@@ -125,6 +151,284 @@ fn every_servers_listing_reads_as_the_entries_it_shows() {
     assert_eq!(
         index.entries[2].link.as_str(),
         "http://127.0.0.1:19340/data/sub/"
+    );
+    let ncei = String::from_utf8(fixture_bytes("folder/ncei.html")).unwrap();
+    let index = read_at(&ncei, NCEI).unwrap();
+    assert_eq!(index.entries[0].link.as_str(), format!("{NCEI}all/"));
+}
+
+/// apache's listings a site titled as it likes, psl's with no title and ndbc's with its own, and
+/// those rclone and caddy title with the folder's path or its name, read as the entries they show.
+#[test]
+fn listings_titled_otherwise_read_as_the_entries_they_show() {
+    let sub = [
+        ("deeper", true),
+        ("iris.csv", false),
+        ("read me.txt", false),
+    ];
+    for (fixture, folder, entries) in [
+        (
+            "folder/psl.html",
+            "https://downloads.psl.noaa.gov/Datasets/ncep.reanalysis/surface/",
+            &[
+                ("air.sig995.1948.nc", false),
+                ("air.sig995.1949.nc", false),
+                ("air.sig995.1950.nc", false),
+            ][..],
+        ),
+        (
+            "folder/ndbc.html",
+            "https://www.ndbc.noaa.gov/data/realtime2/",
+            &[
+                ("32ST0.ocean", false),
+                ("32ST0.srad", false),
+                ("32ST0.txt", false),
+            ],
+        ),
+        ("folder/rclone.html", "http://127.0.0.1:19340/sub/", &sub),
+        ("folder/caddy.html", "http://127.0.0.1:19340/sub/", &sub),
+    ] {
+        reads_as(fixture, folder, entries);
+    }
+}
+
+/// the file sizes a recorded listing of `folder` states, by name.
+fn sizes(fixture: &str, folder: &str) -> Vec<(String, Option<u64>)> {
+    let html = String::from_utf8(fixture_bytes(fixture)).unwrap();
+    file_sizes(&read_at(&html, folder).unwrap())
+}
+
+fn file_sizes(index: &Index) -> Vec<(String, Option<u64>)> {
+    index
+        .entries
+        .iter()
+        .filter(|entry| !entry.folder)
+        .map(|entry| (entry.name.clone(), entry.size))
+        .collect()
+}
+
+/// a row states its file's size in bytes, as `621`, as the last word of a list's row or in a
+/// table's column headed "Size". one rounded, as `9.3K` or caddy's `20 B`, states none, and so
+/// does every row of a list whose first line heads a description, as apache's does, or where a
+/// row ends in words, and every row of a table with no size column.
+#[test]
+fn a_row_states_its_files_size_in_bytes_alone() {
+    let owned = |sizes: &[(&str, Option<u64>)]| -> Vec<(String, Option<u64>)> {
+        sizes
+            .iter()
+            .map(|(name, size)| ((*name).to_owned(), *size))
+            .collect()
+    };
+    let gtf = "Saccharomyces_cerevisiae.R64-1-1.113";
+    let (abinitio, annotation) = (format!("{gtf}.abinitio.gtf.gz"), format!("{gtf}.gtf.gz"));
+    let sub = "http://127.0.0.1:19340/sub/";
+    for (fixture, folder, stated) in [
+        ("folder/data.html", DATA, owned(&[("iris.csv", Some(20))])),
+        (
+            "folder/apache.html",
+            "https://ftp.ensembl.org/pub/release-113/gtf/saccharomyces_cerevisiae/",
+            owned(&[
+                ("CHECKSUMS", Some(131)),
+                ("README", None),
+                (abinitio.as_str(), Some(116)),
+                (annotation.as_str(), None),
+            ]),
+        ),
+        (
+            "folder/ncei.html",
+            NCEI,
+            owned(&[
+                ("ghcnd-countries.txt", Some(3659)),
+                ("ghcnd_all.tar.gz", Some(3_825_956_509)),
+            ]),
+        ),
+        (
+            "folder/rclone.html",
+            sub,
+            owned(&[("iris.csv", Some(20)), ("read me.txt", Some(6))]),
+        ),
+        (
+            "folder/caddy.html",
+            sub,
+            owned(&[("iris.csv", None), ("read me.txt", None)]),
+        ),
+        (
+            "folder/ndbc.html",
+            "https://www.ndbc.noaa.gov/data/realtime2/",
+            owned(&[
+                ("32ST0.ocean", None),
+                ("32ST0.srad", None),
+                ("32ST0.txt", None),
+            ]),
+        ),
+    ] {
+        assert_eq!(sizes(fixture, folder), stated, "{fixture}");
+    }
+    let described = "<html><head><title>Index of /data/</title></head><body><pre>\
+Name  Last modified  Size  Description<hr><a href=\"../\">../</a>
+<a href=\"a.csv\">a.csv</a>  2026-11-16 09:00   20
+<a href=\"b.csv\">b.csv</a>  2026-11-16 09:00  1.3K  rows from 2020
+</pre></body></html>";
+    let worded = "<html><head><title>Index of /data/</title></head><body><pre>\
+<a href=\"../\">../</a>
+<a href=\"a.csv\">a.csv</a>  2026-11-16 09:00   20
+<a href=\"b.csv\">b.csv</a>  2026-11-16 09:00  1.3K  our rows
+</pre></body></html>";
+    let unheaded = "<html><head><title>Index of /data/</title></head><body><table>\
+<tr><th>Name</th><th>Description</th></tr>\
+<tr><td><a href=\"a.csv\">a.csv</a></td><td>2020</td></tr></table></body></html>";
+    for list in [described, worded] {
+        assert_eq!(
+            file_sizes(&read_at(list, DATA).unwrap()),
+            owned(&[("a.csv", None), ("b.csv", None)]),
+            "{list}"
+        );
+    }
+    assert_eq!(
+        file_sizes(&read_at(unheaded, DATA).unwrap()),
+        owned(&[("a.csv", None)])
+    );
+}
+
+/// a folder whose listing links a folder inside it without its `/`, under a name ending in `/`,
+/// as ncei's do, lists that folder at its link with the `/`, never asking for it as a file.
+#[test]
+fn a_folder_linked_without_its_slash_is_listed_as_a_folder() {
+    let sub = format!("{DATA}sub/");
+    let top = "<html><head><title>Index of /data</title></head><body><table>\
+<tr><td><a href=\"..\">Parent Directory</a></td></tr>\
+<tr><td><a href=\"iris.csv\">iris.csv</a></td></tr>\
+<tr><td><a href=\"sub\">sub/</a></td></tr></table></body></html>";
+    let recorded = Recorded::default()
+        .on(DATA, 200, top.as_bytes().to_vec())
+        .on(&sub, 200, nginx(&sub, &["tips.csv"]));
+    let listing = block_on(folder(DATA).resolve(&recorded, &[])).unwrap();
+    assert_eq!(paths(&listing), ["iris.csv", "sub/tips.csv"]);
+    assert_eq!(listing.warnings, Vec::<String>::new());
+    assert_eq!(recorded.asked(), [listed(DATA), listed(&sub)]);
+}
+
+/// the listing is the list that holds the folder's entries, whatever lists a page shows above
+/// it: a notice whose links lead elsewhere, or a trail of links to the folders above.
+#[test]
+fn the_listing_is_the_list_that_holds_the_entries() {
+    let sub = "https://example.org/data/sub/";
+    let page = r#"<html><head><title>Index of /data/sub/</title></head><body>
+<ul class="trail"><li><a href="/">home</a></li><li><a href="/data/">data</a></li></ul>
+<pre>please read <a href="https://example.org/terms.html">our terms</a> first</pre>
+<pre><a href="../">../</a>
+<a href="a.csv">a.csv</a>     16-Nov-2026 09:00     20
+<a href="b.csv">b.csv</a>     16-Nov-2026 09:00     20
+</pre></body></html>"#;
+    let index = read_at(page, sub).unwrap();
+    assert_eq!(names(&index), [("a.csv", false), ("b.csv", false)]);
+    assert_eq!(index.elsewhere, Vec::<String>::new());
+}
+
+/// a link's text says the same however its server spaces or escapes it: "Parent Directory" over
+/// a run of spaces, a line break, a tab or a character reference, and a folder's name ending in
+/// an escaped `/`.
+#[test]
+fn a_links_text_says_the_same_however_it_is_spaced_or_escaped() {
+    // the text closes where it is when no tag sits in it, as `links` finds it
+    let says = |text: &str| {
+        let list = format!("<a href=\"..\">{text}</a>");
+        let lower = list.to_ascii_lowercase();
+        let at = "<a href=\"..\">".len();
+        let close = Some(at + lower[at..].find('<').unwrap())
+            .filter(|&close| lower[close..].starts_with("</a>"));
+        text_says(&list, &lower, at, close)
+    };
+    for text in [
+        "Parent Directory",
+        " Parent Directory ",
+        "Parent  Directory",
+        "Parent\nDirectory",
+        "Parent\r\nDirectory",
+        "Parent\tDirectory",
+        "Parent&#32;Directory",
+        "parent <b>directory</b>",
+    ] {
+        let read = says(text);
+        assert!(read.names_parent && read.goes_up, "{text:?}");
+    }
+    for (text, folder) in [("sub/", true), ("sub&#47;", true), ("sub", false)] {
+        assert_eq!(says(text).names_folder, folder, "{text:?}");
+    }
+    assert!(!says("Parent Directory.csv").goes_up);
+}
+
+/// a listing a site titled as it likes reads only by its own folder: its list's link to the
+/// folder above, on the folder's origin, reads "Parent Directory", as apache writes it. that
+/// link on another host, scheme or port makes the page none, and an entry on another origin is
+/// none, as in any listing.
+#[test]
+fn a_listing_titled_otherwise_reads_only_by_its_own_folder() {
+    let page = |parent: &str, entry: &str| {
+        format!(
+            "<html><head><title>Our files</title></head><body><table>\
+<tr><td><a href=\"{parent}\">Parent Directory</a></td></tr>\
+<tr><td><a href=\"{entry}\">x.csv</a></td></tr></table></body></html>"
+        )
+    };
+    let index = read_at(&page("/", "x.csv"), DATA).unwrap();
+    assert_eq!(names(&index), [("x.csv", false)]);
+    for parent in [
+        "https://other.example/",
+        "//other.example/",
+        "http://example.org/",
+        "https://example.org:8443/",
+        "/data/",
+    ] {
+        assert_eq!(
+            read_at(&page(parent, "x.csv"), DATA),
+            Err(Unread::NoListing),
+            "{parent}"
+        );
+    }
+    let index = read_at(&page("/", "https://other.example/data/x.csv"), DATA).unwrap();
+    assert_eq!(names(&index), Vec::<(&str, bool)>::new());
+    assert_eq!(index.elsewhere, ["https://other.example/data/x.csv"]);
+    // the same page sent from another host after a redirect lists nothing
+    for parent in ["/", "https://example.org/"] {
+        let recorded = Recorded::default()
+            .on(DATA, 200, page(parent, "x.csv"))
+            .redirected(DATA, "https://other.example/data/");
+        let error = block_on(folder(DATA).resolve(&recorded, &[])).unwrap_err();
+        assert_eq!(error.kind, Kind::SourceInvalid, "{parent}");
+    }
+}
+
+/// a page is a listing by its words for the folder: a first heading that begins as a listing's
+/// title does, a title that is the folder's path, decoded, with or without its last `/`, or its
+/// name beside a link to the folder above. a title naming another folder, or the name with no
+/// link above, is none.
+#[test]
+fn a_listing_is_known_by_its_heading_or_the_folders_path_or_name() {
+    let page = |title: &str, heading: &str, above: &str| {
+        format!(
+            "<html><head><title>{title}</title></head><body>{heading}<ul>{above}<li><a href=\"x.csv\">x.csv</a></li></ul></body></html>"
+        )
+    };
+    let folder = "https://example.org/my%20data/";
+    let up = "<li><a href=\"..\">Up</a></li>";
+    for (title, heading, above, listing) in [
+        ("Lab - files", "<h1>Index of /my data/</h1>", "", true),
+        ("Lab - files", "<h1>Our files</h1>", "", false),
+        ("/my data", "", "", true),
+        ("/my data/", "", "", true),
+        ("/other", "", "", false),
+        ("my data", "", up, true),
+        ("my data", "", "", false),
+        ("other", "", up, false),
+    ] {
+        let read = read_at(&page(title, heading, above), folder);
+        assert_eq!(read.is_ok(), listing, "{title} {heading} {above}");
+    }
+    let root = page("/", "", "");
+    assert_eq!(
+        names(&read_at(&root, "https://example.org/").unwrap()),
+        [("x.csv", false)]
     );
 }
 
@@ -147,9 +451,9 @@ fn a_page_no_server_made_as_a_listing_is_none() {
 }
 
 /// a listing's entries are its links into its folder, each once. the link to the folder above,
-/// a column's sort link with a query, an anchor and every link outside its list go unsaid; any
-/// other link, to another host, out of the folder once decoded, or deeper than an entry, is told
-/// as it leads.
+/// as `../`, or `..` under words that go up, a column's sort link with a query, an anchor and
+/// every link outside its list go unsaid; any other link, to another host, out of the folder once
+/// decoded, deeper than an entry, or up under a file's name, is told as it leads.
 #[test]
 fn only_links_into_the_folder_are_entries() {
     let page = r##"<html><head><title>Index of /data/</title></head><body>
@@ -158,7 +462,7 @@ fn only_links_into_the_folder_are_entries() {
 <A HREF='iris.csv'><img src="/icons/text.gif"></A> <a class="x" href=iris.csv>iris.csv</a>
 <a href="sub/">sub/</a> <a href="https://other.example/x.csv">x.csv</a>
 <a href="%2e%2e/secret.csv">secret.csv</a> <a href="/data/sub/deeper.csv">deeper.csv</a>
-<a href="..">..</a> <a href="">here</a> <a href="C:x.csv">C:x.csv</a>
+<a href="..">..</a> <a href="..">notes.csv</a> <a href="">here</a> <a href="C:x.csv">C:x.csv</a>
 </pre><a href="https://other.example/footer.html">footer</a></body></html>"##;
     let index = read_at(page, DATA).unwrap();
     assert_eq!(names(&index), [("iris.csv", false), ("sub", true)]);
@@ -240,7 +544,8 @@ fn a_link_is_read_with_its_character_references_undone() {
 }
 
 /// a folder's files are those of its listing and of the listings of the folders inside it, by
-/// their paths below it, one request a folder.
+/// their paths below it, one request a folder that asks for a web page, as caddy sends one only
+/// then, each file at the size in bytes its listing states.
 #[test]
 fn a_folder_lists_every_file_below_it() {
     let recorded = nested();
@@ -253,10 +558,13 @@ fn a_folder_lists_every_file_below_it() {
         listing
             .files
             .iter()
-            .all(|file| file.sha256.is_none() && file.size.is_none() && !file.named_by_server)
+            .all(|file| file.sha256.is_none() && file.size == Some(20) && !file.named_by_server)
     );
     assert_eq!(listing.warnings, Vec::<String>::new());
-    assert_eq!(recorded.asked(), [DATA.to_owned(), format!("{DATA}sub/")]);
+    assert_eq!(
+        recorded.asked(),
+        [listed(DATA), listed(&format!("{DATA}sub/"))]
+    );
 }
 
 /// patterns that each say where their files lie list only the folders they reach, and the
@@ -282,6 +590,7 @@ fn a_pattern_lists_only_the_folders_it_reaches() {
         let recorded = nested();
         let select = [Glob::new(pattern).unwrap()];
         let listing = block_on(folder(DATA).resolve(&recorded, &select)).unwrap();
+        let asked: Vec<String> = asked.iter().map(|link| listed(link)).collect();
         assert_eq!(recorded.asked(), asked, "{pattern}");
         assert_eq!(paths(&listing), files, "{pattern}");
         assert_eq!(listing.within, within, "{pattern}");
@@ -307,8 +616,9 @@ fn a_folder_that_lists_a_folder_above_it_again_is_refused() {
     assert_eq!(recorded.asked().len(), 2);
 }
 
-/// a listing that comes from outside its folder after a redirect is refused, and so is a folder
-/// with more files and folders than a run lists.
+/// a listing that comes from outside its folder after a redirect is refused for where it came
+/// from, as one its site titled from https for an http link, and so is a folder with more files
+/// and folders than a run lists.
 #[test]
 fn a_redirect_out_of_the_folder_and_too_many_entries_are_refused() {
     let elsewhere = "https://example.org/elsewhere/";
@@ -318,6 +628,18 @@ fn a_redirect_out_of_the_folder_and_too_many_entries_are_refused() {
     assert_eq!(
         error.message,
         format!("{DATA}sub/ sends fetchloom on to {elsewhere}, outside the folder")
+    );
+    let http = "http://example.org/data/";
+    let titled = "<html><head><title>Our files</title></head><body><table>\
+<tr><td><a href=\"/\">Parent Directory</a></td></tr>\
+<tr><td><a href=\"x.csv\">x.csv</a></td></tr></table></body></html>";
+    let recorded = Recorded::default()
+        .on(http, 200, titled.as_bytes().to_vec())
+        .redirected(http, DATA);
+    let error = block_on(folder(http).resolve(&recorded, &[])).unwrap_err();
+    assert_eq!(
+        error.message,
+        format!("{http} sends fetchloom on to {DATA}, outside the folder")
     );
     let error = block_on(folder(DATA).resolve(&nested().most(1), &[])).unwrap_err();
     assert!(
@@ -383,10 +705,88 @@ fn answers_that_are_no_listing_end_in_what_to_do() {
             Kind::SourceInvalid,
             format!("{DATA} lists \"a/b.csv\", which fetchloom refuses because its name holds a /"),
         ),
+        (
+            Recorded::default()
+                .on(DATA, 200, page.to_vec())
+                .redirected(DATA, S3_PAGE),
+            Kind::SourceInvalid,
+            format!(
+                "{DATA} sends fetchloom on to {S3_PAGE}, a page of the S3 bucket noaa-global-hourly-pds, not a folder listing"
+            ),
+        ),
     ] {
         let error = block_on(folder(DATA).resolve(&recorded, &[])).unwrap_err();
         assert_eq!((error.kind, error.message), (kind, message.clone()));
         assert!(error.help.is_some(), "{message}");
+    }
+    for bucket_page in [
+        S3_PAGE,
+        "https://s3.amazonaws.com/noaa-global-hourly-pds/index.html",
+    ] {
+        let recorded = Recorded::default()
+            .on(DATA, 200, page.to_vec())
+            .redirected(DATA, bucket_page);
+        let error = block_on(folder(DATA).resolve(&recorded, &[])).unwrap_err();
+        assert!(
+            error.message.contains("S3 bucket noaa-global-hourly-pds"),
+            "{bucket_page}"
+        );
+        assert_eq!(
+            error.help.as_deref(),
+            Some(
+                "fetchloom lists a bucket's folder by its s3 link: run `fetchloom add s3://noaa-global-hourly-pds/<folder>/` with the folder's path in the bucket, which that page shows"
+            )
+        );
+    }
+    // a name S3 refuses, as a server may put a shell's words in, is offered as no bucket
+    for elsewhere in [
+        "https://s3.amazonaws.com/$(touch%20x)/index.html",
+        "https://s3.amazonaws.com/a;b/index.html",
+        "https://s3.amazonaws.com/index.html",
+        "https://x.s3.amazonaws.com/index.html",
+    ] {
+        let recorded = Recorded::default()
+            .on(DATA, 200, page.to_vec())
+            .redirected(DATA, elsewhere);
+        let error = block_on(folder(DATA).resolve(&recorded, &[])).unwrap_err();
+        assert_eq!(
+            error.message,
+            format!("{DATA} sends fetchloom on to {elsewhere}, outside the folder")
+        );
+    }
+}
+
+/// a link to a git repository's page on a forge fetchloom reads no folders of names the forge's
+/// host: gitea's and forgejo's on any host, gogs's, gin's and bitbucket's on their own, and
+/// sourcehut's. github's and gitlab's are no such page, nor is any other.
+#[test]
+fn a_forge_page_is_known_by_its_link() {
+    for (link, host) in [
+        (
+            "https://codeberg.org/Codeberg/Documentation/src/branch/main/content",
+            Some("codeberg.org"),
+        ),
+        (
+            "https://git.lab.example/lab/survey/src/tag/v1/data/",
+            Some("git.lab.example"),
+        ),
+        (
+            "https://gin.g-node.org/robintibor/high-gamma-dataset/src/master/data/train",
+            Some("gin.g-node.org"),
+        ),
+        (
+            "https://bitbucket.org/franrruiz/data_nyt_largev_4/src/master/",
+            Some("bitbucket.org"),
+        ),
+        (
+            "https://git.sr.ht/~sircmpwn/hare/tree/master/item/docs",
+            Some("git.sr.ht"),
+        ),
+        ("https://example.org/lab/survey/src/main/data", None),
+        ("https://github.com/lab/survey/tree/main/data", None),
+        ("https://example.org/data/", None),
+    ] {
+        assert_eq!(forge(&url(link)), host, "{link}");
     }
 }
 
