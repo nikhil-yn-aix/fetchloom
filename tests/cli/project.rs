@@ -4390,6 +4390,12 @@ fn a_clone_missing_a_fetched_list_never_asks_its_source() -> Result {
         "{:?}",
         routes.requests()
     );
+    let audited = listing_in(&sandbox, &clone, &["audit"])?;
+    let stderr = text(&audited.stderr)?;
+    assert!(
+        stderr.contains("Ok the file in data.lock is still served at its pinned size, and its source lists it as data.lock pins it, but iris waits for its file list and was not asked"),
+        "{stderr}"
+    );
     let audited = listing_in(&sandbox, &clone, &["--json", "audit", "iris"])?;
     assert_eq!(
         audited.status.code(),
@@ -4401,6 +4407,15 @@ fn a_clone_missing_a_fetched_list_never_asks_its_source() -> Result {
         json(&audited)?["errors"][0]["message"],
         format!("data.lock names {part}, the file list of iris, which is not there")
     );
+    // a ci check of every dataset fails at the list it could not audit, after auditing the rest
+    let checked = listing_in(&sandbox, &clone, &["--json", "audit", "--check"])?;
+    let document = json(&checked)?;
+    assert_eq!(checked.status.code(), Some(50), "{document}");
+    assert_eq!(
+        document["errors"][0]["message"],
+        format!("data.lock names {part}, the file list of iris, which is not there")
+    );
+    assert_eq!(document["result"]["files"], 1, "{document}");
     checked_missing(&sandbox, &clone, "iris", &part)
 }
 
@@ -4925,37 +4940,64 @@ fn a_push_of_every_dataset_leaves_a_waiting_one_out() -> Result {
     Ok(())
 }
 
-/// `add <link> --as iris`, with or without `--no-sync`, while iris waits for its list stops at
-/// that list before asking its source, rather than resolving it and meeting the check every
-/// data.lock write makes.
+/// `add <ref> --as <name>`, with or without `--no-sync`, while that dataset waits for its list
+/// stops at that list before asking its source, here zenodo for zen, rather than resolving it and
+/// meeting the check every data.lock write makes; without --as the link is resolved first, to
+/// find which dataset it is, and stops there too.
 #[test]
 fn adding_as_a_waiting_dataset_asks_no_source() -> Result {
     let sandbox = Sandbox::new()?;
     let routes = crate::support::Routes::start(vec![
         (PATH.to_owned(), file(IRIS, "\"v1\"")),
-        ("/files/b.csv".to_owned(), file(b"b\n", "\"b1\"")),
+        (
+            "/zenodo.org/api/records/101".to_owned(),
+            crate::audit::record(101, "cc-by-4.0")?,
+        ),
+        (
+            "/zenodo.org/api/records/101/files/iris.csv/content".to_owned(),
+            file(crate::mirrors::IRIS, "\"z1\""),
+        ),
     ])?;
     sandbox.allow(&routes.url);
+    let run_in = |folder: &std::path::Path, args: &[&str]| {
+        sandbox
+            .command_in(folder, args)
+            .env("FETCHLOOM_TEST_INLINE", "0")
+            .env("FETCHLOOM_TEST_HOSTS", &routes.url)
+            .output()
+    };
     let link = format!("{}{PATH}", routes.url);
-    for (name, link) in [
-        ("iris", link.clone()),
-        ("b", format!("{}/files/b.csv", routes.url)),
-    ] {
-        let added = listing_in(&sandbox, &sandbox.work(), &["add", &link, "--as", name])?;
+    for (reference, name) in [(link.as_str(), "iris"), ("zenodo:101", "zen")] {
+        let added = run_in(&sandbox.work(), &["add", reference, "--as", name])?;
         assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
     }
-    let (clone, part) = clone_without(&sandbox, "iris")?;
+    let (clone, iris) = clone_without(&sandbox, "iris")?;
+    let zen = parts(&sandbox)?
+        .into_iter()
+        .find(|part| part.starts_with("data.lock.d/zen."))
+        .ok_or("no list of zen")?;
+    delete(&clone.join(&zen))?;
     let asked = routes.requests().len();
-    for args in [
-        &["--json", "add", &*link, "--as", "iris", "--no-sync"][..],
-        &["--json", "add", &*link, "--as", "iris"],
+    for (args, name, part) in [
+        (
+            &["--json", "add", &*link, "--as", "iris", "--no-sync"][..],
+            "iris",
+            &iris,
+        ),
+        (&["--json", "add", &*link, "--as", "iris"], "iris", &iris),
+        (
+            &["--json", "add", "zenodo:101", "--as", "zen", "--no-sync"],
+            "zen",
+            &zen,
+        ),
+        (&["--json", "add", "zenodo:101", "--as", "zen"], "zen", &zen),
     ] {
-        let added = listing_in(&sandbox, &clone, args)?;
+        let added = run_in(&clone, args)?;
         let document = json(&added)?;
         assert_eq!(added.status.code(), Some(50), "{args:?}: {document}");
         assert_eq!(
             document["errors"][0]["message"],
-            format!("data.lock names {part}, the file list of iris, which is not there"),
+            format!("data.lock names {part}, the file list of {name}, which is not there"),
             "{args:?}"
         );
         assert_eq!(
@@ -4966,12 +5008,12 @@ fn adding_as_a_waiting_dataset_asks_no_source() -> Result {
         );
     }
     // without --as the link is resolved first, to find which dataset it is
-    let added = listing_in(&sandbox, &clone, &["--json", "add", &link, "--no-sync"])?;
+    let added = run_in(&clone, &["--json", "add", &link, "--no-sync"])?;
     let document = json(&added)?;
     assert_eq!(added.status.code(), Some(50), "{document}");
     assert_eq!(
         document["errors"][0]["message"],
-        format!("data.lock names {part}, the file list of iris, which is not there")
+        format!("data.lock names {iris}, the file list of iris, which is not there")
     );
     Ok(())
 }
@@ -5022,5 +5064,45 @@ fn a_reader_racing_a_writer_never_sees_a_false_wait() -> Result {
     let stderr = text(&checked.stderr)?;
     assert_eq!(checked.status.code(), Some(0), "{stderr}");
     assert!(stderr.contains("data.lock matches data.toml"), "{stderr}");
+    Ok(())
+}
+
+/// the cache report, once only a clone where iris waits for its list could need iris's file,
+/// counts that file as unneeded, as gc does, and says why, naming iris and the clone, so
+/// "unneeded" does not read as "no project will ask for it".
+#[test]
+fn the_cache_report_names_a_waiting_dataset_it_cannot_count() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = crate::support::Routes::start(vec![
+        (PATH.to_owned(), file(IRIS, "\"v1\"")),
+        ("/files/b.csv".to_owned(), file(b"b\n", "\"b1\"")),
+    ])?;
+    sandbox.allow(&routes.url);
+    for (name, path) in [("iris", PATH), ("b", "/files/b.csv")] {
+        let link = format!("{}{path}", routes.url);
+        let added = listing_in(&sandbox, &sandbox.work(), &["add", &link, "--as", name])?;
+        assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    }
+    let (clone, _) = clone_without(&sandbox, "iris")?;
+    let synced = listing_in(&sandbox, &clone, &["sync"])?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    let removed = listing_in(&sandbox, &sandbox.work(), &["remove", "iris"])?;
+    assert_eq!(removed.status.code(), Some(0), "{}", text(&removed.stderr)?);
+    let report = listing_in(&sandbox, &clone, &["cache"])?;
+    let stderr = text(&report.stderr)?;
+    assert_eq!(report.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("Unneeded"), "{stderr}");
+    assert!(
+        stderr.contains("waits for its file list, so the cache counts none of its files as needed and gc may free them, which a sync there downloads again once the list is back"),
+        "{stderr}"
+    );
+    let report = listing_in(&sandbox, &clone, &["--json", "cache"])?;
+    let document = json(&report)?;
+    let result = &document["result"];
+    let waiting = &result["waiting"];
+    assert_eq!(waiting.as_array().map(Vec::len), Some(1), "{document}");
+    assert_eq!(waiting[0]["dataset"], "iris", "{document}");
+    let projects = result["projects"].as_array().ok_or("no projects")?;
+    assert!(projects.contains(&waiting[0]["project"]), "{document}");
     Ok(())
 }

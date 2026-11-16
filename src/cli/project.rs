@@ -455,11 +455,11 @@ async fn sync_plain(
     let old = lock.map(|(lock, _)| lock);
     let waiting = old.as_ref().map(waiting_in).unwrap_or_default();
     let work = Loop::new(context, project, Arc::new(context.net()), open_cache()?).filling();
-    let survey = surveyed(&work, &plain.data_dir, false)?;
+    let mut survey = surveyed(&work, &plain.data_dir, false)?;
     let dropped = survey.state.dropped.clone();
     super::drop::tell_left_out(&context.output, plain, &Scope::All, &dropped);
     let plain = &*super::drop::placed_by(plain, &Scope::All, &dropped);
-    let (whole, outcome) = if let Some(outcome) = settle(&work, plain, &survey, &seen)? {
+    let (whole, outcome) = if let Some(outcome) = settle(&work, plain, &mut survey, &seen)? {
         (None, outcome)
     } else {
         let whole = Project::parse_manifest(text)?;
@@ -563,6 +563,10 @@ fn settled_named(
     else {
         return Ok(None);
     };
+    // a sync of named datasets reads only their records, so it notes nothing in the state
+    if place::links_copies(project, manifest, &mut survey, &work.cache, scope, false) {
+        return Ok(None);
+    }
     context
         .stop
         .check()
@@ -693,6 +697,7 @@ fn closing(
         && placement.placed + placement.replaced + placement.removed == 0
         && placement.kept.is_empty()
         && placement.adopted.is_empty()
+        && placement.relinked.is_empty()
     {
         let found = in_place(manifest, scope, verified, &waiting);
         let text = if verified {
@@ -1307,11 +1312,12 @@ fn surveyed(work: &Loop<'_>, data_dir: &str, verify: bool) -> Result<Survey, Err
     Ok(survey)
 }
 
-/// a sync with nothing to do, finished: none unless [`place::untouched`] finds it settled.
+/// a sync with nothing to do, finished: none unless [`place::untouched`] finds it settled and no
+/// copy of a cached file waits to be linked to it.
 fn settle(
     work: &Loop<'_>,
     manifest: &Manifest,
-    survey: &Survey,
+    survey: &mut Survey,
     seen: &Seen,
 ) -> Result<Option<Outcome<Placement>>, Error> {
     let Some(placement) =
@@ -1319,6 +1325,16 @@ fn settle(
     else {
         return Ok(None);
     };
+    if place::links_copies(
+        work.project,
+        manifest,
+        survey,
+        &work.cache,
+        &work.scope,
+        true,
+    ) {
+        return Ok(None);
+    }
     // files hashing found unchanged settle with a state written now; a project folder
     // that takes no write fails no run that changed nothing
     if survey.needs_writing
@@ -1362,7 +1378,7 @@ async fn sync_surveyed(
     let manifest = &*left_out;
     let seen = match read {
         Read::Settled(seen) => {
-            if let Some(outcome) = settle(work, manifest, &survey, seen)? {
+            if let Some(outcome) = settle(work, manifest, &mut survey, seen)? {
                 return Ok(outcome);
             }
             seen

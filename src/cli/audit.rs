@@ -16,7 +16,7 @@ use super::probe::{self, Ask, Found, Lack, Pinned};
 use crate::error::{Error, Kind};
 use crate::glob::Glob;
 use crate::net::Net;
-use crate::output::Output;
+use crate::output::{Output, Warning};
 use crate::project::lock::{Lock, Waiting, Words};
 use crate::project::manifest::Manifest;
 use crate::source::{Access, Listing, Reference};
@@ -47,6 +47,9 @@ pub(super) struct Report {
     /// for a project with no data.lock, what pins its files' bytes.
     #[serde(skip)]
     pins_lockless: String,
+    /// the datasets audited that wait for their file lists, whose files no one could ask about.
+    #[serde(skip)]
+    waiting: Vec<Waiting>,
 }
 
 /// one dataset: where its files are served, and what its source says of it now.
@@ -80,6 +83,13 @@ struct Dataset {
     /// the mirrors that hold any, as the run names them.
     #[serde(skip)]
     mirrors: BTreeSet<String>,
+    /// when data.lock pinned it, as its `locked` time writes it.
+    #[serde(skip)]
+    locked: String,
+    /// its files whose source says they changed after `locked`, each as `iris/iris.csv`: the
+    /// same size tells nothing of their bytes.
+    #[serde(skip)]
+    modified: Vec<String>,
 }
 
 impl Dataset {
@@ -98,6 +108,8 @@ impl Dataset {
             unlisted: None,
             pinned: pinned.to_owned(),
             mirrors: BTreeSet::new(),
+            locked: String::new(),
+            modified: Vec::new(),
         }
     }
 
@@ -288,6 +300,7 @@ pub(super) async fn run(context: &Context, args: args::Audit) -> Result<Report, 
         .cloned()
         .collect();
     super::project::tell_waiting(output, &waiting, &super::sync::Scope::All);
+    report.waiting = waiting;
     // a sync carries a pin over to the name data.toml gives it now, as status reads it
     let (lock, _) = super::sync::rename::forecast(&manifest, lock);
     let (pinned, asks) = pinned(&manifest, &lock, &wanted, &mut report);
@@ -310,6 +323,7 @@ pub(super) async fn run(context: &Context, args: args::Audit) -> Result<Report, 
             listings(&net, &asks),
         );
         gathered(context, &mut report, &pinned, found?);
+        tell_modified(output, &report);
         for ((index, asked), (now, newest)) in asks.iter().zip(listed?) {
             judge(&mut report.datasets[*index], asked, now, newest);
         }
@@ -347,7 +361,10 @@ fn pinned<'l>(
         } else {
             continue;
         };
-        report.datasets.push(Dataset::new(name, &pin.resolved));
+        report.datasets.push(Dataset {
+            locked: pin.timestamp.clone(),
+            ..Dataset::new(name, &pin.resolved)
+        });
         if entry.is_import() {
             continue;
         }
@@ -504,9 +521,13 @@ fn gathered(context: &Context, report: &mut Report, pinned: &[Pinned<'_>], found
                     dataset.lost_at_source.push(unserved(pinned, lack));
                 }
             }
-            Found::Source => {
+            Found::Source { modified } => {
                 dataset.served += 1;
                 report.served += 1;
+                // both read as data.lock writes a time, which sorts as the times do
+                if modified.is_some_and(|modified| units::timestamp(modified) > dataset.locked) {
+                    dataset.modified.push(pinned.label());
+                }
             }
             // the source gave the file, as it did to the download, only not its size
             Found::Nowhere(Lack::Unsized(_)) => {
@@ -520,6 +541,39 @@ fn gathered(context: &Context, report: &mut Report, pinned: &[Pinned<'_>], found
                 dataset.unchecked.push(unserved(pinned, lack));
             }
         }
+    }
+}
+
+/// warns of each file whose source says it changed after data.lock pinned it, though served at
+/// its pinned size, which tells nothing of its bytes; `--check` stays as it was.
+fn tell_modified(output: &Output, report: &Report) {
+    for dataset in report
+        .datasets
+        .iter()
+        .filter(|dataset| !dataset.modified.is_empty())
+    {
+        let (files, they) = match dataset.modified.as_slice() {
+            [one] => (
+                one.clone(),
+                "its server says it was modified later, and only its size was",
+            ),
+            many => (
+                format!("{} files of {}", many.len(), dataset.name),
+                "their server says they were modified later, and only their sizes were",
+            ),
+        };
+        output.warn_detailed(
+            Warning::SourceModified,
+            &format!(
+                "{files} may have changed at its source since data.lock pinned it on {}: {they} compared",
+                dataset.locked
+            ),
+            Some(&format!(
+                "`{}` pins the bytes its source serves now; check the change before you commit data.lock",
+                super::project::command(&format!("lock --upgrade {}", dataset.name))
+            )),
+            &dataset.modified,
+        );
     }
 }
 
@@ -562,18 +616,16 @@ fn tell(output: &Output, report: &Report) {
     let unasked = report.unasked().count();
     let moved = report.moved();
     if unserved == 0 && report.unchecked == 0 && gone + unasked + moved.len() == 0 {
-        output.done(
-            "Ok",
-            &match report.files {
-                0 => "data.lock pins no file to ask about".to_owned(),
-                1 => "the file in data.lock is still served, and its source changed nothing"
-                    .to_owned(),
-                files => format!(
-                    "all {} files in data.lock are still served, and their sources changed nothing",
-                    units::grouped(files)
-                ),
-            },
-        );
+        // a size is all a first byte's answer can vouch for
+        let all = match report.files {
+            0 => "data.lock pins no file to ask about".to_owned(),
+            1 => "the file in data.lock is still served at its pinned size, and its source lists it as data.lock pins it".to_owned(),
+            files => format!(
+                "all {} files in data.lock are still served at their pinned sizes, and their sources list each dataset as data.lock pins it",
+                units::grouped(files)
+            ),
+        };
+        output.done("Ok", &format!("{all}{}", but_waiting(report)));
         return;
     }
     let of_all = |count: u64| {
@@ -620,6 +672,9 @@ fn tell(output: &Output, report: &Report) {
             ),
         );
     }
+    if let Some(waiting) = waiting_unchecked(report) {
+        output.mark("Unchecked", &waiting);
+    }
     let helps = helps(report);
     for help in helps.iter().take(HINTS) {
         output.hint(help);
@@ -632,6 +687,41 @@ fn tell(output: &Output, report: &Report) {
     }
     if unserved == 0 && gone + moved.len() == 0 && helps.is_empty() {
         output.hint(probe::AGAIN);
+    }
+}
+
+/// the names of the datasets `report` audited that wait for their file lists, none of which was
+/// asked about.
+fn waiting_names(report: &Report) -> Vec<&str> {
+    report
+        .waiting
+        .iter()
+        .map(|waiting| waiting.name.as_str())
+        .collect()
+}
+
+/// the end of a closing line that found nothing, for the datasets that wait for their file lists:
+/// their pins stand, but nothing of them was asked.
+fn but_waiting(report: &Report) -> String {
+    match waiting_names(report).as_slice() {
+        [] => String::new(),
+        [one] => format!(", but {one} waits for its file list and was not asked"),
+        many => format!(
+            ", but {} wait for their file lists and were not asked",
+            units::listed(many, "and")
+        ),
+    }
+}
+
+/// the `Unchecked` line for the datasets that wait for their file lists, when any does.
+fn waiting_unchecked(report: &Report) -> Option<String> {
+    match waiting_names(report).as_slice() {
+        [] => None,
+        [one] => Some(format!("{one}, which waits for its file list")),
+        many => Some(format!(
+            "{}, which wait for their file lists",
+            units::listed(many, "and")
+        )),
     }
 }
 
@@ -785,8 +875,9 @@ fn upgrade(moved: &[&str]) -> String {
 
 /// fails for `--check`: with `data.not_ready` naming each file no mirror or source serves and each
 /// dataset its source no longer lists, else with `lock.outdated` naming each newer version and
-/// change, else, when some could not be checked, with the error a download would meet, a refusal's
-/// before no answer's, since asking again later does not end a refusal.
+/// change, else with the missing list of a dataset that waits for one, else, when some could not
+/// be checked, with the error a download would meet, a refusal's before no answer's, since asking
+/// again later does not end a refusal.
 pub(super) fn ready(report: &Report) -> Result<(), Error> {
     if report.lockless {
         return Err(Error::new(
@@ -829,6 +920,10 @@ pub(super) fn ready(report: &Report) -> Result<(), Error> {
         )
         .details_up_to(&behind, NAMED)
         .help(upgrade(&moved)));
+    }
+    // its pin stands, but none of its files was asked about, as `lock --check` fails for it
+    if let Some(waiting) = report.waiting.first() {
+        return Err(waiting.error());
     }
     let files: Vec<(String, Kind, Option<&str>)> = report
         .unchecked()
