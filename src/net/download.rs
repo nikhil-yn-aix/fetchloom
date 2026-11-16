@@ -168,6 +168,15 @@ impl Fetch {
 pub(crate) enum Event {
     /// another fetchloom on this machine is downloading the same URL, and this one waits for it.
     Waiting,
+    /// the cache's disk cannot lock files, so the download keeps its bytes in a file of its own
+    /// that no later run can find, and a stop deletes them.
+    Lockless,
+    /// the bytes kept are no longer as the download left them on this disk, as when they no
+    /// longer hash as recorded or were made read-only, so it starts over from the first byte.
+    Spoiled,
+    /// the file's link is gone, so it is looked up again and comes from a new link, which goes on
+    /// from nothing kept of the old one: no later run asks the old link again.
+    Moved,
     /// an earlier run kept `bytes` of the file, which the download goes on from when the server
     /// allows it, and what its record says a later run can do with them.
     Kept {
@@ -442,7 +451,8 @@ impl Drop for Unfinished<'_> {
         if self.done {
             return;
         }
-        if *self.continuable.get_mut() {
+        // no later run can find a part kept without a lock, and gc never sweeps one
+        if *self.continuable.get_mut() && !self.partial.lockless() {
             self.partial.discard_unstarted();
         } else {
             self.partial.discard();
@@ -570,6 +580,9 @@ impl Reach {
                 self.moved.fetch_add(*bytes, Ordering::Relaxed);
             }
             Event::Waiting
+            | Event::Lockless
+            | Event::Spoiled
+            | Event::Moved
             | Event::Kept { .. }
             | Event::WebPage { .. }
             | Event::Named(_)
@@ -733,6 +746,9 @@ impl Net {
         {
             return recalled(record, Origin::Cache, on);
         }
+        if partial.lockless() {
+            on(Event::Lockless)?;
+        }
         let mut unfinished = Unfinished {
             partial: &partial,
             continuable: AtomicBool::new(true),
@@ -799,8 +815,11 @@ impl Net {
         };
         loop {
             let answer = if let Some(kept) = whole.take() {
-                self.finish_kept(fetch, partial, kept, Told::default(), &watched)
-                    .await
+                let told = Told {
+                    name: partial.named(),
+                    page: false,
+                };
+                self.finish_kept(fetch, partial, kept, told, &watched).await
             } else {
                 self.keep_permit(&fetch.from, &mut state.permits).await?;
                 self.attempt(
@@ -979,11 +998,19 @@ impl Net {
         let length = earlier.as_ref().and_then(|_| partial.length());
         // bytes kept that are all of the file ask for their last byte alone: an answer of the same
         // version says they still are, and names the file as a whole answer does
-        let asked = earlier.as_ref().map(|(received, validators)| {
-            let whole = *received > 0 && length == Some(*received);
-            (received - u64::from(whole), validators.clone())
-        });
-        let shape = conditions(asked.as_ref(), known);
+        let whole = earlier
+            .as_ref()
+            .is_some_and(|(received, _)| *received > 0 && length == Some(*received));
+        let asked = earlier
+            .as_ref()
+            .map(|(received, validators)| (received - u64::from(whole), validators.clone()));
+        // the bytes up to a range a split kept, and none of it, which the server would send on
+        // until the answer is let go
+        let until = asked
+            .as_ref()
+            .filter(|_| !whole)
+            .and_then(|_| partial.next_kept());
+        let shape = conditions(asked.as_ref(), until, known);
         let holding = super::Holding::new(&fetch.from, &mut state.permits);
         let response = self
             .send_body(from, fetch.mirror, shape, Some(holding))
@@ -1016,12 +1043,13 @@ impl Net {
         {
             // a refusal's headers tell of the refusal, not of the file
             let describes = status != StatusCode::RANGE_NOT_SATISFIABLE;
+            let named = if describes {
+                describe_response(&response, &fetch.url, on)?
+            } else {
+                None
+            };
             let told = Told {
-                name: if describes {
-                    describe_response(&response, &fetch.url, on)?
-                } else {
-                    None
-                },
+                name: named.or_else(|| partial.named()),
                 page: describes && headers::is_html(&head),
             };
             refuse_other_length(fetch, Some(size))?;
@@ -1095,17 +1123,24 @@ impl Net {
         if offset == 0 {
             self.started(on, total, 0, resumable)?;
         }
-        let Some(writer) = open(partial, body).await? else {
+        let Some(mut writer) = open(partial, body).await? else {
+            on(Event::Spoiled).map_err(Failure::Final)?;
             return Ok(Answer::StartOver);
         };
+        if let Some(name) = &told.name {
+            writer.name(name);
+        }
         let kept = writer.kept();
         if offset > 0 {
             self.started(on, total, offset + kept, resumable)?;
         }
         // ranges kept past the prefix leave gaps that only the split path fills, which adds no
-        // stream to an answer that may not split
-        let at_once = self.split.when == Splitting::Always || kept > 0;
-        let watch = total.filter(|_| splits || kept > 0);
+        // stream to an answer that may not split, as does an answer that ends before the file
+        let short = headers::range_end(&head)
+            .is_some_and(|last| total.is_some_and(|total| last.saturating_add(1) < total));
+        let gaps = kept > 0 || (short && status == StatusCode::PARTIAL_CONTENT);
+        let at_once = self.split.when == Splitting::Always || gaps;
+        let watch = total.filter(|_| splits || gaps);
         // a stream held back by FETCHLOOM_RATE looks slow, and more streams share the same cap
         let monitor = watch.filter(|_| self.rate.is_none());
         let capped = bounded(fetch, offset, on);
@@ -1207,6 +1242,7 @@ impl Net {
             hashing: self.hashing.clone(),
         };
         let Some(mut writer) = open(partial, body).await? else {
+            on(Event::Spoiled).map_err(Failure::Final)?;
             return Ok(Answer::StartOver);
         };
         self.started(on, Some(size), size, Resumable::Yes)?;
@@ -1710,9 +1746,20 @@ fn confirmed(
             && !headers::changed(kept, validators);
         return ((hashed || named) && length.is_none_or(|length| length == total)).then_some(total);
     }
-    // a refused range states the size as a part does
-    let total = headers::total_length(head, StatusCode::PARTIAL_CONTENT)
-        .filter(|total| *total == received && *total > 0)?;
+    // a refused range states the size as a part does. a part of a length its server does not
+    // know is of the kept length when it names the kept version itself: one version, one length
+    let total = match headers::total_length(head, StatusCode::PARTIAL_CONTENT) {
+        Some(total) => total,
+        None if status == StatusCode::PARTIAL_CONTENT
+            && headers::length_unknown(head)
+            && if_range(&headers::validators(head))
+                .is_some_and(|named| if_range(kept) == Some(named)) =>
+        {
+            received
+        }
+        None => return None,
+    };
+    let total = Some(total).filter(|total| *total == received && *total > 0)?;
     let alone = match (status, length) {
         (StatusCode::PARTIAL_CONTENT, Some(length)) => {
             length == total && headers::range_start(head) == Some(total - 1)
@@ -2011,15 +2058,18 @@ fn other_version(kept: &Validators, stated: &Validators) -> bool {
     (kept.etag.is_some() || kept.last_modified.is_some()) && headers::changed(kept, stated)
 }
 
-/// the headers that ask for the rest of an earlier download, which `If-Range` keeps to the
-/// version it came from, or else for the file only when it changed since `known`.
+/// the headers that ask for the rest of an earlier download, up to the byte `until` when bytes
+/// past it are kept too, which `If-Range` keeps to the version it came from, or else for the file
+/// only when it changed since `known`.
 fn conditions<'a>(
     earlier: Option<&'a (u64, Validators)>,
+    until: Option<u64>,
     known: Option<&'a Validators>,
 ) -> impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder + 'a {
     move |mut request| {
         if let Some((received, validators)) = earlier {
-            request = request.header(header::RANGE, format!("bytes={received}-"));
+            let last = until.map_or(String::new(), |until| (until - 1).to_string());
+            request = request.header(header::RANGE, format!("bytes={received}-{last}"));
             if let Some(check) = if_range(validators) {
                 request = request.header(header::IF_RANGE, check);
             }

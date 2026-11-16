@@ -874,6 +874,74 @@ fn a_file_kept_whole_asks_only_for_its_last_byte() {
     }
 }
 
+/// a server may answer the request for the last byte of a part kept whole with `Content-Range:
+/// bytes N-N/*`, a length it does not know: a part that names the kept version itself still says
+/// the bytes kept are the file, since one version has one length. one that names none proves
+/// nothing, so the file starts over.
+#[test]
+fn a_last_byte_of_no_stated_length_finishes_a_part_of_the_same_version() {
+    let body = pattern(0, (1 << 20) + 7);
+    let total = body.len();
+    let last = format!("bytes {}-{}/*", total - 1, total - 1);
+    for (tag, moved) in [(Some("\"v1\""), 0), (None, total)] {
+        let mut head = vec![("Content-Range", last.as_str())];
+        head.extend(tag.map(|tag| ("ETag", tag)));
+        let (url, asked) = serve(vec![
+            reply("206 Partial Content", &head, &body[total - 1..]),
+            reply("200 OK", &[("ETag", "\"v1\"")], &body),
+        ]);
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache::open(folder.path().join("cache")).unwrap();
+        kept_whole(&cache, &url, &body, Some(total as u64), false);
+        let fetch = Fetch::new(url.clone());
+        let fetched = block_on(net(&url).download(&fetch, &cache, &|_| Ok(()))).unwrap();
+        assert_eq!(fetched.digest, crate::digest::sha256(&body), "{tag:?}");
+        assert_eq!(
+            (fetched.moved, lines(&asked).len()),
+            (moved as u64, if moved == 0 { 1 } else { 2 }),
+            "{tag:?}"
+        );
+    }
+}
+
+/// a file its server named, whose every byte came before the run died, keeps that name when a
+/// later run finishes it with no byte more: the bytes' record keeps it, as no answer to a request
+/// past them, a 416, names the file.
+#[test]
+fn a_file_finished_from_bytes_kept_keeps_the_name_its_server_gave() {
+    let body = b"every byte of a file sent without a length".to_vec();
+    let mut first = b"HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"v1\"\r\nContent-Disposition: attachment; filename=\"named.bin\"\r\n\r\n".to_vec();
+    first.extend_from_slice(&body);
+    let refused = format!("bytes */{}", body.len());
+    let (url, asked) = serve(vec![
+        first,
+        reply(
+            "416 Range Not Satisfiable",
+            &[("Content-Range", &refused), ("ETag", "\"v1\"")],
+            b"",
+        ),
+    ]);
+    let folder = tempfile::tempdir().unwrap();
+    let cache = Cache::open(folder.path().join("cache")).unwrap();
+    let fetch = Fetch {
+        named: true,
+        ..Fetch::new(url.clone())
+    };
+    // the run dies once every byte is in, before the file takes its name
+    let dies = |event: Event| match event {
+        Event::Arrived => Err(Error::new(Kind::Interrupted, "killed")),
+        _ => Ok(()),
+    };
+    let killed = block_on(net(&url).download(&fetch, &cache, &dies)).unwrap_err();
+    assert_eq!(killed.kind, Kind::Interrupted);
+    let fetched = block_on(net(&url).download(&fetch, &cache, &|_| Ok(()))).unwrap();
+    assert_eq!(fetched.digest, crate::digest::sha256(&body));
+    assert_eq!(
+        (fetched.name.as_deref(), fetched.moved, lines(&asked).len()),
+        (Some("named.bin"), 0, 2)
+    );
+}
+
 /// a server that says nothing lies past the bytes kept, and that the file is that long, says
 /// they are all of it, even where no earlier answer stated the length.
 #[test]
@@ -1063,25 +1131,87 @@ fn ranged(total: u64, tagged: bool) -> (Url, Ranges) {
 }
 
 /// a resume goes on past the ranges an earlier split kept, asking only for the gaps between them,
-/// in order, when this run does not split, here with splitting off as `FETCHLOOM_SPLIT=false`
-/// turns it.
+/// in order and each up to where the next kept range starts, so no kept byte comes again, when
+/// this run does not split, here with splitting off as `FETCHLOOM_SPLIT=false` turns it. a kept
+/// range that no longer hashes as recorded is asked for with the rest, in one more request.
 #[test]
 fn a_resume_that_does_not_split_fetches_only_the_gaps() {
+    let total = 3000;
+    let (prefix, kept) = (1000, (1500, 2200));
+    for damaged in [false, true] {
+        let (url, asked) = ranged(total, true);
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache::open(folder.path().join("cache")).unwrap();
+        kept_split(&cache, &url, total, prefix, kept);
+        if damaged {
+            let key = crate::digest::sha256(url.as_str().as_bytes()).hex();
+            let part = cache
+                .root()
+                .join("partial")
+                .join(&key[..1])
+                .join(format!("{key}.part"));
+            let mut bytes = fs::read(&part).unwrap();
+            bytes[usize::try_from(kept.0).unwrap()] ^= 1;
+            fs::write(&part, bytes).unwrap();
+        }
+        let mut net = net(&url);
+        net.split.when = Splitting::Never;
+        let fetched = block_on(net.download(&Fetch::new(url), &cache, &|_| Ok(()))).unwrap();
+        assert_eq!(fetched.digest, crate::digest::sha256(&pattern(0, total)));
+        let (ranges, moved) = if damaged {
+            (
+                vec![(prefix, Some(kept.0 - 1)), (kept.0, Some(total - 1))],
+                total - prefix,
+            )
+        } else {
+            (
+                vec![(prefix, Some(kept.0 - 1)), (kept.1, Some(total - 1))],
+                (kept.0 - prefix) + (total - kept.1),
+            )
+        };
+        assert_eq!(*asked.lock().unwrap(), ranges, "damaged: {damaged}");
+        assert_eq!(fetched.moved, moved, "damaged: {damaged}");
+        assert_eq!(net.work.counts().retries, 0, "damaged: {damaged}");
+    }
+}
+
+/// a record whose first kept range starts where its prefix ends, as no run writes but a damaged
+/// record or one another user of a shared cache wrote can hold, never puts the bytes the answer
+/// brings for that range anywhere else: the answer covers it, so it is not kept.
+#[test]
+fn a_kept_range_at_the_prefix_is_left_to_the_answer() {
     let total = 3000;
     let (prefix, kept) = (1000, (1500, 2200));
     let (url, asked) = ranged(total, true);
     let folder = tempfile::tempdir().unwrap();
     let cache = Cache::open(folder.path().join("cache")).unwrap();
     kept_split(&cache, &url, total, prefix, kept);
+    let key = crate::digest::sha256(url.as_str().as_bytes()).hex();
+    let shard = cache.root().join("partial").join(&key[..1]);
+    let mut bytes = fs::read(shard.join(format!("{key}.part"))).unwrap();
+    let at = usize::try_from(prefix).unwrap();
+    bytes[at..at + 200].copy_from_slice(&pattern(prefix, 200));
+    fs::write(shard.join(format!("{key}.part")), bytes).unwrap();
+    let record = shard.join(format!("{key}.json"));
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    let ranges = json["ranges"].as_array_mut().unwrap();
+    ranges.insert(
+        0,
+        serde_json::json!({
+            "start": prefix,
+            "end": prefix + 200,
+            "sha256": crate::digest::sha256(&pattern(prefix, 200)).hex(),
+        }),
+    );
+    fs::write(&record, serde_json::to_vec(&json).unwrap()).unwrap();
     let mut net = net(&url);
     net.split.when = Splitting::Never;
     let fetched = block_on(net.download(&Fetch::new(url), &cache, &|_| Ok(()))).unwrap();
     assert_eq!(fetched.digest, crate::digest::sha256(&pattern(0, total)));
     assert_eq!(
         *asked.lock().unwrap(),
-        [(prefix, None), (kept.1, Some(total - 1))]
+        [(prefix, Some(kept.0 - 1)), (kept.1, Some(total - 1))]
     );
-    assert_eq!(fetched.moved, (kept.0 - prefix) + (total - kept.1));
 }
 
 /// leaves what a split download of the file [`pattern`] makes, `total` bytes long under the
@@ -1631,6 +1761,49 @@ fn a_start_over_refused_at_its_question_keeps_the_bytes_kept() {
             .contains(&format!("range: bytes={received}-")),
         "{asked:?}"
     );
+}
+
+/// on a disk that cannot lock files, a download keeps its bytes in a file of its own that no later
+/// run can find: a stop deletes it rather than leave it in the cache for good, and the download
+/// says so before any byte comes, so the stop's line can say they are not kept.
+#[test]
+fn a_stop_deletes_what_no_later_run_can_find() {
+    let body = pattern(0, 4 << 20);
+    let (url, _) = serve(vec![reply("200 OK", &[("ETag", "\"v1\"")], &body)]);
+    let folder = tempfile::tempdir().unwrap();
+    let cache = Cache::open(folder.path().join("cache"))
+        .unwrap()
+        .without_locks();
+    let told = Mutex::new(Vec::new());
+    let chunks = std::sync::atomic::AtomicU32::new(0);
+    let stop = |event: Event| {
+        let what = match event {
+            Event::Lockless => "lockless",
+            Event::Started { .. } => "started",
+            // the bytes of the first chunk are written once the stream stops
+            Event::Bytes(_) if chunks.fetch_add(1, Ordering::Relaxed) > 0 => {
+                return Err(Error::new(Kind::Interrupted, "stopped"));
+            }
+            _ => return Ok(()),
+        };
+        told.lock().unwrap().push(what);
+        Ok(())
+    };
+    let stopped = block_on(net(&url).download(&Fetch::new(url.clone()), &cache, &stop));
+    assert_eq!(stopped.unwrap_err().kind, Kind::Interrupted);
+    assert_eq!(*told.lock().unwrap(), ["lockless", "started"]);
+    let left: Vec<_> = fs::read_dir(cache.root().join("tmp"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    let key = crate::digest::sha256(url.as_str().as_bytes()).hex();
+    let lock = cache
+        .root()
+        .join("partial")
+        .join(&key[..1])
+        .join(format!("{key}.lock"));
+    assert!(!lock.exists(), "a lock file that locks nothing stays");
 }
 
 /// a stop while the download waits for a slot or an answer still counts the kept bytes. their

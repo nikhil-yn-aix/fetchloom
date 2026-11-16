@@ -91,6 +91,10 @@ struct Record {
     validators: Validators,
     /// what the streams of a split download finished past the prefix.
     ranges: Vec<Range>,
+    /// the file name the server gave the bytes, which an answer that brings none of them, as a
+    /// 416 past them, does not give again. records from before it was kept have none.
+    #[serde(default)]
+    name: Option<String>,
 }
 
 /// bytes written past the prefix, from `start` up to `end`, and their SHA-256, which a resume
@@ -132,17 +136,30 @@ impl Cache {
         // the lock gets its own file because windows locks are mandatory: a locked download
         // could not be read through the object it turns into
         let lock_name = format!("{key}.lock");
+        let made = shard.lacks(&lock_name);
         let opened = open_claim(&shard, &lock_name).map_err(|err| self.explained(&partial, err))?;
         let taken = lock_named(
             opened,
             |file| shard.names(&lock_name, file),
             || open_claim(&shard, &lock_name),
         );
+        #[cfg(test)]
+        let taken = taken.and_then(|lock| {
+            if self.locks {
+                Ok(lock)
+            } else {
+                Err(TryLockError::Error(io::ErrorKind::Unsupported.into()))
+            }
+        });
         let (folder, stem, lock) = match taken {
             Ok(lock) => (shard, key, Some(lock)),
             Err(TryLockError::WouldBlock) => return Ok(Claim::Busy),
             // without locks, a private file keeps processes apart, at the cost of resuming
             Err(TryLockError::Error(_)) => {
+                // a lock file this claim made locks nothing on this disk, and nothing removes it
+                if made {
+                    let _ = shard.remove(&lock_name);
+                }
                 let tmp = Folder::open(&self.root, Path::new("tmp"))
                     .map_err(|err| self.explained(&self.root, err))?;
                 let stem = format!("{key}.{:016x}", fastrand::u64(..));
@@ -265,6 +282,12 @@ pub(crate) fn names(path: &Path, file: &File) -> io::Result<bool> {
 }
 
 impl Partial {
+    /// whether the download is claimed without a lock, on a disk that cannot lock files: its bytes
+    /// are then in a file of its own in `tmp/`, which no later run can find.
+    pub(crate) fn lockless(&self) -> bool {
+        self.lock.is_none()
+    }
+
     /// how many bytes an earlier run kept from the first on, and how the server identified them
     /// then. a split download may have kept ranges past them with none at the start.
     pub(crate) fn resumable(&self) -> Option<(u64, Validators)> {
@@ -278,12 +301,31 @@ impl Partial {
         self.kept()?.length
     }
 
+    /// the file name the server gave the bytes an earlier run kept, when it gave one.
+    pub(crate) fn named(&self) -> Option<String> {
+        self.kept()?.name
+    }
+
     /// the bytes an earlier run kept past the prefix [`Partial::resumable`] counts, in the ranges
     /// a split download finished there that the part still reaches. a resume checks each one
     /// again before it keeps it.
     pub(crate) fn kept_past(&self) -> u64 {
+        self.ranges_past()
+            .iter()
+            .map(|(start, end)| end - start)
+            .sum()
+    }
+
+    /// where the first of those ranges starts, which a request for the bytes before it ends at.
+    pub(crate) fn next_kept(&self) -> Option<u64> {
+        self.ranges_past().first().map(|(start, _)| *start)
+    }
+
+    /// the ranges past the prefix an earlier run recorded that the part still reaches, in order,
+    /// as [`PartialWriter::keep`] takes them.
+    fn ranges_past(&self) -> Vec<(u64, u64)> {
         let Some(record) = self.kept() else {
-            return 0;
+            return Vec::new();
         };
         let held = self
             .folder
@@ -291,14 +333,15 @@ impl Partial {
             .and_then(|file| file.metadata())
             .map_or(0, |metadata| metadata.len());
         let mut at = record.received;
-        let mut past = 0;
+        let mut past = Vec::new();
         for range in &record.ranges {
-            let fits = range.start >= at
+            let fits = range.start > record.received
+                && range.start >= at
                 && range.end > range.start
                 && range.end <= held
                 && record.length.is_none_or(|length| range.end <= length);
             if fits {
-                past += range.end - range.start;
+                past.push((range.start, range.end));
                 at = range.end;
             }
         }
@@ -367,10 +410,12 @@ impl Partial {
             permissions.set_mode(permissions.mode() | 0o200);
             file.set_permissions(permissions)
         };
+        // windows changes attributes only through a handle that may write them, which checks the
+        // file it changes again itself
         #[cfg(windows)]
         let unsealed = {
             drop(file);
-            crate::volume::set_read_only(&self.bytes, false)
+            crate::volume::unseal_alone(&self.bytes, offset).map(drop)
         };
         if let Err(err) = unsealed {
             tracing::debug!(%err, "could not open a sealed download to publish it");
@@ -454,6 +499,7 @@ impl Partial {
                 length,
                 validators,
                 ranges: Vec::new(),
+                name: recorded.as_ref().and_then(|record| record.name.clone()),
             },
         };
         if keep && let Some(record) = recorded {
@@ -633,6 +679,12 @@ impl PartialWriter {
         Ok(head)
     }
 
+    /// records `name`, the file name the server gave the bytes, for a later run that finishes
+    /// them with no answer naming the file.
+    pub(crate) fn name(&mut self, name: &str) {
+        self.record.name = Some(name.to_owned());
+    }
+
     /// how many bytes past the prefix are written.
     pub(crate) fn kept(&self) -> u64 {
         self.runs.iter().map(|run| run.end - run.start).sum()
@@ -761,11 +813,13 @@ impl PartialWriter {
     }
 
     /// takes on the ranges an earlier run recorded past the prefix whose bytes still hash to
-    /// what it recorded. the others are fetched again.
+    /// what it recorded. the others are fetched again, as is one that starts at the prefix, which
+    /// no run records: the answer the writer is for starts there and brings those bytes.
     fn keep(&mut self, ranges: Vec<Range>, length: Option<u64>) -> io::Result<()> {
         let mut at = self.prefix;
         for range in ranges {
-            let fits = range.start >= at
+            let fits = range.start > self.prefix
+                && range.start >= at
                 && range.end > range.start
                 && length.is_none_or(|length| range.end <= length);
             if !fits {

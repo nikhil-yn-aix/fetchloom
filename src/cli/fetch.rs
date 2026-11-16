@@ -482,6 +482,9 @@ struct Watch<'a> {
     earlier: AtomicU64,
     /// whether the download said it starts over, which it says once.
     restarted: AtomicBool,
+    /// whether the bytes kept were found no longer as the download left them on this disk, the
+    /// reason a start over that follows gives.
+    spoiled: AtomicBool,
     /// the furthest point the overall progress counted, so bytes fetched again after a retry or
     /// a fresh start count once.
     counted: AtomicU64,
@@ -531,6 +534,7 @@ impl<'a> Watch<'a> {
             held,
             earlier: AtomicU64::new(0),
             restarted: AtomicBool::new(false),
+            spoiled: AtomicBool::new(false),
             counted: AtomicU64::new(0),
             waiting: std::sync::Mutex::new(None),
             encoded: AtomicBool::new(false),
@@ -629,6 +633,7 @@ impl<'a> Watch<'a> {
     fn restarting(&self, resumed: u64, resumable: Resumable) {
         let earlier = self.earlier.load(Ordering::Relaxed);
         let held = self.held.bytes.load(Ordering::Relaxed);
+        let spoiled = self.spoiled.swap(false, Ordering::Relaxed);
         let lost = if resumed >= held {
             return;
         } else if held <= earlier {
@@ -637,12 +642,18 @@ impl<'a> Watch<'a> {
             if resumed > 0 {
                 return;
             }
+            let why = if spoiled {
+                format!(", since {SPOILED}")
+            } else {
+                String::new()
+            };
             format!(
-                "the {} an earlier run kept cannot be continued",
+                "the {} an earlier run kept cannot be continued{why}",
                 units::size(earlier)
             )
         } else {
             let why = match (self.held.resumable(), resumable) {
+                _ if spoiled => SPOILED.to_owned(),
                 (Resumable::Unproven(why), _) => format!(
                     "nothing shows they are the same file: {}",
                     unnamed(why, "the server")
@@ -662,6 +673,24 @@ impl<'a> Watch<'a> {
             self.output
                 .mark("Restarting", &format!("{} · {lost}", self.job.label));
         }
+    }
+
+    /// says once that what the download holds cannot be continued, since its link is gone, and
+    /// promises none of it to a later run, which gets the file from its new link.
+    fn moved(&self) {
+        let held = self.held.bytes.load(Ordering::Relaxed);
+        if held > 0 && !self.restarted.swap(true, Ordering::Relaxed) {
+            self.output.mark(
+                "Restarting",
+                &format!(
+                    "{} · the {} downloaded so far cannot be continued, since its link is gone",
+                    self.job.label,
+                    units::size(held)
+                ),
+            );
+        }
+        self.held.keep(0, Resumable::Maybe);
+        self.earlier.store(0, Ordering::Relaxed);
     }
 
     /// stops a download of no stated size once `received` passes the room it may take, before
@@ -908,6 +937,9 @@ impl<'a> Watch<'a> {
                 self.bar().message("Waiting", what.clone());
                 *self.waited() = Some(self.output.ticker("Waiting", what, [None]));
             }
+            Event::Lockless => self.held.lockless.store(true, Ordering::Relaxed),
+            Event::Spoiled => self.spoiled.store(true, Ordering::Relaxed),
+            Event::Moved => self.moved(),
             // no new bar: the download may still wait for a free slot. a lone download's bar,
             // already showing, says what it goes on from
             Event::Kept { bytes, resumable } => {
@@ -1541,7 +1573,25 @@ async fn ended(
         return kept(failed, held);
     }
     tasks.abort_all();
-    kept(stopped(labels, results, index, failed), held)
+    ended_by(labels, results, (index, failed), held)
+}
+
+/// the error for `failed`, the failure of the job at `index` that stopped every download, joined
+/// with those of `results` that failed on their own before it. the joined error takes the first
+/// failure's kind, while the downloads a network failure stopped keep what `held` says.
+fn ended_by(
+    labels: &[String],
+    results: &mut [Option<Result<Fetched, Error>>],
+    (index, failed): (usize, Error),
+    held: &[Held],
+) -> Error {
+    let network = failed.kind == Kind::NetworkUnreachable;
+    let joined = stopped(labels, results, index, failed);
+    if network {
+        keeping(joined, held)
+    } else {
+        joined
+    }
 }
 
 /// the error for `stopping`, the failure of the job at `index` that stops every download, joined
@@ -1610,6 +1660,9 @@ async fn wind_down(tasks: &mut JoinSet<(usize, Result<Fetched, Error>)>, held: &
 struct Held {
     bytes: AtomicU64,
     resumable: Mutex<Resumable>,
+    /// whether the cache's disk cannot lock files, so a stop deletes the bytes whatever the
+    /// server allows: no later run could find them.
+    lockless: AtomicBool,
 }
 
 impl Held {
@@ -1635,10 +1688,20 @@ fn kept(error: Error, held: &[Held]) -> Error {
     if !matches!(error.kind, Kind::Interrupted | Kind::NetworkUnreachable) {
         return error;
     }
+    keeping(error, held)
+}
+
+/// `error` with the lines [`kept`] tells, whatever its kind.
+fn keeping(error: Error, held: &[Held]) -> Error {
     let (mut sure, mut maybe, mut lost, mut unproven) = (0_u64, 0_u64, 0_u64, 0_u64);
+    let mut lockless = 0_u64;
     let mut reasons = Vec::new();
     for held in held {
         let bytes = held.bytes.load(Ordering::Relaxed);
+        if held.lockless.load(Ordering::Relaxed) {
+            lockless = lockless.saturating_add(bytes);
+            continue;
+        }
         let sum = match held.resumable() {
             Resumable::Yes => &mut sure,
             Resumable::Maybe => &mut maybe,
@@ -1682,6 +1745,7 @@ fn kept(error: Error, held: &[Held]) -> Error {
             unproven_why("the server"),
             unproven_why("its server"),
         ),
+        (lockless, LOCKLESS.to_owned(), LOCKLESS.to_owned()),
     ];
     let mut told = going_on > 0;
     let mut error = error;
@@ -1698,6 +1762,12 @@ fn kept(error: Error, held: &[Held]) -> Error {
     }
     error
 }
+
+/// why a download starts over from bytes it finds no longer as it left them on this disk.
+const SPOILED: &str = "they are no longer as the download left them on this disk";
+
+/// why a stop deletes the bytes downloads kept in a cache on a disk that cannot lock files.
+const LOCKLESS: &str = "the cache's disk cannot lock files, so no later run could find it";
 
 /// what `server` sent that names no version a request for the rest of a file may name.
 fn unnamed(why: NoVersion, server: &str) -> String {
@@ -2829,6 +2899,53 @@ mod tests {
         );
     }
 
+    /// a download whose link is gone says once that what it holds cannot be continued, and a stop
+    /// then promises none of it, since a later run gets the file from its new link.
+    #[test]
+    fn a_link_gone_promises_its_bytes_to_no_later_run() {
+        let job = Job {
+            fetch: Fetch::new(Url::parse("https://example.org/gone.csv").unwrap()),
+            label: "iris/data.csv".to_owned(),
+            dataset: None,
+            again: None,
+        };
+        let output = Output::new(
+            Style {
+                color: false,
+                unicode: false,
+                interactive: false,
+                watched: false,
+                links: false,
+                accessible: false,
+            },
+            Level::Normal,
+            false,
+            false,
+        );
+        let (overall, approval, held) = (overall(), Approval::new(u64::MAX), Held::default());
+        let watch = Watch::new(&job, &output, &overall, &approval, true, &held);
+        let earlier = Event::Kept {
+            bytes: 1700,
+            resumable: Resumable::Maybe,
+        };
+        watch.on(&earlier).unwrap();
+        watch.on(&Event::Moved).unwrap();
+        let restarting: Vec<String> = output
+            .said()
+            .into_iter()
+            .filter(|line| line.contains("Restarting"))
+            .collect();
+        assert_eq!(
+            restarting,
+            [
+                " Restarting iris/data.csv - the 1.7 KiB downloaded so far cannot be continued, since its link is gone"
+            ]
+        );
+        drop(watch);
+        let stopped = kept(Error::new(Kind::Interrupted, "stopped"), &[held]);
+        assert!(stopped.details.is_empty(), "{:?}", stopped.details);
+    }
+
     /// a resume that drops a kept range that no longer hashes as recorded still goes on from the
     /// bytes before it, so it says no start over; one from the first byte does.
     #[test]
@@ -3143,6 +3260,18 @@ mod tests {
                 .collect();
             kept(Error::new(Kind::Interrupted, "stopped"), &held).details
         };
+        let lockless = Held::default();
+        lockless.keep(2 * mib, Resumable::Yes);
+        lockless.lockless.store(true, Ordering::Relaxed);
+        let other = Held::default();
+        other.keep(mib, Resumable::Yes);
+        assert_eq!(
+            kept(Error::new(Kind::Interrupted, "stopped"), &[lockless, other]).details,
+            [
+                "the 1.0 MiB downloaded so far is kept, and the next run continues from there",
+                "the other 2.0 MiB is deleted, since the cache's disk cannot lock files, so no later run could find it"
+            ]
+        );
         assert_eq!(
             said(&[(3 * mib, Resumable::Yes), (0, Resumable::No)]),
             ["the 3.0 MiB downloaded so far is kept, and the next run continues from there"]
@@ -3259,7 +3388,9 @@ mod tests {
         );
         let mut results = vec![None, Some(Err(gone)), None, None];
         let silent = Error::new(Kind::NetworkUnreachable, "the server did not answer");
-        let error = stopped(&labels, &mut results, 2, silent);
+        let held: Vec<Held> = std::iter::repeat_with(Held::default).take(4).collect();
+        held[2].keep(3 << 20, Resumable::Yes);
+        let error = ended_by(&labels, &mut results, (2, silent), &held);
         assert_eq!(error.kind, Kind::ReferenceUnresolved);
         let failed: Vec<&str> = error
             .failures
@@ -3272,6 +3403,7 @@ mod tests {
             [
                 "dead/dead.csv: the server has nothing at dead.csv",
                 "down/down.csv: the server did not answer",
+                "the 3.0 MiB downloaded so far is kept, and the next run continues from there",
             ]
         );
     }
