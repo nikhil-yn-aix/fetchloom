@@ -15,7 +15,9 @@ use serde::Serialize;
 
 use self::usage::Usage;
 use super::{Context, open_cache};
-use crate::cache::{Access, Cache, Checked, Failure, Freed, Member, Needed, Scan, Supply, Use};
+use crate::cache::{
+    Access, Cache, Checked, Failure, Freed, Member, Needed, Scan, Supply, Unfinished, Use,
+};
 use crate::digest::Sha256;
 use crate::error::{Error, Kind};
 use crate::output::{Output, Warning};
@@ -67,6 +69,7 @@ pub(super) fn info(context: &Context) -> Result<Info, Error> {
     if let Some(failure) = scan.unreadable.first() {
         return Err(failure.error("cannot inspect"));
     }
+    tell_writable(&context.output, &scan.exposed);
     let usage = Usage::measure(
         &scan,
         &needed,
@@ -99,14 +102,7 @@ pub(super) fn info(context: &Context) -> Result<Info, Error> {
     tell_projects(output, &projects);
     let unfinished = cache.unfinished();
     if unfinished.downloads > 0 {
-        output.label(
-            "Unfinished",
-            &format!(
-                "{} · {}, which a later run continues where the server allows",
-                units::count(unfinished.downloads, "download", "downloads"),
-                units::size(unfinished.bytes)
-            ),
-        );
+        output.label("Unfinished", &unfinished_line(&unfinished));
     }
     tell_usage(output, &usage, projects.len(), blocked);
     if unfinished.downloads > 0 {
@@ -121,6 +117,51 @@ pub(super) fn info(context: &Context) -> Result<Info, Error> {
         unfinished_downloads: unfinished.downloads,
         unfinished_bytes: unfinished.bytes,
     })
+}
+
+/// warns of the cached files at `exposed`, which every user may write, though fetchloom keeps each
+/// read-only: through them others can change the files projects placed from them.
+fn tell_writable(output: &Output, exposed: &[PathBuf]) {
+    let said = match exposed {
+        [] => return,
+        [one] => format!(
+            "the file {} in the cache lets every user of this machine write to it, so they can change the files projects placed from it",
+            one.display()
+        ),
+        [first, ..] => format!(
+            "{} in the cache, as {}, let every user of this machine write to them, so they can change the files projects placed from them",
+            units::count(exposed.len() as u64, "file", "files"),
+            first.display()
+        ),
+    };
+    output.warn_with(
+        Warning::CacheForeign,
+        &said,
+        "take away their write permission, as fetchloom keeps every file there read-only",
+    );
+}
+
+/// the downloads runs left unfinished, and which of them a later run continues: those with the
+/// record of their bytes, and any other only when it knows the file's hash, which then checks it.
+fn unfinished_line(unfinished: &Unfinished) -> String {
+    let what = format!(
+        "{} · {}",
+        units::count(unfinished.downloads, "download", "downloads"),
+        units::size(unfinished.bytes)
+    );
+    let unnoted = unfinished.downloads.saturating_sub(unfinished.recorded);
+    match (unfinished.recorded, unnoted) {
+        (_, 0) => format!("{what}, which a later run continues where the server allows"),
+        (0, _) => format!(
+            "{what}, which a later run starts again from the first byte unless it knows the file's hash"
+        ),
+        (recorded, 1) => format!(
+            "{what}; a later run continues {recorded} where the server allows, and starts the other again from its first byte unless it knows its hash"
+        ),
+        (recorded, unnoted) => format!(
+            "{what}; a later run continues {recorded} where the server allows, and starts the other {unnoted} again from the first byte unless it knows their hashes"
+        ),
+    }
 }
 
 /// what the cache's files take of `budget`, on disk where the system says, and by how much they
@@ -513,16 +554,14 @@ fn tell_swept(
     }
     tell_removed(output, "Removed", &swept);
     if !freed.not_removed.is_empty() {
-        let error = with_failures(
-            Error::new(
-                Kind::LocalIo,
-                format!(
-                    "{} in the cache could not be read or removed",
-                    units::count(freed.not_removed.len() as u64, "item", "items")
-                ),
+        let error = Error::new(
+            Kind::LocalIo,
+            format!(
+                "{} in the cache could not be read or removed",
+                units::count(freed.not_removed.len() as u64, "item", "items")
             ),
-            &freed.not_removed,
-        );
+        )
+        .help(FAILED_ABOVE);
         return Err(error.with_report(&collected(swept, inputs)));
     }
     let needs = if projects == 1 { "needs" } else { "need" };
@@ -719,26 +758,34 @@ fn report_checked(context: &Context, cache: &Cache, checked: &Checked) -> Result
             output.done("Verified", &format!("{what}, every one is intact"));
             return Ok(());
         }
-        return Err(with_failures(
-            Error::new(
-                Kind::LocalIo,
-                format!(
-                    "checked {what}. {} could not be read",
-                    units::count(checked.unreadable.len() as u64, "path", "paths")
-                ),
+        return Err(Error::new(
+            Kind::LocalIo,
+            format!(
+                "checked {what}. {} could not be read",
+                units::count(checked.unreadable.len() as u64, "path", "paths")
             ),
-            &checked.unreadable,
-        ));
+        )
+        .help(FAILED_ABOVE));
     }
+    // a file imported from a folder comes back from no source, only from a mirror or its folder
+    let imported = cache.imported();
+    let mut lost = false;
     for digest in &checked.changed {
         if !checked.stuck.contains(digest) {
-            output.warn(
-                Warning::CacheChanged,
-                &format!(
+            let object = cache.object_path(digest);
+            let said = if imported.contains_key(digest) {
+                lost = true;
+                format!(
+                    "{} has changed, and it was imported from files, which no source gives back",
+                    object.display()
+                )
+            } else {
+                format!(
                     "{} has changed, so fetchloom downloads it again the next time it is needed",
-                    cache.object_path(digest).display()
-                ),
-            );
+                    object.display()
+                )
+            };
+            output.warn(Warning::CacheChanged, &said);
         }
     }
     let verb = if checked.unreadable.is_empty() {
@@ -754,11 +801,14 @@ fn report_checked(context: &Context, cache: &Cache, checked: &Checked) -> Result
         ),
     );
     if checked.stuck.is_empty() {
-        return Err(error.help(if checked.unreadable.is_empty() {
-            "run `fetchloom sync` in each project; it puts the pinned file back wherever a project's file is linked to a changed copy"
-        } else {
+        let help = if !checked.unreadable.is_empty() {
             "close programs using the unreadable files or check their permissions, then run `fetchloom cache verify` again and `fetchloom sync` in each project"
-        }));
+        } else if lost {
+            "run `fetchloom sync` in each project; it puts the pinned file back wherever a project's file is linked to a changed copy. a file imported from files comes back only from a folder mirror that holds it, or by running `fetchloom add <folder> --as <name>` again where the files are"
+        } else {
+            "run `fetchloom sync` in each project; it puts the pinned file back wherever a project's file is linked to a changed copy"
+        };
+        return Err(error.help(help));
     }
     error = error.detail(format!(
         "fetchloom could not note that {} had changed:",
@@ -781,12 +831,9 @@ fn warn_failure(output: &Output, action: &str, failure: &Failure) {
     );
 }
 
-fn with_failures(mut error: Error, failures: &[Failure]) -> Error {
-    for failure in failures {
-        error = error.detail(format!("{}; {}", failure.description(), failure.advice()));
-    }
-    error.help("address the filesystem errors above, then run the command again")
-}
+/// the help of an error about paths gc or verify could not read or remove, which a warning above
+/// names each of with what to do for it, so the error does not name them again.
+const FAILED_ABOVE: &str = "address the filesystem errors above, then run the command again";
 
 const REMIND_EVERY: std::time::Duration = std::time::Duration::from_hours(24 * 7);
 const REMIND_FROM: u64 = 1 << 30;
@@ -1043,26 +1090,21 @@ fn needed_focused(
     for root in cache.registered_projects(stop)? {
         stop.check()?;
         let project = Project { root };
-        let manifest = project.manifest_path();
-        let text = match read_manifest(&manifest) {
-            Ok(text) => text,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+        let text = match manifest_of(cache, &project) {
+            Ok(Some(text)) => text,
+            Ok(None) => {
                 if collect_stale {
                     stale_projects.push(project.root);
                 }
                 complete = false;
                 continue;
             }
-            Err(err) => {
-                let error = Error::io(format!("cannot read {}", manifest.display()), &err);
-                let error = theirs(&project.root, error);
-                if uses == Uses::Told {
-                    unread.push(error);
-                    complete = false;
-                    continue;
-                }
-                return Err(error);
+            Err(error) if uses == Uses::Told => {
+                unread.push(error);
+                complete = false;
+                continue;
             }
+            Err(error) => return Err(error),
         };
         // data.toml that does not read counts as one without members tables: more is kept
         let kept = std::str::from_utf8(&text)
@@ -1132,6 +1174,42 @@ fn needed_focused(
         groups,
         unread,
     })
+}
+
+/// the text of the data.toml of `project`, a registered one, or none when it is gone, as from a
+/// folder that moved: an error when it cannot be read, or when the project is out of reach.
+fn manifest_of(cache: &Cache, project: &Project) -> Result<Option<Vec<u8>>, Error> {
+    let manifest = project.manifest_path();
+    match read_manifest(&manifest) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if cache.out_of_reach(&project.root) {
+                Err(out_of_reach(cache, &project.root))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(err) => {
+            let error = Error::io(format!("cannot read {}", manifest.display()), &err);
+            Err(theirs(&project.root, error))
+        }
+    }
+}
+
+/// the refusal of the registered project at `root`, which is not there and whose disk may only be
+/// not connected: gc frees nothing it may need.
+fn out_of_reach(cache: &Cache, root: &Path) -> Error {
+    Error::new(
+        Kind::LocalIo,
+        format!(
+            "cannot reach {}: the disk it was on is not there, as when a drive is not connected",
+            root.display()
+        ),
+    )
+    .help(format!(
+        "connect that disk, then run the command again; until then gc keeps every file in the cache. if the project is gone for good, delete {}, its record in the cache",
+        cache.registration(root).display()
+    ))
 }
 
 /// `error`, from reading the registered project at `root`, with help that names whose project it
@@ -1601,6 +1679,8 @@ mod tests {
             error.message,
             "1 item in the cache could not be read or removed"
         );
+        // each item's warning names it and what to do, so the error says it once more for none
+        assert_eq!(error.details, Vec::<String>::new());
     }
 
     /// a lock pinning set.zip, cached and unpacked to a.txt and b.txt, and the three as stored.
@@ -2117,6 +2197,44 @@ mod tests {
         let needed = needed_by_all(&cache, None, &Stop::default()).unwrap();
 
         assert!(needed.objects.contains(&stored["clean"].digest));
+    }
+
+    /// a registered project gone from its folder whose disk the folder above it is not on, as
+    /// when the drive it was on is not connected, is out of reach, not gone: gc keeps it and every
+    /// file in the cache, where it would forget it and free what only it needed.
+    #[test]
+    fn a_project_whose_disk_is_not_there_is_out_of_reach() {
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache::open(folder.path().join("cache")).unwrap();
+        let root = folder.path().join("drive").join("project");
+        fs::create_dir_all(&root).unwrap();
+        cache.register(&root).unwrap();
+        // as a project registers from a disk with a number of its own, which the drive's
+        // folder, now empty, is not on
+        let record = fs::read_dir(cache.root().join("projects"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut written: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        written["disk"] = serde_json::json!(1);
+        crate::volume::set_read_only(&record, false).unwrap();
+        fs::write(&record, serde_json::to_vec(&written).unwrap()).unwrap();
+        fs::remove_dir_all(folder.path().join("drive")).unwrap();
+
+        let walked = needed_with(&cache, None, &Stop::default(), true, Uses::Untold);
+
+        let refused = walked.map(|found| found.stale_projects).unwrap_err();
+        assert!(
+            refused
+                .message
+                .starts_with(&format!("cannot reach {}", root.display())),
+            "{}",
+            refused.message
+        );
+        assert!(record.exists(), "its record stays");
     }
 
     /// a registered project's data.toml that a clone or someone sharing the cache made a fifo, a

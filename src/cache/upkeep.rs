@@ -53,6 +53,9 @@ impl Object {
 pub(crate) struct Scan {
     pub(crate) objects: Vec<Object>,
     pub(crate) unreadable: Vec<Failure>,
+    /// the objects every user of this machine may write, though fetchloom keeps each read-only,
+    /// so others can change the files projects placed from them.
+    pub(crate) exposed: Vec<PathBuf>,
 }
 
 /// what the projects using a cache need from it.
@@ -130,6 +133,9 @@ pub(crate) struct Unfinished {
     pub(crate) downloads: u64,
     /// what their files take on the disk.
     pub(crate) bytes: u64,
+    /// of them, those with the record of their bytes beside them, which a run may continue: one
+    /// stopped before its first record, or a small one, which keeps none, starts again.
+    pub(crate) recorded: u64,
 }
 
 /// what a sweep removed, or a dry run would remove, and what it kept.
@@ -166,6 +172,39 @@ pub(crate) struct Checked {
 #[derive(Serialize, Deserialize)]
 struct Registration {
     root: PathBuf,
+    /// the disk the project registered from, by the number it keeps while connected, which tells a
+    /// project on a drive not connected now from one deleted: none where the number may change
+    /// with each mount, as a network or memory disk's does, or a registration made before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disk: Option<u64>,
+}
+
+/// the number of the disk `path` is on, where it stays the disk's while it is connected: a device
+/// number of its own on unix, which a network or memory disk does not have, and the volume's serial
+/// number on windows.
+fn disk_of(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let device = fs::metadata(path).ok()?.dev();
+        // macos keeps a device number in an i32
+        #[cfg(target_os = "macos")]
+        let major = rustix::fs::major(i32::try_from(device).ok()?);
+        #[cfg(not(target_os = "macos"))]
+        let major = rustix::fs::major(device);
+        (major != 0).then_some(device)
+    }
+    #[cfg(windows)]
+    {
+        let handle = winapi_util::Handle::from_path_any(path).ok()?;
+        let information = winapi_util::file::information(&handle).ok()?;
+        Some(information.volume_serial_number())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// the most bytes a project's registration may hold: its folder's path, as json.
@@ -196,6 +235,7 @@ impl Cache {
         let path = self.registration(root);
         let text = serde_json::to_vec(&Registration {
             root: root.to_path_buf(),
+            disk: disk_of(root),
         })
         .map_err(io::Error::other)?;
         match fs::symlink_metadata(&path) {
@@ -254,6 +294,8 @@ impl Cache {
                 {
                     unfinished.downloads += 1;
                     unfinished.bytes += on_disk(&metadata);
+                    let record = fs::symlink_metadata(folder.join(format!("{key}.json")));
+                    unfinished.recorded += u64::from(record.is_ok_and(|found| found.is_file()));
                 }
             }
         }
@@ -294,6 +336,23 @@ impl Cache {
         }
         roots.sort();
         Ok(roots)
+    }
+
+    /// whether the project registered at `root`, gone from it, is out of reach rather than
+    /// deleted: the folder nearest `root` that is there is on another disk than the one the
+    /// project registered from, or on none, as a drive not connected leaves it. false for a
+    /// project deleted from a disk that is there, and for one whose registration names no disk.
+    pub(crate) fn out_of_reach(&self, root: &Path) -> bool {
+        let Some(disk) = read_registration(&self.registration(root))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Registration>(&bytes).ok())
+            .and_then(|registered| registered.disk)
+        else {
+            return false;
+        };
+        root.ancestors()
+            .find(|folder| fs::metadata(folder).is_ok())
+            .is_none_or(|nearest| disk_of(nearest) != Some(disk))
     }
 
     /// removes `path`, refusing when a folder between it and the cache root was swapped for a
@@ -371,7 +430,7 @@ impl Cache {
         let folder = self.root.join("objects");
         // a file the system leaves behind, such as finder's .DS_Store, is no fan folder. a fan's
         // own name that is not a folder is damage, and is reported as unreadable
-        let fans: Vec<(String, PathBuf)> = scan_entries(&folder, &mut scan.unreadable, stop)?
+        let mut fans: Vec<(String, PathBuf)> = scan_entries(&folder, &mut scan.unreadable, stop)?
             .into_iter()
             .filter_map(|fan| {
                 let prefix = fan.file_name().to_string_lossy().into_owned();
@@ -379,6 +438,21 @@ impl Cache {
                     .then(|| (prefix, fan.path()))
             })
             .collect();
+        // a fan someone made a link is never listed, which would count, verify and remove the
+        // files it leads to as if they were the cache's
+        fans.retain(|(_, fan)| {
+            let real = fs::symlink_metadata(fan).and_then(|found| {
+                crate::place::found_folder(fan, &found, crate::place::FolderUse::Cache)
+            });
+            match real {
+                Ok(()) => true,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                Err(err) => {
+                    scan.unreadable.push(Failure::new(fan, &err));
+                    false
+                }
+            }
+        });
         let read = crate::place::run_coarse(&fans, threads, FANS_PER_WORKER, |(prefix, fan)| {
             scan_fan(prefix, fan, stop)
         });
@@ -399,6 +473,9 @@ impl Cache {
                     object.push(&hex[2..]);
                     object
                 };
+                if found.exposed {
+                    scan.exposed.push(path.clone());
+                }
                 scan.objects.push(Object {
                     digest: found.digest,
                     size: found.size,
@@ -630,8 +707,13 @@ impl Cache {
                 continue;
             }
             let mut kept = false;
+            // the bytes go first, and their record only with them: bytes kept without it, as
+            // windows keeps a file another program holds open, could never be continued
             for leftover in [bytes, folder.join(format!("{key}.json"))] {
                 stop.check()?;
+                if kept {
+                    break;
+                }
                 let size = fs::symlink_metadata(&leftover).map_or(0, |metadata| on_disk(&metadata));
                 let removal = self.remove_inside(&leftover);
                 kept |= removal
@@ -756,7 +838,7 @@ impl Cache {
         Ok(checked)
     }
 
-    fn registration(&self, root: &Path) -> PathBuf {
+    pub(crate) fn registration(&self, root: &Path) -> PathBuf {
         let key = digest::sha256(root.as_os_str().as_encoded_bytes()).hex();
         self.root.join("projects").join(format!("{key}.json"))
     }
@@ -808,6 +890,8 @@ struct Found {
     changed: SystemTime,
     names: Option<u64>,
     disk: Option<u64>,
+    /// whether every user may write it.
+    exposed: bool,
 }
 
 /// the objects in the fan folder `fan`, whose name is `prefix`.
@@ -834,16 +918,20 @@ fn scan_fan(prefix: &str, fan: &Path, stop: &Stop) -> Result<Fan, Error> {
             // the metadata unix gives counts names, so this takes no further call; what a windows
             // listing gives does not count them
             #[cfg(unix)]
-            let (names, disk) = {
+            let (names, disk, exposed) = {
                 use std::os::unix::fs::MetadataExt;
                 // unix counts blocks of 512 bytes, whatever the disk's own block size
-                (Some(metadata.nlink()), metadata.blocks().checked_mul(512))
+                (
+                    Some(metadata.nlink()),
+                    metadata.blocks().checked_mul(512),
+                    metadata.mode() & 0o002 != 0,
+                )
             };
             #[cfg(not(unix))]
-            let (names, disk) = (None, None);
-            Ok((metadata.len(), changed, names, disk))
+            let (names, disk, exposed) = (None, None, false);
+            Ok((metadata.len(), changed, names, disk, exposed))
         }) {
-            Ok((size, changed, names, disk)) => {
+            Ok((size, changed, names, disk, exposed)) => {
                 if !hex
                     .iter()
                     .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
@@ -856,6 +944,7 @@ fn scan_fan(prefix: &str, fan: &Path, stop: &Stop) -> Result<Fan, Error> {
                     changed,
                     names,
                     disk,
+                    exposed,
                 });
             }
             Err(err) => unreadable.push(Failure::new(&entry.path(), &err)),
@@ -1310,6 +1399,7 @@ mod tests {
         let record = |root: &Path| {
             serde_json::to_vec(&Registration {
                 root: root.to_path_buf(),
+                disk: None,
             })
             .unwrap()
         };
@@ -1553,6 +1643,8 @@ mod tests {
             lock.exists(),
             "the lock a later sweep finds the bytes by is gone"
         );
+        // bytes kept without their record could never be continued, though a report counts them
+        assert!(record.exists(), "the record of the bytes kept is gone");
         cache.volume = free;
         cache.sweep(&Needed::default(), later);
         assert_eq!(fs::read_dir(&shard).unwrap().count(), 0);

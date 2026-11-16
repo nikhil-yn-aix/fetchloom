@@ -293,6 +293,17 @@ impl Volume {
     }
 }
 
+/// whether `err`, from taking a file lock, says the disk gives none: one that cannot lock at all,
+/// as lustre mounted with noflock, or nfs whose lock manager is not running, which answers "no
+/// locks available" for every lock.
+pub(crate) fn gives_no_locks(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(rustix::io::Errno::NOLCK.raw_os_error()) {
+        return true;
+    }
+    err.kind() == io::ErrorKind::Unsupported
+}
+
 /// whether `err`, from making a reflink or a hardlink, says the volume makes no such link: FAT32
 /// and exFAT answer code 1, `ERROR_INVALID_FUNCTION` or `EPERM`, though `EPERM` may refuse one file
 /// alone under linux's `protected_hardlinks`, which only a probe of fetchloom's own tells apart.
@@ -850,7 +861,12 @@ mod tests {
         assert!(!unseal_alone(&part, 4).unwrap(), "another length");
         assert!(fs::metadata(&part).unwrap().permissions().readonly());
         let object = dir.path().join("object");
-        fs::hard_link(&part, &object).unwrap();
+        if fs::hard_link(&part, &object).is_err() {
+            // fat32 and exfat make no hardlinks, so only a part alone is left to check
+            assert!(unseal_alone(&part, 3).unwrap());
+            assert!(!fs::metadata(&part).unwrap().permissions().readonly());
+            return crate::test_skips::skip("hardlinks", "this disk makes no hardlinks");
+        }
         assert!(!unseal_alone(&part, 3).unwrap(), "a second name");
         assert!(fs::metadata(&object).unwrap().permissions().readonly());
         // windows keeps one read-only flag for every name of a file, and removes no read-only one

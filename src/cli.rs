@@ -334,7 +334,7 @@ impl RetryLines {
     /// whether a retry to `host` at `now` gets a line: the first, then one every [`RETRY_LINES`]
     /// while trouble lasts, and each of a host taking one request at a time, seconds apart.
     fn tell(&self, host: &str, now: Instant) -> bool {
-        if crate::source::most_at_once(&crate::source::paced_as(host)) == Some(1) {
+        if crate::source::access::most_at_once(&crate::source::paced_as(host)) == Some(1) {
             return true;
         }
         let mut told = self
@@ -522,8 +522,42 @@ fn open_cache() -> Result<Cache, Error> {
     })?;
     if let Some(output) = output {
         tell_exposed(output, cache.root());
+        #[cfg(unix)]
+        tell_unshared(output, cache.root());
     }
     Ok(cache)
+}
+
+/// warns once a run when the cache at `root`, which a group shares, stops being one the group may
+/// add to, as what a run with the system's usual umask makes is.
+#[cfg(unix)]
+fn tell_unshared(output: &Output, root: &std::path::Path) {
+    if let Some(unshared) = crate::cache::unshared(root, umask()) {
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        TOLD.call_once(|| {
+            output.warn_with(
+                Warning::CacheUnshared,
+                &unshared,
+                "run `umask 002` before fetchloom in every shell and job that uses the cache, as the clusters guide says; whoever owns a folder the group cannot write gives the group its write with chmod g+w",
+            );
+        });
+    }
+}
+
+/// this process's umask, which linux tells in /proc without changing it, as asking the system for
+/// it would for every thread meanwhile. none elsewhere.
+#[cfg(unix)]
+fn umask() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let line = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Umask:"))?;
+        u32::from_str_radix(line.trim(), 8).ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 /// warns once a run when the cache at `root` is another user's or others may write it.
@@ -566,6 +600,14 @@ fn hold_cache(
                 Kind::Interrupted,
                 "stopped while waiting for another fetchloom",
             );
+        }
+        // only gc needs the lock: other runs go on without one where the disk gives none
+        if crate::volume::gives_no_locks(&err) {
+            return Error::io(
+                format_args!("could not lock the cache at {}", root.display()),
+                &err,
+            )
+            .help("the disk under the cache gives no file locks, so gc cannot tell that no other run uses it: ask your admins to turn locks on there, or keep the cache on a disk that has them");
         }
         moved_by_variable(
             Error::io(
@@ -657,7 +699,7 @@ fn open_unheld() -> Result<Cache, Error> {
 fn peek_cache() -> Result<Cache, Error> {
     let root = cache_root()?;
     blocked(&root)?;
-    Cache::unopened(root.clone()).map_err(|err| {
+    let cache = Cache::unopened(root.clone()).map_err(|err| {
         moved_by_variable(
             Error::io(
                 format_args!("could not open the cache at {}", root.display()),
@@ -666,7 +708,12 @@ fn peek_cache() -> Result<Cache, Error> {
             &err,
             &root,
         )
-    })
+    })?;
+    // a command that only reads, as status, says what others may change as one that writes does
+    if let Some((output, _)) = WAITS.get() {
+        tell_exposed(output, cache.root());
+    }
+    Ok(cache)
 }
 
 /// for a command that only frees or checks a cache, as gc and verify do: the cache folder when it

@@ -33,7 +33,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
 pub(crate) use address::Allowed;
-pub(crate) use api::{Api, MOST_FILES, Response};
+pub(crate) use api::{Api, Extra, MOST_FILES, Response};
 #[cfg(test)]
 pub(crate) use azure::Given;
 #[cfg(debug_assertions)]
@@ -786,7 +786,12 @@ impl Net {
                 };
                 self.outage.answered();
                 if failure::is_transient(response.status()) {
-                    return Err(failure::refusal(url, response.status(), response.headers()));
+                    return Err(failure::refusal(
+                        url,
+                        response.status(),
+                        response.headers(),
+                        self.rules.account_at,
+                    ));
                 }
                 let too_large = || format!("{} sent more than a short answer", host(url));
                 let body = self
