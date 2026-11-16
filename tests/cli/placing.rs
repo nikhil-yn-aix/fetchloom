@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::support::{
     Part, Result, Sandbox, Server, delete, delete_folder, edit, file, json, reply, skipped, text,
-    zip_of,
+    without_copy_warning, zip_of,
 };
 
 const V1: &[u8] = b"sepal_length,species\n5.1,setosa\n";
@@ -2334,18 +2334,13 @@ fn force_replaces_a_file_where_a_dataset_folder_belongs() -> Result {
     Ok(())
 }
 
-/// a person's file `--force` moved out of the way cannot go back once a folder took its name, so
-/// the run, and each sync and status after it, say where it is until the person moves it.
+/// a project whose dataset d places a folder `data/d/sub` where a person's file stood, after a
+/// `sync --force` moved the file aside and failed once a folder took its name: the forced run's
+/// json and the hidden name, in the project, the file is kept under.
 #[cfg(unix)]
-#[test]
-fn a_file_force_could_not_put_back_is_named_until_it_is_moved() -> Result {
+fn kept_aside(sandbox: &Sandbox) -> Result<(serde_json::Value, String)> {
     use std::os::unix::fs::PermissionsExt;
 
-    use crate::support::warning;
-    if rustix::process::geteuid().is_root() {
-        return skipped("unprivileged", "root ignores file permissions");
-    }
-    let sandbox = Sandbox::new()?;
     let bytes = zip_of(&[
         ("top.csv", b"top\n"),
         ("sub/a.csv", b"first\n"),
@@ -2382,10 +2377,23 @@ fn a_file_force_could_not_put_back_is_named_until_it_is_moved() -> Result {
         })
         .collect();
     let [hidden] = hidden.as_slice() else {
-        panic!("one file moved aside: {hidden:?}");
+        return Err(format!("not one file moved aside: {hidden:?}").into());
     };
     assert_eq!(fs::read(folder.join(hidden))?, b"my notes\n");
-    let hidden = format!("data/d/{hidden}");
+    Ok((document, format!("data/d/{hidden}")))
+}
+
+/// a person's file `--force` moved out of the way cannot go back once a folder took its name, so
+/// the run, and each sync and status after it, say where it is until the person moves it.
+#[cfg(unix)]
+#[test]
+fn a_file_force_could_not_put_back_is_named_until_it_is_moved() -> Result {
+    use crate::support::warning;
+    if rustix::process::geteuid().is_root() {
+        return skipped("unprivileged", "root ignores file permissions");
+    }
+    let sandbox = Sandbox::new()?;
+    let (document, hidden) = kept_aside(&sandbox)?;
     let told = |document: &serde_json::Value| {
         let found = warning(document, "place.set_aside");
         assert_eq!(found["details"], serde_json::json!([hidden]), "{document}");
@@ -2422,6 +2430,33 @@ fn a_file_force_could_not_put_back_is_named_until_it_is_moved() -> Result {
     assert_eq!(
         warning(&document, "place.set_aside"),
         &serde_json::Value::Null,
+        "{document}"
+    );
+    Ok(())
+}
+
+/// `remove` of the dataset a person's file was kept aside in says where the file is, as each sync
+/// and status do, rather than only naming the hidden name in a folder that stays.
+#[cfg(unix)]
+#[test]
+fn remove_names_a_file_force_kept_aside() -> Result {
+    use crate::support::warning;
+    if rustix::process::geteuid().is_root() {
+        return skipped("unprivileged", "root ignores file permissions");
+    }
+    let sandbox = Sandbox::new()?;
+    let (_, hidden) = kept_aside(&sandbox)?;
+
+    let removed = sandbox.run(&["--json", "remove", "d"])?;
+
+    let document = json(&removed)?;
+    assert_eq!(removed.status.code(), Some(0), "{document}");
+    let found = warning(&document, "place.set_aside");
+    assert_eq!(found["details"], serde_json::json!([hidden]), "{document}");
+    assert!(
+        found["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("data/d/sub")),
         "{document}"
     );
     Ok(())
@@ -2497,6 +2532,83 @@ fn a_file_force_kept_aside_stays_named_when_the_last_state_write_fails() -> Resu
             .as_str()
             .is_some_and(|message| message.contains("data/d/sub")),
         "{document}"
+    );
+    Ok(())
+}
+
+/// a read-only file of a person's own that `sync --force` replaces goes once the pinned file is
+/// in place, though windows refuses to remove a read-only file, rather than staying hidden.
+#[cfg(windows)]
+#[test]
+fn force_discards_a_read_only_file_it_replaced() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    copy_iris(&sandbox, &server)?;
+    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
+    edit(&placed, b"my own notes\n")?;
+    let mut sealed = fs::metadata(&placed)?.permissions();
+    sealed.set_readonly(true);
+    fs::set_permissions(&placed, sealed)?;
+
+    let forced = sandbox.run(&["sync", "--force", "--offline"])?;
+
+    let stderr = text(&forced.stderr)?;
+    assert_eq!(forced.status.code(), Some(0), "{stderr}");
+    assert_eq!(fs::read(&placed)?, V1, "{stderr}");
+    let folder = placed.parent().ok_or("a file has a folder")?;
+    let hidden: Vec<String> = fs::read_dir(folder)?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|name| name.starts_with(".fetchloom-"))
+        .collect();
+    assert!(hidden.is_empty(), "{hidden:?} {stderr}");
+    assert!(
+        !stderr.contains("place.set_aside") && !stderr.contains("kept as"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// windows gives each copied file a short 8.3 name, which can be the very name of another file of
+/// the dataset, as `abcdefghij.csv` gets `abcdef~1.csv`: both are placed, the short-named first.
+#[cfg(windows)]
+#[test]
+fn a_name_another_files_short_name_would_take_is_placed() -> Result {
+    let sandbox = Sandbox::new()?;
+    let probe = sandbox.folder(".short")?;
+    fs::write(probe.join("abcdefghij.csv"), b"probe")?;
+    let shortens = probe.join("abcdef~1.csv").exists();
+    fs::remove_file(probe.join("abcdefghij.csv"))?;
+    fs::remove_dir(&probe)?;
+    if !shortens {
+        return skipped("short-names", "this disk makes no short 8.3 names");
+    }
+    let bytes = zip_of(&[
+        ("top/abcdefghij.csv", b"long\n"),
+        ("top/abcdef~1.csv", b"short\n"),
+    ])?;
+    let server = Server::start("/short.zip", vec![file(&bytes, "\"s\"")])?;
+    sandbox.allow(&server.url);
+    fs::write(
+        sandbox.work().join("data.toml"),
+        format!("[datasets.short]\nref = \"{}\"\ncopy = true\n", server.url),
+    )?;
+
+    let synced = sandbox.run(&["sync"])?;
+
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    let folder = sandbox.work().join("data").join("short");
+    assert_eq!(
+        fs::read(folder.join("abcdefghij.csv"))?,
+        b"long\n",
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read(folder.join("abcdef~1.csv"))?,
+        b"short\n",
+        "{stderr}"
     );
     Ok(())
 }
@@ -2624,6 +2736,51 @@ fn a_force_cut_off_at_once_keeps_an_edit_that_kept_its_look() -> Result {
     Ok(())
 }
 
+/// on a disk that ignores case, a person's file named as a folder data.lock places in another case
+/// is in that folder's way: sync keeps it and names it, and `--force` clears it, as for any file
+/// where a folder belongs. a disk that keeps the names apart has room for both.
+#[test]
+fn a_file_named_as_a_needed_folder_in_another_case_is_in_its_way() -> Result {
+    let sandbox = Sandbox::new()?;
+    let aliases = names_alias(&sandbox, "iris.csv", "Iris.csv")?;
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    sandbox.allow(&server.url);
+    fs::write(
+        sandbox.work().join("data.toml"),
+        format!("[datasets.iris]\nref = \"{}\"\n", server.url),
+    )?;
+    let data = sandbox.work().join("data");
+    fs::create_dir_all(&data)?;
+    fs::write(data.join("Iris"), b"my notes\n")?;
+
+    let kept = sandbox.run(&["sync"])?;
+    let stderr = text(&kept.stderr)?;
+    assert_eq!(kept.status.code(), Some(0), "{stderr}");
+    if !aliases {
+        assert_eq!(
+            fs::read(data.join("iris").join("iris.csv"))?,
+            V1,
+            "{stderr}"
+        );
+        assert_eq!(fs::read(data.join("Iris"))?, b"my notes\n", "{stderr}");
+        return Ok(());
+    }
+    assert!(
+        stderr.contains("data/Iris is a file where data.lock needs a folder"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(data.join("Iris"))?, b"my notes\n", "{stderr}");
+    let forced = sandbox.run(&["sync", "--force", "--offline"])?;
+    let stderr = text(&forced.stderr)?;
+    assert_eq!(forced.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        fs::read(data.join("iris").join("iris.csv"))?,
+        V1,
+        "{stderr}"
+    );
+    Ok(())
+}
+
 /// a folder whose path data.lock now gives a file goes with its files, though finder left a
 /// `.DS_Store` in it, which goes with it, so the file takes its place in the same run.
 #[test]
@@ -2655,7 +2812,10 @@ fn a_folder_holding_only_system_files_frees_the_path_it_held() -> Result {
     let output = sandbox.run(&["sync", "--offline"])?;
     let stderr = text(&output.stderr)?;
     assert_eq!(output.status.code(), Some(0), "{stderr}");
-    assert!(!stderr.contains("warning"), "{stderr}");
+    assert!(
+        !without_copy_warning(&stderr).contains("warning"),
+        "{stderr}"
+    );
     assert_eq!(fs::read(&x)?, b"a file now\n", "{stderr}");
     Ok(())
 }
