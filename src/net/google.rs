@@ -446,6 +446,11 @@ impl Tokened<'_> {
         }
         headers
     }
+
+    /// whether a google token goes with the hop.
+    pub(super) fn has_credential(&self) -> bool {
+        self.bearer.is_some()
+    }
 }
 
 impl Authorized {
@@ -731,9 +736,12 @@ impl Net {
                 "the answer",
                 LARGEST_ANSWER,
                 || {
-                    format!(
-                        "{} sent more than 64 KiB where a token was expected",
-                        host(url)
+                    Error::new(
+                        Kind::SourceInvalid,
+                        format!(
+                            "{} sent more than 64 KiB where a token was expected",
+                            host(url)
+                        ),
                     )
                 },
                 |bytes| async move {

@@ -661,15 +661,7 @@ fn subjects() -> Vec<Subject> {
 /// findings in sources other builders are changing, handed to them: the property, the row, a
 /// part of the change and the start of the problem. a fix deletes its line, which the property
 /// then holds; a line no finding matches fails, so it cannot outlive its fix.
-const HANDED_OFF: [(&str, &str, &str, &str); 1] = [
-    // geo reads an index's links without its html entities, so `a&amp;b` names another file
-    (
-        "hostile names",
-        "geo:GSE1000",
-        " as hostile<x>.csv in its links",
-        "listed",
-    ),
-];
+const HANDED_OFF: [(&str, &str, &str, &str); 0] = [];
 
 /// what a property found wrong, one line each, told together so one run shows them all.
 struct Found {
@@ -1200,6 +1192,12 @@ fn written_in(body: &str, name: &str, hostile: &str, in_links: bool) -> Option<S
         });
         return changed.then(|| serde_json::to_string(&document).unwrap());
     }
+    // markup writes `<`, `&` and quotes as entities; a checksum list holds a name as it is
+    let hostile = if is_markup(body) {
+        written(hostile, false)
+    } else {
+        hostile.to_owned()
+    };
     let mut out = String::with_capacity(body.len());
     let mut done = 0;
     let mut changed = false;
@@ -1209,12 +1207,19 @@ fn written_in(body: &str, name: &str, hostile: &str, in_links: bool) -> Option<S
         }
         let at = token.as_ptr() as usize - body.as_ptr() as usize;
         out.push_str(&body[done..at]);
-        out.push_str(&token.replace(name, &written(hostile, false)));
+        out.push_str(&token.replace(name, &hostile));
         done = at + token.len();
         changed = true;
     }
     out.push_str(&body[done..]);
     changed.then_some(out)
+}
+
+/// whether `body` is html or xml rather than plain text.
+fn is_markup(body: &str) -> bool {
+    body.trim_start_matches('\u{feff}')
+        .trim_start()
+        .starts_with('<')
 }
 
 /// calls `each` with every string in a json document, to change it.
@@ -1231,14 +1236,7 @@ fn rewrite(value: &mut Value, each: &mut dyn FnMut(&mut String)) {
 
 /// the error the network gives for an answer longer than it reads whole.
 fn too_large(url: &str) -> Error {
-    let url = Url::parse(url).unwrap();
-    Error::new(
-        Kind::SourceInvalid,
-        format!(
-            "{} sent more than 64 MiB where a short answer was expected",
-            crate::net::host(&url)
-        ),
-    )
+    crate::net::too_large_answer(&Url::parse(url).unwrap())
 }
 
 /// the error the network gives for a request redirected more times than it follows.
