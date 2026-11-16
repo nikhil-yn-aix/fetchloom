@@ -181,9 +181,29 @@ impl Record {
         self.listing(super::json(self, &response)?)
     }
 
+    /// the newest version of the record, as its install's `versions/latest` answer names it:
+    /// zenodo's id is a number, another install's an id it makes.
+    pub(super) async fn latest(&self, api: &impl Api) -> Result<Record, Error> {
+        let response = api.get(&self.url(&["versions", "latest"])?).await?;
+        let answer: Newest = super::json(self, &response)?;
+        let id = match (&self.host, answer.id) {
+            (None, serde_json::Value::Number(id)) => {
+                id.as_u64().filter(|id| *id > 0).map(|id| id.to_string())
+            }
+            (Some(_), serde_json::Value::String(id)) => Some(id).filter(|id| is_id(id)),
+            _ => None,
+        }
+        .ok_or_else(|| invalid(self, "its newest version has no id"))?;
+        Ok(Record {
+            host: self.host.clone(),
+            id,
+        })
+    }
+
     /// the listing of the record this candidate names when its install's answer, to one request
-    /// for the record at its origin, is an invenioRDM record of that id and of `doi`, where a
-    /// DOI's page named it; none for another answer. a refusal names the key that may lift it.
+    /// for the record at its origin, is an invenioRDM record of that id, or the newest version an
+    /// id of every version redirects to, and of `doi`, where a DOI's page named it; none for
+    /// another answer. a refusal names the key that may lift it.
     pub(super) async fn recognized(
         &self,
         api: &impl Api,
@@ -206,7 +226,7 @@ impl Record {
                 .as_ref()
                 .is_some_and(|stated| stated.identifier.eq_ignore_ascii_case(doi))
         });
-        if answer.id != self.id || !named {
+        if !answer.is_of(&self.id) || !named {
             return Ok(None);
         }
         self.listing(answer).map(Some)
@@ -214,8 +234,7 @@ impl Record {
 
     /// the listing of another install's answer in invenioRDM's form.
     fn listing(&self, answer: Answer) -> Result<Listing, Error> {
-        let parent = answer.parent.as_ref().map(|parent| parent.id.as_str());
-        if answer.id != self.id && parent != Some(self.id.as_str()) {
+        if !answer.is_of(&self.id) {
             return Err(invalid(self, "the record or its parent id does not match"));
         }
         if !is_id(&answer.id) {
@@ -380,7 +399,7 @@ impl Record {
     }
 
     /// the record's page on its install.
-    fn page(&self) -> String {
+    pub(super) fn page(&self) -> String {
         let host = self.host.as_deref().unwrap_or(ZENODO);
         format!("https://{host}/records/{}", self.id)
     }
@@ -416,6 +435,14 @@ struct Answer {
 #[derive(Deserialize)]
 struct Parent {
     id: String,
+}
+
+impl Answer {
+    /// whether the answer is the record `id` names: that record, or a version of the record of
+    /// every version `id` names.
+    fn is_of(&self, id: &str) -> bool {
+        self.id == id || self.parent.as_ref().is_some_and(|parent| parent.id == id)
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -496,6 +523,12 @@ impl File {
             etag: None,
         })
     }
+}
+
+/// the id of the newest version, in either form of the answer.
+#[derive(Deserialize)]
+struct Newest {
+    id: serde_json::Value,
 }
 
 /// zenodo's record, in zenodo's own form.

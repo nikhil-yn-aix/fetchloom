@@ -16,6 +16,7 @@ mod dryad;
 mod ena;
 mod figshare;
 mod geo;
+mod git;
 mod github;
 mod gitlab;
 mod hf;
@@ -155,6 +156,8 @@ pub(crate) enum Reference {
     Mendeley(mendeley::Dataset),
     GitHub(github::Release),
     GitLab(gitlab::Release),
+    /// a folder of a github or gitlab repository, at a branch, a tag or a commit.
+    GitFolder(git::Folder),
     Ena(ena::Accession),
     Geo(geo::Accession),
     Dandi(dandi::Dandiset),
@@ -276,7 +279,8 @@ impl Listing {
             | Reference::ArxivMonth(_)
             | Reference::S2Dataset(_)
             | Reference::GitHub(_)
-            | Reference::GitLab(_) => None,
+            | Reference::GitLab(_)
+            | Reference::GitFolder(_) => None,
             _ => self.title.as_deref(),
         }
     }
@@ -284,8 +288,9 @@ impl Listing {
     /// whether a generated name may come from the one file the listing holds. a paper is known by
     /// its title, and its file only by an id, as `1706.03762v7.pdf`; an arXiv month and a
     /// semantic scholar dataset by their reference, and their files by ids and times; a dandiset
-    /// by its title, its files by subject, as `sub-RAT123.nwb`; a bucket's folder by its path,
-    /// since folders often hold objects of one name, as `part_0000.gz`.
+    /// by its title, its files by subject, as `sub-RAT123.nwb`; a bucket's folder and a
+    /// repository's by their path, since folders often hold objects of one name, as
+    /// `part_0000.gz`.
     pub(crate) fn names_its_file(&self) -> bool {
         match &self.resolved {
             Reference::Arxiv(_)
@@ -293,19 +298,20 @@ impl Listing {
             | Reference::S2Paper(_)
             | Reference::S2Dataset(_)
             | Reference::Dandi(_)
-            | Reference::List(_) => false,
+            | Reference::List(_)
+            | Reference::GitFolder(_) => false,
             Reference::Bucket(prefix) => !prefix.names_a_folder(),
             _ => true,
         }
     }
 
     /// whether the file at `path` stays out of a dataset unless a select pattern keeps it: the
-    /// `.gitattributes` of a hugging face or openneuro repository, which tells git, or git-annex,
-    /// how to store the files and holds no data.
+    /// `.gitattributes` of a hugging face, openneuro, github or gitlab repository, which tells
+    /// git, or git-annex, how to store the files and holds no data.
     pub(crate) fn kept_only_if_selected(&self, path: &str) -> bool {
         matches!(
             self.resolved,
-            Reference::HuggingFace(_) | Reference::OpenNeuro(_)
+            Reference::HuggingFace(_) | Reference::OpenNeuro(_) | Reference::GitFolder(_)
         ) && path.rsplit('/').next() == Some(".gitattributes")
     }
 
@@ -408,7 +414,7 @@ impl Reference {
         // a link parser drops tabs and line breaks, so what is written and what is fetched could
         // differ, and data.lock's record of the entry could match another one
         if text.contains(char::is_control) {
-            let text = crate::shown::mask_query(text);
+            let text = crate::shown::mask_reference(text);
             return Err(Error::new(
                 Kind::ReferenceInvalid,
                 format!(
@@ -484,8 +490,8 @@ impl Reference {
             "sftp" => Err(sftp(text)),
             other => Err(match site_named(other) {
                 Some(prefix) => unknown(text).help(format!(
-                    "did you mean {}?",
-                    crate::shown::mask_query(&format!("{prefix}:{rest}"))
+                    "did you mean {prefix}:{}?",
+                    crate::shown::mask_reference(rest)
                 )),
                 None => unknown(text),
             }),
@@ -500,6 +506,7 @@ impl Reference {
             Reference::Dataverse(dataset) => dataset.origin(),
             Reference::Invenio(record) => record.origin(),
             Reference::GitLab(release) => release.origin(),
+            Reference::GitFolder(folder) => folder.origin(),
             Reference::Bucket(prefix) => prefix.written_origin(),
             Reference::List(list) => list.written_origin(),
             _ => None,
@@ -536,6 +543,7 @@ impl Reference {
             Reference::HuggingFace(repo) => repo.is_at_commit(),
             Reference::Kaggle(dataset) => dataset.is_versioned(),
             Reference::OpenNeuro(dataset) => dataset.is_snapshot(),
+            Reference::GitFolder(folder) => folder.is_at_commit(),
             _ => false,
         }
     }
@@ -580,6 +588,7 @@ impl Reference {
     pub(crate) fn naming(&self) -> String {
         match self {
             Reference::List(list) => list.naming(),
+            Reference::GitFolder(folder) => folder.naming(),
             other => other.to_string(),
         }
     }
@@ -590,6 +599,21 @@ impl Reference {
             Reference::Url(url) => crate::shown::Shown(url).to_string(),
             Reference::List(list::List::Link(url)) => format!("list:{}", crate::shown::Shown(url)),
             other => crate::shown::mask_query(&other.to_string()).into_owned(),
+        }
+    }
+
+    /// [`Reference::shown`] with a full commit cut to its first 7 digits, as git shows one; data.lock
+    /// keeps it whole.
+    pub(crate) fn shown_short(&self) -> String {
+        if let Reference::GitFolder(folder) = self {
+            return folder.shown_short();
+        }
+        let shown = self.shown();
+        match shown.rsplit_once('@') {
+            Some((head, revision)) if git::commit_id(revision).is_some() => {
+                format!("{head}@{}", &revision[..7])
+            }
+            _ => shown,
         }
     }
 
@@ -655,6 +679,41 @@ impl Reference {
         check(self, listing, api.most_files())
     }
 
+    /// the version its source names as the newest of the record this reference pins one version
+    /// of: zenodo's and other invenioRDM installs' records by their `versions/latest` answer, and
+    /// dryad, figshare and dataverse datasets by what each lists without the version. none for a
+    /// reference that pins no version of such a record.
+    pub(crate) async fn newest_version(&self, api: &impl Api) -> Option<Result<Reference, Error>> {
+        match self {
+            Reference::Invenio(record) => {
+                let api =
+                    access::Scoped::new(api, self.access(), self.written_origin(), self.shown());
+                Some(record.latest(&api).await.map(Reference::Invenio))
+            }
+            Reference::Dryad(_) | Reference::Figshare(_) | Reference::Dataverse(_) => {
+                let named = self.to_string();
+                let (base, _) = named.rsplit_once('@')?;
+                if !Reference::version_left_out(&named, base) {
+                    return None;
+                }
+                let base = Reference::parse(base).ok()?.reference;
+                Some(base.resolve(api).await.map(|listing| listing.resolved))
+            }
+            _ => None,
+        }
+    }
+
+    /// the web page where a person sees the dataset, for a source that has one per dataset.
+    pub(crate) fn page(&self) -> Option<String> {
+        match self {
+            Reference::Invenio(record) => Some(record.page()),
+            Reference::HuggingFace(repo) => Some(repo.page()),
+            Reference::Kaggle(dataset) => Some(dataset.page()),
+            Reference::InternetArchive(item) => Some(item.page()),
+            _ => None,
+        }
+    }
+
     /// asks this reference's own source, which may ask only the origins its descriptor names. a
     /// link to a record's page on an invenioRDM install is that record once one request for it
     /// there says so, and otherwise the plain link it is.
@@ -680,6 +739,7 @@ impl Reference {
             Reference::Mendeley(dataset) => dataset.resolve(api).await,
             Reference::GitHub(release) => release.resolve(api).await,
             Reference::GitLab(release) => release.resolve(api).await,
+            Reference::GitFolder(folder) => folder.resolve(api).await,
             Reference::Ena(accession) => accession.resolve(api).await,
             Reference::Geo(accession) => accession.resolve(api).await,
             Reference::Dandi(dandiset) => dandiset.resolve(api).await,
@@ -717,6 +777,7 @@ impl fmt::Display for Reference {
             Reference::Mendeley(dataset) => write!(f, "{dataset}"),
             Reference::GitHub(release) => write!(f, "{release}"),
             Reference::GitLab(release) => write!(f, "{release}"),
+            Reference::GitFolder(folder) => write!(f, "{folder}"),
             Reference::Ena(accession) => write!(f, "{accession}"),
             Reference::Geo(accession) => write!(f, "{accession}"),
             Reference::Dandi(dandiset) => write!(f, "{dandiset}"),
@@ -846,6 +907,7 @@ impl Reference {
             Reference::GitHub(_) => &access::GITHUB,
             Reference::GitLab(release) if release.is_elsewhere() => &access::GITLAB_SERVER,
             Reference::GitLab(_) => &access::GITLAB,
+            Reference::GitFolder(folder) => folder.access(),
             Reference::Ena(_) => &access::ENA,
             Reference::Geo(_) => &access::GEO,
             Reference::Dandi(_) => &access::DANDI,
@@ -906,6 +968,9 @@ fn link(text: &str) -> Result<Parsed, Error> {
     if let Some(error) = osf::stored_item(&url) {
         return Err(error);
     }
+    if let Some(bucket) = hf::bucket(&url) {
+        return bucket.map(|url| parsed(plain_link(url), None));
+    }
     let routed = doi::Doi::from_link(&url)
         .map(|doi| parsed(Reference::Doi(doi), None))
         .or_else(|| {
@@ -953,6 +1018,10 @@ fn link(text: &str) -> Result<Parsed, Error> {
         .or_else(|| {
             gitlab::Release::from_server_link(&url)
                 .map(|release| parsed(Reference::GitLab(release), None))
+        })
+        .or_else(|| {
+            git::Folder::from_server_link(&url)
+                .map(|folder| parsed(Reference::GitFolder(folder), None))
         });
     let Some(routed) = routed else {
         if let Some(source) = access::page_of(&url) {
@@ -965,12 +1034,15 @@ fn link(text: &str) -> Result<Parsed, Error> {
             )
             .help(other_page_help(source)));
         }
-        let url = raw_link(&url).unwrap_or(url);
-        // a checksum list's link names the files it lists, beside it
-        let reference = list::List::from_link(&url).map_or(Reference::Url(url), Reference::List);
-        return Ok(parsed(reference, None));
+        return Ok(parsed(plain_link(url), None));
     };
     Ok(routed)
+}
+
+/// a link no source reads: the file it names, or the files beside it a checksum list there names.
+fn plain_link(url: Url) -> Reference {
+    let url = raw_link(&url).unwrap_or(url);
+    list::List::from_link(&url).map_or(Reference::Url(url), Reference::List)
 }
 
 /// `text` read as a plain link: one with a host and no user name or password, which would end up
@@ -1017,6 +1089,7 @@ fn repository_link(url: &Url) -> Option<(Reference, Option<String>)> {
         .or_else(|| {
             gitlab::Release::from_link(url).map(|release| whole(Reference::GitLab(release)))
         })
+        .or_else(|| git::Folder::from_link(url).map(|folder| whole(Reference::GitFolder(folder))))
         .or_else(|| {
             ena::Accession::from_link(url).map(|accession| whole(Reference::Ena(accession)))
         })
@@ -1241,23 +1314,31 @@ pub(crate) fn json<T: serde::de::DeserializeOwned>(
     reference: &dyn fmt::Display,
     response: &Response,
 ) -> Result<T, Error> {
+    match response.status {
+        200..=299 => response.json(),
+        _ => Err(unsuccessful(reference, response)),
+    }
+}
+
+/// the error for an answer about `reference` that is no success, worded as [`json`] words it for
+/// every source.
+pub(crate) fn unsuccessful(reference: &dyn fmt::Display, response: &Response) -> Error {
     let reference = reference.to_string();
     let reference = crate::shown::mask_query(&reference);
     match response.status {
-        200..=299 => response.json(),
-        404 | 410 => Err(Error::new(
+        404 | 410 => Error::new(
             Kind::ReferenceUnresolved,
             format!("{reference} does not exist, or is not public"),
         )
-        .help(UNKNOWN_HELP)),
-        401 | 403 => Err(refused(net::host(&response.url), &reference)),
-        status => Err(Error::new(
+        .help(UNKNOWN_HELP),
+        401 | 403 => refused(net::host(&response.url), &reference),
+        status => Error::new(
             Kind::NetworkStatus,
             format!(
                 "{} answered {status} for {reference}",
                 net::host(&response.url)
             ),
-        )),
+        ),
     }
 }
 
@@ -1267,7 +1348,7 @@ pub(crate) fn refused(host: &str, reference: &str) -> Error {
         Kind::AuthRequired,
         format!("{host} refused access to {reference}"),
     );
-    match access::account_at(host) {
+    match access::account_at(host).or_else(|| crate::account::Account::named_login(host)) {
         Some(account) => error
             .help(format!(
                 "if the dataset is private or restricted, sign in with `{}`, then run the same command again",
@@ -1304,7 +1385,7 @@ fn site_named(scheme: &str) -> Option<&'static str> {
 }
 
 fn unknown(text: &str) -> Error {
-    let text = crate::shown::mask_query(text);
+    let text = crate::shown::mask_reference(text);
     Error::new(Kind::ReferenceInvalid, format!("fetchloom cannot read \"{text}\" as a dataset"))
         .help("use a name to search for, the link of the dataset's page, such as https://huggingface.co/datasets/scikit-learn/iris, a DOI, or an id such as kaggle:uciml/iris")
 }
@@ -1317,15 +1398,40 @@ fn sftp(text: &str) -> Error {
         Kind::ReferenceInvalid,
         format!("fetchloom does not speak sftp, so it cannot fetch {text}"),
     )
-    .help(format!(
-        "copy the file or folder with sftp or rclone, then add the copy with `{}`",
-        crate::suggested::command("add <path>")
-    ))
+    .help(sftp_help(None))
+}
+
+/// whether `text` is an sftp link, which [`Reference::parse`] refuses.
+pub(crate) fn is_sftp(text: &str) -> bool {
+    text.trim()
+        .split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("sftp"))
+}
+
+/// how to get what an sftp link names: a copy made with a tool that speaks sftp, added by its
+/// path, in place of `entry`, the dataset whose data.toml entry holds the link, if one does.
+pub(crate) fn sftp_help(entry: Option<&str>) -> String {
+    let copy = "copy the file or folder with sftp or rclone";
+    match entry {
+        None => format!(
+            "{copy}, then add the copy with `{}`",
+            crate::suggested::command("add <path>")
+        ),
+        Some(name) => format!(
+            "{copy}, then put the copy in place of this entry: `{}`, then `{}`",
+            crate::suggested::command(&format!("remove {name}")),
+            crate::suggested::command(&format!("add <path> --as {name}"))
+        ),
+    }
 }
 
 /// the error for a malformed id after a known prefix, such as `zenodo:abc`.
 fn malformed(text: &str, expected: &str) -> Error {
-    let text = crate::shown::mask_query(text);
+    // the prefix is one fetchloom reads and holds no login, so it shows as typed
+    let text = match text.split_once(':') {
+        Some((prefix, rest)) => format!("{prefix}:{}", crate::shown::mask_reference(rest)),
+        None => crate::shown::mask_reference(text).into_owned(),
+    };
     Error::new(
         Kind::ReferenceInvalid,
         format!("\"{text}\" is not a valid reference"),
@@ -1440,10 +1546,24 @@ mod tests {
                 Account::Kaggle,
                 "fetchloom auth login kaggle",
             ),
+            (
+                "physionet.org",
+                Account::Login("physionet.org".to_owned()),
+                "fetchloom auth login physionet",
+            ),
+            (
+                "urs.earthdata.nasa.gov",
+                Account::Login("urs.earthdata.nasa.gov".to_owned()),
+                "fetchloom auth login earthdata",
+            ),
         ] {
             let error = refused(host, "x");
+            assert_eq!(
+                error.help.as_deref(),
+                Some(format!("if the dataset is private or restricted, sign in with `{command}`, then run the same command again").as_str()),
+                "{host}"
+            );
             assert_eq!(error.need.map(|need| need.account), Some(account), "{host}");
-            assert!(error.help.unwrap_or_default().contains(command), "{host}");
         }
         let unknown = refused("example.org", "x");
         assert!(unknown.need.is_none());
@@ -1597,6 +1717,36 @@ mod tests {
     }
 
     #[test]
+    fn a_full_commit_is_shown_short_and_anything_else_as_it_is() {
+        let full = "0bda0ce801be0fa2f464ff845a9d5ceae99aad7d";
+        for (text, shown) in [
+            (
+                format!("hf:datasets/scikit-learn/iris@{full}"),
+                "hf:datasets/scikit-learn/iris@0bda0ce",
+            ),
+            (
+                format!("https://github.com/lab/survey/tree/{full}/data"),
+                "https://github.com/lab/survey/tree/0bda0ce/data",
+            ),
+            (
+                format!("https://gitlab.com/lab/tools/-/tree/{full}"),
+                "https://gitlab.com/lab/tools/-/tree/0bda0ce",
+            ),
+        ] {
+            assert_eq!(parse(&text).reference.shown_short(), shown);
+        }
+        for kept in [
+            "zenodo:3608990",
+            "figshare:34744689@1",
+            "hf:datasets/a/b@main",
+            "kaggle:uciml/iris@2",
+            "https://github.com/lab/survey/tree/main/0bda0ce801be0fa2f464ff845a9d5ceae99aad7d",
+        ] {
+            assert_eq!(parse(kept).reference.shown_short(), kept);
+        }
+    }
+
+    #[test]
     fn local_never_resolves() {
         let parsed = parse("local");
         assert_eq!(parsed.reference, Reference::Local);
@@ -1645,8 +1795,14 @@ mod tests {
             assert_eq!(listing.resolved.to_string(), raw);
             assert_eq!(listing.files[0].url.as_str(), raw);
         }
+        assert!(
+            matches!(
+                parse("https://github.com/org/repo/tree/main").reference,
+                Reference::GitFolder(_)
+            ),
+            "a folder's page names the folder, no file"
+        );
         for unchanged in [
-            "https://github.com/org/repo/tree/main",
             "https://github.com/org/repo/blob/main",
             "https://github.com/org/repo/blob/main/",
             "https://github.com.example.org/org/repo/blob/main/data.csv",
