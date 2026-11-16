@@ -763,6 +763,60 @@ fn get_downloads_a_gitlab_release_link_at_its_path() -> Result {
     Ok(())
 }
 
+/// a release on another gitlab server, pasted as its page, is pinned from that server's api, its
+/// link named by the address it ends with, and a teammate's sync reads the lock alone.
+#[test]
+fn a_release_on_another_gitlab_server_pins_and_syncs() -> Result {
+    let sandbox = Sandbox::new()?;
+    let mut release = fixture("gitlab/dav1d-release.json")?;
+    let link = "https://downloads.videolan.org/videolan/dav1d/1.5.3/dav1d-1.5.3.sha256";
+    release["assets"]["links"][0]["url"] = link.into();
+    release["assets"]["links"][0]["direct_asset_url"] = link.into();
+    let routes = Routes::start(vec![
+        (
+            "/code.videolan.org/api/v4/projects/videolan%2Fdav1d/releases/1.5.3".to_owned(),
+            answer(&release)?,
+        ),
+        (
+            "/downloads.videolan.org/videolan/dav1d/1.5.3/dav1d-1.5.3.sha256".to_owned(),
+            file(NOTES, "\"v1\""),
+        ),
+    ])?;
+    let page = "https://code.videolan.org/videolan/dav1d/-/releases/1.5.3";
+    let output = command(&sandbox, &routes, &["add", page, "--as", "dav1d"]).output()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    let work = sandbox.work();
+    let manifest = fs::read_to_string(work.join("data.toml"))?;
+    assert!(
+        manifest.contains(
+            "[datasets.dav1d]\nref = \"gitlab://code.videolan.org/videolan/dav1d@1.5.3\"\n"
+        ),
+        "{manifest}"
+    );
+    let lock = fs::read_to_string(work.join("data.lock"))?;
+    assert!(
+        lock.contains(&format!(
+            "{{ path = \"dav1d-1.5.3.sha256\", size = {}, sha256 = \"{}\", url = \"{link}\" }}",
+            NOTES.len(),
+            sha256_hex(NOTES)
+        )),
+        "{lock}"
+    );
+    let listed = routes.targets().len();
+    let (teammate, synced) = teammate_sync(&sandbox, &routes, &["sync", "--locked"])?;
+    ok(&synced)?;
+    assert_eq!(
+        fs::read(teammate.join("data/dav1d/dav1d-1.5.3.sha256"))?,
+        NOTES
+    );
+    assert_eq!(
+        routes.targets()[listed..],
+        ["/downloads.videolan.org/videolan/dav1d/1.5.3/dav1d-1.5.3.sha256"],
+        "the lock alone says what to download"
+    );
+    Ok(())
+}
+
 const ENA_API: &str = "/www.ebi.ac.uk/ena/portal/api";
 
 /// a file a stand-in serves: its name, its bytes and the hash its source states.
@@ -1090,6 +1144,194 @@ fn bytes_geo_remade_under_the_same_name_are_refused_by_the_lock() -> Result {
             .join("data/gse1000/matrix/GSE1000_series_matrix.txt.gz")
             .exists()
     );
+    Ok(())
+}
+
+/// NCBI refuses a program the listing of its folders at times while it serves their files: a
+/// series is still pinned from the names GEO gives every series and the tar its filelist names,
+/// at the size the filelist states, and the add says what such a listing leaves out rather than
+/// calling the series private.
+#[test]
+fn a_geo_series_whose_listing_ncbi_refuses_is_pinned_by_name() -> Result {
+    let sandbox = Sandbox::new()?;
+    let filelist = format!(
+        "#Archive/File\tName\tTime\tSize\tType\nArchive\tGSE1000_RAW.tar\t01/17/2013 13:28:57\t{}\tTAR\nFile\tGSM15785.cel.gz\t01/28/2004 08:49:28\t3460434\tCEL\n",
+        NOTES.len()
+    );
+    let routes = Routes::start(vec![
+        (
+            format!("{GEO_SERIES}/"),
+            reply(
+                "403 Forbidden",
+                &[("Content-Type", "text/html")],
+                b"<h1>Access forbidden</h1>",
+            ),
+        ),
+        (
+            format!("{GEO_SERIES}/matrix/GSE1000_series_matrix.txt.gz"),
+            file(ROWS, "\"m1\""),
+        ),
+        (
+            format!("{GEO_SERIES}/suppl/filelist.txt"),
+            file(filelist.as_bytes(), "\"f1\""),
+        ),
+        (
+            format!("{GEO_SERIES}/suppl/GSE1000_RAW.tar"),
+            file(NOTES, "\"t1\""),
+        ),
+    ])?;
+    let output = command(
+        &sandbox,
+        &routes,
+        &["--json", "add", "geo:GSE1000", "--as", "gse1000"],
+    )
+    .output()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    let warnings = crate::support::warned(&json(&output)?);
+    assert!(
+        warnings.iter().any(|warning| warning.starts_with(
+            "NCBI refused to list the folders of geo:GSE1000 for now, so it holds the files GEO names alike for every series"
+        )),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().all(|warning| !warning.contains("owner")),
+        "{warnings:?}"
+    );
+    let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
+    assert!(
+        lock.contains(&format!(
+            "{{ path = \"suppl/GSE1000_RAW.tar\", size = {}, sha256 = \"{}\", url = \"https://ftp.ncbi.nlm.nih.gov/geo/series/GSE1nnn/GSE1000/suppl/GSE1000_RAW.tar\" }}",
+            NOTES.len(),
+            sha256_hex(NOTES)
+        )),
+        "{lock}"
+    );
+    assert!(lock.contains("path = \"suppl/filelist.txt\""), "{lock}");
+    assert!(
+        !lock.contains("soft/") && !lock.contains("miniml/"),
+        "names the file server does not serve are left out: {lock}"
+    );
+    assert_eq!(
+        fs::read(
+            sandbox
+                .work()
+                .join("data/gse1000/matrix/GSE1000_series_matrix.txt.gz")
+        )?,
+        ROWS
+    );
+    Ok(())
+}
+
+const IA_ITEM: &str = "/archive.org/metadata/iris_20240626";
+
+/// archive.org's answer about `iris_20240626` listing `(name, bytes, md5, private)` files beside its
+/// own list of files, and the bytes behind each public file's download link.
+fn internet_archive(files: &[(&str, &[u8], &str, bool)]) -> Result<Routes> {
+    let mut listed: Vec<serde_json::Value> = files
+        .iter()
+        .map(|(name, body, md5, private)| {
+            let mut file = serde_json::json!({
+                "name": name,
+                "source": "original",
+                "size": body.len().to_string(),
+                "md5": md5,
+                "format": "Comma-Separated Values",
+            });
+            if *private {
+                file["private"] = "true".into();
+            }
+            file
+        })
+        .collect();
+    listed.push(serde_json::json!({
+        "name": "iris_20240626_files.xml",
+        "source": "original",
+        "format": "Metadata",
+        "md5": "3b9b9a3bb15c4a09c24d8a4f1c8bad64",
+        "summation": "md5",
+    }));
+    let mut item = fixture("ia/iris.json")?;
+    item["files"] = listed.into();
+    let mut routes = vec![(IA_ITEM.to_owned(), answer(&item)?)];
+    for (name, body, _, private) in files {
+        if !private {
+            routes.push((
+                format!("/archive.org/download/iris_20240626/{name}"),
+                file(body, "\"v1\""),
+            ));
+        }
+    }
+    Routes::start(routes)
+}
+
+/// an item pins its public files by bytes their stated MD5 checked, leaves a file it keeps
+/// private out with a reason, and a teammate's sync reads the lock alone.
+#[test]
+fn an_internet_archive_item_pins_md5_checked_files_and_syncs() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = internet_archive(&[
+        ("iris.csv", ROWS, &md5_hex(ROWS), false),
+        ("notes.txt", NOTES, &md5_hex(NOTES), true),
+    ])?;
+    let page = "https://archive.org/details/iris_20240626";
+    let output = command(&sandbox, &routes, &["--json", "add", page, "--as", "iris"]).output()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    let warnings = crate::support::warned(&json(&output)?);
+    assert!(
+        warnings.contains(
+            &"archive.org keeps 1 file of ia:iris_20240626 private, so it is left out: notes.txt"
+                .to_owned()
+        ),
+        "{warnings:?}"
+    );
+    let work = sandbox.work();
+    let manifest = fs::read_to_string(work.join("data.toml"))?;
+    assert!(
+        manifest.contains("[datasets.iris]\nref = \"ia:iris_20240626\"\n"),
+        "{manifest}"
+    );
+    let lock = fs::read_to_string(work.join("data.lock"))?;
+    assert!(
+        lock.contains(&format!(
+            "{{ path = \"iris.csv\", size = {}, sha256 = \"{}\", md5 = \"{}\", url = \"https://archive.org/download/iris_20240626/iris.csv\" }}",
+            ROWS.len(),
+            sha256_hex(ROWS),
+            md5_hex(ROWS)
+        )),
+        "{lock}"
+    );
+    assert!(
+        !lock.contains("notes.txt") && !lock.contains("_files.xml"),
+        "{lock}"
+    );
+
+    let listed = routes.targets().len();
+    let (teammate, synced) = teammate_sync(&sandbox, &routes, &["sync", "--locked"])?;
+    ok(&synced)?;
+    assert_eq!(fs::read(teammate.join("data/iris/iris.csv"))?, ROWS);
+    assert_eq!(
+        routes.targets()[listed..],
+        ["/archive.org/download/iris_20240626/iris.csv"],
+        "the lock alone says what to download"
+    );
+    Ok(())
+}
+
+/// bytes unlike the MD5 archive.org states are refused, and never placed.
+#[test]
+fn an_internet_archive_file_unlike_its_md5_is_refused() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = internet_archive(&[("iris.csv", ROWS, &md5_hex(NOTES), false)])?;
+    let output = command(
+        &sandbox,
+        &routes,
+        &["--json", "add", "ia:iris_20240626", "--as", "iris"],
+    )
+    .output()?;
+    assert_eq!(output.status.code(), Some(30), "{}", text(&output.stderr)?);
+    assert_eq!(json(&output)?["errors"][0]["kind"], "integrity.mismatch");
+    assert!(!sandbox.work().join("data/iris/iris.csv").exists());
     Ok(())
 }
 

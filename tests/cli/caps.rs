@@ -537,8 +537,8 @@ fn bad_settings_in_the_environment_are_usage_errors() -> Result {
         (
             "FETCHLOOM_RATE",
             "fast",
-            "FETCHLOOM_RATE is \"fast\", which is not a positive byte rate",
-            "unset FETCHLOOM_RATE for no cap, or use bytes per second such as 500K or 2.5M",
+            "FETCHLOOM_RATE is \"fast\", which is not a size such as 512M or 4G",
+            "unset FETCHLOOM_RATE for no cap, or set it to bytes a second such as 500K or 2.5M",
         ),
         (
             "FETCHLOOM_THREADS",
@@ -782,7 +782,8 @@ fn a_system_without_certificates_still_downloads() -> Result {
     Ok(())
 }
 
-/// a rate cap shows in `settings`, in bytes a second for scripts and readable for a person.
+/// a rate cap shows in `settings`, in bytes a second for scripts and readable for a person. the
+/// settings file keeps one for every run, and the variable wins over it.
 #[test]
 fn settings_show_the_rate_cap() -> Result {
     let sandbox = Sandbox::new()?;
@@ -803,6 +804,16 @@ fn settings_show_the_rate_cap() -> Result {
         .find(|line| line.starts_with("rate "))
         .ok_or("no rate row")?;
     assert!(row.contains(" 2.0 MiB/s "), "{row}");
+    let path = settings_file(&sandbox)?;
+    let set = sandbox.run(&["settings", "set", "rate", "500K"])?;
+    assert_eq!(set.status.code(), Some(0), "{}", text(&set.stderr)?);
+    assert_eq!(std::fs::read_to_string(&path)?, "rate = \"500K\"\n");
+    let document = json(&sandbox.run(&["--json", "settings"])?)?;
+    assert_eq!(shown(&document, "rate")["value"], 512_000, "{document}");
+    assert_eq!(shown(&document, "rate")["origin"], "file", "{document}");
+    let document = json(&run(true)?)?;
+    assert_eq!(shown(&document, "rate")["value"], 2_097_152, "{document}");
+    assert_eq!(shown(&document, "rate")["origin"], "environment");
     Ok(())
 }
 
@@ -1001,5 +1012,35 @@ fn settings_set_says_a_variable_wins_and_refuses_no_config() -> Result {
             .output()?,
     )?;
     assert_eq!(shown(&document, "push_to")["value"], pushed, "{document}");
+    Ok(())
+}
+
+/// a yes to one question answers that question alone: a download of no stated size that a person
+/// let past `ask_above` still asks once it takes all of the `cache_budget`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_yes_to_the_size_question_does_not_answer_the_budget_one() -> Result {
+    let sandbox = Sandbox::new()?;
+    let body = vec![b'x'; 6 << 20];
+    let server = Server::start("/huge.bin", vec![reply("200 OK", &[], &body)])?;
+    let mut get = sandbox.command(&["get", &server.url, "-o", "huge.bin"]);
+    get.env("FETCHLOOM_ASK_ABOVE", "1M")
+        .env("FETCHLOOM_CACHE_BUDGET", "3M");
+    let Some((code, screen)) = crate::support::typed(
+        &sandbox.work(),
+        &get,
+        "",
+        "download huge.bin (more than 1.0 MiB)?",
+        "y\rn\r",
+    )?
+    else {
+        return Ok(());
+    };
+    assert!(
+        screen.contains("took all of the 3.0 MiB cache_budget, and its server never said its size. go on anyway?"),
+        "{screen}"
+    );
+    assert_ne!(code, Some(0), "{screen}");
+    assert!(!sandbox.work().join("huge.bin").exists(), "{screen}");
     Ok(())
 }

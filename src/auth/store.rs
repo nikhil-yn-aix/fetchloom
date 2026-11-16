@@ -3,8 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, Write as _};
-use std::path::Path;
+use std::io::{self, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use crate::machine::Var;
 
@@ -114,7 +115,7 @@ pub(crate) fn keyring_allowed(var: Var<'_>) -> bool {
 /// what was saved, and where.
 pub(crate) fn saved(var: Var<'_>) -> BTreeMap<String, Place> {
     crate::machine::settings_folder(var)
-        .and_then(|folder| fs::read_to_string(folder.join("accounts.json")).ok())
+        .and_then(|folder| read_text(&folder.join("accounts.json")).ok())
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
 }
@@ -154,23 +155,65 @@ fn kept_out_of_store() -> io::Error {
 /// the file every change to the saved keys locks, in fetchloom's settings folder.
 const LOCK: &str = "accounts.lock";
 
+/// the file a change makes to hold the keys where file locks fail, as on an nfs home without its
+/// lock manager: only one run can make it at once.
+const MADE: &str = "accounts.lock.made";
+
+/// how old a made lock file is when the run that made it counts as stopped, so a crash never
+/// keeps every later change waiting. a change holds the keys for a moment, a credential store's
+/// password prompt aside.
+const STALE: Duration = Duration::from_secs(120);
+
 /// the saved keys, and the `.netrc` fetchloom writes, held for one change until this is dropped.
 pub(crate) struct Held {
     _lock: Option<File>,
+    /// the lock file this change made, removed once it is done.
+    made: Option<PathBuf>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(path) = self.made.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// holds the saved keys and the `.netrc` for one change, waiting while another run changes them:
 /// a change reads a whole file and writes it back, so two at once would lose one of the keys.
-/// with no settings folder, or on a filesystem without locks, the change goes on unheld.
+/// where file locks fail, a lock file only one run can make holds them instead. with no settings
+/// folder, the change goes on unheld.
 pub(crate) fn hold(var: Var<'_>) -> io::Result<Held> {
     match crate::machine::settings_folder(var) {
         Some(folder) => hold_in(&folder),
-        None => Ok(Held { _lock: None }),
+        None => Ok(Held {
+            _lock: None,
+            made: None,
+        }),
     }
 }
 
 /// [`hold`], with `folder` the settings folder.
 fn hold_in(folder: &Path) -> io::Result<Held> {
+    hold_with(folder, File::lock)
+}
+
+/// [`hold_in`], locking the lock file with `locks`.
+fn hold_with(folder: &Path, locks: fn(&File) -> io::Result<()>) -> io::Result<Held> {
+    loop {
+        if let Some(held) = try_hold_with(folder, locks, SystemTime::now())? {
+            return Ok(held);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// [`hold_with`] at `now`, or none when another run holds the keys and the wait would be for it.
+fn try_hold_with(
+    folder: &Path,
+    locks: fn(&File) -> io::Result<()>,
+    now: SystemTime,
+) -> io::Result<Option<Held>> {
     let opened = fs::create_dir_all(folder)
         .and_then(|()| crate::volume::open_unfollowed(&folder.join(LOCK), true));
     let file = match opened {
@@ -183,20 +226,64 @@ fn hold_in(folder: &Path) -> io::Result<Held> {
                 io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
             ) =>
         {
-            return Ok(Held { _lock: None });
+            return Ok(Some(Held {
+                _lock: None,
+                made: None,
+            }));
         }
         Err(err) => return Err(err),
     };
     loop {
-        match file.lock() {
-            Ok(()) => return Ok(Held { _lock: Some(file) }),
+        match locks(&file) {
+            Ok(()) => {
+                return Ok(Some(Held {
+                    _lock: Some(file),
+                    made: None,
+                }));
+            }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) => {
-                tracing::debug!(%err, "this filesystem has no file locks");
-                return Ok(Held { _lock: None });
+                tracing::debug!(%err, "this filesystem has no file locks, so a made file holds the keys");
+                return made(folder, now);
             }
         }
     }
+}
+
+/// holds the keys by making [`MADE`] in `folder`, or none while another run's is there. one
+/// older than [`STALE`] at `now` was left by a run that stopped, so it is taken over.
+fn made(folder: &Path, now: SystemTime) -> io::Result<Option<Held>> {
+    let path = folder.join(MADE);
+    for _ in 0..2 {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => {
+                return Ok(Some(Held {
+                    _lock: None,
+                    made: Some(path),
+                }));
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                let age = fs::symlink_metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|made| now.duration_since(made).ok());
+                if age.is_none_or(|age| age <= STALE) {
+                    return Ok(None);
+                }
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(None)
 }
 
 /// saves `secret` for `id` in `place`, replacing what was saved for it before. the new key is
@@ -291,7 +378,7 @@ fn forget_with(keyring: &Keyring, var: Var<'_>, id: &str) -> io::Result<Option<P
 
 fn file(var: Var<'_>) -> BTreeMap<String, String> {
     crate::machine::settings_folder(var)
-        .and_then(|folder| fs::read_to_string(folder.join("credentials.json")).ok())
+        .and_then(|folder| read_text(&folder.join("credentials.json")).ok())
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
 }
@@ -320,7 +407,7 @@ pub(crate) fn unreadable(var: Var<'_>) -> Option<crate::error::Error> {
 /// why the file at `path` cannot be read as `T`, as a clause after its name: `is not valid JSON
 /// (…)` or `could not be read: …`. none when it can, or is not there.
 fn problem<T: serde::de::DeserializeOwned>(path: &Path) -> Option<String> {
-    match fs::read_to_string(path) {
+    match read_text(path) {
         Ok(text) => serde_json::from_str::<T>(&text)
             .err()
             .map(|err| format!("is not valid JSON ({})", stopped(&err))),
@@ -332,7 +419,7 @@ fn problem<T: serde::de::DeserializeOwned>(path: &Path) -> Option<String> {
 /// what `path` holds, empty when it does not exist. a file that cannot be read or is not valid
 /// JSON is an error, so writing it back never drops the keys it held.
 fn load<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
-    match fs::read_to_string(path) {
+    match read_text(path) {
         Ok(text) => serde_json::from_str(&text).map_err(|err| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -381,8 +468,49 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .tempfile_in(folder)?;
     staged.write_all(bytes)?;
     staged.as_file().sync_all()?;
-    staged.persist(path).map_err(|err| err.error)?;
-    Ok(())
+    let mut tries = 0;
+    loop {
+        match staged.persist(path) {
+            Ok(_) => return Ok(()),
+            // on windows a run reading the file refuses its replacement while it holds it,
+            // which a reader does for a moment
+            Err(err)
+                if cfg!(windows)
+                    && err.error.kind() == io::ErrorKind::PermissionDenied
+                    && tries < REPLACE_TRIES =>
+            {
+                staged = err.file;
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => return Err(err.error),
+        }
+    }
+}
+
+/// how often a key file a reader holds is tried again before its replacement fails: half a
+/// second in all.
+const REPLACE_TRIES: u32 = 20;
+
+/// the text of `path`, opened so that another run may replace or remove the file meanwhile, as a
+/// sign-in does: on windows a reader that does not allow that refuses the change.
+pub(crate) fn read_text(path: &Path) -> io::Result<String> {
+    let mut text = String::new();
+    open_shared(path)?.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// `path` opened to read, sharing it with a run that replaces or removes it.
+fn open_shared(path: &Path) -> io::Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        options.share_mode(0x7);
+    }
+    options.open(path)
 }
 
 #[cfg(test)]
@@ -749,6 +877,76 @@ mod tests {
         },
         ..KEYRING
     };
+
+    /// on windows a run reading the saved keys holds the file for a moment, without the lock, as
+    /// `auth` and every request's key lookup do: a sign-in or sign-out that replaces the file
+    /// meanwhile still saves its change, rather than failing as if permission were denied.
+    #[cfg(windows)]
+    #[test]
+    fn a_key_file_a_reader_holds_is_still_replaced() {
+        let folder = tempfile::tempdir().unwrap();
+        let index = folder.path().join("accounts.json");
+        write_private(&index, b"{}").unwrap();
+        let (held, holding) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let file = open_shared(&index).unwrap();
+                held.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                drop(file);
+            });
+            holding.recv().unwrap();
+            write_private(&index, br#"{"zenodo":"file"}"#).unwrap();
+            reader.join().unwrap();
+        });
+        assert_eq!(read_text(&index).unwrap(), r#"{"zenodo":"file"}"#);
+    }
+
+    /// a disk whose file locks fail, as an nfs home without its lock manager does.
+    fn unlocked(_: &File) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(37))
+    }
+
+    /// on a disk without file locks, a change still holds the keys alone: another change waits
+    /// until it is done, so neither loses the other's key.
+    #[test]
+    fn a_disk_without_file_locks_still_holds_the_keys_for_one_change() {
+        let folder = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let first = hold_with(folder.path(), unlocked).unwrap();
+        assert!(
+            try_hold_with(folder.path(), unlocked, now)
+                .unwrap()
+                .is_none(),
+            "a second change went on while the first held the keys"
+        );
+        drop(first);
+        assert!(
+            try_hold_with(folder.path(), unlocked, now)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// a lock file a stopped run left is taken over once it is older than any change takes, and
+    /// never before.
+    #[test]
+    fn a_lock_file_a_stopped_run_left_is_taken_over_once_stale() {
+        let folder = tempfile::tempdir().unwrap();
+        let left = folder.path().join(MADE);
+        fs::write(&left, b"").unwrap();
+        let made = fs::metadata(&left).unwrap().modified().unwrap();
+        let held = |now| try_hold_with(folder.path(), unlocked, now).unwrap();
+        assert!(held(made + Duration::from_secs(5)).is_none());
+        assert!(held(made + STALE).is_none());
+        let taken = held(made + STALE + Duration::from_secs(1));
+        assert!(
+            taken.is_some(),
+            "a stopped run's lock file kept the keys held"
+        );
+        drop(taken);
+        assert!(!left.exists(), "the change removes the file it made");
+    }
 
     /// [`MEMORY`] as a store a desktop session reaches.
     const REACHED: Keyring = Keyring {

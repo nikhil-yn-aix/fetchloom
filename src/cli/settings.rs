@@ -199,7 +199,7 @@ fn usable(settings: &crate::settings::Settings, sets_it: bool) -> Result<(), Err
     } else {
         "keep a mirror in `mirrors`, as `fetchloom settings set mirrors /mnt/lab/fetchloom` saves one, or run `fetchloom settings unset mirrors_only` first"
     };
-    super::fetch::mirrors::read(&[], settings)
+    super::fetch::mirrors::read(&[], settings, None)
         .map(drop)
         .map_err(|error| error.help(help))
 }
@@ -442,7 +442,6 @@ fn rows(context: &Context) -> Vec<Shown> {
     let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
     let mut shown = Vec::new();
     let cache = super::cache_folder();
-    let build_floor = floor(settings, cache.as_deref());
     shown.push(level(settings.resources));
     shown.push(Shown {
         name: "cache",
@@ -531,36 +530,13 @@ fn rows(context: &Context) -> Vec<Shown> {
         said: push_to.map_or_else(|| "none".to_owned(), ToString::to_string),
         only_variable: false,
     });
-    shown.push(build_floor);
     shown.push(optional_size("cache_budget", settings.cache_budget));
+    shown.push(rate(settings.rate));
     shown.extend(variables(context));
     shown
 }
 
-/// `build_floor`: as set, else the larger of 1 GiB and 1% of the disk holding `cache`, sized from
-/// this machine when that disk's share is the larger.
-fn floor(settings: &crate::settings::Settings, cache: Option<&std::path::Path>) -> Shown {
-    let set = settings.build_floor;
-    let total = cache
-        .filter(|cache| cache.exists())
-        .and_then(crate::space::total);
-    let value = crate::space::floor(set.value, total);
-    let origin = match set.value {
-        Some(_) => set.origin,
-        None if value > crate::space::floor(None, None) => Origin::Machine,
-        None => Origin::Default,
-    };
-    Shown {
-        name: "build_floor",
-        value: json!(value),
-        origin: vec![origin],
-        variable: crate::settings::variable("build_floor"),
-        said: units::size(value),
-        only_variable: false,
-    }
-}
-
-/// the settings only a variable sets: threads, rate, split and accessible.
+/// the settings only a variable sets: threads, split and accessible.
 fn variables(context: &Context) -> Vec<Shown> {
     let settings = &context.settings;
     let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
@@ -583,20 +559,6 @@ fn variables(context: &Context) -> Vec<Shown> {
         }],
         variable: "FETCHLOOM_THREADS",
         said: threads.to_string(),
-        only_variable: true,
-    });
-    shown.push(Shown {
-        name: "rate",
-        value: context
-            .rate
-            .as_ref()
-            .map_or(Value::Null, |rate| json!(rate.per_second())),
-        origin: vec![from_env("FETCHLOOM_RATE")],
-        variable: "FETCHLOOM_RATE",
-        said: context.rate.as_ref().map_or_else(
-            || "no limit".to_owned(),
-            |rate| format!("{}/s", units::size(rate.per_second())),
-        ),
         only_variable: true,
     });
     let (mode, said) = match context.split {
@@ -706,6 +668,21 @@ fn optional_size(name: &'static str, set: Set<Option<u64>>) -> Shown {
         origin: vec![set.origin],
         variable: crate::settings::variable(name),
         said: set.value.map_or_else(|| "no limit".to_owned(), units::size),
+        only_variable: false,
+    }
+}
+
+/// the rate cap in bytes a second, readable as a speed.
+fn rate(set: Set<Option<u64>>) -> Shown {
+    Shown {
+        name: "rate",
+        value: set.value.map_or(Value::Null, |rate| json!(rate)),
+        origin: vec![set.origin],
+        variable: crate::settings::variable("rate"),
+        said: set.value.map_or_else(
+            || "no limit".to_owned(),
+            |rate| format!("{}/s", units::size(rate)),
+        ),
         only_variable: false,
     }
 }
@@ -902,7 +879,7 @@ mod tests {
                 origin: vec![Origin::Environment],
                 variable: "FETCHLOOM_RATE",
                 said: "1.0 KiB/s".to_owned(),
-                only_variable: true,
+                only_variable: false,
             },
         ];
         assert_eq!(

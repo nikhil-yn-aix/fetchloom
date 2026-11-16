@@ -36,41 +36,53 @@ fn file(text: &str) -> Result<File, Error> {
     })
 }
 
+/// the settings file keeps the rate cap, a variable wins over it, and a value that is no rate
+/// names the key and how to have no cap.
 #[test]
-fn the_build_floor_is_a_size_or_left_to_the_cache_disk() {
-    assert_eq!(read(&[], None).unwrap().build_floor, Set::default(None));
+fn the_rate_is_bytes_a_second_or_no_cap() {
+    assert_eq!(read(&[], None).unwrap().rate, Set::default(None));
+    let filed = Settings::read(&env(&[]), file("rate = \"500K\"\n").unwrap(), machine(None));
     assert_eq!(
-        read(&[("FETCHLOOM_BUILD_FLOOR", "20G")], None)
-            .unwrap()
-            .build_floor,
+        filed.unwrap().rate,
         Set {
-            value: Some(20 << 30),
-            origin: Origin::Environment
-        }
-    );
-    let set = Settings::read(
-        &env(&[]),
-        file("build_floor = \"500M\"\n").unwrap(),
-        machine(None),
-    )
-    .unwrap();
-    assert_eq!(
-        set.build_floor,
-        Set {
-            value: Some(500 << 20),
+            value: Some(500 << 10),
             origin: Origin::File
         }
     );
-    let error = read(&[("FETCHLOOM_BUILD_FLOOR", "lots")], None).unwrap_err();
-    assert_eq!(
-        error.message,
-        "FETCHLOOM_BUILD_FLOOR is \"lots\", which is not a size such as 512M or 4G"
+    let both = Settings::read(
+        &env(&[("FETCHLOOM_RATE", "2.5M")]),
+        file("rate = \"500K\"\n").unwrap(),
+        machine(None),
     );
+    assert_eq!(
+        both.unwrap().rate,
+        Set {
+            value: Some(2_621_440),
+            origin: Origin::Environment
+        }
+    );
+    for (text, why) in [
+        ("0", "a size is at least 1 byte"),
+        ("500", "a size needs its unit"),
+        ("fast", "which is not a size"),
+    ] {
+        let error = read(&[("FETCHLOOM_RATE", text)], None).unwrap_err();
+        assert_eq!(error.kind, Kind::Usage, "{text}");
+        assert!(
+            error.message.starts_with("FETCHLOOM_RATE is"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains(why), "{}", error.message);
+        assert_eq!(
+            error.help.as_deref(),
+            Some(
+                "unset FETCHLOOM_RATE for no cap, or set it to bytes a second such as 500K or 2.5M"
+            )
+        );
+    }
 }
 
-/// no budget unless one is set, and a size the budget cannot read says how to have none.
-/// a size reads as fetchloom prints it, in either kind of unit and any case, with a space or
-/// not, and a number needs its unit; 0 is told as too small, not as no size.
 #[test]
 fn a_size_reads_as_fetchloom_prints_it() {
     let gib = 1 << 30;
@@ -98,7 +110,6 @@ fn a_size_reads_as_fetchloom_prints_it() {
     for (variable, text) in [
         ("FETCHLOOM_ASK_ABOVE", "10.5"),
         ("FETCHLOOM_CACHE_BUDGET", "2.5"),
-        ("FETCHLOOM_BUILD_FLOOR", "1.5"),
         ("FETCHLOOM_MEMORY", "0.5"),
     ] {
         let error = read(&[(variable, text)], None).unwrap_err();
@@ -407,7 +418,7 @@ fn a_mistyped_key_is_told_the_setting_it_is_near() {
     assert_eq!(
         unknown.help.as_deref(),
         Some(
-            "the settings file takes cache, resources, jobs, host_jobs, retries, timeout, ask_above, memory, most_files, archive_files, archive_size, archive_ratio, allowed_origins, s3_buckets, gcs_buckets, azure_containers, drive_folders, mirrors, mirrors_only, push_to, build_floor, cache_budget, each a number or text"
+            "the settings file takes cache, resources, jobs, host_jobs, retries, timeout, ask_above, memory, most_files, archive_files, archive_size, archive_ratio, allowed_origins, s3_buckets, gcs_buckets, azure_containers, drive_folders, mirrors, mirrors_only, push_to, cache_budget, rate, each a number or text"
         )
     );
 }

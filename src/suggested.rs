@@ -857,9 +857,9 @@ pub(crate) mod tests {
     /// command's name alone, an example of a link, `--help`.
     #[test]
     fn helps_name_this_projects_commands_through_command() {
-        const PROJECT: [&str; 13] = [
-            "add", "remove", "exclude", "drop", "sync", "lock", "build", "status", "diff", "list",
-            "export", "push", "path",
+        const PROJECT: [&str; 12] = [
+            "add", "remove", "exclude", "drop", "sync", "lock", "status", "diff", "list", "export",
+            "push", "path",
         ];
         let elsewhere = [
             ("src/cli/add.rs", "fetchloom sync"),
@@ -877,7 +877,6 @@ pub(crate) mod tests {
                 "src/cli/fetch/mirrors.rs",
                 "fetchloom push --verify --to {}",
             ),
-            ("src/cli/project.rs", "fetchloom build"),
             ("src/cli/remove.rs", "fetchloom remove --help"),
             ("src/cli/remove.rs", "fetchloom sync"),
             ("src/cli/search.rs", "fetchloom sync --offline"),
@@ -915,9 +914,7 @@ pub(crate) mod tests {
     #[test]
     fn helps_give_git_commands_through_git() {
         let elsewhere = [
-            ("src/cli/build.rs", "git restore {}"),
             ("src/cli/diff.rs", "git commit -a"),
-            ("src/cli/project.rs", "git add -f"),
             ("src/cli/project.rs", "git commit -a"),
             ("src/cli/status.rs", "git rm"),
             ("src/project/lock/lists.rs", "git add {FOLDER}"),
@@ -957,9 +954,13 @@ pub(crate) mod tests {
 
     /// each `` `program …` `` the code below src/ writes outside comments and tests, with its
     /// file, sorted. clap's help and the usage errors, which come before `-C` moves anything, are
-    /// left out.
+    /// left out. nextest names the package's folder when it runs tests from an archive elsewhere.
     fn literal(program: &str) -> Vec<(String, String)> {
-        let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let crate_root = std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
+            || std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            std::path::PathBuf::from,
+        );
+        let crate_root = crate_root.as_path();
         let mut files = Vec::new();
         let mut folders = vec![crate_root.join("src")];
         while let Some(folder) = folders.pop() {

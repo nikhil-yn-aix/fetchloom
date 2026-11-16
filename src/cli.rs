@@ -3,7 +3,6 @@
 mod add;
 mod args;
 mod auth;
-mod build;
 mod cache;
 mod completions;
 mod diff;
@@ -11,6 +10,7 @@ mod drop;
 mod exclude;
 mod export;
 mod fetch;
+mod ftp;
 mod get;
 mod help;
 mod import;
@@ -63,6 +63,8 @@ struct Context {
     yes: bool,
     settings: Settings,
     rate: Option<Arc<net::Rate>>,
+    /// the mirror of huggingface.co `HF_ENDPOINT` names.
+    hf_endpoint: Option<net::Endpoint>,
     threads: Threads,
     /// when a large download splits across streams, which `FETCHLOOM_SPLIT` sets.
     split: net::Splitting,
@@ -77,9 +79,6 @@ struct Context {
     cautioned: Arc<std::sync::atomic::AtomicBool>,
     /// the mirrors asked for pinned files before their sources, and what they answered.
     mirrors: fetch::mirrors::Mirrored,
-    /// the project whose `fetchloom build` runs this one inside a step, from
-    /// `FETCHLOOM_BUILDING`, which may not wait for that project's lock the build holds.
-    building: Option<std::path::PathBuf>,
     /// the parts of file lists this run wrote anew into a project's data.lock.d, with the
     /// project's folder, so the run can end by naming those git does not have.
     lists: std::sync::Mutex<Vec<(std::path::PathBuf, String)>>,
@@ -115,6 +114,7 @@ impl Context {
             yes: false,
             settings: Settings::defaults(Machine::default()),
             rate: None,
+            hf_endpoint: None,
             threads: Threads::default(),
             split: net::Splitting::WhenSlow,
             work: Arc::default(),
@@ -123,7 +123,6 @@ impl Context {
             unsaved: std::sync::Mutex::default(),
             cautioned: Arc::default(),
             mirrors: fetch::mirrors::Mirrored::default(),
-            building: None,
             lists: std::sync::Mutex::default(),
             speeds: net::speeds::Speeds::default(),
             projectless: false,
@@ -138,6 +137,10 @@ impl Context {
             self.threads = self.threads.at_most(threads.value);
         }
         share(&settings);
+        self.rate = settings
+            .rate
+            .value
+            .map(|per_second| Arc::new(net::Rate::new(per_second)));
         self.hashing = crate::cache::Hashing::new(
             settings.hash_batches(),
             self.threads.limit(settings.hash_workers()),
@@ -162,7 +165,10 @@ impl Context {
             .clone();
         let output = Arc::clone(&self.output);
         let cautioned = Arc::clone(&self.cautioned);
+        // checking a key goes through `net_with`, so hugging face's token is checked with
+        // huggingface.co itself, the one host it goes to
         self.net_with(Vec::new())
+            .with_hf_endpoint(self.hf_endpoint.clone())
             .finding_credentials(move || {
                 credentials.extend(crate::auth::credentials(&crate::machine::env));
                 caution(&output, &cautioned, &credentials);
@@ -845,9 +851,6 @@ pub(crate) fn run() -> ExitCode {
     context.yes = global.yes;
     context.projectless = matches!(args.command, Some(args::Command::Get(_)));
     context.speeds = net::speeds::Speeds::at(crate::machine::state_folder(&var));
-    context.building = var("FETCHLOOM_BUILDING")
-        .filter(|value| !value.is_empty())
-        .map(std::path::PathBuf::from);
     if args.version {
         let mut text = format!("fetchloom {}", env!("CARGO_PKG_VERSION"));
         // what a bug report needs: which build, on which system
@@ -919,15 +922,23 @@ pub(crate) fn run() -> ExitCode {
         Ok(settings) => context.take_settings(settings),
         Err(error) => return finish::<()>(&context, name, Err(bypassable(error, &var)), started),
     }
-    match fetch::mirrors::read(&global.mirror, &context.settings) {
-        Ok(mirrors) => context.mirrors = fetch::mirrors::Mirrored::new(mirrors),
-        Err(error) => return finish::<()>(&context, name, Err(error), started),
-    }
-    match net::Rate::read(&var) {
-        Ok(rate) => context.rate = rate,
-        Err(error) => return finish::<()>(&context, name, Err(error), started),
+    if let Err(error) = read_mirrors(&mut context, &global.mirror, &var) {
+        return finish::<()>(&context, name, Err(error), started);
     }
     execute(context, Some(command), started)
+}
+
+/// the mirror of huggingface.co `HF_ENDPOINT` names, and the mirrors `given` and the settings
+/// name, among which mirror-only mode counts that mirror.
+fn read_mirrors(
+    context: &mut Context,
+    given: &[String],
+    var: crate::machine::Var<'_>,
+) -> Result<(), Error> {
+    context.hf_endpoint = net::Endpoint::read(var)?;
+    let mirrors = fetch::mirrors::read(given, &context.settings, context.hf_endpoint.as_ref())?;
+    context.mirrors = fetch::mirrors::Mirrored::new(mirrors);
+    Ok(())
 }
 
 fn execute(context: Context, command: Option<args::Command>, started: Instant) -> ExitCode {
@@ -1029,7 +1040,6 @@ fn spends(command: &args::Command) -> bool {
             | args::Command::Drop(_)
             | args::Command::Sync(_)
             | args::Command::Lock(_)
-            | args::Command::Build(_)
             | args::Command::Status(_)
             | args::Command::Path(_)
             | args::Command::Push(_)
@@ -1040,7 +1050,6 @@ fn spends(command: &args::Command) -> bool {
     )
 }
 
-#[expect(clippy::too_many_lines, reason = "an arm for each command")]
 fn dispatch(context: &Arc<Context>, command: args::Command, started: Instant) -> ExitCode {
     let name = Some(command.name());
     if command.locked() {
@@ -1072,10 +1081,6 @@ fn dispatch(context: &Arc<Context>, command: args::Command, started: Instant) ->
         }
         args::Command::Lock(args) => {
             let outcome = block_on(context, project::lock(context, args));
-            finish(context, name, outcome, started)
-        }
-        args::Command::Build(args) => {
-            let outcome = block_on(context, build::run(context, &args));
             finish(context, name, outcome, started)
         }
         args::Command::Status(args) => {
@@ -1118,7 +1123,7 @@ fn dispatch(context: &Arc<Context>, command: args::Command, started: Instant) ->
         args::Command::Cache(args::Cache {
             action: Some(args::CacheAction::Gc(gc)),
         }) => {
-            let outcome = cache::gc(context, gc.now, gc.inputs, gc.dry.dry_run);
+            let outcome = cache::gc(context, gc.now, gc.dry.dry_run);
             finish(context, name, outcome, started)
         }
         args::Command::Cache(args::Cache {
@@ -1374,16 +1379,9 @@ fn command_runtime(context: &Arc<Context>) -> Result<tokio::runtime::Runtime, Er
     runtime.spawn(interrupts(
         interrupted,
         move |interrupt| {
-            let heard = heard_first(&stopping.stop, &stopping.output, interrupt);
-            // ctrl-c at a terminal reaches a step's process group too, while a SIGTERM reaches
-            // fetchloom alone, and the SIGKILL a scheduler sends after it would leave the step
-            if interrupt == Interrupt::Terminate && heard == Heard::Stop {
-                crate::build::step::end_running();
-            }
+            heard_first(&stopping.stop, &stopping.output, interrupt);
         },
         move || {
-            // a step's process group ends with fetchloom, so nothing it started runs on
-            crate::build::step::end_running();
             quitting.output.quit();
             quitting.stop.quitting();
             std::process::exit(130);
@@ -1676,6 +1674,20 @@ mod tests {
             json,
             false,
         ))
+    }
+
+    /// a rate the settings give becomes the one byte budget the run's networks share.
+    #[test]
+    fn the_settings_rate_is_the_runs_cap() {
+        let mut context = quiet(false);
+        assert!(context.rate.is_none());
+        let mut settings = Settings::defaults(Machine::default());
+        settings.rate = crate::settings::Set {
+            value: Some(500 << 10),
+            origin: crate::settings::Origin::File,
+        };
+        context.take_settings(settings);
+        assert!(context.rate.is_some());
     }
 
     /// a stop asked after the command marked its work finished leaves it finished, and one asked

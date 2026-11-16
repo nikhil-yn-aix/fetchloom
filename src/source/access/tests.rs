@@ -95,6 +95,13 @@ fn every_source() -> Vec<Case> {
             )],
         ),
         case(
+            "gitlab://code.videolan.org/videolan/dav1d@1.5.3",
+            &[(
+                "https://code.videolan.org/api/v4/projects/videolan%2Fdav1d/releases/1.5.3",
+                "gitlab/dav1d-release.json",
+            )],
+        ),
+        case(
             "ena:SRR390728",
             &[
                 (
@@ -118,6 +125,7 @@ fn every_source() -> Vec<Case> {
                 (&format!("{geo}miniml/"), "geo/miniml.html"),
                 (&format!("{geo}soft/"), "geo/soft.html"),
                 (&format!("{geo}suppl/"), "geo/suppl.html"),
+                (&format!("{geo}suppl/filelist.txt"), "geo/filelist.txt"),
             ],
         ),
         case(
@@ -165,6 +173,10 @@ fn every_source() -> Vec<Case> {
                 "https://api.figshare.com/v2/articles/34744689",
                 "figshare/article.json",
             )],
+        ),
+        case(
+            "ia:iris_20240626",
+            &[("https://archive.org/metadata/iris_20240626", "ia/iris.json")],
         ),
         case(
             "dataverse:dataverse.harvard.edu/doi:10.7910/DVN/TJCLKP",

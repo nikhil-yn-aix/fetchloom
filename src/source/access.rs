@@ -189,6 +189,19 @@ pub(crate) static GITLAB: Access = Access {
     pace: &[],
 };
 
+/// a gitlab server other than gitlab.com, at the origin its reference names. its key is the one
+/// `auth login <host>` saves for that host alone, which goes with every request to it.
+pub(crate) static GITLAB_SERVER: Access = Access {
+    name: "gitlab",
+    api: Origins::Written,
+    // a release links its files on any host
+    files: Origins::Public,
+    key: None,
+    sites: &[],
+    pages: no_page,
+    pace: &[],
+};
+
 pub(crate) static ENA: Access = Access {
     name: "ena",
     api: Origins::Fixed(&["https://www.ebi.ac.uk"]),
@@ -330,6 +343,19 @@ pub(crate) static DROPBOX: Access = Access {
     pace: &[],
 };
 
+pub(crate) static INTERNET_ARCHIVE: Access = Access {
+    name: "internet archive",
+    api: Origins::Fixed(&["https://archive.org"]),
+    // archive.org sends each download on to a server that holds the item
+    files: Origins::Fixed(&["https://archive.org"]),
+    key: None,
+    sites: &[],
+    pages: |url| {
+        on(url, &["archive.org", "www.archive.org"]) && url.path().starts_with("/details/")
+    },
+    pace: &[],
+};
+
 /// S3, google cloud storage and azure: a bucket's host varies with its store, region and the
 /// endpoint a person names, and its keys go only to the buckets the settings list.
 pub(crate) static BUCKET: Access = Access {
@@ -408,7 +434,7 @@ pub(crate) static LOCAL: Access = Access {
 };
 
 /// every source, in the order a link's page is matched to one.
-static ALL: [&Access; 22] = [
+static ALL: [&Access; 24] = [
     &ZENODO,
     &DRYAD,
     &MENDELEY,
@@ -419,6 +445,7 @@ static ALL: [&Access; 22] = [
     &FIGSHARE,
     &OSF,
     &HUGGING_FACE,
+    &INTERNET_ARCHIVE,
     &KAGGLE,
     &DRIVE,
     &DROPBOX,
@@ -427,6 +454,7 @@ static ALL: [&Access; 22] = [
     &S2,
     &GITHUB,
     &GITLAB,
+    &GITLAB_SERVER,
     &DATAVERSE,
     &BUCKET,
     &LINK,
@@ -452,8 +480,14 @@ pub(crate) fn of_account(account: &Account) -> Option<&'static Access> {
         Account::GitHub => &GITHUB,
         Account::GitLab => &GITLAB,
         Account::S2 => &S2,
-        Account::Dataverse(_) | Account::Login(_) => return None,
+        Account::Login(_) => return None,
     })
+}
+
+/// the descriptor of the source whose key `key` is.
+pub(crate) fn of_key(key: &KeyShape) -> Option<&'static Access> {
+    ALL.into_iter()
+        .find(|access| access.key.is_some_and(|own| std::ptr::eq(own, key)))
 }
 
 /// the account whose source answered from `host`, for a refusal that names no account.

@@ -37,25 +37,21 @@ unit tests sit beside their module, in `tests.rs`, `*_tests.rs` or another file 
 | `src/cli/drop.rs` | `drop`: a pinned dataset's bytes freed on this machine once a mirror or source has each of its files, its unchanged files out of the data folder and its cache files nothing else needs out of the cache, marked dropped in the state; what a sync of every dataset leaves out, and what a sync naming one brings back | `run` | `Report`, `unfound`, `free`, `placed_by`, `brought_back`, `kept_here` |
 | `src/cli/exclude.rs` | `exclude`: files left out for good, by patterns in data.toml, out of data.lock and, when unchanged, the data folder, asking no server | `run` | `Report`, `in_data_folder`, `asked`, `edits`, `refuse_what_breaks`, `written` |
 | `src/cli/path.rs` | `path`: where a dataset or file is, syncing that dataset alone first when its files are missing | `path` | `ready_path`, `planned_path`, `hold_path` |
-| `src/cli/status.rs` | `status`: how the data folder differs from data.lock, hashing only files their size and time cannot vouch for, and `unbuilt_here`, the pinned results nothing on this machine holds, with the inputs the cache lacks | `run`, `Status` | `brief`, `unbuilt_here` |
+| `src/cli/status.rs` | `status`: how the data folder differs from data.lock, hashing only files their size and time cannot vouch for | `run`, `Status` | `brief` |
 | `src/cli/status/ready.rs` | the readiness rule `status --check` and `sync --strict` share, and its `data.not_ready` error | `of_status` | `Unready`, `ready`, `after_sync` |
 | `src/cli/status/sources.rs` | `status --sources`: a line a dataset saying whether a mirror or its source still serves each file data.lock pins, its `--json` result, and the check `--check` makes of it | `check` | `Sources`, `tell`, `ready` |
 | `src/cli/list.rs` | `list`: each dataset's source, size and destination, from data.toml and data.lock alone, and its tables | `run` | `Report`, `Listed`, `listed`, `table`, `columns` |
 | `src/cli/export.rs` | `export`: checksums of placed files or links of downloaded ones, for `sha256sum -c`, a link list or aria2c, checked and written whole | `run` | `Report`, `inventory`, `sources`, `link`, `complete`, `render`, `publish` |
 | `src/cli/push.rs` | `push`: pinned files copied from the cache into a folder mirror, with the file lists of their archives | `run` | `Report` |
 | `src/cli/probe.rs` | where each pinned file can still be had, downloading none: a mirror holding it at its size, else its source answering for its first byte at its size, asked a few at a time by host; or why nowhere, as changed, gone, refused, unknown or imported | `find` | `Pinned`, `Found`, `Lack`, `judged` |
-| `src/cli/build.rs` | `build`, with `--prepare` and `--check`: recipes selected and run in order, each step's course decided, results pinned and placed, data.lock written once after the last step | `run`, `course` | `Built` |
-| `src/cli/build/preview.rs` | `build --dry-run`: each step decided by `course` against the cache as the build would find it, and the command of each that would or may run, running and fetching nothing | `preview` |  |
-| `src/cli/build/room.rs` | the disk room the steps may take, said before the first runs, with a question below `build_floor` | `fits` |  |
-| `src/cli/build/accept.rs` | `build --accept`: the checks a kept rebuild must pass, then its pin and its placing, running nothing | `accept` |  |
+| `src/cli/ftp.rs` | an ftp link given to `add` or `get`: its https link on the same host, asked once with no retry, taken when it serves and refused naming the host when not | `over_https` | `https_of` |
 | `src/cli/get.rs` | `get`: datasets or files into new folders, once, through the cache projects share; a failed link lets the rest finish | `run` | `Report`, `many` |
 | `src/cli/get/folder.rs` | the folder `get` fills, refused when it holds someone else's files, then filled by reflink, hardlink or copy | `check`, `put_all` | `Outcome` |
 | `src/cli/get/file.rs` | `get -o`: one file at exactly that path, never unpacked: what to do about a file already there, a one-off moved out of the cache, and publication that replaces another file only with `--force` | `one`, `decide` | `usage`, `foreseen`, `Existing`, `Step`, `one_off`, `take`, `publish`, `forget` |
 | `src/cli/get/preview.rs` | `get --dry-run`: what a get would fetch and where it would land, planned from the listings and the cache, writing nothing, not even the cache folder | `run` |  |
 | `src/cli/get/remembered.rs` | what an earlier `get` kept of a link only its source can list, which stands in for the listing offline | `keep`, `listing` |  |
 | `src/cli/search.rs` | `search`, its candidate rows, and the choice among candidates that `add` and `get` offer | `run`, `pick` | `Report`, `find` |
-| `src/cli/cache.rs` | `cache`, `cache gc` and `cache verify`, the projects that use the cache, the weekly size reminder, and `Readers`, the objects of a project only builds read, for `fetchloom cache` and `cache gc --inputs` | `info`, `gc`, `verify` | `Info`, `Collected`, `needed_with`, `needed_for_drop`, `Readers` |
-| `src/cli/cache/inputs.rs` | `cache gc --inputs`: raw data only built recipes read, freed where a folder mirror holds a copy | `gc` |  |
+| `src/cli/cache.rs` | `cache`, `cache gc` and `cache verify`, the projects that use the cache and the weekly size reminder | `info`, `gc`, `verify` | `Info`, `Collected`, `needed_with`, `needed_for_drop` |
 | `src/cli/cache/usage.rs` | where the cache's space goes, for `fetchloom cache` and the weekly reminder alike | `Usage::measure` | `Usage` |
 | `src/cli/auth.rs` | `auth`: signed-in accounts, signing in and out, and the offer to sign in after a refused download | `run`, `offer` | `Report` |
 | `src/cli/auth/site.rs` | `auth login <host>` with a website's own token, header or cookies from a file or a browser, its line in `auth` and its `auth logout` | `sign_in`, `listed`, `sign_out` | `keep`, `agrees`, `from_file`, `from_browser`, `tell` |
@@ -73,11 +69,11 @@ unit tests sit beside their module, in `tests.rs`, `*_tests.rs` or another file 
 
 | file | owns | start at | other items |
 |---|---|---|---|
-| `src/cli/sync.rs` | the loop: resolve what data.toml changed, learn every file's hash, fetch what the new lock names, write data.lock, then place; also `tell_stale`, the warning for a recipe not built yet or changed since its build, and `Loop::ready`, which fetches what a step reads | `Loop`, `Loop::relock` | `Scope`, `Upgrade`, `Loop::relock_dry`, `Loop::preview`, `Loop::write_lock`, `Loop::place`, `pinned` |
+| `src/cli/sync.rs` | the loop: resolve what data.toml changed, learn every file's hash, fetch what the new lock names, write data.lock, then place; also `Loop::ready`, which puts in the cache what a push needs | `Loop`, `Loop::relock` | `Scope`, `Upgrade`, `Loop::relock_dry`, `Loop::preview`, `Loop::write_lock`, `Loop::place`, `pinned` |
 | `src/cli/sync/cache_budget.rs` | the `cache_budget` setting: whether a run's downloads take the cache past it, and the question, refusal or warning that says what frees room | `weigh`, `ask` | `Past`, `Over`, `largest` |
 | `src/cli/sync/fill.rs` | datasets pinned by their sources' digests as relocking meets them: a sync downloads and checks them and pins them whole, other runs carry them | `Loop::stated`, `Carried` | `fill`, `listing`, `jobs` |
 | `src/cli/sync/draft.rs` | a dataset on its way into data.lock: selected files whose pins are still being learned, with hashes no source states filled in from earlier locks or the bytes | `Draft` | `jobs`, `learn`, `unknown_archives`, `finish`, `filter` |
-| `src/cli/sync/rename.rs` | a source or recipe renamed in data.toml, which takes over the old name's pin when the match is unique, asking no source | `carry` | `Rename`, `forecast`, `results`, `pairs_by_key` |
+| `src/cli/sync/rename.rs` | a dataset renamed in data.toml, which takes over the old name's pin when the match is unique, asking no source | `carry` | `Rename`, `forecast`, `pairs_by_key` |
 | `src/cli/sync/disk.rs` | the survey of the data folder, read once per command: racy files hashed, aliases, hardlinks someone edited, and what a removal leaves | `Survey`, `audit` | `read_within`, `hash_racy`, `check_doubted`, `retarget`, `smudge_edited`, `retired`, `left_behind` |
 | `src/cli/sync/place.rs` | the action for each destination: place, replace, remove, adopt, or leave alone a file someone changed; previews and state updates | `Placing`, `decide` | `Action`, `Reason`, `Placement`, `Preview`, `Changes`, `Seen`, `untouched`, `apply`, `settle`, `unblock`, `settle_aside`, `remove_unwanted`, `adoption`, `link_adopted`, `keep_aside` |
 | `src/cli/sync/place/put.rs` | many files placed at once, their tally, and how each looked right after | `put_all`, `Tally` |  |
@@ -91,32 +87,15 @@ data.toml holds what a person asked for, data.lock what it resolved to, and `.fe
 | file | owns | start at | other items |
 |---|---|---|---|
 | `src/project.rs` | the project folder: finding it, `Held`, the lock a command holds while it changes the project, and atomic writes | `Project`, `Held` | `Hold`, `Owner`, `find`, `hold`, `write`, `write_state`, `data_dir` |
-| `src/project/manifest.rs` | data.toml: each dataset's `Origin`, a source with `ref`, `select`, `exclude` and `extract`, or a recipe with `from`, `run`, `code` and `env`; every check of those keys and of `place`; edits that keep comments, order and spacing, a new dataset in name order | `Manifest`, `Entry`, `Origin` | `Reader`, `parse`, `with_dataset`, `without_dataset`, `with_dataset_from`, `tables`, `outside` |
-| `src/project/manifest/recipes.rs` | a recipe dataset as data.toml writes it: each word of its `run` (`Template`), parsed and expanded, and the order its inputs give every dataset, which refuses a cycle | `Template`, `order` | `Slot`, `OUT` |
+| `src/project/manifest.rs` | data.toml: each dataset's `Source`, with `ref`, `select`, `exclude` and `extract`, and every check of those keys; edits that keep comments, order and spacing, a new dataset in name order | `Manifest`, `Entry`, `Source` | `Reader`, `parse`, `with_dataset`, `without_dataset`, `with_dataset_from`, `tables`, `outside` |
 | `src/project/lock.rs` | data.lock: each resolved dataset (`Locked`) and the immutable byte pins of its files (`LockedFile`), their checks, and the fixed-order writer that gives the same bytes for the same inputs | `Lock`, `Locked`, `LockedFile` | `Drift`, `parse`, `render`, `spec`, `timestamp` |
 | `src/project/lock/canonical.rs` | a fast reader for data.lock as fetchloom writes it; any other TOML goes to the general reader and its exact errors | `read` |  |
 | `src/project/lock/archives.rs` | the archives among a dataset's pins, a split archive with its parts | `pinned` | `Archive`, `Pinned`, `archive`, `of` |
-| `src/project/lock/derived.rs` | a recipe's result as data.lock pins it: inputs (`Input`), command, code (`Code`), variables, key and tree | `Derived` | `check`, `check_files`, `write` |
-| `src/project/lock/lists.rs` | the compressed file lists in `data.lock.d`, never a link, for sources past 50,000 files and every recipe result, each typed by its header line | `Listed`, `read` | `Row`, `texts`, `listed`, `compress`, `is_part`, `inline`, `folder` |
+| `src/project/lock/lists.rs` | the compressed file lists in `data.lock.d`, never a link, for sources past 50,000 files | `Listed`, `read` | `texts`, `listed`, `compress`, `is_part`, `inline`, `folder` |
 | `src/project/lock/merge.rs` | data.toml and data.lock merged a dataset at a time after a git merge, with the choices a person made | `merge` | `Merged`, `Summary`, `Side`, `Choices`, `decide`, `decide_removals`, `kept`, `reads` |
 | `src/project/lock/merge/markers.rs` | each side, and the base, read back from git's conflict lines without the tables a conflict cuts, beside the sides whole from git | `split` | `Sides`, `first` |
-| `src/project/state.rs` | `.fetchloom/state`, one JSON document with an index of its records: each placed file's size and time (`Look`), the last sync's inputs (`Synced`), and each rebuild of a recipe that differs from its pin (`State.candidates`) | `State`, `Placed` | `nanos`, `render`, `read_within`, `read_whole` |
+| `src/project/state.rs` | `.fetchloom/state`, one JSON document with an index of its records: each placed file's size and time (`Look`) and the last sync's inputs (`Synced`) | `State`, `Placed` | `nanos`, `render`, `read_within`, `read_whole` |
 | `src/project/git.rs` | git found and run as a bounded reader with no shell: each side of an unfinished merge whole, with the base, from its index or the commits being merged, the files git tracks, and a commit named by a revision that is never an option, with the plain files it holds | `stages`, `known`, `resolve`, `blobs` | `find`, `Stages`, `committed`, `tracked`, `Known`, `blob`, `Unnamed` |
-
-## recipe and build
-
-a recipe makes a dataset by running a command over other datasets, and only `fetchloom build` runs one. [recipes](recipes.md) covers the key, stale pins and each step.
-
-| file | owns | start at | other items |
-|---|---|---|---|
-| `src/recipe.rs` | a `run` command parsed and expanded (`Template`), the order of steps, a recipe as it stands with its key over everything its result depends on (`Step`), and what moved since its pin (`Change`), which tells a stale pin | `Template`, `key`, `drift` | `Step`, `Change`, `order`, `closure`, `content` |
-| `src/recipe/code.rs` | a recipe's `code` hashed alike on every system: CRLF read as LF, a folder as its tree, links refused | `hash` |  |
-| `src/build.rs` | the folder in the cache a step runs in, reading `in/<name>` and writing `out` | `Staging` |  |
-| `src/build/step.rs` | one step run without a shell in its own process group, its output in a private log with its tail kept, and the whole group ended on a stop | `run` |  |
-| `src/build/step/program.rs` | a step's program found on windows as a shell there finds it, so `npm` reaches `npm.cmd` | `find` |  |
-| `src/build/inputs.rs` | each input's private copy, made from the cache as a read-only reflink or copy, never a hardlink | `make` |  |
-| `src/build/capture.rs` | what a step wrote, taken into the cache without following a link: the walk, the names, the hashes and the publication | `read`, `publish` |  |
-| `src/build/compare.rs` | a rerun's files compared with the result data.lock pins: matching, changed, missing and extra | `compare` |  |
 
 ## source
 
@@ -146,7 +125,8 @@ most adapters have a type with `parse` for an id, `from_link` for a pasted link 
 | `src/source/kaggle/listing.rs` | a dataset at one version, its files read page by page | `Dataset::resolve` |  |
 | `src/source/kaggle/competition.rs` | competition files, for a signed-in account that accepted the rules | `Competition` | `Competition::resolve` |
 | `src/source/ena.rs` | ENA runs by run, experiment, sample or study accession; one kind of file per reference, FASTQ unless it names submitted or SRA files; the count asked before the report, which has no pages; runs under controlled access left out | `Accession` | `Files`, `Accession::resolve` |
-| `src/source/geo.rs` | GEO series, samples and platforms from the folder indexes of NCBI's file server, read to at most 64 folders, with no stated hash or exact size; the spacing NCBI's hosts ask for, which its descriptor gives the network | `Accession` | `Accession::resolve`, `spacing` |
+| `src/source/ia.rs` | internet archive items from archive.org's metadata api, with the size and MD5 it states for each file, leaving out the files an item keeps private and archive.org's own records of it | `Item` | `Item::resolve` |
+| `src/source/geo.rs` | GEO series, samples and platforms from the folder indexes of NCBI's file server, read to at most 64 folders, with no stated hash and sizes only from a series' `suppl/filelist.txt`; where NCBI refuses a listing, the files GEO names alike for every accession, each kept once it serves their first byte; the spacing NCBI's hosts ask for, which its descriptor gives the network | `Accession` | `Accession::resolve`, `spacing` |
 | `src/source/arxiv.rs` | arXiv papers by id, version and pasted link, months and categories' months; the mirror lookup; the pace arXiv's hosts share, which its descriptor names | `parse`, `Paper` | `Id`, `search`, `SPACING`, `PACED_AS` |
 | `src/source/arxiv/paper.rs` | one paper at its newest version or the one named: its title, license and withdrawal, and its pdf from the mirror or export.arxiv.org | `Paper::resolve` |  |
 | `src/source/arxiv/month.rs` | a month from the mirror's folder, and a category's month paged from the API, joined with the mirror, withdrawals left out | `Month` | `Month::resolve` |
@@ -157,7 +137,7 @@ most adapters have a type with `parse` for an id, `from_link` for a pasted link 
 | `src/source/dandi.rs` | DANDI dandisets at a published version or the draft, with the SHA-256 DANDI states | `Dandiset` |  |
 | `src/source/openneuro.rs` | OpenNeuro snapshots through its GraphQL API, large files from its S3 bucket | `Dataset` |  |
 | `src/source/github.rs` | github release files at a tag or the newest, with the SHA-256 github states; a rate limit worded by whether a key went, and a missing release told from a private repository | `Release` | `Release::resolve`, `limited`, `hidden` |
-| `src/source/gitlab.rs` | gitlab.com release links at a tag or the newest, each downloaded from its own address, since gitlab.com answers a program with a warning page for a link to another host | `Release` | `Release::resolve`, `hidden` |
+| `src/source/gitlab.rs` | gitlab release links on gitlab.com or another server, `gitlab://<host>/...`, at a tag or the newest, each downloaded from its own address, since gitlab.com answers a program with a warning page for a link to another host | `Release` | `Release::resolve`, `hidden` |
 | `src/source/drive.rs` | google drive links: files from drive's download host, items shared with an account through its api | `Item`, `fetch_plan` | `Item::resolve` |
 | `src/source/drive/link.rs` | an open link, found to be a file or a folder by drive's redirect | `Item::opened` |  |
 | `src/source/drive/folder.rs` | shared folders, read from the page drive embeds them in, one request per subfolder | `list` |  |
@@ -180,11 +160,11 @@ a key lives where the source's own tools keep it, so one key serves both. `net` 
 | `src/auth/store.rs` | keys for sources whose tools keep no file: the system's credential store, or a private file the person agreed to, and the lock every change to them or the `.netrc` holds | `read`, `save`, `hold` |  |
 | `src/auth/netrc.rs` | `.netrc`, which curl, wget and python's requests also read | `read`, `save` |  |
 | `src/auth/cookies.rs` | cookies a person signed in with, from a cookies.txt file or a browser's profile, and which a host takes: its domain's, unexpired and sendable, the rest named with why | `netscape`, `pick`, `Browser` | `Picked`, `Left`, `Why`, `Read`, `covers` |
-| `src/auth/cookies/sqlite.rs` | a read-only reader of the SQLite files browsers keep cookies in: one table's rows, from the file and the committed pages of its write-ahead log, with no lock and no SQL | `Database` | `Value`, `Broken`, `columns` |
+| `src/auth/cookies/sqlite.rs` | a read-only reader of the SQLite files browsers keep cookies in: one table's rows, from the file and the committed pages of its write-ahead log, with no lock and no SQL, read again when the browser started a new log while they were read | `Database` | `Value`, `Broken`, `columns` |
 | `src/auth/cookies/chromium.rs` | the cookies of chromium's browsers on linux and macos: their profiles, the key each keeps in the secret service or the keychain, and AES-128-CBC values behind the domain's SHA-256 | `read`, `Chromium` | `BROWSERS`, `derive`, `file` |
 | `src/auth/cookies/firefox.rs` | firefox's `cookies.sqlite` in the profile it used last or the one named, its expiry in seconds or milliseconds by schema, containers left apart | `read`, `file` | `roots` |
 | `src/auth/kaggle.rs` | kaggle's credentials, where the kaggle CLI keeps them, sent to kaggle's API alone | `find`, `credentials` | `locate`, `pasted`, `config_folder`, `HOST` |
-| `src/auth/site.rs` | a website's own credential, a token, a header or cookies, kept in the key store under `site:<host>`; the header names it refuses | `Saved`, `sites` | `host`, `header_name`, `find`, `save`, `forget` |
+| `src/auth/site.rs` | a website's own credential, a token, a header or cookies, kept in the key store under `site:<host>`, and an installation's key, as dataverse's, saved the same way in the header its source names or given by a variable; the header names it refuses | `Saved`, `sites` | `host`, `header_name`, `find`, `save`, `forget`, `from_variables`, `keyed`, `key_command` |
 | `src/auth/aws.rs` | AWS keys from the environment, the shared profile files or the program a profile names, bound to an endpoint: an S3-compatible one gets them only where the AWS settings say | `find` | `Identity`, `Source` |
 | `src/auth/aws/program.rs` | a profile's `credential_process`, or the AWS CLI's `configure export-credentials`, run by full path without a shell and read as version 1 JSON | `Program` | `Issued`, `words`, `installed` |
 | `src/auth/azure.rs` | azure storage's SAS and account key, where the az cli reads them, kept to one account, or the sign-in `AZURE_TOKEN_CREDENTIALS` chooses: the az cli's token or this machine's managed identity; what `fetchloom auth` lists of them | `find` | `Storage`, `AccountKey`, `SignIn`, `Token`, `cli_token`, `describe` |
@@ -208,6 +188,7 @@ a key lives where the source's own tools keep it, so one key serves both. `net` 
 | `src/net/download.rs` | one file into the cache: a cache hit, else a resumed or fresh download, retried, every byte hashed on its way to disk and checked against what was expected; `Fetch` asks, `Fetched` is the checked result | `download`, `Fetch` | `Expect`, `Fetched`, `Origin`, `Event`, `Resumable` |
 | `src/net/download/split.rs` | one large file over several ranged streams, a stream added only while it makes the whole faster | `split` | `Job`, `Board`, `Share`, `Streamed` |
 | `src/net/download/probe.rs` | whether a link still serves a file: one request for its first byte through a download's path, its sign-in, signing, slots, pacing, retries, redirects and page walks, reading at most that byte | `Net::probe` | `Probed` |
+| `src/net/endpoint.rs` | the mirror of huggingface.co `HF_ENDPOINT` names: where a request for huggingface.co goes instead, and the huggingface.co link a mirror's link stands for | `Endpoint` |  |
 | `src/net/estimate.rs` | how long downloads should take before any starts: a pure function of each host's files and bytes, its remembered speed, its source's pacing and the job limits, and its rounded words | `time` | `Host`, `Speed`, `Limits`, `Time`, `Total` |
 | `src/net/speeds.rs` | what this machine remembers of each host's speed, from the transfers a run makes, smoothed over recent runs in a small file of fetchloom's state folder | `Speeds`, `Memory` | `Run`, `smoothed` |
 | `src/net/headers.rs` | the headers downloads read: lengths, ranges, validators and `Content-Disposition` file names | `file_name`, `validators` | `if_range`, `changed`, `range_start`, `range_end` |
@@ -254,9 +235,8 @@ most files here add methods to `Cache`. [cache](cache.md) gives the layout and w
 | `src/cache/deferred.rs` | finished downloads that take their names only after a flush covers them, one flush per group on linux | `Cache::defer_downloads`, `Finished` | `Cache::publish_downloads`, `Cache::publish_due`, `Cache::publish_download_of` |
 | `src/cache/object.rs` | objects written in one go, as archive members or mirror copies: sealed read-only in `tmp/`, hashed and flushed before publishing, in batches; clones or copies of files other programs keep | `NewObject`, `Batch` | `Sealed`, `Copied`, `batch_in`, `clone_from`, `copy_from`, `seal`, `publish`, `copy_in`, `holds_pinned`, `syncfs_reports_errors` |
 | `src/cache/held.rs` | the cache-wide lock: runs hold it shared, `cache gc` exclusive | `Cache::hold` | `Access` |
-| `src/cache/staging.rs` | archive staging folders and recipe step folders, whose locks tell a live writer from a killed run | `Cache::staging`, `Staging` | `Cache::build_folder`, `Cache::sweep_staging`, `clear_tree` |
+| `src/cache/staging.rs` | archive staging folders, whose locks tell a live writer from a killed run | `Cache::staging`, `Staging` | `Cache::sweep_staging` |
 | `src/cache/unpacked.rs` | what each archive unpacked to, its member list and stable tree identity, keyed by its SHA-256 or a split archive's parts | `Cache::record_unpacked`, `tree_hash` | `Member`, `parts_key`, `Cache::record_tree_bytes`, `Cache::unpacked`, `Cache::holds_unpacked` |
-| `src/cache/results.rs` | recipe results under `builds/<key>/<tree>`, their key locks, and captured files moved into `objects/` | `Cache::record_result`, `Cache::hold_key` | `Built`, `KeyHold`, `Seen`, `Cache::results`, `seal_captured`, `Cache::publish_captured` |
 | `src/cache/imported.rs` | lists of the objects imports put in the cache, which no source can give back, so gc counts them apart and asks before `--now` frees them | `Cache::mark_imported`, `Cache::imported` | `Cache::forget_imported` |
 | `src/cache/changed.rs` | objects found changed, remembered after repair so projects can check their old hardlinks | `Cache::mark_changed`, `Doubt` | `Cache::trusted`, `Cache::mark_replaced`, `Cache::changed` |
 | `src/cache/upkeep.rs` | the projects that use the cache, scans, verification and gc, and how each project uses the objects it needs | `Cache::register`, `Needed` | `Use`, `Supply`, `Freed`, `Checked`, `Cache::scan_objects`, `Cache::sweep_with_stop`, `sweep_results`, `Cache::verify_scanned`, `Cache::free_input` |
@@ -325,11 +305,11 @@ every layer shares these small types and limits; [primitives](primitives.md) giv
 | `src/settings/edit.rs` | one key of the settings file set or unset in place: the value read by the file's own reader first, comments and other keys kept, the file replaced in one step with its permissions | `set`, `unset` | `Changed`, `overridden` |
 | `src/settings/resources.rs` | `resources` levels: what lean, default and max give the knobs they derive from the machine, and what a run spends once every knob is set, which `-v` says | `Level`, `Spending` | `Limits`, `limits`, `spending` |
 | `src/machine.rs` | what the machine allows: processors, available memory (on linux inside cgroup limits and whether a cgroup holds it, on windows and macos as sysinfo counts it), open files, the processors online, and programs on PATH; the settings and state folders | `Machine` | `read`, `processors_online`, `state_folder` |
-| `src/space.rs` | free and total space on the disk holding a folder, statvfs on unix and the volume list on windows, checked before a download starts; what that disk is formatted as, and the 4 GiB less one byte FAT32 holds in one file; the room a build needs | `free`, `Needs` | `short`, `Filesystem`, `cache_holds`, `peak`, `floor` |
+| `src/space.rs` | free space on the disk holding a folder, statvfs on unix and the volume list on windows, checked before a download starts; what that disk is formatted as, and the 4 GiB less one byte FAT32 holds in one file | `free` | `short`, `Filesystem`, `cache_holds`, `same_disk` |
 | `src/threads.rs` | the optional ceiling on local worker groups, and the scoped worker helper | `Threads`, `scoped` | `read`, `limit`, `archives` |
 | `src/shown.rs` | which query names hold secrets, and links as messages and logs show them, every query value masked unless its name is known to be harmless | `Shown`, `mask_query` | `secret`, `depends_on_path` |
 | `src/xml.rs` | a small XML reader for the answers of S3, azure and arXiv, without attributes, that refuses document type declarations | `parse` | `Element`, `unescape` |
-| `src/account.rs` | an account at one source, or a login for one host: the plain data a refusal's `Need` names, whose keys `auth` finds, checks and names; the shape of each source's key, which its access descriptor names | `Account` | `KeyShape`, `Account::key` |
+| `src/account.rs` | an account at one source, or a login for one host: the plain data a refusal's `Need` names, whose keys `auth` finds, checks and names; the shape of each source's key, which its access descriptor names, and of an installation's key, saved as its host's | `Account` | `KeyShape`, `Account::key`, `PER_HOST_KEYS`, `per_host_key` |
 | `src/error.rs` | failures with stable kinds, exit codes and advice, for people and scripts: details cut to the first few, a command's report so far, and the help for an answer only a newer fetchloom can read | `Error`, `Kind` | `FileFailure`, `exit_code`, `with_result`, `name`, `advice`, `details_up_to`, `with_report`, `report_answer`, `ISSUES` |
 | `src/stop.rs` | cancellation every task shares, as an `Error` or, for work on files, an `io::Error`; the first ctrl-c asks every task to wind down and keep what it has | `Stop` | `ask`, `asked`, `is_asked`, `check`, `check_io` |
 | `src/suggested.rs` | the commands hints name, carrying the folder a `-C` run worked in, and words quoted for a shell, read back as a shell reads them | `command`, `shell_word` | `set_directory`, `command_words` |
@@ -346,12 +326,11 @@ the cli tests run the real binary in a sandbox; [building and testing](../engine
 | `tests/cli/support/command.rs` | a command with a deadline, whose failure shows its stderr and the end of its debug log | `Fetchloom` |  |
 | `tests/cli/support/running.rs` | a command running beside its test, its stderr read as it comes | `Running` |  |
 | `tests/cli/support/server.rs` | listeners and connections, stopped and joined with their test server | `ServerTask` |  |
-| `tests/cli/support/programs.rs` | the fetchloom binary and the `recipe_step` example the tests run | `executable`, `recipe_step` |  |
+| `tests/cli/support/programs.rs` | the fetchloom binary the tests run | `executable` |  |
 | `tests/support/links.rs` | a folder that links to another, a junction on windows, shared by unit and cli tests | `link_folder` |  |
 | `tests/support/paths.rs` | the workspace folder, shared by unit and cli tests | `workspace` |  |
 | `tests/support/ports.rs` | an address where every connection is refused, shared by unit and cli tests | `Refusing` |  |
 | `tests/support/skips.rs` | a skip that fails instead where `FETCHLOOM_TEST_REQUIRE` names the missing capability | `skip` |  |
-| `examples/recipe_step.rs` | the step program cli tests put in recipes | `main` |  |
 | `src/net/scripted.rs` | a local server that answers each connection with scripted bytes, for network unit tests | `serve` |  |
 | `src/source/recorded.rs` | answers recorded from real services, replayed in source unit tests, and the real network the `live_` tests reach | `Recorded` | `on`, `fixture`, `next`, `total`, `asked`, `block_on`, `live` |
 | `src/archive/samples.rs` | archives built at test time, and a scratch cache to unpack them into | `Scratch` |  |

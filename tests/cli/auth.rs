@@ -247,6 +247,43 @@ fn a_hugging_face_key_goes_where_the_hf_tools_read_it_and_back_out() -> Result {
     Ok(())
 }
 
+/// a key file a windows editor saved as UTF-8 starts with a byte order mark, which is no part of
+/// a source's key: it is left out, and a key holding another character outside plain ASCII, as a
+/// line separator, is refused rather than saved and sent.
+#[test]
+fn a_source_keys_byte_order_mark_is_left_out_and_other_unicode_refused() -> Result {
+    let sandbox = Sandbox::new()?;
+    let login = |key: &str| {
+        with_stdin(
+            sandbox.command(&["auth", "login", "zenodo", "--with-token", "--offline"]),
+            &format!("{key}\n"),
+        )
+    };
+    let saved = login("\u{feff}zenodo-key")?;
+    assert!(saved.status.success(), "{}", text(&saved.stderr)?);
+    let file = home(&sandbox)
+        .join(".config")
+        .join("fetchloom")
+        .join("credentials.json");
+    let keys: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+    assert_eq!(keys["zenodo"], "zenodo-key");
+    for typed in ["zenodo\u{2028}key", "zenodo\u{85}key", "z\u{e9}nodo"] {
+        let refused = login(typed)?;
+        let stderr = text(&refused.stderr)?;
+        assert_eq!(refused.status.code(), Some(2), "{typed:?}: {stderr}");
+        assert!(
+            stderr.contains("the key holds a character no request header can carry"),
+            "{stderr}"
+        );
+    }
+    let keys: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+    assert_eq!(
+        keys["zenodo"], "zenodo-key",
+        "a refused key replaced the saved one"
+    );
+    Ok(())
+}
+
 #[test]
 fn a_key_without_a_home_of_its_own_needs_the_store_or_a_warning() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1035,6 +1072,195 @@ fn a_dataverse_sign_in_for_a_host_a_data_toml_doi_leads_to_says_so() -> Result {
             "Check that you trust dv.example.org: this project's data.toml named doi:10.1/z, which leads there"
         ),
         "{screen}"
+    );
+    Ok(())
+}
+
+/// a dataverse key is saved as its installation's key, in the header dataverse names, once the
+/// installation accepts it; a key it refuses is not saved, and `dataverse` alone names no
+/// installation to sign in to.
+#[test]
+fn a_dataverse_key_is_checked_and_saved_as_its_installations_key() -> Result {
+    let sandbox = Sandbox::new()?;
+    let check = "/dv.example.org/api/users/:me".to_owned();
+    let routes = Routes::start(vec![(
+        check.clone(),
+        reply("401 Unauthorized", &[("Content-Length", "0")], b""),
+    )])?;
+    let login = |key: &str| {
+        let mut command = sandbox.command(&[
+            "auth",
+            "login",
+            "dv.example.org",
+            "--header",
+            "x-dataverse-key",
+            "--with-token",
+        ]);
+        command.env("FETCHLOOM_TEST_HOSTS", &routes.url);
+        with_stdin(command, &format!("{key}\n"))
+    };
+    let refused = login("dv-refused")?;
+    let stderr = text(&refused.stderr)?;
+    assert_eq!(refused.status.code(), Some(40), "{stderr}");
+    assert!(
+        stderr.contains("dataverse at dv.example.org did not accept this key"),
+        "{stderr}"
+    );
+    let listed = sandbox.command(&["--json", "auth", "--offline"]).output()?;
+    assert!(!text(&listed.stdout)?.contains("site:dv.example.org"));
+    routes.change(vec![(
+        check,
+        reply(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            br#"{"status":"OK","data":{"displayName":"Ada Lovelace"}}"#,
+        ),
+    )]);
+    let accepted = login("dv-accepted")?;
+    let stderr = text(&accepted.stderr)?;
+    assert_eq!(accepted.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("Checked the key works for Ada Lovelace"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Signed in to dv.example.org with the x-dataverse-key header"),
+        "{stderr}"
+    );
+    let listed = json(&sandbox.command(&["--json", "auth", "--offline"]).output()?)?;
+    let row = listed["result"]["accounts"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["account"] == "site:dv.example.org")
+        })
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(row["kind"], "header", "{listed}");
+    let mut given = sandbox.command(&["--json", "auth", "--offline"]);
+    given.env("DATAVERSE_URL", "https://dv.lab:8443/");
+    given.env("DATAVERSE_API_TOKEN", "dv-given");
+    let listed = json(&given.output()?)?;
+    let row = listed["result"]["accounts"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["account"] == "site:dv.lab:8443"))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        (&row["from"], &row["kind"]),
+        (&"DATAVERSE_API_TOKEN".into(), &"header".into()),
+        "{listed}"
+    );
+    let alone = sandbox.command(&["auth", "login", "dataverse"]).output()?;
+    let stderr = text(&alone.stderr)?;
+    assert_eq!(alone.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("fetchloom auth login demo.dataverse.org --header x-dataverse-key"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// `auth` asks a dataverse installation about the key kept for it, as it asks a source about
+/// its key: whose it is, or that the installation now refuses it.
+#[test]
+fn auth_asks_a_dataverse_installation_about_its_key() -> Result {
+    let sandbox = Sandbox::new()?;
+    let check = "/dv.example.org/api/users/:me".to_owned();
+    let routes = Routes::start(vec![(
+        check.clone(),
+        reply(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            br#"{"status":"OK","data":{"displayName":"Ada Lovelace"}}"#,
+        ),
+    )])?;
+    let mut login = sandbox.command(&[
+        "auth",
+        "login",
+        "dv.example.org",
+        "--header",
+        "x-dataverse-key",
+        "--with-token",
+    ]);
+    login.env("FETCHLOOM_TEST_HOSTS", &routes.url);
+    let signed = with_stdin(login, "dv-key\n")?;
+    assert_eq!(signed.status.code(), Some(0), "{}", text(&signed.stderr)?);
+    let listed = |screen_too: bool| -> Result<(String, serde_json::Value)> {
+        let run = |args: &[&str]| {
+            let mut command = sandbox.command(args);
+            command.env("FETCHLOOM_TEST_HOSTS", &routes.url);
+            command.output()
+        };
+        let row = json(&run(&["--json", "auth"])?)?["result"]["accounts"]
+            .as_array()
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row["account"] == "site:dv.example.org")
+            })
+            .cloned()
+            .unwrap_or_default();
+        let screen = if screen_too {
+            text(&run(&["auth"])?.stderr)?
+        } else {
+            String::new()
+        };
+        Ok((screen, row))
+    };
+    let (_, row) = listed(false)?;
+    assert_eq!(
+        (&row["user"], &row["valid"]),
+        (&"Ada Lovelace".into(), &true.into()),
+        "{row}"
+    );
+    routes.change(vec![(
+        check,
+        reply("401 Unauthorized", &[("Content-Length", "0")], b""),
+    )]);
+    let (screen, row) = listed(true)?;
+    assert_eq!(row["valid"], false, "{row}");
+    assert!(
+        screen.contains(
+            "Refused the x-dataverse-key header for dv.example.org; save a current one with"
+        ),
+        "{screen}"
+    );
+    Ok(())
+}
+
+/// a sign-in offered for a dataverse host the person typed asks doi.org nothing before the
+/// question, whatever DOIs data.toml names: the run that was refused already knows how it got
+/// there, and a project of many DOIs would otherwise wait on doi.org once for each.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_dataverse_sign_in_offer_asks_doi_org_nothing_first() -> Result {
+    let sandbox = Sandbox::new()?;
+    let target = "/dv.example.org/api/datasets/:persistentId/versions/:latest-published?persistentId=doi%3A10.1%2FY";
+    let routes = Routes::start(vec![(
+        target.to_owned(),
+        reply("401 Unauthorized", &[("Content-Length", "0")], b""),
+    )])?;
+    let named = (1..=5)
+        .map(|n| format!("[datasets.d{n}]\nref = \"doi:10.1/D{n}\"\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    std::fs::write(sandbox.work().join("data.toml"), named)?;
+    let mut command = sandbox.command(&["add", "dataverse:dv.example.org/doi:10.1/Y"]);
+    command.env("FETCHLOOM_TEST_HOSTS", &routes.url);
+    let Some((_, screen)) = crate::support::typed(&sandbox.work(), &command, "", "now?", "\r")?
+    else {
+        return Ok(());
+    };
+    let screen = screen.replace('\r', "");
+    assert!(
+        screen.contains("sign in to dataverse at dv.example.org now? [y/N]"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Check that you trust"), "{screen}");
+    let asked = routes.requests();
+    assert!(
+        asked.iter().all(|head| !head.contains("/doi.org/")),
+        "{asked:?}"
     );
     Ok(())
 }

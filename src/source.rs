@@ -17,6 +17,7 @@ mod geo;
 mod github;
 mod gitlab;
 mod hf;
+mod ia;
 pub(crate) mod kaggle;
 pub(crate) mod local;
 mod mendeley;
@@ -159,6 +160,8 @@ pub(crate) enum Reference {
     Dataverse(dataverse::Dataset),
     Osf(osf::Node),
     HuggingFace(hf::Repo),
+    /// an internet archive item, by its identifier.
+    InternetArchive(ia::Item),
     Kaggle(kaggle::Dataset),
     KaggleCompetition(kaggle::Competition),
     Drive(drive::Item),
@@ -232,12 +235,8 @@ impl Parsed {
 /// how to read a link to a dataverse installation's api without the key it carries: a key saved
 /// for the installation goes with each request to it.
 fn signing_in(url: &Url) -> Option<String> {
-    let host = match url.port() {
-        Some(port) => format!("{}:{port}", url.host_str()?),
-        None => url.host_str()?.to_owned(),
-    };
-    let host = crate::auth::dataverse_host(&host)?;
-    let command = crate::account::Account::Dataverse(host.clone()).command();
+    let host = crate::auth::installation(url)?;
+    let command = crate::auth::site::key_command(&host, &crate::account::DATAVERSE_KEY);
     Some(format!(
         "leave key out of the link: sign in once with `{command}`, and fetchloom sends your key to {host} itself"
     ))
@@ -366,7 +365,7 @@ pub(crate) struct Remote {
 }
 
 /// the prefixes [`Reference::parse`] reads before a `:`, which a guess at a typo picks from.
-pub(crate) const SCHEMES: [&str; 23] = [
+pub(crate) const SCHEMES: [&str; 24] = [
     "http",
     "https",
     "doi",
@@ -383,6 +382,7 @@ pub(crate) const SCHEMES: [&str; 23] = [
     "dataverse",
     "osf",
     "hf",
+    "ia",
     "kaggle",
     "arxiv",
     "s2",
@@ -446,6 +446,7 @@ impl Reference {
             "dataverse" => whole(Reference::Dataverse(dataverse::Dataset::parse(rest)?)),
             "osf" => whole(Reference::Osf(osf::Node::parse(rest)?)),
             "hf" => whole(Reference::HuggingFace(hf::Repo::parse(rest)?)),
+            "ia" => whole(Reference::InternetArchive(ia::Item::parse(rest)?)),
             "kaggle" => whole(kaggle::parse(rest)?),
             "arxiv" => whole(arxiv::parse(rest)?),
             "s2" => whole(s2::parse(rest)?),
@@ -478,6 +479,7 @@ impl Reference {
         match self {
             Reference::Url(url) => Some(url.origin()),
             Reference::Dataverse(dataset) => dataset.origin(),
+            Reference::GitLab(release) => release.origin(),
             Reference::Bucket(prefix) => prefix.written_origin(),
             _ => None,
         }
@@ -567,7 +569,10 @@ impl Reference {
                 Reference::Doi(doi) => {
                     let scoped = access::Scoped::new(api, &access::DOI, None, self.shown());
                     let target = doi.locate(&scoped).await?;
-                    let mut listing = target.resolve_direct(api, select).await?;
+                    let mut listing = target
+                        .resolve_direct(api, select)
+                        .await
+                        .map_err(|error| error.via(doi.to_string()))?;
                     listing.doi.get_or_insert_with(|| doi.name().to_owned());
                     Ok(listing)
                 }
@@ -616,6 +621,7 @@ impl Reference {
                 repo.resolve(api, crate::glob::folders(select).as_deref())
                     .await
             }
+            Reference::InternetArchive(item) => item.resolve(api).await,
             Reference::Kaggle(dataset) => dataset.resolve(api).await,
             Reference::KaggleCompetition(competition) => competition.resolve(api).await,
             Reference::Drive(item) => item.resolve(api).await,
@@ -648,6 +654,7 @@ impl fmt::Display for Reference {
             Reference::Dataverse(dataset) => write!(f, "{dataset}"),
             Reference::Osf(node) => write!(f, "{node}"),
             Reference::HuggingFace(repo) => write!(f, "{repo}"),
+            Reference::InternetArchive(item) => write!(f, "{item}"),
             Reference::Kaggle(dataset) => write!(f, "{dataset}"),
             Reference::KaggleCompetition(competition) => write!(f, "{competition}"),
             Reference::Drive(item) => write!(f, "{item}"),
@@ -764,6 +771,7 @@ impl Reference {
             Reference::Dryad(_) => &access::DRYAD,
             Reference::Mendeley(_) => &access::MENDELEY,
             Reference::GitHub(_) => &access::GITHUB,
+            Reference::GitLab(release) if release.is_elsewhere() => &access::GITLAB_SERVER,
             Reference::GitLab(_) => &access::GITLAB,
             Reference::Ena(_) => &access::ENA,
             Reference::Geo(_) => &access::GEO,
@@ -773,6 +781,7 @@ impl Reference {
             Reference::Dataverse(_) => &access::DATAVERSE,
             Reference::Osf(_) => &access::OSF,
             Reference::HuggingFace(_) => &access::HUGGING_FACE,
+            Reference::InternetArchive(_) => &access::INTERNET_ARCHIVE,
             Reference::Kaggle(_) | Reference::KaggleCompetition(_) => &access::KAGGLE,
             Reference::Drive(_) => &access::DRIVE,
             Reference::Dropbox(_) => &access::DROPBOX,
@@ -888,6 +897,10 @@ fn link(text: &str) -> Result<Parsed, Error> {
         })
         .or_else(|| {
             bucket::Prefix::from_link(&url).map(|prefix| parsed(Reference::Bucket(prefix), None))
+        })
+        .or_else(|| {
+            gitlab::Release::from_server_link(&url)
+                .map(|release| parsed(Reference::GitLab(release), None))
         });
     let Some(routed) = routed else {
         if let Some(source) = access::page_of(&url) {
@@ -934,64 +947,64 @@ fn repository_link(url: &Url) -> Option<(Reference, Option<String>)> {
         .or_else(|| {
             openneuro::Dataset::from_link(url).map(|dataset| whole(Reference::OpenNeuro(dataset)))
         })
+        .or_else(|| ia::Item::from_link(url).map(|item| whole(Reference::InternetArchive(item))))
 }
 
-/// repository file pages have a stable raw endpoint, unlike their HTML view.
+/// repository file pages have a stable raw endpoint, unlike their HTML view: github's, and on
+/// any gitlab server, a page its `/-/blob/` names.
 fn raw_link(url: &Url) -> Option<Url> {
     let parts: Vec<_> = url.path_segments()?.collect();
     if parts.last().is_none_or(|part| part.is_empty()) {
         return None;
     }
     let mut raw = url.clone();
-    match url.host_str()? {
-        "github.com" if parts.len() >= 5 && matches!(parts[2], "blob" | "raw") => {
-            raw.set_scheme("https").ok()?;
-            raw.set_host(Some("raw.githubusercontent.com")).ok()?;
-            raw.set_path(&format!(
-                "/{}/{}/{}",
-                parts[0],
-                parts[1],
-                parts[3..].join("/")
-            ));
+    if url.host_str()? == "github.com" {
+        if parts.len() < 5 || !matches!(parts[2], "blob" | "raw") {
+            return None;
         }
-        "gitlab.com" => {
-            let marker = parts.windows(2).position(|pair| pair == ["-", "blob"])?;
-            if marker < 2 || parts.len() < marker + 4 {
-                return None;
-            }
-            let mut parts = parts;
-            parts[marker + 1] = "raw";
-            raw.set_path(&format!("/{}", parts.join("/")));
-        }
-        _ => return None,
+        raw.set_scheme("https").ok()?;
+        raw.set_host(Some("raw.githubusercontent.com")).ok()?;
+        raw.set_path(&format!(
+            "/{}/{}/{}",
+            parts[0],
+            parts[1],
+            parts[3..].join("/")
+        ));
+        return Some(raw);
     }
+    let marker = parts.windows(2).position(|pair| pair == ["-", "blob"])?;
+    if marker < 2 || parts.len() < marker + 4 {
+        return None;
+    }
+    let mut parts = parts;
+    parts[marker + 1] = "raw";
+    raw.set_path(&format!("/{}", parts.join("/")));
     Some(raw)
 }
 
 /// the link that serves the file git-lfs keeps for a raw repository link: github's media host,
-/// or gitlab's api asked for the file. it leaves out the link's query, which may hold a token.
+/// or the api of the gitlab server the link is on, asked for the file. it leaves out the link's
+/// query, which may hold a token.
 fn lfs_link(url: &Url) -> Option<String> {
-    match url.host_str()? {
-        "raw.githubusercontent.com" => Some(format!(
+    if url.host_str()? == "raw.githubusercontent.com" {
+        return Some(format!(
             "https://media.githubusercontent.com/media{}",
             url.path()
-        )),
-        "gitlab.com" => {
-            let (project, rest) = url.path().trim_start_matches('/').split_once("/-/raw/")?;
-            let (reference, path) = rest.split_once('/')?;
-            let encoded = |text: &str| {
-                let decoded = percent_decode_str(text).decode_utf8_lossy();
-                utf8_percent_encode(&decoded, NON_ALPHANUMERIC).to_string()
-            };
-            Some(format!(
-                "https://gitlab.com/api/v4/projects/{}/repository/files/{}/raw?ref={}&lfs=true",
-                encoded(project),
-                encoded(path),
-                encoded(reference)
-            ))
-        }
-        _ => None,
+        ));
     }
+    let (project, rest) = url.path().trim_start_matches('/').split_once("/-/raw/")?;
+    let (reference, path) = rest.split_once('/')?;
+    let encoded = |text: &str| {
+        let decoded = percent_decode_str(text).decode_utf8_lossy();
+        utf8_percent_encode(&decoded, NON_ALPHANUMERIC).to_string()
+    };
+    Some(format!(
+        "{}/api/v4/projects/{}/repository/files/{}/raw?ref={}&lfs=true",
+        url.origin().ascii_serialization(),
+        encoded(project),
+        encoded(path),
+        encoded(reference)
+    ))
 }
 
 /// what to give instead of a link to a page of `source` that names no dataset or paper: a paper
@@ -1384,7 +1397,7 @@ mod tests {
         assert_eq!(
             error.help.as_deref(),
             Some(
-                "leave key out of the link: sign in once with `fetchloom auth login dataverse --host demo.dataverse.org`, and fetchloom sends your key to demo.dataverse.org itself"
+                "leave key out of the link: sign in once with `fetchloom auth login demo.dataverse.org --header x-dataverse-key`, and fetchloom sends your key to demo.dataverse.org itself"
             )
         );
         // a host no real installation has, as one holding `$(`, gets no command to paste
@@ -1469,6 +1482,12 @@ mod tests {
                     "https://gitlab.com/api/v4/projects/lab%2Fvision%2Fscans/repository/files/data%2Fmodel%20one%2Ebin/raw?ref=v1%2E0&lfs=true",
                 ),
             ),
+            (
+                "https://code.videolan.org:8443/videolan/dav1d/-/raw/1.5.3/tests/big%20file.bin",
+                Some(
+                    "https://code.videolan.org:8443/api/v4/projects/videolan%2Fdav1d/repository/files/tests%2Fbig%20file%2Ebin/raw?ref=1%2E5%2E3&lfs=true",
+                ),
+            ),
             ("https://example.org/model.bin", None),
         ] {
             assert_eq!(
@@ -1513,6 +1532,10 @@ mod tests {
                 "https://gitlab.com/group/sub/repo/-/blob/main/data.csv",
                 "https://gitlab.com/group/sub/repo/-/raw/main/data.csv",
             ),
+            (
+                "https://code.videolan.org/videolan/dav1d/-/blob/master/README.md",
+                "https://code.videolan.org/videolan/dav1d/-/raw/master/README.md",
+            ),
         ] {
             let parsed = parse(typed);
             assert_eq!(parsed.reference.to_string(), raw);
@@ -1530,6 +1553,7 @@ mod tests {
             "https://github.com/org/repo/blob/main/",
             "https://github.com.example.org/org/repo/blob/main/data.csv",
             "https://gitlab.com/group/repo/-/blob/main",
+            "https://code.videolan.org/videolan/dav1d/-/blob/master",
             "https://example.org/org/repo/blob/main/data.csv",
         ] {
             assert_eq!(parse(unchanged).reference.to_string(), unchanged);
@@ -2013,6 +2037,7 @@ mod tests {
                 authorized: None,
                 drive: None,
                 signed: None,
+                endpoint: None,
                 body: std::sync::Arc::new(b"not json".to_vec()),
             };
             let error = json::<serde_json::Value>(&reference, &response).unwrap_err();
