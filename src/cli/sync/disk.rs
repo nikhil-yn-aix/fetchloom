@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use super::Scope;
-use super::place::local;
+use super::place::{is_marker_form, local};
 use crate::cache::{self, Cache};
 use crate::digest::{Block, Sha256};
 use crate::error::Error;
@@ -59,8 +59,11 @@ pub(crate) struct Survey {
     /// takes another spelling.
     alone_index: OnceLock<HashSet<String>>,
     /// whether hashing found files as new as the state unchanged, so a state written now settles
-    /// them for later runs, or a record moved to another spelling of its path.
+    /// them for later runs, or a record moved to another spelling of its path, or a data folder
+    /// link was first followed, which the state is to record.
     pub(crate) needs_writing: bool,
+    /// the data folder links the survey followed into folders `data_links` lists.
+    pub(crate) followed: Vec<crate::project::Followed>,
     /// files under the hidden names placement stages files in.
     temporaries: Vec<String>,
     /// what else the data folder holds: folders, and links and special files, which the survey
@@ -85,6 +88,9 @@ pub(crate) struct Survey {
     pub(crate) marks: HashMap<String, Mark>,
     /// whether the data folder was not there when the listing began, as after it was moved away.
     pub(crate) data_gone: bool,
+    /// for an add pinning an output, its folder and whether git tracks the person's files there
+    /// now, which the run's markers follow over the state's record of the last pin.
+    pub(crate) git_keeps: Option<(String, bool)>,
 }
 
 /// what stands where fetchloom made a folder's .gitignore, by the state's record.
@@ -330,8 +336,9 @@ impl Survey {
         level: Level,
     ) -> Result<Survey, Error> {
         let data_dir = folders.data_dir.as_str();
+        let mut followed = Vec::new();
         for folder in folders.all() {
-            project.refuse_linked_data_dir(folder)?;
+            followed.extend(project.refuse_linked_data_dir(folder)?);
         }
         if let Some(cache) = crate::cli::cache_folder() {
             project.refuse_cache_overlap(data_dir, &cache, false)?;
@@ -388,6 +395,7 @@ impl Survey {
             alone,
             alone_index: OnceLock::new(),
             needs_writing: false,
+            followed: Vec::new(),
             temporaries,
             entries,
             holding: OnceLock::new(),
@@ -397,7 +405,14 @@ impl Survey {
             outside: Vec::new(),
             marks,
             data_gone,
+            git_keeps: None,
         };
+        for link in followed.iter().filter(|link| link.first) {
+            let found = link.found.to_string_lossy().into_owned();
+            survey.state.followed.insert(link.path.clone(), found);
+            survey.needs_writing = true;
+        }
+        survey.followed = followed;
         let other_device = !survey.state.files.is_empty()
             && apart(&native(&project.root, data_dir), &project.own_folder());
         survey.hash_racy(&project.root, written, other_device);
@@ -908,6 +923,12 @@ impl Survey {
     pub(crate) fn is_marker(&self, path: &str) -> bool {
         path.strip_suffix("/.gitignore")
             .is_some_and(|folder| self.state.markers.contains_key(folder))
+    }
+
+    /// whether `path`, a listed file, is a .gitignore in the form fetchloom writes its marker in,
+    /// whatever the state records, as one a renamed folder took along.
+    pub(crate) fn in_marker_form(&self, path: &str) -> bool {
+        path.rsplit('/').next() == Some(".gitignore") && is_marker_form(&native(&self.root, path))
     }
 
     /// the files an interrupted placement left under the hidden names it stages files in, which

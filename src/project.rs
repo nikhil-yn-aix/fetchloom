@@ -51,6 +51,10 @@ pub(crate) struct Project {
     pub(crate) root: PathBuf,
     /// the folders its data folder may be a link into on this machine.
     pub(crate) data_links: DataLinks,
+    /// the folder an output's capture pins in this run, as the project names it: on a data folder
+    /// link's first follow its files are this project's, as the person claims them and a capture
+    /// only reads them.
+    pub(crate) captured: Option<String>,
 }
 
 /// the project lock, held while a command changes the project. dropping it lets others in.
@@ -290,6 +294,7 @@ impl Project {
         Project {
             root,
             data_links: DataLinks::default(),
+            captured: None,
         }
     }
 
@@ -501,12 +506,7 @@ impl Project {
     ) -> (State, u64) {
         static TOLD: std::sync::Once = std::sync::Once::new();
         let span = tracing::debug_span!("read_state", bytes = tracing::field::Empty).entered();
-        let here = Folder::of(&self.root);
-        let is_ours = |recorded: Option<&Folder>| {
-            recorded
-                .zip(here.as_ref())
-                .is_some_and(|(recorded, here)| recorded.matches(here))
-        };
+        let is_ours = self.is_ours();
         let (state, written) = opened
             .and_then(|(mut file, found)| {
                 let (state, bytes) = read(&mut file, found.size, &is_ours)?;
@@ -526,6 +526,31 @@ impl Project {
         let mut kept = State::default();
         kept.markers = state.markers;
         (kept, 0)
+    }
+
+    /// whether the folder a state names, `recorded`, is this project's folder as it is now.
+    fn is_ours(&self) -> impl Fn(Option<&Folder>) -> bool {
+        let here = Folder::of(&self.root);
+        move |recorded: Option<&Folder>| {
+            recorded
+                .zip(here.as_ref())
+                .is_some_and(|(recorded, here)| recorded.matches(here))
+        }
+    }
+
+    /// [`State::copied`] of the state: the files it records as placed, of the paths at or below
+    /// `folders` that `keep` accepts, each with its dataset, when it was written for another
+    /// folder, as a copy of the project brings it. they only say which files to try. none from
+    /// this folder's own state, or from a missing or unreadable one.
+    pub(crate) fn copied_records(
+        &self,
+        folders: &[String],
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Vec<(String, String)> {
+        let is_ours = self.is_ours();
+        self.open_state()
+            .and_then(|(mut file, _)| State::copied(&mut file, folders, keep, &is_ours))
+            .unwrap_or_default()
     }
 
     /// fetchloom's own folder in the project, which holds no data a person works with.
@@ -1000,22 +1025,55 @@ impl Project {
         self.data_folder(manifest, false)
     }
 
-    /// refuses a data folder `data_dir` that a link leads to, unless [`follow`] follows it, before
-    /// anything reads in it.
-    pub(crate) fn refuse_linked_data_dir(&self, data_dir: &str) -> Result<(), Error> {
-        let mut folder = self.root.clone();
-        let mut link = None;
-        for part in data_dir.split('/') {
-            folder.push(part);
-            if fs::symlink_metadata(&folder).is_ok_and(|metadata| metadata.file_type().is_symlink())
-            {
-                follow(&folder, &mut link, &self.data_links)?;
+    /// refuses a data folder `data_dir` that a link leads to, unless [`Project::follow`] follows
+    /// it, before anything reads in it, so a placer then opens the folder found there. the link it
+    /// followed, if any.
+    pub(crate) fn refuse_linked_data_dir(&self, data_dir: &str) -> Result<Option<Followed>, Error> {
+        let (folder, followed) = self.link_to(data_dir)?;
+        if let Some(link) = &followed {
+            crate::place::open_at(&link.at, link.found.clone()).map_err(|err| {
+                Error::io(format_args!("could not read {}", link.at.display()), &err)
+            })?;
+            if folder.is_dir() {
+                remember(&folder)?;
             }
         }
-        if link.is_some() && folder.is_dir() {
-            remember(&folder)?;
+        Ok(followed)
+    }
+
+    /// the folder `data_dir`, in the project, and the one link on the way to it, as
+    /// [`Project::follow`] follows it, opening nothing there yet.
+    fn link_to(&self, data_dir: &str) -> Result<(PathBuf, Option<Followed>), Error> {
+        let mut folder = self.root.clone();
+        let mut path = String::new();
+        let mut followed = None;
+        for part in data_dir.split('/') {
+            folder.push(part);
+            path = if path.is_empty() {
+                part.to_owned()
+            } else {
+                format!("{path}/{part}")
+            };
+            if fs::symlink_metadata(&folder).is_ok_and(|metadata| metadata.file_type().is_symlink())
+            {
+                self.follow(&folder, &path, &mut followed)?;
+            }
         }
-        Ok(())
+        Ok((folder, followed))
+    }
+
+    /// where the data folder `data_dir` is when [`Project::follow`] follows the one link on the
+    /// way to it: below the folder that link leads to, which the state records at its first
+    /// follow. none when no link is on the way. it takes nothing over, so that first follow stays
+    /// the survey's to check and record.
+    pub(crate) fn followed_folder(&self, data_dir: &str) -> Result<Option<PathBuf>, Error> {
+        let (_, followed) = self.link_to(data_dir)?;
+        Ok(followed.map(|link| {
+            let below = data_dir[link.path.len()..].split('/');
+            below
+                .filter(|part| !part.is_empty())
+                .fold(link.found, |folder, part| folder.join(part))
+        }))
     }
 
     /// refuses a data folder `data_dir`, or an output's folder when `output` says it is one, that
@@ -1062,14 +1120,13 @@ impl Project {
     }
 
     fn data_folder(&self, manifest: &Manifest, create: bool) -> Result<PathBuf, Error> {
+        // the one link on the way is checked whole before any folder is made through it
+        let linked = self.refuse_linked_data_dir(&manifest.data_dir)?.is_some();
         let mut folder = self.root.clone();
-        let mut link = None;
         for part in manifest.data_dir.split('/') {
             folder.push(part);
             match fs::symlink_metadata(&folder) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    follow(&folder, &mut link, &self.data_links)?;
-                }
+                Ok(metadata) if metadata.file_type().is_symlink() => {}
                 Ok(metadata) if !metadata.is_dir() => {
                     return Err(Error::new(
                         Kind::ProjectInvalid,
@@ -1097,10 +1154,120 @@ impl Project {
                 }
             }
         }
-        if link.is_some() {
+        if linked {
             remember(&folder)?;
         }
         Ok(folder)
+    }
+
+    /// follows the link at `folder`, `path` in the project, on the way to the data folder, as a
+    /// person on a cluster links `data` to scratch: the first link there, when the folder it leads
+    /// to exists and lies in a folder `data_links` lists and in no other project's folder. a link a
+    /// cloned project brings could aim placement anywhere, another project's data folder too, so
+    /// any other is refused, a second one included, and placing refuses a first follow into a
+    /// folder holding what a run could harm. the folder a link leads to is never made: one that is
+    /// gone may be on a disk not mounted now.
+    fn follow(
+        &self,
+        folder: &Path,
+        path: &str,
+        followed: &mut Option<Followed>,
+    ) -> Result<(), Error> {
+        if let Some(first) = followed {
+            return Err(Error::new(
+                Kind::ProjectInvalid,
+                format!(
+                    "{} is a second link on the way to the data folder, and fetchloom follows only the one at {}",
+                    folder.display(),
+                    first.at.display()
+                ),
+            )
+            .help("replace the second link with a real folder"));
+        }
+        let found = match fs::canonicalize(folder) {
+            Ok(found) => found,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let leads = fs::read_link(folder).map_or_else(
+                    |_| folder.to_path_buf(),
+                    |to| {
+                        folder
+                            .parent()
+                            .map_or_else(|| to.clone(), |parent| parent.join(&to))
+                    },
+                );
+                return Err(Error::new(
+                    Kind::ProjectInvalid,
+                    format!(
+                        "{} is a link to {}, which does not exist: its disk may be unmounted",
+                        folder.display(),
+                        crate::machine::plain(&leads).display()
+                    ),
+                )
+                .help("mount the disk that holds it, or point the link at a folder that exists, since fetchloom never makes the folder a link leads to"));
+            }
+            Err(err) => {
+                return Err(Error::io(
+                    format_args!("could not follow the link {}", folder.display()),
+                    &err,
+                ));
+            }
+        };
+        let shown = crate::machine::plain(&found);
+        if !found.is_dir() {
+            return Err(Error::new(
+                Kind::ProjectInvalid,
+                format!(
+                    "{} is a link to {}, a file where the data folder should be",
+                    folder.display(),
+                    shown.display()
+                ),
+            )
+            .help("point the link at a folder"));
+        }
+        let Some(listed) = self
+            .data_links
+            .folders
+            .iter()
+            .filter_map(|entry| fs::canonicalize(entry).ok())
+            .find(|entry| found.starts_with(entry))
+        else {
+            return Err(unlisted(folder, &shown, &self.data_links));
+        };
+        if let Some(other) = self.other_project(&found, &listed) {
+            return Err(taken(folder, &shown, &crate::machine::plain(&other)));
+        }
+        let first = self.first_follow(path, &found);
+        *followed = Some(Followed {
+            at: folder.to_path_buf(),
+            path: path.to_owned(),
+            found,
+            first,
+        });
+        Ok(())
+    }
+
+    /// whether following the link `path` in the project to `found` is its first follow: the state
+    /// records the link leading elsewhere or nowhere.
+    fn first_follow(&self, path: &str, found: &Path) -> bool {
+        let recorded = self.state_within(&[], &|_| false).0.followed.remove(path);
+        recorded.as_deref() != Some(&*found.to_string_lossy())
+    }
+
+    /// the folder of another project that `found`, the folder a data folder link leads to, lies
+    /// in, up to `listed`, the listed folder that holds it: one holding data.toml or a .fetchloom
+    /// folder, other than this project's own.
+    fn other_project(&self, found: &Path, listed: &Path) -> Option<PathBuf> {
+        let own = fs::canonicalize(&self.root).ok();
+        found
+            .ancestors()
+            .take_while(|folder| folder.starts_with(listed))
+            .find(|folder| {
+                own.as_deref() != Some(*folder)
+                    && [manifest::FILE, FOLDER]
+                        .iter()
+                        .any(|name| fs::symlink_metadata(folder.join(name)).is_ok())
+            })
+            .map(Path::to_path_buf)
     }
 
     /// the .fetchloom folder, which tells git to ignore it with a .gitignore made where none
@@ -1498,7 +1665,17 @@ pub(crate) struct DataLinks {
     pub(crate) from_variable: bool,
 }
 
-/// notes the data folder at `folder`, reached through a link [`follow`] followed, so a placer
+/// a data folder link a run followed: where it is, its path in the project, the folder it led
+/// to, resolved, and whether this was its first follow, which the state is to record.
+#[derive(Clone, Debug)]
+pub(crate) struct Followed {
+    pub(crate) at: PathBuf,
+    pub(crate) path: String,
+    pub(crate) found: PathBuf,
+    pub(crate) first: bool,
+}
+
+/// notes the data folder at `folder`, reached through a link [`Project::follow`] followed, so a placer
 /// opens the folder found there now, whatever the link says by then.
 fn remember(folder: &Path) -> Result<(), Error> {
     let found = fs::canonicalize(folder)
@@ -1507,73 +1684,19 @@ fn remember(folder: &Path) -> Result<(), Error> {
         .map_err(|err| Error::io(format_args!("could not read {}", folder.display()), &err))
 }
 
-/// follows the link at `folder` on the way to the data folder, as a person on a cluster links
-/// `data` to scratch: the first link there, when the folder it leads to exists and lies in a
-/// folder `data_links` lists. a link a cloned project brings could aim placement anywhere, so any
-/// other is refused, a second one included, and the folder a link leads to is never made: one
-/// that is gone may be on a disk not mounted now.
-fn follow(folder: &Path, link: &mut Option<PathBuf>, listed: &DataLinks) -> Result<(), Error> {
-    if let Some(first) = link {
-        return Err(Error::new(
-            Kind::ProjectInvalid,
-            format!(
-                "{} is a second link on the way to the data folder, and fetchloom follows only the one at {}",
-                folder.display(),
-                first.display()
-            ),
-        )
-        .help("replace the second link with a real folder"));
-    }
-    let found = match fs::canonicalize(folder) {
-        Ok(found) => found,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let leads = fs::read_link(folder).map_or_else(
-                |_| folder.to_path_buf(),
-                |to| {
-                    folder
-                        .parent()
-                        .map_or_else(|| to.clone(), |parent| parent.join(&to))
-                },
-            );
-            return Err(Error::new(
-                Kind::ProjectInvalid,
-                format!(
-                    "{} is a link to {}, which does not exist: its disk may be unmounted",
-                    folder.display(),
-                    crate::machine::plain(&leads).display()
-                ),
-            )
-            .help("mount the disk that holds it, or point the link at a folder that exists, since fetchloom never makes the folder a link leads to"));
-        }
-        Err(err) => {
-            return Err(Error::io(
-                format_args!("could not follow the link {}", folder.display()),
-                &err,
-            ));
-        }
-    };
-    let shown = crate::machine::plain(&found);
-    if !found.is_dir() {
-        return Err(Error::new(
-            Kind::ProjectInvalid,
-            format!(
-                "{} is a link to {}, a file where the data folder should be",
-                folder.display(),
-                shown.display()
-            ),
-        )
-        .help("point the link at a folder"));
-    }
-    let inside = listed
-        .folders
-        .iter()
-        .filter_map(|entry| fs::canonicalize(entry).ok())
-        .any(|entry| found.starts_with(entry));
-    if !inside {
-        return Err(unlisted(folder, &shown, listed));
-    }
-    *link = Some(folder.to_path_buf());
-    Ok(())
+/// the refusal of the link at `folder` to `found`, a folder `listed` holds, which lies in the
+/// project at `other`.
+fn taken(folder: &Path, found: &Path, other: &Path) -> Error {
+    Error::new(
+        Kind::ProjectInvalid,
+        format!(
+            "{} is a link to {}, which lies in the project at {}, so fetchloom places nothing through it",
+            folder.display(),
+            found.display(),
+            other.display()
+        ),
+    )
+    .help("point the link at a folder of this project's own, outside every other project's folder")
 }
 
 /// the refusal of the link at `folder` to `found`, which no folder `listed` holds, with how to

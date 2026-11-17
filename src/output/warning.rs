@@ -67,6 +67,9 @@ pub(crate) enum Warning {
     /// a dataset places a .gitignore of its own at the top of its folder, where fetchloom would keep
     /// the one that hides the folder from git, and no line of the project's .gitignore hides it.
     GitDatasetUnignored,
+    /// git sees a data folder link fetchloom follows, which no line of the project's .gitignore
+    /// hides, so a commit takes it and each clone then refuses it.
+    GitDataLinkUnignored,
     /// files an import read are in the git work tree, where a commit takes or keeps them.
     GitImportInTree,
     /// git does not have lists in data.lock.d that data.lock names.
@@ -97,6 +100,9 @@ pub(crate) enum Warning {
     /// an output's folder changed since it was pinned: a file changed, added or removed, so sync
     /// left it whole and push sends the pinned files.
     OutputChanged,
+    /// an output's files are in no cache or mirror this machine reaches, as in a clone of the
+    /// project that made it, so sync leaves it out and places the rest.
+    OutputElsewhere,
     /// a path starts with a folder named `~`, which is not the home folder there.
     PathTilde,
     /// a removal deletes files that were already there when fetchloom adopted them.
@@ -191,6 +197,7 @@ impl Warning {
             Warning::ExportLeftOut => "export.left_out",
             Warning::GitDataFolderIgnored => "git.data_folder_ignored",
             Warning::GitDatasetUnignored => "git.dataset_unignored",
+            Warning::GitDataLinkUnignored => "git.data_link_unignored",
             Warning::GitImportInTree => "git.import_in_tree",
             Warning::GitLockPartUntracked => "git.lock_part_untracked",
             Warning::ImportSkipped => "import.skipped",
@@ -205,6 +212,7 @@ impl Warning {
             Warning::NetworkPrivateOrigin => "network.private_origin",
             Warning::NetworkRetry => "network.retry",
             Warning::OutputChanged => "output.changed",
+            Warning::OutputElsewhere => "output.elsewhere",
             Warning::PathTilde => "path.tilde",
             Warning::PlaceAdoptedRemoved => "place.adopted_removed",
             Warning::PlaceBlocked => "place.blocked",
@@ -284,6 +292,7 @@ mod tests {
             ExportLeftOut,
             GitDataFolderIgnored,
             GitDatasetUnignored,
+            GitDataLinkUnignored,
             GitImportInTree,
             GitLockPartUntracked,
             ImportSkipped,
@@ -298,6 +307,7 @@ mod tests {
             NetworkPrivateOrigin,
             NetworkRetry,
             OutputChanged,
+            OutputElsewhere,
             PathTilde,
             PlaceAdoptedRemoved,
             PlaceBlocked,

@@ -68,7 +68,7 @@ pub(crate) fn open_at(folder: &Path, found: PathBuf) -> io::Result<()> {
 }
 
 /// where a placer rooted at `root`, absolute, opens it, as [`open_at`] noted.
-fn opened_at(root: &Path) -> Option<PathBuf> {
+pub(crate) fn opened_at(root: &Path) -> Option<PathBuf> {
     OPENED_AT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -266,7 +266,7 @@ impl Unlinked {
             Self::OtherDrive => Because {
                 said: format!("the cache is on another drive than {place}, so {subject} copied"),
                 help: Some(format!(
-                    "to link files instead, set FETCHLOOM_CACHE to a folder on the drive of {place}, or move {place} to the cache's drive. see https://nikhil-yn-aix.github.io/fetchloom/user/concepts/cache-and-placement/#links-need-one-drive"
+                    "to link files instead, set FETCHLOOM_CACHE to a folder on the drive of {place}. see https://nikhil-yn-aix.github.io/fetchloom/user/concepts/cache-and-placement/#links-need-one-drive"
                 )),
             },
         }

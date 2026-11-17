@@ -73,10 +73,17 @@ pub(super) struct Status {
     /// why the files in place of each of `not_unpacked` that has some cannot stand for it.
     #[serde(skip)]
     unproven: HashMap<String, String>,
+    /// the outputs whose folders hold other files than their pins, as sync judges them.
+    #[serde(skip)]
+    changed_outputs: Vec<place::ChangedOutput>,
     /// the imports with a file of `missing` whose bytes this machine's cache lacks, with those
     /// files: no link fetches them, so no sync places them.
     #[serde(skip)]
     imported_elsewhere: BTreeMap<String, Vec<String>>,
+    /// each output's folder as a command run here names it, by name, for the step that pins it
+    /// again and the line that says it was made on another machine.
+    #[serde(skip)]
+    outputs: BTreeMap<String, String>,
     /// datasets `fetchloom drop` freed on this machine, which a plain sync leaves out.
     dropped: Vec<String>,
     /// those of `dropped` no source gives back: imports.
@@ -187,7 +194,7 @@ pub(super) fn run(context: &Context, verify: bool, strict: bool) -> Result<Statu
                 status.pins_lockless
             ));
         } else {
-            tell_imports(output, &status.imports);
+            tell_imports(output, &status);
         }
         if !status.lockless && status.needs_sync() {
             let does = match (status.places(), status.unneeded.is_empty()) {
@@ -204,7 +211,7 @@ pub(super) fn run(context: &Context, verify: bool, strict: bool) -> Result<Statu
                 super::project::command("sync")
             ));
         }
-        tell_imported_elsewhere(output, (&project, &manifest), &status.imported_elsewhere);
+        tell_imported_elsewhere(output, &status);
         tell_repairs(output, &status);
     }
     if status.unfinished > 0 {
@@ -221,8 +228,7 @@ pub(super) fn run(context: &Context, verify: bool, strict: bool) -> Result<Statu
         ));
     }
     if strict {
-        let outputs = changed_outputs(&status, &manifest, &project.root);
-        ready::ready_by(&ready::of_status(&status, &outputs), &|line| {
+        ready::ready_by(&ready::of_status(&status), &|line| {
             status.only_sync_of(line)
         })
         .map_err(|error| error.with_report(&status))?;
@@ -230,15 +236,20 @@ pub(super) fn run(context: &Context, verify: bool, strict: bool) -> Result<Statu
     Ok(status)
 }
 
-/// the outputs whose folders `status` found holding other files than their pins, counted from the
-/// lists a person reads: a file of other bytes or in a file's way, one no pin places, one gone.
+/// the outputs whose folders `status` found holding other files than their pins, as sync judges
+/// them, counted from the lists a person reads: a file of other bytes or in a file's way, one no
+/// pin places, one gone. where the author's own files are, as `state` records the capture, a file
+/// of another pin is a change too, and so is a pinned file never there, as after a branch switch.
 fn changed_outputs(
     status: &Status,
     manifest: &Manifest,
     root: &std::path::Path,
+    state: &crate::project::state::State,
 ) -> Vec<place::ChangedOutput> {
     let here = std::env::current_dir().unwrap_or_else(|_| root.to_path_buf());
     let up = super::up_to(root, &here);
+    let authored = place::authored(state);
+    let adopted = |path: &&String| state.files.get(*path).is_some_and(|placed| placed.adopted);
     manifest
         .datasets
         .iter()
@@ -249,23 +260,24 @@ fn changed_outputs(
                 paths.filter(|path| disk::is_inside(path, at)).count() as u64
             };
             let blocked = status.blocked.iter().map(|blocker| &blocker.path);
-            let output = place::ChangedOutput {
-                name: name.clone(),
-                at: at.to_owned(),
-                shown: format!("{up}{at}"),
-                changed: count(
-                    &mut status
-                        .edited
-                        .iter()
-                        .chain(&status.untracked)
-                        .chain(&status.damaged)
-                        .chain(blocked),
-                ),
-                added: count(&mut status.extra.iter()),
-                removed: count(&mut status.missing.iter()),
-                change: String::new(),
-                told: false,
-            };
+            let ours = authored.contains(name.as_str());
+            let mut output = place::ChangedOutput::new(name, at, format!("{up}{at}"));
+            output.changed = count(
+                &mut status
+                    .edited
+                    .iter()
+                    .chain(&status.untracked)
+                    .chain(&status.damaged)
+                    .chain(blocked)
+                    .chain(status.outdated.iter().filter(adopted)),
+            );
+            output.added = count(&mut status.extra.iter());
+            output.removed = count(
+                &mut status
+                    .missing
+                    .iter()
+                    .filter(|path| ours || state.files.contains_key(*path)),
+            );
             (output.changed + output.added + output.removed > 0).then_some(output)
         })
         .collect()
@@ -285,7 +297,27 @@ fn tell_repairs(output: &Output, status: &Status) {
             super::project::command("sync --verify")
         ));
     }
-    if !status.edited.is_empty() || !status.untracked.is_empty() || !status.blocked.is_empty() {
+    // an output's rerun is pinned as it is, which comes first; --force discards it
+    for changed in &status.changed_outputs {
+        let name = &changed.name;
+        output.hint(&format!(
+            "{} changed since {name} was pinned: `{}` pins it as it is now, or `{}` discards the changes",
+            changed.shown,
+            super::project::command(&format!(
+                "add {} --as {name}",
+                crate::suggested::shell_word(&changed.shown)
+            )),
+            super::project::command(&format!("sync --force {name}"))
+        ));
+    }
+    let blocked = status.blocked.iter().map(|blocker| &blocker.path);
+    if status
+        .edited
+        .iter()
+        .chain(&status.untracked)
+        .chain(blocked)
+        .any(|path| !status.left_whole(path))
+    {
         output.hint(&format!(
             "{first}save any changes you need, then use `{}` to replace edited or conflicting files at paths in data.lock",
             super::project::command("sync --force")
@@ -309,14 +341,15 @@ fn tell_repairs(output: &Output, status: &Status) {
     }
 }
 
-/// how to pin each import of `imports`, which no sync pins, by the words a sync refuses it with:
+/// how to pin each import of `status`, which no sync pins, by the words a sync refuses it with:
 /// an import whose entry changed since data.lock pinned it, or one data.lock holds no pin of.
-fn tell_imports(output: &Output, imports: &BTreeMap<String, bool>) {
-    for (name, pinned) in imports {
+fn tell_imports(output: &Output, status: &Status) {
+    for (name, pinned) in &status.imports {
+        let at = status.outputs.get(name).map(String::as_str);
         let refused = if *pinned {
-            crate::source::local::changed(name)
+            crate::source::local::changed(name, at)
         } else {
-            crate::source::local::unpinned(name)
+            crate::source::local::unpinned(name, at)
         };
         if let Some(help) = refused.help {
             output.hint(&help);
@@ -324,37 +357,18 @@ fn tell_imports(output: &Output, imports: &BTreeMap<String, bool>) {
     }
 }
 
-/// how to bring the missing files of each import of `lacking`, which no sync fetches. an output,
-/// made on another machine, comes from a mirror, or from running its pipeline here.
-fn tell_imported_elsewhere(
-    output: &Output,
-    (project, manifest): (&Project, &Manifest),
-    lacking: &BTreeMap<String, Vec<String>>,
-) {
-    let (outputs, names): (Vec<&str>, Vec<&str>) =
-        lacking.keys().map(String::as_str).partition(|name| {
-            manifest
-                .datasets
-                .get(*name)
-                .is_some_and(manifest::Entry::is_output)
-        });
+/// how to bring the missing files of each import of `status` whose bytes this machine lacks,
+/// which no sync fetches. an output, made on another machine, comes from a mirror, or from
+/// running its pipeline here.
+fn tell_imported_elsewhere(output: &Output, status: &Status) {
+    let (outputs, names): (Vec<&str>, Vec<&str>) = status
+        .imported_elsewhere
+        .keys()
+        .map(String::as_str)
+        .partition(|name| status.outputs.contains_key(*name));
     let made = match outputs.as_slice() {
         [] => None,
-        [one] => {
-            let here = std::env::current_dir().unwrap_or_else(|_| project.root.clone());
-            let at = format!(
-                "{}{}",
-                super::up_to(&project.root, &here),
-                plan::folder(manifest, one)
-            );
-            Some(format!(
-                "{one} was made on another machine, so only a mirror that holds its files brings them here, or your pipeline run here, then `{}`",
-                super::project::command(&format!(
-                    "add {} --as {one}",
-                    crate::suggested::shell_word(&at)
-                ))
-            ))
-        }
+        [one] => Some(ready::made_elsewhere(one, &status.outputs[*one])),
         many => Some(format!(
             "{} were made on another machine, so only a mirror that holds their files brings them here, or your pipeline run here, then `{}` for each",
             units::listed(many, "and"),
@@ -618,13 +632,8 @@ fn planned<'l>(
             .map(|(dataset, file)| ((*dataset).to_owned(), *file))
             .collect();
         let unknown = archives::of(lock, unknown);
-        let found = PlacedArchives::find(
-            &project.root,
-            (manifest, lock),
-            survey,
-            &unknown,
-            (threads, stop),
-        )?;
+        let found =
+            PlacedArchives::find(project, (manifest, lock), survey, &unknown, (threads, stop))?;
         status.unproven = found.unproven();
         if !found.is_empty() {
             planned = found.plan(manifest, lock, cache)?;
@@ -709,6 +718,7 @@ fn check(
         renamed,
         waiting,
         imports,
+        outputs: output_folders(project, &manifest),
         pins_lockless: if lockless {
             super::project::unpinned(&manifest)
         } else {
@@ -732,6 +742,7 @@ fn check(
         status.kept_copies = kept_copies(&status.extra, &recorded);
         status.set_aside = set_aside(&status.extra, &survey);
         sort_extra(&mut status, &plan::Owned::of(&manifest));
+        status.changed_outputs = changed_outputs(&status, &manifest, &project.root, &survey.state);
         return Ok((status, manifest, lock_text));
     }
     let planned = planned(
@@ -766,7 +777,21 @@ fn check(
     let listed: HashSet<&String> = status.damaged.iter().collect();
     status.hashed_only.retain(|path| listed.contains(path));
     drop(planned);
+    status.changed_outputs = changed_outputs(&status, &manifest, &project.root, &survey.state);
     Ok((status, manifest, lock_text))
+}
+
+/// the folder of each output of `manifest`, by name, as a command run here names it.
+fn output_folders(project: &Project, manifest: &Manifest) -> BTreeMap<String, String> {
+    manifest
+        .datasets
+        .iter()
+        .filter(|(_, entry)| entry.is_output())
+        .map(|(name, _)| {
+            let at = plan::folder(manifest, name);
+            (name.clone(), super::folder_from_here(&project.root, &at))
+        })
+        .collect()
 }
 
 /// `manifest` as a plain sync places it, without the datasets dropped here, which `status` names:
@@ -1118,7 +1143,7 @@ fn extra(survey: &Survey, wanted: &HashSet<&str>, manifest: &Manifest) -> Vec<St
         .keys()
         .filter(|path| !wanted.contains(path.as_str()) && !leftovers.contains(path))
         .filter(|path| !survey.made_by_system(path))
-        .filter(|path| !place::passed_over(manifest, path))
+        .filter(|path| !place::passed_over(manifest, survey, path))
         .cloned()
         .collect();
     extra.sort();
@@ -1228,7 +1253,17 @@ impl Status {
     /// whether a file of `missing` is one a sync can bring, as no import this cache lacks is.
     fn fetchable_missing(&self) -> bool {
         let elsewhere: HashSet<&String> = self.imported_elsewhere.values().flatten().collect();
-        self.missing.iter().any(|path| !elsewhere.contains(path))
+        self.missing
+            .iter()
+            .any(|path| !elsewhere.contains(path) && !self.left_whole(path))
+    }
+
+    /// whether `path` is in the folder of an output a sync leaves whole, as it changed since it
+    /// was pinned.
+    fn left_whole(&self, path: &str) -> bool {
+        self.changed_outputs
+            .iter()
+            .any(|changed| disk::is_inside(path, &changed.at))
     }
 
     /// whether a sync has more to do than remove what no dataset needs: pin, place or put back.
@@ -1241,12 +1276,15 @@ impl Status {
                 .any(|name| !self.waiting.contains_key(name) && !self.imports.contains_key(name))
             || self.fetchable_missing()
             || !self.not_unpacked.is_empty()
-            || !self.outdated.is_empty()
-            || !self.untracked.is_empty()
+            || self
+                .outdated
+                .iter()
+                .chain(&self.untracked)
+                .any(|path| !self.left_whole(path))
             || self
                 .damaged
                 .iter()
-                .any(|path| !self.hashed_only.contains(path))
+                .any(|path| !self.hashed_only.contains(path) && !self.left_whole(path))
     }
 }
 
@@ -1356,6 +1394,13 @@ fn tell_unlocked(output: &Output, status: &Status) {
                 "data.lock pins it as {old}, which data.toml does not have, and {} keeps that pin under this name without asking the source",
                 status.a_sync()
             ),
+            (None, Some(true)) if status.outputs.contains_key(name) => {
+                "an output, so a change to its entry in data.toml takes a new pin of its folder"
+                    .to_owned()
+            }
+            (None, Some(false)) if status.outputs.contains_key(name) => {
+                "an output, and data.lock holds no pin of it".to_owned()
+            }
             (None, Some(true)) => {
                 "imported from files, so a change to its entry in data.toml cannot pin other files"
                     .to_owned()

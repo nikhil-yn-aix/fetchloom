@@ -72,6 +72,11 @@ pub(crate) struct State {
     /// file goes unrecorded, and only one holding that is fetchloom's to rewrite or delete.
     #[serde(default)]
     pub(crate) markers: BTreeMap<String, String>,
+    /// the folder each data folder link led to when fetchloom first followed it, resolved, by the
+    /// link's path in the project: a link still leading there is this project's own, and one
+    /// leading elsewhere is checked as at first.
+    #[serde(default)]
+    pub(crate) followed: BTreeMap<String, String>,
     /// what runs told a person once, so later runs say it again only of a new subject.
     #[serde(default)]
     pub(crate) told: Told,
@@ -99,6 +104,21 @@ pub(crate) enum Once {
     /// an output whose folder changed since it was pinned, which sync leaves whole: the output
     /// and what changed in its folder, so a new change is told of again.
     Output,
+    /// a data folder link git sees, with the .gitignore line that hides it: the line.
+    Link,
+    /// an output's folder git tracked the person's files in when it was last pinned, which git
+    /// keeps, so fetchloom makes no marker there: the folder.
+    Tracked,
+    /// a dataset folder a `*` .gitignore of fetchloom's keeps out of git, the person's files there
+    /// too, as said to a person in git: the folder, so one a pipeline writes again is not told of
+    /// again.
+    Hidden,
+    /// a dataset folder whose .gitignore of fetchloom's names the datasets' entries, so the
+    /// person's files there stay in git, as said to a person in git: the folder.
+    Named,
+    /// an output whose files no cache or mirror this machine reaches holds, as made on another
+    /// machine: the output and its pinned tree, so a new pin is told of again.
+    Elsewhere,
 }
 
 impl Once {
@@ -112,6 +132,11 @@ impl Once {
             Once::Unnamed => "unnamed",
             Once::RPackage => "r_package",
             Once::Output => "output",
+            Once::Link => "link",
+            Once::Tracked => "tracked",
+            Once::Hidden => "hidden",
+            Once::Named => "named",
+            Once::Elsewhere => "elsewhere",
         }
     }
 }
@@ -350,6 +375,29 @@ impl State {
         reading.streamed(&|_| true, ours)
     }
 
+    /// each file the state in `file` records as placed, of the paths at or below `folders` that
+    /// `keep` accepts, read as [`State::read_within`] reads them, with the dataset it was placed
+    /// for, when the state was written for a folder `ours` refuses, as a copy of the project brings
+    /// it. anyone could have written such a state, so these only say which files to try, never
+    /// what one holds. none from a state of this folder, or one that is no state of this version.
+    /// fails when `file` cannot be read.
+    pub(crate) fn copied(
+        file: &mut (impl Read + Seek),
+        folders: &[String],
+        keep: &dyn Fn(&str) -> bool,
+        ours: &dyn Fn(Option<&Folder>) -> bool,
+    ) -> io::Result<Vec<(String, String)>> {
+        let (state, _) = State::read_within(file, folders, keep, &|_| true)?;
+        if !state.was_read() || ours(state.folder.as_ref()) {
+            return Ok(Vec::new());
+        }
+        Ok(state
+            .files
+            .into_iter()
+            .map(|(path, placed)| (path, placed.dataset))
+            .collect())
+    }
+
     /// drops the mark of each dataset `manifest` no longer has, and says whether any went.
     pub(crate) fn forget_removed(&mut self, manifest: &Manifest) -> bool {
         let before = (self.dropped.len(), self.freeing.len());
@@ -443,6 +491,10 @@ impl State {
             out.extend_from_slice(br#","markers":"#);
             serde_json::to_writer(&mut *out, &self.markers)?;
         }
+        if !self.followed.is_empty() {
+            out.extend_from_slice(br#","followed":"#);
+            serde_json::to_writer(&mut *out, &self.followed)?;
+        }
         if !self.told.is_empty() {
             out.extend_from_slice(br#","told":"#);
             serde_json::to_writer(&mut *out, &self.told)?;
@@ -479,7 +531,7 @@ impl<'de> serde::de::Visitor<'de> for Only<'_> {
         let (mut version, mut files, mut synced) = (None, false, false);
         let (mut dropped, mut freeing, mut folder, mut aside, mut replacing, mut uncached) =
             (false, false, false, false, false, false);
-        let (mut markers, mut told) = (false, false);
+        let (mut markers, mut followed, mut told) = (false, false, false);
         while let Some(key) = map.next_key::<String>()? {
             let twice = match key.as_str() {
                 "version" => version.replace(map.next_value()?).is_some(),
@@ -518,6 +570,10 @@ impl<'de> serde::de::Visitor<'de> for Only<'_> {
                 "markers" => {
                     state.markers = map.next_value()?;
                     std::mem::replace(&mut markers, true)
+                }
+                "followed" => {
+                    state.followed = map.next_value()?;
+                    std::mem::replace(&mut followed, true)
                 }
                 "told" => {
                     state.told = map.next_value()?;
@@ -608,8 +664,8 @@ type Block = (String, u64, u64);
 
 /// what follows the records: the settled sync, the dropped datasets and those
 /// whose drop has not freed the cache yet, the folder, the files kept aside, those being replaced,
-/// what the cache lacked of the copies, the folders fetchloom marked for git, what runs told once
-/// and the blocks.
+/// what the cache lacked of the copies, the folders fetchloom marked for git, where the data
+/// folder links led, what runs told once and the blocks.
 #[derive(Deserialize)]
 struct Tail {
     #[serde(default)]
@@ -628,6 +684,8 @@ struct Tail {
     uncached: Option<Uncached>,
     #[serde(default)]
     markers: BTreeMap<String, String>,
+    #[serde(default)]
+    followed: BTreeMap<String, String>,
     #[serde(default)]
     told: Told,
     blocks: Vec<Block>,
@@ -740,6 +798,7 @@ fn indexed(
         replacing,
         uncached,
         markers,
+        followed,
         told,
         blocks,
     } = match index(reading, ours)? {
@@ -768,6 +827,7 @@ fn indexed(
         replacing,
         uncached,
         markers,
+        followed,
         told,
     })
 }
@@ -787,6 +847,7 @@ fn by_blocks(
         replacing,
         uncached,
         markers,
+        followed,
         told,
         blocks,
     } = match index(reading, ours)? {
@@ -818,6 +879,7 @@ fn by_blocks(
         replacing,
         uncached,
         markers,
+        followed,
         told,
     })
 }
@@ -1417,6 +1479,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// a state written for another folder names its files, each with its dataset, of the paths
+    /// a read keeps, and nothing else of them; this folder's own state names none that way, and
+    /// a file that is no state names none.
+    #[test]
+    fn a_state_written_for_another_folder_names_its_files_with_their_datasets_alone() {
+        let mut state = State::default();
+        state
+            .files
+            .insert("data/a/x.csv".to_owned(), placed("a", 1));
+        state
+            .files
+            .insert("data/a/y.csv".to_owned(), placed("b", 2));
+        state
+            .files
+            .insert("data/c/z.csv".to_owned(), placed("c", 3));
+        let there = Folder {
+            inode: Some(7),
+            created: None,
+        };
+        let bytes = state.render_for(Some(&there));
+        let folders = ["data/a".to_owned()];
+        let keep = |path: &str| path.starts_with("data/a/");
+        let named = |bytes: &[u8], inode: u64| {
+            let here = Folder {
+                inode: Some(inode),
+                created: None,
+            };
+            let ours = |recorded: Option<&Folder>| {
+                recorded.is_some_and(|recorded| recorded.matches(&here))
+            };
+            State::copied(&mut io::Cursor::new(bytes), &folders, &keep, &ours).unwrap()
+        };
+        let pair = |path: &str, dataset: &str| (path.to_owned(), dataset.to_owned());
+        assert_eq!(
+            named(&bytes, 8),
+            [pair("data/a/x.csv", "a"), pair("data/a/y.csv", "b")]
+        );
+        assert_eq!(named(&bytes, 7), []);
+        assert_eq!(named(&[0; 64], 8), []);
     }
 
     /// a state that is no state at all, as a file of zeros a clone can hold, is found so at its

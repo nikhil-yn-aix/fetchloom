@@ -607,6 +607,11 @@ fn closing(
     waiting: &[lock::Waiting],
 ) -> Closing {
     let waiting = waiting_named(waiting, manifest, scope);
+    let elsewhere: Vec<String> = placement
+        .elsewhere
+        .iter()
+        .map(|left| left.name.clone())
+        .collect();
     if !lock_changed
         && placement.placed + placement.replaced + placement.removed == 0
         && placement.kept.is_empty()
@@ -614,7 +619,8 @@ fn closing(
         && placement.adopted.is_empty()
         && placement.relinked.is_empty()
     {
-        let found = in_place(manifest, scope, verified, &waiting);
+        let absent: Vec<String> = waiting.iter().chain(&elsewhere).cloned().collect();
+        let found = in_place(manifest, scope, verified, &absent);
         let text = if verified {
             format!("{found}; nothing to do")
         } else {
@@ -637,7 +643,7 @@ fn closing(
         .map(|changed| changed.name.as_str())
         .collect();
     let kept = (placement.kept.len(), left.as_slice(), warned);
-    let (verb, text) = synced(manifest, scope, kept, &waiting);
+    let (verb, text) = synced(manifest, scope, kept, (&waiting, &elsewhere));
     // `path` answers only a dataset placed in the data folder, and the line names one this
     // sync just placed
     let first = placement.filled.iter().find(|name| {
@@ -680,12 +686,13 @@ fn waiting_named(waiting: &[lock::Waiting], manifest: &Manifest, scope: &Scope) 
 /// the last line of a sync of `scope` that changed something, as its verb and text, with the
 /// files it `kept`, the outputs it `left` whole as they changed since they were pinned, and
 /// whether a warning above tells of any. the datasets `waiting` for their file lists were left as
-/// they were, so they are named apart.
+/// they were, and so were the outputs made `elsewhere`, whose files this machine lacks, so they
+/// are named apart.
 fn synced(
     manifest: &Manifest,
     scope: &Scope,
     (kept, left, warned): (usize, &[&str], bool),
-    waiting: &[String],
+    (waiting, elsewhere): (&[String], &[String]),
 ) -> (&'static str, String) {
     let mut unchanged = Vec::new();
     if kept > 0 {
@@ -707,7 +714,7 @@ fn synced(
     } else {
         format!(", {}{see}", unchanged.join(", "))
     };
-    let waits = match waiting {
+    let mut waits = match waiting {
         [] => String::new(),
         [one] => format!(" · {one} waits for its file list"),
         many => format!(
@@ -715,12 +722,17 @@ fn synced(
             units::listed(many, "and")
         ),
     };
+    if !elsewhere.is_empty() {
+        waits = format!("{waits} · {}", waiting_for_files(elsewhere));
+    }
     let (datasets, others) = match scope {
         Scope::All => {
             let placed = manifest
                 .datasets
                 .iter()
-                .filter(|(name, entry)| entry.place && !waiting.contains(*name))
+                .filter(|(name, entry)| {
+                    entry.place && !waiting.contains(*name) && !elsewhere.contains(*name)
+                })
                 .count();
             if placed == 0 {
                 let data = &manifest.data_dir;
@@ -728,14 +740,24 @@ fn synced(
             }
             (units::count(placed as u64, "dataset", "datasets"), 0)
         }
-        Scope::Only(names) => (
-            named(names),
-            manifest
-                .datasets
-                .keys()
-                .filter(|name| !names.contains(*name))
-                .count(),
-        ),
+        Scope::Only(names) => {
+            let present: BTreeSet<String> = names
+                .iter()
+                .filter(|name| !elsewhere.contains(*name))
+                .cloned()
+                .collect();
+            if present.is_empty() {
+                return ("Ok", format!("{}{kept}", waiting_for_files(elsewhere)));
+            }
+            (
+                named(&present),
+                manifest
+                    .datasets
+                    .keys()
+                    .filter(|name| !names.contains(*name))
+                    .count(),
+            )
+        }
     };
     let mut said = format!("{datasets} into {}", manifest.data_dir);
     if others > 0 {
@@ -750,14 +772,15 @@ fn synced(
 }
 
 /// what a sync of `scope` with nothing to do found in place, leaving out the files of the datasets
-/// `waiting` for their file lists, which are not.
-fn in_place(manifest: &Manifest, scope: &Scope, verified: bool, waiting: &[String]) -> String {
+/// `absent`, which are not: those waiting for their file lists, and outputs whose files this
+/// machine lacks.
+fn in_place(manifest: &Manifest, scope: &Scope, verified: bool, absent: &[String]) -> String {
     let placed = |name: &String| manifest.datasets.get(name).is_some_and(|entry| entry.place);
     let files = match scope {
         Scope::All if !manifest.datasets.keys().any(placed) => {
             return format!("nothing to place in {}", manifest.data_dir);
         }
-        Scope::All => match waiting {
+        Scope::All => match absent {
             [] => "all pinned files".to_owned(),
             [one] => format!("all pinned files but {one}'s"),
             many => format!(
@@ -765,12 +788,30 @@ fn in_place(manifest: &Manifest, scope: &Scope, verified: bool, waiting: &[Strin
                 units::listed(many, "and")
             ),
         },
-        Scope::Only(names) => format!("the pinned files of {}", named(names)),
+        Scope::Only(names) => {
+            let present: BTreeSet<String> = names
+                .iter()
+                .filter(|name| !absent.contains(*name))
+                .cloned()
+                .collect();
+            if present.is_empty() {
+                return waiting_for_files(absent);
+            }
+            format!("the pinned files of {}", named(&present))
+        }
     };
     if verified {
         format!("{files} are in place, checked byte for byte")
     } else {
         format!("{files} are in place by size and time")
+    }
+}
+
+/// `processed waits for its files`, for outputs whose files this machine lacks.
+fn waiting_for_files(outputs: &[String]) -> String {
+    match outputs {
+        [one] => format!("{one} waits for its files"),
+        many => format!("{} wait for their files", units::listed(many, "and")),
     }
 }
 
@@ -807,11 +848,13 @@ async fn preview_sync(
     )
     .await?;
     let nothing = !outcome.lock_changed && outcome.placed.changes_nothing();
-    let waiting = waiting_named(&waits, manifest, &work.scope);
+    let mut absent = waiting_named(&waits, manifest, &work.scope);
+    let elsewhere = &outcome.placed.placement.elsewhere;
+    absent.extend(elsewhere.iter().map(|left| left.name.clone()));
     dry_run_done(
         &context.output,
         nothing
-            .then(|| in_place(manifest, &work.scope, args.verify, &waiting))
+            .then(|| in_place(manifest, &work.scope, args.verify, &absent))
             .as_deref(),
     );
     let pins = outcome.pins.clone();
@@ -847,14 +890,15 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
     let upgrade = match args.upgrade {
         None => Upgrade::Nothing,
         Some(names) if names.is_empty() => {
-            tell_imports_kept(&context.output, &manifest);
+            tell_imports_kept(&context.output, &project, &manifest);
             Upgrade::All
         }
         Some(names) => {
             for name in &names {
                 known(&manifest, name, "lock --upgrade")?;
                 if manifest.datasets[name].is_import() {
-                    return Err(local::no_newer(name));
+                    let at = output_from_here(&project, &manifest, name);
+                    return Err(local::no_newer(name, at.as_deref()));
                 }
             }
             // a dataset waiting for its list is never resolved
@@ -983,21 +1027,48 @@ fn without_private_lfs(mut error: Error, manifest: &Manifest, upgrade: &Upgrade)
     error
 }
 
-fn tell_imports_kept(output: &Output, manifest: &Manifest) {
-    let imported: Vec<&str> = manifest
+fn tell_imports_kept(output: &Output, project: &Project, manifest: &Manifest) {
+    let (outputs, imported): (Vec<&str>, Vec<&str>) = manifest
         .datasets
         .iter()
         .filter(|(_, entry)| entry.is_import())
         .map(|(name, _)| name.as_str())
-        .collect();
-    if imported.is_empty() {
-        return;
+        .partition(|name| manifest.datasets[*name].is_output());
+    if !imported.is_empty() {
+        let names = units::listed(&imported, "and");
+        output.step(
+            "Skipped",
+            &format!("{names}, imported from files, which no source has a newer version of"),
+        );
     }
-    let names = units::listed(&imported, "and");
-    output.step(
-        "Skipped",
-        &format!("{names}, imported from files, which no source has a newer version of"),
-    );
+    let again = match outputs.as_slice() {
+        [] => return,
+        [one] => format!(
+            "{one}, an output, which `{}` pins again",
+            command(&format!(
+                "add {} --as {one}",
+                crate::suggested::shell_word(&super::folder_from_here(
+                    &project.root,
+                    &plan::folder(manifest, one)
+                ))
+            ))
+        ),
+        many => format!(
+            "{}, outputs, which `{}` pins again",
+            units::listed(many, "and"),
+            command("add <folder> --as <name>")
+        ),
+    };
+    output.step("Skipped", &again);
+}
+
+/// the folder of `name`, when it is an output, as a command run here names it.
+fn output_from_here(project: &Project, manifest: &Manifest, name: &str) -> Option<String> {
+    manifest
+        .datasets
+        .get(name)
+        .filter(|entry| entry.is_output())
+        .map(|_| super::folder_from_here(&project.root, &plan::folder(manifest, name)))
 }
 
 /// `lock --dry-run`, which never downloads, unpacks or writes. a file no checksum pins keeps its
@@ -1150,10 +1221,22 @@ fn check(
     let empty = Lock::default();
     let old = old.unwrap_or(&empty);
     let mut stale: Vec<String> = Vec::new();
+    // an output's folder is read again only by its add, which its line names, as lock refuses it
+    let mut outputs = 0;
     for (name, entry) in &manifest.datasets {
         if !scope.includes(name) {
             continue;
         }
+        let pinning = |said: &str| {
+            let at = output_from_here(project, manifest, name)?;
+            Some(format!(
+                "{said}; `{}` pins what its folder holds",
+                command(&format!(
+                    "add {} --as {name}",
+                    crate::suggested::shell_word(&at)
+                ))
+            ))
+        };
         // a pin by its source's digests counts as locked until data.toml changes, and so does
         // one waiting for its list, whose missing list is told of below
         let stated = old.stated(name).map(|stated| &stated.pin);
@@ -1164,13 +1247,22 @@ fn check(
             .or(waiting)
             .map(|locked| locked.drift(entry))
         {
+            None | Some(Some(Drift::Spec)) if entry.is_output() => {
+                let said = if old.get(name).is_some() {
+                    format!("{name} changed in data.toml")
+                } else {
+                    format!("{name} is not in data.lock yet")
+                };
+                stale.extend(pinning(&said));
+                outputs += 1;
+            }
             None => stale.push(format!("{name} is not in data.lock yet")),
             Some(Some(Drift::Spec)) => stale.push(format!("{name} changed in data.toml")),
-            Some(Some(Drift::Extract)) if stated.is_some() => {
+            Some(Some(Drift::Unpack { .. })) if stated.is_some() => {
                 stale.push(format!("{name} changed in data.toml"));
             }
-            Some(Some(Drift::Extract)) => stale.push(format!(
-                "{name} changed extract in data.toml; `{}` needs no network for it while its archives are cached",
+            Some(Some(Drift::Unpack { keys, files })) => stale.push(format!(
+                "{name} changed {keys} in data.toml; `{}` needs no network for it while its {files} are cached",
                 super::project::command("lock")
             )),
             Some(Some(Drift::At)) => stale.push(format!(
@@ -1189,11 +1281,18 @@ fn check(
         }
     }
     if !stale.is_empty() {
+        let others = stale.len() > outputs;
         let mut error = Error::new(Kind::Outdated, "data.lock is out of date with data.toml");
         for line in stale {
             error = error.detail(line);
         }
-        return Err(error.help(format!("run `{}` and commit data.lock", command("lock"))));
+        let lock = format!("run `{}`", command("lock"));
+        let steps = match (outputs > 0, others) {
+            (true, true) => format!("pin each output again as its line says, then {lock}"),
+            (true, false) => "pin each output again as its line says".to_owned(),
+            (false, _) => lock,
+        };
+        return Err(error.help(format!("{steps} and commit data.lock")));
     }
     // its pin stands, but nothing here can place or check it until its list is back
     if let Some(waiting) = old
@@ -2402,7 +2501,7 @@ pub(crate) mod tests {
         ] {
             let mut manifest = Manifest::parse(&tables.join("\n")).unwrap();
             super::super::drop::left_out(&mut manifest, &BTreeSet::from(["raw".to_owned()]));
-            let (verb, text) = synced(&manifest, &Scope::All, (kept, &[], kept > 0), &[]);
+            let (verb, text) = synced(&manifest, &Scope::All, (kept, &[], kept > 0), (&[], &[]));
             assert_eq!((verb, text.as_str()), said, "{tables:?}");
         }
     }

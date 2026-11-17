@@ -6,7 +6,7 @@ use std::fs;
 
 use crate::project::{IRIS, PATH};
 use crate::support::{
-    Result, Routes, Sandbox, add_ok, file, json, text, without_copy_warning, zip_of,
+    Result, Routes, Sandbox, add_ok, file, json, ok, text, without_copy_warning, zip_of,
 };
 
 /// a server answering iris at [`PATH`], as often as asked.
@@ -441,9 +441,9 @@ fn a_marker_goes_with_its_dataset() -> Result {
     Ok(())
 }
 
-/// a marker someone deleted comes back with the next sync, which its dry run says first. a
-/// .gitignore of the person's own where a marker would go is never written over, and status
-/// names it as theirs.
+/// a marker someone deleted comes back with the next sync, quietly, since the add said its line
+/// once and neither the dry run nor the sync says it again. a .gitignore of the person's own where
+/// a marker would go is never written over, and status names it as theirs.
 #[test]
 fn a_marker_comes_back_but_never_over_a_persons_file() -> Result {
     let sandbox = Sandbox::new()?;
@@ -462,12 +462,12 @@ fn a_marker_comes_back_but_never_over_a_persons_file() -> Result {
     let dry = sandbox.run(&["sync", "--dry-run"])?;
     assert_eq!(
         without_copy_warning(&text(&dry.stderr)?),
-        "      Would ignore data/iris in git with data/iris/.gitignore, which also hides files you put there\n         Ok dry run, nothing was changed\n"
+        "         Ok all pinned files are in place by size and time; dry run, nothing was changed\n"
     );
     assert!(!marker.exists());
     let synced = sandbox.run(&["sync"])?;
     let stderr = text(&synced.stderr)?;
-    assert!(stderr.contains(&ignored_line("data/iris")), "{stderr}");
+    assert!(!stderr.contains("Ignored"), "{stderr}");
     assert_eq!(fs::read(&marker)?, b"*\n");
 
     let theirs = sandbox.work().join("data/wine/.gitignore");
@@ -661,8 +661,18 @@ fn a_marker_in_a_folder_shared_with_the_person_names_the_datasets_entries() -> R
         format!("{header}/.gitignore\n/iris.csv\n")
     );
     let removed = sandbox.run(&["remove", "inner"])?;
-    assert_eq!(removed.status.code(), Some(0), "{}", text(&removed.stderr)?);
+    let stderr = text(&removed.stderr)?;
+    assert_eq!(removed.status.code(), Some(0), "{stderr}");
     assert_eq!(fs::read(data.join("nested/.gitignore"))?, b"*\n");
+    if in_git {
+        assert!(stderr.contains(&ignored_line("data/nested")), "{stderr}");
+        // the remove said it, so the marker made again says nothing more
+        fs::remove_file(data.join("nested/.gitignore"))?;
+        let again = sandbox.run(&["sync"])?;
+        let stderr = text(&again.stderr)?;
+        assert_eq!(again.status.code(), Some(0), "{stderr}");
+        assert!(!stderr.contains("Ignored"), "{stderr}");
+    }
     Ok(())
 }
 
@@ -826,4 +836,306 @@ fn a_shared_folder_too_full_to_name_gets_no_wildcard() -> Result {
     assert!(first.contains(&unnamed_warning("1,001")), "{first}");
     assert!(!fresh.work().join("data/.gitignore").exists());
     Ok(())
+}
+
+/// n3: results/, an output's folder the person keeps in git with its tables committed, gets no
+/// .gitignore at its first pin, which would hide the next table from git: the add says once that
+/// git keeps it and fetchloom pins it too, and a sync or a pin again says nothing more of it. a
+/// folder git holds only a .gitkeep, a .keep or a .gitignore in, at any depth, is not kept in git
+/// and gets its .gitignore, and so do a teammate's clone of results/, since only a first pin looks
+/// at git, never a sync, and results/ pinned first again once git no longer tracks it.
+#[test]
+fn an_output_the_person_keeps_in_git_gets_no_marker() -> Result {
+    let sandbox = Sandbox::new()?;
+    write_all(
+        &sandbox,
+        &[
+            ("results/table1.csv", "a,b\n1,2\n"),
+            ("processed/.gitkeep", ""),
+            ("figures/.keep", ""),
+            ("models/sub/.gitignore", "*.tmp\n"),
+        ],
+    )?;
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    crate::merge::ok(&sandbox, &["add", "-A"])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "tables"])?;
+    write_all(
+        &sandbox,
+        &[
+            ("processed/clean.csv", "x\n"),
+            ("figures/fig1.svg", "<svg/>\n"),
+            ("models/sub/weights.bin", "w\n"),
+        ],
+    )?;
+    let work = sandbox.work();
+    let added = sandbox.run(&["add", "results", "--as", "results"])?;
+    let stderr = text(&added.stderr)?;
+    assert_eq!(added.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(
+            "       Kept results in git, which tracks files there; fetchloom pins it for sharing too\n"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Ignored"), "{stderr}");
+    assert!(!work.join("results/.gitignore").exists(), "{stderr}");
+    assert_eq!(
+        synced(&sandbox)?,
+        "         Ok all pinned files are in place by size and time, nothing to do\n"
+    );
+    let again = sandbox.run(&["add", "results", "--as", "results"])?;
+    let stderr = text(&again.stderr)?;
+    assert_eq!(again.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("in git"), "{stderr}");
+    for folder in ["processed", "figures", "models"] {
+        let added = sandbox.run(&["add", folder, "--as", folder])?;
+        let stderr = text(&added.stderr)?;
+        assert!(stderr.contains(&ignored_line(folder)), "{stderr}");
+    }
+    write_all(&sandbox, &[("results/table2.csv", "c,d\n3,4\n")])?;
+    assert_eq!(
+        untracked(&sandbox)?.ok_or("git went away")?,
+        ["data.lock", "data.toml", "results/table2.csv"]
+    );
+    assert!(!work.join("results/.gitignore").exists());
+
+    crate::merge::ok(&sandbox, &["add", "data.toml", "data.lock"])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "pinned"])?;
+    let teammate = sandbox.folder("teammate")?;
+    let into = teammate.display().to_string();
+    let cloned =
+        crate::merge::git(&sandbox, &work, &["clone", "-q", ".", &into])?.ok_or("git went away")?;
+    assert!(cloned.status.success(), "{}", text(&cloned.stderr)?);
+    let placed = sandbox.command_in(&teammate, &["sync"]).output()?;
+    let stderr = text(&placed.stderr)?;
+    assert_eq!(placed.status.code(), Some(0), "{stderr}");
+    let marker = fs::read(teammate.join("results/.gitignore")).ok();
+    assert_eq!(marker.as_deref(), Some(&b"*\n"[..]), "{stderr}");
+
+    // once git lets go of the folder, its next first pin gives it a .gitignore
+    ok(&sandbox.run(&["remove", "results", "--yes"])?)?;
+    crate::merge::ok(&sandbox, &["rm", "-r", "-q", "--cached", "results"])?;
+    let added = sandbox.run(&["add", "results", "--as", "results"])?;
+    let stderr = text(&added.stderr)?;
+    assert!(stderr.contains(&ignored_line("results")), "{stderr}");
+    assert_eq!(fs::read(work.join("results/.gitignore"))?, b"*\n");
+    Ok(())
+}
+
+/// n8: a pipeline that deletes its output's folder before it writes it again, as `rm -rf` before
+/// a rerun does, gets the folder's .gitignore back from the next sync, as it was, with no line:
+/// the add said it once for the folder, and neither the sync nor its dry run says it again.
+#[test]
+fn the_marker_line_is_said_once_per_folder() -> Result {
+    let sandbox = Sandbox::new()?;
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    write_all(&sandbox, &[("results/table.csv", "a,b\n1,2\n")])?;
+    let added = sandbox.run(&["add", "results", "--as", "results"])?;
+    let stderr = text(&added.stderr)?;
+    assert_eq!(added.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains(&ignored_line("results")), "{stderr}");
+    let folder = sandbox.work().join("results");
+    for rerun in 1..=2 {
+        crate::support::delete_folder(&folder)?;
+        write_all(&sandbox, &[("results/table.csv", "a,b\n1,2\n")])?;
+        let dry = text(&sandbox.run(&["sync", "--dry-run"])?.stderr)?;
+        assert!(!dry.contains("in git"), "{rerun}: {dry}");
+        let stderr = synced(&sandbox)?;
+        assert!(!stderr.contains("in git"), "{rerun}: {stderr}");
+        assert_eq!(fs::read(folder.join(".gitignore"))?, b"*\n", "{rerun}");
+    }
+    Ok(())
+}
+
+/// a folder whose marker changes kind is told again each time, since the person's files there go
+/// from hidden to seen by git or back: data/iris holds `*` until a dataset is placed inside it,
+/// when its marker names iris's entries, and `*` again once that dataset goes.
+#[test]
+fn a_marker_that_changes_kind_is_told_again() -> Result {
+    let sandbox = Sandbox::new()?;
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    let server = Routes::start(vec![
+        (PATH.to_owned(), file(IRIS, "\"v1\"")),
+        ("/files/masks.csv".to_owned(), file(b"m\n1\n", "\"m1\"")),
+    ])?;
+    sandbox.allow(&server.url);
+    let link = format!("{}{PATH}", server.url);
+    let added = sandbox.run(&["add", &link])?;
+    let stderr = text(&added.stderr)?;
+    assert!(stderr.contains(&ignored_line("data/iris")), "{stderr}");
+    let manifest = sandbox.work().join("data.toml");
+    let alone = fs::read_to_string(&manifest)?;
+    fs::write(
+        &manifest,
+        format!(
+            "{alone}\n[datasets.masks]\nref = \"{}/files/masks.csv\"\npath = \"iris/masks\"\n",
+            server.url
+        ),
+    )?;
+    let stderr = synced(&sandbox)?;
+    assert!(
+        stderr.contains(
+            "    Ignored the dataset files in data/iris in git with data/iris/.gitignore, which names them, so files you put there stay in git\n"
+        ),
+        "{stderr}"
+    );
+    fs::write(&manifest, alone)?;
+    let stderr = synced(&sandbox)?;
+    assert!(stderr.contains(&ignored_line("data/iris")), "{stderr}");
+    Ok(())
+}
+
+/// the line an add prints for an output's folder it leaves to git, which tracks files there.
+fn kept_line(folder: &str) -> String {
+    format!(
+        "       Kept {folder} in git, which tracks files there; fetchloom pins it for sharing too\n"
+    )
+}
+
+/// m3: each pin reads again whether git keeps an output's folder. figures/, where git held only a
+/// .gitkeep at the first pin, gets its .gitignore then; once the person takes it out and commits a
+/// figure there, the next pin leaves the folder to git and says so once, so a new figure shows in
+/// git. when git lets go of the figure, a pin gives the folder its .gitignore back, said again,
+/// and the syncs after keep it.
+#[test]
+fn every_pin_reads_whether_git_keeps_an_outputs_folder() -> Result {
+    let sandbox = Sandbox::new()?;
+    write_all(
+        &sandbox,
+        &[("figures/.gitkeep", ""), ("figures/fig1.png", "png 1\n")],
+    )?;
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    crate::merge::ok(&sandbox, &["add", "figures/.gitkeep"])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "folders"])?;
+    let marker = sandbox.work().join("figures/.gitignore");
+    // each pin says one of the two lines, as git keeps the folder or not
+    let pin = |kept: bool| -> Result {
+        let pinned = sandbox.run(&["add", "figures", "--as", "figures", "--yes"])?;
+        let stderr = text(&pinned.stderr)?;
+        assert_eq!(pinned.status.code(), Some(0), "{stderr}");
+        assert_eq!(stderr.contains(&kept_line("figures")), kept, "{stderr}");
+        assert_eq!(stderr.contains(&ignored_line("figures")), !kept, "{stderr}");
+        Ok(())
+    };
+    pin(false)?;
+    assert_eq!(fs::read(&marker)?, b"*\n");
+    fs::remove_file(&marker)?;
+    crate::merge::ok(&sandbox, &["add", "figures/fig1.png"])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "a figure"])?;
+    write_all(&sandbox, &[("figures/fig2.png", "png 2\n")])?;
+    pin(true)?;
+    assert!(!marker.exists());
+    assert_eq!(
+        untracked(&sandbox)?.ok_or("git went away")?,
+        ["data.lock", "data.toml", "figures/fig2.png"]
+    );
+    let again = sandbox.run(&["add", "figures", "--as", "figures"])?;
+    let stderr = text(&again.stderr)?;
+    assert_eq!(again.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("in git"), "said once: {stderr}");
+    crate::merge::ok(&sandbox, &["rm", "-q", "--cached", "figures/fig1.png"])?;
+    pin(false)?;
+    assert_eq!(fs::read(&marker)?, b"*\n");
+    // the syncs after, which read no git, keep what the pin found: a marker that goes comes back
+    fs::remove_file(&marker)?;
+    synced(&sandbox)?;
+    let back = fs::read(&marker).ok();
+    assert_eq!(back.as_deref(), Some(&b"*\n"[..]));
+    Ok(())
+}
+
+/// a remove that turns a folder's marker back to the kind the person was last told of says
+/// nothing again: data/nested was told of in git as hidden, became a list while the project was
+/// out of git, as between `rm -rf .git` and a new `git init`, where no line is said, and turns
+/// back once inner goes.
+#[test]
+fn a_remove_says_no_marker_line_the_person_heard() -> Result {
+    let sandbox = Sandbox::new()?;
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    let server = Routes::start(vec![
+        ("/files/nested.csv".to_owned(), file(b"n\n1\n", "\"n1\"")),
+        ("/files/inner.csv".to_owned(), file(b"i\n1\n", "\"i1\"")),
+    ])?;
+    sandbox.allow(&server.url);
+    let manifest = sandbox.work().join("data.toml");
+    let nested = format!(
+        "[datasets.nested]\nref = \"{}/files/nested.csv\"\npath = \"nested\"\n",
+        server.url
+    );
+    fs::write(&manifest, &nested)?;
+    let stderr = synced(&sandbox)?;
+    assert!(stderr.contains(&ignored_line("data/nested")), "{stderr}");
+    crate::support::delete_folder(&sandbox.work().join(".git"))?;
+    fs::write(
+        &manifest,
+        format!(
+            "{nested}\n[datasets.inner]\nref = \"{}/files/inner.csv\"\npath = \"nested/inner\"\n",
+            server.url
+        ),
+    )?;
+    synced(&sandbox)?;
+    crate::merge::ok(&sandbox, &["init", "-q"])?;
+    let removed = sandbox.run(&["remove", "inner"])?;
+    let stderr = text(&removed.stderr)?;
+    assert_eq!(removed.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("Ignored"), "{stderr}");
+    let marker = sandbox.work().join("data/nested/.gitignore");
+    assert_eq!(fs::read(marker)?, b"*\n");
+    Ok(())
+}
+
+/// iris added, then taken out of the project as `leave` does, and added again: the second add
+/// tells data/iris's marker line again, since the folder had no dataset meanwhile.
+fn told_again_after(leave: impl Fn(&Sandbox) -> Result) -> Result {
+    let sandbox = Sandbox::new()?;
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    let server = iris_server()?;
+    let link = format!("{}{PATH}", server.url);
+    sandbox.allow(&link);
+    let added = sandbox.run(&["add", &link])?;
+    let stderr = text(&added.stderr)?;
+    assert!(stderr.contains(&ignored_line("data/iris")), "{stderr}");
+    leave(&sandbox)?;
+    let again = sandbox.run(&["add", &link])?;
+    let stderr = text(&again.stderr)?;
+    assert_eq!(again.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains(&ignored_line("data/iris")), "{stderr}");
+    Ok(())
+}
+
+/// a folder no dataset has any more forgets its marker line by the remove that leaves it so.
+#[test]
+fn a_folder_its_dataset_left_hears_its_marker_line_again() -> Result {
+    told_again_after(|sandbox| ok(&sandbox.run(&["remove", "iris"])?))
+}
+
+/// a sync after the remove, which finds nothing to place, leaves the folder forgotten too.
+#[test]
+fn a_sync_between_keeps_the_left_folder_forgotten() -> Result {
+    told_again_after(|sandbox| {
+        ok(&sandbox.run(&["remove", "iris"])?)?;
+        ok(&sandbox.run(&["sync"])?)
+    })
+}
+
+/// a dataset taken out of data.toml by hand leaves its folder forgotten by the sync that removes
+/// its files.
+#[test]
+fn a_sync_forgets_the_folder_of_a_dataset_data_toml_dropped() -> Result {
+    told_again_after(|sandbox| {
+        fs::write(sandbox.work().join("data.toml"), "")?;
+        ok(&sandbox.run(&["sync"])?)
+    })
 }

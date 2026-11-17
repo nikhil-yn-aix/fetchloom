@@ -128,6 +128,7 @@ a warning's `kind` says what it is about, so a script can act on one without rea
 | `export.left_out` | the list `export` wrote leaves out files no link holds, as `result.left_out` says |
 | `git.data_folder_ignored` | a line of the project's `.gitignore` hides the whole data folder from git, the person's own files there too, though each dataset's folder keeps itself out of git with a `.gitignore` inside it; said once per line, which fetchloom never edits; `help` names the line to delete |
 | `git.dataset_unignored` | fetchloom puts no `.gitignore` in a dataset's folder, so git sees the dataset's files: the dataset places one of its own at the top of its folder, or the folder, one the person shares, holds more of its entries than a `.gitignore` names one by one, which is said once; `help` names the line to add to the project's `.gitignore`, and for a full folder a `path` of the dataset's own |
+| `git.data_link_unignored` | the data folder is a link fetchloom follows into a folder `data_links` lists, and no line of the project's `.gitignore` hides the link itself, so a commit takes it and each clone of the project then refuses it; a line ending in `/`, as `/data/`, hides folders alone. told once, to a person at a terminal, with the line that hides it, as `/data` |
 | `git.import_in_tree` | files an import read are in the git work tree, where `git add .` takes them, or git tracks them already; `help` names the commands that keep them out |
 | `git.lock_part_untracked` | git does not have lists in `data.lock.d` that data.lock names, so a clone cannot read data.lock; `details` names them |
 | `import.skipped` | an import left out links or special files, which fetchloom never follows; `details` names them |
@@ -142,6 +143,7 @@ a warning's `kind` says what it is about, so a script can act on one without rea
 | `network.private_origin` | a later run downloads from a private address only once `allowed_origins` lists it; `details` names each origin |
 | `network.retry` | a request failed and is tried again |
 | `output.changed` | an output's folder holds other files than it pins, a file changed, added or removed since it was pinned: `sync` leaves the whole folder as it is and `push` sends the pinned files; `help` names `fetchloom sync --force <name>`, which puts back the pinned files, and `fetchloom add <folder> --as <name>`, which pins what the folder holds |
+| `output.elsewhere` | an output's files are in no cache or mirror this machine reaches, as in a clone of the project that made it: `sync` places every other dataset and leaves the output's folder as it is; `help` names `fetchloom push --to <mirror>` on the machine that made it, and running the pipeline here, then `fetchloom add <folder> --as <name>` |
 | `path.tilde` | a path starts with a folder named `~`, which is not your home folder there |
 | `place.adopted_removed` | a removal deletes files that were already there when fetchloom adopted them |
 | `place.blocked` | something in the way keeps files out of the data folder |

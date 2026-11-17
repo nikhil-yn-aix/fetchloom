@@ -11,7 +11,7 @@ use super::super::args::Add;
 use super::super::diff::{self, Change, Pinned};
 use super::super::project::{Outcome, Report, dry_run_done};
 use super::super::sync::disk;
-use super::super::sync::place::{Placement, tell_marked};
+use super::super::sync::place::{Placement, is_marker_form, tell_marked};
 use super::super::sync::{Given, Loop};
 use super::super::{Context, open_cache, peek_cache};
 use super::{Found, Walked, dataset_name, into_cache, pinned, room, tell_left_out, walk};
@@ -22,21 +22,23 @@ use crate::glob::texts_of;
 use crate::project::lock::{Lock, Locked, LockedFile};
 use crate::project::manifest::{self, Manifest, Source};
 use crate::project::state::{Placed, State};
+use crate::project::{Project, git};
 use crate::stop::Stop;
 use crate::suggested::shell_word;
 use crate::{name, place, plan, units};
 
-/// the folder `start`, found below the project at `root`, as a path from the project's top with
-/// `/` between names: an output's `at`, empty for the project's own folder. none for a path
+/// the folder `start`, a real path, as [`super::in_project`] names it in `project`, whose data
+/// folder is `data_dir`: an output's `at`, empty for the project's own folder. none for a path
 /// outside the project or one that is not a folder.
-pub(super) fn at_of(root: &Path, start: &Path) -> Option<String> {
+pub(super) fn at_of(
+    project: &Project,
+    data_dir: &str,
+    start: &Path,
+) -> Result<Option<String>, Error> {
     if !start.is_dir() {
-        return None;
+        return Ok(None);
     }
-    let root = std::fs::canonicalize(root).ok()?;
-    let below = start.strip_prefix(&root).ok()?;
-    let names: Option<Vec<&str>> = below.iter().map(std::ffi::OsStr::to_str).collect();
-    Some(names?.join("/"))
+    super::in_project(project, data_dir, start)
 }
 
 /// a folder read to be pinned as an output: its name, data.toml's table if it has one, its folder
@@ -70,6 +72,7 @@ pub(super) async fn pin_held(
     starting: bool,
 ) -> Result<Report, Error> {
     let old = adding.old.take();
+    adding.project.captured = Some(at.to_owned());
     let adding = &*adding;
     let project = &adding.project;
     let manifest = &adding.manifest;
@@ -100,6 +103,7 @@ pub(super) async fn pin_held(
         approved(context, (&name, shown), changes)?;
     }
     adding.seed(seeds(&name, &at, walked, &copied.files));
+    adding.git_keeps(&at, git_tracks(&project.root, &at));
     let work = Loop::new(context, project, net, cache).adding(&name);
     let mut locked = pinned(&name, &source, copied.files);
     locked.at = Some(at.clone());
@@ -141,6 +145,27 @@ pub(super) async fn pin_held(
         placement: Some(outcome.placed),
         ..Report::default()
     })
+}
+
+/// the files git users commit only to keep a folder, or its rules, in git.
+const HOLDERS: [&str; 3] = [".gitkeep", ".keep", ".gitignore"];
+
+/// whether git tracks files of the person's in the output folder `at` of the project at `root`,
+/// besides [`HOLDERS`]: a folder they keep in git, where a marker would hide their next file. read
+/// at each pin of an output alone, so no sync runs git.
+fn git_tracks(root: &Path, at: &str) -> bool {
+    Project::repository(root).is_some()
+        && std::env::var_os("PATH")
+            .and_then(|path| git::find(Some(&path), root))
+            .and_then(|program| git::tracked(&program, root, at))
+            .is_some_and(|tracked| {
+                tracked.iter().any(|path| {
+                    let name = path
+                        .rsplit_once('/')
+                        .map_or(path.as_str(), |(_, name)| name);
+                    !HOLDERS.contains(&name)
+                })
+            })
 }
 
 /// pins `locked`, the new output `name` at `at` with `source`'s patterns, writing its table into
@@ -191,14 +216,25 @@ fn read<'m>(
     old: Option<&Lock>,
 ) -> Result<Read<'m>, Error> {
     let manifest = &adding.manifest;
-    if args.decompress {
-        return Err(Error::new(
-            Kind::Usage,
-            format!(
-                "{shown} is an output, kept as its pipeline wrote it, so it takes no --decompress"
-            ),
-        )
-        .help("leave out --decompress"));
+    for (given, flag, why) in [
+        (
+            args.decompress,
+            "--decompress",
+            "kept as its pipeline wrote it",
+        ),
+        (
+            args.web_page,
+            "--web-page",
+            "a folder of this project rather than a link",
+        ),
+    ] {
+        if given {
+            return Err(Error::new(
+                Kind::Usage,
+                format!("{shown} is an output, {why}, so it takes no {flag}"),
+            )
+            .help(format!("leave out {flag}")));
+        }
     }
     refuse_folder(manifest, at, shown)?;
     let (name, entry) = output_name(context, manifest, args, at, start, shown)?;
@@ -211,7 +247,7 @@ fn read<'m>(
     refuse_owned(manifest, old, &cache, &name, at, shown)?;
     let source = match entry {
         Some(entry) => {
-            refuse_patterns(args, &name)?;
+            refuse_other_patterns(args, &name, &entry.source)?;
             entry.source.clone()
         }
         None => new_source(args)?,
@@ -265,11 +301,15 @@ fn markers_in(state: &State, at: &str) -> HashSet<String> {
         .collect()
 }
 
-/// takes the files at `markers` out of `walked`.
+/// takes the files at `markers` out of `walked`, any other .gitignore in the form fetchloom writes
+/// its marker in, as one a renamed folder took along, and git's placeholders, never part of an
+/// output.
 fn leave_out(walked: &mut Walked, markers: &HashSet<String>) {
-    if !markers.is_empty() {
-        walked.files.retain(|file| !markers.contains(&file.path));
-    }
+    walked.files.retain(|file| {
+        let name = file.path.rsplit('/').next().unwrap_or(&file.path);
+        let marker = name == ".gitignore" && is_marker_form(&file.source);
+        !markers.contains(&file.path) && !name::git_placeholder(name) && !marker
+    });
 }
 
 /// a dry run: the folder `walk` found at `start` compared with `pin`, read and hashed where it is,
@@ -456,17 +496,27 @@ fn refuse_owned(
     }
 }
 
-/// refuses patterns on the command line for an output data.toml has, whose patterns stay its own.
-fn refuse_patterns(args: &Add, name: &str) -> Result<(), Error> {
-    if args.filter.select.is_empty() && args.filter.exclude.is_empty() && !args.no_extract {
+/// refuses patterns on the command line for an output data.toml has, `source`, but those it
+/// keeps: a pipeline that runs the same add each time gives them again. data.toml's stay its own.
+fn refuse_other_patterns(args: &Add, name: &str, source: &Source) -> Result<(), Error> {
+    let given = |typed: &[String], kept: &[crate::glob::Glob]| {
+        let mut typed = typed.to_vec();
+        let mut kept = texts_of(kept);
+        typed.sort_unstable();
+        kept.sort_unstable();
+        typed.is_empty() || typed == kept
+    };
+    if given(&args.filter.select, &source.select) && given(&args.filter.exclude, &source.exclude) {
         return Ok(());
     }
     Err(Error::new(
         Kind::Usage,
-        format!("{name} is in data.toml already, so its patterns come from there"),
+        format!(
+            "{name} is in data.toml already, with other --select and --exclude patterns than these"
+        ),
     )
     .help(format!(
-        "leave out --select, --exclude and --no-extract, or change datasets.{name} in data.toml"
+        "leave out --select and --exclude to keep data.toml's, or change them in datasets.{name} in data.toml"
     )))
 }
 

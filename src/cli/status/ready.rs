@@ -2,11 +2,13 @@
 //! data.lock pins what data.toml asks. `sync --strict` and
 //! `status --check` share it, failing with `data.not_ready`.
 
+use std::collections::HashSet;
+
 use super::Status;
 use crate::cli::project::command;
 use crate::cli::sync::Scope;
 use crate::cli::sync::disk::is_inside;
-use crate::cli::sync::place::{ChangedOutput, Placement, Reason};
+use crate::cli::sync::place::{Placement, Reason};
 use crate::error::{Error, Kind};
 use crate::project::lock::Waiting;
 
@@ -37,8 +39,13 @@ pub(in crate::cli) enum Unready {
     /// every dataset, since there is no data.lock, with what pins them.
     Lockless(String),
     /// an import no sync pins, since no source lists its files: one whose entry changed since
-    /// data.lock `pinned` it, or one data.lock holds no pin of.
-    Import { name: String, pinned: bool },
+    /// data.lock `pinned` it, or one data.lock holds no pin of. an output's folder `at`, as a
+    /// command names it, is pinned again by its add.
+    Import {
+        name: String,
+        pinned: bool,
+        at: Option<String>,
+    },
     /// a dataset its source's digests pin, `by` naming them, that no sync has downloaded yet.
     NotDownloaded { name: String, by: &'static str },
     /// a dataset whose file list, which data.lock names, is not beside it.
@@ -50,6 +57,9 @@ pub(in crate::cli) enum Unready {
         shown: String,
         changes: String,
     },
+    /// an output whose files this machine lacks, as a clone of the project that made it does,
+    /// which sync leaves out: its name, and its folder as a command names it.
+    Elsewhere { name: String, shown: String },
 }
 
 impl Unready {
@@ -110,11 +120,11 @@ impl Unready {
                 "{name} is not pinned as data.toml asks: `{}` pins and places it",
                 command(sync)
             ),
-            Unready::Import { name, pinned } => {
+            Unready::Import { name, pinned, at } => {
                 let refused = if *pinned {
-                    crate::source::local::changed(name)
+                    crate::source::local::changed(name, at.as_deref())
                 } else {
-                    crate::source::local::unpinned(name)
+                    crate::source::local::unpinned(name, at.as_deref())
                 };
                 match refused.help {
                     Some(help) => format!("{}: {help}", refused.message),
@@ -137,13 +147,14 @@ impl Unready {
                 shown,
                 changes,
             } => format!(
-                "{shown} changed since {name} was pinned, {changes}: `{}` makes it hold just the files {name} pins, or `{}` pins what it holds now",
-                command(&format!("sync --force {name}")),
+                "{shown} changed since {name} was pinned, {changes}: `{}` pins it as it is now, or `{}` discards the changes",
                 command(&format!(
                     "add {} --as {name}",
                     crate::suggested::shell_word(shown)
-                ))
+                )),
+                command(&format!("sync --force {name}"))
             ),
+            Unready::Elsewhere { name, shown } => made_elsewhere(name, shown),
         }
     }
 
@@ -158,6 +169,18 @@ impl Unready {
                 | Unready::NotDownloaded { .. }
         )
     }
+}
+
+/// how the files of the output `name`, made on another machine, come here, `shown` being its
+/// folder as a command names it: from a mirror that holds them, or from its pipeline run here.
+pub(super) fn made_elsewhere(name: &str, shown: &str) -> String {
+    format!(
+        "{name} was made on another machine, so only a mirror that holds its files brings them here, or your pipeline run here, then `{}`",
+        command(&format!(
+            "add {} --as {name}",
+            crate::suggested::shell_word(shown)
+        ))
+    )
 }
 
 /// fails with `data.not_ready` naming each of `unready` with what to do; only when a plain sync
@@ -226,6 +249,12 @@ pub(in crate::cli) fn after_sync(
                 changes: changed.summary(),
             }),
     );
+    unready.extend(elsewhere(
+        placement
+            .elsewhere
+            .iter()
+            .map(|left| (&left.name, &left.shown)),
+    ));
     unready.extend(
         waiting
             .iter()
@@ -235,10 +264,47 @@ pub(in crate::cli) fn after_sync(
     unready
 }
 
+/// a line for each output of `outputs`, whose files this machine lacks, with its folder as a
+/// command names it.
+fn elsewhere<'o>(
+    outputs: impl IntoIterator<Item = (&'o String, &'o String)>,
+) -> impl Iterator<Item = Unready> {
+    outputs.into_iter().map(|(name, shown)| Unready::Elsewhere {
+        name: name.clone(),
+        shown: shown.clone(),
+    })
+}
+
+/// the outputs of `status` whose files this machine lacks, made on another machine, each with its
+/// folder as a command names it, and those files. a changed output is none, as sync leaves it
+/// whole.
+fn lacking_outputs(status: &Status) -> (Vec<(&String, &String)>, HashSet<&String>) {
+    let made: Vec<(&String, &String)> = status
+        .outputs
+        .iter()
+        .filter(|(name, _)| {
+            status.imported_elsewhere.contains_key(*name)
+                && !status
+                    .changed_outputs
+                    .iter()
+                    .any(|changed| changed.name == **name)
+        })
+        .collect();
+    let lacking = made
+        .iter()
+        .filter_map(|(name, _)| status.imported_elsewhere.get(*name))
+        .flatten()
+        .collect();
+    (made, lacking)
+}
+
 /// what keeps the data of every dataset from being ready, as `status` found the data folder: each
-/// of `outputs`, an output whose folder holds other files than it pins, is one line for all its
-/// files, as sync leaves such a folder whole.
-pub(super) fn of_status(status: &Status, outputs: &[ChangedOutput]) -> Vec<Unready> {
+/// output whose folder holds other files than it pins is one line for all its files, as sync
+/// leaves such a folder whole, and so is each output whose files this machine lacks, made on
+/// another machine.
+pub(super) fn of_status(status: &Status) -> Vec<Unready> {
+    let outputs = &status.changed_outputs;
+    let (made, lacking) = lacking_outputs(status);
     let mut unready = Vec::new();
     if status.lockless {
         unready.push(Unready::Lockless(status.pins_lockless.clone()));
@@ -252,6 +318,7 @@ pub(super) fn of_status(status: &Status, outputs: &[ChangedOutput]) -> Vec<Unrea
                     Some(&pinned) => Unready::Import {
                         name: name.clone(),
                         pinned,
+                        at: status.outputs.get(name).cloned(),
                     },
                     None => Unready::Unpinned(name.clone()),
                 }),
@@ -272,7 +339,9 @@ pub(super) fn of_status(status: &Status, outputs: &[ChangedOutput]) -> Vec<Unrea
                 by: status.pinned_by.get(name).copied().unwrap_or("digests"),
             }),
     );
-    let alone = |path: &&String| !outputs.iter().any(|output| is_inside(path, &output.at));
+    let alone = |path: &&String| {
+        !lacking.contains(*path) && !outputs.iter().any(|output| is_inside(path, &output.at))
+    };
     let each = |paths: &[String], make: fn(String) -> Unready| {
         paths
             .iter()
@@ -327,6 +396,7 @@ pub(super) fn of_status(status: &Status, outputs: &[ChangedOutput]) -> Vec<Unrea
         shown: changed.shown.clone(),
         changes: changed.summary(),
     }));
+    unready.extend(elsewhere(made));
     unready
 }
 
