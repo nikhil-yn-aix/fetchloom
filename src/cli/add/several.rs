@@ -12,7 +12,8 @@ use super::{
     on_lines, preview_add, private_origins, stored_reference, sync_add, tell_started, typed,
 };
 use crate::cli::args::Add;
-use crate::cli::project::{Report, ignore_data};
+use crate::cli::project::Report;
+use crate::cli::sync::place::tell_marked;
 use crate::cli::sync::{self as engine, Given, Loop};
 use crate::cli::{Context, open_cache, peek_cache};
 use crate::error::{Error, Kind};
@@ -61,7 +62,9 @@ pub(super) async fn add_several_held(
         .links
         .iter()
         .zip(&listings)
-        .map(|((link, parsed), listing)| listed_entry(link, parsed, listing, extract))
+        .map(|((link, parsed), listing)| {
+            listed_entry(link, parsed, listing, (extract, args.decompress))
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let mut lines = FromLine::each(&several);
     if dry_run {
@@ -100,7 +103,7 @@ pub(super) async fn add_several_held(
         &several,
         found,
         &mut lines,
-        (extract, args.web_page),
+        args,
     )?;
     // a dataset a line names that was dropped here comes back, as an add of its link brings it
     let dropped = project.dropped();
@@ -124,7 +127,7 @@ pub(super) async fn add_several_held(
         .await
         .map_err(|error| on_lines(error, &lines))?;
     tell_started(&work, starting);
-    ignore_data(&work, &manifest, starting || adding.begins())?;
+    tell_marked(&work.context.output, &outcome.placed);
     let private = private_origins(
         &work,
         several
@@ -164,7 +167,7 @@ fn new_datasets(
     several: &Several,
     found: Vec<(Listing, Listed)>,
     lines: &mut [FromLine],
-    (extract, web_page): (bool, bool),
+    args: &Add,
 ) -> Result<NewDatasets, Error> {
     let sources = Sources::new(&adding.manifest, old);
     let mut taken: HashSet<String> = adding.manifest.datasets.keys().cloned().collect();
@@ -201,8 +204,9 @@ fn new_datasets(
                 reference: &listed.reference,
                 select: &listed.select,
                 exclude: &[],
-                extract,
-                web_page,
+                extract: !args.no_extract,
+                decompress: args.decompress,
+                web_page: args.web_page,
             })
             .collect();
         let text = manifest::with_datasets(&text, &added)?;
@@ -232,7 +236,7 @@ fn listed_entry(
     link: &str,
     parsed: &Parsed,
     listing: &Listing,
-    extract: bool,
+    (extract, decompress): (bool, bool),
 ) -> Result<Listed, Error> {
     let select = parsed.select();
     let reference = stored_reference(link, parsed);
@@ -246,6 +250,7 @@ fn listed_entry(
     )?)?;
     let mut entry = alone.datasets["new"].clone();
     entry.lines.clear();
+    entry.source.decompress = decompress;
     engine::filter(&parsed.reference.shown(), &entry, listing)?;
     Ok(Listed {
         reference,
@@ -262,11 +267,7 @@ fn same_settings(
     name: &str,
     at: &str,
 ) -> Result<(), Error> {
-    let (existing, wanted) = (&existing.source, &wanted.source);
-    if existing.select == wanted.select
-        && existing.exclude == wanted.exclude
-        && existing.extract == wanted.extract
-    {
+    if existing.source.same_settings(&wanted.source) {
         return Ok(());
     }
     Err(Error::new(
@@ -448,7 +449,7 @@ mod tests {
             .map(|(link, parsed)| {
                 let file = link.rsplit('/').next().unwrap();
                 let listing = listed(link, vec![stated(file, link, link.as_bytes())]);
-                let entry = listed_entry(link, parsed, &listing, true).unwrap();
+                let entry = listed_entry(link, parsed, &listing, (true, false)).unwrap();
                 (listing, entry)
             })
             .collect();
@@ -471,6 +472,20 @@ mod tests {
             unrestored: AtomicBool::new(false),
         };
         let context = offline_context();
+        let args = Add {
+            links: Vec::new(),
+            name: None,
+            input_file: None,
+            filter: crate::cli::args::Filter {
+                select: Vec::new(),
+                exclude: Vec::new(),
+            },
+            no_extract: false,
+            decompress: false,
+            web_page: false,
+            no_sync: false,
+            dry: crate::cli::args::DryRun { dry_run: false },
+        };
         let reads = |count| {
             let (several, found) = resolved_links(count);
             let mut lines = FromLine::each(&several);
@@ -482,7 +497,7 @@ mod tests {
                 &several,
                 found,
                 &mut lines,
-                (true, false),
+                &args,
             )
             .unwrap();
             let reads = manifest::tests::reads() - before;

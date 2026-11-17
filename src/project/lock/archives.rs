@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use super::{Lock, LockedFile};
-use crate::archive::parts;
-use crate::cache::{Cache, Member, parts_key};
+use crate::archive::{self, parts};
+use crate::cache::{Cache, Member, decompressed_key, parts_key};
 use crate::digest::Sha256;
 
 /// an archive data.lock pins to unpack.
@@ -21,11 +21,22 @@ pub(crate) struct Archive<'a> {
 impl<'a> Archive<'a> {
     /// the key the cache's record of what it unpacks to goes by.
     pub(crate) fn key(&self) -> Sha256 {
-        if self.parts.is_empty() {
-            self.file.sha256
-        } else {
-            parts_key(self.parts.iter().map(|part| (part.sha256, part.size)))
+        if !self.parts.is_empty() {
+            return parts_key(self.parts.iter().map(|part| (part.sha256, part.size)));
         }
+        match self.decompressed() {
+            Some(name) => decompressed_key(&self.file.sha256, &name),
+            None => self.file.sha256,
+        }
+    }
+
+    /// the name it decompresses to, when it is a single compressed file `decompress` unpacks
+    /// rather than an archive: its name alone says so, as it says which archives extract unpacks.
+    pub(crate) fn decompressed(&self) -> Option<String> {
+        if !self.parts.is_empty() {
+            return None;
+        }
+        archive::decompressed_name(&self.file.path)?.ok()
     }
 
     /// what this machine recorded it unpacks to, when that is the tree data.lock pins. every plan
@@ -206,6 +217,27 @@ mod tests {
         assert_eq!((train.path(), train.key()), ("train.zip", files[4].sha256));
     }
 
+    /// a single compressed file pinned with what it unpacks to keys its record by the name it
+    /// decompresses to as well, while an archive's name, as `.tar.gz`, keeps its bytes' own hash.
+    #[test]
+    fn a_decompressed_file_keys_its_record_by_its_name_too() {
+        let files = [
+            file("raw/reads.fastq.gz", true),
+            file("flowers.tar.gz", true),
+        ];
+        let pinned = pinned(&files);
+        let [Pinned::Archive(reads), Pinned::Archive(flowers)] = pinned.as_slice() else {
+            panic!("{pinned:?}");
+        };
+        assert_eq!(reads.decompressed().as_deref(), Some("reads.fastq"));
+        assert_eq!(
+            reads.key(),
+            decompressed_key(&files[0].sha256, "reads.fastq")
+        );
+        assert_eq!(flowers.decompressed(), None);
+        assert_eq!(flowers.key(), files[1].sha256);
+    }
+
     #[test]
     fn parts_whose_first_does_not_unpack_are_files() {
         let packed = [file("scans.zip.001", false), file("scans.zip.002", false)];
@@ -220,6 +252,7 @@ mod tests {
                 reference: String::new(),
                 spec: String::new(),
                 extract: true,
+                decompress: false,
                 web_page: false,
                 resolved: String::new(),
                 title: None,

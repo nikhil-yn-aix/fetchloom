@@ -22,7 +22,7 @@ use std::process::Output;
 use crate::support::{Result, Routes, Sandbox, file, text, zip_of};
 
 /// what fetchloom, or a tool it might start, could look for by name.
-const TOOLS: [&str; 30] = [
+const TOOLS: [&str; 31] = [
     "git",
     "sh",
     "bash",
@@ -39,6 +39,7 @@ const TOOLS: [&str; 30] = [
     "tar",
     "unzip",
     "gzip",
+    "bzip2",
     "xz",
     "zstd",
     "7z",
@@ -249,7 +250,8 @@ fn clone_with_shell_words(sandbox: &Sandbox, routes: &Routes) -> Result<Option<S
 
 /// every command, run in a cloned project that plants a bait of every tool where a careless
 /// lookup would find it, with a repository config that names baits for git to run, a link,
-/// a destination, a project folder and a cache folder that hold shell words. none of them runs.
+/// a destination, a project folder and a cache folder that hold shell words. none of them runs,
+/// the sync that moves a dataset's .gitignore into a folder named with shell words included.
 #[test]
 fn no_command_runs_a_program_the_project_holds() -> Result {
     let sandbox = Sandbox::new()?;
@@ -266,6 +268,14 @@ fn no_command_runs_a_program_the_project_holds() -> Result {
             format!("{SHELL_WORDS}{SHELL_QUERY}"),
             file(b"words\n", "\"3\""),
         ),
+        (
+            "/reads.csv.gz".to_owned(),
+            file(&crate::decompress::gz(b"r\n")?, "\"4\""),
+        ),
+        (
+            "/notes.txt.bz2".to_owned(),
+            file(&crate::decompress::bz2(b"n\n")?, "\"5\""),
+        ),
     ])?;
     sandbox.allow(&routes.url);
     let Some(weird) = clone_with_shell_words(&sandbox, &routes)? else {
@@ -279,11 +289,16 @@ fn no_command_runs_a_program_the_project_holds() -> Result {
         fs::read(work.join("data/raw/$(reboot);&'x/a;b&c'd!e.csv"))?,
         b"words\n"
     );
+    for folder in ["data/iris", "data/raw/$(reboot);&'x"] {
+        assert_eq!(fs::read(work.join(folder).join(".gitignore"))?, b"*\n");
+    }
+    assert!(!work.join("data/weird").exists());
     planted.ok(
         &sandbox,
         &["add", &format!("{}/late.zip", routes.url), "--as", "late"],
     )?;
     assert_eq!(fs::read(work.join("data/late/b.csv"))?, b"b\n");
+    decompressing(&sandbox, &planted, &routes)?;
     let mirror = sandbox.folder("mirror")?.display().to_string();
     let got = sandbox.folder("got")?.display().to_string();
     let link = format!("{}/iris.csv", routes.url);
@@ -292,6 +307,8 @@ fn no_command_runs_a_program_the_project_holds() -> Result {
         &["lock", "--check"],
         &["status"],
         &["--json", "status"],
+        &["sync"],
+        &["sync", "--dry-run"],
         &["audit"],
         &["diff"],
         &["diff", "HEAD~1", "HEAD"],
@@ -325,6 +342,34 @@ fn no_command_runs_a_program_the_project_holds() -> Result {
     // a search reaches sites no test may ask, so it is run offline, where it fails
     planted.run_in(&sandbox, &work, &["--offline", "search", "iris"])?;
     in_folders_with_shell_words(&sandbox, &weird)
+}
+
+/// a single compressed file added with `--decompress`, and a sync that decompresses what data.toml
+/// asks of it, each decoded by fetchloom itself.
+fn decompressing(sandbox: &Sandbox, planted: &Planted, routes: &Routes) -> Result {
+    let work = sandbox.work();
+    planted.ok(
+        sandbox,
+        &[
+            "add",
+            &format!("{}/reads.csv.gz", routes.url),
+            "--decompress",
+            "--as",
+            "reads",
+        ],
+    )?;
+    assert_eq!(fs::read(work.join("data/reads/reads.csv"))?, b"r\n");
+    let manifest = fs::read_to_string(work.join("data.toml"))?;
+    fs::write(
+        work.join("data.toml"),
+        format!(
+            "{manifest}\n[datasets.notes]\nref = \"{}/notes.txt.bz2\"\ndecompress = true\n",
+            routes.url
+        ),
+    )?;
+    planted.ok(sandbox, &["sync", "notes"])?;
+    assert_eq!(fs::read(work.join("data/notes/notes.txt"))?, b"n\n");
+    Ok(())
 }
 
 /// a project, and a cache, in folders whose names a shell would act on, each project folder with

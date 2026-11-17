@@ -12,8 +12,9 @@ use icu_normalizer::ComposingNormalizerBorrowed;
 
 use super::add::{AS, AddProject, free_name, from_here, render_add, sync_add, usable};
 use super::args::Add;
-use super::project::{Report, dry_run_done, ignore_data};
+use super::project::{Report, dry_run_done};
 use super::sync::place::Changes;
+use super::sync::place::tell_marked;
 use super::sync::{Given, Loop};
 use super::{Context, open_cache, peek_cache};
 use crate::archive;
@@ -306,7 +307,9 @@ fn import_entry(manifest: &Manifest, supplied: Option<&str>, args: &Add) -> Resu
         &args.filter.exclude,
         !args.no_extract,
     )?;
-    Ok(Manifest::parse(&text)?.datasets["new"].source.clone())
+    let mut source = Manifest::parse(&text)?.datasets["new"].source.clone();
+    source.decompress = args.decompress;
+    Ok(source)
 }
 
 /// data.lock's pin of `name`, when `old` has one that still answers data.toml's `entry`.
@@ -334,9 +337,7 @@ fn same_import(
     let had = &existing.source;
     let pin = |file: &lock::LockedFile| (file.path.clone(), file.size, file.sha256);
     local::is_imported(&had.reference)
-        && had.select == source.select
-        && had.exclude == source.exclude
-        && had.extract == source.extract
+        && had.same_settings(source)
         && current(old, name, existing)
             .is_some_and(|locked| locked.files.iter().map(pin).eq(copied.iter().map(pin)))
 }
@@ -355,7 +356,7 @@ async fn already_imported(
     work.context
         .output
         .step("Imported", &format!("{name} · {told}"));
-    ignore_data(work, manifest, false)?;
+    tell_marked(&work.context.output, &outcome.placed);
     let folder = from_here(work.project, here, &plan::folder(manifest, name));
     work.context.output.done(
         "Ok",
@@ -388,7 +389,7 @@ async fn import_new(
     let patterns = |globs: &[crate::glob::Glob]| -> Vec<String> {
         globs.iter().map(|glob| glob.as_str().to_owned()).collect()
     };
-    let updated = manifest::with_dataset(
+    let mut updated = manifest::with_dataset(
         text,
         name,
         local::IMPORTED,
@@ -396,6 +397,9 @@ async fn import_new(
         &patterns(&source.exclude),
         source.extract,
     )?;
+    if source.decompress {
+        updated = manifest::with_set(&updated, name, "decompress")?;
+    }
     let manifest = Manifest::parse(&updated)?;
     let pinned = pinned(name, &manifest.datasets[name].source, files);
     let names = [name.to_owned()];
@@ -418,9 +422,9 @@ async fn import_new(
         &manifest,
         (name, has_files),
         here,
-        (starting, adding.begins()),
+        (starting, &outcome.placed),
         (&[], None),
-    )?;
+    );
     Ok(Report {
         project: work.project.root.clone(),
         datasets: names.to_vec(),
@@ -431,15 +435,19 @@ async fn import_new(
 }
 
 /// the source of `name`, an import in data.toml that `add <path> --as <name>` supplies. its
-/// patterns and extract setting stay as data.toml has them.
+/// patterns and its extract and decompress settings stay as data.toml has them.
 fn supplied_entry(manifest: &Manifest, name: &str, args: &Add) -> Result<Source, Error> {
-    if !args.filter.select.is_empty() || !args.filter.exclude.is_empty() || args.no_extract {
+    if !args.filter.select.is_empty()
+        || !args.filter.exclude.is_empty()
+        || args.no_extract
+        || args.decompress
+    {
         return Err(Error::new(
             Kind::Usage,
-            format!("{name} is in data.toml already, so its patterns and extract setting come from there"),
+            format!("{name} is in data.toml already, so its patterns and unpacking settings come from there"),
         )
         .help(format!(
-            "leave out --select, --exclude and --no-extract, or change datasets.{name} in data.toml"
+            "leave out --select, --exclude, --no-extract and --decompress, or change datasets.{name} in data.toml"
         )));
     }
     Ok(manifest.datasets[name].source.clone())
@@ -489,7 +497,7 @@ async fn supply(
     let outcome = sync_add(work, adding, manifest, None, old, (&names, given)).await?;
     // said once the files are in place, so a sync that fails never claims them
     output.step("Supplied", &format!("{name} · {told}"));
-    ignore_data(work, manifest, false)?;
+    tell_marked(output, &outcome.placed);
     let folder = from_here(work.project, here, &plan::folder(manifest, name));
     if pins {
         output.done(
@@ -1596,6 +1604,7 @@ pub(super) fn pinned(name: &str, source: &Source, files: Vec<LockedFile>) -> Loc
         reference: local::IMPORTED.to_owned(),
         spec: lock::spec(source),
         extract: source.extract,
+        decompress: source.decompress,
         web_page: false,
         resolved: local::IMPORTED.to_owned(),
         title: None,

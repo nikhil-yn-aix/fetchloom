@@ -520,6 +520,40 @@ pub(crate) fn zip_of(entries: &[(&str, &[u8])]) -> Result<Vec<u8>> {
     Ok(archive.finish()?.into_inner())
 }
 
+/// adds `link` to the project in `sandbox`, letting later runs reach its server too, and checks
+/// that the add succeeded.
+pub(crate) fn add_ok(sandbox: &Sandbox, link: &str) -> Result {
+    sandbox.allow(link);
+    let output = sandbox.run(&["add", link])?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+    Ok(())
+}
+
+/// the tree of `files`, each a path and its bytes, as an archive's record lists them, written out
+/// here apart from fetchloom's code: a line of path, size and SHA-256 apart by tabs for each,
+/// sorted by path. its SHA-256 is the tree hash data.lock gives as `unpacks_to`.
+pub(crate) fn tree_of(files: &[(&str, &[u8])]) -> String {
+    let mut lines: Vec<String> = files
+        .iter()
+        .map(|(path, bytes)| format!("{path}\t{}\t{}\n", bytes.len(), sha256_hex(bytes)))
+        .collect();
+    lines.sort();
+    lines.concat()
+}
+
+/// a tar of `entries`, each a path and its bytes, with gnu headers and mode 644.
+pub(crate) fn tar_of(entries: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (path, bytes) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, path, *bytes)?;
+    }
+    Ok(builder.into_inner()?)
+}
+
 pub(crate) fn json(output: &Output) -> Result<serde_json::Value> {
     Ok(serde_json::from_slice(&output.stdout)?)
 }
@@ -1668,6 +1702,28 @@ fn a_refusing_address_refuses_each_connection() -> Result {
             .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused),
         "{connected:?}"
     );
+    Ok(())
+}
+
+/// linux gives a connect, as its source port, a port another connection uses when the pair of
+/// addresses differs, so a connect to that port can reach itself and read its own request back.
+/// it picks near a start that moves at random after each connect, so three fresh addresses,
+/// tried 30,000 times each, reach such a port almost surely.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refusing_address_never_connects_to_itself() -> Result {
+    for _ in 0..3 {
+        let refusing = Refusing::new()?;
+        for attempt in 1..=30_000 {
+            let connected = TcpStream::connect(refusing.address);
+            assert!(
+                connected
+                    .as_ref()
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused),
+                "attempt {attempt}: {connected:?}"
+            );
+        }
+    }
     Ok(())
 }
 

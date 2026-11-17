@@ -372,12 +372,7 @@ fn describe(
         }
         _ => None,
     };
-    let message = match (&usage, parent) {
-        (Some(forms), Some(parent)) if err.kind() == ErrorKind::MissingRequiredArgument => {
-            needs(parent, forms)
-        }
-        _ => message(err),
-    };
+    let (message, needed) = said(err, parent, usage.as_deref());
     let placement = (err.kind() == ErrorKind::UnknownArgument)
         .then(|| {
             let arg = named(ContextKind::InvalidArg)?;
@@ -396,6 +391,8 @@ fn describe(
         .flatten();
     let help = if let Some(placement) = placement {
         placement
+    } else if let Some(needed) = needed {
+        needed
     } else if let Some(choices) = choices {
         choices
     } else if let Some(meant) = (err.kind() == ErrorKind::InvalidSubcommand)
@@ -447,6 +444,38 @@ fn describe(
         });
     }
     error.help(help)
+}
+
+/// the error line for `err`, a missing argument said as what `parent` needs from its usage lines
+/// `forms`, with the help when all that is missing is the file -o names, which --force needs.
+fn said(
+    err: &clap::Error,
+    parent: Option<&str>,
+    forms: Option<&[String]>,
+) -> (String, Option<String>) {
+    let (Some(forms), Some(parent)) = (forms, parent) else {
+        return (message(err), None);
+    };
+    if err.kind() != ErrorKind::MissingRequiredArgument {
+        return (message(err), None);
+    }
+    let missing = typed(err, ContextKind::InvalidArg);
+    // the one option that needs another is the --force of export and get, which needs -o
+    let output = matches!(parent, "export" | "get")
+        && missing.iter().any(|missing| missing == "--output <file>");
+    if !output {
+        return (needs(parent, forms), None);
+    }
+    let force = "--force needs -o <file>";
+    // an argument of the command itself is missing too, as clap names it in angle brackets
+    if missing.iter().any(|missing| !missing.starts_with('-')) {
+        (format!("{}, and {force}", needs(parent, forms)), None)
+    } else {
+        (
+            force.to_owned(),
+            Some("add -o <file>, or leave out --force".to_owned()),
+        )
+    }
 }
 
 /// what a command needs, from the part of each usage line after its options, without what is

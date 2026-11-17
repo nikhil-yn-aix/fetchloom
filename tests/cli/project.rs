@@ -3,7 +3,8 @@
 use std::fs;
 
 use crate::support::{
-    Result, Routes, Sandbox, Server, delete, edit, file, json, reply, sha256_hex, text, zip_of,
+    Result, Routes, Sandbox, Server, add_ok, delete, edit, file, json, reply, sha256_hex, text,
+    zip_of,
 };
 #[cfg(unix)]
 use crate::support::{Running, wait_until};
@@ -14,10 +15,7 @@ pub(crate) const PATH: &str = "/files/iris.csv";
 /// a project with iris added from `server`, whose first response serves it. later commands may
 /// reach the server through data.toml and data.lock.
 pub(crate) fn added(sandbox: &Sandbox, server: &Server) -> Result {
-    sandbox.allow(&server.url);
-    let output = sandbox.run(&["add", &server.url])?;
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
-    Ok(())
+    add_ok(sandbox, &server.url)
 }
 
 /// copies data.toml and data.lock into a new folder, as a fresh clone of the project would.
@@ -977,7 +975,7 @@ fn status_names_lists_git_does_not_have() -> Result {
     };
     let added = listed(&["add", &server.url])?;
     assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
-    crate::merge::ok(&sandbox, &["add", "data.toml", "data.lock", ".gitignore"])?;
+    crate::merge::ok(&sandbox, &["add", "data.toml", "data.lock"])?;
     crate::merge::ok(&sandbox, &["commit", "-qm", "iris"])?;
     let [part] = parts(&sandbox)?.try_into().map_err(|_| "one list")?;
 
@@ -1082,7 +1080,7 @@ fn a_removal_that_deletes_a_list_git_has_says_to_commit_data_lock_d() -> Result 
     assert!(!sandbox.work().join("data.lock.d").exists(), "{told}");
     let next = told.lines().last().unwrap_or_default();
     assert!(
-        next.starts_with("  next: commit data.toml, data.lock, data.lock.d and .gitignore;"),
+        next.starts_with("  next: commit data.toml, data.lock and data.lock.d;"),
         "{told}"
     );
     Ok(())
@@ -1250,111 +1248,6 @@ fn upgrading_a_link_whose_bytes_changed_pins_the_new_bytes() -> Result {
     Ok(())
 }
 
-#[test]
-fn inside_git_the_data_folder_is_ignored_once() -> Result {
-    let sandbox = Sandbox::new()?;
-    fs::create_dir(sandbox.work().join(".git"))?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    let output = sandbox.run(&["add", &server.url])?;
-    assert!(
-        text(&output.stderr)?.contains("Ignored data/ in .gitignore"),
-        "{}",
-        text(&output.stderr)?
-    );
-    assert_eq!(
-        fs::read_to_string(sandbox.work().join(".gitignore"))?,
-        "/data/\n"
-    );
-    assert_eq!(
-        fs::read_to_string(sandbox.work().join(".fetchloom").join(".gitignore"))?,
-        "*\n"
-    );
-    Ok(())
-}
-
-/// a data folder that holds files git tracks, the project's own work, never gets the ignore rule,
-/// which would hide new files there from git: the sync warns with the line to add instead.
-#[test]
-fn a_data_folder_git_tracks_files_in_is_not_ignored() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    sandbox.allow(&server.url);
-    let work = sandbox.work();
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
-        return Ok(());
-    }
-    fs::create_dir(work.join("src"))?;
-    fs::write(work.join("src").join("main.py"), "print(1)\n")?;
-    crate::merge::ok(&sandbox, &["add", "src/main.py"])?;
-    fs::write(
-        work.join("data.toml"),
-        format!(
-            "[project]\ndata_dir = \"src\"\n\n[datasets.iris]\nref = \"{}\"\n",
-            server.url
-        ),
-    )?;
-    let output = sandbox.run(&["--json", "sync"])?;
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
-    assert!(!work.join(".gitignore").exists());
-    let document = json(&output)?;
-    assert_eq!(
-        crate::support::warned(&document),
-        [
-            "git tracks files in src/, so fetchloom leaves it out of .gitignore, which would hide new files there from git; set data_dir in [project] in data.toml to a folder that holds only data, or add the line /src/iris/ to .gitignore yourself"
-        ],
-        "{document}"
-    );
-    assert_eq!(crate::support::kinds(&document), ["git.ignore_unedited"]);
-    Ok(())
-}
-
-/// a project begun from a hand-written data.toml gets the ignore rule from its first sync or add
-/// outside git, as one an add starts does, so a later `git init` and `git add -A` commit no data
-/// file.
-#[test]
-fn a_hand_written_project_gets_the_ignore_rule_from_its_first_run() -> Result {
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
-    for (command, data_dir) in [("sync", "data"), ("add", "inputs")] {
-        let sandbox = Sandbox::new()?;
-        sandbox.allow(&server.url);
-        let work = sandbox.work();
-        let output = if command == "sync" {
-            fs::write(
-                work.join("data.toml"),
-                format!("[datasets.iris]\nref = \"{}\"\n", server.url),
-            )?;
-            sandbox.run(&["sync"])?
-        } else {
-            fs::write(work.join("data.toml"), "[project]\ndata_dir = \"inputs\"\n")?;
-            sandbox.run(&["add", &server.url])?
-        };
-        let stderr = text(&output.stderr)?;
-        assert_eq!(output.status.code(), Some(0), "{command}: {stderr}");
-        assert!(
-            stderr.contains(&format!(
-                "    Ignored {data_dir}/ in .gitignore, since its files come from data.lock\n"
-            )),
-            "{command}: {stderr}"
-        );
-        assert_eq!(
-            fs::read_to_string(work.join(".gitignore"))?,
-            format!("/{data_dir}/\n"),
-            "{command}"
-        );
-        if crate::merge::ok(&sandbox, &["init", "-q"])?.is_some() {
-            crate::merge::ok(&sandbox, &["add", "-A"])?;
-            let staged = crate::merge::git(&sandbox, &work, &["diff", "--cached", "--name-only"])?
-                .ok_or("git went away")?;
-            let staged = text(&staged.stdout)?;
-            assert!(
-                !staged.contains(&format!("{data_dir}/")),
-                "{command}: {staged}"
-            );
-        }
-    }
-    Ok(())
-}
-
 /// a record in .fetchloom/owner that no fetchloom writes, as a clone can carry, keeps nobody out:
 /// the command removes it, says so once, and goes on.
 #[test]
@@ -1380,63 +1273,51 @@ fn an_owner_record_no_fetchloom_writes_is_removed_with_a_warning() -> Result {
     Ok(())
 }
 
-/// a project started outside git gets its ignore rule at once, so a `git init` and `git add -A`
-/// right after it commit no data file; the line that says so comes only when the rule is added.
+/// a project begun outside git, by an add or by a sync of a hand-written data.toml, keeps each
+/// dataset's folder out of git from its start, so a `git init` and `git add -A` right after it
+/// commit no data file, and no .gitignore beside data.toml is written. the line that says so
+/// waits for `-v` outside git.
 #[test]
 fn a_project_started_outside_git_keeps_its_data_out_of_a_later_commit() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    sandbox.allow(&server.url);
-    let output = sandbox.run(&["add", &server.url])?;
-    let stderr = text(&output.stderr)?;
-    assert_eq!(output.status.code(), Some(0), "{stderr}");
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_some() {
-        crate::merge::ok(&sandbox, &["add", "-A"])?;
-        let staged = crate::merge::git(
-            &sandbox,
-            &sandbox.work(),
-            &["diff", "--cached", "--name-only"],
-        )?
-        .ok_or("git went away")?;
-        assert_eq!(text(&staged.stdout)?, ".gitignore\ndata.lock\ndata.toml\n");
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
+    for (command, data_dir) in [("add", "data"), ("sync", "inputs")] {
+        let sandbox = Sandbox::new()?;
+        sandbox.allow(&server.url);
+        let work = sandbox.work();
+        let output = if command == "sync" {
+            fs::write(
+                work.join("data.toml"),
+                format!(
+                    "[project]\ndata_dir = \"{data_dir}\"\n\n[datasets.iris]\nref = \"{}\"\n",
+                    server.url
+                ),
+            )?;
+            sandbox.run(&["sync"])?
+        } else {
+            sandbox.run(&["add", &server.url])?
+        };
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(0), "{command}: {stderr}");
+        assert!(!stderr.contains("Ignored"), "{command}: {stderr}");
+        assert!(!work.join(".gitignore").exists(), "{command}");
+        assert_eq!(
+            fs::read(work.join(data_dir).join("iris").join(".gitignore"))?,
+            b"*\n",
+            "{command}"
+        );
+        if crate::merge::ok(&sandbox, &["init", "-q"])?.is_some() {
+            crate::merge::ok(&sandbox, &["add", "-A"])?;
+            let staged = crate::merge::git(&sandbox, &work, &["diff", "--cached", "--name-only"])?
+                .ok_or("git went away")?;
+            assert_eq!(text(&staged.stdout)?, "data.lock\ndata.toml\n", "{command}");
+        }
     }
-    assert_eq!(
-        fs::read_to_string(sandbox.work().join(".gitignore"))?,
-        "/data/\n"
-    );
-    assert!(
-        stderr.contains(&format!(
-            "    Started a project in {}\n    Ignored data/ in .gitignore, since its files come from data.lock\n",
-            sandbox.work().display()
-        )),
-        "{stderr}"
-    );
-    Ok(())
-}
-
-/// a .gitignore that leaves the data folder out already, in a way git reads as the same rule, is
-/// left byte for byte as it was when a project starts beside it, and no line says otherwise.
-#[test]
-fn a_gitignore_that_has_the_rule_is_left_as_it_was() -> Result {
-    let sandbox = Sandbox::new()?;
-    let ignore = "# mine\r\n  data/\r\n*.tmp";
-    fs::write(sandbox.work().join(".gitignore"), ignore)?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    sandbox.allow(&server.url);
-    let output = sandbox.run(&["add", &server.url])?;
-    let stderr = text(&output.stderr)?;
-    assert_eq!(output.status.code(), Some(0), "{stderr}");
-    assert!(!stderr.contains("Ignored"), "{stderr}");
-    assert_eq!(
-        fs::read(sandbox.work().join(".gitignore"))?,
-        ignore.as_bytes()
-    );
     Ok(())
 }
 
 /// a .gitignore that is a link, as a cloned repository may hold one to a file of keys, is never
-/// read or edited: the link and the file it names stay as they were, and a warning gives the line
-/// to add by hand.
+/// read or edited while fetchloom looks for a line hiding the data folder: the link and the file
+/// it names stay as they were, and nothing is said of either.
 #[cfg(unix)]
 #[test]
 fn a_linked_gitignore_is_never_read_or_edited() -> Result {
@@ -1444,31 +1325,31 @@ fn a_linked_gitignore_is_never_read_or_edited() -> Result {
     let work = sandbox.work();
     fs::create_dir(work.join(".git"))?;
     let secret = sandbox.folder("outside")?.join("tokens");
-    fs::write(&secret, "TOKEN=hunter2\n")?;
+    fs::write(&secret, "/data/\n")?;
     std::os::unix::fs::symlink(&secret, work.join(".gitignore"))?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
     sandbox.allow(&server.url);
     let output = sandbox.run(&["--json", "add", &server.url])?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
-    assert_eq!(fs::read_to_string(&secret)?, "TOKEN=hunter2\n");
+    assert_eq!(fs::read_to_string(&secret)?, "/data/\n");
     let link = fs::symlink_metadata(work.join(".gitignore"))?;
     assert!(link.is_symlink(), "the link was replaced");
     assert_eq!(fs::read_link(work.join(".gitignore"))?, secret);
     let document = json(&output)?;
     assert_eq!(
-        crate::support::warned(&document),
-        [
-            ".gitignore is a link or a special file, which fetchloom never edits; to keep data/ out of git, add the line /data/ to it by hand"
-        ],
+        crate::support::kinds(&document),
+        Vec::<&str>::new(),
         "{document}"
     );
-    assert_eq!(crate::support::kinds(&document), ["git.ignore_unedited"]);
+    assert_eq!(fs::read(work.join("data/iris/.gitignore"))?, b"*\n");
     Ok(())
 }
 
-/// `path` places the files it answers with first, so it adds the ignore rule too.
+/// each command that places files makes the .gitignore of a dataset folder that lost it, and
+/// says so inside git: `add` of a dataset data.toml has, `sync`, whose dry run says so first, and
+/// `path`, which places the files it answers with first.
 #[test]
-fn every_command_that_places_files_ignores_the_data_folder_in_git() -> Result {
+fn every_command_that_places_files_keeps_the_dataset_folder_out_of_git() -> Result {
     for (command, data_dir) in [("add", "data"), ("sync", "data"), ("path", "inputs/raw")] {
         let sandbox = Sandbox::new()?;
         let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
@@ -1480,57 +1361,40 @@ fn every_command_that_places_files_ignores_the_data_folder_in_git() -> Result {
             )?;
         }
         added(&sandbox, &server)?;
-        // the first add of a project has the rule from its start, outside git too, whether it
-        // started the project or pinned a hand-written data.toml; taking it out stands for a
-        // project that never had it, which each command then gives it inside git
-        assert_eq!(
-            fs::read_to_string(work.join(".gitignore"))?,
-            format!("/{data_dir}/\n"),
-            "{command}"
-        );
-        fs::remove_file(work.join(".gitignore"))?;
+        let folder = data_dir
+            .split('/')
+            .fold(work.clone(), |folder, part| folder.join(part))
+            .join("iris");
+        fs::remove_file(folder.join(".gitignore"))?;
         fs::create_dir(work.join(".git"))?;
+        let line = format!(
+            "Ignored {data_dir}/iris in git with {data_dir}/iris/.gitignore, which also hides files you put there\n"
+        );
         let args = match command {
             "add" => vec!["add", server.url.as_str()],
             "sync" => {
                 let previewed = text(&sandbox.run(&["sync", "--dry-run"])?.stderr)?;
                 assert!(
-                    previewed.contains("Would add data/ to .gitignore"),
+                    previewed.contains(&format!("Would ignore {data_dir}/iris")),
                     "{previewed}"
                 );
-                assert!(!work.join(".gitignore").exists());
+                assert!(!folder.join(".gitignore").exists());
                 vec!["sync"]
             }
             _ => {
-                delete(&work.join(data_dir).join("iris").join("iris.csv"))?;
+                delete(&folder.join("iris.csv"))?;
                 vec!["path", "iris"]
             }
         };
         let output = sandbox.run(&args)?;
         let stderr = text(&output.stderr)?;
         assert!(output.status.success(), "{command}: {stderr}");
-        assert!(
-            stderr.contains(&format!("Ignored {data_dir}/ in .gitignore")),
-            "{command}: {stderr}"
-        );
-        assert_eq!(
-            fs::read_to_string(work.join(".gitignore"))?,
-            format!("/{data_dir}/\n"),
-            "{command}"
-        );
+        assert!(stderr.contains(&line), "{command}: {stderr}");
+        assert_eq!(fs::read(folder.join(".gitignore"))?, b"*\n", "{command}");
+        assert!(!work.join(".gitignore").exists(), "{command}");
         match command {
             "add" => assert!(stderr.contains("iris is already in data.toml"), "{stderr}"),
-            "path" => assert_eq!(
-                text(&output.stdout)?,
-                format!(
-                    "{}\n",
-                    data_dir
-                        .split('/')
-                        .fold(work.clone(), |folder, part| folder.join(part))
-                        .join("iris")
-                        .display()
-                )
-            ),
+            "path" => assert_eq!(text(&output.stdout)?, format!("{}\n", folder.display())),
             _ => {}
         }
     }
@@ -1538,7 +1402,8 @@ fn every_command_that_places_files_ignores_the_data_folder_in_git() -> Result {
 }
 
 /// each row goes to stdout, where a pipe gets it, and the closing line and hints to stderr, so
-/// `fetchloom status | grep Missing` finds what is missing.
+/// `fetchloom status | grep Missing` finds what is missing. a file of the person's own in a
+/// dataset's folder is no difference: a line on stderr names it as theirs, kept.
 #[test]
 fn status_lists_what_differs() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1556,16 +1421,15 @@ fn status_lists_what_differs() -> Result {
     fs::write(folder.join("iris.csv"), "mine")?;
     fs::write(folder.join("notes.txt"), "mine")?;
     let edited = sandbox.run(&["status"])?;
-    assert_eq!(
-        text(&edited.stdout)?,
-        "     Edited data/iris/iris.csv\n      Extra data/iris/notes.txt\n"
-    );
+    assert_eq!(text(&edited.stdout)?, "     Edited data/iris/iris.csv\n");
     let stderr = text(&edited.stderr)?;
     assert!(
-        stderr.starts_with("      Found 2 differences from data.lock\n  hint: "),
+        stderr.starts_with(
+            "       Kept data/iris/notes.txt · yours\n      Found 1 difference from data.lock\n  hint: "
+        ),
         "{stderr}"
     );
-    assert!(!stderr.contains("data/iris/"), "{stderr}");
+    assert!(!stderr.contains("data/iris/iris.csv"), "{stderr}");
     delete(&folder.join("iris.csv"))?;
     let output = sandbox.run(&["status"])?;
     assert_eq!(output.status.code(), Some(0));
@@ -1578,17 +1442,14 @@ fn status_lists_what_differs() -> Result {
     // the rows are the answer -q keeps; the closing line and hints are what it drops
     let quiet = sandbox.run(&["-q", "status"])?;
     assert_eq!(quiet.status.code(), Some(0));
-    assert_eq!(
-        text(&quiet.stdout)?,
-        "    Missing data/iris/iris.csv\n      Extra data/iris/notes.txt\n"
-    );
+    assert_eq!(text(&quiet.stdout)?, "    Missing data/iris/iris.csv\n");
     assert_eq!(
         crate::support::without_copy_warning(&text(&quiet.stderr)?),
         ""
     );
     let document = json(&sandbox.run(&["--json", "status"])?)?;
     assert_eq!(document["result"]["missing"][0], "data/iris/iris.csv");
-    assert_eq!(document["result"]["extra"][0], "data/iris/notes.txt");
+    assert_eq!(document["result"]["yours"][0], "data/iris/notes.txt");
     Ok(())
 }
 
@@ -2012,8 +1873,8 @@ fn status_reports_datasets_removed_from_the_manifest() -> Result {
     Ok(())
 }
 
-/// a project whose data.lock pins 25 files in data/set/a and one each in data/set/b and c, with
-/// only b's in place and 25 files of a person's own in data, for status to list.
+/// a project whose data.lock pins 25 files in data/set/a, one each in data/set/b and c and 25 in
+/// data/set/d, with only b's in place and a person's own files at d's paths, for status to list.
 fn many_differences(sandbox: &Sandbox) -> Result {
     use std::fmt::Write as _;
 
@@ -2027,6 +1888,7 @@ fn many_differences(sandbox: &Sandbox) -> Result {
             sha256_hex(b"kept"),
         )))
         .chain(std::iter::once(("c/only.csv".to_owned(), "1".repeat(64))))
+        .chain((0..25).map(|index| (format!("d/other{index:02}.csv"), "2".repeat(64))))
     {
         writeln!(
             lock,
@@ -2041,8 +1903,14 @@ fn many_differences(sandbox: &Sandbox) -> Result {
     let data = sandbox.work().join("data");
     fs::create_dir_all(data.join("set").join("b"))?;
     fs::write(data.join("set").join("b").join("kept.csv"), b"kept")?;
+    fs::create_dir_all(data.join("set").join("d"))?;
     for index in 0..25 {
-        fs::write(data.join(format!("extra{index:02}.txt")), b"keep")?;
+        fs::write(
+            data.join("set")
+                .join("d")
+                .join(format!("other{index:02}.csv")),
+            b"keep",
+        )?;
     }
     Ok(())
 }
@@ -2056,7 +1924,7 @@ fn status_lists_every_row_for_a_script() -> Result {
     let stdout = text(&output.stdout)?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
     assert_eq!(stdout.matches("    Missing data/set/a/file").count(), 25);
-    assert_eq!(stdout.matches("      Extra data/extra").count(), 25);
+    assert_eq!(stdout.matches("  Untracked data/set/d/other").count(), 25);
     assert!(!stdout.contains(" more"), "{stdout}");
     Ok(())
 }
@@ -2080,10 +1948,12 @@ fn status_at_a_terminal_names_a_gone_folder_once_and_caps_each_kind() -> Result 
         "{screen}"
     );
     assert!(
-        screen.contains("      Extra data/extra19.txt\n"),
+        screen.contains(
+            "  Untracked data/set/d/other19.csv · holds other bytes than data.lock pins\n"
+        ),
         "{screen}"
     );
-    assert!(!screen.contains("extra20.txt"), "{screen}");
+    assert!(!screen.contains("other20.csv"), "{screen}");
     assert!(
         screen.contains("            and 5 more · `fetchloom status | less` shows all\n"),
         "{screen}"
@@ -2119,21 +1989,21 @@ fn status_keeps_all_differences_in_json() -> Result {
                     "\n[[dataset.files]]\npath = 'file{index:02}.csv'\nsize = 1\nsha256 = '{}'\nurl = 'https://example.org/{index}.csv'",
                     "0".repeat(64)
                 )?;
+                writeln!(
+                    lock,
+                    "\n[[dataset.files]]\npath = 'other{index:02}.csv'\nsize = 4\nsha256 = '{}'\nurl = 'https://example.org/other{index}.csv'",
+                    "2".repeat(64)
+                )?;
             }
         } else {
             writeln!(lock, "files = []")?;
         }
     }
     fs::write(sandbox.work().join("data.lock"), &lock)?;
-    fs::create_dir(sandbox.work().join("data"))?;
+    let set = sandbox.work().join("data").join("set");
+    fs::create_dir_all(&set)?;
     for index in 0..25 {
-        fs::write(
-            sandbox
-                .work()
-                .join("data")
-                .join(format!("extra{index:02}.txt")),
-            b"keep",
-        )?;
+        fs::write(set.join(format!("other{index:02}.csv")), b"keep")?;
     }
     let output = sandbox.run(&["--offline", "status"])?;
     let stdout = text(&output.stdout)?;
@@ -2158,9 +2028,9 @@ fn status_keeps_all_differences_in_json() -> Result {
     );
     assert_eq!(document["result"]["missing"][24], "data/set/file24.csv");
     assert_eq!(
-        document["result"]["extra"]
+        document["result"]["untracked"]
             .as_array()
-            .ok_or("extra is not an array")?
+            .ok_or("untracked is not an array")?
             .len(),
         25
     );
@@ -2172,7 +2042,7 @@ fn status_keeps_all_differences_in_json() -> Result {
     );
     assert_eq!(fs::read_to_string(sandbox.work().join("data.lock"))?, lock);
     assert!(!sandbox.work().join(".fetchloom").exists());
-    assert_eq!(fs::read(sandbox.work().join("data/extra24.txt"))?, b"keep");
+    assert_eq!(fs::read(set.join("other24.csv"))?, b"keep");
     Ok(())
 }
 
@@ -4140,11 +4010,11 @@ fn status_forecasts_a_rename_as_sync_carries_it() -> Result {
     Ok(())
 }
 
-/// committing what the suggestion names leaves nothing untracked. outside git .gitignore is not
-/// named, as `the_next_step_is_told_only_at_a_terminal` shows.
+/// committing what the suggestion names leaves nothing untracked: each dataset's folder keeps
+/// itself out of git, so no .gitignore beside data.toml is named or written.
 #[cfg(target_os = "linux")]
 #[test]
-fn the_commit_a_git_project_is_told_names_its_gitignore() -> Result {
+fn the_commit_a_git_project_is_told_leaves_nothing_untracked() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
     if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
@@ -4157,17 +4027,14 @@ fn the_commit_a_git_project_is_told_names_its_gitignore() -> Result {
     let origin = server.url.trim_end_matches(PATH);
     assert!(
         screen.contains(&format!(
-            "\n  next: commit data.toml, data.lock and .gitignore; anyone who clones runs `fetchloom settings set allowed_origins {origin}`, with any origins they list already, then `fetchloom sync`\n"
+            "\n  next: commit data.toml and data.lock; anyone who clones runs `fetchloom settings set allowed_origins {origin}`, with any origins they list already, then `fetchloom sync`\n"
         )),
         "{screen}"
     );
-    crate::merge::ok(&sandbox, &["add", "data.toml", "data.lock", ".gitignore"])?;
+    crate::merge::ok(&sandbox, &["add", "data.toml", "data.lock"])?;
     let left = crate::merge::git(&sandbox, &sandbox.work(), &["status", "--porcelain"])?
         .ok_or("no git")?;
-    assert_eq!(
-        text(&left.stdout)?,
-        "A  .gitignore\nA  data.lock\nA  data.toml\n"
-    );
+    assert_eq!(text(&left.stdout)?, "A  data.lock\nA  data.toml\n");
     Ok(())
 }
 
