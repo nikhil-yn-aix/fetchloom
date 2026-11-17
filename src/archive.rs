@@ -25,7 +25,9 @@ pub(crate) use detect::Format;
 pub(crate) use detect::{Detected, detect};
 pub(crate) use input::Input;
 pub(crate) use shards::{Shards, shards, toml_key};
-pub(crate) use single::{Decompressed, Left, decompress_cached, decompressed_name};
+pub(crate) use single::{
+    Decompressed, Left, decompress_cached, decompressed_as, decompressed_name,
+};
 
 use guard::{Guard, Meter};
 
@@ -593,7 +595,7 @@ fn ends_early(err: &(dyn std::error::Error + 'static)) -> bool {
 
 const DAMAGED_HELP: &str = "ask the dataset's authors for a fixed copy, or keep it packed with extract = false in data.toml or --no-extract";
 
-const FILE_DAMAGED_HELP: &str = "ask the dataset's authors for a fixed copy, or keep it packed with decompress = false in data.toml or without --decompress";
+pub(crate) const FILE_DAMAGED_HELP: &str = "ask the dataset's authors for a fixed copy, or keep it packed with decompress = false in data.toml or without --decompress";
 
 fn cut_short() -> Error {
     Error::new(

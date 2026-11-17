@@ -9,12 +9,14 @@ use serde::Serialize;
 
 use super::Context;
 use super::sync::disk::{Blocker, Entry, Survey};
+use super::sync::placed_archives::PlacedArchives;
 use super::sync::{Scope, place};
 use crate::cache::Cache;
 use crate::digest::{self, Sha256};
 use crate::error::Error;
 use crate::output::{Output, Warning};
 use crate::plan;
+use crate::project::lock::archives;
 use crate::project::lock::{Lock, LockedFile, Waiting};
 use crate::project::manifest::{self, Manifest};
 use crate::project::{Project, native};
@@ -68,6 +70,9 @@ pub(super) struct Status {
     unneeded: Vec<String>,
     /// archives this machine has not unpacked yet, so the files they hold are missing.
     not_unpacked: Vec<String>,
+    /// why the files in place of each of `not_unpacked` that has some cannot stand for it.
+    #[serde(skip)]
+    unproven: HashMap<String, String>,
     /// the imports with a file of `missing` whose bytes this machine's cache lacks, with those
     /// files: no link fetches them, so no sync places them.
     #[serde(skip)]
@@ -158,7 +163,7 @@ pub(super) struct Status {
 /// `status`, hashing every placed file for `verify`, as `--verify` asks, and failing with
 /// `data.not_ready` for `strict`, as `--check` asks, when the data is not ready to use.
 pub(super) fn run(context: &Context, verify: bool, strict: bool) -> Result<Status, Error> {
-    let project = super::project::find(&context.output)?;
+    let project = super::project::find(context)?;
     let (mut status, manifest, lock) = check(
         &project,
         context.threads,
@@ -516,6 +521,44 @@ fn imports(
     (imports, refused)
 }
 
+/// the plan for `lock`, with each archive the cache knows nothing of whose files sit in place
+/// standing for them, as a sync would take it, though nothing is recorded. the archives it still
+/// knows nothing of go in `status`, with why the files in place of any cannot stand for it.
+fn planned<'l>(
+    status: &mut Status,
+    project: &Project,
+    (manifest, lock): (&Manifest, &'l Lock),
+    (cache, survey): (&Cache, &Survey),
+    (threads, stop): (Threads, &Stop),
+) -> Result<plan::Plan<'l>, Error> {
+    let mut planned = plan::from_cache(manifest, lock, cache)?;
+    if !planned.unknown.is_empty() {
+        let unknown: Vec<(String, &LockedFile)> = planned
+            .unknown
+            .iter()
+            .map(|(dataset, file)| ((*dataset).to_owned(), *file))
+            .collect();
+        let unknown = archives::of(lock, unknown);
+        let found = PlacedArchives::find(
+            &project.root,
+            (manifest, lock),
+            survey,
+            &unknown,
+            (threads, stop),
+        )?;
+        status.unproven = found.unproven();
+        if !found.is_empty() {
+            planned = found.plan(manifest, lock, cache)?;
+        }
+    }
+    status.not_unpacked = planned
+        .unknown
+        .iter()
+        .map(|(dataset, file)| format!("{}/{}", plan::folder(manifest, dataset), file.path))
+        .collect();
+    Ok(planned)
+}
+
 /// the dataset of each file and archive of `not_unpacked` that `planned` places.
 fn datasets_of(planned: &plan::Plan<'_>, not_unpacked: &[String]) -> HashMap<String, String> {
     let archives = planned
@@ -612,12 +655,13 @@ fn check(
         sort_extra(&mut status, &plan::Owned::of(&manifest));
         return Ok((status, manifest, lock_text));
     }
-    let planned = plan::from_cache(&manifest, &lock, &cache)?;
-    status.not_unpacked = planned
-        .unknown
-        .iter()
-        .map(|(dataset, file)| format!("{}/{}", plan::folder(&manifest, dataset), file.path))
-        .collect();
+    let planned = planned(
+        &mut status,
+        project,
+        (&manifest, &lock),
+        (&cache, &survey),
+        (threads, stop),
+    )?;
     if status.sync_refused {
         status.dataset_of = datasets_of(&planned, &status.not_unpacked);
     }
@@ -1311,12 +1355,13 @@ fn list(output: &Output, status: &Status) {
         report_rows(output, verb, rows, shown);
     }
     for archive in &status.not_unpacked {
-        output.report(
-            "Unchecked",
-            &format!(
+        let said = match status.unproven.get(archive) {
+            Some(why) => format!("{archive} · {why}, so a sync downloads it"),
+            None => format!(
                 "{archive} · this machine has no list of the files it holds, so they are not checked"
             ),
-        );
+        };
+        output.report("Unchecked", &said);
     }
     let blocked = status
         .blocked
@@ -1335,28 +1380,23 @@ fn list(output: &Output, status: &Status) {
     tell_yours(output, status);
 }
 
-/// a faint line on stderr for the files a person put in dataset folders, which fetchloom keeps
-/// and never counts: one by its path, more by their number, each on a line of its own for `-v`.
+/// with `-v`, a faint line on stderr for the files a person put in dataset folders, which
+/// fetchloom keeps and never counts: one by its path, more by their number, each then on a line of
+/// its own. a plain status says nothing of them.
 fn tell_yours(output: &Output, status: &Status) {
-    let many = match status.yours.as_slice() {
-        [] => return,
-        [one] => return output.faint_step("Kept", &format!("{one} · yours")),
-        many => many,
-    };
-    let count = units::count(many.len() as u64, "file", "files");
-    if output.shows_details() {
-        output.faint_step("Kept", &format!("{count} of yours in dataset folders"));
-        for path in many {
-            output.detail(path);
+    if !output.shows_details() {
+        return;
+    }
+    match status.yours.as_slice() {
+        [] => {}
+        [one] => output.faint_step("Kept", &format!("{one} · yours")),
+        many => {
+            let count = units::count(many.len() as u64, "file", "files");
+            output.faint_step("Kept", &format!("{count} of yours in dataset folders"));
+            for path in many {
+                output.detail(path);
+            }
         }
-    } else {
-        output.faint_step(
-            "Kept",
-            &format!(
-                "{count} of yours in dataset folders · `{}` lists them",
-                super::project::command("status -v")
-            ),
-        );
     }
 }
 
@@ -1591,9 +1631,7 @@ mod tests {
             "[datasets.iris]\nref = \"zenodo:1\"\n",
         )
         .unwrap();
-        let project = Project {
-            root: dir.path().to_path_buf(),
-        };
+        let project = Project::at(dir.path().to_path_buf());
         let context = crate::cli::project::tests::offline_context();
         let before = crate::project::manifest::tests::reads();
         brief(&context, &project).unwrap();
@@ -1603,9 +1641,7 @@ mod tests {
     #[test]
     fn a_copy_an_interrupted_sync_left_behind_is_not_extra() {
         let dir = tempfile::tempdir().unwrap();
-        let project = Project {
-            root: dir.path().to_path_buf(),
-        };
+        let project = Project::at(dir.path().to_path_buf());
         let folder = project.root.join("data").join("weather");
         std::fs::create_dir_all(&folder).unwrap();
         for name in [

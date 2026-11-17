@@ -270,7 +270,7 @@ impl Planned {
 pub(super) fn run(context: &Context, args: &args::Push) -> Result<Report, Error> {
     let dry_run = args.dry.dry_run;
     let target = target(context, args)?;
-    let project = find(&context.output)?;
+    let project = find(context)?;
     let (_, manifest) = project.manifest()?;
     for name in &args.names {
         known(&manifest, name, "push")?;
@@ -1248,7 +1248,7 @@ fn write_bucket(
         let Source::List(archive) = needed.source else {
             continue;
         };
-        let Some(members) = cache.unpacked(&archive, Some(&needed.item.digest)) else {
+        let Some(members) = cache.pinned_tree(&archive, &needed.item.digest) else {
             return Err(failed_list(
                 Failed::File(
                     uploads.len(),
@@ -1391,7 +1391,7 @@ fn put_lists(
     let source = |item: &Item| {
         let members = archives
             .get(&item.digest)
-            .and_then(|archive| cache.unpacked(archive, Some(&item.digest)))
+            .and_then(|archive| cache.pinned_tree(archive, &item.digest))
             .ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::NotFound,

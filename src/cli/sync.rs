@@ -6,6 +6,7 @@ pub(super) mod disk;
 mod draft;
 mod fill;
 pub(super) mod place;
+pub(super) mod placed_archives;
 pub(super) mod rename;
 pub(super) mod unpack;
 
@@ -20,6 +21,7 @@ use url::Url;
 use self::disk::Survey;
 use self::draft::Draft;
 use self::place::{Download, Placement, Placing, Preview};
+use self::placed_archives::PlacedArchives;
 use self::rename::Rename;
 use super::Context;
 use super::fetch::data_folder::DataFolder;
@@ -367,6 +369,14 @@ impl<'a> Loop<'a> {
         let mut placing =
             Placing::from_plan(self.project, manifest, plan, force, &self.scope, survey)?;
         placing.listed(self.unlisted());
+        // an archive whose files the data folder holds in place needs neither a list from a
+        // mirror nor its own bytes
+        let found = self.placed_archives(manifest, lock, &placing)?;
+        found.tell_unproven(&self.context.output, self.net.offline().enabled());
+        if !found.is_empty() {
+            found.record(&self.cache, &self.context.output)?;
+            placing = self.placed_again(manifest, lock, force, placing)?;
+        }
         if self.verifies {
             placing.check_cached(&self.cache, &self.context.output)?;
         }
@@ -432,6 +442,27 @@ impl<'a> Loop<'a> {
             Some(error) => Err(*error),
             None => Ok(placing),
         }
+    }
+
+    /// the lists of files of the archives `placing` knows none of, as found where placing puts
+    /// their files and checked against the trees data.lock pins.
+    fn placed_archives(
+        &self,
+        manifest: &Manifest,
+        lock: &Lock,
+        placing: &Placing<'_>,
+    ) -> Result<PlacedArchives, Error> {
+        let unknown = archives::of(lock, placing.unknown());
+        if unknown.is_empty() {
+            return Ok(PlacedArchives::default());
+        }
+        PlacedArchives::find(
+            &self.project.root,
+            (manifest, lock),
+            placing.survey(),
+            &unknown,
+            (self.context.threads, &self.context.stop),
+        )
     }
 
     /// `placing` made again from what the cache now knows, as once an archive's list of files
@@ -1152,6 +1183,15 @@ impl<'a> Loop<'a> {
         let mut placing =
             Placing::from_plan(self.project, manifest, plan, force, &self.scope, survey)?;
         placing.listed(self.unlisted());
+        // the archives whose files sit in place are known as the sync would know them, unrecorded
+        let found = self.placed_archives(manifest, lock, &placing)?;
+        found.tell_unproven(&self.context.output, self.net.offline().enabled());
+        if !found.is_empty() {
+            let survey = placing.into_survey();
+            let plan = found.plan(manifest, lock, &self.cache)?;
+            placing = Placing::from_plan(self.project, manifest, plan, force, &self.scope, survey)?;
+            placing.listed(self.unlisted());
+        }
         // what the data folder holds a sync takes from there; only that sync hashes it
         let held: HashSet<Sha256> = placing
             .holding()
@@ -3182,9 +3222,7 @@ mod tests {
     #[test]
     fn offline_download_errors_list_missing_files_without_network_requests() {
         let dir = tempfile::tempdir().unwrap();
-        let project = Project {
-            root: dir.path().to_path_buf(),
-        };
+        let project = Project::at(dir.path().to_path_buf());
         let cache = Cache::open(dir.path().join("cache")).unwrap();
         let context = context();
         let runner = Loop::new(&context, &project, Arc::new(context.net()), cache);
@@ -3243,9 +3281,7 @@ mod tests {
     #[test]
     fn an_offline_refusal_counts_each_kind_and_names_the_unlearned_first() {
         let dir = tempfile::tempdir().unwrap();
-        let project = Project {
-            root: dir.path().to_path_buf(),
-        };
+        let project = Project::at(dir.path().to_path_buf());
         let cache = Cache::open(dir.path().join("cache")).unwrap();
         let context = context();
         let runner = Loop::new(&context, &project, Arc::new(context.net()), cache);
@@ -3271,9 +3307,7 @@ mod tests {
     #[test]
     fn resolving_reports_manifest_locations_without_echoing_secrets() {
         let dir = tempfile::tempdir().unwrap();
-        let project = Project {
-            root: dir.path().to_path_buf(),
-        };
+        let project = Project::at(dir.path().to_path_buf());
         let cache = Cache::open(dir.path().join("cache")).unwrap();
         let mut context = context();
         context.offline = Offline::No;
@@ -3306,9 +3340,7 @@ mod tests {
     fn relock_in_scope_keeps_other_records() {
         use crate::cli::project::tests::{listed, pinned, pinned_file, stated};
         let dir = tempfile::tempdir().unwrap();
-        let project = Project {
-            root: dir.path().to_path_buf(),
-        };
+        let project = Project::at(dir.path().to_path_buf());
         let context = context();
         let manifest = Manifest::parse(
             "[datasets.a]\nref = \"https://example.org/a\"\n\n[datasets.b]\nref = \"https://example.org/b2\"\n\n[datasets.d]\nref = \"https://example.org/d\"\n",
@@ -3357,9 +3389,7 @@ mod tests {
     #[test]
     fn unchanged_locks_are_not_rewritten_and_removed_datasets_leave_the_lock() {
         let dir = tempfile::tempdir().unwrap();
-        let project = Project {
-            root: dir.path().to_path_buf(),
-        };
+        let project = Project::at(dir.path().to_path_buf());
         let cache = Cache::open(dir.path().join("cache")).unwrap();
         let context = context();
         let runner = Loop::new(&context, &project, Arc::new(context.net()), cache);

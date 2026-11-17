@@ -7,6 +7,9 @@ pub(crate) enum Warning {
     /// an archive stays packed: fetchloom does not unpack its format, it needs other parts, it
     /// came inside another archive, or `-o` saved it whole.
     ArchivePacked,
+    /// files sit where an archive's files land, but they do not prove the list of files data.lock
+    /// pins for it, so the archive is downloaded all the same.
+    ArchiveUnproven,
     /// a file named as an archive is no archive fetchloom can read, so it stays as it is.
     ArchiveUnreadable,
     /// after a sign-out, another place still holds a key for the account.
@@ -122,6 +125,9 @@ pub(crate) enum Warning {
     ProjectNotRestored,
     /// `.fetchloom/owner` held no record fetchloom writes, so taking the project removed it.
     ProjectOwnerRemoved,
+    /// the add that starts a project found an R package, whose data/ R CMD check keeps for R's own
+    /// datasets.
+    ProjectRPackage,
     /// a push of every dataset leaves out one only its source's digests pin, until a sync
     /// downloads it.
     PushLeftOut,
@@ -160,6 +166,7 @@ impl Warning {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Warning::ArchivePacked => "archive.packed",
+            Warning::ArchiveUnproven => "archive.unproven",
             Warning::ArchiveUnreadable => "archive.unreadable",
             Warning::AuthKeyRemains => "auth.key_remains",
             Warning::AuthKeyUnsendable => "auth.key_unsendable",
@@ -209,6 +216,7 @@ impl Warning {
             Warning::PlaceUnportable => "place.unportable",
             Warning::ProjectNotRestored => "project.not_restored",
             Warning::ProjectOwnerRemoved => "project.owner_removed",
+            Warning::ProjectRPackage => "project.r_package",
             Warning::PushLeftOut => "push.left_out",
             Warning::SearchPartial => "search.partial",
             Warning::SettingsBroken => "settings.broken",
@@ -250,6 +258,7 @@ mod tests {
     fn every_warning_kind_is_documented() {
         let kinds = every_kind![
             ArchivePacked,
+            ArchiveUnproven,
             ArchiveUnreadable,
             AuthKeyRemains,
             AuthKeyUnsendable,
@@ -299,6 +308,7 @@ mod tests {
             PlaceUnportable,
             ProjectNotRestored,
             ProjectOwnerRemoved,
+            ProjectRPackage,
             PushLeftOut,
             SearchPartial,
             SettingsBroken,

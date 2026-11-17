@@ -8,8 +8,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use icu_normalizer::ComposingNormalizerBorrowed;
-
 use super::add::{AS, AddProject, free_name, from_here, render_add, sync_add, usable};
 use super::args::Add;
 use super::project::{Report, dry_run_done};
@@ -869,9 +867,7 @@ fn refuse_overlap(
 /// the refusal of `typed`, a word naming something in the folder `here`, when that is in the data
 /// folder of the project there, or of the one an add would start there.
 pub(super) fn word_in_data_folder(typed: &str, here: &Path) -> Option<Error> {
-    let project = Project::find(here).unwrap_or_else(|| Project {
-        root: here.to_path_buf(),
-    });
+    let project = Project::find(here).unwrap_or_else(|| Project::at(here.to_path_buf()));
     let data_dir = project
         .manifest()
         .map_or_else(|_| manifest::DATA_DIR.to_owned(), |(_, read)| read.data_dir);
@@ -901,7 +897,7 @@ fn in_data_folder(
     // counting the folders between them needs the one inside the other
     let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let (root, here) = (real(root), real(here));
-    let manifest = Project { root: root.clone() }
+    let manifest = Project::at(root.clone())
         .manifest()
         .ok()
         .map(|(_, manifest)| manifest);
@@ -977,12 +973,7 @@ fn in_data_folder(
 /// the dataset of `manifest` whose folder `start` is, or whose file there data.lock pins: an
 /// add of `start` would bring in what that dataset holds already.
 fn owner(start: &Path, root: &Path, manifest: &Manifest) -> Option<String> {
-    let lock = Project {
-        root: root.to_path_buf(),
-    }
-    .lock()
-    .ok()
-    .flatten();
+    let lock = Project::at(root.to_path_buf()).lock().ok().flatten();
     manifest
         .datasets
         .keys()
@@ -1106,7 +1097,7 @@ pub(super) fn walk(
                     })?;
                     if is_plain(&metadata) {
                         walked.files.push(Found {
-                            path: composed(&relative),
+                            path: crate::name::composed(&relative),
                             source: listed.path(),
                             size: metadata.len(),
                         });
@@ -1130,7 +1121,7 @@ pub(super) fn walk(
             .and_then(|name| name.to_str())
             .ok_or_else(|| refused(shown, shown, "its name is not text every machine can read"))?;
         walked.files.push(Found {
-            path: composed(file_name),
+            path: crate::name::composed(file_name),
             source: start.to_path_buf(),
             size: found.len(),
         });
@@ -1180,17 +1171,6 @@ fn kept(walked: &mut Walked, source: &Source, shown: &str) -> Result<(), Error> 
         .help("name a folder that holds files, or loosen --select and --exclude"));
     }
     Ok(())
-}
-
-/// `path` in NFC, as an archive's member is kept, so a name written either way pins alike.
-fn composed(path: &str) -> String {
-    if path.is_ascii() {
-        path.to_owned()
-    } else {
-        ComposingNormalizerBorrowed::new_nfc()
-            .normalize(path)
-            .into_owned()
-    }
 }
 
 /// refuses a name data.lock could not pin for every machine, as an archive's member is refused,
@@ -2082,7 +2062,7 @@ mod tests {
             assert_eq!(error.message, message, "{paths:?}");
         }
         assert!(checked_names(&found(&["a/b.csv", "a/c.csv", "b.csv"]), "./flowers").is_ok());
-        assert_eq!(composed("cafe\u{301}.csv"), "caf\u{e9}.csv");
+        assert_eq!(crate::name::composed("cafe\u{301}.csv"), "caf\u{e9}.csv");
     }
 
     #[test]

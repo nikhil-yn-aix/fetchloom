@@ -27,7 +27,7 @@ use crate::place::{self, Method, Placer};
 use crate::plan::{self, Target};
 use crate::project::lock::{Lock, LockedFile};
 use crate::project::manifest::Manifest;
-use crate::project::state::{Look, Placed, State, Synced, Uncached};
+use crate::project::state::{Look, Once, Placed, State, Synced, Uncached};
 use crate::project::{Project, native};
 use crate::stop::Stop;
 use crate::work::Work;
@@ -53,6 +53,11 @@ pub(crate) struct Placement {
     /// its dataset, by path, with that dataset.
     #[serde(skip)]
     pub(crate) unexcludable: BTreeMap<String, String>,
+    /// those of `put_back` that are single compressed files of a dataset that keeps them packed,
+    /// each with the file a person unpacked from it beside it, as `gunzip` leaves it, and the
+    /// dataset.
+    #[serde(skip)]
+    pub(crate) unpacked: BTreeMap<String, (String, String)>,
     /// those of `put_back` in a folder that held no file, with that folder, no higher than
     /// their dataset's own, so a warning names the folder once.
     #[serde(skip)]
@@ -60,6 +65,25 @@ pub(crate) struct Placement {
     /// dataset folders deleted for a fresh start, which a sync fills again without a warning.
     #[serde(skip)]
     pub(crate) refilled: BTreeSet<String>,
+    /// those of `refilled` no run told yet how to keep their datasets off this machine.
+    #[serde(skip)]
+    pub(crate) to_drop: BTreeSet<String>,
+    /// whether the data folder went whole, as when it was moved, and no run told yet how to keep
+    /// it elsewhere. its folders are named apart then.
+    #[serde(skip)]
+    pub(crate) moved: bool,
+    /// for an add, that the project is an R package, whose data/ the datasets land in though R
+    /// keeps it for its own, and no run told yet where raw files go.
+    #[serde(skip)]
+    pub(crate) r_package: bool,
+    /// dataset folders the person shares that get no marker, as too full to name, which no run
+    /// told of yet, each with how many entries its datasets put there.
+    #[serde(skip)]
+    pub(crate) unnamed: Vec<(String, usize)>,
+    /// why the run copied files rather than linking them, when no run told of it on the disk the
+    /// data folder is on, with that disk.
+    #[serde(skip)]
+    pub(crate) copied: Option<(crate::place::Unlinked, String)>,
     /// the datasets the run places or replaces files of.
     #[serde(skip)]
     pub(crate) filled: BTreeSet<String>,
@@ -102,9 +126,9 @@ pub(crate) struct Placement {
     #[serde(skip)]
     pub(crate) left_behind: Option<LeftBehind>,
     /// dataset folders given a .gitignore that keeps them out of git, or that a dry run would give
-    /// one.
+    /// one, each with whether it names the datasets' entries rather than holding `*`.
     #[serde(skip)]
-    pub(crate) marked: Vec<String>,
+    pub(crate) marked: Vec<(String, bool)>,
     /// whether the project is in a git repository, where the lines for `marked` matter.
     #[serde(skip)]
     pub(crate) in_git: bool,
@@ -182,6 +206,42 @@ impl Placement {
                 self.refilled.insert(floor);
             }
             self.emptied.insert(target.path.clone(), folder.to_owned());
+        }
+        self.unpacked = targets
+            .iter()
+            .filter(|target| back.contains(target.path.as_str()))
+            .filter(|target| {
+                manifest
+                    .datasets
+                    .get(target.dataset)
+                    .is_some_and(|entry| !entry.source.decompress)
+            })
+            .filter_map(|target| {
+                let Some(Ok(name)) = crate::archive::decompressed_name(&target.path) else {
+                    return None;
+                };
+                let beside = match target.path.rsplit_once('/') {
+                    Some((folder, _)) => format!("{folder}/{name}"),
+                    None => name,
+                };
+                let theirs =
+                    survey.disk.contains_key(&beside) && !survey.state.files.contains_key(&beside);
+                theirs.then(|| {
+                    let dataset = target.dataset.to_owned();
+                    (target.path.clone(), (beside, dataset))
+                })
+            })
+            .collect();
+        let told = &survey.state.told;
+        if survey.data_gone {
+            self.moved = !self.refilled.is_empty() && !told.has(Once::Moved, &manifest.data_dir);
+        } else {
+            self.to_drop = self
+                .refilled
+                .iter()
+                .filter(|folder| !told.has(Once::Refill, folder))
+                .cloned()
+                .collect();
         }
         self.unexcludable = targets
             .iter()
@@ -263,6 +323,10 @@ pub(crate) struct Kept {
     /// it keeps an earlier version, as after a rebuild or an upgrade.
     #[serde(skip)]
     pub(crate) earlier: bool,
+    /// for reason `changed`, whether an earlier run told of this edit while the file looked as it
+    /// does now, so this one only counts it.
+    #[serde(skip)]
+    pub(crate) told: bool,
 }
 
 impl Kept {
@@ -273,10 +337,16 @@ impl Kept {
             blocker: None,
             dataset: None,
             earlier: false,
+            told: false,
         }
     }
 
     fn of(target: &Target, reason: Reason, survey: &Survey) -> Kept {
+        let told = reason == Reason::Changed
+            && survey.disk.get(&target.path).is_some_and(|look| {
+                let edit = edited(&target.path, look);
+                survey.state.told.has(Once::Edit, &edit)
+            });
         Kept {
             dataset: Some(target.dataset.to_owned()),
             earlier: survey
@@ -284,9 +354,87 @@ impl Kept {
                 .files
                 .get(&target.path)
                 .is_some_and(|placed| placed.sha256 != target.sha256),
+            told,
             ..Kept::new(target.path.clone(), reason)
         }
     }
+}
+
+/// what an edit of the file at `path` is told of as: the path and how the file looks.
+fn edited(path: &str, look: &Look) -> String {
+    format!("{path}:{}:{}", look.size, look.modified)
+}
+
+/// the path of an edit [`edited`] names.
+fn edited_path(edit: &str) -> &str {
+    edit.rsplitn(3, ':').nth(2).unwrap_or(edit)
+}
+
+/// records in `state` what `placement` told once, so later runs stay quiet of it: each edit kept,
+/// with how its file looks on `disk`, each folder told how to keep away, the data folder told how
+/// to keep elsewhere, an R package told where raw files go, each folder told it is too full to
+/// name, and why files were copied on the data folder's disk. forgets the edits of `scope` this
+/// run kept no more, and the folders no dataset has now. says whether the state changed.
+fn note_told(
+    state: &mut State,
+    manifest: &Manifest,
+    placement: &Placement,
+    disk: &HashMap<String, Look>,
+    scope: &Scope,
+) -> bool {
+    let edits: HashSet<String> = placement
+        .kept
+        .iter()
+        .filter(|kept| kept.reason == Reason::Changed)
+        .filter_map(|kept| Some(edited(&kept.path, disk.get(&kept.path)?)))
+        .collect();
+    let folders: BTreeSet<String> = manifest
+        .datasets
+        .keys()
+        .map(|name| plan::folder(manifest, name))
+        .collect();
+    let files = &state.files;
+    let told = &mut state.told;
+    let mut changed = told.retain(Once::Edit, |edit| {
+        edits.contains(edit)
+            || files
+                .get(edited_path(edit))
+                .is_some_and(|placed| !scope.includes(&placed.dataset))
+    });
+    changed |= told.retain(Once::Refill, |folder| folders.contains(folder));
+    for edit in &edits {
+        changed |= told.note(Once::Edit, edit);
+    }
+    for folder in &placement.to_drop {
+        changed |= told.note(Once::Refill, folder);
+    }
+    let data = &manifest.data_dir;
+    if placement.moved {
+        changed |= told.note(Once::Moved, data);
+    }
+    if placement.r_package {
+        changed |= told.note(Once::RPackage, data);
+    }
+    for (folder, _) in &placement.unnamed {
+        changed |= told.note(Once::Unnamed, folder);
+    }
+    if let Some((_, disk)) = &placement.copied {
+        changed |= told.note(Once::Copy, disk);
+    }
+    changed
+}
+
+/// the folders of `wanted` that `contents` gives no marker, as too full to name, that no run
+/// told of yet, as `state` records.
+fn untold_unnamed(
+    state: &State,
+    wanted: &BTreeSet<String>,
+    contents: &BTreeMap<String, mark::Content>,
+) -> Vec<(String, usize)> {
+    mark::unnamed(wanted, contents)
+        .into_iter()
+        .filter(|(folder, _)| !state.told.has(Once::Unnamed, folder))
+        .collect()
 }
 
 #[expect(
@@ -520,6 +668,11 @@ impl<'a> Placing<'a> {
     /// as reaching into an archive, since data.lock keeps no file an exclude left out.
     pub(crate) fn listed(&mut self, unlisted: plan::Unlisted) {
         self.unlisted = unlisted;
+    }
+
+    /// the data folder as the run found it.
+    pub(crate) fn survey(&self) -> &Survey {
+        &self.survey
     }
 
     /// what the data folder held when this placing was decided, to decide again from.
@@ -902,7 +1055,14 @@ impl<'a> Placing<'a> {
     /// .gitignore it would place.
     fn preview_marks(&self, placement: &mut Placement) {
         let wanted = mark::wanted(self.manifest, &self.targets, &self.actions);
-        placement.marked = mark::planned(&self.survey, &wanted).0;
+        let contents = mark::contents(
+            self.manifest,
+            &self.targets,
+            (&self.survey.state, (&self.unknown, &self.waiting)),
+        );
+        let planned = mark::planned(&self.survey, &wanted, &contents);
+        placement.marked = mark::would_make(&planned, &contents);
+        placement.unnamed = untold_unnamed(&self.survey.state, &wanted, &contents);
         placement.in_git = Project::repository(&self.project.root).is_some();
         placement.unmarkable = mark::unmarkable(
             &self.project.root,
@@ -1078,8 +1238,10 @@ impl<'a> Placing<'a> {
         );
         // the state written ahead must not vouch for the size and time an edit kept
         survey.smudge_edited();
-        let (to_mark, marking) =
-            mark::to_make(&mut survey, &mark::wanted(manifest, &targets, &actions));
+        let contents = mark::contents(manifest, &targets, (&survey.state, (&unknown, &waiting)));
+        let wanted_marks = mark::wanted(manifest, &targets, &actions);
+        placement.unnamed = untold_unnamed(&survey.state, &wanted_marks, &contents);
+        let (to_mark, marking) = mark::to_write(&mut survey, &wanted_marks, &contents);
         placement.unmarkable = mark::unmarkable(&project.root, manifest, &targets, &actions);
         write_ahead(
             project,
@@ -1103,7 +1265,14 @@ impl<'a> Placing<'a> {
         };
         survey.smudge_edited();
         // before the files land, so git never sees a dataset's folder while it fills
-        placement.marked = mark::make(&project.root, &mut placer, &mut survey.state, to_mark);
+        let (rewritten, marked) = mark::write(
+            &project.root,
+            &mut placer,
+            &mut survey.state,
+            &to_mark.write,
+            &contents,
+        );
+        placement.marked = marked;
         placement.in_git = Project::repository(&project.root).is_some();
         let told_rule = !placement.marked.is_empty()
             && mark::tell_hiding_line(output, &project.root, &manifest.data_dir, &mut survey.state);
@@ -1164,13 +1333,32 @@ impl<'a> Placing<'a> {
         let synced = synced.map(|synced| Synced { complete, ..synced });
         let recorded = removed || adopted || undone || kept_aside || linked || !tallies.is_empty();
         let dropped = state.forget_removed(manifest) || moved_away || replaced;
-        let marks = unmarked || marking || told_rule || taken_back;
+        let marks = unmarked || marking || rewritten || told_rule || taken_back;
+        // what a run that ends in an error never tells stays untold
+        let telling = !stopped && failure.is_none();
+        placement.copied = tallies
+            .values()
+            .any(|tally| tally.unlinked > 0)
+            .then(|| placer.unlinked())
+            .flatten()
+            .map(|why| {
+                let disk =
+                    crate::space::disk(&data_dir).map_or_else(String::new, |disk| disk.to_string());
+                (why, disk)
+            })
+            .filter(|(_, disk)| !state.told.has(Once::Copy, disk));
+        placement.r_package = telling
+            && told.is_some_and(|names| !names.is_empty())
+            && manifest.data_dir == crate::project::manifest::DATA_DIR
+            && !state.told.has(Once::RPackage, &manifest.data_dir)
+            && project.is_r_package();
+        let noted = telling && note_told(state, manifest, &placement, &survey.disk, &scope);
         record(
             project,
             state,
             synced,
             recorded,
-            needs_writing || dropped || marks,
+            needs_writing || dropped || marks || noted,
         )
         .map_err(ended)?;
         if stopped {
@@ -1179,9 +1367,7 @@ impl<'a> Placing<'a> {
         if let Some(error) = failure {
             return Err(ended(error));
         }
-        tell(
-            output, manifest, &placer, &tallies, &placement, told, &scope,
-        );
+        tell(output, manifest, &tallies, &placement, told, &scope);
         Ok(placement)
     }
 
@@ -1230,25 +1416,28 @@ impl<'a> Placing<'a> {
             &mut survey,
             (&targets, (&unknown, &waiting)),
         );
+        let contents = mark::contents(manifest, &targets, (&survey.state, (&unknown, &waiting)));
+        let to_mark = mark::planned(&survey, &BTreeSet::new(), &contents);
+        let (rewritten, marked) = mark::write(
+            &project.root,
+            &mut placer,
+            &mut survey.state,
+            &to_mark.write,
+            &contents,
+        );
+        placement.marked = marked;
+        placement.in_git = Project::repository(&project.root).is_some();
         survey.smudge_edited();
         let (_, moved_away) = track_aside(&project.root, &mut survey.state, Vec::new());
         let forgot = survey.state.synced.take().is_some();
         let dropped = survey.state.forget_removed(manifest) || moved_away;
-        if removed || forgot || dropped || unmarked || survey.needs_writing {
+        if removed || forgot || dropped || unmarked || rewritten || survey.needs_writing {
             project.write_state(&survey.state)?;
         }
         // a person's file kept aside may be what keeps a folder, so it is named as sync names it
         tell::set_aside(output, manifest, &survey.state.aside);
         if told {
-            tell(
-                output,
-                manifest,
-                &placer,
-                &BTreeMap::new(),
-                &placement,
-                None,
-                &scope,
-            );
+            tell(output, manifest, &BTreeMap::new(), &placement, None, &scope);
         }
         Ok(placement)
     }
@@ -3167,9 +3356,7 @@ mod tests {
             copy: false,
             file: &locked,
         };
-        let project = Project {
-            root: dir.path().join("project"),
-        };
+        let project = Project::at(dir.path().join("project"));
         let placed = project.root.join(&target.path);
         fs::create_dir_all(placed.parent().unwrap()).unwrap();
         fs::write(&placed, bytes).unwrap();
@@ -3227,9 +3414,7 @@ mod tests {
     fn a_named_sync_never_clears_another_datasets_file_from_the_way() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path().join("cache")).unwrap();
-        let project = Project {
-            root: dir.path().join("project"),
-        };
+        let project = Project::at(dir.path().join("project"));
         let data = project.root.join("data");
         fs::create_dir_all(&data).unwrap();
         // a dataset gone from data.toml placed a file where the named one now needs a folder
@@ -3350,9 +3535,7 @@ mod tests {
                 file: &locked,
             })
             .collect();
-        let project = Project {
-            root: dir.path().join("project"),
-        };
+        let project = Project::at(dir.path().join("project"));
         fs::create_dir_all(project.root.join("data/weather")).unwrap();
         let mut state = State::default();
         for (index, target) in targets.iter().enumerate().skip(1) {
@@ -3447,9 +3630,7 @@ mod tests {
                 copy: false,
                 file: &locked,
             };
-            let project = Project {
-                root: dir.path().join("project"),
-            };
+            let project = Project::at(dir.path().join("project"));
             let edited = project.root.join(&target.path);
             let folder = project.root.join("data/weather");
             fs::create_dir_all(&folder).unwrap();
@@ -3520,9 +3701,7 @@ mod tests {
                 copy: false,
                 file: &locked,
             };
-            let project = Project {
-                root: dir.path().join("project"),
-            };
+            let project = Project::at(dir.path().join("project"));
             let data = project.root.join("data");
             fs::create_dir_all(&data).unwrap();
             fs::write(data.join("weather"), b"my notes\n").unwrap();
@@ -3588,9 +3767,7 @@ mod tests {
     /// a project whose weather folder holds a copy an interrupted sync left behind, and a file
     /// of someone's own named much like it.
     fn interrupted(dir: &Path) -> (Project, Manifest, std::path::PathBuf, std::path::PathBuf) {
-        let project = Project {
-            root: dir.join("project"),
-        };
+        let project = Project::at(dir.join("project"));
         let folder = project.root.join("data").join("weather");
         fs::create_dir_all(&folder).unwrap();
         let leftover = folder.join(".fetchloom-0123456789abcdef.copy");
@@ -3730,9 +3907,7 @@ mod tests {
     #[test]
     fn only_files_holding_their_pins_lend_bytes_to_files_that_need_them() {
         let dir = tempfile::tempdir().unwrap();
-        let project = Project {
-            root: dir.path().join("project"),
-        };
+        let project = Project::at(dir.path().join("project"));
         let manifest =
             Manifest::parse("[datasets.weather]\nref = \"https://example.org/weather\"\n").unwrap();
         let file = |bytes: &[u8]| LockedFile {

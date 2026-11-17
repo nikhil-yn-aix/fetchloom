@@ -106,6 +106,7 @@ a warning's `kind` says what it is about, so a script can act on one without rea
 | kind | what it says |
 |---|---|
 | `archive.packed` | an archive stays packed: fetchloom does not unpack its format, it needs other parts, it came inside another archive, or `-o` saved it whole |
+| `archive.unproven` | files sit where an archive's files land, but they do not prove the list of files data.lock pins for it, as when one of them differs or a members table placed only some of them, so the archive is downloaded all the same |
 | `archive.unreadable` | a file named as an archive is no archive fetchloom can read, so it stays as it is |
 | `auth.key_remains` | after `auth logout`, another place still holds a key for the account, which requests go on using |
 | `auth.key_unsendable` | a key holds a character no request header can carry, such as a line break, so it is never sent |
@@ -126,7 +127,7 @@ a warning's `kind` says what it is about, so a script can act on one without rea
 | `export.incomplete` | a citation `export` wrote is built from data.lock alone, marked incomplete in the file: offline, doi.org was not asked; doi.org gave no record for its DOI; or the dataset has no DOI |
 | `export.left_out` | the list `export` wrote leaves out files no link holds, as `result.left_out` says |
 | `git.data_folder_ignored` | a line of the project's `.gitignore` hides the whole data folder from git, the person's own files there too, though each dataset's folder keeps itself out of git with a `.gitignore` inside it; said once per line, which fetchloom never edits; `help` names the line to delete |
-| `git.dataset_unignored` | a dataset places a `.gitignore` of its own at the top of its folder, so fetchloom puts none there and git sees the dataset's files; `help` names the line to add to the project's `.gitignore` |
+| `git.dataset_unignored` | fetchloom puts no `.gitignore` in a dataset's folder, so git sees the dataset's files: the dataset places one of its own at the top of its folder, or the folder, one the person shares, holds more of its entries than a `.gitignore` names one by one, which is said once; `help` names the line to add to the project's `.gitignore`, and for a full folder a `path` of the dataset's own |
 | `git.import_in_tree` | files an import read are in the git work tree, where `git add .` takes them, or git tracks them already; `help` names the commands that keep them out |
 | `git.lock_part_untracked` | git does not have lists in `data.lock.d` that data.lock names, so a clone cannot read data.lock; `details` names them |
 | `import.skipped` | an import left out links or special files, which fetchloom never follows; `details` names them |
@@ -155,6 +156,7 @@ a warning's `kind` says what it is about, so a script can act on one without rea
 | `place.unportable` | files have names windows and fat disks cannot store |
 | `project.not_restored` | a stopped add could not put data.toml and data.lock back as they were |
 | `project.owner_removed` | `.fetchloom/owner` held something no fetchloom wrote, as a cloned project can, so taking the project removed it and the command went on; the message names the file |
+| `project.r_package` | the add that starts a project found a DESCRIPTION file naming an R package, whose data/ holds the datasets R loads and R CMD check refuses other files in; said once, and `help` names `data_dir = "data-raw"` |
 | `push.left_out` | a push of every dataset leaves out one `add --no-sync` pinned by what its source states, which only a sync downloads; `details` names each |
 | `search.partial` | a search site did not answer in time, or its search failed; for a site that did not answer, `help` names the command that searches it alone |
 | `settings.broken` | `settings set` or `settings unset` changed a settings file that still holds a problem runs stop at, such as a key that is no setting, which stops every run, or a cache folder runs refuse, which stops every run that opens the cache; the change did not bring it, and a change that brings a problem of its own is refused |

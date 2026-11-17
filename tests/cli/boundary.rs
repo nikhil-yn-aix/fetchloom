@@ -5,7 +5,9 @@
 use std::fs;
 
 use crate::project::{IRIS, PATH};
-use crate::support::{Result, Routes, Sandbox, add_ok, file, json, text, without_copy_warning};
+use crate::support::{
+    Result, Routes, Sandbox, add_ok, file, json, text, without_copy_warning, zip_of,
+};
 
 /// a server answering iris at [`PATH`], as often as asked.
 fn iris_server() -> Result<Routes> {
@@ -29,8 +31,9 @@ fn write_all(sandbox: &Sandbox, files: &[(&str, &str)]) -> Result {
 
 /// status judges only what lies in a dataset's folder: files a pipeline writes beside the
 /// datasets, as cookiecutter's data/processed and data/interim, are never counted or listed, and
-/// files a person puts in a dataset's folder are named as theirs, kept, never counted. sync, with
-/// --force too, leaves every one as it was, and lock --check has nothing to say of them.
+/// files a person puts in a dataset's folder are theirs, kept, never counted: a plain status says
+/// nothing of them, `-v` and json name them. sync, with --force too, leaves every one as it was,
+/// and lock --check has nothing to say of them.
 #[test]
 fn only_files_in_dataset_folders_are_judged() -> Result {
     let sandbox = Sandbox::new()?;
@@ -50,7 +53,7 @@ fn only_files_in_dataset_folders_are_judged() -> Result {
     let told = without_copy_warning(&text(&status.stderr)?);
     assert_eq!(
         told,
-        "       Kept 2 files of yours in dataset folders · `fetchloom status -v` lists them\n         Ok everything matches data.lock by size and time\n"
+        "         Ok everything matches data.lock by size and time\n"
     );
     let bare = sandbox.run(&[])?;
     assert_eq!(
@@ -84,8 +87,10 @@ fn only_files_in_dataset_folders_are_judged() -> Result {
     fs::remove_file(sandbox.work().join("data/iris/notes/readme.md"))?;
     fs::remove_file(sandbox.work().join("data/iris/iris_clean.csv"))?;
     let one = without_copy_warning(&text(&sandbox.run(&["status"])?.stderr)?);
+    assert!(!one.contains("one.csv"), "{one}");
+    let one = without_copy_warning(&text(&sandbox.run(&["status", "-v"])?.stderr)?);
     assert!(
-        one.starts_with("       Kept data/iris/one.csv · yours\n"),
+        one.contains("       Kept data/iris/one.csv · yours\n"),
         "{one}"
     );
 
@@ -194,10 +199,10 @@ fn a_clean_root_leaves_git_all_but_the_dataset_folders() -> Result {
     Ok(())
 }
 
-/// a1 in a cookiecutter root, whose .gitignore hides all of data/: the first add says once which
-/// line hides the person's own files too and leaves the file as it was. status never counts the
-/// template's .gitkeep files, and once the person deletes the line git sees them, never the
-/// dataset's files.
+/// a1 in a cookiecutter root, whose .gitignore hides all of data/: an add at a terminal says once
+/// which line hides the person's own files too, as theirs to keep or take out, and leaves the file
+/// as it was. a run with no terminal, as in CI, never says it. status never counts the template's
+/// .gitkeep files, and once the person takes the line out git sees them, never the dataset's files.
 #[test]
 fn a_root_rule_hiding_the_data_folder_is_explained_once() -> Result {
     let sandbox = Sandbox::new()?;
@@ -215,24 +220,42 @@ fn a_root_rule_hiding_the_data_folder_is_explained_once() -> Result {
             ("data/raw/.gitkeep", ""),
         ],
     )?;
-    let server = Routes::start(vec![
-        (PATH.to_owned(), file(IRIS, "\"v1\"")),
-        ("/files/wine.csv".to_owned(), file(b"a,b\n1,2\n", "\"w1\"")),
-    ])?;
+    let routes = ["iris", "wine", "beer", "milk"].into_iter().map(|name| {
+        (
+            format!("/files/{name}.csv"),
+            file(format!("{name}\n1\n").as_bytes(), "\"v1\""),
+        )
+    });
+    let server = Routes::start(routes.collect())?;
     sandbox.allow(&server.url);
-    let explained = "warning: line 2 of .gitignore, /data/, keeps all of data/ out of git, your own files there too\n  help: each dataset's folder keeps itself out of git now, so delete that line for git to see the rest of data/. fetchloom never edits .gitignore\n";
-    let added = sandbox.run(&["add", &format!("{}{PATH}", server.url)])?;
+    let link = |name: &str| format!("{}/files/{name}.csv", server.url);
+    let added = sandbox.run(&["add", &link("iris")])?;
     let stderr = text(&added.stderr)?;
     assert_eq!(added.status.code(), Some(0), "{stderr}");
-    assert!(stderr.contains(explained), "{stderr}");
     assert!(stderr.contains(&ignored_line("data/iris")), "{stderr}");
-    let again = sandbox.run(&["--json", "add", &format!("{}/files/wine.csv", server.url)])?;
-    assert_eq!(again.status.code(), Some(0), "{}", text(&again.stderr)?);
+    assert!(!stderr.contains("keeps all of data/"), "{stderr}");
+    let scripted = sandbox.run(&["--json", "add", &link("wine")])?;
     assert_eq!(
-        crate::support::kinds(&json(&again)?),
-        Vec::<&str>::new(),
-        "said once"
+        scripted.status.code(),
+        Some(0),
+        "{}",
+        text(&scripted.stderr)?
     );
+    let kinds = json(&scripted)?;
+    let kinds = crate::support::kinds(&kinds);
+    assert!(!kinds.contains(&"git.data_folder_ignored"), "{kinds:?}");
+    #[cfg(target_os = "linux")]
+    {
+        let explained = "warning: line 2 of .gitignore, /data/, keeps all of data/ out of git, your own files there too\n  help: each dataset's folder keeps itself out of git, so the line now only hides your own files in data/: keep it if that is what you want, or take it out for git to see them. fetchloom never edits .gitignore\n";
+        if let Some(screen) = sandbox.on_a_terminal(&["add", &link("beer")])? {
+            assert!(screen.contains(explained), "{screen}");
+            let again = sandbox
+                .on_a_terminal(&["add", &link("milk")])?
+                .unwrap_or_default();
+            assert!(again.contains("Added milk"), "{again}");
+            assert!(!again.contains("keeps all of data/"), "said once: {again}");
+        }
+    }
     assert_eq!(
         fs::read_to_string(sandbox.work().join(".gitignore"))?,
         rules
@@ -260,8 +283,8 @@ fn a_root_rule_hiding_the_data_folder_is_explained_once() -> Result {
 }
 
 /// a1 in a project an older fetchloom set up: `/data/` in .gitignore, the files placed, no
-/// dataset folder kept out of git by a file of its own. the next sync makes each one and says
-/// once which line hides the person's files too; the sync after says nothing of either.
+/// dataset folder kept out of git by a file of its own. the next sync makes each one, and with no
+/// terminal, as a script runs it, says nothing of the line; the sync after says nothing at all.
 #[test]
 fn an_upgraded_project_gets_its_folders_marked_and_the_line_explained() -> Result {
     let sandbox = Sandbox::new()?;
@@ -279,10 +302,7 @@ fn an_upgraded_project_gets_its_folders_marked_and_the_line_explained() -> Resul
     let stderr = text(&synced.stderr)?;
     assert_eq!(synced.status.code(), Some(0), "{stderr}");
     assert!(stderr.contains(&ignored_line("data/iris")), "{stderr}");
-    assert!(
-        stderr.contains("warning: line 1 of .gitignore, /data/, keeps all of data/ out of git"),
-        "{stderr}"
-    );
+    assert!(!stderr.contains("keeps all of data/"), "{stderr}");
     assert_eq!(
         fs::read(sandbox.work().join("data/iris/.gitignore"))?,
         b"*\n"
@@ -504,7 +524,7 @@ fn a_dataset_with_its_own_gitignore_gets_the_line_to_add() -> Result {
     if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
-    let bytes = crate::support::zip_of(&[(".gitignore", &b"*.tmp\n"[..]), ("a.csv", b"1\n")])?;
+    let bytes = zip_of(&[(".gitignore", &b"*.tmp\n"[..]), ("a.csv", b"1\n")])?;
     let server = Routes::start(vec![("/files/pack.zip".to_owned(), file(&bytes, "\"p1\""))])?;
     let link = format!("{}/files/pack.zip", server.url);
     sandbox.allow(&link);
@@ -547,5 +567,263 @@ fn a_link_where_the_marker_goes_is_never_followed() -> Result {
     assert!(link.file_type().is_symlink());
     assert!(!aimed.exists());
     assert_eq!(fs::read(sandbox.work().join("data/iris/iris.csv"))?, IRIS);
+    Ok(())
+}
+
+/// the .gitignore fetchloom makes is readable by everyone who can read a file the person makes
+/// there, so another account sharing the project folder reads it and git keeps the dataset out
+/// for them too.
+#[cfg(unix)]
+#[test]
+fn the_marker_is_readable_as_a_persons_own_files_are() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new()?;
+    let server = iris_server()?;
+    with_iris(&sandbox, &server)?;
+    let theirs = sandbox.work().join("data/iris/notes.txt");
+    fs::write(&theirs, "mine\n")?;
+    let mode = |path: &std::path::Path| -> Result<u32> {
+        Ok(fs::metadata(path)?.permissions().mode() & 0o777)
+    };
+    let marker = sandbox.work().join("data/iris/.gitignore");
+    assert_eq!(
+        format!("{:o}", mode(&marker)?),
+        format!("{:o}", mode(&theirs)?)
+    );
+    Ok(())
+}
+
+/// a dataset placed in the data folder itself shares it with the person's own files, so its
+/// .gitignore names the dataset's own entries, anchored, rather than everything: git still sees
+/// what the person writes there. the list follows the datasets' entries as they change, and a
+/// folder that holds another dataset's folder is listed the same way, while a folder only a
+/// dataset fills keeps `*`.
+#[test]
+fn a_marker_in_a_folder_shared_with_the_person_names_the_datasets_entries() -> Result {
+    let sandbox = Sandbox::new()?;
+    let in_git = crate::merge::ok(&sandbox, &["init", "-q"])?.is_some();
+    let zip = zip_of(&[
+        ("images/a.png", &b"png-a"[..]),
+        ("images/b.png", b"png-b"),
+        ("labels.csv", b"name,label\na,1\n"),
+    ])?;
+    let server = Routes::start(vec![
+        (PATH.to_owned(), file(IRIS, "\"v1\"")),
+        ("/files/pack.zip".to_owned(), file(&zip, "\"p1\"")),
+        ("/files/inner.csv".to_owned(), file(b"x\n1\n", "\"n1\"")),
+    ])?;
+    sandbox.allow(&server.url);
+    fs::write(
+        sandbox.work().join("data.toml"),
+        format!(
+            "[datasets.iris]\nref = \"{0}{PATH}\"\npath = \".\"\n\n[datasets.pack]\nref = \"{0}/files/pack.zip\"\npath = \".\"\n\n[datasets.inner]\nref = \"{0}/files/inner.csv\"\npath = \"nested/inner\"\n\n[datasets.nested]\nref = \"{0}/files/inner.csv\"\npath = \"nested\"\n",
+            server.url
+        ),
+    )?;
+    write_all(&sandbox, &[("data/my_labels.csv", "mine\n")])?;
+    let synced = sandbox.run(&["sync"])?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    let header = "# fetchloom keeps the dataset files placed here out of git, and rewrites this list as they change\n";
+    let data = sandbox.work().join("data");
+    assert_eq!(
+        fs::read_to_string(data.join(".gitignore"))?,
+        format!("{header}/.gitignore\n/images/\n/iris.csv\n/labels.csv\n")
+    );
+    assert_eq!(
+        fs::read_to_string(data.join("nested/.gitignore"))?,
+        format!("{header}/.gitignore\n/inner.csv\n")
+    );
+    assert_eq!(fs::read(data.join("nested/inner/.gitignore"))?, b"*\n");
+    if in_git {
+        write_all(&sandbox, &[("data/scores.csv", "0.9\n")])?;
+        assert_eq!(
+            untracked(&sandbox)?.ok_or("git went away")?,
+            [
+                "data.lock",
+                "data.toml",
+                "data/my_labels.csv",
+                "data/scores.csv"
+            ]
+        );
+        assert_eq!(
+            ignored_by(&sandbox, "data/images/a.png")?,
+            "data/.gitignore:3:/images/\tdata/images/a.png\n"
+        );
+    }
+    let status = sandbox.run(&["status"])?;
+    assert_eq!(text(&status.stdout)?, "");
+
+    let removed = sandbox.run(&["remove", "pack"])?;
+    assert_eq!(removed.status.code(), Some(0), "{}", text(&removed.stderr)?);
+    assert_eq!(
+        fs::read_to_string(data.join(".gitignore"))?,
+        format!("{header}/.gitignore\n/iris.csv\n")
+    );
+    let removed = sandbox.run(&["remove", "inner"])?;
+    assert_eq!(removed.status.code(), Some(0), "{}", text(&removed.stderr)?);
+    assert_eq!(fs::read(data.join("nested/.gitignore"))?, b"*\n");
+    Ok(())
+}
+
+/// a listed .gitignore is fetchloom's while it holds what fetchloom last wrote: once the person
+/// adds a rule of their own, it is theirs, never rewritten or deleted.
+#[test]
+fn a_listed_marker_the_person_changed_is_theirs() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Routes::start(vec![
+        (PATH.to_owned(), file(IRIS, "\"v1\"")),
+        ("/files/wine.csv".to_owned(), file(b"a,b\n1,2\n", "\"w1\"")),
+    ])?;
+    sandbox.allow(&server.url);
+    fs::write(
+        sandbox.work().join("data.toml"),
+        format!(
+            "[datasets.iris]\nref = \"{0}{PATH}\"\npath = \".\"\n\n[datasets.wine]\nref = \"{0}/files/wine.csv\"\npath = \".\"\n",
+            server.url
+        ),
+    )?;
+    let synced = sandbox.run(&["sync"])?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    let marker = sandbox.work().join("data/.gitignore");
+    let mut theirs = fs::read_to_string(&marker)?;
+    assert!(theirs.ends_with("/iris.csv\n/wine.csv\n"), "{theirs}");
+    theirs.push_str("/scratch/\n");
+    fs::write(&marker, &theirs)?;
+    for args in [&["remove", "wine"][..], &["remove", "iris"]] {
+        let removed = sandbox.run(args)?;
+        assert_eq!(removed.status.code(), Some(0), "{}", text(&removed.stderr)?);
+        assert_eq!(fs::read_to_string(&marker)?, theirs, "{args:?}");
+    }
+    Ok(())
+}
+
+/// a listed .gitignore keeps naming the files of a dataset whose list this machine no longer
+/// knows, as with another cache, since those files stay where they are.
+#[test]
+fn a_listed_marker_keeps_the_files_of_a_dataset_not_known_here() -> Result {
+    let sandbox = Sandbox::new()?;
+    let zip = zip_of(&[("images/a.png", &b"png-a"[..]), ("labels.csv", b"a,1\n")])?;
+    let server = Routes::start(vec![
+        (PATH.to_owned(), file(IRIS, "\"v1\"")),
+        ("/files/wine.csv".to_owned(), file(b"a,b\n1,2\n", "\"w1\"")),
+        ("/files/pack.zip".to_owned(), file(&zip, "\"p1\"")),
+    ])?;
+    sandbox.allow(&server.url);
+    fs::write(
+        sandbox.work().join("data.toml"),
+        format!(
+            "[datasets.iris]\nref = \"{0}{PATH}\"\npath = \".\"\n\n[datasets.wine]\nref = \"{0}/files/wine.csv\"\npath = \".\"\n\n[datasets.pack]\nref = \"{0}/files/pack.zip\"\npath = \".\"\n",
+            server.url
+        ),
+    )?;
+    let synced = sandbox.run(&["sync"])?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    let cold = sandbox.folder("cold")?;
+    let removed = sandbox
+        .command(&["remove", "wine"])
+        .env("FETCHLOOM_CACHE", &cold)
+        .output()?;
+    assert_eq!(removed.status.code(), Some(0), "{}", text(&removed.stderr)?);
+    let marker = fs::read_to_string(sandbox.work().join("data/.gitignore"))?;
+    assert!(
+        marker.ends_with("/.gitignore\n/images/\n/iris.csv\n/labels.csv\n"),
+        "{marker}"
+    );
+    Ok(())
+}
+
+/// what `sync` printed on stderr, which must succeed.
+fn synced(sandbox: &Sandbox) -> Result<String> {
+    let output = sandbox.run(&["sync"])?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    Ok(stderr)
+}
+
+/// a zip of `count` small csv files at its top, named f0000.csv and on.
+fn many_files(count: usize) -> Result<Vec<u8>> {
+    let names: Vec<String> = (0..count).map(|at| format!("f{at:04}.csv")).collect();
+    let members: Vec<(&str, &[u8])> = names
+        .iter()
+        .map(|name| (name.as_str(), &b"1\n"[..]))
+        .collect();
+    zip_of(&members)
+}
+
+/// the warning for a dataset `many` placing `count` entries in the data folder it shares.
+fn unnamed_warning(count: &str) -> String {
+    format!(
+        "warning: git sees the {count} entries many placed in data/, more than a .gitignore names one by one, and `*` would hide your own files there too\n  help: to keep them out of git, give many a folder of its own, as path = \"many\" in data.toml, where fetchloom's .gitignore needs no list; or add the line /data/ to the project's .gitignore, which hides your own files in data/ too\n"
+    )
+}
+
+/// a thousand entries in a folder the person shares are named one by one. past that, git would
+/// match too many lines, and `*` would hide the person's files there again, so the folder gets no
+/// .gitignore of fetchloom's: the one there goes, and a sync says once which line would keep the
+/// dataset out of git, or that a folder of its own needs none.
+#[test]
+fn a_shared_folder_too_full_to_name_gets_no_wildcard() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Routes::start(vec![
+        (
+            "/files/many.zip".to_owned(),
+            file(&many_files(1000)?, "\"m1\""),
+        ),
+        (
+            "/files/more.zip".to_owned(),
+            file(&many_files(1001)?, "\"m2\""),
+        ),
+    ])?;
+    sandbox.allow(&server.url);
+    let manifest = sandbox.work().join("data.toml");
+    let pin = |zip: &str| -> Result {
+        fs::write(
+            &manifest,
+            format!(
+                "[datasets.many]\nref = \"{}/files/{zip}\"\npath = \".\"\n",
+                server.url
+            ),
+        )?;
+        Ok(())
+    };
+    let marker = sandbox.work().join("data/.gitignore");
+    pin("many.zip")?;
+    let named = synced(&sandbox)?;
+    assert!(!named.contains("git sees"), "{named}");
+    let lines = fs::read_to_string(&marker)?;
+    assert_eq!(
+        lines.lines().count(),
+        1002,
+        "the header, itself and each entry"
+    );
+    assert!(lines.ends_with("/f0999.csv\n"), "{lines}");
+
+    pin("more.zip")?;
+    let unnamed = synced(&sandbox)?;
+    assert!(unnamed.contains(&unnamed_warning("1,001")), "{unnamed}");
+    assert!(!marker.exists(), "no wildcard, and no stale list");
+    // a file put back makes the next sync place again, and still it says nothing more of git
+    crate::support::delete(&sandbox.work().join("data/f0000.csv"))?;
+    let again = synced(&sandbox)?;
+    assert!(again.contains("put back data/f0000.csv"), "{again}");
+    assert!(!again.contains("git sees"), "said once: {again}");
+    assert!(!marker.exists());
+
+    let fresh = Sandbox::new()?;
+    fresh.allow(&server.url);
+    fs::write(
+        fresh.work().join("data.toml"),
+        format!(
+            "[datasets.many]\nref = \"{}/files/more.zip\"\npath = \".\"\n",
+            server.url
+        ),
+    )?;
+    crate::support::ok(&fresh.run(&["lock"])?)?;
+    let dry = text(&fresh.run(&["sync", "--dry-run"])?.stderr)?;
+    assert!(dry.contains(&unnamed_warning("1,001")), "{dry}");
+    let first = synced(&fresh)?;
+    assert!(first.contains(&unnamed_warning("1,001")), "{first}");
+    assert!(!fresh.work().join("data/.gitignore").exists());
     Ok(())
 }

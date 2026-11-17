@@ -1,23 +1,185 @@
-//! the .gitignore fetchloom keeps in each dataset folder it places files in, holding `*`, so git
-//! ignores that folder and leaves everything beside it to the person: made only where nothing
-//! stands, written to the state before it is made, and deleted only by that record, once no file
-//! fetchloom placed needs the folder. a .gitignore that only looks like one is never taken for it.
+//! the .gitignore fetchloom keeps in each dataset folder it places files in, so git ignores what
+//! it placed and leaves everything beside it to the person: `*` in a folder only datasets fill,
+//! and in one the person shares, the data folder itself or one holding another dataset's folder,
+//! the datasets' own entries, each anchored, as `/train.csv` and `/images/`. one writer makes and
+//! rewrites them all, and one record in the state, the SHA-256 of what fetchloom last wrote in
+//! each, says which are fetchloom's: made only where nothing stands, recorded before it is made,
+//! and rewritten or deleted only while it holds what the record says. one that only looks like it
+//! is never taken.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Read as _, Write as _};
 use std::path::Path;
 
 use super::super::disk::{self, Mark, Survey};
-use super::{Action, Scope, Unsure};
+use super::{Action, Placement, Scope, Unsure};
+use crate::digest;
 use crate::output::{Output, Warning};
 use crate::place::{self, Placer};
 use crate::plan::{self, Target};
 use crate::project::manifest::Manifest;
 use crate::project::native;
-use crate::project::state::State;
+use crate::project::state::{Once, State};
 
-/// what a marker holds: git ignores every entry of its folder, the marker too.
+/// what a marker of a folder only datasets fill holds: git ignores every entry, the marker too.
 const TEXT: &[u8] = b"*\n";
+
+/// the first line of a marker that names the datasets' entries.
+const NAMES: &str = "# fetchloom keeps the dataset files placed here out of git, and rewrites this list as they change\n";
+
+/// the most entries a marker names one by one: git matches every line against every path it
+/// looks at, so a folder the person shares with more gets no marker.
+const MOST_NAMED: usize = 1000;
+
+/// the most of a marker read to tell whether it holds what fetchloom wrote, far past what it
+/// writes.
+const READ_MOST: u64 = 1 << 20;
+
+/// what the marker of a dataset folder holds, as [`contents`] decides it.
+#[derive(Debug)]
+pub(super) enum Content {
+    /// the marker's text.
+    Text(Vec<u8>),
+    /// no marker: the person shares the folder, and its datasets put this many entries at its
+    /// top, more than a marker names one by one, while `*` would hide the person's files too.
+    Unnamed(usize),
+}
+
+/// what each dataset folder of `targets` should have for a marker: `*`, or for one the person
+/// shares, the data folder itself or one holding another dataset's folder, the top entries of
+/// the datasets placed there, anchored, and the marker itself, or none past [`MOST_NAMED`] of
+/// them. the files `state` records for a dataset of `unsure` count too, since they stay while
+/// nothing tells which it needs.
+pub(super) fn contents(
+    manifest: &Manifest,
+    targets: &[Target],
+    (state, unsure): (&State, Unsure<'_>),
+) -> BTreeMap<String, Content> {
+    let mut folder_of: HashMap<&str, String> = HashMap::new();
+    let unsure = super::unsure(unsure);
+    for dataset in targets
+        .iter()
+        .map(|target| target.dataset)
+        .chain(unsure.iter().copied())
+    {
+        if !folder_of.contains_key(dataset) {
+            folder_of.insert(dataset, plan::folder(manifest, dataset));
+        }
+    }
+    let placing: BTreeSet<&str> = targets
+        .iter()
+        .map(|target| folder_of[target.dataset].as_str())
+        .collect();
+    let mut named: BTreeMap<&str, BTreeSet<(&str, bool)>> = placing
+        .iter()
+        .filter(|folder| shared(manifest, folder))
+        .map(|folder| (*folder, BTreeSet::new()))
+        .collect();
+    let staying = state
+        .files
+        .iter()
+        .filter(|(_, placed)| unsure.contains(placed.dataset.as_str()))
+        .map(|(path, placed)| (placed.dataset.as_str(), path.as_str()));
+    let paths = targets
+        .iter()
+        .map(|target| (target.dataset, target.path.as_str()))
+        .chain(staying);
+    for (dataset, path) in paths {
+        let folder = folder_of[dataset].as_str();
+        let Some(entries) = named.get_mut(folder) else {
+            continue;
+        };
+        let Some(inside) = path
+            .strip_prefix(folder)
+            .and_then(|rest| rest.strip_prefix('/'))
+        else {
+            continue;
+        };
+        entries.insert(match inside.split_once('/') {
+            Some((top, _)) => (top, true),
+            None => (inside, false),
+        });
+    }
+    placing
+        .into_iter()
+        .map(|folder| {
+            let content = match named.get(folder) {
+                None => Content::Text(TEXT.to_vec()),
+                Some(entries) if entries.len() <= MOST_NAMED => Content::Text(names(entries)),
+                Some(entries) => Content::Unnamed(entries.len()),
+            };
+            (folder.to_owned(), content)
+        })
+        .collect()
+}
+
+/// the folders of `wanted` that `contents` gives no marker, as too full to name, each with how
+/// many entries its datasets put at its top.
+pub(super) fn unnamed(
+    wanted: &BTreeSet<String>,
+    contents: &BTreeMap<String, Content>,
+) -> Vec<(String, usize)> {
+    wanted
+        .iter()
+        .filter_map(|folder| match contents.get(folder) {
+            Some(Content::Unnamed(entries)) => Some((folder.clone(), *entries)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// whether the person shares `folder`, a dataset's, with its datasets: the data folder itself, or
+/// one holding another dataset's folder, where `*` would hide the person's files too.
+fn shared(manifest: &Manifest, folder: &str) -> bool {
+    folder == manifest.data_dir
+        || manifest.datasets.keys().any(|name| {
+            let other = plan::folder(manifest, name);
+            other != folder && disk::is_inside(&other, folder)
+        })
+}
+
+/// a marker naming `entries`, each a name at the top of its folder and whether it is a folder,
+/// anchored there, after the marker itself.
+fn names(entries: &BTreeSet<(&str, bool)>) -> Vec<u8> {
+    let mut text = String::from(NAMES);
+    text.push_str("/.gitignore\n");
+    for (name, folder) in entries {
+        text.push('/');
+        text.push_str(&literal(name));
+        if *folder {
+            text.push('/');
+        }
+        text.push('\n');
+    }
+    text.into_bytes()
+}
+
+/// `name` as a .gitignore line names it: git reads `[`, `*`, `?` and `\` as a pattern, and drops
+/// the spaces that end a line unless each is escaped. no line can hold a line break, so each
+/// control character becomes `?`, which matches it, and a few names beside it.
+fn literal(name: &str) -> String {
+    let kept = name.trim_end_matches(' ');
+    let mut line: String = escaped(kept)
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    for _ in kept.len()..name.len() {
+        line.push_str("\\ ");
+    }
+    line
+}
+
+/// records that the marker of `folder` holds `text`.
+fn note(state: &mut State, folder: &str, text: &[u8]) {
+    state
+        .markers
+        .insert(folder.to_owned(), digest::sha256(text).hex());
+}
+
+/// forgets the marker of `folder`, which is the person's now, or gone.
+fn forget(state: &mut State, folder: &str) -> bool {
+    state.markers.remove(folder).is_some()
+}
 
 /// the dataset folders of the targets `chosen` picks that a marker can keep out of git: none
 /// whose marker's path is a target's, a .gitignore the dataset places itself.
@@ -93,116 +255,259 @@ pub(super) fn retire(
     let needed = needed(manifest, targets, unsure);
     let going: Vec<String> = survey
         .state
-        .marked
-        .iter()
+        .markers
+        .keys()
         .filter(|folder| !needed.contains(*folder) && !holds_placed(&survey.state, folder))
         .cloned()
         .collect();
     for folder in &going {
-        survey.state.marked.remove(folder);
-        if let Some(Mark::Made(_)) = survey.marks.remove(folder) {
-            delete(root, placer, folder);
+        let wrote = survey.state.markers.remove(folder);
+        if let (Some(wrote), Some(Mark::Made(_))) = (wrote, survey.marks.remove(folder)) {
+            delete(root, placer, folder, &wrote);
         }
     }
     !going.is_empty()
 }
 
-/// deletes the marker of `folder` while it is a plain file holding what fetchloom wrote, and the
-/// folders it leaves empty.
-fn delete(root: &Path, placer: &mut Placer, folder: &str) {
+/// whether the marker of `folder` is a plain file holding what fetchloom wrote, `wrote` its
+/// SHA-256, in the form fetchloom writes, so a record that came with a copied state takes no
+/// other .gitignore.
+fn holds(root: &Path, placer: &Placer, folder: &str, wrote: &str) -> bool {
     let file = native(root, &disk::marker(folder));
     let mut held = Vec::new();
-    let unchanged = placer.open_read(&file).is_ok_and(|opened| {
-        opened
-            .take(TEXT.len() as u64 + 1)
-            .read_to_end(&mut held)
-            .is_ok()
-            && held == TEXT
-    });
-    if !unchanged {
+    placer.open_read(&file).is_ok_and(|opened| {
+        opened.take(READ_MOST + 1).read_to_end(&mut held).is_ok()
+            && held.len() as u64 <= READ_MOST
+            && (held == TEXT || held.starts_with(NAMES.as_bytes()))
+            && digest::sha256(&held).hex() == wrote
+    })
+}
+
+/// deletes the marker of `folder` while it holds what fetchloom wrote, `wrote` its SHA-256, and
+/// the folders it leaves empty.
+fn delete(root: &Path, placer: &mut Placer, folder: &str, wrote: &str) {
+    if !holds(root, placer, folder, wrote) {
         return;
     }
+    let file = native(root, &disk::marker(folder));
     if let Err(err) = placer.remove(&file, true, None) {
         tracing::debug!(%folder, %err, "could not delete the .gitignore fetchloom made");
     }
 }
 
-/// what a run does about the markers of `wanted`: the folders to make one in, each with nothing
-/// at the marker's path or whose recorded marker is gone, and the records to forget, whose path a
-/// link, a folder or a special file took.
-pub(super) fn planned(survey: &Survey, wanted: &BTreeSet<String>) -> (Vec<String>, Vec<String>) {
-    let (mut make, mut forget) = (Vec::new(), Vec::new());
+/// what a run does about the markers of `wanted`, and of every folder `contents` decides on: the
+/// folders whose marker it writes, those of `wanted` with nothing at the marker's path or whose
+/// recorded marker is gone, and those whose marker of fetchloom's should hold another text now, as
+/// after a dataset there came or went, or none, and the records of `wanted` to forget, whose path
+/// a link, a folder or a special file took, or whose folder gets no marker now.
+pub(super) fn planned(
+    survey: &Survey,
+    wanted: &BTreeSet<String>,
+    contents: &BTreeMap<String, Content>,
+) -> Planned {
+    let mut planned = Planned::default();
+    for folder in contents.keys() {
+        let text = text_of(contents, folder);
+        let wrote = survey.state.markers.get(folder);
+        if let Some(Mark::Made(_)) = survey.marks.get(folder)
+            && text.is_none_or(|text| wrote != Some(&digest::sha256(text).hex()))
+        {
+            planned.write.push((folder.clone(), true));
+        }
+    }
     for folder in wanted {
+        let none = text_of(contents, folder).is_none();
         match survey.marks.get(folder) {
             Some(Mark::Made(_)) => {}
-            Some(Mark::Gone) => make.push(folder.clone()),
-            Some(Mark::Taken) => forget.push(folder.clone()),
+            Some(Mark::Gone) if none => planned.forget.push(folder.clone()),
+            Some(Mark::Gone) => planned.write.push((folder.clone(), false)),
+            Some(Mark::Taken) => planned.forget.push(folder.clone()),
+            None if none => {}
             None => {
                 let path = disk::marker(folder);
                 if !survey.disk.contains_key(&path) && !survey.entries.contains_key(&path) {
-                    make.push(folder.clone());
+                    planned.write.push((folder.clone(), false));
                 }
             }
         }
     }
-    (make, forget)
+    planned
 }
 
-/// records the markers of `wanted` a run makes, before it makes them, so the state written ahead
-/// of placing names each before it exists, and forgets those something else took. the folders
-/// to make, and whether the state changed.
-pub(super) fn to_make(survey: &mut Survey, wanted: &BTreeSet<String>) -> (Vec<String>, bool) {
-    let (make, forget) = planned(survey, wanted);
+/// what a run does about the markers of the folders it places files in: the folders whose
+/// marker it writes, each with whether fetchloom's own stands there to rewrite, or to delete when
+/// the folder gets none now, and the records it forgets.
+#[derive(Debug, Default)]
+pub(super) struct Planned {
+    pub(super) write: Vec<(String, bool)>,
+    pub(super) forget: Vec<String>,
+}
+
+/// plans the markers of `wanted` and of the folders `contents` gives texts for, records each new
+/// one with its text before it is made, so the state written ahead of placing names it before it
+/// exists, and forgets those something else took. the plan, and whether the state changed.
+pub(super) fn to_write(
+    survey: &mut Survey,
+    wanted: &BTreeSet<String>,
+    contents: &BTreeMap<String, Content>,
+) -> (Planned, bool) {
+    let planned = planned(survey, wanted, contents);
     let state = &mut survey.state;
     let mut changed = false;
-    for folder in forget {
-        changed |= state.marked.remove(&folder);
+    for folder in &planned.forget {
+        changed |= forget(state, folder);
     }
-    for folder in &make {
-        changed |= state.marked.insert(folder.clone());
+    for (folder, _) in planned.write.iter().filter(|(_, there)| !there) {
+        if let Some(text) = text_of(contents, folder) {
+            note(state, folder, text);
+            changed = true;
+        }
     }
-    (make, changed)
+    (planned, changed)
 }
 
-/// makes the marker of each of `folders`, which the state records already, and the folders on
-/// its way. one that cannot be made is forgotten, so a later run tries again; one whose path
-/// something took meanwhile is that something's. the folders it made.
-pub(super) fn make(
-    root: &Path,
-    placer: &mut Placer,
-    state: &mut State,
-    folders: Vec<String>,
-) -> Vec<String> {
-    folders
-        .into_iter()
-        .filter(|folder| match make_one(root, placer, folder) {
-            Ok(()) => true,
-            Err(err) => {
-                tracing::debug!(%folder, %err, "could not make the folder's .gitignore");
-                state.marked.remove(folder);
-                false
-            }
-        })
+/// the folders of a plan a run would make a marker in, each with whether its marker names the
+/// datasets' entries.
+pub(super) fn would_make(
+    planned: &Planned,
+    contents: &BTreeMap<String, Content>,
+) -> Vec<(String, bool)> {
+    planned
+        .write
+        .iter()
+        .filter(|(_, there)| !there)
+        .filter_map(|(folder, _)| Some((folder.clone(), text_of(contents, folder)? != TEXT)))
         .collect()
 }
 
-/// writes the marker of `folder` under a hidden name and flushes it before naming it, never
-/// replacing anything, so its name never holds less than all of it.
-fn make_one(root: &Path, placer: &mut Placer, folder: &str) -> io::Result<()> {
+/// the text `contents` gives the marker of `folder`, none when it gets no marker.
+fn text_of<'c>(contents: &'c BTreeMap<String, Content>, folder: &str) -> Option<&'c [u8]> {
+    match contents.get(folder)? {
+        Content::Text(text) => Some(text),
+        Content::Unnamed(_) => None,
+    }
+}
+
+/// writes the marker of each folder `planned` names, with the text `contents` gives it: a new one,
+/// which the state records already, never over anything, and fetchloom's own while it holds what
+/// the state records, or the new text already, as a run cut short after writing it leaves it. one
+/// the person changed is theirs, and its record goes, as does that of a new one that cannot be
+/// made, so a later run tries again. fetchloom's own in a folder that gets none now is deleted.
+/// whether the state changed, and the folders a person hears of, each with whether its marker
+/// names the datasets' entries: those made, and those whose marker went from `*` to naming them or
+/// back.
+pub(super) fn write(
+    root: &Path,
+    placer: &mut Placer,
+    state: &mut State,
+    planned: &[(String, bool)],
+    contents: &BTreeMap<String, Content>,
+) -> (bool, Vec<(String, bool)>) {
+    let star = digest::sha256(TEXT).hex();
+    let mut changed = false;
+    let mut told = Vec::new();
+    for (folder, there) in planned {
+        let before = state.markers.get(folder).cloned();
+        let Some(text) = text_of(contents, folder) else {
+            if let Some(wrote) = &before {
+                delete(root, placer, folder, wrote);
+            }
+            changed |= forget(state, folder);
+            continue;
+        };
+        let named = text != TEXT;
+        match put(root, placer, state, folder, text, *there) {
+            Ok(Put::Written) => {
+                let was_named = before.as_ref().is_some_and(|wrote| *wrote != star);
+                if !there || named != was_named {
+                    told.push((folder.clone(), named));
+                }
+                note(state, folder, text);
+            }
+            Ok(Put::Held) => note(state, folder, text),
+            Ok(Put::Theirs) => {
+                forget(state, folder);
+            }
+            Err(err) => {
+                tracing::debug!(%folder, %err, "could not write the folder's .gitignore");
+                // a marker that could not be rewritten stays fetchloom's, as it was
+                if !there {
+                    forget(state, folder);
+                }
+            }
+        }
+        changed |= state.markers.get(folder) != before.as_ref();
+    }
+    (changed, told)
+}
+
+/// what [`put`] found at a marker's path.
+enum Put {
+    /// the new text took the marker's name.
+    Written,
+    /// fetchloom's marker held the new text already.
+    Held,
+    /// the person's file stands there, or changed fetchloom's.
+    Theirs,
+}
+
+/// writes `text` under a hidden name beside the marker of `folder` and flushes it before it takes
+/// the marker's name: over nothing when fetchloom's own does not stand `there`, so a file someone
+/// made meanwhile stays, else over fetchloom's own while it holds what the state records.
+fn put(
+    root: &Path,
+    placer: &mut Placer,
+    state: &State,
+    folder: &str,
+    text: &[u8],
+    there: bool,
+) -> io::Result<Put> {
     let marker = native(root, &disk::marker(folder));
-    placer.check_folders(&marker, true)?;
-    let hidden = marker.with_file_name(place::copy_temporary_name());
-    let written = placer.create_file(&hidden, false).and_then(|mut file| {
-        file.write_all(TEXT)?;
-        file.sync_all()
-    });
-    let named = written.and_then(|()| placer.move_aside_to(&hidden, &marker));
+    if there {
+        if holds(root, placer, folder, &digest::sha256(text).hex()) {
+            return Ok(Put::Held);
+        }
+        let ours = state
+            .markers
+            .get(folder)
+            .is_some_and(|wrote| holds(root, placer, folder, wrote));
+        if !ours {
+            return Ok(Put::Theirs);
+        }
+    } else {
+        placer.check_folders(&marker, true)?;
+    }
+    let hidden = written_beside(placer, &marker, text)?;
+    let named = if there {
+        placer.rename_file(&hidden, &marker)
+    } else {
+        placer.move_aside_to(&hidden, &marker)
+    };
     if named.is_err()
         && let Err(err) = placer.delete_file(&hidden)
     {
         tracing::debug!(%folder, %err, "could not delete an unnamed .gitignore");
     }
-    named
+    named.map(|()| Put::Written)
+}
+
+/// `text` written and flushed in a new file under a hidden name beside `marker`, readable as the
+/// person's own files are, so git under another account reads it too.
+fn written_beside(placer: &Placer, marker: &Path, text: &[u8]) -> io::Result<std::path::PathBuf> {
+    let hidden = marker.with_file_name(place::copy_temporary_name());
+    let filled = placer.create_shared_file(&hidden).and_then(|mut file| {
+        file.write_all(text)?;
+        file.sync_all()
+    });
+    match filled {
+        Ok(()) => Ok(hidden),
+        Err(err) => {
+            if let Err(err) = placer.delete_file(&hidden) {
+                tracing::debug!(%err, "could not delete an unfinished .gitignore");
+            }
+            Err(err)
+        }
+    }
 }
 
 /// takes back the markers of `made` that a rolled back add leaves in folders holding no file
@@ -211,21 +516,23 @@ pub(super) fn take_back(
     root: &Path,
     placer: &mut Placer,
     state: &mut State,
-    made: &[String],
+    made: &[(String, bool)],
 ) -> bool {
     let mut changed = false;
-    for folder in made {
-        if !holds_placed(state, folder) && state.marked.remove(folder) {
-            delete(root, placer, folder);
+    for (folder, _) in made {
+        if !holds_placed(state, folder)
+            && let Some(wrote) = state.markers.remove(folder)
+        {
+            delete(root, placer, folder, &wrote);
             changed = true;
         }
     }
     changed
 }
 
-/// whether every dataset folder of `scope` holding files fetchloom placed has its marker, or an
-/// entry of someone else's where the marker would go, and no record waits to be forgotten, as
-/// a run that changes nothing leaves the markers.
+/// whether every dataset folder of `scope` holding files fetchloom placed has its marker, an
+/// entry of someone else's where the marker would go, or none as too full to name, and no record
+/// waits to be forgotten, as a run that changes nothing leaves the markers.
 pub(crate) fn settled(manifest: &Manifest, survey: &Survey, scope: &Scope) -> bool {
     let state = &survey.state;
     let placed: BTreeSet<String> = manifest
@@ -245,7 +552,9 @@ pub(crate) fn settled(manifest: &Manifest, survey: &Survey, scope: &Scope) -> bo
             Some(Mark::Gone | Mark::Taken) => false,
             None => {
                 let path = disk::marker(&folder);
-                survey.disk.contains_key(&path) || survey.entries.contains_key(&path)
+                survey.disk.contains_key(&path)
+                    || survey.entries.contains_key(&path)
+                    || too_full(manifest, state, &folder)
             }
         });
     marked
@@ -253,6 +562,34 @@ pub(crate) fn settled(manifest: &Manifest, survey: &Survey, scope: &Scope) -> bo
             .marks
             .keys()
             .all(|folder| placed.contains(folder) || holds_placed(state, folder))
+}
+
+/// whether the files `state` records in `folder`, one the person shares, put more entries at its
+/// top than a marker names, as [`contents`] counts them, so it gets none.
+fn too_full(manifest: &Manifest, state: &State, folder: &str) -> bool {
+    if !shared(manifest, folder) {
+        return false;
+    }
+    let below = format!("{folder}/");
+    let mut here: HashMap<&str, bool> = HashMap::new();
+    let mut entries = HashSet::new();
+    for (path, placed) in state
+        .files
+        .range(below.clone()..)
+        .take_while(|(path, _)| path.starts_with(&below))
+    {
+        let theirs = *here
+            .entry(placed.dataset.as_str())
+            .or_insert_with(|| plan::folder(manifest, &placed.dataset) == folder);
+        let inside = &path[below.len()..];
+        if theirs
+            && entries.insert(inside.split('/').next().unwrap_or(inside))
+            && entries.len() > MOST_NAMED
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// the dataset folders whose own .gitignore, at the top, `actions` place, so no marker keeps
@@ -332,20 +669,24 @@ fn escaped(folder: &str) -> String {
         .collect()
 }
 
-/// once markers keep dataset folders out of git, says once of a line of the project's .gitignore
-/// that still hides the whole data folder, the person's own files there too, which fetchloom
-/// never edits: the line to delete, when the person wants git to see them. says whether the state
-/// changed.
+/// once markers keep dataset folders out of git, says once to a person at a terminal of a line of
+/// the project's .gitignore that still hides the whole data folder, the person's own files there
+/// too, which fetchloom never edits: theirs to keep, or to take out for git to see those files.
+/// says whether the state changed.
 pub(super) fn tell_hiding_line(
     output: &Output,
     root: &Path,
     data_dir: &str,
     state: &mut State,
 ) -> bool {
+    // a choice for a person at a terminal: a script, or a fresh clone in CI, has none to make
+    if !output.watched_story() || output.json() {
+        return false;
+    }
     let Some((number, rule)) = hiding_line(root, data_dir, true) else {
         return false;
     };
-    if state.rule_told.as_ref() == Some(&rule) {
+    if !state.told.note(Once::Rule, &rule) {
         return false;
     }
     output.warn_with(
@@ -354,15 +695,56 @@ pub(super) fn tell_hiding_line(
             "line {number} of .gitignore, {rule}, keeps all of {data_dir}/ out of git, your own files there too"
         ),
         &format!(
-            "each dataset's folder keeps itself out of git now, so delete that line for git to see the rest of {data_dir}/. fetchloom never edits .gitignore"
+            "each dataset's folder keeps itself out of git, so the line now only hides your own files in {data_dir}/: keep it if that is what you want, or take it out for git to see them. fetchloom never edits .gitignore"
         ),
     );
-    state.rule_told = Some(rule);
     true
 }
 
+/// warns of the dataset folders `placement` leaves with no marker of fetchloom's, whose files git
+/// sees.
+pub(super) fn warn_unmarked(output: &Output, manifest: &Manifest, placement: &Placement) {
+    warn_unmarkable(output, &placement.unmarkable);
+    warn_unnamed(output, manifest, &placement.unnamed);
+}
+
+/// warns of each of `folders`, as [`unnamed`] finds them, with how many entries its datasets put
+/// there: git sees them, and hiding the whole folder is the person's choice, never fetchloom's.
+fn warn_unnamed(output: &Output, manifest: &Manifest, folders: &[(String, usize)]) {
+    for (folder, entries) in folders {
+        let datasets: Vec<&str> = manifest
+            .datasets
+            .iter()
+            .filter(|(name, entry)| entry.place && plan::folder(manifest, name) == *folder)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let own = match datasets.as_slice() {
+            [] => continue,
+            _ if *folder != manifest.data_dir => {
+                format!("keep the folders of other datasets out of {folder}")
+            }
+            [one] => format!("give {one} a folder of its own, as path = \"{one}\" in data.toml"),
+            [first, ..] => format!(
+                "give each a folder of its own, as path = \"{first}\" for {first} in data.toml"
+            ),
+        };
+        output.warn_with(
+            Warning::GitDatasetUnignored,
+            &format!(
+                "git sees the {} entries {} placed in {folder}/, more than a .gitignore names one by one, and `*` would hide your own files there too",
+                crate::units::grouped(*entries as u64),
+                crate::units::listed(&datasets, "and")
+            ),
+            &format!(
+                "to keep them out of git, {own}, where fetchloom's .gitignore needs no list; or add the line /{}/ to the project's .gitignore, which hides your own files in {folder}/ too",
+                escaped(folder)
+            ),
+        );
+    }
+}
+
 /// warns of each of `folders`, as [`unmarkable`] finds them: git sees the dataset's files.
-pub(super) fn warn_unmarkable(output: &Output, folders: &BTreeSet<String>) {
+fn warn_unmarkable(output: &Output, folders: &BTreeSet<String>) {
     for folder in folders {
         output.warn_with(
             Warning::GitDatasetUnignored,
@@ -377,36 +759,180 @@ pub(super) fn warn_unmarkable(output: &Output, folders: &BTreeSet<String>) {
     }
 }
 
-/// the line for the folders a run marked, `made`: what git ignores now, and that the person's own
-/// files there are hidden too. outside a git repository, `in_git` false, a detail.
-pub(super) fn tell_made(output: &Output, made: &[String], in_git: bool, verb: &str) {
-    let (said, files) = match made {
-        [] => return,
-        [one] => (format!("{one} in git with {}", disk::marker(one)), false),
-        many => (
-            format!(
-                "{} dataset folders in git, each with a .gitignore in it",
-                crate::units::grouped(many.len() as u64)
+/// the lines for the folders a run marked, `made`, each with whether its marker names the
+/// datasets' entries: what git ignores now, and whether the person's own files there are hidden
+/// too. outside a git repository, `in_git` false, details.
+pub(super) fn tell_made(output: &Output, made: &[(String, bool)], in_git: bool, verb: &str) {
+    for named in [false, true] {
+        let folders: Vec<&str> = made
+            .iter()
+            .filter(|(_, kind)| *kind == named)
+            .map(|(folder, _)| folder.as_str())
+            .collect();
+        let count = crate::units::grouped(folders.len() as u64);
+        let line = match (folders.as_slice(), named) {
+            ([], _) => continue,
+            ([one], false) => format!(
+                "{one} in git with {}, which also hides files you put there",
+                disk::marker(one)
             ),
-            true,
-        ),
-    };
-    let line = format!("{said}, which also hides files you put there");
-    if in_git {
-        output.step(verb, &line);
-    } else {
-        output.detail(&format!("{verb} {line}"));
-    }
-    if files {
-        for folder in made {
-            output.detail(&disk::marker(folder));
+            (_, false) => format!(
+                "{count} dataset folders in git, each with a .gitignore in it, which also hides files you put there"
+            ),
+            ([one], true) => format!(
+                "the dataset files in {one} in git with {}, which names them, so files you put there stay in git",
+                disk::marker(one)
+            ),
+            (_, true) => format!(
+                "the dataset files in {count} folders in git, each with a .gitignore naming them, so files you put there stay in git"
+            ),
+        };
+        if in_git {
+            output.step(verb, &line);
+        } else {
+            output.detail(&format!("{verb} {line}"));
+        }
+        if folders.len() > 1 {
+            for folder in folders {
+                output.detail(&disk::marker(folder));
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::hiding_line;
+    use std::collections::BTreeSet;
+
+    use super::{MOST_NAMED, TEXT, hiding_line, holds, names, settled};
+    use crate::cli::sync::Scope;
+    use crate::cli::sync::disk::Survey;
+    use crate::digest;
+    use crate::place::{Method, Placer};
+    use crate::project::Project;
+    use crate::project::manifest::Manifest;
+    use crate::project::state::{Look, Placed};
+
+    /// a folder the person shares, filled past what a marker names, settles with no marker of
+    /// fetchloom's, so a sync with nothing to do stays quick; one at the limit needs its marker.
+    #[test]
+    fn a_shared_folder_too_full_to_name_settles_with_no_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("data")).unwrap();
+        let project = Project::at(dir.path().to_path_buf());
+        let manifest = Manifest::parse("[datasets.many]\nref = \"x\"\npath = \".\"\n").unwrap();
+        for (count, quiet) in [(MOST_NAMED, false), (MOST_NAMED + 1, true)] {
+            let mut survey = Survey::read(
+                &project,
+                "data",
+                crate::threads::Threads::default(),
+                &crate::stop::Stop::default(),
+            )
+            .unwrap();
+            for at in 0..count {
+                let placed = Placed {
+                    dataset: "many".to_owned(),
+                    sha256: digest::sha256(b"1\n"),
+                    method: Method::Copy,
+                    look: Look {
+                        size: 2,
+                        modified: 1,
+                    },
+                    writable: false,
+                    checked: 0,
+                    adopted: false,
+                    unlinkable: false,
+                    racy_intact: std::sync::OnceLock::new(),
+                };
+                survey
+                    .state
+                    .files
+                    .insert(format!("data/f{at:04}.csv"), placed);
+            }
+            assert_eq!(settled(&manifest, &survey, &Scope::All), quiet, "{count}");
+        }
+    }
+
+    /// a record names fetchloom's marker only while the file holds what the record says, in the
+    /// form fetchloom writes, so a record that came with a copied state takes no other .gitignore.
+    #[test]
+    fn a_record_takes_only_a_gitignore_in_fetchlooms_form() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        std::fs::create_dir_all(data.join("iris")).unwrap();
+        let placer = Placer::new(&data);
+        let named = names(&BTreeSet::from([("iris.csv", false)]));
+        for (text, ours) in [
+            (TEXT, true),
+            (named.as_slice(), true),
+            (b"*.tmp\n".as_slice(), false),
+        ] {
+            std::fs::write(data.join("iris/.gitignore"), text).unwrap();
+            let wrote = digest::sha256(text).hex();
+            assert_eq!(
+                holds(root.path(), &placer, "data/iris", &wrote),
+                ours,
+                "{}",
+                String::from_utf8_lossy(text)
+            );
+        }
+    }
+
+    /// git, as a marker naming entries reads it, ignores each entry it names, whatever its name
+    /// holds, and nothing the person keeps beside them. none of these names exists on windows.
+    #[cfg(unix)]
+    #[test]
+    fn git_ignores_each_entry_a_marker_names_and_nothing_beside() {
+        use std::process::Command;
+        let root = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(root.path())
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+        };
+        if git(&["init", "-q"]).is_none() {
+            return;
+        }
+        let named = [
+            ("[a]", false),
+            ("x*", false),
+            ("end ", false),
+            ("two\nlines", false),
+            ("#notes", false),
+            ("!keep", false),
+            ("sub?", true),
+        ];
+        let theirs = ["a", "xy", "end", "two", "notes", "keep", "subs/f", "x*y"];
+        let entries: BTreeSet<(&str, bool)> = named.into_iter().collect();
+        std::fs::write(root.path().join(".gitignore"), names(&entries)).unwrap();
+        for (name, folder) in named {
+            let file = if folder {
+                std::fs::create_dir(root.path().join(name)).unwrap();
+                root.path().join(name).join("f")
+            } else {
+                root.path().join(name)
+            };
+            std::fs::write(file, "dataset").unwrap();
+        }
+        for name in theirs {
+            let file = root.path().join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "mine").unwrap();
+        }
+        let seen = git(&["ls-files", "--others", "--exclude-standard", "-z"]).unwrap();
+        let mut seen: Vec<String> = String::from_utf8(seen.stdout)
+            .unwrap()
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect();
+        seen.sort();
+        let mut expected: Vec<String> = theirs.iter().map(|name| (*name).to_owned()).collect();
+        expected.sort();
+        assert_eq!(seen, expected);
+    }
 
     /// a line hides a folder whole as git reads it: the folder or one holding it, with or without
     /// its slashes, or all they hold. spaces that end a line and windows' line ends count for

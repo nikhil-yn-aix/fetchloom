@@ -325,7 +325,7 @@ fn a_force_after_a_run_with_c_names_its_project() -> Result {
     let project = fs::canonicalize(&work)?;
     let typed = work.to_string_lossy();
     for (args, then) in [
-        (["-C", &typed, "sync"], " sync --force` replaces it"),
+        (["-C", &typed, "sync"], " sync --force` discards your edit"),
         (["-C", &typed, "status"], " sync --force` to replace"),
     ] {
         let output = sandbox.command_in(&elsewhere, &args).output()?;
@@ -334,12 +334,15 @@ fn a_force_after_a_run_with_c_names_its_project() -> Result {
         let named = named_folder(&told, then).ok_or_else(|| format!("no -C in {told}"))?;
         assert_eq!(fs::canonicalize(named)?, project, "{told}");
     }
+    // an edit is told of once, so the sync inside tells of a new one
+    delete(&placed)?;
+    fs::write(&placed, "my own notes, again\n")?;
     let inside = text(&sandbox.run(&["sync"])?.stderr)?;
     assert!(
-        inside.contains("`fetchloom sync --force` replaces it"),
+        inside.contains("`fetchloom sync --force` discards your edit"),
         "{inside}"
     );
-    assert_eq!(fs::read_to_string(&placed)?, "my own notes\n");
+    assert_eq!(fs::read_to_string(&placed)?, "my own notes, again\n");
     Ok(())
 }
 
@@ -422,10 +425,6 @@ fn hints_after_a_run_with_c_name_the_project_and_the_dataset_placed() -> Result 
         synced.contains(&format!(
             "next: `fetchloom -C {typed} path cows` tells your scripts where cows is"
         )),
-        "{synced}"
-    );
-    assert!(
-        synced.contains(&format!("run `fetchloom -C {typed} remove cows`")),
         "{synced}"
     );
     Ok(())
@@ -1403,7 +1402,7 @@ fn every_command_that_places_files_keeps_the_dataset_folder_out_of_git() -> Resu
 
 /// each row goes to stdout, where a pipe gets it, and the closing line and hints to stderr, so
 /// `fetchloom status | grep Missing` finds what is missing. a file of the person's own in a
-/// dataset's folder is no difference: a line on stderr names it as theirs, kept.
+/// dataset's folder is no difference, and a plain status says nothing of it; json names it.
 #[test]
 fn status_lists_what_differs() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1424,9 +1423,7 @@ fn status_lists_what_differs() -> Result {
     assert_eq!(text(&edited.stdout)?, "     Edited data/iris/iris.csv\n");
     let stderr = text(&edited.stderr)?;
     assert!(
-        stderr.starts_with(
-            "       Kept data/iris/notes.txt · yours\n      Found 1 difference from data.lock\n  hint: "
-        ),
+        stderr.starts_with("      Found 1 difference from data.lock\n  hint: "),
         "{stderr}"
     );
     assert!(!stderr.contains("data/iris/iris.csv"), "{stderr}");
@@ -2236,7 +2233,8 @@ fn path_and_status_refuse_case_collisions_before_reporting_locations() -> Result
     Ok(())
 }
 
-/// `data_dir` cannot lead out of the project, so the help never suggests setting it.
+/// `data_dir` cannot lead out of the project, so the help never suggests setting it: a link
+/// to a folder no `data_links` entry holds gets the command that lists the folder.
 #[cfg(unix)]
 #[test]
 fn a_linked_data_folder_is_refused_with_advice_that_works() -> Result {
@@ -2249,7 +2247,13 @@ fn a_linked_data_folder_is_refused_with_advice_that_works() -> Result {
     let document = json(&output)?;
     let help = document["errors"][0]["help"].as_str().unwrap_or_default();
     assert!(!help.contains("set data_dir"), "{help}");
-    assert!(help.contains("move the whole project folder"), "{help}");
+    assert!(
+        help.ends_with(&format!(
+            "list that folder with `fetchloom settings set data_links {}`",
+            elsewhere.display()
+        )),
+        "{help}"
+    );
     assert_eq!(fs::read_dir(&elsewhere)?.count(), 0);
     Ok(())
 }
