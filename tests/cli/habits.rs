@@ -5,32 +5,11 @@
 
 use std::fs;
 
+use crate::boundary::{iris_server, synced, with_iris};
 use crate::project::{IRIS, PATH};
 use crate::support::{
-    Result, Routes, Sandbox, delete, delete_folder, file, json, text, without_copy_warning, zip_of,
+    Result, Routes, Sandbox, add_ok, delete, delete_folder, file, json, text, zip_of,
 };
-
-/// a server answering iris at [`PATH`], as often as asked.
-fn iris_server() -> Result<Routes> {
-    Routes::start(vec![(PATH.to_owned(), file(IRIS, "\"v1\""))])
-}
-
-/// iris added to the project in `sandbox` from `server`, its file at data/iris/iris.csv.
-fn with_iris(sandbox: &Sandbox, server: &Routes) -> Result {
-    let link = format!("{}{PATH}", server.url);
-    sandbox.allow(&link);
-    let added = sandbox.run(&["add", &link])?;
-    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
-    Ok(())
-}
-
-/// what `sync` printed on stderr, which must succeed, without the copy note fat disks add.
-fn synced(sandbox: &Sandbox) -> Result<String> {
-    let output = sandbox.run(&["sync"])?;
-    let stderr = text(&output.stderr)?;
-    assert_eq!(output.status.code(), Some(0), "{stderr}");
-    Ok(without_copy_warning(&stderr))
-}
 
 /// a fix made in place, as `sed -i` makes it, writing a new file under the old name: the sync
 /// after it says once that the edit stays, naming first the ways that keep it, and last the
@@ -120,10 +99,7 @@ fn a_compressed_file_unpacked_by_hand_points_to_decompress() -> Result {
         "/files/visits.csv.gz".to_owned(),
         file(&packed, "\"g1\""),
     )])?;
-    let link = format!("{}/files/visits.csv.gz", server.url);
-    sandbox.allow(&link);
-    let added = sandbox.run(&["add", &link])?;
-    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    add_ok(&sandbox, &format!("{}/files/visits.csv.gz", server.url))?;
     let folder = sandbox.work().join("data/visits");
     delete(&folder.join("visits.csv.gz"))?;
     fs::write(folder.join("visits.csv"), csv)?;
@@ -184,10 +160,7 @@ fn renamed_files_are_put_back_without_naming_data_dir() -> Result {
     let sandbox = Sandbox::new()?;
     let zip = zip_of(&[("wave1.csv", &b"a\n1\n"[..]), ("wave2.csv", b"a\n2\n")])?;
     let server = Routes::start(vec![("/files/survey.zip".to_owned(), file(&zip, "\"s1\""))])?;
-    let link = format!("{}/files/survey.zip", server.url);
-    sandbox.allow(&link);
-    let added = sandbox.run(&["add", &link])?;
-    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    add_ok(&sandbox, &format!("{}/files/survey.zip", server.url))?;
     let folder = sandbox.work().join("data/survey");
     for (from, to) in [
         ("wave1.csv", "2026_survey_w1.csv"),
@@ -240,9 +213,10 @@ fn an_r_package_hears_once_where_raw_files_go() -> Result {
 
 /// a project in a folder a sync client keeps, as onedrive, gets copies, since such a client breaks
 /// links. the first run that copies says why, with no advice to move the project, which is the
-/// person's choice, and later runs on that disk say nothing of it.
+/// person's choice, and later runs on that disk say nothing of it. the data folder on another
+/// disk, as after the project moved there, hears it again.
 #[test]
-fn the_copy_reason_is_told_once() -> Result {
+fn the_copy_reason_is_told_once_per_disk() -> Result {
     let sandbox = Sandbox::new()?;
     if sandbox.links()?.reflink {
         return crate::support::skipped("copies", "this disk clones files, so none is copied");
@@ -250,30 +224,88 @@ fn the_copy_reason_is_told_once() -> Result {
     let server = Routes::start(vec![
         (PATH.to_owned(), file(IRIS, "\"v1\"")),
         ("/files/wine.csv".to_owned(), file(b"a,b\n1,2\n", "\"w1\"")),
+        ("/files/beer.csv".to_owned(), file(b"c,d\n3,4\n", "\"b1\"")),
     ])?;
     sandbox.allow(&server.url);
-    let inside = |args: &[&str]| -> Result<String> {
+    let inside = |disk: &str, name: &str| -> Result<String> {
         let output = sandbox
-            .command(args)
+            .command(&["add", &format!("{}/files/{name}.csv", server.url)])
             .env("OneDrive", sandbox.work())
+            .env("FETCHLOOM_TEST_DISK", disk)
             .output()?;
         let stderr = text(&output.stderr)?;
         assert_eq!(output.status.code(), Some(0), "{stderr}");
         Ok(stderr)
     };
-    let first = inside(&["add", &format!("{}{PATH}", server.url)])?;
-    assert!(
-        first.contains(
-            "warning: data is inside onedrive, which breaks links, so files were copied\n"
-        ),
-        "{first}"
-    );
+    let told = "warning: data is inside onedrive, which breaks links, so files were copied\n";
+    let first = inside("1", "iris")?;
+    assert!(first.contains(told), "{first}");
     assert!(!first.contains("outside onedrive"), "{first}");
-    let second = inside(&["add", &format!("{}/files/wine.csv", server.url)])?;
+    let second = inside("1", "wine")?;
     assert_eq!(
         fs::read(sandbox.work().join("data/wine/wine.csv"))?,
         b"a,b\n1,2\n"
     );
     assert!(!second.contains("inside onedrive"), "{second}");
+    let moved = inside("2", "beer")?;
+    assert!(moved.contains(told), "{moved}");
+    Ok(())
+}
+
+/// a cleanup that takes .fetchloom/.gitignore while the folder stays, as a purge of old files
+/// does: the next sync makes it again, so git never takes the project's own records, and a file of
+/// the person's there stays as it is.
+#[test]
+fn a_lost_gitignore_of_the_project_folder_comes_back() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = iris_server()?;
+    with_iris(&sandbox, &server)?;
+    let ignore = sandbox.work().join(".fetchloom/.gitignore");
+    assert_eq!(fs::read(&ignore)?, b"*\n");
+    fs::remove_file(&ignore)?;
+    synced(&sandbox)?;
+    assert_eq!(fs::read(&ignore)?, b"*\n");
+    fs::write(&ignore, "state\n")?;
+    synced(&sandbox)?;
+    assert_eq!(fs::read(&ignore)?, b"state\n");
+    Ok(())
+}
+
+/// a run that fails while it places tells nothing it says once, so it records none of it either:
+/// the next run that ends well tells it. here a file to put back cannot go into a folder the
+/// person made read-only, beside an edit kept in another dataset.
+#[cfg(unix)]
+#[test]
+fn a_failed_sync_records_nothing_it_never_told() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        return crate::support::skipped("unprivileged", "root ignores file permissions");
+    }
+    let sandbox = Sandbox::new()?;
+    let zip = zip_of(&[("red.csv", &b"r\n1\n"[..]), ("white.csv", b"w\n2\n")])?;
+    let server = Routes::start(vec![
+        (PATH.to_owned(), file(IRIS, "\"v1\"")),
+        ("/files/wine.zip".to_owned(), file(&zip, "\"w1\"")),
+    ])?;
+    add_ok(&sandbox, &format!("{}{PATH}", server.url))?;
+    add_ok(&sandbox, &format!("{}/files/wine.zip", server.url))?;
+    let edited = sandbox.work().join("data/iris/iris.csv");
+    delete(&edited)?;
+    fs::write(&edited, "mine\n")?;
+    let wine = sandbox.work().join("data/wine");
+    delete(&wine.join("red.csv"))?;
+    let before = fs::metadata(&wine)?.permissions();
+    fs::set_permissions(&wine, fs::Permissions::from_mode(0o555))?;
+    let failed = sandbox.run(&["sync"]);
+    fs::set_permissions(&wine, before)?;
+    let failed = failed?;
+    let stderr = text(&failed.stderr)?;
+    assert_eq!(failed.status.code(), Some(50), "{stderr}");
+    assert!(!stderr.contains("has changed"), "{stderr}");
+    let next = synced(&sandbox)?;
+    assert!(
+        next.contains("warning: data/iris/iris.csv has changed, so it stays\n"),
+        "{next}"
+    );
     Ok(())
 }

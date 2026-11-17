@@ -468,6 +468,7 @@ mod tests {
             old: None,
             lock_text: None,
             unrestored: AtomicBool::new(false),
+            seeded: std::sync::Mutex::default(),
         };
         let context = offline_context();
         let args = Add {

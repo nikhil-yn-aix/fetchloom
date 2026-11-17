@@ -17,6 +17,7 @@ use super::sync::{Given, Loop};
 use super::{Context, open_cache, peek_cache};
 use crate::archive;
 use crate::cache::{Cache, Sealed};
+use crate::digest::Sha256;
 use crate::error::{Error, Kind};
 use crate::glob::Glob;
 use crate::output::{Output, Warning};
@@ -29,9 +30,11 @@ use crate::stop::Stop;
 use crate::volume::is_plain;
 use crate::{name, place, units};
 
-/// `add <path>`: a folder's files, or one file, read and pinned by their bytes. with `--as` naming
-/// an import data.toml has, they must be the files data.lock pins, and only fill the data folder.
-pub(super) async fn import_held(
+mod in_place;
+
+/// `add <path>`: a folder of the project pinned where it is, as an output, or else a folder's
+/// files, or one file, imported.
+pub(super) async fn path_held(
     context: &Context,
     adding: &mut AddProject,
     args: &Add,
@@ -39,13 +42,32 @@ pub(super) async fn import_held(
     here: &Path,
     starting: bool,
 ) -> Result<Report, Error> {
-    let dry_run = args.dry.dry_run;
     let shown = typed.trim();
+    let start = located(shown, here, std::env::home_dir().as_deref())?;
+    if let Some(at) = in_place::at_of(&adding.project.root, &start) {
+        let typed = (start.as_path(), shown, at.as_str());
+        return in_place::pin_held(context, adding, args, typed, here, starting).await;
+    }
+    import_held(context, adding, args, (&start, shown), here, starting).await
+}
+
+/// `add <path>`: a folder's files, or one file, at `start`, `shown` as typed, read and pinned by
+/// their bytes. with `--as` naming an import data.toml has, they must be the files data.lock
+/// pins, and only fill the data folder.
+async fn import_held(
+    context: &Context,
+    adding: &mut AddProject,
+    args: &Add,
+    (start, shown): (&Path, &str),
+    here: &Path,
+    starting: bool,
+) -> Result<Report, Error> {
+    let dry_run = args.dry.dry_run;
+    let start = start.to_path_buf();
     let old = adding.old.take();
     let adding = &*adding;
     let project = &adding.project;
     let manifest = &adding.manifest;
-    let start = located(shown, here, std::env::home_dir().as_deref())?;
     if !dry_run {
         project.check_writable()?;
     }
@@ -97,7 +119,7 @@ pub(super) async fn import_held(
         return Ok(preview_import(&work, manifest, found, &name, here));
     }
     room(context, &cache, &walked, shown)?;
-    let copied = into_cache(context, &cache, &walked)?;
+    let copied = into_cache(context, &cache, &walked, &|_| Ok(()))?;
     let how = if copied.cloned { "cloned" } else { "copied" };
     let told = format!(
         "{} · {}, {how} into the cache; {shown} is unchanged",
@@ -240,14 +262,7 @@ fn warn_in_git(output: &Output, root: &Path, (start, shown): (&Path, &str)) {
         Some(below) => (below, "the project"),
         None => (inside, "the repository"),
     };
-    let mut pattern = String::from("/");
-    for c in holder.chars() {
-        // a pattern reads these as wildcards or an escape
-        if matches!(c, '*' | '?' | '[' | '\\') {
-            pattern.push('\\');
-        }
-        pattern.push(c);
-    }
+    let mut pattern = format!("/{}", crate::project::gitignore_escaped(&holder));
     if start.is_dir() {
         pattern.push('/');
     }
@@ -384,15 +399,12 @@ async fn import_new(
         files,
     } = imported;
     let text = adding.text.as_deref().unwrap_or_default();
-    let patterns = |globs: &[crate::glob::Glob]| -> Vec<String> {
-        globs.iter().map(|glob| glob.as_str().to_owned()).collect()
-    };
     let mut updated = manifest::with_dataset(
         text,
         name,
         local::IMPORTED,
-        &patterns(&source.select),
-        &patterns(&source.exclude),
+        &crate::glob::texts_of(&source.select),
+        &crate::glob::texts_of(&source.exclude),
         source.extract,
     )?;
     if source.decompress {
@@ -611,8 +623,7 @@ fn walk_import(
         &context.stop,
     )?;
     let output = &context.output;
-    tell_skipped(output, shown, &walked.skipped);
-    tell_system(output, shown, &walked.system);
+    tell_left_out(output, shown, &walked);
     if supplied.is_none()
         && source.extract
         && output.shows_hints()
@@ -652,21 +663,32 @@ fn tell_skipped(output: &Output, shown: &str, skipped: &[String]) {
     output.warn_detailed(Warning::ImportSkipped, &said, None, skipped);
 }
 
-/// says what an import left out as the system's own, such as finder's `.DS_Store`.
-pub(super) fn tell_system(output: &Output, shown: &str, system: &[String]) {
-    match system {
-        [] => {}
-        [one] => output.step(
-            "Skipped",
-            &format!("{one} in {shown}, which the system makes"),
+/// says what an import left out of `walked`: links and special files, and what the system or a
+/// tool keeps beside files, such as finder's `.DS_Store` and vim's swap files.
+pub(super) fn tell_left_out(output: &Output, shown: &str, walked: &Walked) {
+    tell_skipped(output, shown, &walked.skipped);
+    let kept_beside = [
+        (
+            &walked.system,
+            "which the system makes",
+            "more the system makes",
         ),
-        [first, rest @ ..] => output.step(
-            "Skipped",
-            &format!(
-                "{first} and {} more the system makes in {shown}",
-                units::grouped(rest.len() as u64)
-            ),
+        (
+            &walked.dropped,
+            "a working file of an editor or a tool",
+            "more working files of editors and tools",
         ),
+    ];
+    for (paths, one, many) in kept_beside {
+        let said = match paths.as_slice() {
+            [] => continue,
+            [path] => format!("{path} in {shown}, {one}"),
+            [first, rest @ ..] => {
+                let more = units::grouped(rest.len() as u64);
+                format!("{first} and {more} {many} in {shown}")
+            }
+        };
+        output.step("Skipped", &said);
     }
 }
 
@@ -864,22 +886,26 @@ fn refuse_overlap(
     }
 }
 
-/// the refusal of `typed`, a word naming something in the folder `here`, when that is in the data
-/// folder of the project there, or of the one an add would start there.
+/// the refusal of `typed`, a word naming a file in the folder `here`, when that is in the data
+/// folder of the project there, or of the one an add would start there. a folder there is pinned
+/// where it is, as an output, so its word is refused as any folder's is.
 pub(super) fn word_in_data_folder(typed: &str, here: &Path) -> Option<Error> {
     let project = Project::find(here).unwrap_or_else(|| Project::at(here.to_path_buf()));
     let data_dir = project
         .manifest()
         .map_or_else(|_| manifest::DATA_DIR.to_owned(), |(_, read)| read.data_dir);
-    let start = std::fs::canonicalize(here.join(typed)).ok()?;
+    let start = std::fs::canonicalize(here.join(typed))
+        .ok()
+        .filter(|start| start.is_file())?;
     let data = std::fs::canonicalize(project.root.join(&data_dir)).ok()?;
     start
         .starts_with(data)
         .then(|| in_data_folder((&start, typed), &project.root, &data_dir, here))
 }
 
-/// the refusal of `shown`, `start` inside `data_dir` of the project at `root`, seen from `here`,
-/// whose help moves it out and adds it back, or sets the `data_dir` that keeps it as it is.
+/// the refusal of `shown`, `start`, a file inside `data_dir` of the project at `root`, seen from
+/// `here`, whose help moves it out and adds it back, or sets the `data_dir` that keeps it as it
+/// is. a folder there is pinned where it is, as an output, and never refused here.
 fn in_data_folder(
     (start, shown): (&Path, &str),
     root: &Path,
@@ -901,8 +927,7 @@ fn in_data_folder(
         .manifest()
         .ok()
         .map(|(_, manifest)| manifest);
-    if start != root.join(data_dir)
-        && let Some(manifest) = &manifest
+    if let Some(manifest) = &manifest
         && let Some(owner) = owner(start, &root, manifest)
     {
         return error.help(format!(
@@ -913,8 +938,8 @@ fn in_data_folder(
     let named = start
         .file_name()
         .and_then(|own| own.to_str())
-        .zip(dataset_name(start, start.is_file()));
-    let Some((own, name)) = named.filter(|_| start != root.join(data_dir)) else {
+        .zip(dataset_name(start, true));
+    let Some((own, name)) = named else {
         return error.help(format!("move what you keep there out of it, or {keep}"));
     };
     // the name data.toml has already would make the add take the next free one
@@ -943,16 +968,12 @@ fn in_data_folder(
     } else {
         format!("{up}{out}")
     };
-    let renamed = if dataset_name(&root.join(&out), start.is_file()).as_deref() == Some(&name) {
+    let renamed = if dataset_name(&root.join(&out), true).as_deref() == Some(&name) {
         String::new()
     } else {
         format!(" --as {name}")
     };
-    // `mv .` cannot move the folder it stands in, so that one is named from its parent
-    let from = match here.strip_prefix(start) {
-        Ok(inside) => format!("{}{own}", "../".repeat(inside.components().count() + 1)),
-        Err(_) => shown.trim().to_owned(),
-    };
+    let from = shown.trim().to_owned();
     let to = moved.strip_prefix("./").unwrap_or(&moved).to_owned();
     // after -C the folder the person ran in is another, so the paths go whole
     let whole =
@@ -970,8 +991,8 @@ fn in_data_folder(
     ))
 }
 
-/// the dataset of `manifest` whose folder `start` is, or whose file there data.lock pins: an
-/// add of `start` would bring in what that dataset holds already.
+/// the dataset of `manifest` whose file at `start` data.lock pins: an add of `start` would bring
+/// in what that dataset holds already.
 fn owner(start: &Path, root: &Path, manifest: &Manifest) -> Option<String> {
     let lock = Project::at(root.to_path_buf()).lock().ok().flatten();
     manifest
@@ -985,11 +1006,9 @@ fn owner(start: &Path, root: &Path, manifest: &Manifest) -> Option<String> {
                 return false;
             };
             let inside = inside.to_string_lossy().replace('\\', "/");
-            inside.is_empty()
-                || lock
-                    .as_ref()
-                    .and_then(|lock| lock.get(name))
-                    .is_some_and(|locked| locked.files.iter().any(|file| file.path == inside))
+            lock.as_ref()
+                .and_then(|lock| lock.get(name))
+                .is_some_and(|locked| locked.files.iter().any(|file| file.path == inside))
         })
         .cloned()
 }
@@ -1013,6 +1032,35 @@ pub(super) struct Found {
     /// the file on this machine.
     source: PathBuf,
     pub(super) size: u64,
+    /// how it looked when found.
+    seen: Seen,
+}
+
+/// how a file looked when a walk found it, which a later look must match for the file to be the
+/// one read: its size and time, and on unix its inode and the time its metadata last changed,
+/// which a rewrite keeping both still moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Seen {
+    look: crate::project::state::Look,
+    node: (u64, i64, i64),
+    writable: bool,
+}
+
+impl Seen {
+    fn of(metadata: &std::fs::Metadata) -> Seen {
+        #[cfg(unix)]
+        let node = {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.ino(), metadata.ctime(), metadata.ctime_nsec())
+        };
+        #[cfg(not(unix))]
+        let node = (0, 0, 0);
+        Seen {
+            look: crate::project::state::Look::of(metadata),
+            node,
+            writable: !metadata.permissions().readonly(),
+        }
+    }
 }
 
 /// the files a walk found to import, sorted by path, and the links and special files it left
@@ -1025,6 +1073,8 @@ pub(super) struct Walked {
     pub(super) skipped: Vec<String>,
     /// what the system writes into folders by itself, such as finder's `.DS_Store`, left out.
     pub(super) system: Vec<String>,
+    /// what tools keep beside the files they work on, such as vim's swap files, left out.
+    pub(super) dropped: Vec<String>,
 }
 
 impl Walked {
@@ -1074,10 +1124,9 @@ pub(super) fn walk(
                     continue;
                 }
                 let relative = name::joined(&folder, file_name);
-                if name::made_by_system(file_name) {
-                    walked.system.push(relative);
+                let Some(relative) = by_name(&mut walked, file_name, relative) else {
                     continue;
-                }
+                };
                 let kind = listed.file_type().map_err(|err| {
                     Error::io(
                         format_args!("could not read {}", listed.path().display()),
@@ -1100,6 +1149,7 @@ pub(super) fn walk(
                             path: crate::name::composed(&relative),
                             source: listed.path(),
                             size: metadata.len(),
+                            seen: Seen::of(&metadata),
                         });
                     } else {
                         walked.skipped.push(relative);
@@ -1124,6 +1174,7 @@ pub(super) fn walk(
             path: crate::name::composed(file_name),
             source: start.to_path_buf(),
             size: found.len(),
+            seen: Seen::of(&found),
         });
         walked.root = start.parent().unwrap_or(start).to_path_buf();
     } else {
@@ -1138,10 +1189,24 @@ pub(super) fn walk(
     }
     walked.skipped.sort_unstable();
     walked.system.sort_unstable();
+    walked.dropped.sort_unstable();
     kept(&mut walked, source, shown)?;
     walked.files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     checked_names(&walked.files, shown)?;
     Ok(walked)
+}
+
+/// `relative`, the path of `file_name`, unless its name leaves it out as the system's or a tool's
+/// own, which `walked` then notes as such.
+fn by_name(walked: &mut Walked, file_name: &str, relative: String) -> Option<String> {
+    if name::made_by_system(file_name) {
+        walked.system.push(relative);
+    } else if name::made_by_tool(file_name) {
+        walked.dropped.push(relative);
+    } else {
+        return Some(relative);
+    }
+    None
 }
 
 /// keeps the files `source`'s select and exclude patterns choose. a select pattern that keeps
@@ -1284,8 +1349,14 @@ pub(super) struct Copied {
 }
 
 /// copies every file `walked` found into the cache and pins each. none is in the cache under its
-/// hash until every one is on disk, so a failure or a stop leaves none of them there.
-fn into_cache(context: &Context, cache: &Cache, walked: &Walked) -> Result<Copied, Error> {
+/// hash until every one is on disk and `unchanged` passes, given the digests of the copies in the
+/// files' order, so a failure, a stop or a change seen meanwhile leaves none of them there.
+fn into_cache(
+    context: &Context,
+    cache: &Cache,
+    walked: &Walked,
+    unchanged: &dyn Fn(&[Sha256]) -> Result<(), Error>,
+) -> Result<Copied, Error> {
     let found = &walked.files;
     // many objects flush together, since one flush each costs far more than writing a small file
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1302,6 +1373,14 @@ fn into_cache(context: &Context, cache: &Cache, walked: &Walked) -> Result<Copie
     let flush_each = true;
     let Sealing { sealed, cloned } = sealed(context, cache, walked, flush_each)?;
     context.stop.check()?;
+    let copies: Vec<Sha256> = sealed
+        .iter()
+        .filter_map(|slot| {
+            let slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.as_ref().map(|sealed| sealed.digest)
+        })
+        .collect();
+    unchanged(&copies)?;
     // every file is copied, and the disk still has to keep them before they are in the cache
     let finishing = context.output.wait(
         "Finishing",
@@ -1583,6 +1662,7 @@ pub(super) fn pinned(name: &str, source: &Source, files: Vec<LockedFile>) -> Loc
         name: name.to_owned(),
         reference: local::IMPORTED.to_owned(),
         spec: lock::spec(source),
+        at: None,
         extract: source.extract,
         decompress: source.decompress,
         web_page: false,
@@ -1951,7 +2031,7 @@ mod tests {
             &context.stop,
         )
         .unwrap();
-        let copied = into_cache(&context, &cache, &walked).unwrap();
+        let copied = into_cache(&context, &cache, &walked, &|_| Ok(())).unwrap();
         let pins: Vec<(&str, u64, crate::digest::Sha256, &str)> = copied
             .files
             .iter()
@@ -2009,10 +2089,19 @@ mod tests {
         if crate::test_links::link_folder(&outside, &root.join("sub")).is_err() {
             return crate::test_skips::skip("junctions", "this disk makes no junctions");
         }
-        let copied = into_cache(&context, &cache, &walked);
+        let copied = into_cache(&context, &cache, &walked, &|_| Ok(()));
         assert!(copied.is_err(), "the junction was read through");
         let theirs = crate::digest::sha256(b"someone's own bytes");
         assert!(cache.find(&theirs, None).is_none());
+    }
+
+    /// how a file of `size` bytes no walk read looks.
+    fn unseen(size: u64) -> Seen {
+        Seen {
+            look: crate::project::state::Look { size, modified: 0 },
+            node: (0, 0, 0),
+            writable: true,
+        }
     }
 
     #[test]
@@ -2024,6 +2113,7 @@ mod tests {
                     path: (*path).to_owned(),
                     source: PathBuf::new(),
                     size: 0,
+                    seen: unseen(0),
                 })
                 .collect()
         };
@@ -2079,6 +2169,7 @@ mod tests {
             path: path.to_owned(),
             source: PathBuf::new(),
             size,
+            seen: unseen(size),
         };
         let pinned = [pin("a.csv", 1, 1), pin("b.csv", 2, 2)];
         assert_eq!(

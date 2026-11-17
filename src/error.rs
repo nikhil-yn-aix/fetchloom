@@ -91,6 +91,7 @@ impl Kind {
             Kind::IntegrityMismatch => 30,
             Kind::AuthRequired => 40,
             Kind::LocalIo | Kind::LocalNotEmpty | Kind::ProjectInvalid | Kind::ProjectChanged => 50,
+            // a pipeline's output is not what was pinned, which no disk or network fault causes
             Kind::Interrupted => 130,
         }
     }

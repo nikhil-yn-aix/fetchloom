@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use super::args::Exclude;
 use super::project::{committed, dry_run_done, find, hold};
-use super::sync::disk::Survey;
+use super::sync::disk::{Folders, Survey};
 use super::sync::place::{self, Changes, Placement};
 use super::sync::{Scope, without_files};
 use super::{Context, open_cache, peek_cache};
@@ -165,7 +165,7 @@ pub(super) async fn run(context: &Context, args: Exclude) -> Result<Report, Erro
     pace.look()?;
     let survey = Survey::read(
         &project,
-        &new_manifest.data_dir,
+        &Folders::of(&new_manifest),
         context.threads,
         &context.stop,
     )?;
@@ -295,8 +295,8 @@ fn planning(paths: &[String]) -> String {
     }
 }
 
-/// each of `paths`, typed in `here`, as a path in the data folder of the project at `root`; a
-/// dataset's name among them is answered with `remove`.
+/// each of `paths`, typed in `here`, as a path in the data folder of the project at `root`, or in
+/// an output's folder; a dataset's name among them is answered with `remove`.
 fn data_paths(
     manifest: &Manifest,
     (root, here): (&Path, &Path),
@@ -305,6 +305,15 @@ fn data_paths(
     paths
         .iter()
         .map(|path| {
+            // an output's files are its folder's, wherever it is in the project
+            let found = manifest
+                .datasets
+                .values()
+                .filter_map(|entry| entry.at.as_deref())
+                .find_map(|at| in_data_folder(root, here, at, path).ok());
+            if let Some(found) = found {
+                return Ok(found);
+            }
             in_data_folder(root, here, &manifest.data_dir, path).map_err(|error| {
                 match removal(manifest, path).or_else(|| meant(manifest, (root, here), path)) {
                     Some(help) => error.help(help),
@@ -1450,6 +1459,7 @@ mod tests {
             name: name.to_owned(),
             reference: source.reference.clone(),
             spec: lock::spec(source),
+            at: None,
             extract: source.extract,
             decompress: source.decompress,
             web_page: false,

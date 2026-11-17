@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use serde::Serialize;
 
 use super::Context;
-use super::sync::disk::{Blocker, Entry, Survey};
+use super::sync::disk::{self, Blocker, Entry, Folders, Survey};
 use super::sync::placed_archives::PlacedArchives;
 use super::sync::{Scope, place};
 use crate::cache::Cache;
@@ -204,7 +204,7 @@ pub(super) fn run(context: &Context, verify: bool, strict: bool) -> Result<Statu
                 super::project::command("sync")
             ));
         }
-        tell_imported_elsewhere(output, &status.imported_elsewhere);
+        tell_imported_elsewhere(output, (&project, &manifest), &status.imported_elsewhere);
         tell_repairs(output, &status);
     }
     if status.unfinished > 0 {
@@ -221,12 +221,54 @@ pub(super) fn run(context: &Context, verify: bool, strict: bool) -> Result<Statu
         ));
     }
     if strict {
-        ready::ready_by(&ready::of_status(&status), &|line| {
+        let outputs = changed_outputs(&status, &manifest, &project.root);
+        ready::ready_by(&ready::of_status(&status, &outputs), &|line| {
             status.only_sync_of(line)
         })
         .map_err(|error| error.with_report(&status))?;
     }
     Ok(status)
+}
+
+/// the outputs whose folders `status` found holding other files than their pins, counted from the
+/// lists a person reads: a file of other bytes or in a file's way, one no pin places, one gone.
+fn changed_outputs(
+    status: &Status,
+    manifest: &Manifest,
+    root: &std::path::Path,
+) -> Vec<place::ChangedOutput> {
+    let here = std::env::current_dir().unwrap_or_else(|_| root.to_path_buf());
+    let up = super::up_to(root, &here);
+    manifest
+        .datasets
+        .iter()
+        .filter(|(_, entry)| entry.place)
+        .filter_map(|(name, entry)| {
+            let at = entry.at.as_deref()?;
+            let count = |paths: &mut dyn Iterator<Item = &String>| {
+                paths.filter(|path| disk::is_inside(path, at)).count() as u64
+            };
+            let blocked = status.blocked.iter().map(|blocker| &blocker.path);
+            let output = place::ChangedOutput {
+                name: name.clone(),
+                at: at.to_owned(),
+                shown: format!("{up}{at}"),
+                changed: count(
+                    &mut status
+                        .edited
+                        .iter()
+                        .chain(&status.untracked)
+                        .chain(&status.damaged)
+                        .chain(blocked),
+                ),
+                added: count(&mut status.extra.iter()),
+                removed: count(&mut status.missing.iter()),
+                change: String::new(),
+                told: false,
+            };
+            (output.changed + output.added + output.removed > 0).then_some(output)
+        })
+        .collect()
 }
 
 /// what the hints that name a sync say first while one is refused, after the steps that pin an
@@ -282,9 +324,46 @@ fn tell_imports(output: &Output, imports: &BTreeMap<String, bool>) {
     }
 }
 
-/// how to bring the missing files of each import of `lacking`, which no sync fetches.
-fn tell_imported_elsewhere(output: &Output, lacking: &BTreeMap<String, Vec<String>>) {
-    let names: Vec<&str> = lacking.keys().map(String::as_str).collect();
+/// how to bring the missing files of each import of `lacking`, which no sync fetches. an output,
+/// made on another machine, comes from a mirror, or from running its pipeline here.
+fn tell_imported_elsewhere(
+    output: &Output,
+    (project, manifest): (&Project, &Manifest),
+    lacking: &BTreeMap<String, Vec<String>>,
+) {
+    let (outputs, names): (Vec<&str>, Vec<&str>) =
+        lacking.keys().map(String::as_str).partition(|name| {
+            manifest
+                .datasets
+                .get(*name)
+                .is_some_and(manifest::Entry::is_output)
+        });
+    let made = match outputs.as_slice() {
+        [] => None,
+        [one] => {
+            let here = std::env::current_dir().unwrap_or_else(|_| project.root.clone());
+            let at = format!(
+                "{}{}",
+                super::up_to(&project.root, &here),
+                plan::folder(manifest, one)
+            );
+            Some(format!(
+                "{one} was made on another machine, so only a mirror that holds its files brings them here, or your pipeline run here, then `{}`",
+                super::project::command(&format!(
+                    "add {} --as {one}",
+                    crate::suggested::shell_word(&at)
+                ))
+            ))
+        }
+        many => Some(format!(
+            "{} were made on another machine, so only a mirror that holds their files brings them here, or your pipeline run here, then `{}` for each",
+            units::listed(many, "and"),
+            super::project::command("add <folder> --as <name>")
+        )),
+    };
+    if let Some(made) = made {
+        output.hint(&made);
+    }
     let text = match names.as_slice() {
         [] => return,
         [one] => format!(
@@ -638,7 +717,7 @@ fn check(
         ..Status::default()
     };
     let cache = super::peek_cache()?;
-    let mut survey = Survey::read(project, &manifest.data_dir, threads, stop)?;
+    let mut survey = Survey::read(project, &Folders::of(&manifest), threads, stop)?;
     let manifest = dropped_here(&mut status, &manifest, &survey);
     status.unfinished = survey.leftovers().count();
     // status writes no state, so files hashing found unchanged ask for nothing
@@ -649,7 +728,7 @@ fn check(
     }
     if place::untouched(project, &manifest, &survey, &seen, false, &Scope::All)?.is_some() {
         let recorded: HashSet<&str> = survey.state.files.keys().map(String::as_str).collect();
-        status.extra = extra(&survey, &recorded);
+        status.extra = extra(&survey, &recorded, &manifest);
         status.kept_copies = kept_copies(&status.extra, &recorded);
         status.set_aside = set_aside(&status.extra, &survey);
         sort_extra(&mut status, &plan::Owned::of(&manifest));
@@ -817,7 +896,7 @@ fn compare(
                 survey,
                 targets,
                 (&planned.unknown, &planned.waiting),
-                &project.root,
+                (&place::Outputs::of(manifest), &project.root),
             )
         })
     };
@@ -901,7 +980,7 @@ fn compare(
     let mut unsure = place::unsure((&planned.unknown, &planned.waiting));
     unsure.extend(status.unlocked.iter().map(String::as_str));
     let unrecorded = unrecorded_folders(manifest, survey, &planned.unknown);
-    (status.unneeded, status.extra) = extra(survey, &wanted)
+    (status.unneeded, status.extra) = extra(survey, &wanted, manifest)
         .into_iter()
         .filter(|path| match survey.state.files.get(path) {
             Some(placed) => !unsure.contains(placed.dataset.as_str()),
@@ -1030,14 +1109,16 @@ fn kept_copies(extra: &[String], wanted: &HashSet<&str>) -> HashMap<String, Stri
 }
 
 /// the files in the data folder that no dataset places, sorted, but for the staging leftovers of an
-/// interrupted placement, which the next sync deletes, and the files an operating system made.
-fn extra(survey: &Survey, wanted: &HashSet<&str>) -> Vec<String> {
+/// interrupted placement, which the next sync deletes, the files an operating system made, and the
+/// files an output's patterns leave out of its folder.
+fn extra(survey: &Survey, wanted: &HashSet<&str>, manifest: &Manifest) -> Vec<String> {
     let leftovers: HashSet<&String> = survey.leftovers().collect();
     let mut extra: Vec<String> = survey
         .disk
         .keys()
         .filter(|path| !wanted.contains(path.as_str()) && !leftovers.contains(path))
         .filter(|path| !survey.made_by_system(path))
+        .filter(|path| !place::passed_over(manifest, path))
         .cloned()
         .collect();
     extra.sort();
@@ -1651,10 +1732,16 @@ mod tests {
         ] {
             std::fs::write(folder.join(name), name).unwrap();
         }
-        let survey = Survey::read(&project, "data", Threads::default(), &Stop::default()).unwrap();
+        let survey = Survey::read(
+            &project,
+            &Folders::data("data"),
+            Threads::default(),
+            &Stop::default(),
+        )
+        .unwrap();
 
         assert_eq!(
-            extra(&survey, &HashSet::new()),
+            extra(&survey, &HashSet::new(), &Manifest::parse("").unwrap()),
             [
                 "data/weather/.fetchloom-notes.copy",
                 "data/weather/table.csv"

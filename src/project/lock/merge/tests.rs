@@ -24,6 +24,7 @@ fn pin(name: &str, reference: &str, bytes: &[u8]) -> Locked {
         name: name.to_owned(),
         reference: reference.to_owned(),
         spec: spec(&entry.source),
+        at: None,
         extract: true,
         decompress: false,
         web_page: false,
@@ -624,6 +625,35 @@ fn a_dataset_alike_but_written_apart_keeps_our_text_and_says_so() {
             "kept datasets.a as our side writes it in data.toml; their side differs only in comments or spacing"
         ]
     );
+}
+
+/// sides that differ in what decides a dataset's files, or where they go, differ in more than
+/// comments or spacing, so the dataset waits for a choice.
+#[test]
+fn a_dataset_whose_sides_differ_in_a_value_waits_for_a_choice() {
+    let locks = sides(lock(Vec::new()), lock(Vec::new()), None);
+    for (ours, theirs) in [
+        (
+            "ref = \"zenodo:1\"\nselect = \"*.csv\"",
+            "ref = \"zenodo:1\"\nselect = \"*.tsv\"",
+        ),
+        (
+            "ref = \"zenodo:1\"\nexclude = \"*.csv\"",
+            "ref = \"zenodo:1\"\nexclude = \"*.tsv\"",
+        ),
+        (
+            "ref = \"local\"\nat = \"results\"",
+            "ref = \"local\"\nat = \"outputs\"",
+        ),
+    ] {
+        let side = |table: &str| format!("[datasets.a]\n{table}\n");
+        let error = merged(&sides(side(ours), side(theirs), None), &locks, &[]);
+        assert_eq!(
+            error.err().map(|error| error.kind),
+            Some(Kind::Unconfirmed),
+            "{ours}"
+        );
+    }
 }
 
 /// git merged data.toml without beta, which one side removed while the other pinned other files

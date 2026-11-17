@@ -14,7 +14,7 @@ use super::args;
 use super::probe::{self, Ask, Found, Lack, Pinned};
 use super::project::{dry_run_done, find, hold, known};
 use super::sync::Scope;
-use super::sync::disk::Survey;
+use super::sync::disk::{Folders, Survey};
 use super::sync::place::{self, Placement};
 use super::{Context, peek_cache};
 use crate::cache::{Cache, Failure};
@@ -874,7 +874,12 @@ fn preview(
     report: &mut Report,
 ) -> Result<(), Error> {
     let cache = peek_cache()?;
-    let mut survey = Survey::read(project, &manifest.data_dir, context.threads, &context.stop)?;
+    let mut survey = Survey::read(
+        project,
+        &Folders::of(manifest),
+        context.threads,
+        &context.stop,
+    )?;
     in_place(
         context,
         project,
@@ -1018,7 +1023,12 @@ fn free(
     report: &mut Report,
 ) -> Result<(), Error> {
     let cache = super::cache::hold(context)?;
-    let mut survey = Survey::read(project, &manifest.data_dir, context.threads, &context.stop)?;
+    let mut survey = Survey::read(
+        project,
+        &Folders::of(manifest),
+        context.threads,
+        &context.stop,
+    )?;
     in_place(
         context,
         project,
@@ -1031,7 +1041,9 @@ fn free(
     let copies = copies(&survey, freeing);
     let (without, unpinned) = without(manifest, lock, freeing);
     let scope = Scope::Only(freeing.clone());
-    let placing = place::Placing::new(project, &without, &unpinned, &cache, false, &scope, survey)?;
+    let mut placing =
+        place::Placing::new(project, &without, &unpinned, &cache, false, &scope, survey)?;
+    placing.keep_marked(outputs_at(manifest, freeing));
     // what the cache keeps for every other dataset and project is read before anything changes,
     // so a record that cannot be read refuses the drop with nothing dropped
     let objects = held(&cache, lock, freeing);
@@ -1098,6 +1110,14 @@ fn free(
         .output
         .done("Dropped", &freed_line(report, "freed", &manifest.data_dir));
     Ok(())
+}
+
+/// the folders of the outputs among `freeing`, which keep the files data.lock pins.
+fn outputs_at(manifest: &Manifest, freeing: &BTreeSet<String>) -> Vec<String> {
+    freeing
+        .iter()
+        .filter_map(|name| manifest.datasets.get(name)?.at.clone())
+        .collect()
 }
 
 /// `manifest` and `lock` without the datasets `freeing`, so their placed files are ones no

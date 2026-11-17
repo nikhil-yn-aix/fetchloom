@@ -1018,25 +1018,44 @@ impl Project {
         Ok(())
     }
 
-    /// refuses a data folder `data_dir` that is the cache folder at `cache`, lies in it or holds
-    /// it, before anything is read or written there: a dataset's files would pass for the cache's
-    /// own records, as an unpacked archive's, or land among them.
-    pub(crate) fn refuse_cache_overlap(&self, data_dir: &str, cache: &Path) -> Result<(), Error> {
+    /// refuses a data folder `data_dir`, or an output's folder when `output` says it is one, that
+    /// is the cache folder at `cache`, lies in it or holds it, before anything is read or written
+    /// there: a dataset's files would pass for the cache's own records, as an unpacked archive's,
+    /// or land among them.
+    pub(crate) fn refuse_cache_overlap(
+        &self,
+        data_dir: &str,
+        cache: &Path,
+        output: bool,
+    ) -> Result<(), Error> {
         let folder = native(&self.root, data_dir);
         let shown = cache.display();
+        let what = if output {
+            "the output folder"
+        } else {
+            "the data folder"
+        };
         let (said, help) = match overlap::overlap(&folder, cache) {
             None => return Ok(()),
             Some(overlap::Overlap::Inside) => (
                 format!(
-                    "the data folder {data_dir} is inside the cache folder {shown}, where a dataset's files would pass for the cache's own"
+                    "{what} {data_dir} is inside the cache folder {shown}, where a dataset's files would pass for the cache's own"
                 ),
-                "set data_dir in [project] in data.toml to a folder outside the cache, such as data, or keep the cache elsewhere with FETCHLOOM_CACHE",
+                if output {
+                    "set the output's at in data.toml to a folder outside the cache, or keep the cache elsewhere with FETCHLOOM_CACHE"
+                } else {
+                    "set data_dir in [project] in data.toml to a folder outside the cache, such as data, or keep the cache elsewhere with FETCHLOOM_CACHE"
+                },
             ),
             Some(overlap::Overlap::Holds) => (
                 format!(
-                    "the cache folder {shown} is inside the data folder {data_dir}, where datasets' files are placed"
+                    "the cache folder {shown} is inside {what} {data_dir}, where datasets' files are placed"
                 ),
-                "keep the cache outside the data folder: set FETCHLOOM_CACHE, or the cache setting with `fetchloom settings set cache <folder>`, to a folder elsewhere",
+                if output {
+                    "keep the cache outside the output's folder: set FETCHLOOM_CACHE, or the cache setting with `fetchloom settings set cache <folder>`, to a folder elsewhere"
+                } else {
+                    "keep the cache outside the data folder: set FETCHLOOM_CACHE, or the cache setting with `fetchloom settings set cache <folder>`, to a folder elsewhere"
+                },
             ),
         };
         Err(Error::new(Kind::ProjectInvalid, said).help(help))
@@ -1084,8 +1103,9 @@ impl Project {
         Ok(folder)
     }
 
-    /// the .fetchloom folder, which tells git to ignore it the first time it is made. one this call
-    /// made and could not finish goes again.
+    /// the .fetchloom folder, which tells git to ignore it with a .gitignore made where none
+    /// stands: when the folder is made, and again after a cleanup took the file but left the
+    /// folder. a folder this call made and could not finish goes again.
     fn inner(&self) -> Result<PathBuf, Error> {
         let folder = self.root.join(FOLDER);
         let created = match fs::create_dir(&folder) {
@@ -1115,8 +1135,9 @@ impl Project {
             )
             .help("replace .fetchloom with a real folder before running this command"));
         }
+        let ignore = folder.join(".gitignore");
         if created {
-            let finished = write_atomically(&folder.join(".gitignore"), b"*\n")
+            let finished = write_atomically(&ignore, b"*\n")
                 .map_err(|err| {
                     Error::io(format_args!("could not write {}", folder.display()), &err)
                 })
@@ -1126,9 +1147,21 @@ impl Project {
                     })
                 });
             if let Err(error) = finished {
-                let _ = fs::remove_file(folder.join(".gitignore"));
+                let _ = fs::remove_file(&ignore);
                 let _ = fs::remove_dir(&folder);
                 return Err(error);
+            }
+        } else if fs::symlink_metadata(&ignore)
+            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+        {
+            // over nothing: a file someone put there meanwhile stays
+            let made = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&ignore)
+                .and_then(|file| fill(file, b"*\n"));
+            if let Err(err) = made {
+                tracing::debug!(%err, "could not make .fetchloom/.gitignore again");
             }
         }
         Ok(folder)
@@ -1156,6 +1189,29 @@ pub(crate) fn native(root: &Path, path: &str) -> PathBuf {
 /// a submodule or worktree has.
 fn is_repository(folder: &Path) -> bool {
     folder.join(".git").exists()
+}
+
+/// `path`, a name or a path in a project, as a .gitignore pattern that names it and nothing else:
+/// git reads `[`, `]`, `*`, `?` and `\` as a pattern, and drops the spaces that end a line unless
+/// each is escaped. no line can hold a line break, so each control character becomes `?`, which
+/// matches it, and a few names beside it.
+pub(crate) fn gitignore_escaped(path: &str) -> String {
+    let kept = path.trim_end_matches(' ');
+    let mut pattern = String::with_capacity(path.len());
+    for c in kept.chars() {
+        match c {
+            '[' | ']' | '*' | '?' | '\\' => {
+                pattern.push('\\');
+                pattern.push(c);
+            }
+            c if c.is_control() => pattern.push('?'),
+            c => pattern.push(c),
+        }
+    }
+    for _ in kept.len()..path.len() {
+        pattern.push_str("\\ ");
+    }
+    pattern
 }
 
 /// .gitignore's text, read without following a link and only up to [`GITIGNORE_CAP`]: a link a
@@ -2599,6 +2655,7 @@ mod tests {
                 writable: true,
                 checked: 43,
                 adopted: false,
+                output: false,
                 unlinkable: false,
                 racy_intact: std::sync::OnceLock::new(),
             },
@@ -2640,6 +2697,7 @@ mod tests {
                 writable: false,
                 checked: 43,
                 adopted: false,
+                output: false,
                 unlinkable: false,
                 racy_intact: std::sync::OnceLock::new(),
             };
