@@ -14,6 +14,7 @@ use url::Url;
 
 use super::failure::{self, Failure, Retry};
 use super::headers::{self, NoVersion, if_range};
+use super::unkeyed::{First, Turn};
 use super::{Net, Splitting, host};
 use crate::cache::{
     Cache, Claim, Partial, PartialWriter, SAVE_EVERY, Stored, UrlRecord, Validators,
@@ -70,6 +71,21 @@ impl Expect {
     }
 }
 
+/// what a web server's folder listing says of a file's size: a hint that plans the download and
+/// binds none of its bytes, since a live folder's file may change between its listing and its
+/// download.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Listed {
+    /// nothing: an expected size is one the bytes must have.
+    #[default]
+    No,
+    /// the expected size is the one the listing states in bytes, as nginx's `621`.
+    Bytes,
+    /// the listing rounds the size to a unit, as apache's `1.3M`: about this many bytes, and no
+    /// expected size.
+    About(u64),
+}
+
 #[derive(Clone)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -83,6 +99,8 @@ pub(crate) struct Fetch {
     pub(crate) divert: Option<Divert>,
     pub(crate) expired: Option<Expired>,
     pub(crate) expect: Expect,
+    /// what a folder listing says of the file's size, which binds nothing.
+    pub(crate) listed: Listed,
     /// ask the server whether the file changed since the last download, instead of trusting the
     /// cache. for links fetched outside a project, where nothing pins the bytes.
     pub(crate) revalidate: bool,
@@ -94,6 +112,12 @@ pub(crate) struct Fetch {
     /// as `get -o` wrote. when the url's record names them, the server is asked whether they
     /// changed, and a large file asks about its size only once the server sends it.
     pub(crate) held: Option<Sha256>,
+    /// the bytes data.lock pinned for the link before an upgrade asks about it again: in a cache
+    /// others may write, only a record naming these stands for what the link serves.
+    pub(crate) was: Option<Sha256>,
+    /// the tree data.lock pins those bytes unpacking to, which alone a record of what an archive
+    /// unpacked to must name in a cache others may write.
+    pub(crate) unpacked_was: Option<Sha256>,
     /// the bytes are an archive the caller unpacks, so the files it unpacked to stand for it in
     /// the cache once its own object is gone.
     pub(crate) unpack: bool,
@@ -151,9 +175,12 @@ impl Fetch {
             divert: None,
             expired: None,
             expect: Expect::default(),
+            listed: Listed::No,
             revalidate: false,
             record: false,
             held: None,
+            was: None,
+            unpacked_was: None,
             unpack: false,
             mirror: false,
             page: false,
@@ -162,12 +189,21 @@ impl Fetch {
         }
     }
 
-    /// what the url served the last time it was downloaded, when those bytes are at hand: in the
-    /// cache, or as the ones `held` names.
+    /// what the url served the last time it was downloaded, when the record may stand for those
+    /// bytes, as [`Cache::vouched_url_record`] decides, and they are at hand: in the cache, or as
+    /// the ones `held` names.
     pub(crate) fn remembered(&self, cache: &Cache) -> Option<UrlRecord> {
-        let record = cache.url_record(self.url.as_str())?;
+        let record = cache.vouched_url_record(self.url.as_str(), self.was.as_ref())?;
         (self.held == Some(record.sha256) || holds(cache, self, &record.sha256, Some(record.size)))
             .then_some(record)
+    }
+
+    /// what the bytes must match: the expectations, less a size a folder listing states.
+    fn binding(&self) -> Expect {
+        Expect {
+            size: self.expect.size.filter(|_| self.listed == Listed::No),
+            ..self.expect
+        }
     }
 }
 
@@ -677,6 +713,19 @@ impl Net {
             };
             return recalled(record, Origin::Cache, on);
         }
+        // a repository answers alike for all its files: one asked without the key its source
+        // wants goes first, and its refusal holds for the rest, so they spend none of the
+        // requests the host allows an address
+        let first = self.keyless_turn(&fetch.from).await?;
+        let told = |event: Event| {
+            if let Some(first) = &first
+                && matches!(event, Event::Started { .. })
+            {
+                first.served();
+            }
+            on(event)
+        };
+        let on: Listener<'_> = &told;
         // a link the source gives only for a while is asked for afresh by the stable one
         let relinked;
         let fetch = match (self.rules.relink)(&fetch.from) {
@@ -701,21 +750,7 @@ impl Net {
         let Some((current, version)) = versioned else {
             return self.drive_download(fetch, cache, known, on).await;
         };
-        let now = Fetch {
-            url: fetch.url.clone(),
-            from: current,
-            divert: fetch.divert,
-            expired: fetch.expired,
-            expect: fetch.expect,
-            revalidate: false,
-            record: fetch.record,
-            held: None,
-            unpack: fetch.unpack,
-            mirror: fetch.mirror,
-            page: fetch.page,
-            named: fetch.named,
-            label: fetch.label.clone(),
-        };
+        let now = as_it_is_now(fetch, current);
         let bucket = super::s3::Bucket::holding(&fetch.from);
         if bucket
             .as_ref()
@@ -751,6 +786,21 @@ impl Net {
                 Ok(fetched)
             }
             Err(error) => Err(unread(error, refused, &version)),
+        }
+    }
+
+    /// the turn of a download of `url` asked without the key its source wants: the first of its
+    /// repository's, which goes alone, or none, which goes as any other, or the refusal of one
+    /// its repository refused already.
+    async fn keyless_turn(&self, url: &Url) -> Result<Option<First<'_>>, Error> {
+        let keyless = (self.rules.keyless)(url).filter(|_| !self.sends_key(url));
+        let Some((repository, refusal)) = keyless else {
+            return Ok(None);
+        };
+        match self.unkeyed.turn(&repository).await {
+            Turn::Refused => Err(refusal),
+            Turn::Ask => Ok(None),
+            Turn::First(first) => Ok(Some(first)),
         }
     }
 
@@ -885,7 +935,7 @@ impl Net {
                     validators,
                     told,
                     resumed,
-                }) => match verify(&fetch.url, &fetch.expect, &stored) {
+                }) => match verify(&fetch.url, &fetch.binding(), &stored) {
                     Ok(()) => {
                         let moved = reach.moved.load(Ordering::Relaxed);
                         let mut fetched =
@@ -1982,7 +2032,7 @@ fn lfs_pointer(url: &Url, help: Option<String>) -> Error {
 
 /// a pinned size bounds the download, so an answer stating another length is refused unread.
 fn refuse_other_length(fetch: &Fetch, total: Option<u64>) -> Result<(), Failure> {
-    match (fetch.expect.size, total) {
+    match (fetch.binding().size, total) {
         (Some(size), Some(total)) if size != total => {
             Err(Failure::Final(wrong_size(&fetch.url, size, Some(total))))
         }
@@ -1998,8 +2048,9 @@ fn bounded<'a>(
     on: Listener<'a>,
 ) -> impl Fn(Event) -> Result<(), Error> + Sync + 'a {
     let taken = AtomicU64::new(offset);
+    let pinned = fetch.binding().size;
     move |event| {
-        if let (Event::Bytes(bytes), Some(size)) = (&event, fetch.expect.size)
+        if let (Event::Bytes(bytes), Some(size)) = (&event, pinned)
             && taken.fetch_add(*bytes, Ordering::Relaxed) + bytes > size
         {
             return Err(wrong_size(&fetch.url, size, None));
@@ -2053,6 +2104,29 @@ fn two_lengths(url: &Url, stated: u64, received: u64) -> Error {
 }
 
 /// whether a pinned version could not be read: refused, 401 or 403, or gone, 404 or 410.
+/// `fetch` for the object at `current` as it is now, not its pinned version: what it held or was
+/// pinned at stays behind. every field is named, so a new one gets decided here.
+fn as_it_is_now(fetch: &Fetch, current: Url) -> Fetch {
+    Fetch {
+        url: fetch.url.clone(),
+        from: current,
+        divert: fetch.divert,
+        expired: fetch.expired,
+        expect: fetch.expect,
+        listed: fetch.listed,
+        revalidate: false,
+        record: fetch.record,
+        held: None,
+        was: None,
+        unpacked_was: None,
+        unpack: fetch.unpack,
+        mirror: fetch.mirror,
+        page: fetch.page,
+        named: fetch.named,
+        label: fetch.label.clone(),
+    }
+}
+
 fn unreadable(error: &Error) -> bool {
     matches!(error.kind, Kind::AuthRequired | Kind::ReferenceUnresolved)
 }
@@ -2073,7 +2147,8 @@ fn unread(error: Error, refused: Error, version: &str) -> Error {
 /// whether the cache holds these bytes: as an object, or, for an archive the caller unpacks, as
 /// every file it unpacked to.
 fn holds(cache: &Cache, fetch: &Fetch, digest: &Sha256, size: Option<u64>) -> bool {
-    cache.find(digest, size).is_some() || fetch.unpack && cache.holds_unpacked(digest, None)
+    cache.find(digest, size).is_some()
+        || fetch.unpack && cache.holds_unpacked_as(digest, fetch.unpacked_was.as_ref())
 }
 
 /// whether a credential of this machine went with `response`'s request or a hop before it, as

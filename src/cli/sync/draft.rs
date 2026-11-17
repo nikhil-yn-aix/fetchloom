@@ -14,7 +14,7 @@ use crate::digest::Sha256;
 use crate::error::{Error, Kind};
 use crate::glob::{self, Glob};
 use crate::name;
-use crate::net::{Expect, Fetch, Fetched};
+use crate::net::{Expect, Fetch, Fetched, Listed};
 use crate::plan::Patterns;
 use crate::project::lock::{self, Locked, LockedFile};
 use crate::project::manifest::{Entry, Source};
@@ -57,6 +57,8 @@ struct DraftFile {
     was: Option<LockedFile>,
     /// whether a members table of the dataset chooses files inside it.
     tabled: bool,
+    /// what a folder listing says of the file's size, which plans its download alone.
+    listed: Listed,
 }
 
 impl Draft {
@@ -103,7 +105,10 @@ impl Draft {
                     _ => stated(cache, &remote),
                 };
                 let listed = match (remote.sha256, earlier, &stated) {
-                    (None, None, None) => unchanged(cache, &remote, source.extract),
+                    (None, None, None) => {
+                        let was = was.as_ref().map(|was| &was.sha256);
+                        unchanged(cache, &remote, was, source.extract)
+                    }
                     _ => None,
                 };
                 let known = match (remote.sha256, remote.size) {
@@ -143,6 +148,7 @@ impl Draft {
                 };
                 let tabled = source.members.get(&path).is_some();
                 DraftFile {
+                    listed: listing.listed(&remote),
                     remote,
                     path,
                     version,
@@ -267,8 +273,13 @@ impl Draft {
             let Unit::Split(set) = unit else {
                 continue;
             };
-            let Some(records) = self.recalled(&set, cache, |remote| listed_record(cache, remote))
-            else {
+            let Some(records) = self.recalled(&set, cache, |file| {
+                listed_record(
+                    cache,
+                    &file.remote,
+                    file.was.as_ref().map(|was| &was.sha256),
+                )
+            }) else {
                 continue;
             };
             for (index, record) in set.into_iter().zip(records) {
@@ -285,7 +296,7 @@ impl Draft {
         &self,
         set: &[usize],
         cache: &Cache,
-        record: impl Fn(&Remote) -> Option<UrlRecord>,
+        record: impl Fn(&DraftFile) -> Option<UrlRecord>,
     ) -> Option<Vec<UrlRecord>> {
         let records = set
             .iter()
@@ -294,11 +305,17 @@ impl Draft {
                 let remote = &file.remote;
                 let unknown =
                     file.known.is_none() && remote.sha256.is_none() && remote.md5.is_none();
-                unknown.then(|| record(remote)).flatten()
+                unknown.then(|| record(file)).flatten()
             })
             .collect::<Option<Vec<UrlRecord>>>()?;
         let key = parts_key(records.iter().map(|record| (record.sha256, record.size)));
-        cache.holds_unpacked(&key, None).then_some(records)
+        let was = set
+            .first()
+            .and_then(|first| self.files[*first].was.as_ref())
+            .and_then(|was| was.unpacks_to);
+        cache
+            .holds_unpacked_as(&key, was.as_ref())
+            .then_some(records)
     }
 
     /// gives each split archive's first part its pinned tree while every part is the one pinned, or
@@ -344,15 +361,18 @@ impl Draft {
         set.iter().map(|index| self.files[*index].known).collect()
     }
 
-    /// what this machine recorded the archive `unit` unpacks to, once its bytes are known.
+    /// what this machine recorded the archive `unit` unpacks to, once its bytes are known; in a
+    /// cache others may write, only the tree data.lock pinned it unpacking to.
     fn recorded(&self, unit: &Unit, cache: &Cache) -> Option<Sha256> {
+        let first = &self.files[unit.first()];
+        let was = first.was.as_ref().and_then(|was| was.unpacks_to);
         match unit {
-            Unit::Whole(index) => self.files[*index]
+            Unit::Whole(_) => first
                 .known
-                .and_then(|(sha256, _)| cache.unpacked_tree(&sha256)),
+                .and_then(|(sha256, _)| cache.unpacked_tree_as(&sha256, was.as_ref())),
             Unit::Split(set) => self
                 .parts(set)
-                .and_then(|parts| cache.unpacked_tree(&parts_key(parts))),
+                .and_then(|parts| cache.unpacked_tree_as(&parts_key(parts), was.as_ref())),
         }
     }
 
@@ -385,6 +405,7 @@ impl Draft {
                     unpacks_to: None,
                     was: None,
                     tabled: source.members.get(&file.path).is_some(),
+                    listed: Listed::No,
                 })
             })
             .collect::<Result<_, Error>>()?;
@@ -419,9 +440,10 @@ impl Draft {
             // a part of an archive this cache unpacked is asked whether it changed, as a lone
             // archive is, rather than downloaded again
             if let Unit::Split(set) = &unit
-                && let Some(records) = self.recalled(set, cache, |remote| {
+                && let Some(records) = self.recalled(set, cache, |file| {
+                    let was = file.was.as_ref().map(|was| &was.sha256);
                     cache
-                        .url_record(remote.url.as_str())
+                        .vouched_url_record(file.remote.url.as_str(), was)
                         .filter(|record| !record.page)
                 })
             {
@@ -464,9 +486,12 @@ impl Draft {
 
             let fetch = Fetch {
                 expect,
+                listed: if learn { file.listed } else { Listed::No },
                 revalidate: learn && remote.sha256.is_none() && remote.md5.is_none(),
                 record: vouched_by_server(&self.resolved, remote.url.as_str()),
                 held: held[index],
+                was: file.was.as_ref().map(|was| was.sha256),
+                unpacked_was: file.was.as_ref().and_then(|was| was.unpacks_to),
                 unpack: whole[index],
                 page: self.web_page,
                 named: learn && remote.named_by_server,
@@ -984,8 +1009,14 @@ fn stated(cache: &Cache, remote: &Remote) -> Option<crate::cache::Stated> {
 
 /// what the cache recorded the link served, while the listing's strong `ETag` and size match it and
 /// the cache holds its bytes or files, trusting `ETag`s to change; a web page is asked for again.
-fn unchanged(cache: &Cache, remote: &Remote, extract: bool) -> Option<UrlRecord> {
-    let record = listed_record(cache, remote)?;
+/// `was` is data.lock's pin of the file, which alone a record in a cache others write may name.
+fn unchanged(
+    cache: &Cache,
+    remote: &Remote,
+    was: Option<&Sha256>,
+    extract: bool,
+) -> Option<UrlRecord> {
+    let record = listed_record(cache, remote, was)?;
     let unpacks = extract && archive::by_name(&remote.path) == Some(Packed::Archive);
     (cache.find(&record.sha256, Some(record.size)).is_some()
         || unpacks && cache.holds_unpacked(&record.sha256, None))
@@ -993,14 +1024,15 @@ fn unchanged(cache: &Cache, remote: &Remote, extract: bool) -> Option<UrlRecord>
 }
 
 /// what the cache recorded the link served, while the listing's strong `ETag` and size match it,
-/// whether or not the cache still holds those bytes; never a web page.
-fn listed_record(cache: &Cache, remote: &Remote) -> Option<UrlRecord> {
+/// whether or not the cache still holds those bytes; never a web page. in a cache others may
+/// write, only a record naming `was`, data.lock's pin of the file, counts.
+fn listed_record(cache: &Cache, remote: &Remote, was: Option<&Sha256>) -> Option<UrlRecord> {
     let etag = remote
         .etag
         .as_deref()
         .filter(|etag| etag.starts_with('"'))?;
     let size = remote.size?;
-    let record = cache.url_record(remote.url.as_str())?;
+    let record = cache.vouched_url_record(remote.url.as_str(), was)?;
     (!record.page && record.size == size && record.validators.etag.as_deref() == Some(etag))
         .then_some(record)
 }
@@ -1395,6 +1427,7 @@ mod tests {
                 etag: None,
                 blob: None,
             }],
+            rounded: None,
         };
         let locked = Locked {
             name: "set".to_owned(),
@@ -1522,6 +1555,7 @@ mod tests {
                     etag: None,
                     blob: None,
                 }],
+                rounded: None,
             };
             let draft =
                 Draft::new("notes", entry, &entry.source, listing, None, false, &cache).unwrap();
@@ -1560,6 +1594,7 @@ mod tests {
                 license: None,
                 doi: None,
                 files,
+                rounded: None,
             };
             Draft::new(
                 "scans",
@@ -1671,6 +1706,7 @@ mod tests {
                 license: None,
                 doi: None,
                 files,
+                rounded: None,
             };
             Draft::new("scans", entry, &entry.source, listing, None, false, &cache).unwrap()
         };
@@ -1710,6 +1746,7 @@ mod tests {
             license: None,
             doi: None,
             files: ["a.csv", "sub/b[1].csv", "c.csv"].map(remote).to_vec(),
+            rounded: None,
         };
         let pinned = |text: &str, previous: Option<&Locked>| {
             let manifest = Manifest::parse(text).unwrap();
@@ -1866,6 +1903,7 @@ mod tests {
                 etag: None,
                 blob: None,
             }],
+            rounded: None,
         };
         let locked = |unpacks_to| Locked {
             name: "w".to_owned(),
@@ -1996,6 +2034,7 @@ mod tests {
                 etag: None,
                 blob: None,
             }],
+            rounded: None,
         };
         let entry = &manifest.datasets["d"];
         for upgrading in [true, false] {
@@ -2192,6 +2231,7 @@ mod tests {
                 etag: None,
                 blob: None,
             }],
+            rounded: None,
         };
         let manifest = Manifest::parse("[datasets.raw]\nref = \"s3://lab-raw/raw/\"\n").unwrap();
         let entry = &manifest.datasets["raw"];
@@ -2464,6 +2504,7 @@ mod tests {
                     etag: Some(etag.to_owned()),
                     blob: None,
                 }],
+                rounded: None,
             };
             let draft =
                 Draft::new("report", entry, &entry.source, listing, None, false, &cache).unwrap();
@@ -2509,6 +2550,7 @@ mod tests {
                     blob: None,
                 })
                 .collect(),
+            rounded: None,
         };
         let kept = filter("rows", &entry, &listing)?;
         Ok(kept.into_iter().map(|file| file.path).collect())

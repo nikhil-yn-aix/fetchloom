@@ -46,13 +46,24 @@ fn nginx(folder: &str, entries: &[&str]) -> Vec<Part> {
 
 /// a listing as nginx's autoindex writes it, as dwd's states each file's size in bytes.
 fn nginx_sized(folder: &str, entries: &[&str]) -> Vec<Part> {
-    let rows = entries
+    let rows: Vec<(&str, String)> = entries
         .iter()
         .map(|entry| {
             let size = [("iris.csv", IRIS), ("tips.csv", TIPS), ("new.csv", NEW)]
                 .iter()
                 .find(|(name, _)| name == entry)
                 .map_or_else(|| "-".to_owned(), |(_, bytes)| bytes.len().to_string());
+            (*entry, size)
+        })
+        .collect();
+    nginx_stating(folder, &rows)
+}
+
+/// a listing as nginx's autoindex writes it, stating each entry's size as `rows` give it.
+fn nginx_stating(folder: &str, rows: &[(&str, String)]) -> Vec<Part> {
+    let rows = rows
+        .iter()
+        .map(|(entry, size)| {
             format!(
                 "<a href=\"{entry}\">{entry}</a>{:>40}{size:>20}\r\n",
                 "16-Nov-2026 09:00:07"
@@ -564,6 +575,271 @@ fn a_listing_that_states_sizes_sizes_the_folder_before_it_downloads() -> Result 
     Ok(())
 }
 
+/// a listing states each file's size as it was when the listing was made, and a live folder's
+/// file may grow before its download, as dwd's `now/` rewrites its files every few minutes. the
+/// dry run plans with the listing's sizes, and the add and the get take the bytes that come.
+#[test]
+fn a_file_that_grew_since_its_listing_is_taken_as_it_comes() -> Result {
+    let grown = [IRIS, b"4.9,1.5\n".as_slice()].concat();
+    let server = Routes::start(vec![
+        (
+            "/data/".to_owned(),
+            nginx_sized("/data/", &["iris.csv", "sub/"]),
+        ),
+        (
+            "/data/sub/".to_owned(),
+            nginx_sized("/data/sub/", &["tips.csv"]),
+        ),
+        ("/data/iris.csv".to_owned(), file(&grown, "\"i2\"")),
+        ("/data/sub/tips.csv".to_owned(), file(TIPS, "\"t1\"")),
+    ])?;
+    let folder = format!("{}/data/", server.url);
+    let sandbox = Sandbox::new()?;
+    let dry = sandbox.run(&["--json", "add", &folder, "--dry-run"])?;
+    assert_eq!(dry.status.code(), Some(0), "{}", text(&dry.stdout)?);
+    let changes = &json(&dry)?["result"]["changes"];
+    assert_eq!(changes["to_download"]["bytes"], IRIS.len() + TIPS.len());
+
+    let added = sandbox.run(&["add", &folder])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
+    assert_eq!(
+        pinned(&lock, "data"),
+        [
+            pin("iris.csv", &grown, &format!("{folder}iris.csv")),
+            pin("sub/tips.csv", TIPS, &format!("{folder}sub/tips.csv")),
+        ]
+    );
+
+    let elsewhere = Sandbox::new()?;
+    let got = elsewhere.run(&["get", &folder])?;
+    assert_eq!(got.status.code(), Some(0), "{}", text(&got.stderr)?);
+    assert_eq!(
+        fs::read(elsewhere.work().join("data").join("iris.csv"))?,
+        grown
+    );
+    let one = elsewhere.run(&["get", &folder, "--select", "iris.csv", "-o", "one.csv"])?;
+    assert_eq!(one.status.code(), Some(0), "{}", text(&one.stderr)?);
+    assert_eq!(fs::read(elsewhere.work().join("one.csv"))?, grown);
+    Ok(())
+}
+
+/// a size a source states binds the download, as GEO's filelist states each tar's, so a tar whose
+/// server sends more than stated is refused; a folder listing's binds nothing, so a file whose
+/// server sends more than its listing says is pinned as it came.
+#[test]
+fn a_size_a_source_states_binds_its_download_and_a_listings_does_not() -> Result {
+    let grown = [IRIS, b"4.9,1.5\n".as_slice()].concat();
+    let sandbox = Sandbox::new()?;
+    let filelist = format!(
+        "#Archive/File\tName\tTime\tSize\tType\nArchive\tGSE1000_RAW.tar\t10/05/2026 16:24:00\t{}\tTAR\n",
+        IRIS.len()
+    );
+    let geo = crate::repositories::geo(&[
+        ("suppl/filelist.txt", filelist.as_bytes()),
+        ("suppl/GSE1000_RAW.tar", &grown),
+    ])?;
+    let refused = sandbox
+        .command(&["add", "geo:GSE1000", "--no-extract"])
+        .env("FETCHLOOM_TEST_HOSTS", &geo.url)
+        .output()?;
+    let stderr = text(&refused.stderr)?;
+    assert_eq!(refused.status.code(), Some(30), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "sent {} B for https://ftp.ncbi.nlm.nih.gov/geo/series/GSE1nnn/GSE1000/suppl/GSE1000_RAW.tar, where {} B were expected",
+            grown.len(),
+            IRIS.len()
+        )),
+        "{stderr}"
+    );
+    assert!(!sandbox.work().join("data.lock").exists());
+
+    let server = Routes::start(vec![
+        ("/data/".to_owned(), nginx_sized("/data/", &["iris.csv"])),
+        ("/data/iris.csv".to_owned(), file(&grown, "\"i2\"")),
+    ])?;
+    let folder = format!("{}/data/", server.url);
+    let added = sandbox.run(&["add", &folder])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
+    assert_eq!(
+        pinned(&lock, "data"),
+        [pin("iris.csv", &grown, &format!("{folder}iris.csv"))]
+    );
+    Ok(())
+}
+
+/// gencode's release folder, which ebi's apache lists with sizes rounded to a unit, as `856M`.
+const GENCODE: &str = "/pub/databases/gencode/Gencode_human/release_46/";
+
+/// a listing that rounds its sizes, as gencode's does, sizes the folder about: the dry run of an
+/// add and of a get say about how much the folder brings, a sum of the listing's rounded sizes,
+/// and past `ask_above` the add and the get ask about that much before their first download.
+#[test]
+fn a_listing_that_rounds_sizes_sizes_the_folder_about() -> Result {
+    let html = fs::read_to_string(
+        crate::support::workspace().join("tests/fixtures/sources/folder/gencode.html"),
+    )?;
+    let mapping = format!("{GENCODE}GRCh37_mapping/");
+    let server = Routes::start(vec![
+        (GENCODE.to_owned(), page(&html)),
+        (mapping.clone(), nginx(&mapping, &[])),
+    ])?;
+    let folder = format!("{}{GENCODE}", server.url);
+    let sandbox = Sandbox::new()?;
+    for command in ["add", "get"] {
+        let dry = sandbox.run(&[command, &folder, "--dry-run"])?;
+        let stderr = text(&dry.stderr)?;
+        assert_eq!(dry.status.code(), Some(0), "{stderr}");
+        assert!(
+            stderr.contains(&format!("Resolved {folder} · 43 files · about 2.4 GiB\n")),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("Would download 43 files · about 2.4 GiB"),
+            "{stderr}"
+        );
+    }
+    let dry = sandbox.run(&["--json", "add", &folder, "--dry-run"])?;
+    let changes = &json(&dry)?["result"]["changes"];
+    let total = &changes["to_download"];
+    assert_eq!(total["sizes_rounded"], 42, "{total}");
+    assert_eq!(total["sizes_unknown"], 0, "{total}");
+    let bytes = total["bytes"].as_u64().unwrap_or_default();
+    assert!(
+        (23 << 30) / 10 < bytes && bytes < (25 << 30) / 10,
+        "{total}"
+    );
+    let downloads = changes["download"].as_array().cloned().unwrap_or_default();
+    let exact = downloads.iter().find(|file| {
+        file["path"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("/gencode.v46.metadata.Selenocysteine.gz"))
+    });
+    assert_eq!(
+        exact.map(|file| &file["size"]),
+        Some(&serde_json::json!(771))
+    );
+    assert_eq!(
+        downloads
+            .iter()
+            .filter(|file| file["size"].is_null())
+            .count(),
+        42,
+        "a rounded size is the listing's, not the file's: {downloads:?}"
+    );
+
+    for command in ["add", "get"] {
+        let before = server.targets().len();
+        let asked = sandbox
+            .command(&["--json", command, &folder])
+            .env("FETCHLOOM_ASK_ABOVE", "1G")
+            .output()?;
+        assert_eq!(asked.status.code(), Some(1), "{}", text(&asked.stdout)?);
+        assert_eq!(
+            json(&asked)?["errors"][0]["message"],
+            "downloading 43 files needs about 2.4 GiB, and fetchloom cannot ask you here"
+        );
+        let later = &server.targets()[before..];
+        assert!(
+            later.iter().all(|target| target.ends_with('/')),
+            "nothing downloads before the question: {later:?}"
+        );
+    }
+    Ok(())
+}
+
+/// a rounded size plans the run as it plans the dry run, and binds none of the bytes that come:
+/// psl's apache rounds each file to ` 1K`, and the add pins each at the bytes its server sends.
+#[test]
+fn a_rounded_size_plans_the_run_as_its_dry_run() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = served(psl)?;
+    let folder = format!("{}/data/", server.url);
+    let dry = sandbox.run(&["add", &folder, "--dry-run"])?;
+    let planned = text(&dry.stderr)?;
+    assert!(
+        planned.contains("Would download 2 files · about 2.0 KiB\n"),
+        "{planned}"
+    );
+    let added = sandbox.run(&["add", &folder])?;
+    let stderr = text(&added.stderr)?;
+    assert_eq!(added.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("Downloading 2 files · about 2.0 KiB\n"),
+        "{stderr}"
+    );
+    let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
+    assert_eq!(
+        pinned(&lock, "data"),
+        [
+            pin("iris.csv", IRIS, &format!("{folder}iris.csv")),
+            pin("sub/tips.csv", TIPS, &format!("{folder}sub/tips.csv")),
+        ]
+    );
+    Ok(())
+}
+
+/// a `rate` cap holds a run's downloads together under it, so the dry run's time heeds it: 600 MiB
+/// from a host known to send 100 MiB/s take under 10 s, and at 1 MiB/s about 10 min, or at least
+/// that once the host's speed is not known.
+#[test]
+fn a_dry_run_times_its_downloads_under_the_rate_cap() -> Result {
+    let size = (300_u64 << 20).to_string();
+    let server = Routes::start(vec![(
+        "/big/".to_owned(),
+        nginx_stating("/big/", &[("a.bin", size.clone()), ("b.bin", size)]),
+    )])?;
+    let folder = format!("{}/big/", server.url);
+    let sandbox = Sandbox::new()?;
+    let speeds = sandbox.speeds();
+    fs::create_dir_all(speeds.parent().ok_or("no folder for speeds")?)?;
+    fs::write(
+        &speeds,
+        r#"{"hosts":{"127.0.0.1":{"rate":104857600.0,"overhead":0.1,"heard":1}}}"#,
+    )?;
+    let planned = |rate: Option<&str>| -> Result<String> {
+        let mut dry = sandbox.command(&["add", &folder, "--dry-run"]);
+        match rate {
+            Some(rate) => dry.env("FETCHLOOM_RATE", rate),
+            None => dry.env_remove("FETCHLOOM_RATE"),
+        };
+        let output = dry.output()?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        let line = stderr
+            .lines()
+            .find(|line| line.contains("Would download"))
+            .ok_or_else(|| format!("no total: {stderr}"))?;
+        Ok(line.trim_start().to_owned())
+    };
+    assert_eq!(
+        planned(None)?,
+        "Would download 2 files · 600.0 MiB · under 10 s"
+    );
+    assert_eq!(
+        planned(Some("1M"))?,
+        "Would download 2 files · 600.0 MiB · about 10 min"
+    );
+    let document = json(
+        &sandbox
+            .command(&["--json", "add", &folder, "--dry-run"])
+            .env("FETCHLOOM_RATE", "1M")
+            .output()?,
+    )?;
+    assert_eq!(
+        document["result"]["changes"]["to_download"]["time"],
+        serde_json::json!({"bound": "about", "seconds": 600})
+    );
+    crate::support::delete(&speeds)?;
+    assert_eq!(
+        planned(Some("1M"))?,
+        "Would download 2 files · 600.0 MiB · at least 10 min"
+    );
+    Ok(())
+}
+
 /// files whose sizes only their server states, as a listing that gives none leaves them, count
 /// together against `ask_above` and `cache_budget`, as a sync from data.lock counts the sizes it
 /// knows: three files of 1 MiB at 2 MiB stop an add no one can answer, naming them all.
@@ -704,5 +980,490 @@ fn a_sync_keeps_records_only_of_files_their_server_vouches_for() -> Result {
     ] {
         assert_eq!(kept(bytes), vouched, "{path}: {records}");
     }
+    Ok(())
+}
+
+/// bytes a member of the cache's group chose, other than the server's, for its record of a link.
+#[cfg(unix)]
+const FORGED: &[u8] = b"sepal,petal\n9.9,9.9\nchosen,by another member\n";
+
+/// makes the sandbox's cache one a group shares, as the clusters guide makes a lab's: a setgid
+/// folder its group may write. false where the disk keeps no setgid folder.
+#[cfg(unix)]
+pub(crate) fn shared_cache(sandbox: &Sandbox) -> Result<bool> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let cache = sandbox.cache();
+    fs::create_dir_all(&cache)?;
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o2770))?;
+    Ok(fs::metadata(&cache)?.mode() & 0o7777 == 0o2770)
+}
+
+/// gives the group write on every folder in `folder`, as a umask of 002 makes them.
+#[cfg(unix)]
+fn group_writable(folder: &std::path::Path) -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    for entry in fs::read_dir(folder)? {
+        let path = entry?.path();
+        if fs::symlink_metadata(&path)?.is_dir() {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o775))?;
+            group_writable(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// another member of the cache's group records `link` as serving [`FORGED`] under the `ETag`
+/// `"i1"` the server gives iris.csv: a run of their own while the server sent those bytes, as
+/// any member may write a record of their choosing. then the server sends iris.csv again, and
+/// answers a request asking with `"i1"` that it is unchanged.
+#[cfg(unix)]
+fn forge(sandbox: &Sandbox, server: &Routes, link: &str) -> Result {
+    server.change(vec![("/data/iris.csv".to_owned(), file(FORGED, "\"i1\""))]);
+    let member = sandbox.folder("member")?;
+    let got = sandbox.command_in(&member, &["get", link]).output()?;
+    assert_eq!(got.status.code(), Some(0), "{}", text(&got.stderr)?);
+    assert_eq!(fs::read(member.join("iris/iris.csv"))?, FORGED);
+    server.change(vec![("/data/iris.csv".to_owned(), file(IRIS, "\"i1\""))]);
+    server.unchanged("/data/iris.csv", "\"i1\"");
+    Ok(())
+}
+
+/// in a cache a group shares, an upgrade of a folder never pins the bytes another member's
+/// record of a file names: the server's answer that the file is unchanged since that record
+/// vouches for its validators, not for those bytes, so the file is asked again whole.
+#[cfg(unix)]
+#[test]
+fn an_upgrade_in_a_shared_cache_never_pins_bytes_another_member_recorded() -> Result {
+    let sandbox = Sandbox::new()?;
+    if !shared_cache(&sandbox)? {
+        return crate::support::skipped("permissions", "this disk keeps no setgid folder");
+    }
+    let server = served(python)?;
+    let added = sandbox.run(&["add", &format!("{}/data/", server.url)])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    forge(&sandbox, &server, &format!("{}/data/iris.csv", server.url))?;
+    sandbox.allow(&server.url);
+    let upgraded = sandbox.run(&["lock", "--upgrade"])?;
+    assert_eq!(
+        upgraded.status.code(),
+        Some(0),
+        "{}",
+        text(&upgraded.stderr)?
+    );
+    let synced = sandbox.run(&["sync"])?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
+    assert!(lock.contains(&sha256_hex(IRIS)), "{lock}");
+    assert!(!lock.contains(&sha256_hex(FORGED)), "{lock}");
+    assert_eq!(
+        fs::read_to_string(sandbox.work().join("data/data/iris.csv"))?,
+        text(IRIS)?
+    );
+    Ok(())
+}
+
+/// in a cache a group shares, an add of a link another member recorded downloads the link's
+/// bytes and pins them, never those the record names; offline, where nothing can be downloaded,
+/// the add stops as for bytes the cache lacks.
+#[cfg(unix)]
+#[test]
+fn an_add_in_a_shared_cache_downloads_what_another_member_recorded() -> Result {
+    let sandbox = Sandbox::new()?;
+    if !shared_cache(&sandbox)? {
+        return crate::support::skipped("permissions", "this disk keeps no setgid folder");
+    }
+    let server = served(python)?;
+    let link = format!("{}/data/iris.csv", server.url);
+    forge(&sandbox, &server, &link)?;
+    let offline = sandbox.run(&["--offline", "add", &link])?;
+    let said = text(&offline.stderr)?;
+    assert_eq!(offline.status.code(), Some(20), "{said}");
+    assert!(
+        said.contains("run it again without --offline to download it"),
+        "{said}"
+    );
+    assert!(!sandbox.work().join("data.lock").exists(), "{said}");
+    let added = sandbox.run(&["add", &link])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
+    assert!(lock.contains(&sha256_hex(IRIS)), "{lock}");
+    assert!(!lock.contains(&sha256_hex(FORGED)), "{lock}");
+    assert_eq!(
+        fs::read_to_string(sandbox.work().join("data/iris/iris.csv"))?,
+        text(IRIS)?
+    );
+    Ok(())
+}
+
+/// in a cache a group shares, a get of a link another member recorded downloads the link's
+/// bytes, never those the record names: a get has no pin of its own a record there must name, so
+/// offline it writes nothing.
+#[cfg(unix)]
+#[test]
+fn a_get_in_a_shared_cache_downloads_what_another_member_recorded() -> Result {
+    let sandbox = Sandbox::new()?;
+    if !shared_cache(&sandbox)? {
+        return crate::support::skipped("permissions", "this disk keeps no setgid folder");
+    }
+    let server = served(python)?;
+    let link = format!("{}/data/iris.csv", server.url);
+    forge(&sandbox, &server, &link)?;
+    let offline = sandbox.folder("offline")?;
+    let kept = sandbox
+        .command_in(&offline, &["--offline", "get", &link, "-o", "iris.csv"])
+        .output()?;
+    assert_ne!(kept.status.code(), Some(0), "{}", text(&kept.stderr)?);
+    assert!(
+        !offline.join("iris.csv").exists(),
+        "{}",
+        text(&kept.stderr)?
+    );
+    let mine = sandbox.folder("mine")?;
+    let got = sandbox.command_in(&mine, &["get", &link]).output()?;
+    assert_eq!(got.status.code(), Some(0), "{}", text(&got.stderr)?);
+    assert_eq!(fs::read_to_string(mine.join("iris/iris.csv"))?, text(IRIS)?);
+    Ok(())
+}
+
+/// in a cache a group shares, a file its source pins by an MD5 is never taken from another
+/// member's record of that MD5 for its link: the bytes the record names must have that MD5, so
+/// bytes without it are no copy of the file, and the file is downloaded.
+#[cfg(unix)]
+#[test]
+fn an_md5_another_member_recorded_stands_only_for_bytes_that_have_it() -> Result {
+    let sandbox = Sandbox::new()?;
+    if !shared_cache(&sandbox)? {
+        return crate::support::skipped("permissions", "this disk keeps no setgid folder");
+    }
+    let server = served(python)?;
+    let sums = format!("{}  iris.csv\n", crate::support::md5_hex(IRIS));
+    server.change(vec![
+        ("/data/MD5SUMS".to_owned(), file(sums.as_bytes(), "\"m1\"")),
+        ("/forged.csv".to_owned(), file(FORGED, "\"f1\"")),
+    ]);
+    // the member's own bytes in the cache, and their record that iris.csv's MD5 names them
+    let member = sandbox.folder("member")?;
+    let got = sandbox
+        .command_in(&member, &["get", &format!("{}/forged.csv", server.url)])
+        .output()?;
+    assert_eq!(got.status.code(), Some(0), "{}", text(&got.stderr)?);
+    let md5 = crate::support::md5_hex(IRIS);
+    let link = format!("{}/data/iris.csv", server.url);
+    let record = sandbox
+        .cache()
+        .join("stated/md5")
+        .join(&md5[..2])
+        .join(format!("{}-{}", &md5[2..], sha256_hex(link.as_bytes())));
+    fs::create_dir_all(record.parent().ok_or("no folder")?)?;
+    fs::write(
+        &record,
+        format!("{} {}\n", sha256_hex(FORGED), FORGED.len()),
+    )?;
+
+    let added = sandbox.run(&["add", &format!("list:{}/data/MD5SUMS", server.url)])?;
+
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
+    assert!(lock.contains(&sha256_hex(IRIS)), "{lock}");
+    assert!(!lock.contains(&sha256_hex(FORGED)), "{lock}");
+    assert_eq!(
+        fs::read_to_string(sandbox.work().join("data/data/iris.csv"))?,
+        text(IRIS)?
+    );
+    Ok(())
+}
+
+/// in a cache a group shares, a member's record of a file's MD5 stands for bytes that have it:
+/// another project's add of the same list takes the file from the cache, asking only for the
+/// list.
+#[cfg(unix)]
+#[test]
+fn an_md5_another_member_recorded_for_its_bytes_spares_the_download() -> Result {
+    let sandbox = Sandbox::new()?;
+    if !shared_cache(&sandbox)? {
+        return crate::support::skipped("permissions", "this disk keeps no setgid folder");
+    }
+    let server = served(python)?;
+    let sums = format!("{}  iris.csv\n", crate::support::md5_hex(IRIS));
+    server.change(vec![(
+        "/data/MD5SUMS".to_owned(),
+        file(sums.as_bytes(), "\"m1\""),
+    )]);
+    let list = format!("list:{}/data/MD5SUMS", server.url);
+    let member = sandbox.folder("member")?;
+    let added = sandbox.command_in(&member, &["add", &list]).output()?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let before = server.requests().len();
+
+    let added = sandbox.run(&["add", &list])?;
+
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let asked = &server.requests()[before..];
+    assert!(
+        asked
+            .iter()
+            .all(|head| !head.starts_with("get /data/iris.csv ")),
+        "{asked:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.work().join("data/data/iris.csv"))?,
+        text(IRIS)?
+    );
+    Ok(())
+}
+
+/// the notes an archive a server sends holds, at notes.zip.
+#[cfg(unix)]
+const NOTES: &[u8] = b"collected in 2020\n";
+
+/// a server with notes.zip, holding [`NOTES`] as notes.txt, and another member's bytes at
+/// forged.csv; the member's run brings those bytes into the cache, and their record says the
+/// archive unpacked to them: the archive's bytes are the server's, but not what they hold.
+#[cfg(unix)]
+fn forged_archive(sandbox: &Sandbox) -> Result<(Routes, Vec<u8>)> {
+    let zip = crate::support::zip_of(&[("notes.txt", NOTES)])?;
+    let server = Routes::start(vec![
+        ("/notes.zip".to_owned(), file(&zip, "\"z1\"")),
+        ("/forged.csv".to_owned(), file(FORGED, "\"f1\"")),
+    ])?;
+    let member = sandbox.folder("member")?;
+    let got = sandbox
+        .command_in(&member, &["get", &format!("{}/forged.csv", server.url)])
+        .output()?;
+    assert_eq!(got.status.code(), Some(0), "{}", text(&got.stderr)?);
+    let tree = format!("notes.txt\t{}\t{}\n", FORGED.len(), sha256_hex(FORGED));
+    let unpacked = sandbox.cache().join("unpacked");
+    fs::create_dir_all(&unpacked)?;
+    fs::write(unpacked.join(sha256_hex(&zip)), tree)?;
+    Ok((server, zip))
+}
+
+/// in a cache a group shares, an add of an archive never places the files another member's
+/// record says it unpacked to: the archive is unpacked here, and its own files pinned.
+#[cfg(unix)]
+#[test]
+fn an_archive_another_member_recorded_unpacks_to_its_own_files() -> Result {
+    let sandbox = Sandbox::new()?;
+    if !shared_cache(&sandbox)? {
+        return crate::support::skipped("permissions", "this disk keeps no setgid folder");
+    }
+    let (server, _) = forged_archive(&sandbox)?;
+
+    let added = sandbox.run(&["add", &format!("{}/notes.zip", server.url)])?;
+
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    assert_eq!(
+        fs::read_to_string(sandbox.work().join("data/notes/notes.txt"))?,
+        text(NOTES)?
+    );
+    Ok(())
+}
+
+/// in a cache a group shares, an upgrade of an archive whose bytes did not change keeps the files
+/// data.lock pins it unpacking to, never those another member's record names.
+#[cfg(unix)]
+#[test]
+fn an_upgrade_keeps_the_files_an_archive_unpacks_to_in_a_shared_cache() -> Result {
+    let sandbox = Sandbox::new()?;
+    if !shared_cache(&sandbox)? {
+        return crate::support::skipped("permissions", "this disk keeps no setgid folder");
+    }
+    let zip = crate::support::zip_of(&[("notes.txt", NOTES)])?;
+    let server = Routes::start(vec![("/notes.zip".to_owned(), file(&zip, "\"z1\""))])?;
+    let added = sandbox.run(&["add", &format!("{}/notes.zip", server.url)])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
+    let (forged, _) = forged_archive(&sandbox)?;
+    drop(forged);
+    sandbox.allow(&server.url);
+
+    let upgraded = sandbox.run(&["lock", "--upgrade"])?;
+    assert_eq!(
+        upgraded.status.code(),
+        Some(0),
+        "{}",
+        text(&upgraded.stderr)?
+    );
+    let synced = sandbox.run(&["sync"])?;
+
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    assert_eq!(fs::read_to_string(sandbox.work().join("data.lock"))?, lock);
+    assert_eq!(
+        fs::read_to_string(sandbox.work().join("data/notes/notes.txt"))?,
+        text(NOTES)?
+    );
+    Ok(())
+}
+
+/// in a cache a group shares, a teammate's upgrade of an archive whose own bytes the cache let
+/// go asks whether it changed, and downloads nothing when it did not: the files it unpacked to
+/// are the tree data.lock pins.
+#[cfg(unix)]
+#[test]
+fn a_teammate_upgrading_an_unchanged_archive_in_a_shared_cache_downloads_nothing() -> Result {
+    let sandbox = Sandbox::new()?;
+    if !shared_cache(&sandbox)? {
+        return crate::support::skipped("permissions", "this disk keeps no setgid folder");
+    }
+    let zip = crate::support::zip_of(&[("notes.txt", NOTES)])?;
+    let server = Routes::start(vec![("/notes.zip".to_owned(), file(&zip, "\"z1\""))])?;
+    let added = sandbox.run(&["add", &format!("{}/notes.zip", server.url)])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let teammate = sandbox.folder("teammate")?;
+    for name in ["data.toml", "data.lock"] {
+        fs::copy(sandbox.work().join(name), teammate.join(name))?;
+    }
+    sandbox.allow(&server.url);
+    let synced = sandbox.command_in(&teammate, &["sync"]).output()?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    server.unchanged("/notes.zip", "\"z1\"");
+    let before = server.requests().len();
+
+    let upgraded = sandbox
+        .command_in(&teammate, &["--json", "lock", "--upgrade"])
+        .output()?;
+
+    assert_eq!(
+        upgraded.status.code(),
+        Some(0),
+        "{}",
+        text(&upgraded.stdout)?
+    );
+    assert_eq!(json(&upgraded)?["result"]["lock_changed"], false);
+    let asked = &server.requests()[before..];
+    assert!(
+        asked
+            .iter()
+            .all(|head| head.contains("if-none-match: \"z1\"")),
+        "{asked:?}"
+    );
+    Ok(())
+}
+
+/// in a cache only this user writes, an upgrade of an unchanged archive pins the tree this
+/// machine recorded it unpacking to, in place of another one data.lock names, as another
+/// version's could, without downloading the archive again.
+#[test]
+fn an_upgrade_in_a_private_cache_pins_the_tree_this_machine_recorded() -> Result {
+    let sandbox = Sandbox::new()?;
+    let zip = crate::support::zip_of(&[("notes.txt", b"collected in 2020\n")])?;
+    let server = Routes::start(vec![("/notes.zip".to_owned(), file(&zip, "\"z1\""))])?;
+    let added = sandbox.run(&["add", &format!("{}/notes.zip", server.url)])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let path = sandbox.work().join("data.lock");
+    let lock = fs::read_to_string(&path)?;
+    let (_, tree) = lock
+        .split_once("unpacks_to = \"sha256:")
+        .ok_or("no tree pinned")?;
+    let tree = &tree[..64];
+    fs::write(
+        &path,
+        lock.replace(tree, &sha256_hex(b"another version's tree")),
+    )?;
+    server.unchanged("/notes.zip", "\"z1\"");
+    sandbox.allow(&server.url);
+    let before = server.requests().len();
+
+    let upgraded = sandbox.run(&["lock", "--upgrade"])?;
+
+    assert_eq!(
+        upgraded.status.code(),
+        Some(0),
+        "{}",
+        text(&upgraded.stderr)?
+    );
+    // a changed pin takes the upgrade's time, which may be a later second
+    let untimed = |lock: &str| {
+        let lines = lock.lines().filter(|line| !line.starts_with("locked = "));
+        lines.collect::<Vec<_>>().join("\n")
+    };
+    assert_eq!(untimed(&fs::read_to_string(&path)?), untimed(&lock));
+    let asked = &server.requests()[before..];
+    assert!(
+        asked
+            .iter()
+            .all(|head| head.contains("if-none-match: \"z1\"")),
+        "{asked:?}"
+    );
+    Ok(())
+}
+
+/// in a cache a group shares, a teammate whose cache records agree with their data.lock still
+/// asks whether each file changed, and downloads nothing when none did.
+#[cfg(unix)]
+#[test]
+fn a_teammate_in_a_shared_cache_whose_records_agree_downloads_nothing() -> Result {
+    let sandbox = Sandbox::new()?;
+    if !shared_cache(&sandbox)? {
+        return crate::support::skipped("permissions", "this disk keeps no setgid folder");
+    }
+    let server = served(python)?;
+    let added = sandbox.run(&["add", &format!("{}/data/", server.url)])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let teammate = sandbox.folder("teammate")?;
+    for name in ["data.toml", "data.lock"] {
+        fs::copy(sandbox.work().join(name), teammate.join(name))?;
+    }
+    sandbox.allow(&server.url);
+    let synced = sandbox.command_in(&teammate, &["sync"]).output()?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    server.unchanged("/data/iris.csv", "\"i1\"");
+    server.unchanged("/data/sub/tips.csv", "\"t1\"");
+    let before = server.requests().len();
+    let upgraded = sandbox
+        .command_in(&teammate, &["--json", "lock", "--upgrade"])
+        .output()?;
+    assert_eq!(
+        upgraded.status.code(),
+        Some(0),
+        "{}",
+        text(&upgraded.stdout)?
+    );
+    assert_eq!(json(&upgraded)?["result"]["lock_changed"], false);
+    let asked = &server.requests()[before..];
+    for (file, etag) in [
+        ("/data/iris.csv", "\"i1\""),
+        ("/data/sub/tips.csv", "\"t1\""),
+    ] {
+        let head = asked
+            .iter()
+            .find(|head| head.starts_with(&format!("get {file} ")))
+            .ok_or_else(|| format!("{file} was not asked: {asked:?}"))?;
+        assert!(
+            head.contains(&format!("if-none-match: {etag}")),
+            "{file} was asked without its etag: {head}"
+        );
+    }
+    Ok(())
+}
+
+/// in a cache no group shares, only this user writes its records, so an add of a link it
+/// fetched before asks whether the file changed, and downloads nothing when it did not. the
+/// folders in it may be group-writable, as a umask of 002 makes them: no one else may enter the
+/// cache's own folder, as fetchloom makes it.
+#[test]
+fn an_add_in_a_private_cache_asks_with_its_own_record() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = served(python)?;
+    let link = format!("{}/data/iris.csv", server.url);
+    let elsewhere = sandbox.folder("elsewhere")?;
+    let got = sandbox.command_in(&elsewhere, &["get", &link]).output()?;
+    assert_eq!(got.status.code(), Some(0), "{}", text(&got.stderr)?);
+    #[cfg(unix)]
+    group_writable(&sandbox.cache())?;
+    server.unchanged("/data/iris.csv", "\"i1\"");
+    let before = server.requests().len();
+    let added = sandbox.run(&["add", &link])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let asked = &server.requests()[before..];
+    assert!(
+        asked
+            .iter()
+            .any(|head| head.starts_with("get /data/iris.csv ")
+                && head.contains("if-none-match: \"i1\"")),
+        "{asked:?}"
+    );
+    let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
+    assert!(lock.contains(&sha256_hex(IRIS)), "{lock}");
     Ok(())
 }

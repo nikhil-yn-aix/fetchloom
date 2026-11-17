@@ -241,7 +241,7 @@ pub(super) async fn again_offline(
     parsed: &Parsed,
     key: &str,
 ) -> Result<Option<(PathBuf, Done)>, Error> {
-    let kept = cache.url_record(key);
+    let kept = cache.vouched_url_record(key, None);
     let name = kept
         .as_ref()
         .and_then(|kept| kept.name.clone())
@@ -521,12 +521,13 @@ fn there_unhashed(remote: &Remote, force: bool, destination: &Destination) -> Re
 }
 
 /// what the link served the last time it was downloaded here, for a link whose source states
-/// no hash.
+/// no hash, when that record may stand for those bytes: never one in a cache others may write,
+/// since a get has no data.lock pin a record there must name.
 fn recorded(cache: &Cache, remote: &Remote) -> Option<UrlRecord> {
     if remote.sha256.is_some() || remote.md5.is_some() {
         return None;
     }
-    cache.url_record(remote.url.as_str())
+    cache.vouched_url_record(remote.url.as_str(), None)
 }
 
 /// what the run learned of the bytes the link served last time, `record`, which the server is
@@ -830,15 +831,19 @@ fn refuse_zipped(cache: &Cache, remote: &Remote, digest: &Sha256) -> Result<(), 
     .help(unpack_instead(&remote.path)))
 }
 
-/// the one file a link keeps for `-o`, or why `--dir` fits it instead.
+/// the one file a link keeps for `-o`, or why `--dir` fits it instead. a size a folder listing
+/// states is left out: the file may have grown since, and `-o` judges a file by its bytes.
 pub(super) fn only(
     mut files: Vec<Remote>,
     parsed: &Parsed,
     listing: &Listing,
 ) -> Result<Remote, Error> {
     if files.len() == 1
-        && let Some(remote) = files.pop()
+        && let Some(mut remote) = files.pop()
     {
+        if listing.listed(&remote) != crate::net::Listed::No {
+            remote.size = None;
+        }
         return Ok(remote);
     }
     let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
@@ -1300,6 +1305,7 @@ mod tests {
             files: Vec::new(),
             unavailable: Vec::new(),
             warnings: Vec::new(),
+            rounded: None,
         };
         let remote = |path: &str| Remote {
             path: path.to_owned(),

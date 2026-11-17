@@ -735,6 +735,7 @@ fn prepare(
         .zip(&names)
         .map(|(remote, name)| {
             let mut job = fetch::listed_job(remote, name, extract);
+            job.fetch.listed = listing.listed(remote);
             job.fetch.page = args.web_page;
             // a line's MD5 is checked as the bytes arrive, as a source's is
             if let Some(Expected {
@@ -773,7 +774,7 @@ fn held(cache: &Cache, job: &Job, placed: Option<&Path>) -> Option<Sha256> {
     if !job.fetch.revalidate {
         return None;
     }
-    let record = cache.url_record(job.fetch.url.as_str())?;
+    let record = cache.vouched_url_record(job.fetch.url.as_str(), None)?;
     let there = || {
         placed.is_some_and(|path| {
             std::fs::metadata(path).is_ok_and(|found| found.is_file() && found.len() == record.size)
@@ -1177,7 +1178,7 @@ fn approve(context: &Context, cache: &Cache, jobs: &[Job]) -> Result<(), Error> 
         context,
         missing
             .iter()
-            .map(|job| (fetch::host_of(job), job.fetch.expect.size)),
+            .map(|job| (fetch::host_of(job), fetch::size_of(job))),
     );
     let called = fetch::called(missing.iter().map(|job| job.label.as_str()), planned.files);
     fetch::tell_planned(&context.output, &called, &planned);
@@ -1186,7 +1187,7 @@ fn approve(context: &Context, cache: &Cache, jobs: &[Job]) -> Result<(), Error> 
         context.yes,
         context.settings.ask_above.value,
         &what,
-        size,
+        planned.size(),
         Some((cache.root(), room)),
         &doing,
     )
@@ -1363,7 +1364,7 @@ async fn unpack(
             }
             _ => continue,
         }
-        if let Some((tree, members)) = cache.unpacked_with_tree(&file.sha256)
+        if let Some((tree, members)) = cache.unpacked_with_tree(&file.sha256, None)
             && members
                 .iter()
                 .all(|member| cache.find(&member.sha256, Some(member.size)).is_some())
@@ -1729,6 +1730,7 @@ mod tests {
             files: Vec::new(),
             unavailable: Vec::new(),
             warnings: Vec::new(),
+            rounded: None,
         };
         let paths = ["aux/a.csv".to_owned(), "aux/b.csv".to_owned()];
         assert_eq!(
@@ -2017,6 +2019,7 @@ mod tests {
             unavailable: Vec::new(),
             warnings: Vec::new(),
             within: Vec::new(),
+            rounded: None,
         };
         let args = Get {
             links: Vec::new(),

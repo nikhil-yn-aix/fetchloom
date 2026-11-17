@@ -1067,8 +1067,8 @@ fn a_profile_that_signs_in_gets_its_keys_from_the_aws_cli() -> Result {
     Ok(())
 }
 
-/// only absolute PATH folders count, so an `aws` in a relative one, which a cloned project could
-/// hold, never runs.
+/// only absolute PATH folders count, so an `aws` in the working folder or a relative one, which a
+/// cloned project could hold, never runs, nor does one an empty entry would find there.
 #[test]
 fn a_profile_that_signs_in_without_the_aws_cli_says_to_install_it() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1079,13 +1079,19 @@ fn a_profile_that_signs_in_without_the_aws_cli_says_to_install_it() -> Result {
         &config,
         "[profile lab]\nsso_session = lab\nsso_account_id = 123456789012\nsso_role_name = reader\n",
     )?;
-    let planted = sandbox.folder("work/bin")?;
     let ran = sandbox.work().join("ran");
-    #[cfg(unix)]
-    program(&planted.join("aws"), &format!(": > '{}'", ran.display()))?;
-    #[cfg(windows)]
-    fs::write(planted.join("aws.exe"), b"not a program")?;
-    let path = std::env::join_paths([std::path::PathBuf::from("bin"), sandbox.folder("empty")?])?;
+    for planted in [sandbox.work(), sandbox.folder("work/bin")?] {
+        #[cfg(unix)]
+        program(&planted.join("aws"), &format!(": > '{}'", ran.display()))?;
+        #[cfg(windows)]
+        fs::write(planted.join("aws.exe"), b"not a program")?;
+    }
+    let path = std::env::join_paths([
+        std::path::PathBuf::from("."),
+        std::path::PathBuf::new(),
+        std::path::PathBuf::from("bin"),
+        sandbox.folder("empty")?,
+    ])?;
     let output = profile_command(
         &sandbox,
         &routes.url,
@@ -1936,6 +1942,43 @@ fn an_upgrade_downloads_only_the_objects_a_listing_shows_are_new_or_changed() ->
         b"sample 5"
     );
     assert_eq!(routes.targets().len(), asked + 2, "sync asks nothing more");
+    Ok(())
+}
+
+/// in a cache a group shares, an add never takes an object's bytes from another member's record,
+/// though the listing states the `ETag` and size that record names: anyone there may record other
+/// bytes under them, so the object is downloaded.
+#[cfg(unix)]
+#[test]
+fn an_add_in_a_shared_cache_downloads_an_object_another_member_recorded() -> Result {
+    let sandbox = Sandbox::new()?;
+    if !crate::folders::shared_cache(&sandbox)? {
+        return crate::support::skipped("permissions", "this disk keeps no setgid folder");
+    }
+    let shards = speech_shards(2)?;
+    let (key, body, etag) = &shards[0];
+    // other bytes of the same size, which the member's run records under the object's `ETag`
+    let forged = tar_of("sample-0.txt", b"sample X")?;
+    assert_eq!(forged.len(), body.len());
+    let routes = Routes::start(speech_bucket(&shards))?;
+    sandbox.allow(&routes.url);
+    routes.change(vec![(
+        format!("/speech/{key}"),
+        file(&forged, &format!("\"{etag}\"")),
+    )]);
+    let member = sandbox.folder("member")?;
+    let link = format!("{}/speech/{key}", routes.url);
+    let got = sandbox.command_in(&member, &["get", &link]).output()?;
+    assert_eq!(got.status.code(), Some(0), "{}", text(&got.stderr)?);
+    routes.change(speech_bucket(&shards));
+
+    let reference = format!("s3:{}/speech/shards/", routes.url);
+    let added = sandbox.run(&["add", &reference, "--as", "shards"])?;
+
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
+    assert!(lock.contains(&sha256_hex(body)), "{lock}");
+    assert!(!lock.contains(&sha256_hex(&forged)), "{lock}");
     Ok(())
 }
 
