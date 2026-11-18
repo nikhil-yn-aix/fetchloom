@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::support::{Result, Routes, Sandbox, file, link_folder, ok, text};
+use crate::support::{Result, Routes, Sandbox, delete, file, link_folder, ok, text};
 
 const IRIS: &[u8] = b"sepal_length,species\n5.1,setosa\n";
 
@@ -351,8 +351,9 @@ fn listing(root: &Path) -> Result<Vec<PathBuf>> {
 
 /// a cloned project's committed `data` link may lead into another project's data folder under a
 /// listed root, as /scratch/$USER holds each of a person's projects. its first follow takes no
-/// folder holding files this project did not place, nor one inside another project's folder, so
-/// neither a sync nor the `sync --force` that replaces files writes anything there.
+/// folder holding a file of other bytes at a path data.lock pins, nor one inside another project's
+/// folder, so neither a sync, the `sync --force` that replaces files, `path`, nor an add of another
+/// dataset, after which a later run would trust the folder, writes anything there.
 #[test]
 fn a_cloned_link_into_another_projects_data_folder_is_refused() -> Result {
     let sandbox = Sandbox::new()?;
@@ -367,12 +368,21 @@ fn a_cloned_link_into_another_projects_data_folder_is_refused() -> Result {
     if link_folder(&thesis, &data).is_err() {
         return crate::support::skipped("symlinks", "no symbolic link can be made here");
     }
-    let routes = Routes::start(vec![("/iris.csv".to_owned(), file(IRIS, "\"1\""))])?;
+    let routes = Routes::start(vec![
+        ("/iris.csv".to_owned(), file(IRIS, "\"1\"")),
+        ("/wine.csv".to_owned(), file(b"wine\n", "\"2\"")),
+    ])?;
     sandbox.allow(&routes.url);
     cloned(&sandbox, &format!("{}/iris.csv", routes.url))?;
     ok(&sandbox.run(&["settings", "set", "data_links", &root.display().to_string()])?)?;
     let before = listing(&thesis)?;
-    for args in [&["sync"][..], &["sync", "--force"]] {
+    let wine = format!("{}/wine.csv", routes.url);
+    for args in [
+        &["sync"][..],
+        &["sync", "--force"],
+        &["path", "iris"],
+        &["add", &wine, "--as", "wine"],
+    ] {
         let output = sandbox.run(args)?;
         let stderr = text(&output.stderr)?;
         assert_eq!(output.status.code(), Some(50), "{args:?}: {stderr}");
@@ -419,6 +429,366 @@ fn a_cloned_link_into_another_projects_data_folder_is_refused() -> Result {
         );
         assert_eq!(listing(&inside)?, Vec::<PathBuf>::new());
     }
+    Ok(())
+}
+
+/// a cloned commit's `data` link may lead into another user's folder under a listed root, as
+/// carol's, holding the iris.csv she fetched by hand. a first follow takes only a folder this user
+/// owns, the folder and each entry there, so neither a sync nor a remove writes or deletes
+/// anything of hers, and the refusal names whose it is. its owner follows the same folder as any
+/// folder of their own.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn a_link_into_another_users_folder_is_refused() -> Result {
+    use std::os::unix::fs::MetadataExt;
+    let sandbox = Sandbox::new()?;
+    let root = sandbox.folder("scratch-root")?;
+    let carol = root.join("carol").join("data");
+    fs::create_dir_all(carol.join("iris"))?;
+    fs::write(carol.join("iris").join("iris.csv"), IRIS)?;
+    link_folder(&carol, &sandbox.work().join("data"))?;
+    let routes = Routes::start(vec![("/iris.csv".to_owned(), file(IRIS, "\"1\""))])?;
+    sandbox.allow(&routes.url);
+    cloned(&sandbox, &format!("{}/iris.csv", routes.url))?;
+    ok(&sandbox.run(&["settings", "set", "data_links", &root.display().to_string()])?)?;
+    let owner = fs::metadata(&carol)?.uid();
+    let before = listing(&carol)?;
+    // no test runs as two users, so a debug build is told it runs as one who owns nothing here
+    let as_another = |args: &[&str]| {
+        sandbox
+            .command(args)
+            .env("FETCHLOOM_TEST_EUID", "3999999999")
+            .output()
+    };
+    for args in [&["sync"][..], &["remove", "iris"]] {
+        let output = as_another(args)?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(50), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                " is a link to {}, which belongs to {}, so fetchloom places nothing through it\n",
+                real(&carol)?,
+                crate::support::user_named(owner)
+            )) && stderr.contains(
+                "help: point the link at a folder of your own; to share bytes with others, share a cache (FETCHLOOM_CACHE) rather than a data folder\n"
+            ),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(listing(&carol)?, before, "{args:?}");
+    }
+    assert_eq!(fs::read(carol.join("iris").join("iris.csv"))?, IRIS);
+    let manifest = fs::read_to_string(sandbox.work().join("data.toml"))?;
+    assert!(manifest.contains("[datasets.iris]"), "{manifest}");
+    let synced = sandbox.run(&["sync"])?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("Adopted data/iris"), "{stderr}");
+    Ok(())
+}
+
+/// a person's own scratch folder may hold links to references another account keeps, as
+/// `ln -s /shared/refs/hg38.fa data/raw/` makes on a cluster: such a link is an entry of theirs,
+/// whoever owns what it leads to, so the first follow takes the folder and syncs go on as anywhere.
+#[cfg(unix)]
+#[test]
+fn a_link_to_another_users_file_in_ones_own_folder_is_followed() -> Result {
+    use std::os::unix::fs::MetadataExt;
+    let sandbox = Sandbox::new()?;
+    let shared = Path::new("/etc/hosts");
+    let me = fs::metadata(sandbox.work())?.uid();
+    if fs::metadata(shared)?.uid() == me {
+        return crate::support::skipped("unprivileged", "this user owns /etc/hosts");
+    }
+    let scratch = sandbox.folder("scratch")?;
+    let target = scratch.join("project-data");
+    fs::create_dir_all(target.join("raw"))?;
+    let reference = target.join("raw").join("hosts");
+    std::os::unix::fs::symlink(shared, &reference)?;
+    link_folder(&target, &sandbox.work().join("data"))?;
+    ok(&sandbox.run(&[
+        "settings",
+        "set",
+        "data_links",
+        &scratch.display().to_string(),
+    ])?)?;
+    let routes = Routes::start(vec![("/iris.csv".to_owned(), file(IRIS, "\"1\""))])?;
+    sandbox.allow(&routes.url);
+    let added = sandbox.run(&["add", &format!("{}/iris.csv", routes.url), "--as", "iris"])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let synced = sandbox.run(&["sync"])?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    assert_eq!(fs::read(target.join("iris").join("iris.csv"))?, IRIS);
+    assert_eq!(fs::read_link(&reference)?, shared);
+    assert_eq!(recorded(&sandbox.work(), "data")?, Some(resolved(&target)?));
+    Ok(())
+}
+
+/// a teammate's clone holds the author's data link when it was committed before the line that
+/// hides it. refused as not on this machine, not listed, another user's or holding what a first
+/// follow could harm, a link git tracks is said to have come with the clone, with the way to a
+/// plain data folder: deleting it, and committing that. a link git does not track gets no such
+/// line.
+#[cfg(unix)]
+#[test]
+fn a_refused_link_git_tracks_says_it_came_with_the_clone() -> Result {
+    let sandbox = Sandbox::new()?;
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    let routes = Routes::start(vec![("/iris.csv".to_owned(), file(IRIS, "\"1\""))])?;
+    sandbox.allow(&routes.url);
+    cloned(&sandbox, &format!("{}/iris.csv", routes.url))?;
+    let data = sandbox.work().join("data");
+    let came = "the link came with the clone, as git tracks it: deleting it with `git rm -- data`, and committing that, gives this project a plain data folder";
+    let commit = |message: &str| -> Result {
+        crate::merge::ok(&sandbox, &["add", "-A"])?;
+        crate::merge::ok(&sandbox, &["commit", "-qm", message])?;
+        Ok(())
+    };
+    let refused = |args: &[&str], euid: Option<&str>, why: &str| -> Result<String> {
+        let mut command = sandbox.command(args);
+        if let Some(euid) = euid {
+            command.env("FETCHLOOM_TEST_EUID", euid);
+        }
+        let output = command.output()?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(50), "{why}: {stderr}");
+        assert!(stderr.contains(why), "{why}: {stderr}");
+        Ok(stderr)
+    };
+    let elsewhere = sandbox.folder("elsewhere")?;
+    link_folder(&elsewhere, &data)?;
+    let unlisted = "which no folder in data_links holds, so fetchloom places nothing through it";
+    let said = refused(&["sync"], None, unlisted)?;
+    assert!(!said.contains(came), "not in git yet: {said}");
+    commit("link data elsewhere")?;
+    let said = refused(&["sync"], None, unlisted)?;
+    assert!(said.contains(came), "{said}");
+    let root = sandbox.folder("scratch-root")?;
+    let theirs = root.join("author");
+    fs::create_dir(&theirs)?;
+    ok(&sandbox.run(&["settings", "set", "data_links", &root.display().to_string()])?)?;
+    unlink(&data)?;
+    link_folder(&theirs, &data)?;
+    commit("link data to the author's")?;
+    let said = refused(&["sync"], Some("3999999999"), ", which belongs to ")?;
+    assert!(said.contains(came), "{said}");
+    unlink(&data)?;
+    link_folder(&sandbox.folder("gone")?.join("data"), &data)?;
+    commit("link data to a disk this machine lacks")?;
+    let said = refused(
+        &["sync"],
+        None,
+        "which does not exist: its disk may be unmounted",
+    )?;
+    assert!(said.contains(came), "{said}");
+    // a first follow's refusal, as of a folder holding other bytes where data.lock pins a file
+    let mine = root.join("mine");
+    fs::create_dir_all(mine.join("iris"))?;
+    fs::write(mine.join("iris").join("iris.csv"), b"not iris\n")?;
+    unlink(&data)?;
+    link_folder(&mine, &data)?;
+    commit("link data to a folder holding other bytes")?;
+    let said = refused(
+        &["sync"],
+        None,
+        "other bytes than data.lock pins, which `sync --force` would replace",
+    )?;
+    assert!(said.contains(came), "{said}");
+    crate::merge::ok(&sandbox, &["rm", "-q", "--", "data"])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "a plain data folder"])?;
+    let synced = sandbox.run(&["sync"])?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    assert!(fs::symlink_metadata(&data)?.is_dir());
+    assert_eq!(fs::read(data.join("iris").join("iris.csv"))?, IRIS);
+    Ok(())
+}
+
+/// the project at `from`, whose data folder is a link to `target`, copied to the folder `name` as
+/// `cp -a` copies it: data.toml, data.lock and fetchloom's own folder, the state in it, and a link
+/// leading where the original's does.
+fn copied_with_link(sandbox: &Sandbox, from: &Path, name: &str, target: &Path) -> Result<PathBuf> {
+    let to = sandbox.folder(name)?;
+    for file in ["data.toml", "data.lock"] {
+        fs::copy(from.join(file), to.join(file))?;
+    }
+    crate::copied::copy_tree(&from.join(".fetchloom"), &to.join(".fetchloom"))?;
+    link_folder(target, &to.join("data"))?;
+    Ok(to)
+}
+
+/// the refusal of a first follow into the linked data folder of the project this one was copied or
+/// moved from, whose markers its copied state names, for `markers`, with the two ways out.
+fn taken_over(target: &Path, markers: &str) -> Result<[String; 2]> {
+    Ok([
+        format!(
+            " is a link to {}, where {markers} marks a dataset folder of the project this one was copied or moved from, so fetchloom places nothing through it\n",
+            real(target)?
+        ),
+        "help: if this is a copy, give it a data folder of its own: the cache keeps each file's bytes once. if you moved the project here and no other copy uses that folder, delete those .gitignore files, and sync makes them again\n".to_owned(),
+    ])
+}
+
+/// a copy of a project whose data folder is a link, as `cp -a` makes one beside the original, keeps
+/// the link to the folder the original still uses, with a state whose markers name that folder's
+/// datasets. a copied state grants nothing there: the copy's sync, add, path and remove refuse the
+/// folder as the data folder of the project it was copied or moved from, and the original's files
+/// stay as they are.
+#[test]
+fn a_copy_never_takes_over_its_originals_linked_data_folder() -> Result {
+    let sandbox = Sandbox::new()?;
+    let scratch = sandbox.folder("scratch")?;
+    let target = scratch.join("a-data");
+    fs::create_dir(&target)?;
+    let original = sandbox.work();
+    if link_folder(&target, &original.join("data")).is_err() {
+        return crate::support::skipped("symlinks", "no symbolic link can be made here");
+    }
+    ok(&sandbox.run(&[
+        "settings",
+        "set",
+        "data_links",
+        &scratch.display().to_string(),
+    ])?)?;
+    let routes = Routes::start(vec![
+        ("/iris.csv".to_owned(), file(IRIS, "\"1\"")),
+        ("/wine.csv".to_owned(), file(b"wine\n", "\"2\"")),
+    ])?;
+    sandbox.allow(&routes.url);
+    ok(&sandbox.run(&["add", &format!("{}/iris.csv", routes.url), "--as", "iris"])?)?;
+    let copy = copied_with_link(&sandbox, &original, "copy", &target)?;
+    let before = listing(&target)?;
+    let wine = format!("{}/wine.csv", routes.url);
+    let said = taken_over(&target, "iris/.gitignore")?;
+    for args in [
+        &["sync"][..],
+        &["add", &wine, "--as", "wine"],
+        &["path", "iris"],
+        &["remove", "iris"],
+    ] {
+        let output = sandbox.command_in(&copy, args).output()?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(50), "{args:?}: {stderr}");
+        assert!(
+            said.iter().all(|line| stderr.contains(line.as_str())),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(listing(&target)?, before, "{args:?}");
+    }
+    let status = sandbox.run(&["--offline", "status"])?;
+    let stderr = text(&status.stderr)?;
+    assert!(
+        stderr.contains("Ok everything matches data.lock"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// a project root moved to another disk reads its state as another folder's, as a copy's, so its
+/// data link to the folder it used refuses the first follow alike. once the person, knowing no
+/// other copy uses that folder, deletes the .gitignore files the refusal names, sync takes the
+/// folder and makes them again.
+#[test]
+fn a_moved_project_root_takes_its_linked_folder_once_its_markers_go() -> Result {
+    let sandbox = Sandbox::new()?;
+    let scratch = sandbox.folder("scratch")?;
+    let target = scratch.join("a-data");
+    fs::create_dir(&target)?;
+    let before = sandbox.folder("before")?;
+    if link_folder(&target, &before.join("data")).is_err() {
+        return crate::support::skipped("symlinks", "no symbolic link can be made here");
+    }
+    ok(&sandbox.run(&[
+        "settings",
+        "set",
+        "data_links",
+        &scratch.display().to_string(),
+    ])?)?;
+    let routes = Routes::start(vec![("/iris.csv".to_owned(), file(IRIS, "\"1\""))])?;
+    sandbox.allow(&routes.url);
+    let added = sandbox
+        .command_in(
+            &before,
+            &["add", &format!("{}/iris.csv", routes.url), "--as", "iris"],
+        )
+        .output()?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let moved = copied_with_link(&sandbox, &before, "moved", &target)?;
+    unlink(&before.join("data"))?;
+    fs::remove_dir_all(&before)?;
+    let refused = sandbox.command_in(&moved, &["sync"]).output()?;
+    let stderr = text(&refused.stderr)?;
+    assert_eq!(refused.status.code(), Some(50), "{stderr}");
+    let said = taken_over(&target, "iris/.gitignore")?;
+    assert!(
+        said.iter().all(|line| stderr.contains(line.as_str())),
+        "{stderr}"
+    );
+    let marker = target.join("iris").join(".gitignore");
+    fs::remove_file(&marker)?;
+    let synced = sandbox.command_in(&moved, &["sync"]).output()?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    assert_eq!(crate::support::marker(&marker)?, b"*\n");
+    assert_eq!(fs::read(target.join("iris").join("iris.csv"))?, IRIS);
+    assert_eq!(recorded(&moved, "data")?, Some(resolved(&target)?));
+    Ok(())
+}
+
+/// a project's own state records its dataset folders by their path in the project, so one that
+/// points its own data link at another project's folder finds that project's markers where it
+/// records its own. a marker names the project that wrote it, and a first follow takes only those
+/// naming this one, so its sync and remove refuse that folder and leave it as it was.
+#[test]
+fn a_link_repointed_at_another_projects_folder_is_refused() -> Result {
+    let sandbox = Sandbox::new()?;
+    let scratch = sandbox.folder("scratch")?;
+    let (theirs, ours) = (scratch.join("a-data"), scratch.join("b-data"));
+    fs::create_dir(&theirs)?;
+    fs::create_dir(&ours)?;
+    let other = sandbox.folder("a")?;
+    let data = sandbox.work().join("data");
+    if link_folder(&theirs, &other.join("data")).is_err() {
+        return crate::support::skipped("symlinks", "no symbolic link can be made here");
+    }
+    link_folder(&ours, &data)?;
+    ok(&sandbox.run(&[
+        "settings",
+        "set",
+        "data_links",
+        &scratch.display().to_string(),
+    ])?)?;
+    let routes = Routes::start(vec![("/iris.csv".to_owned(), file(IRIS, "\"1\""))])?;
+    sandbox.allow(&routes.url);
+    let link = format!("{}/iris.csv", routes.url);
+    let added = sandbox
+        .command_in(&other, &["add", &link, "--as", "iris"])
+        .output()?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    ok(&sandbox.run(&["add", &link, "--as", "iris"])?)?;
+    unlink(&data)?;
+    link_folder(&theirs, &data)?;
+    let before = listing(&theirs)?;
+    for args in [&["sync"][..], &["remove", "iris"]] {
+        let output = sandbox.run(args)?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(50), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                " is a link to {}, where iris/.gitignore marks another project's or another copy's dataset folder, so fetchloom places nothing through it\n",
+                real(&theirs)?
+            )),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(listing(&theirs)?, before, "{args:?}");
+    }
+    let status = sandbox
+        .command_in(&other, &["--offline", "status"])
+        .output()?;
+    let stderr = text(&status.stderr)?;
+    assert!(
+        stderr.contains("Ok everything matches data.lock"),
+        "{stderr}"
+    );
     Ok(())
 }
 
@@ -495,6 +865,8 @@ fn an_empty_folder_a_link_leads_to_is_followed_and_recorded() -> Result {
 
 /// a recorded link pointed at another folder is followed only as at first: one holding files this
 /// project did not place is refused and left as it was, and the folder recorded is still followed.
+/// an edit told of at the same path is no match for a file there of the same size, as its time is
+/// another.
 #[test]
 fn a_recorded_link_pointed_at_a_populated_folder_is_refused() -> Result {
     let sandbox = Sandbox::new()?;
@@ -511,18 +883,38 @@ fn a_recorded_link_pointed_at_a_populated_folder_is_refused() -> Result {
         "data_links",
         &scratch.display().to_string(),
     ])?)?;
-    let routes = Routes::start(vec![("/iris.csv".to_owned(), file(IRIS, "\"1\""))])?;
+    let routes = Routes::start(vec![
+        ("/iris.csv".to_owned(), file(IRIS, "\"1\"")),
+        ("/wine.csv".to_owned(), file(b"wine\n", "\"2\"")),
+    ])?;
     sandbox.allow(&routes.url);
     ok(&sandbox.run(&["add", &format!("{}/iris.csv", routes.url), "--as", "iris"])?)?;
+    let edited = target.join("iris").join("iris.csv");
+    delete(&edited)?;
+    fs::write(&edited, b"edited\n")?;
+    let told = sandbox.run(&["--offline", "sync"])?;
+    let said = text(&told.stderr)?;
+    assert!(
+        said.contains("warning: data/iris/iris.csv has changed, so it stays\n"),
+        "{said}"
+    );
     let other = scratch.join("someone");
     fs::create_dir_all(other.join("iris"))?;
-    fs::write(other.join("iris").join("iris.csv"), b"theirs\n")?;
+    let theirs = other.join("iris").join("iris.csv");
+    fs::write(&theirs, b"theirs\n")?;
+    let later = fs::metadata(&edited)?.modified()? + std::time::Duration::from_secs(1);
+    fs::File::options()
+        .write(true)
+        .open(&theirs)?
+        .set_modified(later)?;
     unlink(&data)?;
     link_folder(&other, &data)?;
     let before = listing(&other)?;
+    let wine = format!("{}/wine.csv", routes.url);
     for args in [
         &["--offline", "sync"][..],
         &["--offline", "sync", "--force"],
+        &["add", &wine, "--as", "wine"],
     ] {
         let output = sandbox.run(args)?;
         let stderr = text(&output.stderr)?;
@@ -704,7 +1096,8 @@ fn a_pipelines_files_written_before_the_first_follow_stay() -> Result {
 
 /// a file downloaded by hand to the path data.lock pins, before the link's first follow, is taken
 /// as placed when it holds the pinned bytes, as a copied project's files are; one holding other
-/// bytes is what `sync --force` would replace, so the first follow refuses the folder.
+/// bytes, or a file where data.lock pins a folder, is what `sync --force` would replace, so the
+/// first follow refuses the folder.
 #[test]
 fn a_file_downloaded_by_hand_is_adopted_only_with_the_pinned_bytes() -> Result {
     let sandbox = Sandbox::new()?;
@@ -724,34 +1117,239 @@ fn a_file_downloaded_by_hand_is_adopted_only_with_the_pinned_bytes() -> Result {
         "data_links",
         &scratch.display().to_string(),
     ])?)?;
-    for (bytes, adopted) in [(IRIS, true), (b"mine\n".as_slice(), false)] {
-        let target = scratch.join(if adopted { "pinned" } else { "other" });
-        fs::create_dir_all(target.join("iris"))?;
-        fs::write(target.join("iris").join("iris.csv"), bytes)?;
+    // each folder the link leads to in turn, the file put there, and why its first follow refuses
+    let cases: [(&str, &str, &[u8], Option<&str>); 3] = [
+        ("pinned", "iris/iris.csv", IRIS, None),
+        (
+            "other",
+            "iris/iris.csv",
+            b"mine\n",
+            Some(
+                "iris/iris.csv holds other bytes than data.lock pins, which `sync --force` would replace",
+            ),
+        ),
+        (
+            "in-the-way",
+            "iris",
+            b"mine\n",
+            Some("iris stands where data.lock pins a folder, which `sync --force` would remove"),
+        ),
+    ];
+    for (folder, file, bytes, refused) in cases {
+        let target = scratch.join(folder);
+        let put = target.join(file);
+        fs::create_dir_all(put.parent().unwrap_or(&target))?;
+        fs::write(&put, bytes)?;
         if data.exists() {
             unlink(&data)?;
         }
         link_folder(&target, &data)?;
         let output = sandbox.run(&["--offline", "sync"])?;
         let stderr = text(&output.stderr)?;
-        if adopted {
+        if let Some(why) = refused {
+            assert_eq!(output.status.code(), Some(50), "{folder}: {stderr}");
+            assert!(
+                stderr.contains(&format!(
+                    " is a link to {}, where {why}, so fetchloom places nothing through it\n",
+                    real(&target)?
+                )),
+                "{folder}: {stderr}"
+            );
+        } else {
             assert_eq!(output.status.code(), Some(0), "{stderr}");
             let status = sandbox.run(&["--offline", "status"])?;
             let said = text(&status.stderr)?;
             assert!(said.contains("Ok everything matches data.lock"), "{said}");
             assert_eq!(recorded(&sandbox.work(), "data")?, Some(resolved(&target)?));
-        } else {
-            assert_eq!(output.status.code(), Some(50), "{stderr}");
-            assert!(
-                stderr.contains(&format!(
-                    " is a link to {}, where iris/iris.csv holds other bytes than data.lock pins, which `sync --force` would replace, so fetchloom places nothing through it\n",
-                    real(&target)?
-                )),
-                "{stderr}"
-            );
         }
-        assert_eq!(fs::read(target.join("iris").join("iris.csv"))?, bytes);
+        assert_eq!(fs::read(&put)?, bytes, "{folder}");
     }
+    // a link where data.lock pins a folder holds nothing of the person's: no first follow refuses
+    // it, and `sync --force` takes the link away, never what it leads to, and places the file
+    let linked = scratch.join("linked");
+    let elsewhere = scratch.join("elsewhere");
+    fs::create_dir_all(&linked)?;
+    fs::create_dir_all(&elsewhere)?;
+    fs::write(elsewhere.join("notes.txt"), b"mine\n")?;
+    link_folder(&elsewhere, &linked.join("iris"))?;
+    unlink(&data)?;
+    link_folder(&linked, &data)?;
+    let kept = sandbox.run(&["--offline", "sync"])?;
+    let stderr = text(&kept.stderr)?;
+    assert!(!stderr.contains("places nothing through it"), "{stderr}");
+    assert_eq!(kept.status.code(), Some(0), "{stderr}");
+    ok(&sandbox.run(&["--offline", "sync", "--force"])?)?;
+    assert_eq!(fs::read(linked.join("iris").join("iris.csv"))?, IRIS);
+    assert_eq!(fs::read(elsewhere.join("notes.txt"))?, b"mine\n");
+    Ok(())
+}
+
+/// a person who fixed a header in place, which fetchloom told them it keeps, and later moves the
+/// data folder onto scratch keeping its times, as mv or rsync -a do, keeps working: the edit the
+/// state told of, by its path, size and time, is theirs, which only their own `sync --force` could
+/// touch, so the link's first follow takes the folder with it.
+#[test]
+fn a_told_edit_moved_with_its_data_folder_is_followed() -> Result {
+    let sandbox = Sandbox::new()?;
+    let scratch = sandbox.folder("scratch")?;
+    let probe = sandbox.work().join("probe");
+    if link_folder(&scratch, &probe).is_err() {
+        return crate::support::skipped("symlinks", "no symbolic link can be made here");
+    }
+    unlink(&probe)?;
+    let routes = Routes::start(vec![("/iris.csv".to_owned(), file(IRIS, "\"1\""))])?;
+    sandbox.allow(&routes.url);
+    ok(&sandbox.run(&["add", &format!("{}/iris.csv", routes.url), "--as", "iris"])?)?;
+    let data = sandbox.work().join("data");
+    let placed = data.join("iris").join("iris.csv");
+    delete(&placed)?;
+    fs::write(&placed, b"sl,sw,pl,pw,species\n")?;
+    let told = sandbox.run(&["--offline", "sync"])?;
+    let said = text(&told.stderr)?;
+    assert!(
+        said.contains("warning: data/iris/iris.csv has changed, so it stays\n"),
+        "{said}"
+    );
+    let moved = scratch.join("project-data");
+    fs::rename(&data, &moved)?;
+    link_folder(&moved, &data)?;
+    ok(&sandbox.run(&[
+        "settings",
+        "set",
+        "data_links",
+        &scratch.display().to_string(),
+    ])?)?;
+    let synced = sandbox.run(&["--offline", "sync"])?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("places nothing through it"), "{stderr}");
+    assert_eq!(
+        fs::read(moved.join("iris").join("iris.csv"))?,
+        b"sl,sw,pl,pw,species\n"
+    );
+    assert_eq!(recorded(&sandbox.work(), "data")?, Some(resolved(&moved)?));
+    Ok(())
+}
+
+/// w1: an output its pipeline wrote again, changing one file and adding another, which sync told
+/// of and left whole, moves with its data folder onto scratch keeping its times: both files are
+/// the person's, as a told edit is, so the link's first follow takes the folder, and sync, an add
+/// and path work through it. pinned again, the files are the pin's, and their records go.
+#[test]
+fn a_told_output_change_moved_with_its_data_folder_is_followed() -> Result {
+    let sandbox = Sandbox::new()?;
+    let scratch = sandbox.folder("scratch")?;
+    let probe = sandbox.work().join("probe");
+    if link_folder(&scratch, &probe).is_err() {
+        return crate::support::skipped("symlinks", "no symbolic link can be made here");
+    }
+    unlink(&probe)?;
+    let data = sandbox.work().join("data");
+    let processed = data.join("processed");
+    fs::create_dir_all(&processed)?;
+    fs::write(processed.join("features.csv"), b"x,y\n")?;
+    ok(&sandbox.run(&["add", "data/processed", "--as", "processed"])?)?;
+    fs::write(processed.join("features.csv"), b"x,y,z\n")?;
+    fs::write(processed.join("fig.svg"), b"<svg/>\n")?;
+    let told = sandbox.run(&["sync"])?;
+    let said = text(&told.stderr)?;
+    assert!(
+        said.contains(
+            "warning: data/processed changed since processed was pinned: 1 file changed, 1 added"
+        ),
+        "{said}"
+    );
+    let moved = scratch.join("project-data");
+    fs::rename(&data, &moved)?;
+    link_folder(&moved, &data)?;
+    ok(&sandbox.run(&[
+        "settings",
+        "set",
+        "data_links",
+        &scratch.display().to_string(),
+    ])?)?;
+    let routes = Routes::start(vec![("/iris.csv".to_owned(), file(IRIS, "\"1\""))])?;
+    sandbox.allow(&routes.url);
+    let link = format!("{}/iris.csv", routes.url);
+    for args in [
+        &["sync"][..],
+        &["add", &link, "--as", "iris"],
+        &["path", "processed"],
+    ] {
+        let output = sandbox.run(args)?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+    }
+    assert_eq!(
+        fs::read(moved.join("processed").join("features.csv"))?,
+        b"x,y,z\n"
+    );
+    assert_eq!(
+        fs::read(moved.join("processed").join("fig.svg"))?,
+        b"<svg/>\n"
+    );
+    let edits = || -> Result<usize> {
+        let state = fs::read(sandbox.work().join(".fetchloom").join("state"))?;
+        let state: serde_json::Value = serde_json::from_slice(&state)?;
+        Ok(state["told"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|told| {
+                told.as_str()
+                    .is_some_and(|told| told.starts_with("edit:data/processed/"))
+            })
+            .count())
+    };
+    assert_eq!(edits()?, 2);
+    ok(&sandbox.run(&["add", "data/processed", "--as", "processed", "--yes"])?)?;
+    assert_eq!(edits()?, 0);
+    Ok(())
+}
+
+/// once a link's first follow is recorded, the folder is this project's data folder as any other:
+/// a person's edit of a pinned file and a pipeline's new file in an output's folder are told as
+/// anywhere, and no sync refuses the link for them.
+#[test]
+fn a_recorded_link_takes_edits_as_any_data_folder() -> Result {
+    let sandbox = Sandbox::new()?;
+    let scratch = sandbox.folder("scratch")?;
+    let target = scratch.join("project-data");
+    fs::create_dir(&target)?;
+    let data = sandbox.work().join("data");
+    if link_folder(&target, &data).is_err() {
+        return crate::support::skipped("symlinks", "no symbolic link can be made here");
+    }
+    ok(&sandbox.run(&[
+        "settings",
+        "set",
+        "data_links",
+        &scratch.display().to_string(),
+    ])?)?;
+    let routes = Routes::start(vec![("/iris.csv".to_owned(), file(IRIS, "\"1\""))])?;
+    sandbox.allow(&routes.url);
+    ok(&sandbox.run(&["add", &format!("{}/iris.csv", routes.url), "--as", "iris"])?)?;
+    fs::create_dir(data.join("processed"))?;
+    fs::write(data.join("processed").join("clean.csv"), b"clean\n")?;
+    ok(&sandbox.run(&["add", "data/processed", "--as", "processed"])?)?;
+    assert_eq!(recorded(&sandbox.work(), "data")?, Some(resolved(&target)?));
+    let placed = data.join("iris").join("iris.csv");
+    delete(&placed)?;
+    fs::write(&placed, b"sl,sw,pl,pw,species\n")?;
+    fs::write(data.join("processed").join("new.csv"), b"new\n")?;
+    let synced = sandbox.run(&["--offline", "sync"])?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("warning: data/iris/iris.csv has changed, so it stays\n"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("warning: data/processed changed since processed was pinned: "),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&placed)?, b"sl,sw,pl,pw,species\n");
+    assert_eq!(fs::read(data.join("processed").join("new.csv"))?, b"new\n");
     Ok(())
 }
 
@@ -797,74 +1395,89 @@ fn a_cookiecutter_data_folder_on_scratch_is_followed() -> Result {
     Ok(())
 }
 
-/// a file in the folder of an output this project declares that no pin of the output places is
-/// what `sync --force` deletes, as the output's snapshot lacks it, so a link's first follow refuses
-/// the folder holding it; git's placeholder there is no file of the output. pinning that folder
-/// again claims the file, and the link is followed then.
+/// a file in the folder of an output this project declares that `sync --force` would harm, one no
+/// pin of the output places, which it deletes as the output's snapshot lacks it, or a rerun's at a
+/// path the pin holds, which it replaces, refuses a link's first follow of the folder holding it,
+/// with help naming the pin of the folder again; git's placeholder there is no file of the output.
+/// pinning that folder again claims the file, and the link is followed then.
 #[test]
-fn a_stray_file_in_an_outputs_folder_refuses_the_first_follow() -> Result {
-    let sandbox = Sandbox::new()?;
-    let scratch = sandbox.folder("scratch")?;
-    let target = scratch.join("project-data");
-    let processed = target.join("processed");
-    fs::create_dir_all(&processed)?;
-    if link_folder(&target, &sandbox.work().join("data")).is_err() {
-        return crate::support::skipped("symlinks", "no symbolic link can be made here");
-    }
-    let origin = sandbox.folder("origin")?;
-    fs::create_dir_all(origin.join("data").join("processed"))?;
-    fs::write(
-        origin.join("data").join("processed").join("clean.csv"),
-        b"clean\n",
-    )?;
-    let pinned = sandbox
-        .command_in(&origin, &["add", "data/processed", "--as", "processed"])
-        .output()?;
-    assert_eq!(pinned.status.code(), Some(0), "{}", text(&pinned.stderr)?);
-    for name in ["data.toml", "data.lock"] {
-        fs::copy(origin.join(name), sandbox.work().join(name))?;
-    }
-    fs::write(processed.join("clean.csv"), b"clean\n")?;
-    fs::write(processed.join(".gitkeep"), b"")?;
-    fs::write(processed.join("stray.csv"), b"mine\n")?;
-    ok(&sandbox.run(&[
-        "settings",
-        "set",
-        "data_links",
-        &scratch.display().to_string(),
-    ])?)?;
-    let before = listing(&target)?;
-    for args in [
-        &["--offline", "sync"][..],
-        &["--offline", "sync", "--force", "processed"],
+fn a_file_force_would_harm_in_an_outputs_folder_refuses_the_first_follow() -> Result {
+    for (file, bytes, harm) in [
+        (
+            "stray.csv",
+            &b"mine\n"[..],
+            "processed/stray.csv is in an output's folder though no pin places it, which `sync --force` would delete",
+        ),
+        (
+            "clean.csv",
+            b"rerun\n",
+            "processed/clean.csv holds other bytes than data.lock pins, which `sync --force` would replace",
+        ),
     ] {
-        let output = sandbox.run(args)?;
-        let stderr = text(&output.stderr)?;
-        assert_eq!(output.status.code(), Some(50), "{args:?}: {stderr}");
-        assert!(
-            stderr.contains(&format!(
-                " is a link to {}, where processed/stray.csv is in an output's folder though no pin places it, which `sync --force` would delete, so fetchloom places nothing through it\n",
-                real(&target)?
-            )),
-            "{args:?}: {stderr}"
-        );
-        assert!(
-            stderr.contains("help: point the link at a folder of this project's own, or keep that file by moving it out of the output's folder or by pinning the folder again with `fetchloom add data/processed --as processed`\n"),
-            "{args:?}: {stderr}"
-        );
-        assert_eq!(listing(&target)?, before, "{args:?}");
+        let sandbox = Sandbox::new()?;
+        let scratch = sandbox.folder("scratch")?;
+        let target = scratch.join("project-data");
+        let processed = target.join("processed");
+        fs::create_dir_all(&processed)?;
+        if link_folder(&target, &sandbox.work().join("data")).is_err() {
+            return crate::support::skipped("symlinks", "no symbolic link can be made here");
+        }
+        let origin = sandbox.folder("origin")?;
+        fs::create_dir_all(origin.join("data").join("processed"))?;
+        fs::write(
+            origin.join("data").join("processed").join("clean.csv"),
+            b"clean\n",
+        )?;
+        let pinned = sandbox
+            .command_in(&origin, &["add", "data/processed", "--as", "processed"])
+            .output()?;
+        assert_eq!(pinned.status.code(), Some(0), "{}", text(&pinned.stderr)?);
+        for name in ["data.toml", "data.lock"] {
+            fs::copy(origin.join(name), sandbox.work().join(name))?;
+        }
+        fs::write(processed.join("clean.csv"), b"clean\n")?;
+        fs::write(processed.join(".gitkeep"), b"")?;
+        fs::write(processed.join(file), bytes)?;
+        ok(&sandbox.run(&[
+            "settings",
+            "set",
+            "data_links",
+            &scratch.display().to_string(),
+        ])?)?;
+        let before = listing(&target)?;
+        for args in [
+            &["--offline", "sync"][..],
+            &["--offline", "sync", "--force", "processed"],
+        ] {
+            let output = sandbox.run(args)?;
+            let stderr = text(&output.stderr)?;
+            assert_eq!(output.status.code(), Some(50), "{args:?}: {stderr}");
+            assert!(
+                stderr.contains(&format!(
+                    " is a link to {}, where {harm}, so fetchloom places nothing through it\n",
+                    real(&target)?
+                )),
+                "{args:?}: {stderr}"
+            );
+            assert!(
+                stderr.contains("help: point the link at a folder of this project's own, or keep that file by moving it out of the output's folder or by pinning the folder again with `fetchloom add ./data/processed --as processed`\n"),
+                "{args:?}: {stderr}"
+            );
+            assert_eq!(listing(&target)?, before, "{args:?}");
+        }
+        ok(&sandbox.run(&["add", "./data/processed", "--as", "processed", "--yes"])?)?;
+        let synced = sandbox.run(&["--offline", "sync"])?;
+        assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+        assert_eq!(fs::read(processed.join(file))?, bytes);
+        assert_eq!(recorded(&sandbox.work(), "data")?, Some(resolved(&target)?));
     }
-    ok(&sandbox.run(&["add", "data/processed", "--as", "processed", "--yes"])?)?;
-    let synced = sandbox.run(&["--offline", "sync"])?;
-    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
-    assert_eq!(fs::read(processed.join("stray.csv"))?, b"mine\n");
-    assert_eq!(recorded(&sandbox.work(), "data")?, Some(resolved(&target)?));
     Ok(())
 }
 
-/// a .gitignore in fetchloom's own marker form that this project's state does not record marks a
-/// dataset folder of another fetchloom project, so a first follow refuses the folder holding it,
-/// whatever else lies beside it.
+/// a .gitignore in fetchloom's own marker form that this project's state does not record marks
+/// another project's or another copy's dataset folder, so a first follow refuses the folder holding it,
+/// whatever else lies beside it: a fresh link's, and a settled project's whose data folder moved
+/// there, which a sync with nothing to place checks as well.
 #[test]
 fn a_folder_another_projects_marker_holds_is_refused() -> Result {
     let sandbox = Sandbox::new()?;
@@ -891,12 +1504,127 @@ fn a_folder_another_projects_marker_holds_is_refused() -> Result {
     assert_eq!(output.status.code(), Some(50), "{stderr}");
     assert!(
         stderr.contains(&format!(
-            " is a link to {}, where results/.gitignore marks a dataset folder of another fetchloom project, so fetchloom places nothing through it\n",
+            " is a link to {}, where results/.gitignore marks another project's or another copy's dataset folder, so fetchloom places nothing through it\n",
             real(&target)?
         )),
         "{stderr}"
     );
     assert_eq!(listing(&target)?, before);
+    // an output folder's marker names its files after a first line of fetchloom's own
+    fs::write(
+        target.join("results").join(".gitignore"),
+        b"# fetchloom keeps the dataset files placed here out of git, and rewrites this list as they change\n/table.csv\n",
+    )?;
+    unlink(&data)?;
+    ok(&sandbox.run(&["add", &format!("{}/iris.csv", routes.url), "--as", "iris"])?)?;
+    let moved = scratch.join("moved");
+    fs::rename(&data, &moved)?;
+    fs::rename(target.join("results"), moved.join("results"))?;
+    link_folder(&moved, &data)?;
+    let before = listing(&moved)?;
+    let synced = sandbox.run(&["--offline", "sync"])?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(50), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            " is a link to {}, where results/.gitignore marks another project's or another copy's dataset folder, so fetchloom places nothing through it\n",
+            real(&moved)?
+        )),
+        "{stderr}"
+    );
+    assert_eq!(listing(&moved)?, before);
+    Ok(())
+}
+
+/// a data folder copied from another clone of the project, as rsync brings a laptop's to a
+/// cluster's scratch, holds markers naming that clone. a first follow refuses them as another
+/// project's or another copy's, and the help's one step, deleting them when no other project or
+/// copy places files there, lets sync take the folder and its files.
+#[test]
+fn a_data_folder_another_clone_filled_is_taken_once_its_markers_go() -> Result {
+    let sandbox = Sandbox::new()?;
+    let scratch = sandbox.folder("scratch")?;
+    let laptop = sandbox.folder("laptop")?;
+    let routes = Routes::start(vec![
+        ("/iris.csv".to_owned(), file(IRIS, "\"1\"")),
+        ("/pets.csv".to_owned(), file(b"name\nrex\n", "\"2\"")),
+    ])?;
+    sandbox.allow(&routes.url);
+    for name in ["iris", "pets"] {
+        let link = format!("{}/{name}.csv", routes.url);
+        let added = sandbox
+            .command_in(&laptop, &["add", &link, "--as", name])
+            .output()?;
+        assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    }
+    for name in ["data.toml", "data.lock"] {
+        fs::copy(laptop.join(name), sandbox.work().join(name))?;
+    }
+    let target = scratch.join("data");
+    crate::copied::copy_tree(&laptop.join("data"), &target)?;
+    if link_folder(&target, &sandbox.work().join("data")).is_err() {
+        return crate::support::skipped("symlinks", "no symbolic link can be made here");
+    }
+    ok(&sandbox.run(&[
+        "settings",
+        "set",
+        "data_links",
+        &scratch.display().to_string(),
+    ])?)?;
+    let before = listing(&target)?;
+    let refused = sandbox.run(&["sync"])?;
+    let stderr = text(&refused.stderr)?;
+    assert_eq!(refused.status.code(), Some(50), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            " is a link to {}, where iris/.gitignore and pets/.gitignore mark other projects' or other copies' dataset folders, so fetchloom places nothing through it\n",
+            real(&target)?
+        )) && stderr.contains(
+            "help: point the link at a folder of this project's own, or delete those .gitignore files if no other project or copy places files there now\n"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(listing(&target)?, before);
+    for name in ["iris", "pets"] {
+        fs::remove_file(target.join(name).join(".gitignore"))?;
+    }
+    let synced = sandbox.run(&["sync"])?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    assert_eq!(
+        crate::support::marker(&target.join("iris").join(".gitignore"))?,
+        b"*\n"
+    );
+    assert_eq!(fs::read(target.join("iris").join("iris.csv"))?, IRIS);
+    assert_eq!(recorded(&sandbox.work(), "data")?, Some(resolved(&target)?));
+    Ok(())
+}
+
+/// an output's capture claims the folder it pins, so a capture that is a link's first follow takes
+/// the folder with a marker of fetchloom's form in it, as a renamed output folder carries its own.
+#[test]
+fn a_capture_claims_a_marker_in_the_folder_it_pins() -> Result {
+    let sandbox = Sandbox::new()?;
+    let scratch = sandbox.folder("scratch")?;
+    let target = scratch.join("project-data");
+    fs::create_dir_all(target.join("results"))?;
+    fs::write(target.join("results").join(".gitignore"), b"*\n")?;
+    fs::write(target.join("results").join("table.csv"), b"a,b\n1,2\n")?;
+    if link_folder(&target, &sandbox.work().join("data")).is_err() {
+        return crate::support::skipped("symlinks", "no symbolic link can be made here");
+    }
+    ok(&sandbox.run(&[
+        "settings",
+        "set",
+        "data_links",
+        &scratch.display().to_string(),
+    ])?)?;
+    let pinned = sandbox.run(&["add", "data/results", "--as", "results"])?;
+    assert_eq!(pinned.status.code(), Some(0), "{}", text(&pinned.stderr)?);
+    assert_eq!(
+        fs::read(target.join("results").join("table.csv"))?,
+        b"a,b\n1,2\n"
+    );
+    assert_eq!(recorded(&sandbox.work(), "data")?, Some(resolved(&target)?));
     Ok(())
 }
 

@@ -213,6 +213,12 @@ pub(crate) struct ChangedOutput {
     pub(crate) change: String,
     /// whether an earlier run told of this change, so this one only counts it.
     pub(crate) told: bool,
+    /// its files a run leaves as they are, at pinned paths or added, as edits are told of, so a
+    /// folder moved keeping their times keeps them the person's.
+    pub(crate) edits: Vec<String>,
+    /// whether nothing is at its folder, as after a move or a run that deleted it, so pinning
+    /// what it holds now pins nothing.
+    pub(crate) gone: bool,
 }
 
 impl ChangedOutput {
@@ -227,7 +233,16 @@ impl ChangedOutput {
             removed: 0,
             change: String::new(),
             told: false,
+            edits: Vec::new(),
+            gone: false,
         }
+    }
+
+    /// this output, as its folder in the project at `root` is there or gone.
+    pub(crate) fn looked_at(mut self, root: &Path) -> Self {
+        self.gone = fs::symlink_metadata(native(root, &self.at))
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+        self
     }
 
     /// this output with what changed, `changes`, as a run tells it once, and whether one did.
@@ -247,6 +262,15 @@ impl ChangedOutput {
     fn is_changed(&self) -> bool {
         self.changed + self.added + self.removed > 0
     }
+}
+
+/// how the output `name` comes back once its folder is gone: `sync --force` puts back the files it
+/// pins, and a folder moved on purpose is named in data.toml.
+pub(crate) fn ways_back(name: &str) -> String {
+    format!(
+        "`{}` puts back the files {name} pins, or if you moved it, set at = \"<new folder>\" for {name} in data.toml",
+        crate::suggested::command(&format!("sync --force {name}"))
+    )
 }
 
 /// `1 file changed, 2 added, 1 removed` for these counts of files, leaving out what is none.
@@ -488,10 +512,14 @@ pub(crate) struct Kept {
     /// it keeps an earlier version, as after a rebuild or an upgrade.
     #[serde(skip)]
     pub(crate) earlier: bool,
-    /// for reason `changed`, whether an earlier run told of this edit while the file looked as it
-    /// does now, so this one only counts it.
+    /// for reasons `changed` and `foreign`, whether an earlier run told of this file while it
+    /// looked as it does now, so this one only counts it.
     #[serde(skip)]
     pub(crate) told: bool,
+    /// for reason `foreign`, whether the state a copy of the project brought told of this very
+    /// edit, so its help is a kept edit's: words only, as anyone could have written that state.
+    #[serde(skip)]
+    pub(crate) copied_edit: bool,
 }
 
 impl Kept {
@@ -503,11 +531,12 @@ impl Kept {
             dataset: None,
             earlier: false,
             told: false,
+            copied_edit: false,
         }
     }
 
     fn of(target: &Target, reason: Reason, survey: &Survey) -> Kept {
-        let told = reason == Reason::Changed
+        let told = matches!(reason, Reason::Changed | Reason::Foreign)
             && survey.disk.get(&target.path).is_some_and(|look| {
                 let edit = edited(&target.path, look);
                 survey.state.told.has(Once::Edit, &edit)
@@ -536,7 +565,8 @@ fn edited_path(edit: &str) -> &str {
 }
 
 /// records in `state` what `placement` told once, so later runs stay quiet of it: each edit kept,
-/// with how its file looks on `disk`, each change of an output left whole, each folder told how to
+/// and each file kept as fetchloom did not place it, with how its file looks on `disk`, each change
+/// of an output left whole, with how each file it changed or added looks, each folder told how to
 /// keep away, the data folder told how to keep elsewhere, an R package told where raw files go,
 /// each folder told it is too full to name, why files were copied on the data folder's disk, the
 /// lines of the markers made, and whether git keeps the folder of an output pinned now, as
@@ -552,8 +582,14 @@ fn note_told(
     let edits: HashSet<String> = placement
         .kept
         .iter()
-        .filter(|kept| kept.reason == Reason::Changed)
+        .filter(|kept| matches!(kept.reason, Reason::Changed | Reason::Foreign))
         .filter_map(|kept| Some(edited(&kept.path, disk.get(&kept.path)?)))
+        .chain(
+            placement
+                .changed_outputs
+                .iter()
+                .flat_map(|output| output.edits.iter().cloned()),
+        )
         .collect();
     let folders: BTreeSet<String> = manifest
         .datasets
@@ -574,9 +610,11 @@ fn note_told(
     let told = &mut state.told;
     let mut changed = told.retain(Once::Edit, |edit| {
         edits.contains(edit)
-            || files
-                .get(edited_path(edit))
-                .is_some_and(|placed| !scope.includes(&placed.dataset))
+            || match files.get(edited_path(edit)) {
+                Some(placed) => !scope.includes(&placed.dataset),
+                // one fetchloom did not place is forgotten only by a run over every dataset
+                None => *scope != Scope::All,
+            }
     });
     // an output the run did not look at keeps what was told of it
     changed |= told.retain(Once::Output, |change| {
@@ -634,6 +672,23 @@ fn note_told(
         None => {}
     }
     changed
+}
+
+/// marks each file of `kept` fetchloom did not place, never told of here, whose very edit the
+/// state a copy of the project brought told of while the file looked as it does now, so its help
+/// is a kept edit's. that state only chooses words: anyone could have written it. it is read with
+/// the survey, before a run writes this folder's own state.
+fn copied_edits(survey: &Survey, kept: &mut [Kept]) {
+    let told = &survey.state.copied.told;
+    for kept in kept
+        .iter_mut()
+        .filter(|kept| kept.reason == Reason::Foreign && !kept.told)
+    {
+        kept.copied_edit = survey
+            .disk
+            .get(&kept.path)
+            .is_some_and(|look| told.has(Once::Edit, &edited(&kept.path, look)));
+    }
 }
 
 /// the folders of `wanted` that `contents` gives no marker, as too full to name, that no run
@@ -1351,6 +1406,7 @@ impl<'a> Placing<'a> {
             }
         }
         self.preview_marks(&mut preview.placement);
+        copied_edits(&self.survey, &mut preview.placement.kept);
         preview
     }
 
@@ -1371,7 +1427,7 @@ impl<'a> Placing<'a> {
     /// notes in `placement` the dataset folders a run would keep out of git, and those whose own
     /// .gitignore it would place.
     fn preview_marks(&self, placement: &mut Placement) {
-        let wanted = mark::wanted(self.manifest, &self.targets, &self.actions);
+        let wanted = mark::wanted(self.manifest, &self.targets, &self.actions, &self.elsewhere);
         let contents = mark::contents(
             self.manifest,
             &self.targets,
@@ -1573,7 +1629,7 @@ impl<'a> Placing<'a> {
         // the state written ahead must not vouch for the size and time an edit kept
         survey.smudge_edited();
         let contents = mark::contents(manifest, &targets, (&survey, (&unknown, &waiting)));
-        let wanted_marks = mark::wanted(manifest, &targets, &actions);
+        let wanted_marks = mark::wanted(manifest, &targets, &actions, &placement.elsewhere);
         placement.unnamed = untold_unnamed(&survey.state, &wanted_marks, &contents);
         let (to_mark, marking) = mark::to_write(&mut survey, &wanted_marks, &contents);
         placement.unmarkable = mark::unmarkable(&project.root, manifest, &targets, &actions);
@@ -1597,6 +1653,7 @@ impl<'a> Placing<'a> {
             Ok((todo, adopted)) => (todo, adopted, None),
             Err(error) => (Vec::new(), true, Some(error)),
         };
+        copied_edits(&survey, &mut placement.kept);
         survey.smudge_edited();
         // before the files land, so git never sees a dataset's folder while it fills
         let (rewritten, made) = mark::write(
@@ -1606,6 +1663,7 @@ impl<'a> Placing<'a> {
             &to_mark.write,
             &contents,
         );
+        make_waiting(&project.root, manifest, &mut placer, &placement.elsewhere);
         placement.marked = mark::untold(&survey.state, &made);
         placement.kept_in_git = survey
             .git_keeps
@@ -1954,6 +2012,20 @@ pub(crate) fn untouched(
         unchanged: unchanged as u64,
         ..Placement::default()
     }))
+}
+
+/// makes the folder of each output of `elsewhere`, whose files this machine lacks, as a placed
+/// output's is made, so the pipeline run here writes into it and `path` names a folder that is
+/// there. one that cannot be made is left to that run.
+fn make_waiting(root: &Path, manifest: &Manifest, placer: &mut Placer, elsewhere: &[Elsewhere]) {
+    for left in elsewhere {
+        let folder = plan::folder(manifest, &left.name);
+        // the placer makes the folders above a path, so the marker's path stands for the folder
+        let inside = native(root, &super::disk::marker(&folder));
+        if let Err(err) = placer.check_folders(&inside, true) {
+            tracing::debug!(%folder, %err, "could not make the folder of an output made elsewhere");
+        }
+    }
 }
 
 /// whether the folder of an output holds a file no record names that the output would take in, as
@@ -2496,9 +2568,14 @@ fn write_ahead(
         }
     }
     // a first follow's record goes before any file, so a run cut off leaves no file of its own
-    // that the next run's first look takes for another's
+    // that the next run's first look takes for another's, and a new id before any marker names it
     let followed = survey.followed.iter().any(|link| link.first);
-    if placement.aside_names.is_empty() && replacing.is_empty() && !marking && !followed {
+    if placement.aside_names.is_empty()
+        && replacing.is_empty()
+        && !marking
+        && !followed
+        && !survey.fresh_id
+    {
         return Ok(());
     }
     let state = &mut survey.state;
@@ -3191,6 +3268,9 @@ fn changed_outputs(
             | Action::Unblock(_) => {
                 output.changed += 1;
                 changes.push(change("changed", path));
+                if let (Action::Leave(_), Some(look)) = (action, survey.disk.get(path)) {
+                    output.edits.push(edited(path, look));
+                }
             }
             // hashing found other bytes than the look tells, which is a change all the same, and
             // so is the author's file of another run, as after a branch switch
@@ -3235,6 +3315,7 @@ fn changed_outputs(
                 output.added += 1;
                 changes.push(change("added", path));
                 extras.push((path.clone(), output.name.clone()));
+                output.edits.push(edited(path, look));
             }
         }
     }
@@ -3242,7 +3323,7 @@ fn changed_outputs(
     let changed: Vec<ChangedOutput> = found
         .into_values()
         .filter(|(output, _)| output.is_changed())
-        .map(|(output, changes)| output.told_of(changes, &survey.state.told))
+        .map(|(output, changes)| output.told_of(changes, &survey.state.told).looked_at(root))
         .collect();
     let left: HashSet<&str> = changed.iter().map(|output| output.name.as_str()).collect();
     extras.retain(|(_, name)| left.contains(name.as_str()));
