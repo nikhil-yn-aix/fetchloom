@@ -2,16 +2,15 @@
 //! `sync --force` its help offers, could harm.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+#[cfg(unix)]
 use std::path::Path;
 
 use super::mark::{self, Whose};
-use super::{Action, Held, Reason, edited, held, local, passed_over, reads_as_target};
+use super::{Action, Reason, decide};
 use crate::cli::sync::disk::{Blocker, Entry, Mark, Survey, is_inside};
 use crate::error::Error;
-use crate::place;
 use crate::plan::Target;
 use crate::project::manifest::Manifest;
-use crate::project::state::{Look, Once};
 use crate::project::{Followed, Project, native};
 
 /// refuses the first follow of `link` before anything is written through it when the folder it
@@ -145,12 +144,7 @@ fn outputs_holding<'m>(
 ) -> Option<BTreeSet<(&'m str, &'m str)>> {
     paths
         .iter()
-        .map(|path| {
-            manifest.datasets.iter().find_map(|(name, entry)| {
-                let at = entry.at.as_deref()?;
-                is_inside(path, at).then_some((name.as_str(), at))
-            })
-        })
+        .map(|path| manifest.output_holding(path))
         .collect()
 }
 
@@ -179,7 +173,8 @@ fn keeping(project: &Project, outputs: &BTreeSet<(&str, &str)>, count: usize) ->
 /// refuses the first follow of `link` when the folder it leads to holds a marker of fetchloom's that
 /// names another project than this one, or none, as [`marked`] finds them, `named` listing them:
 /// one of the project this one was copied or moved from, as the copied state's id says, with the
-/// way out of each reading, or of another project or another copy.
+/// way out of each reading, or of another project, another copy or this project before its
+/// .fetchloom folder was lost.
 fn refuse_marked(
     project: &Project,
     survey: &Survey,
@@ -195,7 +190,7 @@ fn refuse_marked(
     let one = marked.len() == 1;
     if marked
         .values()
-        .all(|whose| matches!(whose, Whose::Project(id) if Some(id.as_str()) == copied))
+        .all(|whose| copied.is_some_and(|copied| whose.names(copied)))
     {
         let why = if one {
             "marks a dataset folder of the project this one was copied or moved from"
@@ -209,23 +204,29 @@ fn refuse_marked(
             "if this is a copy, give it a data folder of its own: the cache keeps each file's bytes once. if you moved the project here and no other copy uses that folder, delete those .gitignore files, and sync makes them again",
         ));
     }
-    let (why, those) = if one {
+    // a project that lost its .fetchloom folder lost its id too, so its own markers read alike
+    let (why, those, again) = if one {
         (
             "marks another project's or another copy's dataset folder",
             "that .gitignore",
+            "if it was this project's own, sync makes it again",
         )
     } else {
         (
             "mark other projects' or other copies' dataset folders",
             "those .gitignore files",
+            "if they were this project's own, sync makes them again",
         )
     };
     Err(refused(
         project,
         link,
-        &format!("where {} {why}", named(&paths)),
         &format!(
-            "point the link at a folder of this project's own, or delete {those} if no other project or copy places files there now"
+            "where {} {why}, or this project's own, from before its .fetchloom folder was lost",
+            named(&paths)
+        ),
+        &format!(
+            "point the link at a folder of this project's own, or delete {those} if no other project or copy places files there now: {again}"
         ),
     ))
 }
@@ -255,7 +256,7 @@ fn marked(
         .filter(|path| inside(path))
         .filter_map(|path| {
             let whose = mark::marker_of(&native(&project.root, &path))?;
-            let ours = matches!(&whose, Whose::Project(named) if Some(named.as_str()) == id);
+            let ours = id.is_some_and(|id| whose.names(id));
             (!ours).then_some((path, whose))
         })
         .collect()
@@ -281,6 +282,14 @@ fn replaced<'s>(
         if !inside(&target.path) {
             continue;
         }
+        let decided;
+        let action = if let Action::Unselected = action {
+            let path = native(&project.root, &target.path);
+            decided = decide(target, survey, false, &path)?.readable(&path)?;
+            &decided
+        } else {
+            action
+        };
         match action {
             Action::Overwrite(Reason::Foreign | Reason::Changed | Reason::Shared)
             | Action::Leave(Reason::Foreign | Reason::Changed | Reason::Shared)
@@ -291,19 +300,6 @@ fn replaced<'s>(
             Action::Unblock(blocker) | Action::Blocked(blocker) if unrecorded_file(blocker) => {
                 in_the_way.insert(blocker.path.clone());
             }
-            Action::Unselected => match survey.disk.get(&target.path) {
-                Some(look) => {
-                    let path = native(&project.root, &target.path);
-                    if !told(survey, &target.path) && other_bytes(target, look, survey, &path)? {
-                        replaced.insert(target.path.as_str());
-                    }
-                }
-                None => {
-                    if let Some(blocker) = survey.blocker(&target.path).filter(unrecorded_file) {
-                        in_the_way.insert(blocker.path);
-                    }
-                }
-            },
             _ => {}
         }
     }
@@ -313,29 +309,14 @@ fn replaced<'s>(
 /// whether the state told of the file at `path` as an edit while it looked as it does now, which
 /// makes it the person's own, moved with their folder.
 fn told(survey: &Survey, path: &str) -> bool {
-    survey
-        .disk
-        .get(path)
-        .is_some_and(|look| survey.state.told.has(Once::Edit, &edited(path, look)))
+    survey.told_edit(path, &survey.state.told)
 }
 
-/// whether the file at `path`, seen as `look`, holds other bytes than `target` pins, and than those
-/// the state records placing there when it looks as recorded no more, as a placing decides it.
-fn other_bytes(target: &Target, look: &Look, survey: &Survey, path: &Path) -> Result<bool, Error> {
-    match survey.state.files.get(&target.path) {
-        Some(placed) if placed.look == *look && !survey.edited.contains(&target.path) => Ok(false),
-        Some(placed) => Ok(held(target, placed, look, path) == Held::Other),
-        None => reads_as_target(target, look, path)
-            .map(|same| !same)
-            .map_err(|err| local(path, &err)),
-    }
-}
-
-/// the files `inside` takes in the folder of an output of `manifest` that no pin of `targets`
-/// places, the state does not record and no run told of as an edit while it looked as it does now,
-/// which `sync --force` deletes as the output's snapshot lacks them, each with its output's name and
-/// folder. what a system, git or a tool puts there, and what the output's patterns leave out, is
-/// no file of the output.
+/// the extra files of the outputs of `manifest` that `inside` takes, as no pin of `targets`
+/// places them, which `sync --force` deletes, each with its output's name and folder, but this
+/// project's own: those its state records, as the author's file of an earlier pin, and those a run
+/// told of as an edit while they looked as they do now. what `--force` deletes and what a first
+/// follow leaves to use are two questions; a copied state's records answer neither.
 fn deleted<'m, 's>(
     manifest: &'m Manifest,
     targets: &[Target],
@@ -343,27 +324,10 @@ fn deleted<'m, 's>(
     inside: &impl Fn(&str) -> bool,
 ) -> BTreeMap<&'s str, (&'m str, &'m str)> {
     let wanted: HashSet<&str> = targets.iter().map(|target| target.path.as_str()).collect();
-    let outputs: Vec<(&str, &str)> = manifest
-        .datasets
-        .iter()
-        .filter_map(|(name, entry)| Some((name.as_str(), entry.at.as_deref()?)))
-        .collect();
     survey
-        .disk
-        .keys()
-        .filter(|path| {
-            inside(path)
-                && !wanted.contains(path.as_str())
-                && !survey.state.files.contains_key(*path)
-                && !survey.state.aside.contains_key(*path)
-                && !told(survey, path)
-                && !survey.made_by_system(path)
-                && !place::is_copy_temporary(path.rsplit('/').next().unwrap_or(path))
-                && !passed_over(manifest, survey, path)
-        })
-        .filter_map(|path| {
-            let output = outputs.iter().find(|(_, at)| is_inside(path, at))?;
-            Some((path.as_str(), *output))
+        .output_extras(manifest, |path| wanted.contains(path))
+        .filter(|(path, _)| {
+            inside(path) && !survey.state.files.contains_key(*path) && !told(survey, path)
         })
         .collect()
 }

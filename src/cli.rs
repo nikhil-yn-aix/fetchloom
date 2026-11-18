@@ -561,37 +561,35 @@ fn open_cache() -> Result<Cache, Error> {
 /// add to, as a folder there that only its owner may write makes it.
 #[cfg(unix)]
 fn tell_unshared(output: &Output, root: &std::path::Path) {
-    if let Some(unshared) = crate::cache::unshared(root) {
-        static TOLD: std::sync::Once = std::sync::Once::new();
-        TOLD.call_once(|| {
-            output.warn_with(
-                Warning::CacheUnshared,
-                &unshared,
-                "whoever owns a folder the group cannot write gives the group its write with `chmod g+rwx`",
-            );
-        });
+    if let Some(unshared) = crate::cache::unshared(root)
+        && output.once("cache unshared")
+    {
+        output.warn_with(
+            Warning::CacheUnshared,
+            &unshared,
+            "whoever owns a folder the group cannot write gives the group its write with `chmod g+rwx`",
+        );
     }
 }
 
 /// warns once a run when the cache at `root` is another user's or others may write it.
 fn tell_exposed(output: &Output, root: &std::path::Path) {
-    if let Some(exposed) = crate::cache::exposed(root) {
-        // a run may open the cache more than once, and says this only the first time
-        static TOLD: std::sync::Once = std::sync::Once::new();
-        TOLD.call_once(|| {
-            let keep = if cfg!(windows) {
-                "keep the cache inside your user profile, as the one in LOCALAPPDATA is"
-            } else {
-                "keep the cache in a folder only you can write"
-            };
-            output.warn_with(
-                Warning::CacheForeign,
-                &exposed,
-                &format!(
-                    "{keep}, set with `fetchloom settings set cache <folder>` or FETCHLOOM_CACHE, unless your team shares this one on purpose"
-                ),
-            );
-        });
+    // a run may open the cache more than once, and says this only the first time
+    if let Some(exposed) = crate::cache::exposed(root)
+        && output.once("cache exposed")
+    {
+        let keep = if cfg!(windows) {
+            "keep the cache inside your user profile, as the one in LOCALAPPDATA is"
+        } else {
+            "keep the cache in a folder only you can write"
+        };
+        output.warn_with(
+            Warning::CacheForeign,
+            &exposed,
+            &format!(
+                "{keep}, set with `fetchloom settings set cache <folder>` or FETCHLOOM_CACHE, unless your team shares this one on purpose"
+            ),
+        );
     }
 }
 
@@ -675,7 +673,7 @@ fn moved_by_variable(error: Error, err: &std::io::Error, root: &std::path::Path)
 
 /// refuses the cache at `root` when a file stands where it or a folder on the way to it must be.
 fn blocked(root: &std::path::Path) -> Result<(), Error> {
-    match crate::cache::in_the_way(root) {
+    match crate::error::file_in_the_way(root) {
         Some(why) => Err(moved_by_variable(
             Error::new(
                 Kind::LocalIo,
@@ -700,7 +698,6 @@ fn open_unheld() -> Result<Cache, Error> {
         .help("run fetchloom as the cache's owner, as `docker run --user $(id -u):$(id -g)` runs a container as you, or give root a cache of its own with FETCHLOOM_CACHE"));
     }
     let existed = root.is_dir();
-    let untagged = crate::cache::lost_tag(&root);
     let cache = Cache::open(root.clone()).map_err(|err| {
         let error = Error::io(
             format_args!("could not open the cache at {}", root.display()),
@@ -713,7 +710,7 @@ fn open_unheld() -> Result<Cache, Error> {
         }
         moved_by_variable(error, &err, &root)
     })?;
-    if untagged {
+    if cache.lost_tag {
         tell_untagged(&root, true);
     }
     Ok(cache)
@@ -738,7 +735,7 @@ fn peek_cache() -> Result<Cache, Error> {
     if let Some((output, _)) = WAITS.get() {
         tell_exposed(output, cache.root());
     }
-    if crate::cache::lost_tag(cache.root()) {
+    if cache.lost_tag {
         tell_untagged(cache.root(), false);
     }
     Ok(cache)
@@ -748,25 +745,25 @@ fn peek_cache() -> Result<Cache, Error> {
 /// age takes first, as it was made with the cache: one opened to write got it back, and one only
 /// read, as status reads it, keeps the promise to change nothing.
 fn tell_untagged(root: &std::path::Path, put_back: bool) {
-    static TOLD: std::sync::Once = std::sync::Once::new();
     let Some((output, _)) = WAITS.get() else {
         return;
     };
-    TOLD.call_once(|| {
-        let root = root.display();
-        output.warn(
-            Warning::CacheUntagged,
-            &if put_back {
-                format!(
-                    "the cache at {root} had lost its tag, CACHEDIR.TAG, which a cleaner deleting old files takes first, so fetchloom put it back"
-                )
-            } else {
-                format!(
-                    "the cache at {root} has lost its tag, CACHEDIR.TAG, which a cleaner deleting old files takes first; a command that writes to the cache puts it back"
-                )
-            },
-        );
-    });
+    if !output.once("cache untagged") {
+        return;
+    }
+    let root = root.display();
+    output.warn(
+        Warning::CacheUntagged,
+        &if put_back {
+            format!(
+                "the cache at {root} had lost its tag, CACHEDIR.TAG, which a cleaner deleting old files takes first, so fetchloom put it back"
+            )
+        } else {
+            format!(
+                "the cache at {root} has lost its tag, CACHEDIR.TAG, which a cleaner deleting old files takes first; a command that writes to the cache puts it back"
+            )
+        },
+    );
 }
 
 /// for a command that only frees or checks a cache, as gc and verify do: the cache folder when it
@@ -948,6 +945,14 @@ pub(crate) fn run() -> ExitCode {
         // the folder as the system names it, which a pasted command finds from any folder
         let worked_in = std::env::current_dir().unwrap_or_else(|_| folder.clone());
         crate::suggested::set_directory(crate::suggested::shell_folder_path(&worked_in));
+    }
+    // a program the project holds never runs, whichever command reaches for one
+    if let Ok(here) = std::env::current_dir() {
+        let project = crate::project::Project::find(&here).map(|project| project.root);
+        let repository = || crate::project::Project::repository(&here).map(Into::into);
+        if let Some(folder) = project.or_else(repository) {
+            crate::machine::distrust(folder);
+        }
     }
     match Threads::read(&var) {
         Ok(threads) => context.threads = threads,

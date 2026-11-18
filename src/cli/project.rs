@@ -122,10 +122,7 @@ pub(super) fn untracked<'a>(root: &Path, parts: impl Iterator<Item = &'a str>) -
     if parts.is_empty() {
         return Vec::new();
     }
-    let Some(tracked) = std::env::var_os("PATH")
-        .and_then(|path| git::find(Some(&path), root))
-        .and_then(|program| git::tracked(&program, root, lock::lists::FOLDER))
-    else {
+    let Some(tracked) = git::tracked(root, lock::lists::FOLDER) else {
         return Vec::new();
     };
     parts.sort_unstable();
@@ -156,10 +153,7 @@ pub(super) fn names_lists(project: &Project) -> bool {
 
 /// whether git has lists in data.lock.d, which is gone from the project at `root`.
 fn lists_gone(root: &Path) -> bool {
-    std::env::var_os("PATH")
-        .and_then(|path| git::find(Some(&path), root))
-        .and_then(|program| git::tracked(&program, root, lock::lists::FOLDER))
-        .is_some_and(|tracked| !tracked.is_empty())
+    git::tracked(root, lock::lists::FOLDER).is_some_and(|tracked| !tracked.is_empty())
 }
 
 /// `sync`, failing with `--strict` when the data asked for is not ready once it is done.
@@ -618,6 +612,7 @@ fn closing(
         && placement.changed_outputs.is_empty()
         && placement.adopted.is_empty()
         && placement.relinked.is_empty()
+        && placement.made_waiting.is_empty()
     {
         let absent: Vec<String> = waiting.iter().chain(&elsewhere).cloned().collect();
         let found = in_place(manifest, scope, verified, &absent);
@@ -643,7 +638,12 @@ fn closing(
         .map(|changed| changed.name.as_str())
         .collect();
     let kept = (placement.kept.len(), left.as_slice(), warned);
-    let (verb, text) = synced(manifest, scope, kept, (&waiting, &elsewhere));
+    let (verb, text) = synced(
+        manifest,
+        scope,
+        kept,
+        (&waiting, &elsewhere, &placement.made_waiting),
+    );
     // `path` answers only a dataset placed in the data folder, and the line names one this
     // sync just placed
     let first = placement.filled.iter().find(|name| {
@@ -687,12 +687,12 @@ fn waiting_named(waiting: &[lock::Waiting], manifest: &Manifest, scope: &Scope) 
 /// files it `kept`, the outputs it `left` whole as they changed since they were pinned, and
 /// whether a warning above tells of any. the datasets `waiting` for their file lists were left as
 /// they were, and so were the outputs made `elsewhere`, whose files this machine lacks, so they
-/// are named apart.
+/// are named apart, though one whose folder the run `made` counts too.
 fn synced(
     manifest: &Manifest,
     scope: &Scope,
     (kept, left, warned): (usize, &[&str], bool),
-    (waiting, elsewhere): (&[String], &[String]),
+    (waiting, elsewhere, made): (&[String], &[String], &[String]),
 ) -> (&'static str, String) {
     let mut unchanged = Vec::new();
     if kept > 0 {
@@ -731,7 +731,9 @@ fn synced(
                 .datasets
                 .iter()
                 .filter(|(name, entry)| {
-                    entry.place && !waiting.contains(*name) && !elsewhere.contains(*name)
+                    entry.place
+                        && !waiting.contains(*name)
+                        && (!elsewhere.contains(*name) || made.contains(*name))
                 })
                 .count();
             if placed == 0 {
@@ -1079,6 +1081,8 @@ async fn preview_lock(
 ) -> Result<Report, Error> {
     let work = Loop::new(context, project, Arc::new(context.net()), peek_cache()?);
     let dry = work.relock_dry(manifest, old, upgrade, Vec::new()).await?;
+    // a link the run itself would refuse is refused here too, before anything says it would pin
+    work.refuse_unasked(dry.jobs.iter().map(|job| &job.fetch.from))?;
     let output = &context.output;
     tell_waiting(output, &waiting_in(&dry.lock), &Scope::All);
     let changed = !dry.before.holds(&dry.lock);
@@ -1860,7 +1864,7 @@ pub(super) async fn hold_until<T>(
                     context.output.warn(
                         Warning::ProjectOwnerRemoved,
                         &format!(
-                            "removed {}, which no fetchloom wrote, as a cloned project can hold, and went on",
+                            "removed {}, which no fetchloom wrote for this folder, as a cloned or copied project can hold, and went on",
                             path.display()
                         ),
                     );
@@ -2495,7 +2499,12 @@ pub(crate) mod tests {
         ] {
             let mut manifest = Manifest::parse(&tables.join("\n")).unwrap();
             super::super::drop::left_out(&mut manifest, &BTreeSet::from(["raw".to_owned()]));
-            let (verb, text) = synced(&manifest, &Scope::All, (kept, &[], kept > 0), (&[], &[]));
+            let (verb, text) = synced(
+                &manifest,
+                &Scope::All,
+                (kept, &[], kept > 0),
+                (&[], &[], &[]),
+            );
             assert_eq!((verb, text.as_str()), said, "{tables:?}");
         }
     }

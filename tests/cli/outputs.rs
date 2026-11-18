@@ -160,6 +160,118 @@ fn a_teammate_gets_an_output_where_the_author_had_it_and_may_write_it() -> Resul
     Ok(())
 }
 
+/// a teammate pulling an output's moved folder gets its pin in the new folder, and the copies a
+/// sync placed in the old one go as any dataset's old placement goes, with the emptied folder and
+/// its marker. a copy changed there, or a file added, stays under the folder's marker, and one line
+/// names the folder, once.
+#[test]
+fn a_moved_outputs_old_copies_go_from_a_teammates_folder() -> Result {
+    let sandbox = Sandbox::new()?;
+    let work = sandbox.work();
+    processed(&work)?;
+    ok(&sandbox.run(&["add", "data/processed", "--as", "processed"])?)?;
+    let pull = |teammate: &Path| -> Result {
+        for file in ["data.toml", "data.lock"] {
+            fs::copy(work.join(file), teammate.join(file))?;
+        }
+        Ok(())
+    };
+    let [clean, edited] = [sandbox.folder("clean")?, sandbox.folder("edited")?];
+    for teammate in [&clean, &edited] {
+        pull(teammate)?;
+        ok(&sandbox.command_in(teammate, &["sync"]).output()?)?;
+        assert_eq!(
+            crate::support::marker(&teammate.join("data/processed/.gitignore"))?,
+            b"*\n"
+        );
+    }
+    let old = edited.join("data/processed");
+    fs::write(old.join("summary.txt"), b"mine\n")?;
+    fs::write(old.join("notes.txt"), b"notes\n")?;
+    fs::rename(work.join("data/processed"), work.join("data/proc2"))?;
+    let manifest = fs::read_to_string(work.join("data.toml"))?;
+    fs::write(
+        work.join("data.toml"),
+        manifest.replace("data/processed", "data/proc2"),
+    )?;
+    ok(&sandbox.run(&["sync"])?)?;
+    pull(&clean)?;
+    let synced = sandbox.command_in(&clean, &["sync"]).output()?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    assert_eq!(fs::read(clean.join("data/proc2/iris_clean.csv"))?, CLEAN);
+    assert!(!clean.join("data/processed").exists(), "{stderr}");
+    assert!(!stderr.contains("data/processed"), "{stderr}");
+    pull(&edited)?;
+    let synced = sandbox.command_in(&edited, &["sync"]).output()?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    assert!(!old.join("iris_clean.csv").exists(), "{stderr}");
+    assert_eq!(fs::read(old.join("summary.txt"))?, b"mine\n");
+    assert_eq!(fs::read(old.join("notes.txt"))?, b"notes\n");
+    assert_eq!(
+        crate::support::marker(&old.join(".gitignore"))?,
+        b"*\n",
+        "{stderr}"
+    );
+    let said = "data/processed held processed until its folder moved to data/proc2, and still holds 2 files its pin does not hold, such as data/processed/notes.txt, so the folder stays";
+    assert_eq!(stderr.matches(said).count(), 1, "{stderr}");
+    assert!(!stderr.contains("no longer needed"), "{stderr}");
+    let again = sandbox.command_in(&edited, &["sync"]).output()?;
+    let stderr = text(&again.stderr)?;
+    assert_eq!(again.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("data/processed"), "{stderr}");
+    assert_eq!(
+        crate::support::marker(&old.join(".gitignore"))?,
+        b"*\n",
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// a sync deletes nothing outside the folders it lists: an output that moved from a folder outside
+/// the data folder leaves a teammate's copies there, under their marker, with no word of `data_dir`.
+#[test]
+fn a_moved_outputs_copies_outside_the_data_folder_stay() -> Result {
+    let sandbox = Sandbox::new()?;
+    let work = sandbox.work();
+    fs::create_dir_all(work.join("results"))?;
+    fs::write(work.join("results/r.csv"), b"r\n")?;
+    ok(&sandbox.run(&["add", "results", "--as", "results"])?)?;
+    let teammate = sandbox.folder("teammate")?;
+    let pull = || -> Result {
+        for file in ["data.toml", "data.lock"] {
+            fs::copy(work.join(file), teammate.join(file))?;
+        }
+        Ok(())
+    };
+    pull()?;
+    ok(&sandbox.command_in(&teammate, &["sync"]).output()?)?;
+    fs::rename(work.join("results"), work.join("results2"))?;
+    let manifest = fs::read_to_string(work.join("data.toml"))?;
+    fs::write(
+        work.join("data.toml"),
+        manifest.replace("at = \"results\"", "at = \"results2\""),
+    )?;
+    ok(&sandbox.run(&["sync"])?)?;
+    pull()?;
+    let synced = sandbox.command_in(&teammate, &["sync"]).output()?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    assert_eq!(fs::read(teammate.join("results2/r.csv"))?, b"r\n");
+    assert_eq!(
+        fs::read(teammate.join("results/r.csv"))?,
+        b"r\n",
+        "{stderr}"
+    );
+    assert_eq!(
+        crate::support::marker(&teammate.join("results/.gitignore"))?,
+        b"*\n"
+    );
+    assert!(!stderr.contains("data_dir"), "{stderr}");
+    Ok(())
+}
+
 /// an output's folder gets the .gitignore any dataset folder gets, outside the data folder too,
 /// for the author and for a teammate. it is fetchloom's, never the output's: no check, pin,
 /// status or sync takes it for a file of the folder.
@@ -182,6 +294,12 @@ fn an_outputs_folder_gets_its_marker_and_never_takes_it_in() -> Result {
     let again = sandbox.run(&["add", "results", "--as", "results"])?;
     let stderr = text(&again.stderr)?;
     assert_eq!(again.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(
+            "      Read results · 2 files · 29 B, nothing new to copy; results is unchanged\n"
+        ),
+        "{stderr}"
+    );
     assert!(
         stderr.contains("results is pinned as results holds it"),
         "{stderr}"
@@ -340,6 +458,57 @@ fn a_moved_outputs_new_at_is_told_as_a_sync_moving_its_pin() -> Result {
     Ok(())
 }
 
+/// an output whose `at` data.toml changed while its folder stayed is told to move the folder that
+/// still holds its pin, by status, sync and an add of the new folder; once moved, sync has
+/// nothing to tell of it.
+#[test]
+fn an_at_changed_without_the_folder_moved_names_the_move() -> Result {
+    let sandbox = Sandbox::new()?;
+    let work = sandbox.work();
+    // an output pinned before it, whose files no move of processed is about
+    fs::create_dir_all(work.join("data/aaa"))?;
+    fs::write(work.join("data/aaa/a.csv"), b"a\n")?;
+    ok(&sandbox.run(&["add", "data/aaa", "--as", "aaa"])?)?;
+    processed(&work)?;
+    ok(&sandbox.run(&["add", "data/processed", "--as", "processed"])?)?;
+    let manifest = work.join("data.toml");
+    let table = fs::read_to_string(&manifest)?;
+    let moved = table.replace("at = \"data/processed\"", "at = \"data/proc2\"");
+    assert_ne!(moved, table);
+    fs::write(&manifest, moved)?;
+    let ways = "`mv data/processed data/proc2` moves it where data.toml puts it now, or `fetchloom sync --force processed` puts back the files processed pins";
+    let status = text(&sandbox.run(&["status"])?.stderr)?;
+    assert!(
+        status.contains(&format!("hint: data/proc2 is gone: {ways}\n")),
+        "{status}"
+    );
+    let synced = sandbox.run(&["sync"])?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains(&format!("  help: {ways}\n")), "{stderr}");
+    let added = text(
+        &sandbox
+            .run(&["add", "data/proc2", "--as", "processed"])?
+            .stderr,
+    )?;
+    assert!(added.contains(&format!("  help: {ways}\n")), "{added}");
+    fs::rename(work.join("data/processed"), work.join("data/proc2"))?;
+    let synced = sandbox.run(&["sync"])?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("processed was pinned"), "{stderr}");
+    assert_eq!(fs::read(work.join("data/proc2/iris_clean.csv"))?, CLEAN);
+    // a folder left that no longer holds the pin is no move's
+    fs::write(&manifest, table)?;
+    crate::support::edit(&work.join("data/proc2/iris_clean.csv"), b"edited\n")?;
+    let status = text(&sandbox.run(&["status"])?.stderr)?;
+    assert!(
+        status.contains("hint: data/processed is gone: `fetchloom sync --force processed` puts back the files processed pins, or if you moved it, set at"),
+        "{status}"
+    );
+    Ok(())
+}
+
 /// an output's folder that is gone, as after a move data.toml does not know of yet or a failed
 /// run, is told as gone with the two ways back, and an add of it in any spelling says so rather
 /// than send the folder's name off as search words.
@@ -378,7 +547,7 @@ fn a_gone_outputs_folder_is_told_as_gone_and_never_searched_for() -> Result {
         assert_eq!(added.status.code(), Some(2), "{typed:?}: {stderr}");
         assert!(
             stderr.contains(&format!(
-                "error: {} is the folder of the output processed, and it is not there\n  help: run your pipeline to make it, or if you moved it, set at = \"<new folder>\" for processed in data.toml\n",
+                "error: {} is the folder of the output processed, and it is not there\n  help: `fetchloom sync --force processed` puts back the files processed pins, or if you moved it, set at = \"<new folder>\" for processed in data.toml\n",
                 typed[0]
             )),
             "{typed:?}: {stderr}"
@@ -416,7 +585,8 @@ fn a_teammate_without_an_outputs_bytes_gets_the_rest_and_both_ways_on() -> Resul
             .env("FETCHLOOM_CACHE", &cache)
             .output()
     };
-    let said = "processed was made on another machine, and its files are in no mirror this machine reaches";
+    let said =
+        "processed was made on another machine, and this machine's cache does not hold its files";
     let ways = "push them from the machine that made them with `fetchloom push --to <mirror>` and add that mirror here with `fetchloom settings set mirrors <mirror>`, or run your pipeline here, then `fetchloom add ./data/processed --as processed`";
     let folder = teammate.join("data").join("processed");
     let dry = sync(&["sync", "--dry-run"])?;
@@ -442,7 +612,7 @@ fn a_teammate_without_an_outputs_bytes_gets_the_rest_and_both_ways_on() -> Resul
         ),
         "{stderr}"
     );
-    let not_ready = "processed was made on another machine, so only a mirror that holds its files brings them here, or your pipeline run here, then `fetchloom add ./data/processed --as processed`";
+    let not_ready = format!("{said}: {ways}");
     for args in [
         ["--json", "sync", "--strict"],
         ["--json", "status", "--check"],
@@ -527,6 +697,89 @@ fn a_waiting_output_with_its_own_gitignore_gets_its_folder_alone() -> Result {
     assert_eq!(fs::read_dir(&folder)?.count(), 0, "{stderr}");
     let path = run(&["path", "processed"])?;
     assert_eq!(text(&path.stdout)?, format!("{}\n", folder.display()));
+    Ok(())
+}
+
+/// a teammate's status names every output made on another machine in one hint, with the ways on
+/// for each, and as it asks no mirror, says only what the cache lacks; a sync that asked one says
+/// so.
+#[test]
+fn status_names_the_outputs_made_elsewhere_in_one_hint() -> Result {
+    let sandbox = Sandbox::new()?;
+    let work = sandbox.work();
+    for name in ["a", "b"] {
+        let folder = work.join("data").join(name);
+        fs::create_dir_all(&folder)?;
+        fs::write(folder.join("x.csv"), name)?;
+        ok(&sandbox.run(&["add", &format!("data/{name}"), "--as", name])?)?;
+    }
+    let teammate = sandbox.folder("teammate")?;
+    for file in ["data.toml", "data.lock"] {
+        fs::copy(work.join(file), teammate.join(file))?;
+    }
+    let cache = sandbox.folder("teammate-cache")?;
+    let run = |args: &[&str]| {
+        sandbox
+            .command_in(&teammate, args)
+            .env("FETCHLOOM_CACHE", &cache)
+            .output()
+    };
+    let stderr = text(&run(&["status"])?.stderr)?;
+    assert!(
+        stderr.contains("  hint: a and b were made on another machine, and this machine's cache does not hold their files: push them from the machine that made them with `fetchloom push --to <mirror>` and add that mirror here with `fetchloom settings set mirrors <mirror>`, or run your pipeline here, then `fetchloom add <folder> --as <name>` for each\n"),
+        "{stderr}"
+    );
+    let mirror = sandbox.folder("mirror")?;
+    let document = json(&run(&[
+        "--json",
+        "sync",
+        "--mirror",
+        &mirror.to_string_lossy(),
+    ])?)?;
+    assert_eq!(
+        warning(&document, "output.elsewhere")["message"],
+        "a was made on another machine, and neither this machine's cache nor a mirror holds its files",
+        "{document}"
+    );
+    Ok(())
+}
+
+/// a sync that makes the folder of an output made elsewhere, for the pipeline run here, counts it
+/// in its last line rather than say it had nothing to do; with the folder there, it has nothing to
+/// do.
+#[test]
+fn a_sync_that_makes_a_waiting_outputs_folder_counts_it() -> Result {
+    let sandbox = Sandbox::new()?;
+    let work = sandbox.work();
+    processed(&work)?;
+    ok(&sandbox.run(&["add", "data/processed", "--as", "processed"])?)?;
+    let teammate = sandbox.folder("teammate")?;
+    for file in ["data.toml", "data.lock"] {
+        fs::copy(work.join(file), teammate.join(file))?;
+    }
+    let cache = sandbox.folder("teammate-cache")?;
+    let sync = || -> Result<String> {
+        let output = sandbox
+            .command_in(&teammate, &["sync"])
+            .env("FETCHLOOM_CACHE", &cache)
+            .output()?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        Ok(stderr)
+    };
+    let made = "     Synced 1 dataset into data · processed waits for its files\n";
+    let first = sync()?;
+    assert!(first.contains(made), "{first}");
+    let second = sync()?;
+    assert!(
+        second.contains(
+            "         Ok all pinned files but processed's are in place by size and time, nothing to do\n"
+        ),
+        "{second}"
+    );
+    delete_folder(&teammate.join("data/processed"))?;
+    let again = sync()?;
+    assert!(again.contains(made), "{again}");
     Ok(())
 }
 
@@ -653,7 +906,7 @@ fn a_changed_output_is_never_partly_healed() -> Result {
     let said = document["warnings"].to_string();
     assert!(
         said.contains(
-            "`fetchloom sync --force processed` to make it hold just the files processed pins"
+            "`fetchloom sync --force processed` makes it hold just the files processed pins"
         ),
         "{said}"
     );
@@ -765,7 +1018,7 @@ fn a_branch_switch_between_two_pinned_runs_mixes_no_runs() -> Result {
     let synced = sandbox.run(&["sync"])?;
     let stderr = text(&synced.stderr)?;
     assert_eq!(synced.status.code(), Some(0), "{stderr}");
-    let changes = "1 file changed, 1 added, 1 removed";
+    let changes = "1 edited file, 1 extra file, 1 missing file";
     assert!(
         said.contains(&format!(
             "data/processed changed since processed was pinned, {changes}"
@@ -786,6 +1039,85 @@ fn a_branch_switch_between_two_pinned_runs_mixes_no_runs() -> Result {
     ];
     assert_eq!(held()?, run1);
     ok(&sandbox.run(&["status", "--check"])?)?;
+    Ok(())
+}
+
+/// an output's extra files, what `sync --force` deletes as its snapshot lacks them, are those no
+/// record names: a person's file a forced run kept aside there, a file another dataset's record
+/// names and one the output's own record names that changed since all stay, while the file no one
+/// recorded goes. status lists another dataset's file as no change to the output, and counts the
+/// change as sync does.
+#[test]
+fn force_on_an_output_keeps_a_file_kept_aside_and_another_datasets_file() -> Result {
+    let sandbox = Sandbox::new()?;
+    let work = sandbox.work();
+    processed(&work)?;
+    ok(&sandbox.run(&["add", "data/processed", "--as", "processed"])?)?;
+    let folder = work.join("data/processed");
+    let hidden = ".fetchloom-0123456789abcdef.old";
+    for (name, bytes) in [
+        (hidden, "my notes\n"),
+        ("theirs.csv", "theirs\n"),
+        ("old.csv", "old, changed\n"),
+        ("plot.png", "png"),
+    ] {
+        fs::write(folder.join(name), bytes)?;
+    }
+    let state_path = work.join(".fetchloom/state");
+    let mut state: serde_json::Value = serde_json::from_slice(&fs::read(&state_path)?)?;
+    // a forced run cut off left the person's file aside, its own name taken since
+    state["aside"] = serde_json::json!({
+        format!("data/processed/{hidden}"): "data/processed/iris_clean.csv"
+    });
+    for (path, dataset) in [("theirs.csv", "raw"), ("old.csv", "processed")] {
+        state["files"][format!("data/processed/{path}")] = serde_json::json!({
+            "dataset": dataset,
+            "sha256": "0".repeat(64),
+            "method": "copy",
+            "look": { "size": 1, "modified": 1 },
+            "writable": false,
+            "checked": 0
+        });
+    }
+    fs::write(&state_path, serde_json::to_vec(&state)?)?;
+    let document = json(&sandbox.run(&["--json", "status"])?)?;
+    assert_eq!(
+        listed(&document, "extra"),
+        [
+            format!("data/processed/{hidden}"),
+            "data/processed/old.csv".to_owned(),
+            "data/processed/plot.png".to_owned(),
+        ],
+        "{document}"
+    );
+    let changes = "1 edited file, 1 extra file";
+    let dry = text(&sandbox.run(&["sync", "--dry-run"])?.stderr)?;
+    assert!(
+        dry.contains(&format!("warning: data/processed changed since processed was pinned: {changes}, so sync leaves it as it is")),
+        "{dry}"
+    );
+    let checked = json(&sandbox.run(&["--json", "status", "--check"])?)?;
+    assert_eq!(
+        checked["errors"][0]["details"],
+        serde_json::json!([format!(
+            "data/processed changed since processed was pinned, {changes}: `fetchloom add ./data/processed --as processed` pins what it holds now, or `fetchloom sync --force processed` makes it hold just the files processed pins"
+        )]),
+        "{checked}"
+    );
+    let forced = sandbox.run(&["sync", "--force", "processed"])?;
+    let stderr = text(&forced.stderr)?;
+    assert_eq!(forced.status.code(), Some(0), "{stderr}");
+    assert!(!folder.join("plot.png").exists(), "{stderr}");
+    let kept = |name: &str| fs::read(folder.join(name)).ok();
+    assert_eq!(
+        (kept(hidden), kept("theirs.csv"), kept("old.csv")),
+        (
+            Some(b"my notes\n".to_vec()),
+            Some(b"theirs\n".to_vec()),
+            Some(b"old, changed\n".to_vec())
+        ),
+        "{stderr}"
+    );
     Ok(())
 }
 
@@ -836,7 +1168,7 @@ fn a_file_added_to_an_outputs_folder_changes_it_for_sync_too() -> Result {
     let stderr = text(&synced.stderr)?;
     assert_eq!(synced.status.code(), Some(0), "{stderr}");
     assert!(
-        stderr.contains("warning: data/processed changed since processed was pinned: 1 file added, so sync leaves it as it is"),
+        stderr.contains("warning: data/processed changed since processed was pinned: 1 extra file, so sync leaves it as it is"),
         "{stderr}"
     );
     let strict = sandbox.run(&["--json", "sync", "--strict"])?;
@@ -907,7 +1239,7 @@ fn status_after_a_rerun_names_the_pin_first() -> Result {
     assert_eq!(
         hints,
         [
-            "data/processed changed since processed was pinned: `fetchloom add ./data/processed --as processed` pins it as it is now, or `fetchloom sync --force processed` discards the changes"
+            "data/processed changed since processed was pinned, 1 edited file, 1 extra file, 1 missing file: `fetchloom add ./data/processed --as processed` pins what it holds now, or `fetchloom sync --force processed` makes it hold just the files processed pins"
         ],
         "{stderr}"
     );
@@ -979,7 +1311,7 @@ fn the_same_add_pins_a_rerun_in_one_step_keeping_the_table() -> Result {
     fs::write(work.join("data/processed/run.log"), b"log")?;
     let asked = sandbox.run(&["add", "data/processed", "--as", "processed"])?;
     let stderr = text(&asked.stderr)?;
-    assert_eq!(asked.status.code(), Some(2), "{stderr}");
+    assert_eq!(asked.status.code(), Some(1), "{stderr}");
     assert!(
         stderr.contains("error: data/processed holds other files than processed pins"),
         "{stderr}"
@@ -1041,8 +1373,9 @@ fn lock_upgrade_names_the_add_that_pins_an_output_again() -> Result {
     rerun(&work)?;
     let refused = sandbox.run(&["--json", "lock", "--upgrade", "processed"])?;
     let document = json(&refused)?;
-    assert_eq!(refused.status.code(), Some(10), "{document}");
+    assert_eq!(refused.status.code(), Some(2), "{document}");
     let error = &document["errors"][0];
+    assert_eq!(error["kind"], "usage", "{document}");
     assert_eq!(
         error["message"], "processed is an output, so no source has a newer version of it",
         "{document}"
@@ -1154,7 +1487,7 @@ fn status_check_and_a_dry_run_judge_an_outputs_whole_folder() -> Result {
     assert_eq!(
         synced["errors"][0]["details"],
         serde_json::json!([
-            "data/processed changed since processed was pinned, 1 file changed: `fetchloom add ./data/processed --as processed` pins it as it is now, or `fetchloom sync --force processed` discards the changes"
+            "data/processed changed since processed was pinned, 1 edited file: `fetchloom add ./data/processed --as processed` pins what it holds now, or `fetchloom sync --force processed` makes it hold just the files processed pins"
         ]),
         "{synced}"
     );
@@ -1173,7 +1506,7 @@ fn status_check_and_a_dry_run_judge_an_outputs_whole_folder() -> Result {
     assert_eq!(
         error["details"],
         serde_json::json!([
-            "data/processed changed since processed was pinned, 1 file changed, 1 added, 1 removed: `fetchloom add ./data/processed --as processed` pins it as it is now, or `fetchloom sync --force processed` discards the changes"
+            "data/processed changed since processed was pinned, 1 edited file, 1 extra file, 1 missing file: `fetchloom add ./data/processed --as processed` pins what it holds now, or `fetchloom sync --force processed` makes it hold just the files processed pins"
         ]),
         "{document}"
     );
@@ -1707,7 +2040,9 @@ fn a_pin_leaves_out_what_tools_keep_beside_files() -> Result {
 }
 
 /// a dropping coming or going is no change: an output pinned while an editor had a file open is
-/// unchanged once the editor closes, and once a notebook and an office suite leave theirs.
+/// unchanged once the editor closes, and once a notebook and an office suite leave theirs, the
+/// system its own, a disk's trash what a person deleted there, a repository its metadata, and a
+/// stopped run a copy under the name it stages files in.
 #[test]
 fn a_dropping_coming_or_going_is_no_change_to_an_output() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1725,6 +2060,12 @@ fn a_dropping_coming_or_going_is_no_change_to_an_output() -> Result {
         CLEAN,
     )?;
     fs::write(folder.join(".~lock.summary.txt#"), b"lock")?;
+    fs::write(folder.join(".DS_Store"), b"finder")?;
+    fs::create_dir_all(folder.join(".Trash-1000/files"))?;
+    fs::write(folder.join(".Trash-1000/files/old.csv"), CLEAN)?;
+    fs::create_dir_all(folder.join(".hg"))?;
+    fs::write(folder.join(".hg/dirstate"), b"hg")?;
+    fs::write(folder.join(".fetchloom-0123456789abcdef.copy"), CLEAN)?;
     let checked = sandbox.run(&["status", "--verify", "--check"])?;
     assert_eq!(checked.status.code(), Some(0), "{}", text(&checked.stderr)?);
     let document = json(&sandbox.run(&["--json", "status"])?)?;
@@ -1867,8 +2208,69 @@ fn audit_and_diff_say_what_an_output_is() -> Result {
     Ok(())
 }
 
+/// data.toml comes with a clone, so an output's `at` may name a folder of code: sync and status
+/// offer no `--force` while nothing there is a file this machine placed, and `--force` never
+/// deletes a file git tracks, though it deletes the rest its pin lacks.
+#[test]
+fn force_never_deletes_what_git_tracks_in_an_outputs_folder() -> Result {
+    let sandbox = Sandbox::new()?;
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    let work = sandbox.work();
+    fs::create_dir_all(work.join("src"))?;
+    fs::write(work.join("src/main.py"), b"print(1)\n")?;
+    crate::merge::ok(&sandbox, &["add", "src/main.py"])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "code"])?;
+    fs::create_dir_all(work.join("tmpout"))?;
+    fs::write(work.join("tmpout/iris.csv"), CLEAN)?;
+    ok(&sandbox.run(&["add", "tmpout", "--as", "derived"])?)?;
+    for file in ["data.toml", "data.lock"] {
+        let written = fs::read_to_string(work.join(file))?;
+        fs::write(
+            work.join(file),
+            written.replace("at = \"tmpout\"", "at = \"src\""),
+        )?;
+    }
+    // as a fresh clone has it: no state, and no folder of the pipeline's
+    delete_folder(&work.join(".fetchloom"))?;
+    delete_folder(&work.join("tmpout"))?;
+    fs::write(work.join("src/wip.py"), b"work in progress\n")?;
+    for (args, code) in [
+        (&["sync"][..], 0),
+        (&["status"], 0),
+        (&["status", "--check"], 1),
+    ] {
+        let output = sandbox.run(args)?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(code), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("no file there is one fetchloom placed on this machine"),
+            "{args:?}: {stderr}"
+        );
+        assert!(!stderr.contains("--force"), "{args:?}: {stderr}");
+    }
+    let said =
+        "src/main.py stays, as git tracks it, and `sync --force` never deletes a file git tracks";
+    let dry = sandbox.run(&["sync", "--force", "derived", "--dry-run"])?;
+    let stderr = text(&dry.stderr)?;
+    assert_eq!(dry.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains(said), "{stderr}");
+    assert!(!stderr.contains("Would remove src/main.py"), "{stderr}");
+    assert!(stderr.contains("Would remove src/wip.py"), "{stderr}");
+    let forced = sandbox.run(&["sync", "--force", "derived"])?;
+    let stderr = text(&forced.stderr)?;
+    assert_eq!(forced.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains(said), "{stderr}");
+    assert_eq!(fs::read(work.join("src/main.py"))?, b"print(1)\n");
+    assert!(!work.join("src/wip.py").exists(), "{stderr}");
+    assert_eq!(fs::read(work.join("src/iris.csv"))?, CLEAN);
+    Ok(())
+}
+
 /// push asks first, as no source says who may read an output, and then sends the files an output
-/// pins, never what its folder holds since, and says so when the folder changed.
+/// pins, never what its folder holds since, and says so when the folder changed, with the pin that
+/// sends the folder's files instead; a folder that is gone gets the ways back.
 #[test]
 fn push_sends_an_outputs_pinned_files_and_says_when_its_folder_changed() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1889,12 +2291,26 @@ fn push_sends_an_outputs_pinned_files_and_says_when_its_folder_changed() -> Resu
     assert_eq!(pushed.status.code(), Some(0), "{document}");
     assert_eq!(
         crate::support::warning(&document, "output.changed")["message"],
-        "data/processed changed since processed was pinned: 1 file added, so push sends the files processed pins, not these",
+        "data/processed changed since processed was pinned: 1 extra file, so push sends the files processed pins, not these",
         "{document}"
     );
     assert_eq!(
         document["result"]["objects"], 2,
         "the pinned files alone: {document}"
+    );
+    let help = |document: &serde_json::Value| {
+        crate::support::warning(document, "output.changed")["help"].clone()
+    };
+    assert_eq!(
+        help(&document),
+        "run `fetchloom add ./data/processed --as processed` first to pin what it holds now"
+    );
+    delete_folder(&work.join("data/processed"))?;
+    let gone = json(&sandbox.run(&["--json", "push", "--to", &mirror, "--yes"])?)?;
+    assert_eq!(
+        help(&gone),
+        "`fetchloom sync --force processed` puts back the files processed pins, or if you moved it, set at = \"<new folder>\" for processed in data.toml",
+        "{gone}"
     );
     Ok(())
 }
@@ -1926,6 +2342,28 @@ fn add_keeps_every_pattern_it_is_given() -> Result {
     assert_eq!(
         fs::read_to_string(work.join("data.toml"))?,
         "[datasets.flowers]\nref = \"local\"\nselect = [\"*.csv\", \"*.tsv\"]\n\n[datasets.results]\nref = \"local\"\nat = \"results\"\nexclude = [\"*.log\", \"*.tmp\"]\n"
+    );
+    Ok(())
+}
+
+/// select keeps an output to the files it names: one it leaves out, there at the pin or written
+/// after, is no change to the output.
+#[test]
+fn select_leaves_an_outputs_other_files_out() -> Result {
+    let sandbox = Sandbox::new()?;
+    let work = sandbox.work();
+    fs::create_dir_all(work.join("results"))?;
+    fs::write(work.join("results/r.csv"), b"r\n")?;
+    fs::write(work.join("results/run.log"), b"log\n")?;
+    ok(&sandbox.run(&["add", "results", "--as", "results", "--select", "*.csv"])?)?;
+    fs::write(work.join("results/plot.png"), b"png\n")?;
+    let checked = sandbox.run(&["status", "--check"])?;
+    assert_eq!(checked.status.code(), Some(0), "{}", text(&checked.stderr)?);
+    let document = json(&sandbox.run(&["--json", "status"])?)?;
+    assert_eq!(
+        listed(&document, "extra"),
+        Vec::<String>::new(),
+        "{document}"
     );
     Ok(())
 }

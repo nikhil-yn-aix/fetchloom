@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use super::Context;
 use super::sync::disk::{self, Blocker, Entry, Folders, Survey};
+use super::sync::place::{Action, Reason, Stale};
 use super::sync::placed_archives::PlacedArchives;
 use super::sync::{Scope, place};
 use crate::cache::Cache;
@@ -19,7 +20,7 @@ use crate::plan;
 use crate::project::lock::archives;
 use crate::project::lock::{Drift, Lock, LockedFile, Waiting};
 use crate::project::manifest::{self, Manifest};
-use crate::project::{Project, native};
+use crate::project::{Project, git, native};
 use crate::stop::Stop;
 use crate::threads::Threads;
 use crate::units;
@@ -43,6 +44,10 @@ pub(super) struct Status {
     edited: Vec<String>,
     /// files fetchloom did not place at paths the lock places, with other bytes than it pins.
     untracked: Vec<String>,
+    /// those of `untracked` in outputs' folders that git tracks: git's own copies, as in a clone
+    /// of a project whose author pinned a file again without committing it.
+    #[serde(skip)]
+    committed: HashSet<String>,
     /// files fetchloom did not place that hold the pinned bytes, as in a copy of the project: no
     /// difference, since `sync` records them as placed.
     adoptable: Vec<String>,
@@ -76,8 +81,12 @@ pub(super) struct Status {
     /// the outputs whose folders hold other files than their pins, as sync judges them.
     #[serde(skip)]
     changed_outputs: Vec<place::ChangedOutput>,
-    /// the imports with a file of `missing` whose bytes this machine's cache lacks, with those
-    /// files: no link fetches them, so no sync places them.
+    /// what a sync refuses before it follows a data folder link the first time, as it would
+    /// harm what the folder holds.
+    #[serde(skip)]
+    refused: Option<Error>,
+    /// the imports with files this machine cannot give back, missing or damaged, with those files:
+    /// no link fetches them, so no sync places them.
     #[serde(skip)]
     imported_elsewhere: BTreeMap<String, Vec<String>>,
     /// each output's folder as a command run here names it, by name, for the step that pins it
@@ -181,6 +190,10 @@ pub(super) fn run(context: &Context, verify: bool, strict: bool) -> Result<Statu
         &context.stop,
         verify.then_some(&context.output),
     )?;
+    // what a sync refuses, status refuses alike, but for --check, where it keeps data from ready
+    if !strict && let Some(refused) = status.refused.take() {
+        return Err(refused);
+    }
     let downloads = super::fetch::askable(context, std::mem::take(&mut status.downloads));
     status.to_download = super::fetch::planned(context, downloads);
     let output = &context.output;
@@ -215,7 +228,7 @@ pub(super) fn run(context: &Context, verify: bool, strict: bool) -> Result<Statu
                 super::project::command("sync")
             ));
         }
-        tell_imported_elsewhere(output, &status);
+        tell_imported_elsewhere(output, &status, &manifest);
         tell_repairs(output, &status);
     }
     if status.unfinished > 0 {
@@ -232,59 +245,12 @@ pub(super) fn run(context: &Context, verify: bool, strict: bool) -> Result<Statu
         ));
     }
     if strict {
-        ready::ready_by(&ready::of_status(&status), &|line| {
+        ready::ready_by(&ready::of_status(&status, &manifest), &|line| {
             status.only_sync_of(line)
         })
         .map_err(|error| error.with_report(&status))?;
     }
     Ok(status)
-}
-
-/// the outputs whose folders `status` found holding other files than their pins, as sync judges
-/// them, counted from the lists a person reads: a file of other bytes or in a file's way, one no
-/// pin places, one gone. where the author's own files are, as `state` records the capture, a file
-/// of another pin is a change too, and so is a pinned file never there, as after a branch switch.
-fn changed_outputs(
-    status: &Status,
-    manifest: &Manifest,
-    root: &std::path::Path,
-    state: &crate::project::state::State,
-) -> Vec<place::ChangedOutput> {
-    let here = std::env::current_dir().unwrap_or_else(|_| root.to_path_buf());
-    let up = super::up_to(root, &here);
-    let authored = place::authored(state);
-    let adopted = |path: &&String| state.files.get(*path).is_some_and(|placed| placed.adopted);
-    manifest
-        .datasets
-        .iter()
-        .filter(|(_, entry)| entry.place)
-        .filter_map(|(name, entry)| {
-            let at = entry.at.as_deref()?;
-            let count = |paths: &mut dyn Iterator<Item = &String>| {
-                paths.filter(|path| disk::is_inside(path, at)).count() as u64
-            };
-            let blocked = status.blocked.iter().map(|blocker| &blocker.path);
-            let ours = authored.contains(name.as_str());
-            let mut output = place::ChangedOutput::new(name, at, format!("{up}{at}"));
-            output.changed = count(
-                &mut status
-                    .edited
-                    .iter()
-                    .chain(&status.untracked)
-                    .chain(&status.damaged)
-                    .chain(blocked)
-                    .chain(status.outdated.iter().filter(adopted)),
-            );
-            output.added = count(&mut status.extra.iter());
-            output.removed = count(
-                &mut status
-                    .missing
-                    .iter()
-                    .filter(|path| ours || state.files.contains_key(*path)),
-            );
-            (output.changed + output.added + output.removed > 0).then(|| output.looked_at(root))
-        })
-        .collect()
 }
 
 /// what the hints that name a sync say first while one is refused, after the steps that pin an
@@ -303,21 +269,7 @@ fn tell_repairs(output: &Output, status: &Status) {
     }
     // an output's rerun is pinned as it is, which comes first; --force discards it
     for changed in &status.changed_outputs {
-        let name = &changed.name;
-        if changed.gone {
-            output.hint(&format!(
-                "{} is gone: {}",
-                changed.shown,
-                place::ways_back(name)
-            ));
-            continue;
-        }
-        output.hint(&format!(
-            "{} changed since {name} was pinned: `{}` pins it as it is now, or `{}` discards the changes",
-            changed.shown,
-            super::project::command(&crate::source::local::output_pin(name, &changed.shown)),
-            super::project::command(&format!("sync --force {name}"))
-        ));
+        output.hint(&changed.said());
     }
     let blocked = status.blocked.iter().map(|blocker| &blocker.path);
     if status
@@ -366,45 +318,38 @@ fn tell_imports(output: &Output, status: &Status) {
     }
 }
 
-/// how to bring the missing files of each import of `status` whose bytes this machine lacks,
-/// which no sync fetches. an output, made on another machine, comes from a mirror, or from
-/// running its pipeline here.
-fn tell_imported_elsewhere(output: &Output, status: &Status) {
+/// how to bring the files of each import of `status` whose bytes this machine lacks, which no sync
+/// fetches, in the words of sync's refusal. an output, made on another machine, comes from a
+/// mirror, or from running its pipeline here.
+fn tell_imported_elsewhere(output: &Output, status: &Status, manifest: &Manifest) {
     let (outputs, names): (Vec<&str>, Vec<&str>) = status
         .imported_elsewhere
         .keys()
         .map(String::as_str)
         .partition(|name| status.outputs.contains_key(*name));
-    let made = match outputs.as_slice() {
-        [] => None,
-        [one] => Some(ready::made_elsewhere(one, &status.outputs[*one])),
-        many => Some(format!(
-            "{} were made on another machine, so only a mirror that holds their files brings them here, or your pipeline run here, then `{}` for each",
-            units::listed(many, "and"),
-            super::project::command("add <folder> --as <name>")
-        )),
-    };
-    if let Some(made) = made {
-        output.hint(&made);
+    if !outputs.is_empty() {
+        let made: Vec<(&str, &str)> = outputs
+            .iter()
+            .map(|name| (*name, status.outputs[*name].as_str()))
+            .collect();
+        // status asks no mirror, so it says only what the cache lacks
+        let refused = crate::source::local::made_elsewhere(&made, false);
+        output.hint(&ready::line(&refused));
     }
-    let text = match names.as_slice() {
+    let refused = match names.as_slice() {
         [] => return,
-        [one] => format!(
-            "{one} was imported from files, which no sync fetches: `{}` brings them from where they are",
-            super::project::command(&format!("add <folder> --as {one}"))
-        ),
-        many => format!(
-            "{} were imported from files, which no sync fetches: `{}` brings each one's from where they are",
-            units::listed(many, "and"),
-            super::project::command("add <folder> --as <name>")
-        ),
+        [one] => crate::source::local::imported_elsewhere(one, &plan::folder(manifest, one), false),
+        many => crate::source::local::several_imported_elsewhere(many, false),
     };
-    output.hint(&text);
+    output.hint(&ready::line(&refused));
 }
 
 /// `fetchloom` alone inside a project: the line `status` ends with, without its lists.
 pub(super) fn brief(context: &Context, project: &Project) -> Result<Status, Error> {
-    let (status, manifest, lock) = check(project, context.threads, &context.stop, None)?;
+    let (mut status, manifest, lock) = check(project, context.threads, &context.stop, None)?;
+    if let Some(refused) = status.refused.take() {
+        return Err(refused);
+    }
     let output = &context.output;
     warn_git(output, project, lock.as_deref());
     if !sum_up(output, &status) {
@@ -459,10 +404,7 @@ fn warn_unnamed(output: &Output, project: &Project, lock: Option<&str>) {
         return;
     }
     unnamed.sort();
-    let tracked = std::env::var_os("PATH")
-        .and_then(|path| crate::project::git::find(Some(&path), &project.root))
-        .and_then(|git| crate::project::git::tracked(&git, &project.root, lists::FOLDER))
-        .unwrap_or_default();
+    let tracked = crate::project::git::tracked(&project.root, lists::FOLDER).unwrap_or_default();
     let (in_git, loose): (Vec<String>, Vec<String>) =
         unnamed.into_iter().partition(|part| tracked.contains(part));
     for (parts, is_tracked) in [(in_git, true), (loose, false)] {
@@ -771,10 +713,7 @@ fn check(
     if place::untouched(project, &manifest, &survey, &seen, false, &Scope::All)?.is_some() {
         let recorded: HashSet<&str> = survey.state.files.keys().map(String::as_str).collect();
         status.extra = extra(&survey, &recorded, &manifest);
-        status.kept_copies = kept_copies(&status.extra, &recorded);
-        status.set_aside = set_aside(&status.extra, &survey);
-        sort_extra(&mut status, &plan::Owned::of(&manifest));
-        status.changed_outputs = changed_outputs(&status, &manifest, &project.root, &survey.state);
+        sort_unplaced(&mut status, &survey, &manifest, &recorded);
         return Ok((status, manifest, lock_text));
     }
     let planned = planned(
@@ -804,13 +743,36 @@ fn check(
         }
     }
     status.downloads = downloads(&status, &planned, &cache);
-    status.imported_elsewhere = imported_elsewhere(&status.missing, &manifest, &planned, &cache);
+    status.imported_elsewhere = imported_elsewhere(&status, &manifest, &planned, &cache);
     status.gone = gone(&status.missing, &manifest, &survey, &planned);
     let listed: HashSet<&String> = status.damaged.iter().collect();
     status.hashed_only.retain(|path| listed.contains(path));
     drop(planned);
-    status.changed_outputs = changed_outputs(&status, &manifest, &project.root, &survey.state);
     Ok((status, manifest, lock_text))
+}
+
+/// the files of `untracked` in outputs' folders that git tracks: one git run for each such folder,
+/// and none without such a file, a repository or git.
+fn committed(root: &std::path::Path, manifest: &Manifest, untracked: &[String]) -> HashSet<String> {
+    let folders: Vec<&str> = manifest
+        .datasets
+        .values()
+        .filter_map(|entry| entry.at.as_deref())
+        .filter(|at| untracked.iter().any(|path| disk::is_inside(path, at)))
+        .collect();
+    if folders.is_empty() || Project::repository(root).is_none() {
+        return HashSet::new();
+    }
+    let tracked: HashSet<String> = folders
+        .into_iter()
+        .filter_map(|at| git::tracked(root, at))
+        .flatten()
+        .collect();
+    untracked
+        .iter()
+        .filter(|path| tracked.contains(*path))
+        .cloned()
+        .collect()
 }
 
 /// the folder of each output of `manifest`, by name, as a command run here names it.
@@ -882,23 +844,27 @@ fn downloads(
         .collect()
 }
 
-/// the imports of `planned` with a file of `missing` whose bytes `cache` lacks, each with those
-/// files.
+/// the imports of `planned` with a file of `status` this machine cannot give back, each with those
+/// files: a missing or damaged one whose bytes `cache` lacks, as when an edit through a link
+/// changed the cache's copy with it.
 fn imported_elsewhere(
-    missing: &[String],
+    status: &Status,
     manifest: &Manifest,
     planned: &plan::Plan<'_>,
     cache: &Cache,
 ) -> BTreeMap<String, Vec<String>> {
-    let missing: HashSet<&str> = missing.iter().map(String::as_str).collect();
+    let missing: HashSet<&str> = status.missing.iter().map(String::as_str).collect();
+    let damaged: HashSet<&str> = status.damaged.iter().map(String::as_str).collect();
     let mut lacking: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for target in &planned.targets {
-        if missing.contains(target.path.as_str())
+        let path = target.path.as_str();
+        let lost = (missing.contains(path) || damaged.contains(path))
+            && cache.find(&target.sha256, Some(target.size)).is_none();
+        if lost
             && manifest
                 .datasets
                 .get(target.dataset)
                 .is_some_and(manifest::Entry::is_import)
-            && cache.find(&target.sha256, Some(target.size)).is_none()
         {
             lacking
                 .entry(target.dataset.to_owned())
@@ -959,76 +925,76 @@ fn compare(
     };
     let freeing = OnceCell::new();
     let mut listed = HashSet::new();
+    let mut actions = Vec::with_capacity(targets.len());
     for target in targets {
-        let seen = survey.disk.get(&target.path);
         let file = native(&project.root, &target.path);
-        let list = match (seen, survey.state.files.get(&target.path)) {
-            (None, _) => match survey.blocker(&target.path) {
-                // what sync removes before it places anything stands in no file's way
-                Some(blocker)
-                    if !freeing
-                        .get_or_init(|| survey.freeing(going_now()))
-                        .frees(&blocker) =>
+        // sync's own decision for the file, without --force, listed by what a sync does with it
+        let mut action = place::decide(target, survey, false, &file)?;
+        // asked of the few files a list needs it for, as each lookup walks the records again
+        let record = || survey.state.files.get(&target.path);
+        let list = match &action {
+            Action::Place => Some(&mut status.missing),
+            // what sync removes before it places anything stands in no file's way
+            Action::Blocked(blocker) | Action::Unblock(blocker) | Action::Freed(blocker) => {
+                if freeing
+                    .get_or_init(|| survey.freeing(going_now()))
+                    .frees(blocker)
                 {
+                    action = Action::Freed(blocker.clone());
+                    Some(&mut status.missing)
+                } else {
                     if listed.insert(blocker.path.clone()) {
-                        status.blocked.push(blocker);
+                        status.blocked.push(blocker.clone());
                     }
-                    continue;
+                    None
                 }
-                _ => &mut status.missing,
-            },
-            (Some(_), Some(_)) if survey.elsewhere.contains(&target.path) => {
-                status.linked.insert(target.path.clone());
-                &mut status.damaged
             }
-            (Some(_), Some(_)) if survey.damaged.contains(&target.path) => &mut status.damaged,
-            (Some(seen), Some(record))
-                if record.look == *seen && !survey.edited.contains(&target.path) =>
-            {
-                if let Some(label) = place::pinned_label(target)
-                    && let Some(actual) =
-                        place::placed_other_size(&file, record, &target.sha256, target.size)
-                {
-                    return Err(place::mispinned(&label, target.size, actual));
-                }
-                if record.sha256 == target.sha256 {
-                    if place::fits(target, record, survey) {
-                        status.holding.insert(target.sha256);
-                        continue;
-                    }
-                    if !target.copy && record.method == crate::place::Method::Hardlink {
-                        status.unsealed.insert(target.path.clone());
-                    }
-                }
-                &mut status.outdated
+            Action::Keep | Action::Vouch(_) => {
+                status.holding.insert(target.sha256);
+                None
             }
-            // sync takes a changed file that holds the locked bytes as placed, and replaces one
-            // that still holds the bytes placed for another pin
-            (Some(seen), Some(record)) => match place::held(target, record, seen, &file) {
-                place::Held::Pinned => {
-                    if !target.copy || place::now_writable(&file) {
-                        status.holding.insert(target.sha256);
-                        continue;
-                    }
-                    &mut status.outdated
+            Action::Adopt(_) => {
+                status.holding.insert(target.sha256);
+                record().is_none().then_some(&mut status.adoptable)
+            }
+            Action::Replace(Stale::Damaged { linked }) => {
+                if *linked {
+                    status.linked.insert(target.path.clone());
                 }
-                place::Held::Earlier => &mut status.outdated,
-                place::Held::Other => {
-                    if record.method == crate::place::Method::Hardlink
-                        && crate::place::has_other_names(&file)
-                    {
-                        status.shared.insert(target.path.clone());
-                    }
-                    &mut status.edited
+                Some(&mut status.damaged)
+            }
+            Action::Replace(Stale::Outdated) => {
+                // a link to the cache's copy, unless someone made it writable
+                if record().is_some_and(|record| {
+                    !target.copy
+                        && record.method == crate::place::Method::Hardlink
+                        && record.sha256 == target.sha256
+                }) {
+                    status.unsealed.insert(target.path.clone());
                 }
-            },
-            (Some(seen), None) => unrecorded(status, target, seen, &file),
+                Some(&mut status.outdated)
+            }
+            Action::Leave(Reason::Foreign) | Action::Overwrite(Reason::Foreign) => {
+                Some(&mut status.untracked)
+            }
+            Action::Leave(reason) | Action::Overwrite(reason) => {
+                if *reason == Reason::Shared {
+                    status.shared.insert(target.path.clone());
+                }
+                Some(&mut status.edited)
+            }
+            Action::Unreadable(_) => Some(&mut status.unreadable),
+            Action::Unselected => None,
         };
-        list.push(target.path.clone());
+        if let Some(list) = list {
+            list.push(target.path.clone());
+        }
+        actions.push(action);
     }
     let mut wanted: HashSet<&str> = targets.iter().map(|target| target.path.as_str()).collect();
     // a file in the way is listed as blocking, not also as extra
-    wanted.extend(status.blocked.iter().map(|blocker| blocker.path.as_str()));
+    let blocked: Vec<String> = status.blocked.iter().map(|b| b.path.clone()).collect();
+    wanted.extend(blocked.iter().map(String::as_str));
     let going = going_now();
     // what fetchloom placed of a dataset whose archive's list this machine lacks may be that
     // archive's files, which only the list tells, and so may what it placed of a dataset waiting
@@ -1046,10 +1012,31 @@ fn compare(
                 .any(|folder| path.starts_with(folder.as_str())),
         })
         .partition(|path| going.contains(path));
-    status.kept_copies = kept_copies(&status.extra, &wanted);
+    sort_unplaced(status, survey, manifest, &wanted);
+    let root = (project.root.as_path(), manifest);
+    (status.changed_outputs, _) =
+        place::changed_outputs(root, targets, &actions, survey, &Scope::All);
+    status.committed = committed(&project.root, manifest, &status.untracked);
+    status.refused =
+        place::refuse_first_follows(project, manifest, (targets, &actions), survey).err();
+    Ok(())
+}
+
+/// sorts `extra` of `status`, the files no dataset places, `wanted` naming those placed: a changed
+/// copy sync kept and a file kept aside stay, an output's folder keeps its own files, and a
+/// dataset's folder the person's, in `yours`.
+fn sort_unplaced(
+    status: &mut Status,
+    survey: &Survey,
+    manifest: &Manifest,
+    wanted: &HashSet<&str>,
+) {
+    outputs_own(&mut status.extra, survey, manifest, &|path| {
+        wanted.contains(path)
+    });
+    status.kept_copies = kept_copies(&status.extra, wanted);
     status.set_aside = set_aside(&status.extra, survey);
     sort_extra(status, &plan::Owned::of(manifest));
-    Ok(())
 }
 
 /// leaves in `extra` only the files fetchloom did not place that count as differences: a changed
@@ -1067,27 +1054,6 @@ fn sort_extra(status: &mut Status, owned: &plan::Owned) {
             Some(_) => status.yours.push(path),
             None => {}
         }
-    }
-}
-
-/// the list of `status` for a file fetchloom did not place at `target`'s path, seen as `seen`, as
-/// a sync would take it: one it adopts, as in a copy of the project, taking its bytes into the
-/// cache from there as from a placed file, one it replaces, read-only where the dataset asks for
-/// writable copies, one with other bytes it keeps, or one no one here can read.
-fn unrecorded<'s>(
-    status: &'s mut Status,
-    target: &plan::Target<'_>,
-    seen: &crate::project::state::Look,
-    file: &std::path::Path,
-) -> &'s mut Vec<String> {
-    match place::reads_as_target(target, seen, file) {
-        Ok(true) if target.copy && !place::now_writable(file) => &mut status.outdated,
-        Ok(true) => {
-            status.holding.insert(target.sha256);
-            &mut status.adoptable
-        }
-        Ok(false) => &mut status.untracked,
-        Err(_) => &mut status.unreadable,
     }
 }
 
@@ -1166,20 +1132,56 @@ fn kept_copies(extra: &[String], wanted: &HashSet<&str>) -> HashMap<String, Stri
 }
 
 /// the files in the data folder that no dataset places, sorted, but for the staging leftovers of an
-/// interrupted placement, which the next sync deletes, the files an operating system made, and the
-/// files an output's patterns leave out of its folder.
+/// interrupted placement, which the next sync deletes, the files an operating system made, the
+/// files an output's patterns leave out of its folder, and the markers of dataset folders that
+/// name this project though their record was lost, which are fetchloom's still.
 fn extra(survey: &Survey, wanted: &HashSet<&str>, manifest: &Manifest) -> Vec<String> {
     let leftovers: HashSet<&String> = survey.leftovers().collect();
+    let lost: HashSet<String> = manifest
+        .datasets
+        .keys()
+        .map(|name| plan::folder(manifest, name))
+        .filter(|folder| survey.unrecorded_marker(folder))
+        .map(|folder| disk::marker(&folder))
+        .collect();
     let mut extra: Vec<String> = survey
         .disk
         .keys()
         .filter(|path| !wanted.contains(path.as_str()) && !leftovers.contains(path))
-        .filter(|path| !survey.made_by_system(path))
+        .filter(|path| !survey.made_by_system(path) && !lost.contains(path.as_str()))
         .filter(|path| !place::passed_over(manifest, survey, path))
         .cloned()
         .collect();
     extra.sort();
     extra
+}
+
+/// keeps in `extra`, of the files in an output's folder, those that are the output's: its extra
+/// files, as the survey decides them, a person's file kept aside, which its own row names, and a
+/// file the output's own record names that sync keeps. another dataset's file kept there is no
+/// change to the output. `wanted` tells the files a pin places.
+fn outputs_own(
+    extra: &mut Vec<String>,
+    survey: &Survey,
+    manifest: &Manifest,
+    wanted: &dyn Fn(&str) -> bool,
+) {
+    let extras: HashSet<&str> = survey
+        .output_extras(manifest, wanted)
+        .map(|(path, _)| path)
+        .collect();
+    extra.retain(|path| match manifest.output_holding(path) {
+        Some((name, _)) => {
+            extras.contains(path.as_str())
+                || survey.state.aside.contains_key(path)
+                || survey
+                    .state
+                    .files
+                    .get(path)
+                    .is_some_and(|placed| placed.dataset == name)
+        }
+        None => true,
+    });
 }
 
 fn blocker_paths<S: serde::Serializer>(
@@ -1204,25 +1206,34 @@ fn in_the_way(blocker: &Blocker) -> &'static str {
 
 impl Status {
     /// each kind of file difference with its verb and what follows each path, if anything.
-    fn lists(&self) -> [(&'static str, &Vec<String>, Option<String>); 7] {
+    fn lists(&self) -> [(&'static str, Vec<&String>, Option<String>); 8] {
+        let (committed, untracked) = self
+            .untracked
+            .iter()
+            .partition(|path| self.committed.contains(*path));
         [
-            ("Missing", &self.missing, None),
-            ("Edited", &self.edited, None),
+            ("Missing", self.missing.iter().collect(), None),
+            ("Edited", self.edited.iter().collect(), None),
             (
                 "Untracked",
-                &self.untracked,
+                untracked,
                 Some("holds other bytes than data.lock pins".to_owned()),
             ),
             (
+                "Committed",
+                committed,
+                Some("git's copy holds other bytes than data.lock pins".to_owned()),
+            ),
+            (
                 "Unreadable",
-                &self.unreadable,
+                self.unreadable.iter().collect(),
                 Some("this account cannot read it, so what it holds is unknown".to_owned()),
             ),
-            ("Outdated", &self.outdated, None),
-            ("Extra", &self.extra, None),
+            ("Outdated", self.outdated.iter().collect(), None),
+            ("Extra", self.extra.iter().collect(), None),
             (
                 "Extra",
-                &self.unneeded,
+                self.unneeded.iter().collect(),
                 Some(format!(
                     "fetchloom placed it and no dataset needs it now, so {} removes it",
                     self.a_sync()
@@ -1282,12 +1293,13 @@ impl Status {
                 .all(|path| !self.hashed_only.contains(path))
     }
 
-    /// whether a file of `missing` is one a sync can bring, as no import this cache lacks is.
-    fn fetchable_missing(&self) -> bool {
+    /// whether a file of `paths` is one a plain sync can bring, as no import this cache lacks is,
+    /// nor a damaged one only hashing found.
+    fn fetchable(&self, paths: &[String]) -> bool {
         let elsewhere: HashSet<&String> = self.imported_elsewhere.values().flatten().collect();
-        self.missing
-            .iter()
-            .any(|path| !elsewhere.contains(path) && !self.left_whole(path))
+        paths.iter().any(|path| {
+            !elsewhere.contains(path) && !self.hashed_only.contains(path) && !self.left_whole(path)
+        })
     }
 
     /// whether `path` is in the folder of an output a sync leaves whole, as it changed since it
@@ -1306,17 +1318,14 @@ impl Status {
                 .unlocked
                 .iter()
                 .any(|name| !self.waiting.contains_key(name) && !self.imports.contains_key(name))
-            || self.fetchable_missing()
+            || self.fetchable(&self.missing)
             || !self.not_unpacked.is_empty()
             || self
                 .outdated
                 .iter()
                 .chain(&self.untracked)
                 .any(|path| !self.left_whole(path))
-            || self
-                .damaged
-                .iter()
-                .any(|path| !self.hashed_only.contains(path) && !self.left_whole(path))
+            || self.fetchable(&self.damaged)
     }
 }
 
@@ -1477,7 +1486,7 @@ fn list(output: &Output, status: &Status) {
     for (verb, paths, said) in status.lists() {
         let mut rows: Vec<(String, u64)> = Vec::new();
         let mut folders: HashMap<&str, usize> = HashMap::new();
-        for path in paths.iter().filter(|path| !retiring.contains(path)) {
+        for path in paths.into_iter().filter(|path| !retiring.contains(path)) {
             if let Some(folder) = status.gone.get(path).filter(|_| shown.is_some()) {
                 // a folder that held one file is named by that file
                 let at = *folders.entry(folder).or_insert_with(|| {

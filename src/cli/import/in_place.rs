@@ -14,7 +14,9 @@ use super::super::sync::disk;
 use super::super::sync::place::{Placement, is_marker_form, tell_marked};
 use super::super::sync::{Given, Loop};
 use super::super::{Context, open_cache, peek_cache};
-use super::{Found, Walked, dataset_name, into_cache, pinned, room, tell_left_out, walk};
+use super::{
+    Found, Walked, dataset_name, into_cache, pinned, read_line, room, tell_left_out, walk,
+};
 use crate::cache::Cache;
 use crate::digest::{Block, Sha256};
 use crate::error::{Error, Kind};
@@ -97,13 +99,13 @@ pub(super) async fn pin_held(
     let copied = into_cache(context, &cache, walked, &|copies| {
         reread(context, &walk, (start, shown), &source, copies)
     })?;
-    let told = read_line(walked, copied.cloned, shown);
+    let told = read_line(walked, &copied, shown);
     let changes = pin.map(|pin| Changes::of(&copied.files, &pin.files));
     if let Some(changes) = changes.as_ref().filter(|changes| !changes.is_empty()) {
         approved(context, (&name, shown), changes)?;
     }
     adding.seed(seeds(&name, &at, walked, &copied.files));
-    adding.git_keeps(&at, git_tracks(&project.root, &at));
+    adding.git_keeps(&at, git::keeps(&project.root, &at));
     let work = Loop::new(context, project, net, cache).adding(&name);
     let mut locked = pinned(&name, &source, copied.files);
     locked.at = Some(at.clone());
@@ -145,27 +147,6 @@ pub(super) async fn pin_held(
         placement: Some(outcome.placed),
         ..Report::default()
     })
-}
-
-/// the files git users commit only to keep a folder, or its rules, in git.
-const HOLDERS: [&str; 3] = [".gitkeep", ".keep", ".gitignore"];
-
-/// whether git tracks files of the person's in the output folder `at` of the project at `root`,
-/// besides [`HOLDERS`]: a folder they keep in git, where a marker would hide their next file. read
-/// at each pin of an output alone, so no sync runs git.
-fn git_tracks(root: &Path, at: &str) -> bool {
-    Project::repository(root).is_some()
-        && std::env::var_os("PATH")
-            .and_then(|path| git::find(Some(&path), root))
-            .and_then(|program| git::tracked(&program, root, at))
-            .is_some_and(|tracked| {
-                tracked.iter().any(|path| {
-                    let name = path
-                        .rsplit_once('/')
-                        .map_or(path.as_str(), |(_, name)| name);
-                    !HOLDERS.contains(&name)
-                })
-            })
 }
 
 /// pins `locked`, the new output `name` at `at` with `source`'s patterns, writing its table into
@@ -274,7 +255,7 @@ fn read<'m>(
     } else {
         HashSet::new()
     };
-    leave_out(&mut walked, &markers);
+    leave_out(&mut walked, &source, &markers);
     tell_left_out(&context.output, shown, &walked);
     Ok(Read {
         name,
@@ -301,14 +282,12 @@ fn markers_in(state: &State, at: &str) -> HashSet<String> {
         .collect()
 }
 
-/// takes the files at `markers` out of `walked`, any other .gitignore in the form fetchloom writes
-/// its marker in, as one a renamed folder took along, and git's placeholders, never part of an
-/// output.
-fn leave_out(walked: &mut Walked, markers: &HashSet<String>) {
+/// takes out of `walked` what an output with `source`'s patterns never takes, and the files at
+/// `markers`, never part of an output.
+fn leave_out(walked: &mut Walked, source: &Source, markers: &HashSet<String>) {
     walked.files.retain(|file| {
-        let name = file.path.rsplit('/').next().unwrap_or(&file.path);
-        let marker = name == ".gitignore" && is_marker_form(&file.source);
-        !markers.contains(&file.path) && !name::git_placeholder(name) && !marker
+        !markers.contains(&file.path)
+            && !source.leaves_out(&file.path, || is_marker_form(&file.source))
     });
 }
 
@@ -338,16 +317,6 @@ fn compared(
     reread(context, walk, (start, shown), source, &read)?;
     let changes = Changes::of(&hashed, pin.map_or(&[][..], |pin| &pin.files));
     Ok(preview(work, (name, shown), Some(&changes)))
-}
-
-/// what reading the folder `shown` did: its files and bytes, copied or `cloned` into the cache.
-fn read_line(walked: &Walked, cloned: bool, shown: &str) -> String {
-    let how = if cloned { "cloned" } else { "copied" };
-    format!(
-        "{} · {}, {how} into the cache; {shown} is unchanged",
-        units::count(walked.files.len() as u64, "file", "files"),
-        units::size(walked.bytes())
-    )
 }
 
 /// refuses a folder that cannot be an output's: the project's own, or one data.toml could not
@@ -573,7 +542,7 @@ fn reread(
     crate::stop::hold("FETCHLOOM_TEST_HOLD_CAPTURE");
     let most = context.settings.most_files.value;
     let again = super::walk(start, shown, source, most, &context.stop).map(|mut again| {
-        leave_out(&mut again, &walk.markers);
+        leave_out(&mut again, source, &walk.markers);
         again
     });
     let now = |file: &Found| {
@@ -665,12 +634,21 @@ impl Changes {
 
     /// `1 file changed, 2 added, 1 removed`, leaving out what is none.
     pub(super) fn summary(&self) -> String {
-        let count = |files: usize| files as u64;
-        super::super::sync::place::changes_said(
-            count(self.changed.len()),
-            count(self.added.len()),
-            count(self.removed.len()),
-        )
+        let counts = [
+            (self.changed.len(), "changed"),
+            (self.added.len(), "added"),
+            (self.removed.len(), "removed"),
+        ];
+        let mut parts: Vec<String> = Vec::new();
+        for (count, done) in counts.into_iter().filter(|(count, _)| *count > 0) {
+            let count = count as u64;
+            parts.push(if parts.is_empty() {
+                format!("{} {done}", units::count(count, "file", "files"))
+            } else {
+                format!("{} {done}", units::grouped(count))
+            });
+        }
+        parts.join(", ")
     }
 
     /// a line for each file, as an error's details and a question list them.
@@ -728,7 +706,8 @@ fn preview(work: &Loop<'_>, (name, shown): (&str, &str), changes: Option<&Change
 }
 
 /// asks to pin `changes`, what the folder read holds, in place of the output's pin: a yes at a
-/// terminal or `--yes`, else refused as usage, since a script that meant to check would repin.
+/// terminal or `--yes`, else refused as unconfirmed. a script that means to check runs
+/// `status --verify --check`.
 fn approved(
     context: &Context,
     (name, shown): (&str, &str),
@@ -753,7 +732,7 @@ fn approved(
         ),
         None => {
             let mut error = Error::new(
-                Kind::Usage,
+                Kind::Unconfirmed,
                 format!("{shown} holds other files than {name} pins"),
             );
             for line in changes.lines() {

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::put::Tally;
 use super::{Blocker, ChangedCopy, Entry, LeftBehind, Placement, Planned, Preview, Reason, Scope};
+use crate::cli::sync::disk::is_inside;
 use crate::output::{Output, Warning};
 use crate::place::Method;
 use crate::plan;
@@ -26,6 +27,7 @@ pub(super) fn tell(
         );
     }
     tell_cleared(output, "Removed", &placement.cleared_outputs);
+    warn_tracked(output, placement);
     warn_changed_outputs(output, placement);
     // what is discarded was the person's, so the line asks for attention, not a finished step
     for overwritten in &placement.overwritten {
@@ -582,11 +584,40 @@ fn tell_cleared(output: &Output, verb: &str, cleared: &[(String, String)]) {
     }
 }
 
+/// a warning for each output whose folder holds files git tracks that `sync --force` left there,
+/// as it never deletes one: data.toml may name a folder of code as an output's.
+fn warn_tracked(output: &Output, placement: &Placement) {
+    let mut by_output: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (path, name) in &placement.tracked {
+        by_output.entry(name).or_default().push(path);
+    }
+    for (name, paths) in by_output {
+        let said = match paths.as_slice() {
+            [] => continue,
+            [only] => format!(
+                "{only} stays, as git tracks it, and `sync --force` never deletes a file git tracks"
+            ),
+            [first, ..] => format!(
+                "{} files git tracks stay in {name}'s folder, such as {first}, as `sync --force` never deletes a file git tracks",
+                paths.len()
+            ),
+        };
+        output.warn_with(
+            Warning::PlaceKept,
+            &said,
+            &format!(
+                "check that `at` for {name} in data.toml names the folder its pipeline writes"
+            ),
+        );
+    }
+}
+
 /// what a dry run would remove: each file an output's folder holds beyond its pin, by name, then
 /// the files no dataset needs, which `-v` lists.
 fn tell_would_remove(output: &Output, manifest: &Manifest, preview: &Preview) {
     let placement = &preview.placement;
     tell_cleared(output, "Would remove", &placement.cleared_outputs);
+    warn_tracked(output, placement);
     tell_removed(
         output,
         manifest,
@@ -646,7 +677,7 @@ fn tell_placed(output: &Output, placement: &Placement, folders: &[(String, Tally
 }
 
 /// how to keep away what `placement` filled again once whole folders went: the data folder, or
-/// the datasets of each folder no run told of yet.
+/// the datasets of each folder no run told of yet, which a person deleted to free space or renamed.
 fn tell_refilled(output: &Output, manifest: &Manifest, placement: &Placement) {
     if placement.moved {
         output.hint(&format!(
@@ -664,11 +695,17 @@ fn tell_refilled(output: &Output, manifest: &Manifest, placement: &Placement) {
     if datasets.is_empty() {
         return;
     }
-    output.hint(&format!(
-        "to keep {} off this machine, run `{}`",
-        units::listed(&datasets, "and"),
-        crate::cli::project::command(&format!("drop {}", datasets.join(" ")))
-    ));
+    let drop = crate::cli::project::command(&format!("drop {}", datasets.join(" ")));
+    output.hint(&match datasets.as_slice() {
+        [one] => format!(
+            "if you deleted {} to free space, `{drop}` keeps it off this machine, or if you renamed it, set path = \"<new folder>\" for {one} in data.toml",
+            plan::folder(manifest, one)
+        ),
+        many => format!(
+            "if you deleted their folders to free space, `{drop}` keeps {} off this machine, or if you renamed one, set path = \"<new folder>\" for its dataset in data.toml",
+            units::listed(many, "and")
+        ),
+    });
 }
 
 /// how many files `tally` placed, and how: `3 files linked to the cache`, `1 file cloned from the
@@ -886,15 +923,32 @@ pub(super) fn set_aside(output: &Output, manifest: &Manifest, aside: &BTreeMap<S
 fn warn_retired(output: &Output, placement: &Placement) {
     for retired in &placement.retired {
         let folder = &retired.folder;
-        let (said, help) = match retired.unplaced.as_slice() {
-            [] => continue,
-            [only] => (
+        let (said, help) = match (&retired.output, retired.unplaced.as_slice()) {
+            (_, []) => continue,
+            (Some((name, at)), [only]) => (
+                format!(
+                    "{folder} held {name} until its folder moved to {at}, and still holds {only}, a file its pin does not hold, so the folder stays"
+                ),
+                format!(
+                    "it is yours, and fetchloom no longer looks at it; delete {folder} once you no longer need it"
+                ),
+            ),
+            (Some((name, at)), [first, ..]) => (
+                format!(
+                    "{folder} held {name} until its folder moved to {at}, and still holds {} files its pin does not hold, such as {first}, so the folder stays",
+                    retired.unplaced.len()
+                ),
+                format!(
+                    "they are yours, and fetchloom no longer looks at them; delete {folder} once you no longer need them"
+                ),
+            ),
+            (None, [only]) => (
                 format!(
                     "{folder} still holds {only}, a file fetchloom did not place, so the folder stays"
                 ),
                 "it is yours, and fetchloom no longer looks at it".to_owned(),
             ),
-            [first, ..] => (
+            (None, [first, ..]) => (
                 format!(
                     "{folder} still holds {} files fetchloom did not place, such as {first}, so the folder stays",
                     retired.unplaced.len()
@@ -936,6 +990,13 @@ fn warn_kept(output: &Output, manifest: &Manifest, scope: &Scope, placement: &Pl
         };
         output.warn_with(Warning::PlaceBlocked, &said, &help);
     }
+    // a copy an output's move left is named with its folder
+    let moved = |path: &str| {
+        placement
+            .retired
+            .iter()
+            .any(|retired| retired.output.is_some() && is_inside(path, &retired.folder))
+    };
     for kept in &placement.kept {
         let force = forcing(
             manifest,
@@ -944,6 +1005,7 @@ fn warn_kept(output: &Output, manifest: &Manifest, scope: &Scope, placement: &Pl
         );
         let (message, help) = match kept.reason {
             Reason::Blocked => continue,
+            Reason::Unneeded if moved(&kept.path) => continue,
             Reason::Changed | Reason::Foreign if kept.told => continue,
             Reason::Changed => match kept.dataset.as_deref() {
                 Some(dataset) if kept.earlier => (
@@ -1007,15 +1069,7 @@ fn warn_changed_outputs(output: &Output, placement: &Placement) {
                 changed.at,
                 changed.summary()
             ),
-            &if changed.gone {
-                super::ways_back(name)
-            } else {
-                format!(
-                    "run `{}` to make it hold just the files {name} pins, or `{}` to pin what it holds now",
-                    crate::suggested::command(&format!("sync --force {name}")),
-                    crate::suggested::command(&crate::source::local::output_pin(name, &changed.shown))
-                )
-            },
+            &changed.ways_on(),
         );
     }
 }
@@ -1332,6 +1386,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// dataset folders gone at once, deleted or renamed, are named in one hint.
+    #[test]
+    fn folders_gone_at_once_are_named_in_one_hint() {
+        let text = "[datasets.iris]\nref = \"x\"\n\n[datasets.pets]\nref = \"y\"\n";
+        let manifest = Manifest::parse(text).unwrap();
+        let style = Style {
+            color: false,
+            unicode: false,
+            interactive: false,
+            watched: false,
+            links: false,
+            accessible: false,
+        };
+        let output = Output::new(style, Level::Normal, false, false);
+        let placement = Placement {
+            filled: ["iris".to_owned(), "pets".to_owned()].into(),
+            to_drop: ["data/iris".to_owned(), "data/pets".to_owned()].into(),
+            ..Placement::default()
+        };
+        tell_refilled(&output, &manifest, &placement);
+        assert_eq!(
+            output.said(),
+            [
+                "  hint: if you deleted their folders to free space, `fetchloom drop iris pets` keeps iris and pets off this machine, or if you renamed one, set path = \"<new folder>\" for its dataset in data.toml"
+            ]
+        );
     }
 
     /// a dry run names the folder of each of a few dozen datasets it would place; past that one

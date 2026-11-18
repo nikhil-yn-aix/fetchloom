@@ -9,15 +9,15 @@ use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use super::Scope;
-use super::place::{is_marker_form, local};
+use super::place::{is_marker_form, local, marker_of, passed_over};
 use crate::cache::{self, Cache};
 use crate::digest::{Block, Sha256};
 use crate::error::Error;
 use crate::output::Output;
 use crate::place::{self, Method};
 use crate::plan::Target;
-use crate::project::manifest::Manifest;
-use crate::project::state::{Look, State};
+use crate::project::manifest::{self, Manifest};
+use crate::project::state::{Look, Once, State, Told};
 use crate::project::{Project, native};
 use crate::settings::Level;
 use crate::stop::Stop;
@@ -91,9 +91,10 @@ pub(crate) struct Survey {
     pub(crate) marks: HashMap<String, Mark>,
     /// whether the data folder was not there when the listing began, as after it was moved away.
     pub(crate) data_gone: bool,
-    /// for an add pinning an output, its folder and whether git tracks the person's files there
-    /// now, which the run's markers follow over the state's record of the last pin.
-    pub(crate) git_keeps: Option<(String, bool)>,
+    /// output folders git was asked of this run, by an add pinning one or before a first marker,
+    /// each with whether git tracks the person's files there, which the run's markers follow over
+    /// the state's record.
+    pub(crate) git_keeps: BTreeMap<String, bool>,
 }
 
 /// what stands where fetchloom made a folder's .gitignore, by the state's record.
@@ -202,6 +203,9 @@ pub(crate) struct Retired {
     /// the files in it an operating system made, sorted, which go with the folder when nothing
     /// else keeps it.
     pub(crate) system: Vec<String>,
+    /// the output whose copies a sync placed here before its pin moved, and its folder now, when
+    /// the folder held such copies: `unplaced` then also names the copies kept as changed.
+    pub(crate) output: Option<(String, String)>,
 }
 
 /// what stands at a path in the data folder.
@@ -288,7 +292,20 @@ fn beside(size: u64, from: u64, threads: Threads, level: Level) -> bool {
     size >= from && threads.limit(2) >= 2 && level != Level::Lean
 }
 
+/// what an edit of the file at `path` is told of as: the path and how the file looks.
+pub(crate) fn edited(path: &str, look: &Look) -> String {
+    format!("{path}:{}:{}", look.size, look.modified)
+}
+
 impl Survey {
+    /// whether `told` records an edit of the file at `path` as the survey saw it: a file told of
+    /// while it looked as it does now.
+    pub(crate) fn told_edit(&self, path: &str, told: &Told) -> bool {
+        self.disk
+            .get(path)
+            .is_some_and(|look| told.has(Once::Edit, &edited(path, look)))
+    }
+
     /// reads the state, lists the data folder, and hashes the files the state is too new to
     /// vouch for.
     ///
@@ -409,7 +426,7 @@ impl Survey {
             outside: Vec::new(),
             marks,
             data_gone,
-            git_keeps: None,
+            git_keeps: BTreeMap::new(),
         };
         if survey.state.id.is_none() {
             survey.state.id = Some(project.fresh_id().to_owned());
@@ -577,6 +594,7 @@ impl Survey {
                     folder: folder.to_owned(),
                     unplaced: Vec::new(),
                     system: Vec::new(),
+                    output: None,
                 });
                 if self.made_by_system(path) {
                     found.system.push(path.clone());
@@ -603,6 +621,12 @@ impl Survey {
         self.disk.contains_key(path)
             && !self.state.files.contains_key(path)
             && name::system_file(path.rsplit('/').next().unwrap_or(path))
+    }
+
+    /// whether `path`, a file the state records, lies outside every folder the survey lists, where
+    /// a sync deletes nothing.
+    pub(crate) fn unlisted(&self, path: &str) -> bool {
+        self.folders.holding(path).is_none()
     }
 
     /// windows listings keep a hardlink's size, time and read-only flag as this name last saw
@@ -933,10 +957,63 @@ impl Survey {
             .is_some_and(|folder| self.state.markers.contains_key(folder))
     }
 
+    /// whether the listed .gitignore at `folder`'s marker path is this project's marker though no
+    /// record names it, as after the state was lost: in a data folder no link leads to, any in the
+    /// form fetchloom writes, which a sync writes again naming this project; behind a link, only one
+    /// naming this project's id, as a foreign id there may be another project's.
+    pub(crate) fn unrecorded_marker(&self, folder: &str) -> bool {
+        let path = marker(folder);
+        if !self.disk.contains_key(&path) {
+            return false;
+        }
+        let Some(whose) = marker_of(&native(&self.root, &path)) else {
+            return false;
+        };
+        let linked = self
+            .followed
+            .iter()
+            .any(|link| is_inside(&path, &link.path));
+        !linked || self.state.id.as_deref().is_some_and(|id| whose.names(id))
+    }
+
     /// whether `path`, a listed file, is a .gitignore in the form fetchloom writes its marker in,
     /// whatever the state records, as one a renamed folder took along.
     pub(crate) fn in_marker_form(&self, path: &str) -> bool {
         path.rsplit('/').next() == Some(".gitignore") && is_marker_form(&native(&self.root, path))
+    }
+
+    /// the project's folder, which the survey's paths are below.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// the extra files of the outputs of `manifest`, each with its output's name and folder: those
+    /// in its folder that no pin places, as `wanted` tells, that the output's patterns take, and
+    /// that no record names but the output's own of its author's file of another run, as after a
+    /// branch switch, while it looks as recorded. none is kept aside for the person, made by a
+    /// system or a tool, or a staging name. they make the output changed, and `sync --force`
+    /// deletes them, as the output's snapshot lacks them; a link's first follow guards those this
+    /// project's state does not record.
+    pub(crate) fn output_extras<'s, 'm>(
+        &'s self,
+        manifest: &'m Manifest,
+        wanted: impl Fn(&str) -> bool,
+    ) -> impl Iterator<Item = (&'s str, (&'m str, &'m str))> {
+        // a project with no output lists none, without a look at its files
+        let outputs = manifest.datasets.values().any(manifest::Entry::is_output);
+        let disk = outputs.then_some(&self.disk);
+        disk.into_iter().flatten().filter_map(move |(path, look)| {
+            let (name, at) = manifest.output_holding(path)?;
+            let extra = !wanted(path)
+                && self.state.files.get(path).is_none_or(|placed| {
+                    placed.dataset == name && placed.adopted && placed.look == *look
+                })
+                && !self.state.aside.contains_key(path)
+                && !self.made_by_system(path)
+                && !place::is_copy_temporary(path.rsplit('/').next().unwrap_or(path))
+                && !passed_over(manifest, self, path);
+            extra.then_some((path.as_str(), (name, at)))
+        })
     }
 
     /// the files an interrupted placement left under the hidden names it stages files in, which

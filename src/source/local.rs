@@ -39,6 +39,45 @@ pub(crate) fn output_pin(name: &str, folder: &str) -> String {
     format!("add {} --as {name}", crate::suggested::shell_word(&path))
 }
 
+/// what became of an output's folder since it was pinned, as the ways on from it differ.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Since<'a> {
+    /// it holds other files than the pin.
+    Changed,
+    /// nothing is at it.
+    Gone,
+    /// nothing is at it, and the folder data.toml named before, as a command names it, still
+    /// holds the pin.
+    Left(&'a str),
+    /// it holds other files than the pin, and this machine placed none of the output there, as a
+    /// clone whose data.toml may name a folder of code: nothing offered deletes them.
+    Unplaced,
+}
+
+/// the ways on for the output `name`, whose folder, `shown` as a command names it, is not as it
+/// was pinned: what it holds now pinned again, or the files it pins put back; a folder that is
+/// gone is moved from where it was left, else put back or named where it went.
+pub(crate) fn ways_on(name: &str, shown: &str, since: Since<'_>) -> String {
+    let force = crate::suggested::command(&format!("sync --force {name}"));
+    match since {
+        Since::Changed => format!(
+            "`{}` pins what it holds now, or `{force}` makes it hold just the files {name} pins",
+            pinned_again(name, shown)
+        ),
+        Since::Gone => format!(
+            "`{force}` puts back the files {name} pins, or if you moved it, set at = \"<new folder>\" for {name} in data.toml"
+        ),
+        Since::Left(from) => format!(
+            "`{}` moves it where data.toml puts it now, or `{force}` puts back the files {name} pins",
+            crate::suggested::moving(from, shown)
+        ),
+        Since::Unplaced => format!(
+            "no file there is one fetchloom placed on this machine, so check that `at` for {name} in data.toml names its folder; `{}` pins what it holds now",
+            pinned_again(name, shown)
+        ),
+    }
+}
+
 /// the command that pins what the folder of the output `name` holds now, `at` as a command names
 /// it, keeping its table in data.toml as written.
 fn pinned_again(name: &str, at: &str) -> String {
@@ -101,7 +140,7 @@ pub(crate) fn unpinned(name: &str, at: Option<&str>) -> Error {
 pub(crate) fn no_newer(name: &str, at: Option<&str>) -> Error {
     if let Some(at) = at {
         return Error::new(
-            Kind::ReferenceUnresolved,
+            Kind::Usage,
             format!("{name} is an output, so no source has a newer version of it"),
         )
         .help(format!(
@@ -110,7 +149,7 @@ pub(crate) fn no_newer(name: &str, at: Option<&str>) -> Error {
         ));
     }
     Error::new(
-        Kind::ReferenceUnresolved,
+        Kind::Usage,
         format!("{name} was imported from files, and no source has a newer version of them"),
     )
     .help(format!(
@@ -123,14 +162,12 @@ pub(crate) fn no_newer(name: &str, at: Option<&str>) -> Error {
 /// the error for files of `name`, an import, that this machine's cache lacks, as a clone's does,
 /// and the mirrors too when `mirrored`: no link fetches them. `folder` is where they go.
 pub(crate) fn imported_elsewhere(name: &str, folder: &str, mirrored: bool) -> Error {
-    let lacking = if mirrored {
-        "neither this machine's cache nor a mirror holds them"
-    } else {
-        "this machine's cache does not hold them"
-    };
     Error::new(
         Kind::ReferenceUnresolved,
-        format!("{name} was imported from files, and {lacking}"),
+        format!(
+            "{name} was imported from files, and {}",
+            lacking(mirrored, "them")
+        ),
     )
     .help(format!(
         "a folder mirror that holds them brings them back, as `{}`; else copy them to {folder} by hand, then run `{}`, or run `{}` where they are",
@@ -140,37 +177,53 @@ pub(crate) fn imported_elsewhere(name: &str, folder: &str, mirrored: bool) -> Er
     ))
 }
 
-/// the error for the output `name`, its folder `at` as a command run here names it, whose files
-/// neither this machine's cache nor a mirror it reaches holds, as a clone's: git carries
-/// data.lock, never the bytes, which only the machine that made them has.
-pub(crate) fn made_elsewhere(name: &str, at: &str) -> Error {
-    Error::new(
-        Kind::ReferenceUnresolved,
-        format!(
-            "{name} was made on another machine, and its files are in no mirror this machine reaches"
+/// the error for the outputs of `made`, each with its folder as a command run here names it,
+/// whose files this machine's cache lacks, and the mirrors too when `mirrored`, as a clone's: git
+/// carries data.lock, never the bytes, which only the machine that made them has.
+pub(crate) fn made_elsewhere(made: &[(&str, &str)], mirrored: bool) -> Error {
+    let names: Vec<&str> = made.iter().map(|(name, _)| *name).collect();
+    let (was, files, pin) = match made {
+        [(name, at)] => ("was", "its files", format!("`{}`", pinned_again(name, at))),
+        _ => (
+            "were",
+            "their files",
+            format!(
+                "`{}` for each",
+                crate::suggested::command("add <folder> --as <name>")
+            ),
         ),
-    )
-    .help(format!(
-        "push them from the machine that made them with `{}` and add that mirror here with `{}`, or run your pipeline here, then `{}`",
+    };
+    let message = format!(
+        "{} {was} made on another machine, and {}",
+        crate::units::listed(&names, "and"),
+        lacking(mirrored, files)
+    );
+    Error::new(Kind::ReferenceUnresolved, message).help(format!(
+        "push them from the machine that made them with `{}` and add that mirror here with `{}`, or run your pipeline here, then {pin}",
         crate::suggested::command("push --to <mirror>"),
         crate::suggested::command("settings set mirrors <mirror>"),
-        pinned_again(name, at)
     ))
+}
+
+/// where files no link fetches are not, `files` naming them: this machine's cache, and every
+/// mirror too when `mirrored`, as a run that asked them knows.
+fn lacking(mirrored: bool, files: &str) -> String {
+    if mirrored {
+        format!("neither this machine's cache nor a mirror holds {files}")
+    } else {
+        format!("this machine's cache does not hold {files}")
+    }
 }
 
 /// [`imported_elsewhere`] for several imports, `names`, whose files this machine lacks, in one
 /// error, so a teammate supplies them all in one round rather than learn of one a run.
 pub(crate) fn several_imported_elsewhere(names: &[&str], mirrored: bool) -> Error {
-    let lacking = if mirrored {
-        "neither this machine's cache nor a mirror holds them"
-    } else {
-        "this machine's cache does not hold them"
-    };
     Error::new(
         Kind::ReferenceUnresolved,
         format!(
-            "{} were imported from files, and {lacking}",
-            crate::units::listed(names, "and")
+            "{} were imported from files, and {}",
+            crate::units::listed(names, "and"),
+            lacking(mirrored, "them")
         ),
     )
     .help(format!(

@@ -208,18 +208,54 @@ pub(super) fn unnamed(
         .collect()
 }
 
-/// whether git keeps `folder`, an output's, tracking the person's files there: as the pin this run
-/// makes found, or else as the state records the last pin found. a marker would hide their next
-/// file there from git.
+/// whether git keeps `folder`, an output's, tracking the person's files there: as git said this
+/// run, or else as the state records it said before. a marker would hide their next file there
+/// from git.
 fn kept_in_git(manifest: &Manifest, survey: &Survey, folder: &str) -> bool {
-    let kept = match &survey.git_keeps {
-        Some((at, kept)) if at == folder => *kept,
-        _ => survey.state.told.has(Once::Tracked, folder),
+    let kept = match survey.git_keeps.get(folder) {
+        Some(kept) => *kept,
+        None => survey.state.told.has(Once::Tracked, folder),
     };
     kept && manifest
         .datasets
         .values()
         .any(|entry| entry.at.as_deref() == Some(folder))
+}
+
+/// asks git, as a pin does, of each output folder of `wanted` that is to get its first marker, or
+/// one again after it went, which neither git this run nor the state's record decides: one git
+/// run for each, and none without a repository or git.
+pub(super) fn ask_git(
+    root: &Path,
+    manifest: &Manifest,
+    survey: &mut Survey,
+    wanted: &BTreeSet<String>,
+) {
+    for folder in wanted {
+        let output = manifest
+            .datasets
+            .values()
+            .any(|entry| entry.at.as_deref() == Some(folder.as_str()));
+        let first = match survey.marks.get(folder) {
+            Some(Mark::Gone) => true,
+            Some(Mark::Made(_) | Mark::Taken) => false,
+            None => bare(survey, folder),
+        };
+        if output
+            && first
+            && !survey.git_keeps.contains_key(folder)
+            && !survey.state.told.has(Once::Tracked, folder)
+        {
+            let kept = crate::project::git::keeps(root, folder);
+            survey.git_keeps.insert(folder.clone(), kept);
+        }
+    }
+}
+
+/// whether nothing stands where the marker of `folder` goes, as the listing saw it.
+fn bare(survey: &Survey, folder: &str) -> bool {
+    let path = disk::marker(folder);
+    !survey.disk.contains_key(&path) && !survey.entries.contains_key(&path)
 }
 
 /// whether the person shares `folder`, a dataset's, with its datasets: the data folder itself, or
@@ -320,6 +356,32 @@ fn needed(manifest: &Manifest, targets: &[Target], unsure: Unsure<'_>) -> BTreeS
     needed
 }
 
+/// the folders of `kept` and of the datasets `manifest` leaves unplaced, as dropped here, that
+/// hold a file of the person's, whose markers stay so git goes on ignoring what it ignored.
+fn kept_for_files(root: &Path, manifest: &Manifest, kept: &[String]) -> BTreeSet<String> {
+    let dropped = manifest
+        .datasets
+        .iter()
+        .filter(|(_, entry)| !entry.place)
+        .map(|(name, _)| plan::folder(manifest, name));
+    kept.iter()
+        .cloned()
+        .chain(dropped)
+        .filter(|folder| holds_files(&native(root, folder), true))
+        .collect()
+}
+
+/// whether `folder` holds a file or a link, at any depth, besides its marker at the `top`.
+fn holds_files(folder: &Path, top: bool) -> bool {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return false;
+    };
+    entries.flatten().any(|entry| match entry.file_type() {
+        Ok(kind) if kind.is_dir() => holds_files(&entry.path(), false),
+        _ => !(top && entry.file_name() == ".gitignore"),
+    })
+}
+
 /// whether the state records a file fetchloom placed in `folder` or below it.
 fn holds_placed(state: &State, folder: &str) -> bool {
     let below = format!("{folder}/");
@@ -331,10 +393,11 @@ fn holds_placed(state: &State, folder: &str) -> bool {
 }
 
 /// forgets the marker of each folder the state records that no dataset of `targets` or `unsure`
-/// places files in, that is none of `kept`, and that holds no file fetchloom placed, as after a
-/// dataset's removal or move, and deletes it while it holds what fetchloom wrote, with the folders
-/// it leaves empty. one a person changed stays theirs, and so does one outside the folders the run
-/// lists, where a sync deletes nothing. says whether the state changed.
+/// places files in, that holds no file fetchloom placed, and that is none of `kept` or a dropped
+/// dataset's holding a file still, as after a dataset's removal or move, and deletes it while it
+/// holds what fetchloom wrote, with the folders it leaves empty. one a person changed stays
+/// theirs, and so does one outside the folders the run lists, where a sync deletes nothing. says
+/// whether the state changed.
 pub(super) fn retire(
     root: &Path,
     manifest: &Manifest,
@@ -344,7 +407,7 @@ pub(super) fn retire(
     kept: &[String],
 ) -> bool {
     let mut needed = needed(manifest, targets, unsure);
-    needed.extend(kept.iter().cloned());
+    needed.extend(kept_for_files(root, manifest, kept));
     let going: Vec<String> = survey
         .state
         .markers
@@ -432,14 +495,27 @@ pub(crate) enum Whose {
     Unnamed,
 }
 
+impl Whose {
+    /// whether the marker names the project of `id`.
+    pub(crate) fn names(&self, id: &str) -> bool {
+        matches!(self, Whose::Project(named) if named == id)
+    }
+}
+
 /// whose marker `file`, a .gitignore, is, never following a link: none when it holds no marker in
 /// the form fetchloom writes.
 pub(crate) fn marker_of(file: &Path) -> Option<Whose> {
+    let held = read_marker(file)?;
+    in_marker_form(&held)
+        .then(|| project_of(&held).map_or(Whose::Unnamed, |id| Whose::Project(id.to_owned())))
+}
+
+/// what the .gitignore at `file` holds, read no further than a marker goes, never through a link.
+fn read_marker(file: &Path) -> Option<Vec<u8>> {
     let mut held = Vec::new();
     let opened = crate::volume::read_unfollowed(file).ok()?;
     opened.take(READ_MOST + 1).read_to_end(&mut held).ok()?;
-    in_marker_form(&held)
-        .then(|| project_of(&held).map_or(Whose::Unnamed, |id| Whose::Project(id.to_owned())))
+    Some(held)
 }
 
 /// deletes the marker of `folder` while it holds what fetchloom wrote, `wrote` its SHA-256, and
@@ -482,9 +558,10 @@ pub(super) fn planned(
             Some(Mark::Gone) => planned.write.push((folder.clone(), false)),
             Some(Mark::Taken) => planned.forget.push(folder.clone()),
             None if none => {}
+            // this project's own whose record a run forgot, recorded again while it holds the text
+            None if survey.unrecorded_marker(folder) => planned.write.push((folder.clone(), true)),
             None => {
-                let path = disk::marker(folder);
-                if !survey.disk.contains_key(&path) && !survey.entries.contains_key(&path) {
+                if bare(survey, folder) {
                     planned.write.push((folder.clone(), false));
                 }
             }
@@ -511,10 +588,20 @@ pub(super) fn to_write(
     contents: &BTreeMap<String, Content>,
 ) -> (Planned, bool) {
     let planned = planned(survey, wanted, contents);
+    let root = survey.root().to_path_buf();
     let state = &mut survey.state;
     let mut changed = false;
     for folder in &planned.forget {
         changed |= forget(state, folder);
+    }
+    // a lost marker taken as this project's is noted as found, so it is written again naming it
+    for (folder, _) in planned.write.iter().filter(|(_, there)| *there) {
+        if !state.markers.contains_key(folder)
+            && let Some(held) = read_marker(&native(&root, &disk::marker(folder)))
+        {
+            note(state, folder, &held);
+            changed = true;
+        }
     }
     for (folder, _) in planned.write.iter().filter(|(_, there)| !there) {
         if let Some(text) = text_of(contents, folder) {
@@ -752,17 +839,18 @@ pub(crate) fn settled(manifest: &Manifest, survey: &Survey, scope: &Scope) -> bo
             Some(Mark::Gone | Mark::Taken) => false,
             None => {
                 let path = disk::marker(&folder);
-                survey.disk.contains_key(&path)
+                // this project's own marker that no record names takes a run to record it again
+                (survey.disk.contains_key(&path) && !survey.unrecorded_marker(&folder))
                     || survey.entries.contains_key(&path)
                     || too_full(manifest, state, &folder)
                     || kept_in_git(manifest, survey, &folder)
             }
         });
+    let kept = kept_for_files(survey.root(), manifest, &[]);
     marked
-        && survey
-            .marks
-            .keys()
-            .all(|folder| placed.contains(folder) || holds_placed(state, folder))
+        && survey.marks.keys().all(|folder| {
+            placed.contains(folder) || holds_placed(state, folder) || kept.contains(folder)
+        })
 }
 
 /// whether the files `state` records in `folder`, one the person shares, put more entries at its
@@ -808,7 +896,7 @@ pub(super) fn unmarkable(
             matches!(
                 action,
                 Action::Place
-                    | Action::Replace
+                    | Action::Replace(_)
                     | Action::Freed(_)
                     | Action::Unblock(_)
                     | Action::Overwrite(_)
@@ -1251,6 +1339,36 @@ mod tests {
         .unwrap();
         assert!(survey.marks.contains_key("results"));
         assert!(settled(&manifest, &survey, &Scope::All));
+    }
+
+    /// a dropped dataset's marker stays while a person's file is in its folder, which leaves the
+    /// project settled; with nothing else there, a run takes the marker.
+    #[test]
+    fn a_dropped_folder_settles_while_a_persons_file_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::at(dir.path().to_path_buf());
+        std::fs::create_dir_all(project.root.join("data/iris")).unwrap();
+        std::fs::write(project.root.join("data/iris/.gitignore"), TEXT).unwrap();
+        let mut state = State::default();
+        let wrote = digest::sha256(TEXT).hex();
+        state.markers.insert("data/iris".to_owned(), wrote);
+        project.write_state(&state).unwrap();
+        let text = "[datasets.iris]\nref = \"https://lab.example/iris.csv\"\n";
+        let mut manifest = Manifest::parse(text).unwrap();
+        manifest.datasets.get_mut("iris").unwrap().place = false;
+        let settles = || {
+            let survey = Survey::read(
+                &project,
+                &Folders::of(&manifest),
+                crate::threads::Threads::default(),
+                &crate::stop::Stop::default(),
+            )
+            .unwrap();
+            settled(&manifest, &survey, &Scope::All)
+        };
+        assert!(!settles());
+        std::fs::write(project.root.join("data/iris/notes.txt"), "mine\n").unwrap();
+        assert!(settles());
     }
 
     /// a line hides a folder whole as git reads it: the folder or one holding it, with or without

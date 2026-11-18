@@ -1117,6 +1117,57 @@ fn a_profile_that_signs_in_without_the_aws_cli_says_to_install_it() -> Result {
     Ok(())
 }
 
+/// an AWS CLI the project holds, in a folder PATH names by its full path, as a cloned project's
+/// `.venv/bin` once activated, never runs: the default chain passes it over, and a profile that
+/// signs in is told where the one passed over is.
+#[cfg(unix)]
+#[test]
+fn an_aws_cli_inside_the_project_never_runs_and_is_named() -> Result {
+    let sandbox = Sandbox::new()?;
+    fs::write(sandbox.work().join("data.toml"), "")?;
+    let routes = refusing()?;
+    let ran = sandbox.folder("ran")?.join("aws");
+    let bin = sandbox.work().join(".venv").join("bin");
+    fs::create_dir_all(&bin)?;
+    let aws = bin.join("aws");
+    program(
+        &aws,
+        &format!(": > '{}'\nprintf '%s' '{PRINTED}'", ran.display()),
+    )?;
+    let args = ["--json", "add", "s3://private-lab/"];
+    let chain = sandbox
+        .command(&args)
+        .env("FETCHLOOM_TEST_HOSTS", &routes.url)
+        .env("FETCHLOOM_S3_BUCKETS", "private-lab")
+        .env("PATH", &bin)
+        .output()?;
+    assert!(!ran.exists(), "the default chain ran {}", aws.display());
+    assert_eq!(chain.status.code(), Some(40), "{}", text(&chain.stderr)?);
+    let config = sandbox.folder("aws")?.join("config");
+    fs::write(
+        &config,
+        "[profile lab]\nsso_session = lab\nsso_account_id = 123456789012\nsso_role_name = reader\n",
+    )?;
+    let output = profile_command(&sandbox, &routes.url, &config, &args)
+        .env("PATH", &bin)
+        .output()?;
+    assert!(!ran.exists(), "the profile ran {}", aws.display());
+    assert_eq!(output.status.code(), Some(40), "{}", text(&output.stderr)?);
+    let error = &json(&output)?["errors"][0];
+    assert_eq!(
+        error["message"],
+        "the AWS profile lab signs in to IAM identity center, which fetchloom leaves to the AWS CLI, and no folder on PATH outside this project holds the AWS CLI"
+    );
+    assert_eq!(
+        error["help"],
+        format!(
+            "fetchloom never runs {}, which this project holds: install the AWS CLI, version 2.9 or later, outside it, and sign in with `aws sso login --profile lab`",
+            aws.display()
+        )
+    );
+    Ok(())
+}
+
 /// on a machine whose only keys are its role's, the AWS CLI's default chain, asked with no
 /// profile, signs a listed bucket's requests once it refused; a profile `AWS_PROFILE` chose is
 /// never passed over for it, even one without keys.
@@ -1448,6 +1499,52 @@ fn an_md5_hint_for_a_smaller_file_never_skips_asking() -> Result {
     let document = json(&output)?;
     assert_eq!(document["errors"][0]["kind"], "unconfirmed", "{document}");
     assert_eq!(large.targets(), [s3_listing(base, "data/", None)]);
+    Ok(())
+}
+
+/// a sync that locks a new bucket folder and places a pinned one past `cache_budget` asks once for
+/// both, so under `--yes` it warns once.
+#[test]
+fn a_sync_that_locks_and_places_past_the_cache_budget_warns_once() -> Result {
+    let sandbox = Sandbox::new()?;
+    let base = "/audit-bucket.s3.amazonaws.com/";
+    let (one, two) = (vec![b'x'; 2048], vec![b'y'; 2048]);
+    let mut served = Vec::new();
+    for (prefix, name, bytes) in [("one/", "one/a.bin", &one), ("two/", "two/b.bin", &two)] {
+        served.push((
+            s3_listing(base, prefix, None),
+            s3_page(&[(name, bytes)], None),
+        ));
+        let etag = format!("\"{}\"", md5_hex(bytes));
+        served.push((format!("{base}{name}"), file(bytes, &etag)));
+    }
+    let routes = Routes::start(served)?;
+    let added = command(&sandbox, &routes, &["add", "s3://audit-bucket/one/"]).output()?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let (fresh, cache) = crate::mirrors::cold(&sandbox, "fresh")?;
+    let manifest = fresh.join("data.toml");
+    let more = "\n[datasets.two]\nref = \"s3://audit-bucket/two/\"\n";
+    fs::write(&manifest, fs::read_to_string(&manifest)? + more)?;
+    let synced = command(&sandbox, &routes, &["--json", "sync", "--yes"])
+        .current_dir(&fresh)
+        .env("FETCHLOOM_CACHE", &cache)
+        .env("FETCHLOOM_CACHE_BUDGET", "1K")
+        .output()?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stdout)?);
+    let document = json(&synced)?;
+    let warned: Vec<_> = document["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|warning| warning["kind"] == "cache.over_budget")
+        .map(|warning| &warning["message"])
+        .collect();
+    assert_eq!(
+        warned,
+        ["downloading 1 file brings the cache to 2.0 KiB, past the 1.0 KiB cache_budget"],
+        "{document}"
+    );
+    assert_eq!(fs::read(fresh.join("data/one/a.bin"))?, one);
     Ok(())
 }
 
