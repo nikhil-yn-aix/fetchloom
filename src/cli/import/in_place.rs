@@ -11,7 +11,9 @@ use super::super::args::Add;
 use super::super::diff::{self, Change, Pinned};
 use super::super::project::{Outcome, Report, dry_run_done};
 use super::super::sync::disk;
-use super::super::sync::place::{Placement, is_marker_form, tell_marked};
+use super::super::sync::place::{
+    Placement, Reach, is_marker_form, placed_here, reach, tell_marked,
+};
 use super::super::sync::{Given, Loop};
 use super::super::{Context, open_cache, peek_cache};
 use super::{
@@ -25,7 +27,7 @@ use crate::project::lock::{Lock, Locked, LockedFile};
 use crate::project::manifest::{self, Manifest, Source};
 use crate::project::state::{Placed, State};
 use crate::project::{Project, git};
-use crate::source::local::output_pin;
+use crate::source::local::{self, output_pin};
 use crate::stop::Stop;
 use crate::{name, place, plan, units};
 
@@ -101,8 +103,11 @@ pub(super) async fn pin_held(
     })?;
     let told = read_line(walked, &copied, shown);
     let changes = pin.map(|pin| Changes::of(&copied.files, &pin.files));
-    if let Some(changes) = changes.as_ref().filter(|changes| !changes.is_empty()) {
-        approved(context, (&name, shown), changes)?;
+    if let (Some(pin), Some(changes)) =
+        (pin, changes.as_ref().filter(|changes| !changes.is_empty()))
+    {
+        let held = (changes, &pin.files[..], &cache);
+        approved(context, (project, &at), (&name, shown), held)?;
     }
     adding.seed(seeds(&name, &at, walked, &copied.files));
     adding.git_keeps(&at, git::keeps(&project.root, &at));
@@ -632,43 +637,34 @@ impl Changes {
         self.changed.is_empty() && self.added.is_empty() && self.removed.is_empty()
     }
 
-    /// `1 file changed, 2 added, 1 removed`, leaving out what is none.
+    /// how the folder differs from the pin, as status and sync say it of an output.
     pub(super) fn summary(&self) -> String {
-        let counts = [
-            (self.changed.len(), "changed"),
-            (self.added.len(), "added"),
-            (self.removed.len(), "removed"),
-        ];
-        let mut parts: Vec<String> = Vec::new();
-        for (count, done) in counts.into_iter().filter(|(count, _)| *count > 0) {
-            let count = count as u64;
-            parts.push(if parts.is_empty() {
-                format!("{} {done}", units::count(count, "file", "files"))
-            } else {
-                format!("{} {done}", units::grouped(count))
-            });
-        }
-        parts.join(", ")
+        super::super::sync::place::changes_said(
+            self.changed.len() as u64,
+            self.added.len() as u64,
+            self.removed.len() as u64,
+        )
     }
 
-    /// a line for each file, as an error's details and a question list them.
+    /// a line for each file, in the words of [`Changes::summary`], as an error's details and a
+    /// question list them.
     pub(super) fn lines(&self) -> Vec<String> {
-        let changed = self.changed.iter().map(|(path, then, now)| {
+        let edited = self.changed.iter().map(|(path, then, now)| {
             format!(
-                "changed {path} · {} then, {} now",
+                "edited {path} · {} then, {} now",
                 units::size(*then),
                 units::size(*now)
             )
         });
-        let added = self
+        let extra = self
             .added
             .iter()
-            .map(|(path, size)| format!("added {path} · {}", units::size(*size)));
-        let removed = self
+            .map(|(path, size)| format!("extra {path} · {}", units::size(*size)));
+        let missing = self
             .removed
             .iter()
-            .map(|(path, size)| format!("removed {path} · {}", units::size(*size)));
-        changed.chain(added).chain(removed).collect()
+            .map(|(path, size)| format!("missing {path} · {}", units::size(*size)));
+        edited.chain(extra).chain(missing).collect()
     }
 }
 
@@ -705,19 +701,50 @@ fn preview(work: &Loop<'_>, (name, shown): (&str, &str), changes: Option<&Change
     }
 }
 
-/// asks to pin `changes`, what the folder read holds, in place of the output's pin: a yes at a
-/// terminal or `--yes`, else refused as unconfirmed. a script that means to check runs
-/// `status --verify --check`.
+/// the ways on a refused re-pin of the output `name` offers, as sync's for its folder: no
+/// `sync --force` where this machine placed none of the output, as in a clone, or where nothing
+/// here can write the files of `pinned` the folder lacks or holds changed, as `changes` names
+/// them, since `cache` lacks one and no mirror is set, as `mirrored` says.
+fn repinned(
+    project: &Project,
+    name: &str,
+    pinned: &[LockedFile],
+    changes: &Changes,
+    (cache, mirrored): (&Cache, bool),
+) -> local::Since<'static> {
+    let (state, _) = project.state();
+    if !placed_here(&state, name) {
+        return local::Since::Unplaced { yes: true };
+    }
+    let needed: HashSet<&str> = changes
+        .changed
+        .iter()
+        .map(|(path, _, _)| path.as_str())
+        .chain(changes.removed.iter().map(|(path, _)| path.as_str()))
+        .collect();
+    let files = pinned
+        .iter()
+        .filter(|file| needed.contains(file.path.as_str()))
+        .map(|file| (&file.sha256, file.size));
+    let lost = reach(files, cache, mirrored) == Reach::Lost;
+    local::Since::Changed { yes: true, lost }
+}
+
+/// asks to pin `changes`, what the folder `at` read holds, in place of the output's pin of
+/// `pinned`: a yes at a terminal or `--yes`, else refused as unconfirmed, with the ways on sync
+/// offers for the folder, `cache` telling whether a `sync --force` could write the pin. a script
+/// that means to check runs `status --verify --check`.
 fn approved(
     context: &Context,
+    (project, at): (&Project, &str),
     (name, shown): (&str, &str),
-    changes: &Changes,
+    (changes, pinned, cache): (&Changes, &[LockedFile], &Cache),
 ) -> Result<(), Error> {
     if context.yes {
         return Ok(());
     }
     let output = &context.output;
-    let again = crate::suggested::command(&format!("{} --yes", output_pin(name, shown)));
+    let again = local::pinned_yes(name, shown);
     if output.can_ask() {
         output.step("Changed", &format!("{name} · {}", changes.summary()));
         for line in changes.lines() {
@@ -738,10 +765,25 @@ fn approved(
             for line in changes.lines() {
                 error = error.detail(line);
             }
-            Err(error.help(format!(
-                "run `{again}` to pin what it holds now, or `{}` to make it hold just the files {name} pins",
-                crate::suggested::command(&format!("sync --force {name}"))
-            )))
+            // `--force` never changes a file git tracks, so it is no way on for one
+            let paths: Vec<String> = changes
+                .changed
+                .iter()
+                .map(|(path, ..)| path)
+                .chain(changes.added.iter().map(|(path, _)| path))
+                .map(|path| format!("{at}/{path}"))
+                .collect();
+            let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+            let tracked = crate::cli::sync::place::git_tracked(&project.root, at, &paths);
+            let mirrored = !context.mirrors.mirrors.list.is_empty();
+            let since = match repinned(project, name, pinned, changes, (cache, mirrored)) {
+                local::Since::Changed { .. } if !tracked.is_empty() => local::Since::Tracked {
+                    files: &tracked,
+                    yes: true,
+                },
+                since => since,
+            };
+            Err(error.help(local::ways_on(name, shown, since)))
         }
     }
 }
@@ -961,9 +1003,12 @@ mod tests {
             changes.removed,
             [("b/summary.txt".to_owned(), 8), ("d.csv".to_owned(), 1)]
         );
-        assert_eq!(changes.summary(), "1 file changed, 2 added, 2 removed");
+        assert_eq!(
+            changes.summary(),
+            "1 edited file, 2 extra files, 2 missing files"
+        );
         assert!(Changes::of(&pinned, &pinned).is_empty());
-        assert_eq!(Changes::of(&[], &pinned[..1]).summary(), "1 file removed");
-        assert_eq!(Changes::of(&found[..2], &[]).summary(), "2 files added");
+        assert_eq!(Changes::of(&[], &pinned[..1]).summary(), "1 missing file");
+        assert_eq!(Changes::of(&found[..2], &[]).summary(), "2 extra files");
     }
 }

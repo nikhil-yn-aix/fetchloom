@@ -142,10 +142,9 @@ impl Unready {
                 waiting.name, waiting.part
             ),
             Unready::Output(changed) => changed.said(),
-            Unready::Elsewhere { name, shown } => line(&crate::source::local::made_elsewhere(
-                &[(name, shown)],
-                false,
-            )),
+            Unready::Elsewhere { name, shown } => {
+                line(&crate::source::local::out_of_reach(&[(name, shown)]))
+            }
         }
     }
 
@@ -223,9 +222,16 @@ pub(in crate::cli) fn after_sync(
                 placed: false,
             }),
             Reason::Blocked => Some(Unready::Blocked(kept.path.clone())),
-            Reason::Unneeded => None,
+            // named with its output's other files git tracks, below
+            Reason::Unneeded | Reason::Tracked => None,
         })
         .collect();
+    unready.extend(
+        placement
+            .tracked
+            .iter()
+            .map(|held| Unready::Output(Box::new(held.clone()))),
+    );
     unready.extend(
         placement
             .changed_outputs
@@ -258,9 +264,9 @@ fn elsewhere<'o>(
     })
 }
 
-/// the outputs of `status` whose files this machine lacks, made on another machine, each with its
-/// folder as a command names it. a changed output is none, as sync leaves it whole.
-fn lacking_outputs(status: &Status) -> Vec<(&String, &String)> {
+/// the outputs of `status` whose files no cache here holds, each with its folder as a command
+/// names it. a changed output is none, as sync leaves it whole.
+pub(super) fn lacking_outputs(status: &Status) -> Vec<(&String, &String)> {
     status
         .outputs
         .iter()
@@ -282,11 +288,7 @@ pub(super) fn of_status(status: &Status, manifest: &Manifest) -> Vec<Unready> {
     let outputs = &status.changed_outputs;
     let made = lacking_outputs(status);
     let lacking: HashSet<&String> = status.imported_elsewhere.values().flatten().collect();
-    let mut unready: Vec<Unready> = status
-        .refused
-        .iter()
-        .map(|refused| Unready::Refused(line(refused)))
-        .collect();
+    let mut unready = Vec::new();
     if status.lockless {
         unready.push(Unready::Lockless(status.pins_lockless.clone()));
     } else {

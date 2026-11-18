@@ -128,7 +128,7 @@ pub(super) struct Loop<'a> {
     /// the run's refusal names with every other file it lacks.
     unfilled: Mutex<Vec<fill::Unfilled>>,
     /// the outputs whose files no cache or mirror the run reaches holds, which placing leaves
-    /// out and the run names once, as made on another machine.
+    /// out and the run names once.
     made_elsewhere: Mutex<BTreeSet<String>>,
 }
 
@@ -245,7 +245,7 @@ impl<'a> Loop<'a> {
         // changed, stays small
         match Box::pin(self.prepare(manifest, lock, plan, force, survey)).await {
             Ok(mut placing) => {
-                placing.leave_out(self.elsewhere(manifest, lock));
+                self.leave_out(&mut placing, self.elsewhere(manifest, lock));
                 let placement = self.apply(manifest, lock, placing, synced)?;
                 self.warn_elsewhere(&placement.elsewhere);
                 Ok(placement)
@@ -285,19 +285,26 @@ impl<'a> Loop<'a> {
             .collect()
     }
 
+    /// leaves out of `placing` the outputs of `elsewhere`, whose files this machine lacks, and
+    /// notes for its changed outputs whether a `sync --force` here can write the pinned files
+    /// their folders lack or hold changed, so their ways on offer none that would write nothing.
+    fn leave_out(&self, placing: &mut Placing<'_>, elsewhere: Vec<Elsewhere>) {
+        placing.leave_out(elsewhere);
+        placing.note_reach(&self.cache, !self.context.mirrors.mirrors.list.is_empty());
+    }
+
     /// the folder of `name` as a command run here names it.
     fn shown(&self, manifest: &Manifest, name: &str) -> String {
         super::folder_from_here(&self.project.root, &plan::folder(manifest, name))
     }
 
-    /// warns of each output of `elsewhere`, made on another machine, with both ways to bring
-    /// its files here: once per output and pin, though in every json document, which a script
+    /// warns of each output of `elsewhere`, whose files no cache or mirror here holds, with both
+    /// ways to bring them here: once per output and pin, though in every json document, which a script
     /// reads alone.
     fn warn_elsewhere(&self, elsewhere: &[Elsewhere]) {
         let output = &self.context.output;
-        let mirrored = !self.context.mirrors.mirrors.list.is_empty();
         for left in elsewhere.iter().filter(|left| output.json() || !left.told) {
-            let said = local::made_elsewhere(&[(&left.name, &left.shown)], mirrored);
+            let said = local::out_of_reach(&[(&left.name, &left.shown)]);
             output.warn_with(
                 Warning::OutputElsewhere,
                 &said.message,
@@ -307,8 +314,8 @@ impl<'a> Loop<'a> {
     }
 
     /// `missing` without the files of outputs, which no link fetches, so that what this run
-    /// could not fill it lacks for good: each such output is noted as made on another machine,
-    /// for placing to leave out and the run to name once.
+    /// could not fill it lacks for good: each such output is noted as out of reach, for placing
+    /// to leave out and the run to name once.
     fn set_aside<'f>(
         &self,
         manifest: &Manifest,
@@ -422,7 +429,7 @@ impl<'a> Loop<'a> {
         let plan = plan::from_cache(manifest, lock, &self.cache)?;
         let scope = Scope::Only(whole.clone());
         let mut placing = Placing::from_plan(self.project, manifest, plan, force, &scope, survey)?;
-        placing.leave_out(self.elsewhere(manifest, lock));
+        self.leave_out(&mut placing, self.elsewhere(manifest, lock));
         let placement = self.apply(manifest, lock, placing, synced)?;
         Ok(Some(Partial {
             placed: whole.into_iter().collect(),
@@ -762,7 +769,7 @@ impl<'a> Loop<'a> {
             let mirrored = !self.context.mirrors.mirrors.list.is_empty();
             if manifest.datasets.get(dataset).is_some_and(Entry::is_output) {
                 let shown = self.shown(manifest, dataset);
-                return Err(local::made_elsewhere(&[(dataset, &shown)], mirrored));
+                return Err(local::out_of_reach(&[(dataset, &shown)]));
             }
             let folder = plan::folder(manifest, dataset);
             return Err(
@@ -1296,7 +1303,7 @@ impl<'a> Loop<'a> {
             .into_iter()
             .partition(|(dataset, _)| manifest.datasets.get(dataset).is_some_and(Entry::is_output));
         let (mirrored, elsewhere) = self.made_where(manifest, lock, made).await?;
-        placing.leave_out(elsewhere);
+        self.leave_out(&mut placing, elsewhere);
         let archives = archives::of(lock, wanted);
         for (dataset, archive) in &archives {
             if archive.file.unpacks_to.is_some() {

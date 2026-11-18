@@ -4,7 +4,6 @@
 //! failure means no answer.
 
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsStr;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -35,16 +34,10 @@ const REPOSITORY_VARIABLES: [&str; 15] = [
     "GIT_COMMON_DIR",
 ];
 
-/// git as [`find`] finds it on this run's PATH, outside the project at `project`.
-pub(crate) fn on_path(project: &Path) -> Option<PathBuf> {
-    find(std::env::var_os("PATH").as_deref(), project)
-}
-
-/// git, as the first absolute folder on `path` that holds it outside `project`: a cloned
-/// repository could have put one inside, in a folder PATH names.
-pub(crate) fn find(path: Option<&OsStr>, project: &Path) -> Option<PathBuf> {
+/// git on this run's PATH, as [`crate::machine::program`] finds every program fetchloom runs.
+pub(crate) fn on_path() -> Option<PathBuf> {
     let name = if cfg!(windows) { "git.exe" } else { "git" };
-    crate::machine::outside(path?, name, project)
+    crate::machine::program(&crate::machine::env, name).ok()
 }
 
 /// a file as each side of an unfinished merge has it, and as their merge base had it.
@@ -304,12 +297,40 @@ fn is_object(name: &str) -> bool {
     [40, 64].contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// those of `paths`, files of the work tree at `root`, that git has, tracked or staged, as
+/// [`tracked`] lists them for each of `folders` that holds one: one run of git a folder, and none
+/// outside a repository or without git.
+pub(crate) fn tracked_among(root: &Path, folders: &[&str], paths: &[&str]) -> HashSet<String> {
+    let below = |path: &str, folder: &str| {
+        path.strip_prefix(folder)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    let holding: Vec<&str> = folders
+        .iter()
+        .copied()
+        .filter(|folder| paths.iter().any(|path| below(path, folder)))
+        .collect();
+    if holding.is_empty() || super::Project::repository(root).is_none() {
+        return HashSet::new();
+    }
+    let known: HashSet<String> = holding
+        .into_iter()
+        .filter_map(|folder| tracked(root, folder))
+        .flatten()
+        .collect();
+    paths
+        .iter()
+        .filter(|path| known.contains(**path))
+        .map(|path| (*path).to_owned())
+        .collect()
+}
+
 /// the files git has, tracked or staged, below `folder` in the work tree at `root`, by their paths
 /// from `root`, the folder taken as written, never as a pattern. it reads only git's index, with
 /// the git [`on_path`] finds. none when there is none or it cannot tell, as outside a repository.
 pub(crate) fn tracked(root: &Path, folder: &str) -> Option<HashSet<String>> {
     let listed = run(
-        &on_path(root)?,
+        &on_path()?,
         root,
         &[
             "--literal-pathspecs",
@@ -375,7 +396,7 @@ pub(crate) fn known(root: &Path, paths: &[&str]) -> Option<Known> {
         "--",
     ];
     arguments.extend(specs.iter().map(String::as_str));
-    let listed = run(&on_path(root)?, root, &arguments).ok()?;
+    let listed = run(&on_path()?, root, &arguments).ok()?;
     let mut known = Known::default();
     // each entry is `<tag> <path>`, where `?` tags a file git does not have
     for entry in listed.split(|byte| *byte == 0) {
@@ -457,8 +478,7 @@ mod tests {
 
     /// git as the machine running the tests has it, of any version.
     fn git() -> Option<PathBuf> {
-        let elsewhere = tempfile::tempdir().ok()?;
-        let found = find(std::env::var_os("PATH").as_deref(), elsewhere.path());
+        let found = on_path();
         if found.is_none() {
             crate::test_skips::skip("git", "git is not installed");
         }
@@ -513,43 +533,9 @@ mod tests {
     #[test]
     fn no_git_gives_no_sides() {
         let folder = tempfile::tempdir().unwrap();
-        assert_eq!(find(None, folder.path()), None);
-        assert_eq!(find(Some(OsStr::new("")), folder.path()), None);
-        assert_eq!(
-            find(Some(OsStr::new("relative/bin")), folder.path()),
-            None,
-            "a folder named relative to wherever fetchloom runs is never searched"
-        );
         let absent = folder.path().join("no-git-here");
         assert_eq!(stages(&absent, folder.path(), "data.toml"), None);
         assert_eq!(committed(&absent, folder.path(), "data.toml"), None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_git_inside_the_project_is_never_run() {
-        use std::os::unix::fs::PermissionsExt;
-        let project = tempfile::tempdir().unwrap();
-        let bin = project.path().join("bin");
-        std::fs::create_dir(&bin).unwrap();
-        let planted = bin.join("git");
-        std::fs::write(&planted, "#!/bin/sh\necho planted\n").unwrap();
-        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        assert_eq!(find(Some(bin.as_os_str()), project.path()), None);
-        assert_eq!(
-            find(Some(bin.as_os_str()), outside.path()),
-            Some(planted.clone()),
-            "the same git outside the project is found"
-        );
-        let installed = outside.path().join("git");
-        std::fs::copy(&planted, &installed).unwrap();
-        let path = std::env::join_paths([&bin, &outside.path().to_path_buf()]).unwrap();
-        assert_eq!(
-            find(Some(&path), project.path()),
-            Some(installed),
-            "the project's git hides none later on PATH"
-        );
     }
 
     /// a repository in `at` whose branch theirs and main each wrote `study/data.toml` their own

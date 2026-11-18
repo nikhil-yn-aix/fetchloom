@@ -289,7 +289,7 @@ pub(crate) fn installed(path: &OsStr, file: &str) -> Option<PathBuf> {
 
 /// [`installed`], passing over a program inside `project`, as a cloned repository could put one in
 /// a folder PATH names. none when `project` cannot be read.
-pub(crate) fn outside(path: &OsStr, file: &str, project: &Path) -> Option<PathBuf> {
+fn outside(path: &OsStr, file: &str, project: &Path) -> Option<PathBuf> {
     let project = project.canonicalize().ok()?;
     installed_where(path, file, |program| {
         program
@@ -298,7 +298,8 @@ pub(crate) fn outside(path: &OsStr, file: &str, project: &Path) -> Option<PathBu
     })
 }
 
-/// the folder whose programs this run never runs: the project it works in, else the repository.
+/// the folder whose programs this run never runs: the project it works in, else the repository
+/// around it, unless that is the home folder or holds it.
 static UNTRUSTED: OnceLock<PathBuf> = OnceLock::new();
 
 /// never runs a program inside `folder`, the project the run works in. set once, at start.
@@ -306,16 +307,43 @@ pub(crate) fn distrust(folder: PathBuf) {
     let _ = UNTRUSTED.set(folder);
 }
 
-/// the program `file` on the PATH `var` gives, past one inside `project`, the folder [`distrust`]
-/// names, when there is one; else the one inside it passed over, if any, for help to name.
-pub(crate) fn program(
-    var: Var<'_>,
-    file: &str,
-    project: Option<&Path>,
-) -> Result<PathBuf, Option<PathBuf>> {
+#[cfg(test)]
+thread_local! {
+    /// a test's own folder in place of [`UNTRUSTED`], on its thread alone, as [`distrusting`]
+    /// scopes it, since a folder the whole process kept would outlive the test that named it.
+    static SCOPED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// never runs a program inside `folder` on this test's thread until what it returns goes, and
+/// leaves the process's own folder as it was.
+#[cfg(test)]
+pub(crate) fn distrusting(folder: PathBuf) -> impl Drop {
+    struct Scope;
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            SCOPED.with_borrow_mut(|scoped| *scoped = None);
+        }
+    }
+    SCOPED.with_borrow_mut(|scoped| *scoped = Some(folder));
+    Scope
+}
+
+/// the folder [`distrust`] names, or a test's own while `distrusting` scopes one.
+fn untrusted() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(folder) = SCOPED.with_borrow(Clone::clone) {
+        return Some(folder);
+    }
+    UNTRUSTED.get().cloned()
+}
+
+/// the program `file` on the PATH `var` gives, past one inside the folder [`distrust`] names,
+/// when there is one; else the one inside it passed over, if any, for help to name. every program
+/// fetchloom runs is found here, by that one folder for the whole run.
+pub(crate) fn program(var: Var<'_>, file: &str) -> Result<PathBuf, Option<PathBuf>> {
     let path = var("PATH").ok_or(None)?;
-    let found = match project.or(UNTRUSTED.get().map(PathBuf::as_path)) {
-        Some(project) => outside(&path, file, project),
+    let found = match untrusted() {
+        Some(project) => outside(&path, file, &project),
         None => installed(&path, file),
     };
     found.ok_or_else(|| installed(&path, file))
@@ -827,6 +855,58 @@ mod tests {
             let path = std::env::join_paths(folders).unwrap();
             assert_eq!(installed(&path, "tool"), program, "{folders:?}");
         }
+    }
+
+    /// a program inside the project is passed over, though PATH names its folder in full; the same
+    /// program outside the project is found, and one later on PATH is not hidden by it.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_the_project_holds_is_passed_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let project = tempfile::tempdir().unwrap();
+        let bin = project.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let planted = bin.join("tool");
+        fs::write(&planted, "#!/bin/sh\necho planted\n").unwrap();
+        fs::set_permissions(&planted, fs::Permissions::from_mode(0o755)).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        assert_eq!(outside(bin.as_os_str(), "tool", project.path()), None);
+        assert_eq!(
+            outside(bin.as_os_str(), "tool", elsewhere.path()),
+            Some(planted.clone()),
+            "the same program outside the project is found"
+        );
+        let installed = elsewhere.path().join("tool");
+        fs::copy(&planted, &installed).unwrap();
+        let path = std::env::join_paths([&bin, &elsewhere.path().to_path_buf()]).unwrap();
+        assert_eq!(
+            outside(&path, "tool", project.path()),
+            Some(installed),
+            "the project's program hides none later on PATH"
+        );
+        assert_eq!(program(&|_| None, "tool"), Err(None));
+    }
+
+    /// a test's distrusted folder holds on its thread while what `distrusting` returns lives, and
+    /// leaves nothing behind for the process: a later test finds the program there again.
+    #[test]
+    fn a_tests_distrusted_folder_ends_with_it() {
+        let project = tempfile::tempdir().unwrap();
+        let bin = project.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let planted = bin.join("tool");
+        fs::write(&planted, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&planted, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let var = |name: &str| (name == "PATH").then(|| bin.clone().into_os_string());
+        {
+            let _distrusted = distrusting(project.path().to_path_buf());
+            assert_eq!(program(&var, "tool"), Err(Some(planted.clone())));
+        }
+        assert_eq!(program(&var, "tool"), Ok(planted));
     }
 
     #[cfg(target_os = "linux")]

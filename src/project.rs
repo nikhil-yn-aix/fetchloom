@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use self::lock::Lock;
 use self::manifest::Manifest;
-use self::state::{Folder, Look, State, Synced};
+use self::state::{Folder, Look, State, Synced, Untold};
 use crate::cache::names;
 use crate::error::{Error, Kind};
 use crate::volume::Volume;
@@ -220,12 +220,15 @@ impl Held {
                 self.removed = Some(path.to_path_buf());
                 continue;
             }
-            // a record written for another folder, as a clone or a copy carries, does neither
-            let elsewhere = owner
-                .as_ref()
-                .and_then(|owner| owner.folder.as_ref())
-                .zip(self.here.as_ref())
-                .is_some_and(|(written, here)| !written.matches(here));
+            // a record written for another folder, as a clone or a copy carries, or naming none, as
+            // one written by hand, does neither
+            let elsewhere = owner.as_ref().is_some_and(|owner| {
+                let written = owner
+                    .folder
+                    .as_ref()
+                    .map(|folder| folder.read_on(&owner.os));
+                !Folder::written_here(written.as_ref(), self.here.as_ref(), Untold::Here)
+            });
             if elsewhere {
                 remove_stale_owner(path, &bytes, modified)?;
                 self.removed = Some(path.to_path_buf());
@@ -544,12 +547,11 @@ impl Project {
                 Ok((state, found.modified))
             })
             .unwrap_or_default();
-        let here = Folder::of(&self.root);
-        let ours = state
-            .folder
-            .as_ref()
-            .zip(here.as_ref())
-            .is_some_and(|(recorded, here)| recorded.matches(here));
+        let ours = Folder::written_here(
+            state.folder.as_ref(),
+            Folder::of(&self.root).as_ref(),
+            Untold::Elsewhere,
+        );
         if !state.was_read() || ours {
             return (state, written);
         }
@@ -629,10 +631,7 @@ impl Project {
             let Ok(head) = serde_json::from_str::<Pending>(head) else {
                 return false;
             };
-            let ours = head
-                .folder
-                .zip(here.as_ref())
-                .is_some_and(|(recorded, here)| recorded.matches(here));
+            let ours = Folder::written_here(head.folder.as_ref(), here.as_ref(), Untold::Elsewhere);
             ours && fs::read(self.manifest_path())
                 .is_ok_and(|bytes| crate::digest::sha256(&bytes).hex() == head.manifest)
         });
@@ -1872,33 +1871,38 @@ mod tests {
 
     /// a record another folder's run left, as a clone or a copy of the project holds it, finishes
     /// nothing here though data.toml is the same: data.lock stays as committed, and the record
-    /// goes.
+    /// goes. so does one that names no folder.
     #[test]
     fn a_pending_data_lock_of_another_folder_is_never_written() {
         let manifest = "[datasets]\n# written\n";
         let old_lock = "version = 1\n";
         let (_dir, project) = project(&[("data.toml", manifest), ("data.lock", old_lock)]);
-        project
-            .write_pending(manifest.as_bytes(), "version = 1\n# another one\n")
-            .unwrap();
-        // the same record as another folder would hold it: another number and creation time,
-        // since two folders made at once on fat can share their creation time
         let path = project.own_folder().join(PENDING);
-        let record = fs::read_to_string(&path).unwrap();
-        let (head, lock) = record.split_once('\n').unwrap();
-        let mut head: serde_json::Value = serde_json::from_str(head).unwrap();
-        for number in ["inode", "created"] {
-            if let Some(value) = head["folder"][number].as_u64() {
-                head["folder"][number] = (value + 1).into();
+        // the same record as another folder would hold it: another number and creation time,
+        // since two folders made at once on fat can share their creation time; or no folder
+        for moved in [true, false] {
+            project
+                .write_pending(manifest.as_bytes(), "version = 1\n# another one\n")
+                .unwrap();
+            let record = fs::read_to_string(&path).unwrap();
+            let (head, lock) = record.split_once('\n').unwrap();
+            let mut head: serde_json::Value = serde_json::from_str(head).unwrap();
+            for number in ["inode", "created"] {
+                if let Some(value) = head["folder"][number].as_u64() {
+                    head["folder"][number] = (value + 1).into();
+                }
             }
+            if !moved {
+                head["folder"] = serde_json::Value::Null;
+            }
+            fs::write(&path, format!("{head}\n{lock}")).unwrap();
+            assert!(!project.finish_pending().unwrap(), "{head}");
+            assert_eq!(
+                fs::read_to_string(project.root.join(lock::FILE)).unwrap(),
+                old_lock
+            );
+            assert!(!path.exists());
         }
-        fs::write(&path, format!("{head}\n{lock}")).unwrap();
-        assert!(!project.finish_pending().unwrap());
-        assert_eq!(
-            fs::read_to_string(project.root.join(lock::FILE)).unwrap(),
-            old_lock
-        );
-        assert!(!path.exists());
     }
 
     /// links `path` to the file `target`, or false where no symbolic link can be made, as on
@@ -2004,12 +2008,14 @@ mod tests {
         drop(held);
     }
 
-    fn owner_record(os: &str) -> Vec<u8> {
+    /// an owner record a fetchloom on `os` wrote for `project`'s folder.
+    fn owner_record(os: &str, project: &Project) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
             "os": os,
             "pid": 42,
             "started": "2026-10-30T12:00:00Z",
             "command": "sync",
+            "folder": Folder::of_on(&project.root, os),
         }))
         .unwrap()
     }
@@ -2064,11 +2070,13 @@ mod tests {
     #[test]
     fn a_stale_owner_replaced_before_removal_is_kept() {
         let os = if cfg!(windows) { "linux" } else { "windows" };
-        for (replacement, elapsed) in [
-            (owner_record(os), Duration::ZERO),
-            (Vec::new(), Duration::from_secs(20)),
-        ] {
+        for (replaced, elapsed) in [(true, Duration::ZERO), (false, Duration::from_secs(20))] {
             let (_dir, project) = project(&[(".fetchloom/owner", "")]);
+            let replacement = if replaced {
+                owner_record(os, &project)
+            } else {
+                Vec::new()
+            };
             let path = project.own_folder().join("owner");
             let (bytes, modified) = read_owner(&path).unwrap();
             write_atomically(&path, &replacement).unwrap();
@@ -2086,12 +2094,93 @@ mod tests {
         }
     }
 
+    /// wsl and windows share a project on a windows drive: a record wsl wrote there is this
+    /// folder's on windows by its path, mapped between /mnt/c/... and C:\..., in any case, and a
+    /// copy's at another path; a record of another system's naming no path holds, since nothing
+    /// tells it apart, and so does one whose folder names no system, as records from before
+    /// folders named theirs: the record's own system is the folder's. the folder's number and
+    /// creation time differ across the two.
+    #[test]
+    fn another_systems_owner_record_is_this_folders_by_its_path() {
+        let windows = |path: &str| -> Folder {
+            serde_json::from_value(serde_json::json!({
+                "os": "windows",
+                "path": path,
+                "inode": 9,
+                "created": 10,
+            }))
+            .unwrap()
+        };
+        let wsl = |path: Option<&str>| {
+            let mut folder = serde_json::json!({ "os": "linux", "inode": 5 });
+            if let Some(path) = path {
+                folder["path"] = path.into();
+            }
+            folder
+        };
+        for (here, written, holds) in [
+            (
+                windows(r"C:\Users\me\proj"),
+                wsl(Some("/mnt/c/Users/me/proj")),
+                true,
+            ),
+            (
+                windows(r"\\?\c:\users\ME\proj"),
+                wsl(Some("/mnt/c/Users/me/proj")),
+                true,
+            ),
+            (
+                windows(r"D:\copy\proj"),
+                wsl(Some("/mnt/c/Users/me/proj")),
+                false,
+            ),
+            (windows(r"C:\Users\me\proj"), wsl(None), true),
+            (
+                windows(r"C:\Users\me\proj"),
+                serde_json::json!({ "inode": 5 }),
+                true,
+            ),
+        ] {
+            let (_dir, project) = project(&[(".fetchloom/owner", "")]);
+            let path = project.own_folder().join("owner");
+            let record = serde_json::to_vec(&serde_json::json!({
+                "os": "linux",
+                "pid": 42,
+                "started": "2026-10-30T12:00:00Z",
+                "command": "sync",
+                "folder": written,
+            }))
+            .unwrap();
+            fs::write(&path, &record).unwrap();
+            let claimed = Held {
+                lock: None,
+                owner: None,
+                removed: None,
+                here: Some(here),
+            }
+            .claim(&path, "remove", SystemTime::now())
+            .unwrap();
+            if holds {
+                assert!(
+                    matches!(claimed, Hold::Owner(_)),
+                    "a record wsl wrote for this folder was removed: {written}"
+                );
+                assert_eq!(fs::read(&path).unwrap(), record, "{written}");
+            } else {
+                let Hold::Held(mut held) = claimed else {
+                    panic!("a record wsl wrote for another folder holds this one: {written}")
+                };
+                assert_eq!(held.removed_unread(), Some(path.clone()));
+            }
+        }
+    }
+
     #[test]
     fn another_os_owner_waits() {
         let (_dir, project) = project(&[(".fetchloom/owner", "")]);
         let path = project.own_folder().join("owner");
         let os = if cfg!(windows) { "linux" } else { "windows" };
-        let record = owner_record(os);
+        let record = owner_record(os, &project);
         fs::write(&path, &record).unwrap();
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
         let now = modified + Duration::from_hours(24);
@@ -2110,39 +2199,52 @@ mod tests {
         assert!(!path.exists());
     }
 
-    /// an owner record a fetchloom wrote for another folder, as a clone or a copy of a project
-    /// carries, holds nobody out, whatever system it names; one written for this folder does.
+    /// an owner record this system wrote for another folder, as a clone or a copy of a project
+    /// carries, holds nobody out, and neither does one that names no folder, whatever system it
+    /// names, as every record this build writes names one; one another system wrote for this
+    /// folder holds it. `another_systems_owner_record_is_this_folders_by_its_creation_time` tells
+    /// another system's records apart.
     #[test]
     fn an_owner_record_written_for_another_folder_is_stale() {
         let (_dir, project) = project(&[(".fetchloom/notes", "")]);
         let path = project.own_folder().join("owner");
-        let os = if cfg!(windows) { "linux" } else { "windows" };
-        let record = |folder: serde_json::Value| {
-            serde_json::json!({
+        let other = if cfg!(windows) { "linux" } else { "windows" };
+        let record = |os: &str, folder: Option<serde_json::Value>| {
+            let mut record = serde_json::json!({
                 "os": os,
                 "pid": 4242,
                 "started": "2026-11-18T10:00:00Z",
                 "command": "sync",
-                "folder": folder,
-            })
-            .to_string()
+            });
+            if let Some(folder) = folder {
+                record["folder"] = folder;
+            }
+            record.to_string()
         };
-        // another folder's number and creation time, as the one a clone was made from has
-        let elsewhere = serde_json::json!({ "inode": 1, "created": 1 });
-        fs::write(&path, record(elsewhere)).unwrap();
-        let Hold::Held(mut held) = project.hold("remove").unwrap() else {
-            panic!("an owner record written for another folder keeps nobody out")
-        };
-        assert_eq!(held.removed_unread(), Some(path.clone()));
-        let ours = Owner::read(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(
-            ours.folder,
-            Folder::of(&project.root),
-            "the record names its folder"
-        );
-        drop(held);
-        let here = serde_json::to_value(Folder::of(&project.root)).unwrap();
-        fs::write(&path, record(here)).unwrap();
+        // another folder's number and creation time, as the one a clone was made from has, or no
+        // folder, as a record someone wrote or committed by hand holds
+        for (os, elsewhere) in [
+            (
+                std::env::consts::OS,
+                Some(serde_json::json!({ "os": std::env::consts::OS, "inode": 1, "created": 1 })),
+            ),
+            (other, None),
+        ] {
+            fs::write(&path, record(os, elsewhere.clone())).unwrap();
+            let Hold::Held(mut held) = project.hold("remove").unwrap() else {
+                panic!("an owner record written for another folder keeps nobody out: {elsewhere:?}")
+            };
+            assert_eq!(held.removed_unread(), Some(path.clone()));
+            let ours = Owner::read(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                ours.folder,
+                Folder::of(&project.root),
+                "the record names its folder"
+            );
+            drop(held);
+        }
+        let here = serde_json::to_value(Folder::of_on(&project.root, other)).unwrap();
+        fs::write(&path, record(other, Some(here))).unwrap();
         assert!(
             matches!(project.hold("remove").unwrap(), Hold::Owner(_)),
             "one written for this folder by another system holds it"
@@ -2205,7 +2307,7 @@ mod tests {
     fn same_os_owner_is_taken_over_under_the_os_lock() {
         let (_dir, project) = project(&[(".fetchloom/owner", "")]);
         let path = project.own_folder().join("owner");
-        fs::write(&path, owner_record(std::env::consts::OS)).unwrap();
+        fs::write(&path, owner_record(std::env::consts::OS, &project)).unwrap();
         let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1234);
         let Hold::Held(held) = project.hold_at("remove", now).unwrap() else {
             panic!("the os lock proves this owner is stale")
@@ -2222,7 +2324,7 @@ mod tests {
     fn same_os_owner_without_an_os_lock_waits() {
         let (_dir, project) = project(&[(".fetchloom/owner", "")]);
         let path = project.own_folder().join("owner");
-        let record = owner_record(std::env::consts::OS);
+        let record = owner_record(std::env::consts::OS, &project);
         fs::write(&path, &record).unwrap();
         let held = Held {
             lock: None,
@@ -2885,31 +2987,44 @@ mod tests {
         state.id = Some("ab12".to_owned());
         state.told.note(Once::Edit, "data/set/a:1:42");
         project.write_state(&state).unwrap();
-        let (own, _) = project.state();
-        assert_eq!(own.id.as_deref(), Some("ab12"));
-        assert_eq!(own.files.len(), 1);
-        assert!(own.copied.files.is_empty() && own.copied.id.is_none());
-        // the same state as another folder holds it: another number and creation time
         let path = project.own_folder().join("state");
-        let mut moved: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let ours: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        // as written, and as a state from before states named their system and path holds it
+        let mut old = ours.clone();
+        for field in ["os", "path"] {
+            old["folder"].as_object_mut().unwrap().remove(field);
+        }
+        for written in [&ours, &old] {
+            fs::write(&path, written.to_string()).unwrap();
+            let (own, _) = project.state();
+            assert_eq!(own.id.as_deref(), Some("ab12"), "{written}");
+            assert_eq!(own.files.len(), 1, "{written}");
+            assert!(own.copied.files.is_empty() && own.copied.id.is_none());
+        }
+        // the same state as another folder holds it: another number and creation time, or no
+        // folder at all, which says of no folder that it is this one
+        let mut moved = ours.clone();
         for number in ["inode", "created"] {
             if let Some(value) = moved["folder"][number].as_u64() {
                 moved["folder"][number] = (value + 1).into();
             }
         }
-        fs::write(&path, moved.to_string()).unwrap();
-        let (copied, written) = project.state();
-        assert_eq!(written, 0);
-        assert!(copied.files.is_empty() && copied.told.is_empty());
-        assert_eq!(copied.id, None);
-        assert_eq!(copied.markers, state.markers);
-        assert_eq!(copied.copied.id.as_deref(), Some("ab12"));
-        assert_eq!(
-            copied.copied.files.into_iter().collect::<Vec<_>>(),
-            [("data/set/a".to_owned(), "set".to_owned())]
-        );
-        assert!(copied.copied.told.has(Once::Edit, "data/set/a:1:42"));
+        let mut untold = ours;
+        untold.as_object_mut().unwrap().remove("folder");
+        for elsewhere in [moved, untold] {
+            fs::write(&path, elsewhere.to_string()).unwrap();
+            let (copied, written) = project.state();
+            assert_eq!(written, 0, "{elsewhere}");
+            assert!(copied.files.is_empty() && copied.told.is_empty());
+            assert_eq!(copied.id, None);
+            assert_eq!(copied.markers, state.markers);
+            assert_eq!(copied.copied.id.as_deref(), Some("ab12"), "{elsewhere}");
+            assert_eq!(
+                copied.copied.files.into_iter().collect::<Vec<_>>(),
+                [("data/set/a".to_owned(), "set".to_owned())]
+            );
+            assert!(copied.copied.told.has(Once::Edit, "data/set/a:1:42"));
+        }
     }
 
     #[test]

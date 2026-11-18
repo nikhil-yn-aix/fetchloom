@@ -39,49 +39,175 @@ pub(crate) fn output_pin(name: &str, folder: &str) -> String {
     format!("add {} --as {name}", crate::suggested::shell_word(&path))
 }
 
-/// what became of an output's folder since it was pinned, as the ways on from it differ.
+/// what became of an output's folder since it was pinned, as the ways on from it differ. `yes`
+/// when the add that pins what it holds must say yes ahead, as a run that cannot ask a person
+/// does, and `lost` when nothing here can write the pinned files it lacks or holds changed: no
+/// cache here holds one and no mirror is set to ask, so no `sync --force` puts them back.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Since<'a> {
     /// it holds other files than the pin.
-    Changed,
+    Changed { yes: bool, lost: bool },
     /// nothing is at it.
-    Gone,
-    /// nothing is at it, and the folder data.toml named before, as a command names it, still
-    /// holds the pin.
-    Left(&'a str),
+    Gone { lost: bool },
+    /// nothing is at it, and the folder data.toml named before, `from` as a command names it,
+    /// still holds the pin.
+    Left { from: &'a str, lost: bool },
     /// it holds other files than the pin, and this machine placed none of the output there, as a
     /// clone whose data.toml may name a folder of code: nothing offered deletes them.
-    Unplaced,
+    Unplaced { yes: bool },
+    /// it holds other files than the pin, and git tracks `files` of them, which `--force` leaves as
+    /// they are; `yes` as for [`Since::Changed`].
+    Tracked { files: &'a [String], yes: bool },
+    /// its files differ from the pin only in their line ends, `ends` here, and git tracks each of
+    /// `files`, in the folder data.toml names `at`.
+    LineEnds {
+        files: &'a [String],
+        at: &'a str,
+        ends: &'a LineEnds,
+    },
+}
+
+/// the line ends an output's file holds where its pin holds the other kind, the one difference
+/// between them, as git converts line ends when it checks a file out or keeps it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LineEnds {
+    /// CRLF where the pin has LF, as a checkout writes them where git converts line ends, with
+    /// the git command that checks the folder out again.
+    Crlf { checkout: String },
+    /// LF where the pin has CRLF, as git keeps the CRLF file it was given where it converts them.
+    Lf,
+}
+
+/// that `files`, which git tracks in the folder of the output `name`, `at` as data.toml names it,
+/// differ from the pin only in their line ends, `ends` here, with the fix: git keeping that
+/// folder's bytes as they are, then a checkout that writes the bytes git keeps, which the pin
+/// holds, or, where git kept them as LF, a commit of the pinned bytes where they are.
+fn line_ends_said(name: &str, at: &str, files: &[String], ends: &LineEnds) -> String {
+    let (these, differ, its) = match files {
+        [one] => (one.clone(), "differs", "its"),
+        _ => (
+            format!(
+                "{} files git tracks in {name}'s folder, such as {}",
+                files.len(),
+                files.first().map_or("", String::as_str)
+            ),
+            "differ",
+            "their",
+        ),
+    };
+    let rule = format!("add `{at}/** -text` to the .gitattributes beside data.toml");
+    match ends {
+        LineEnds::Crlf { checkout } => format!(
+            "{these} {differ} from the pin only in {its} line ends, made CRLF by git's checkout; {rule}, then `{checkout}` writes the bytes git keeps, which the pin holds"
+        ),
+        LineEnds::Lf => format!(
+            "{these} {differ} from the pin only in {its} line ends, which git keeps as LF where the pin has CRLF; where the pinned files are, {rule}, then `git add --renormalize {at}` and commit, so a pull brings them as pinned"
+        ),
+    }
+}
+
+/// why `sync --force` leaves a file git tracks in an output's folder as it is, in every line that
+/// tells of one.
+pub(crate) const FORCE_KEEPS_GIT: &str =
+    "`sync --force` never deletes or overwrites a file git tracks that a plain sync keeps";
+
+/// that `sync --force` leaves `files`, which git tracks in the folder of the output `name`.
+pub(crate) fn kept_by_git(name: &str, files: &[String]) -> String {
+    match files {
+        [one] => format!("{one} stays, as git tracks it, and {FORCE_KEEPS_GIT}"),
+        _ => format!(
+            "{} files git tracks stay in {name}'s folder, such as {}, as {FORCE_KEEPS_GIT}",
+            files.len(),
+            files.first().map_or("", String::as_str)
+        ),
+    }
+}
+
+/// the ways on from files git tracks that differ from the pin of the output `name`, whose folder
+/// a command names `shown`: pinning what it holds now, saying yes ahead for `yes`, or bringing
+/// git's copy to the pin.
+pub(crate) fn git_ways(name: &str, shown: &str, yes: bool) -> String {
+    let pin = if yes {
+        pinned_yes(name, shown)
+    } else {
+        pinned_again(name, shown)
+    };
+    format!("`{pin}` pins what it holds now, or make git's copy match data.lock")
 }
 
 /// the ways on for the output `name`, whose folder, `shown` as a command names it, is not as it
-/// was pinned: what it holds now pinned again, or the files it pins put back; a folder that is
-/// gone is moved from where it was left, else put back or named where it went.
+/// was pinned: what it holds now pinned again, or the files it pins put back, which only its
+/// pipeline makes again once they are lost; a folder that is gone is moved from where it was
+/// left, else put back or named where it went.
 pub(crate) fn ways_on(name: &str, shown: &str, since: Since<'_>) -> String {
     let force = crate::suggested::command(&format!("sync --force {name}"));
+    let pin = |yes: bool| {
+        if yes {
+            pinned_yes(name, shown)
+        } else {
+            pinned_again(name, shown)
+        }
+    };
     match since {
-        Since::Changed => format!(
+        Since::Changed { yes, lost: false } => format!(
             "`{}` pins what it holds now, or `{force}` makes it hold just the files {name} pins",
-            pinned_again(name, shown)
+            pin(yes)
         ),
-        Since::Gone => format!(
-            "`{force}` puts back the files {name} pins, or if you moved it, set at = \"<new folder>\" for {name} in data.toml"
+        Since::Changed { yes, lost: true } => format!(
+            "{}, so {}",
+            unreached(&[name]),
+            reach_ways(&format!("`{}`", pin(yes)))
         ),
-        Since::Left(from) => format!(
-            "`{}` moves it where data.toml puts it now, or `{force}` puts back the files {name} pins",
-            crate::suggested::moving(from, shown)
+        Since::Gone { lost: false } => format!(
+            "`{force}` puts back the files {name} pins, or if you moved it, {}",
+            set_moved(name, true)
         ),
-        Since::Unplaced => format!(
+        Since::Gone { lost: true } => format!(
+            "{}, so {}, or if you moved it, {}",
+            unreached(&[name]),
+            reach_ways(&format!("`{}`", pin(false))),
+            set_moved(name, true)
+        ),
+        Since::Left { from, lost } => {
+            let moved = format!(
+                "{} moves it where data.toml puts it now",
+                crate::suggested::moving(from, shown)
+            );
+            if lost {
+                moved
+            } else {
+                format!("{moved}, or `{force}` puts back the files {name} pins")
+            }
+        }
+        Since::Unplaced { yes } => format!(
             "no file there is one fetchloom placed on this machine, so check that `at` for {name} in data.toml names its folder; `{}` pins what it holds now",
-            pinned_again(name, shown)
+            pin(yes)
         ),
+        Since::Tracked { files, yes } => format!(
+            "{}; {}",
+            kept_by_git(name, files),
+            git_ways(name, shown, yes)
+        ),
+        Since::LineEnds { files, at, ends } => line_ends_said(name, at, files, ends),
     }
+}
+
+/// the step that names the folder of `name` a person moved on purpose: `at` for an output, whose
+/// folder data.toml names whole, else `path`, inside the data folder.
+pub(crate) fn set_moved(name: &str, output: bool) -> String {
+    let key = if output { "at" } else { "path" };
+    format!("set {key} = \"<new folder>\" for {name} in data.toml")
 }
 
 /// the command that pins what the folder of the output `name` holds now, `at` as a command names
 /// it, keeping its table in data.toml as written.
 fn pinned_again(name: &str, at: &str) -> String {
     crate::suggested::command(&output_pin(name, at))
+}
+
+/// [`pinned_again`] saying yes ahead, for a run that cannot ask a person.
+pub(crate) fn pinned_yes(name: &str, at: &str) -> String {
+    crate::suggested::command(&format!("{} --yes", output_pin(name, at)))
 }
 
 /// the refusal of a changed data.toml entry of `name`: an import, which only importing the files
@@ -178,31 +304,37 @@ pub(crate) fn imported_elsewhere(name: &str, folder: &str, mirrored: bool) -> Er
 }
 
 /// the error for the outputs of `made`, each with its folder as a command run here names it,
-/// whose files this machine's cache lacks, and the mirrors too when `mirrored`, as a clone's: git
-/// carries data.lock, never the bytes, which only the machine that made them has.
-pub(crate) fn made_elsewhere(made: &[(&str, &str)], mirrored: bool) -> Error {
+/// whose pinned files no cache or mirror here holds, in the words every command tells it with.
+pub(crate) fn out_of_reach(made: &[(&str, &str)]) -> Error {
     let names: Vec<&str> = made.iter().map(|(name, _)| *name).collect();
-    let (was, files, pin) = match made {
-        [(name, at)] => ("was", "its files", format!("`{}`", pinned_again(name, at))),
-        _ => (
-            "were",
-            "their files",
-            format!(
-                "`{}` for each",
-                crate::suggested::command("add <folder> --as <name>")
-            ),
+    let pin = match made {
+        [(name, at)] => format!("`{}`", pinned_again(name, at)),
+        _ => format!(
+            "`{}` for each",
+            crate::suggested::command("add <folder> --as <name>")
         ),
     };
-    let message = format!(
-        "{} {was} made on another machine, and {}",
-        crate::units::listed(&names, "and"),
-        lacking(mirrored, files)
-    );
-    Error::new(Kind::ReferenceUnresolved, message).help(format!(
-        "push them from the machine that made them with `{}` and add that mirror here with `{}`, or run your pipeline here, then {pin}",
+    Error::new(Kind::ReferenceUnresolved, unreached(&names)).help(reach_ways(&pin))
+}
+
+/// that no cache or mirror here holds the files the outputs `names` pin, which says nothing of
+/// the machine that made them.
+fn unreached(names: &[&str]) -> String {
+    let pin = if names.len() == 1 { "pins" } else { "pin" };
+    format!(
+        "the files {} {pin} are in no cache or mirror here",
+        crate::units::listed(names, "and")
+    )
+}
+
+/// the two ways on from pinned files [`unreached`] names, `pin` the add that pins what a pipeline
+/// makes: a machine that has them pushes them to a mirror added here, or the pipeline runs here.
+fn reach_ways(pin: &str) -> String {
+    format!(
+        "push them from a machine that has them with `{}` and add that mirror here with `{}`, or run your pipeline here, then {pin}",
         crate::suggested::command("push --to <mirror>"),
         crate::suggested::command("settings set mirrors <mirror>"),
-    ))
+    )
 }
 
 /// where files no link fetches are not, `files` naming them: this machine's cache, and every

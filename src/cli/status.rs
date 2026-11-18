@@ -90,7 +90,7 @@ pub(super) struct Status {
     #[serde(skip)]
     imported_elsewhere: BTreeMap<String, Vec<String>>,
     /// each output's folder as a command run here names it, by name, for the step that pins it
-    /// again and the line that says it was made on another machine.
+    /// again and the line that says no cache or mirror here holds its files.
     #[serde(skip)]
     outputs: BTreeMap<String, String>,
     /// datasets `fetchloom drop` freed on this machine, which a plain sync leaves out.
@@ -189,10 +189,18 @@ pub(super) fn run(context: &Context, verify: bool, strict: bool) -> Result<Statu
         context.threads,
         &context.stop,
         verify.then_some(&context.output),
+        !context.mirrors.mirrors.list.is_empty(),
     )?;
-    // what a sync refuses, status refuses alike, but for --check, where it keeps data from ready
-    if !strict && let Some(refused) = status.refused.take() {
-        return Err(refused);
+    // what a sync refuses, status refuses alike, but for --check, where it is the one answer: the
+    // sync places nothing through the link, so no list or sum of what it would do holds
+    if let Some(refused) = status.refused.take() {
+        if !strict {
+            return Err(refused);
+        }
+        let unready = [ready::Unready::Refused(ready::line(&refused))];
+        if let Err(error) = ready::ready(&unready) {
+            return Err(error.with_report(&status));
+        }
     }
     let downloads = super::fetch::askable(context, std::mem::take(&mut status.downloads));
     status.to_download = super::fetch::planned(context, downloads);
@@ -319,21 +327,22 @@ fn tell_imports(output: &Output, status: &Status) {
 }
 
 /// how to bring the files of each import of `status` whose bytes this machine lacks, which no sync
-/// fetches, in the words of sync's refusal. an output, made on another machine, comes from a
+/// fetches, in the words of sync's refusal. an output's come from a machine that has them, by a
 /// mirror, or from running its pipeline here.
 fn tell_imported_elsewhere(output: &Output, status: &Status, manifest: &Manifest) {
-    let (outputs, names): (Vec<&str>, Vec<&str>) = status
+    let names: Vec<&str> = status
         .imported_elsewhere
         .keys()
         .map(String::as_str)
-        .partition(|name| status.outputs.contains_key(*name));
-    if !outputs.is_empty() {
-        let made: Vec<(&str, &str)> = outputs
-            .iter()
-            .map(|name| (*name, status.outputs[*name].as_str()))
-            .collect();
-        // status asks no mirror, so it says only what the cache lacks
-        let refused = crate::source::local::made_elsewhere(&made, false);
+        .filter(|name| !status.outputs.contains_key(*name))
+        .collect();
+    // a changed or gone output is told with its own ways on, as sync leaves it whole
+    let made: Vec<(&str, &str)> = ready::lacking_outputs(status)
+        .into_iter()
+        .map(|(name, shown)| (name.as_str(), shown.as_str()))
+        .collect();
+    if !made.is_empty() {
+        let refused = crate::source::local::out_of_reach(&made);
         output.hint(&ready::line(&refused));
     }
     let refused = match names.as_slice() {
@@ -346,7 +355,9 @@ fn tell_imported_elsewhere(output: &Output, status: &Status, manifest: &Manifest
 
 /// `fetchloom` alone inside a project: the line `status` ends with, without its lists.
 pub(super) fn brief(context: &Context, project: &Project) -> Result<Status, Error> {
-    let (mut status, manifest, lock) = check(project, context.threads, &context.stop, None)?;
+    let mirrored = !context.mirrors.mirrors.list.is_empty();
+    let (mut status, manifest, lock) =
+        check(project, context.threads, &context.stop, None, mirrored)?;
     if let Some(refused) = status.refused.take() {
         return Err(refused);
     }
@@ -643,11 +654,13 @@ fn waiting(lock: &Lock, manifest: &Manifest) -> BTreeMap<String, Waiting> {
 /// compares the data folder with data.lock by what the disk says, or with `verify` by hashing every
 /// placed file under its bar. a settled project is answered as sync finds it, without a plan. it
 /// hands back data.toml and data.lock's text as it read them, so the warnings read neither again.
+/// `mirrored` says a mirror is set, which may hold the files a changed output's ways on put back.
 fn check(
     project: &Project,
     threads: Threads,
     stop: &Stop,
     verify: Option<&Output>,
+    mirrored: bool,
 ) -> Result<(Status, Manifest, Option<String>), Error> {
     let (text, manifest) = project.manifest()?;
     let (read, lock_text) = project.lock_and_text()?.unzip();
@@ -728,6 +741,9 @@ fn check(
     }
     survey.retarget(&project.root, &planned.targets);
     compare(&mut status, project, &manifest, &survey, &planned)?;
+    for changed in &mut status.changed_outputs {
+        changed.note_reach(&cache, mirrored);
+    }
     // a dataset dropped here whose files a drop cut short left is told in one line
     let dropped: HashSet<&str> = status.dropped.iter().map(String::as_str).collect();
     for path in &status.unneeded {
@@ -754,25 +770,13 @@ fn check(
 /// the files of `untracked` in outputs' folders that git tracks: one git run for each such folder,
 /// and none without such a file, a repository or git.
 fn committed(root: &std::path::Path, manifest: &Manifest, untracked: &[String]) -> HashSet<String> {
-    let folders: Vec<&str> = manifest
+    let outputs: Vec<&str> = manifest
         .datasets
         .values()
         .filter_map(|entry| entry.at.as_deref())
-        .filter(|at| untracked.iter().any(|path| disk::is_inside(path, at)))
         .collect();
-    if folders.is_empty() || Project::repository(root).is_none() {
-        return HashSet::new();
-    }
-    let tracked: HashSet<String> = folders
-        .into_iter()
-        .filter_map(|at| git::tracked(root, at))
-        .flatten()
-        .collect();
-    untracked
-        .iter()
-        .filter(|path| tracked.contains(*path))
-        .cloned()
-        .collect()
+    let paths: Vec<&str> = untracked.iter().map(String::as_str).collect();
+    git::tracked_among(root, &outputs, &paths)
 }
 
 /// the folder of each output of `manifest`, by name, as a command run here names it.
@@ -1206,11 +1210,17 @@ fn in_the_way(blocker: &Blocker) -> &'static str {
 
 impl Status {
     /// each kind of file difference with its verb and what follows each path, if anything.
-    fn lists(&self) -> [(&'static str, Vec<&String>, Option<String>); 8] {
-        let (committed, untracked) = self
+    fn lists(&self) -> [(&'static str, Vec<&String>, Option<String>); 9] {
+        let (committed, untracked): (Vec<&String>, _) = self
             .untracked
             .iter()
             .partition(|path| self.committed.contains(*path));
+        // git's copy that holds the pinned bytes but for the line ends git converted
+        let (converted, committed) = committed.into_iter().partition(|path| {
+            self.changed_outputs
+                .iter()
+                .any(|output| output.line_ends.is_some() && output.tracked.contains(*path))
+        });
         [
             ("Missing", self.missing.iter().collect(), None),
             ("Edited", self.edited.iter().collect(), None),
@@ -1222,7 +1232,18 @@ impl Status {
             (
                 "Committed",
                 committed,
-                Some("git's copy holds other bytes than data.lock pins".to_owned()),
+                Some(format!(
+                    "git's copy holds other bytes than data.lock pins, and it stays, as {}",
+                    crate::source::local::FORCE_KEEPS_GIT
+                )),
+            ),
+            (
+                "Committed",
+                converted,
+                Some(format!(
+                    "git's copy differs from the pinned bytes only in its line ends, and it stays, as {}",
+                    crate::source::local::FORCE_KEEPS_GIT
+                )),
             ),
             (
                 "Unreadable",
@@ -1311,20 +1332,22 @@ impl Status {
     }
 
     /// whether a sync has more to do than remove what no dataset needs: pin, place or put back.
+    /// an output it leaves whole, as its folder changed or is gone, it pins anew at most, placing
+    /// nothing, and a file fetchloom did not place it keeps, placing nothing there either.
     fn places(&self) -> bool {
+        let left = |name: &String| {
+            self.changed_outputs
+                .iter()
+                .any(|changed| changed.name == *name)
+        };
         !self.removed.is_empty()
             || !self.not_downloaded.is_empty()
-            || self
-                .unlocked
-                .iter()
-                .any(|name| !self.waiting.contains_key(name) && !self.imports.contains_key(name))
+            || self.unlocked.iter().any(|name| {
+                !self.waiting.contains_key(name) && !self.imports.contains_key(name) && !left(name)
+            })
             || self.fetchable(&self.missing)
             || !self.not_unpacked.is_empty()
-            || self
-                .outdated
-                .iter()
-                .chain(&self.untracked)
-                .any(|path| !self.left_whole(path))
+            || self.outdated.iter().any(|path| !self.left_whole(path))
             || self.fetchable(&self.damaged)
     }
 }
@@ -1680,13 +1703,11 @@ mod tests {
                 _ => &mut status.extra,
             };
             paths.push("data/set/file.csv".to_owned());
-            assert_eq!(status.needs_sync(), category < 7, "category {category}");
-            // an untracked file is a person's own until they say otherwise
-            assert_eq!(
-                status.sync_repairs_all(),
-                category < 7 && category != 5,
-                "category {category}"
-            );
+            // an untracked file is a person's own until they say otherwise, so a sync keeps it
+            // and places nothing
+            let placed = category < 7 && category != 5;
+            assert_eq!(status.needs_sync(), placed, "category {category}");
+            assert_eq!(status.sync_repairs_all(), placed, "category {category}");
             assert!(sum_up(&output, &status), "category {category}");
         }
         // a file that holds the pinned bytes is no difference, though sync records it

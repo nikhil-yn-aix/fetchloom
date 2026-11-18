@@ -10,6 +10,7 @@ use crate::output::{Output, Warning};
 use crate::place::Method;
 use crate::plan;
 use crate::project::manifest::Manifest;
+use crate::source::local;
 use crate::units;
 
 pub(super) fn tell(
@@ -585,29 +586,24 @@ fn tell_cleared(output: &Output, verb: &str, cleared: &[(String, String)]) {
 }
 
 /// a warning for each output whose folder holds files git tracks that `sync --force` left there,
-/// as it never deletes one: data.toml may name a folder of code as an output's.
+/// as it never deletes or overwrites one, with the ways on; one this machine placed none of may be
+/// a folder of code data.toml names as an output's.
 fn warn_tracked(output: &Output, placement: &Placement) {
-    let mut by_output: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for (path, name) in &placement.tracked {
-        by_output.entry(name).or_default().push(path);
-    }
-    for (name, paths) in by_output {
-        let said = match paths.as_slice() {
-            [] => continue,
-            [only] => format!(
-                "{only} stays, as git tracks it, and `sync --force` never deletes a file git tracks"
-            ),
-            [first, ..] => format!(
-                "{} files git tracks stay in {name}'s folder, such as {first}, as `sync --force` never deletes a file git tracks",
-                paths.len()
-            ),
+    for held in &placement.tracked {
+        let help = if held.line_ends.is_some() {
+            held.ways_on()
+        } else if held.placed_here {
+            local::git_ways(&held.name, &held.shown, false)
+        } else {
+            format!(
+                "check that `at` for {} in data.toml names the folder its pipeline writes",
+                held.name
+            )
         };
         output.warn_with(
             Warning::PlaceKept,
-            &said,
-            &format!(
-                "check that `at` for {name} in data.toml names the folder its pipeline writes"
-            ),
+            &local::kept_by_git(&held.name, &held.tracked),
+            &help,
         );
     }
 }
@@ -686,26 +682,35 @@ fn tell_refilled(output: &Output, manifest: &Manifest, placement: &Placement) {
         ));
         return;
     }
-    let datasets: Vec<&str> = placement
+    // an output's folder is named by another key, so outputs are told apart
+    let (outputs, others): (Vec<&str>, Vec<&str>) = placement
         .filled
         .iter()
         .filter(|name| placement.to_drop.contains(&plan::folder(manifest, name)))
         .map(String::as_str)
-        .collect();
-    if datasets.is_empty() {
-        return;
+        .partition(|name| {
+            manifest
+                .datasets
+                .get(*name)
+                .is_some_and(crate::project::manifest::Entry::is_output)
+        });
+    for (datasets, outputs) in [(others, false), (outputs, true)] {
+        let drop = crate::cli::project::command(&format!("drop {}", datasets.join(" ")));
+        let moved = |name: &str| crate::source::local::set_moved(name, outputs);
+        output.hint(&match datasets.as_slice() {
+            [] => continue,
+            [one] => format!(
+                "if you deleted {} to free space, `{drop}` keeps it off this machine, or if you moved it, {}",
+                plan::folder(manifest, one),
+                moved(one)
+            ),
+            many => format!(
+                "if you deleted their folders to free space, `{drop}` keeps {} off this machine, or if you moved one, {}",
+                units::listed(many, "and"),
+                moved("its dataset")
+            ),
+        });
     }
-    let drop = crate::cli::project::command(&format!("drop {}", datasets.join(" ")));
-    output.hint(&match datasets.as_slice() {
-        [one] => format!(
-            "if you deleted {} to free space, `{drop}` keeps it off this machine, or if you renamed it, set path = \"<new folder>\" for {one} in data.toml",
-            plan::folder(manifest, one)
-        ),
-        many => format!(
-            "if you deleted their folders to free space, `{drop}` keeps {} off this machine, or if you renamed one, set path = \"<new folder>\" for its dataset in data.toml",
-            units::listed(many, "and")
-        ),
-    });
 }
 
 /// how many files `tally` placed, and how: `3 files linked to the cache`, `1 file cloned from the
@@ -1004,7 +1009,8 @@ fn warn_kept(output: &Output, manifest: &Manifest, scope: &Scope, placement: &Pl
             &kept.dataset.iter().map(String::as_str).collect(),
         );
         let (message, help) = match kept.reason {
-            Reason::Blocked => continue,
+            // told with its entry in the way above, or with its output's other files git tracks
+            Reason::Blocked | Reason::Tracked => continue,
             Reason::Unneeded if moved(&kept.path) => continue,
             Reason::Changed | Reason::Foreign if kept.told => continue,
             Reason::Changed => match kept.dataset.as_deref() {
@@ -1054,23 +1060,22 @@ fn warn_kept(output: &Output, manifest: &Manifest, scope: &Scope, placement: &Pl
 }
 
 /// a warning for each output `placement` leaves whole, as its folder changed since it was pinned,
-/// with the two ways on, unless an earlier run told of the same change.
+/// or is gone, with the ways on, unless an earlier run told of the same change.
 fn warn_changed_outputs(output: &Output, placement: &Placement) {
     for changed in placement
         .changed_outputs
         .iter()
         .filter(|changed| !changed.told)
     {
-        let name = &changed.name;
-        output.warn_with(
-            Warning::OutputChanged,
-            &format!(
-                "{} changed since {name} was pinned: {}, so sync leaves it as it is",
+        let said = changed.gone_said(&changed.at).unwrap_or_else(|| {
+            format!(
+                "{} changed since {} was pinned: {}, so sync leaves it as it is",
                 changed.at,
+                changed.name,
                 changed.summary()
-            ),
-            &changed.ways_on(),
-        );
+            )
+        });
+        output.warn_with(Warning::OutputChanged, &said, &changed.ways_on());
     }
 }
 
@@ -1126,6 +1131,7 @@ fn overwritten_what(reason: Reason) -> &'static str {
         Reason::Shared => "an edit through a link other projects share",
         Reason::Foreign => "a file fetchloom did not place",
         Reason::Changed | Reason::Unneeded | Reason::Blocked => "your edit",
+        Reason::Tracked => "a file git tracks",
     }
 }
 
@@ -1388,10 +1394,11 @@ mod tests {
         }
     }
 
-    /// dataset folders gone at once, deleted or renamed, are named in one hint.
+    /// dataset folders gone at once, deleted or moved, are named in one hint, and an output's
+    /// apart, as data.toml names its folder by `at`.
     #[test]
     fn folders_gone_at_once_are_named_in_one_hint() {
-        let text = "[datasets.iris]\nref = \"x\"\n\n[datasets.pets]\nref = \"y\"\n";
+        let text = "[datasets.iris]\nref = \"x\"\n\n[datasets.pets]\nref = \"y\"\n\n[datasets.processed]\nref = \"local\"\nat = \"data/processed\"\n";
         let manifest = Manifest::parse(text).unwrap();
         let style = Style {
             color: false,
@@ -1401,19 +1408,33 @@ mod tests {
             links: false,
             accessible: false,
         };
-        let output = Output::new(style, Level::Normal, false, false);
-        let placement = Placement {
-            filled: ["iris".to_owned(), "pets".to_owned()].into(),
-            to_drop: ["data/iris".to_owned(), "data/pets".to_owned()].into(),
-            ..Placement::default()
-        };
-        tell_refilled(&output, &manifest, &placement);
-        assert_eq!(
-            output.said(),
-            [
-                "  hint: if you deleted their folders to free space, `fetchloom drop iris pets` keeps iris and pets off this machine, or if you renamed one, set path = \"<new folder>\" for its dataset in data.toml"
-            ]
-        );
+        for (filled, hints) in [
+            (
+                &["iris", "pets"][..],
+                &[
+                    "  hint: if you deleted their folders to free space, `fetchloom drop iris pets` keeps iris and pets off this machine, or if you moved one, set path = \"<new folder>\" for its dataset in data.toml",
+                ][..],
+            ),
+            (
+                &["iris", "processed"],
+                &[
+                    "  hint: if you deleted data/iris to free space, `fetchloom drop iris` keeps it off this machine, or if you moved it, set path = \"<new folder>\" for iris in data.toml",
+                    "  hint: if you deleted data/processed to free space, `fetchloom drop processed` keeps it off this machine, or if you moved it, set at = \"<new folder>\" for processed in data.toml",
+                ],
+            ),
+        ] {
+            let output = Output::new(style, Level::Normal, false, false);
+            let placement = Placement {
+                filled: filled.iter().map(|name| (*name).to_owned()).collect(),
+                to_drop: filled
+                    .iter()
+                    .map(|name| plan::folder(&manifest, name))
+                    .collect(),
+                ..Placement::default()
+            };
+            tell_refilled(&output, &manifest, &placement);
+            assert_eq!(output.said(), hints, "{filled:?}");
+        }
     }
 
     /// a dry run names the folder of each of a few dozen datasets it would place; past that one
