@@ -29,9 +29,9 @@ use crate::place::{self, Method, Placer};
 use crate::plan::{self, Target};
 use crate::project::lock::{Lock, LockedFile};
 use crate::project::manifest::{self, Manifest};
-use crate::project::state::{Look, Once, Placed, State, Synced, Uncached};
+use crate::project::state::{Look, Once, Placed, State, Synced, Told, Uncached};
 use crate::project::{Project, native};
-use crate::source::local::{LineEnds, Since};
+use crate::source::local::{LineEnds, Reach, Since};
 use crate::stop::Stop;
 use crate::work::Work;
 
@@ -181,25 +181,51 @@ impl Elsewhere {
     /// the output `name`, `shown` as a command names its folder, as `lock` pins it, told of by no
     /// run yet.
     pub(crate) fn new(name: &str, shown: String, lock: &Lock) -> Elsewhere {
-        let members: Vec<crate::cache::Member> = lock
-            .get(name)
-            .map(|locked| {
-                locked
-                    .files
-                    .iter()
-                    .map(|file| crate::cache::Member {
-                        path: file.path.clone(),
-                        size: file.size,
-                        sha256: file.sha256,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
         Elsewhere {
             name: name.to_owned(),
             shown,
-            pin: format!("{name}:{}", crate::cache::tree_hash(&members).hex()),
+            pin: pinned_tree(name, pinned_files(lock, name)),
             told: false,
+        }
+    }
+}
+
+/// the files `lock` pins the dataset `name` with, none if it pins no such dataset.
+pub(crate) fn pinned_files<'l>(lock: &'l Lock, name: &str) -> &'l [LockedFile] {
+    lock.get(name).map_or(&[], |locked| &locked.files)
+}
+
+/// the output `name` and the tree of `files`, the files its pin holds, as a run records that it
+/// found them in no cache or mirror, so a new pin is told of again.
+fn pinned_tree(name: &str, files: &[LockedFile]) -> String {
+    let members: Vec<crate::cache::Member> = files
+        .iter()
+        .map(|file| crate::cache::Member {
+            path: file.path.clone(),
+            size: file.size,
+            sha256: file.sha256,
+        })
+        .collect();
+    format!("{name}:{}", crate::cache::tree_hash(&members).hex())
+}
+
+/// how the mirrors may supply the files an output's pin holds, as `pins` gives them by its name:
+/// not at all when none is set, as `mirrored` says, else they may, unless a sync here asked them
+/// for those files and found some lacking, as `told` records, which sync writes for outputs alone.
+/// a sync asks again each run for the files it must write, as `--force` does for those it would,
+/// and one that finds them there places them and drops that record.
+pub(crate) fn mirror_reach<'a>(
+    mirrored: bool,
+    told: &'a Told,
+    pins: impl Fn(&str) -> &'a [LockedFile] + 'a,
+) -> impl Fn(&str) -> Reach + 'a {
+    move |name| {
+        if !mirrored {
+            Reach::Lost
+        } else if told.has(Once::Elsewhere, &pinned_tree(name, pins(name))) {
+            Reach::Lacked
+        } else {
+            Reach::Reachable
         }
     }
 }
@@ -238,37 +264,25 @@ pub(crate) struct ChangedOutput {
     /// its changed or added files git tracks, which `--force` leaves as they are, so none is
     /// offered.
     pub(crate) tracked: Vec<String>,
-    /// the pinned files a `sync --force` would write there, as [`forced_write`] tells, outdated
-    /// ones too, whatever the summary counts, each with its SHA-256 and size.
-    pub(crate) needed: Vec<(Sha256, u64)>,
-    /// whether a `sync --force` here can write `needed`.
+    /// whether a `sync --force` here can write the files it would write there, as [`note_lost`]
+    /// notes.
     pub(crate) reach: Reach,
-    /// the line ends its files hold where the pin holds the other kind, when that is all that
-    /// differs and git tracks each of them, as `tracked` lists them: git converted them.
+    /// those of `tracked` that differ from the pin only in their line ends, which git converted,
+    /// if any.
     pub(crate) line_ends: Option<LineEnds>,
 }
 
-/// whether a `sync --force` here can write the pinned files an output's folder lacks or holds
-/// changed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Reach {
-    /// a cache here holds each, or a mirror to ask may.
-    Reachable,
-    /// no cache here holds one of them and no mirror is set to ask, so no sync writes it.
-    Lost,
-}
-
-/// whether a sync here can write `files`, pinned files each with its SHA-256 and size, as `sync
-/// --force` would: `cache` holds each, or a mirror is set to ask, as `mirrored` says, which may.
-pub(crate) fn reach<'f>(
+/// whether a sync here can write `files`, pinned files each with its SHA-256 and size: `cache`
+/// holds each, else as `mirrors` says, asked only when the cache lacks one.
+fn reach<'f>(
     mut files: impl Iterator<Item = (&'f Sha256, u64)>,
     cache: &Cache,
-    mirrored: bool,
+    mirrors: impl FnOnce() -> Reach,
 ) -> Reach {
-    if mirrored || files.all(|(digest, size)| cache.find(digest, Some(size)).is_some()) {
+    if files.all(|(digest, size)| cache.find(digest, Some(size)).is_some()) {
         Reach::Reachable
     } else {
-        Reach::Lost
+        mirrors()
     }
 }
 
@@ -289,26 +303,16 @@ impl ChangedOutput {
             left: None,
             placed_here: false,
             tracked: Vec::new(),
-            needed: Vec::new(),
             reach: Reach::Reachable,
             line_ends: None,
         }
     }
 
     /// this output, as its folder is there or gone, and when nothing is at it, where the state of
-    /// `survey` recorded its files of `pinned`, each with its dataset, still held.
-    pub(crate) fn looked_at<'f>(
-        mut self,
-        survey: &Survey,
-        pinned: impl IntoIterator<Item = (&'f str, &'f LockedFile)>,
-    ) -> Self {
+    /// `survey` recorded its files of `own`, its pinned files, still held.
+    pub(crate) fn looked_at(mut self, survey: &Survey, own: &[&Target]) -> Self {
         let root = survey.root();
-        let pinned: Vec<(&str, &LockedFile)> = pinned.into_iter().collect();
-        let pins: u64 = pinned
-            .iter()
-            .filter(|(dataset, _)| *dataset == self.name)
-            .map(|_| 1)
-            .sum();
+        let pins = u64::try_from(own.len()).unwrap_or(u64::MAX);
         let away = fs::symlink_metadata(native(root, &self.at))
             .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
         self.gone = away || (self.changed + self.added == 0 && self.removed == pins);
@@ -316,6 +320,7 @@ impl ChangedOutput {
         if away {
             // `shown` is `at` as a command run here names it
             let up = self.shown.strip_suffix(&self.at).unwrap_or_default();
+            let pinned = own.iter().map(|target| (target.dataset, target.file));
             self.left = left_at(root, (&self.name, &self.at), pinned, &survey.state)
                 .map(|from| format!("{up}{from}"));
         }
@@ -341,33 +346,83 @@ impl ChangedOutput {
         self.gone.then(|| format!("{folder} is gone"))
     }
 
-    /// notes whether a `sync --force` here can write the pinned files its folder lacks or holds
-    /// changed, as [`reach`] says for `cache` and `mirrored`.
-    pub(crate) fn note_reach(&mut self, cache: &Cache, mirrored: bool) {
-        let needed = self.needed.iter().map(|(digest, size)| (digest, *size));
-        self.reach = reach(needed, cache, mirrored);
-    }
-
     /// the ways on from this output's folder, as it changed, is gone, or was left elsewhere.
     pub(crate) fn ways_on(&self) -> String {
-        let lost = self.reach == Reach::Lost;
+        self.ways(false)
+    }
+
+    /// [`ChangedOutput::ways_on`], the pin of what its folder holds saying yes ahead for `yes`,
+    /// as a run that cannot ask a person needs it.
+    pub(crate) fn ways(&self, yes: bool) -> String {
+        let reach = self.reach;
+        let (others, pattern): (Vec<String>, String);
+        let after: Since<'_>;
         let since = match (&self.left, &self.line_ends) {
-            (Some(from), _) => Since::Left { from, lost },
-            (None, _) if self.gone => Since::Gone { lost },
-            // bytes that match but for line ends show the folder is the output's
-            (None, Some(ends)) => Since::LineEnds {
-                files: &self.tracked,
-                at: &self.at,
-                ends,
-            },
-            (None, None) if !self.placed_here => Since::Unplaced { yes: false },
-            (None, None) if !self.tracked.is_empty() => Since::Tracked {
-                files: &self.tracked,
-                yes: false,
-            },
-            (None, None) => Since::Changed { yes: false, lost },
+            (Some(from), _) => Since::Left { from, reach },
+            (None, _) if self.gone => Since::Gone { reach },
+            // bytes that match but for line ends show the folder is the output's, file by file
+            (None, Some(ends)) => {
+                let told: HashSet<&str> = ends.files().collect();
+                others = self
+                    .tracked
+                    .iter()
+                    .filter(|path| !told.contains(path.as_str()))
+                    .cloned()
+                    .collect();
+                after = self.changes(&others, yes);
+                pattern = crate::project::below_in_attributes(&self.at);
+                let more = self.changed + self.added + self.removed
+                    > u64::try_from(told.len()).unwrap_or(u64::MAX);
+                Since::LineEnds {
+                    pattern: &pattern,
+                    ends,
+                    rest: more.then_some(&after),
+                }
+            }
+            (None, None) => self.changes(&self.tracked, yes),
         };
         crate::source::local::ways_on(&self.name, &self.shown, since)
+    }
+
+    /// how this output's folder changed, as the ways on from it differ, git tracking `tracked` of
+    /// the files that changed; `yes` as for [`ChangedOutput::ways`].
+    fn changes<'s>(&self, tracked: &'s [String], yes: bool) -> Since<'s> {
+        if !self.placed_here {
+            Since::Unplaced { yes }
+        } else if tracked.is_empty() {
+            Since::Changed {
+                yes,
+                reach: self.reach,
+            }
+        } else {
+            Since::Tracked {
+                files: tracked,
+                yes,
+            }
+        }
+    }
+
+    /// notes those of this output's files git tracks that differ from the pin only in the line
+    /// ends git converted, as [`line_ends`] finds them, `pins`, given the output's name, saying what
+    /// the pin holds at each path, as its SHA-256 and size.
+    pub(crate) fn note_line_ends(
+        &mut self,
+        root: &Path,
+        pins: impl FnOnce(&str) -> HashMap<String, (Sha256, u64)>,
+    ) {
+        if self.tracked.is_empty() {
+            return;
+        }
+        let pins = pins(&self.name);
+        let files: Vec<(&str, Sha256, u64)> = self
+            .tracked
+            .iter()
+            .filter_map(|path| {
+                pins.get(path)
+                    .map(|(sha256, size)| (path.as_str(), *sha256, *size))
+            })
+            .collect();
+        self.line_ends = line_ends(root, &files);
     }
 
     /// what became of this output's folder and the ways on, as a line of status says it.
@@ -761,11 +816,18 @@ fn note_told(
     for output in &outputs {
         changed |= told.note(Once::Output, output);
     }
-    // an output this run placed, or pinned anew, is told of again once its files are elsewhere
+    // an output this run placed, or pinned anew, is told of again once its files are elsewhere.
+    // one it left whole asked no mirror, so what an earlier run found of its files stands
+    let left: HashSet<&str> = placement
+        .changed_outputs
+        .iter()
+        .map(|output| output.name.as_str())
+        .collect();
     changed |= told.retain(Once::Elsewhere, |pin| {
         elsewhere.contains(pin)
             || pin.rsplit_once(':').is_some_and(|(name, _)| {
-                manifest.datasets.contains_key(name) && !scope.includes(name)
+                manifest.datasets.contains_key(name)
+                    && (!scope.includes(name) || left.contains(name))
             })
     });
     for pin in &elsewhere {
@@ -1020,6 +1082,9 @@ pub(crate) struct Placing<'a> {
     still_marked: Vec<String>,
     /// the outputs left out, as no cache or mirror this machine reaches holds their files.
     elsewhere: Vec<Elsewhere>,
+    /// where in `targets` the files are that `--force` would write in the folders of `changed`,
+    /// as decided before the run left those outputs whole.
+    forced: Vec<usize>,
 }
 
 impl<'a> Placing<'a> {
@@ -1098,6 +1163,7 @@ impl<'a> Placing<'a> {
             &survey,
             scope,
         );
+        let forced = forced_writes(&plan.targets, &actions, &changed);
         if force {
             outputs.left.clear();
         } else {
@@ -1134,6 +1200,7 @@ impl<'a> Placing<'a> {
             unmarking: Vec::new(),
             still_marked: Vec::new(),
             elsewhere: Vec::new(),
+            forced,
         })
     }
 
@@ -1222,12 +1289,14 @@ impl<'a> Placing<'a> {
         })
     }
 
-    /// notes, for each output of the changes, whether a `sync --force` here can write the pinned
-    /// files its folder lacks or holds changed, as [`reach`] says for `cache` and `mirrored`.
-    pub(crate) fn note_reach(&mut self, cache: &Cache, mirrored: bool) {
-        for changed in &mut self.changed {
-            changed.note_reach(cache, mirrored);
-        }
+    /// notes, for each output of the changes, whether a `sync --force` here can write the files it
+    /// would write in its folder, as [`note_lost`] does for `cache` and the mirrors, set as
+    /// `mirrored` says, which may hold the files `lock` pins unless a sync found them lacking.
+    pub(crate) fn note_reach(&mut self, cache: &Cache, mirrored: bool, lock: &Lock) {
+        let forced = self.forced.iter().map(|at| &self.targets[*at]);
+        let told = &self.survey.state.told;
+        let mirrors = mirror_reach(mirrored, told, |name| pinned_files(lock, name));
+        note_lost(&mut self.changed, forced, (cache, mirrors));
     }
 
     /// the datasets with a file placing needs whose bytes `holds` says the cache lacks, whatever was
@@ -1769,6 +1838,7 @@ impl<'a> Placing<'a> {
             unmarking: _,
             still_marked: _,
             elsewhere,
+            forced: _,
         } = self;
         let root = placing_root(project, manifest)?;
         let mut placement = Placement {
@@ -2135,7 +2205,7 @@ pub(crate) struct Seen {
     pub(crate) lock: Option<Sha256>,
 }
 
-fn needs_bytes(action: &Action) -> bool {
+pub(crate) fn needs_bytes(action: &Action) -> bool {
     matches!(
         action,
         Action::Place
@@ -2149,13 +2219,113 @@ fn needs_bytes(action: &Action) -> bool {
 /// whether `sync --force` writes the pinned file whose action, decided without `--force`, is
 /// `action`: one a plain sync writes as well, or one it leaves that `--force` overwrites or clears
 /// the way for, as [`decide`] decides with it.
-fn forced_write(action: &Action) -> bool {
+pub(crate) fn forced_write(action: &Action) -> bool {
     needs_bytes(action)
         || matches!(
             action,
             Action::Leave(Reason::Changed | Reason::Shared | Reason::Foreign)
         )
         || matches!(action, Action::Blocked(blocker) if blocker.clearable)
+}
+
+/// the datasets among `written`, files a run must write, whose bytes nothing here can supply,
+/// each with how [`reach`] finds them and those files: an import's or an output's, which no link
+/// fetches, out of reach of `cache` and of the mirrors as `mirrors` says by a dataset's name.
+/// status asks it of what a plain sync writes, as [`needs_bytes`] tells, and status, sync and add
+/// of what `--force` writes in a changed output's folder, as [`forced_writes`] picks, so each
+/// tells such a file the same way.
+pub(crate) fn unsupplied<'t, 'p: 't>(
+    written: impl IntoIterator<Item = &'t Target<'p>>,
+    (cache, mirrors): (&Cache, impl Fn(&str) -> Reach),
+) -> BTreeMap<&'p str, (Reach, Vec<&'t Target<'p>>)> {
+    let mut by_dataset: BTreeMap<&'p str, Vec<&'t Target<'p>>> = BTreeMap::new();
+    for target in written {
+        if target.file.url.is_empty() {
+            by_dataset.entry(target.dataset).or_default().push(target);
+        }
+    }
+    by_dataset
+        .into_iter()
+        .filter_map(|(name, files)| {
+            let held = files.iter().map(|target| (&target.sha256, target.size));
+            match reach(held, cache, || mirrors(name)) {
+                Reach::Reachable => None,
+                out => Some((name, (out, files))),
+            }
+        })
+        .collect()
+}
+
+/// the targets of the output `name` whose folder is `at` for `files` of its pin, as a plan places
+/// them, for a command that has no plan to ask [`unsupplied`] of them.
+pub(crate) fn output_targets<'f>(
+    name: &'f str,
+    at: &str,
+    files: impl IntoIterator<Item = &'f LockedFile>,
+) -> Vec<Target<'f>> {
+    files
+        .into_iter()
+        .map(|file| Target {
+            dataset: name,
+            path: crate::name::joined(at, &file.path),
+            sha256: file.sha256,
+            size: file.size,
+            copy: false,
+            file,
+        })
+        .collect()
+}
+
+/// where in `targets` the files are that `--force` would write in the folders of `changed`, as
+/// their `actions`, decided without `--force`, tell.
+pub(crate) fn forced_writes(
+    targets: &[Target],
+    actions: &[Action],
+    changed: &[ChangedOutput],
+) -> Vec<usize> {
+    let left: HashSet<&str> = changed.iter().map(|output| output.name.as_str()).collect();
+    targets
+        .iter()
+        .zip(actions)
+        .enumerate()
+        .filter(|(_, (target, action))| left.contains(target.dataset) && forced_write(action))
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// notes each output of `changed` whose files of `forced`, those `--force` would write in its
+/// folder, nothing here can supply, as [`unsupplied`] finds for `cache` and `mirrors`.
+pub(crate) fn note_lost<'t, 'p: 't>(
+    changed: &mut [ChangedOutput],
+    forced: impl IntoIterator<Item = &'t Target<'p>>,
+    (cache, mirrors): (&Cache, impl Fn(&str) -> Reach),
+) {
+    let out = unsupplied(forced, (cache, mirrors));
+    for output in changed {
+        if let Some((reach, _)) = out.get(output.name.as_str()) {
+            output.reach = *reach;
+        }
+    }
+}
+
+/// the targets of each dataset `wanted` names, gathered in one pass over `targets`, so each
+/// output reads its own pins rather than every target once for each output.
+fn targets_by_dataset<'t, 'p>(
+    targets: &'t [Target<'p>],
+    wanted: impl Fn(&str) -> bool,
+) -> HashMap<&'p str, Vec<&'t Target<'p>>> {
+    let mut by_dataset: HashMap<&'p str, Vec<&'t Target<'p>>> = HashMap::new();
+    for target in targets.iter().filter(|target| wanted(target.dataset)) {
+        by_dataset.entry(target.dataset).or_default().push(target);
+    }
+    by_dataset
+}
+
+/// `own`, an output's pins, by path in the project, each as its SHA-256 and size.
+fn pins_by_path(own: &[&Target]) -> HashMap<String, (Sha256, u64)> {
+    own.iter()
+        .map(|target| (target.path.clone(), (target.sha256, target.size)))
+        .collect()
 }
 
 /// what a sync with nothing to do placed, or none unless data.toml and data.lock are as the last
@@ -3526,9 +3696,6 @@ pub(crate) fn changed_outputs(
         };
         let path = target.path.as_str();
         let ours = authored.contains(target.dataset);
-        if forced_write(action) {
-            output.needed.push((target.sha256, target.size));
-        }
         let (how, count) = match action {
             Action::Leave(Reason::Changed | Reason::Foreign | Reason::Shared)
             | Action::Overwrite(_)
@@ -3588,14 +3755,15 @@ pub(crate) fn changed_outputs(
     }
     extras.sort_unstable();
     let told = &survey.state.told;
+    found.retain(|_, (output, ..)| output.is_changed());
+    let mut own = targets_by_dataset(targets, |name| found.contains_key(name));
     let changed: Vec<ChangedOutput> = found
         .into_values()
-        .filter(|(output, ..)| output.is_changed())
         .map(|(output, changes, differ)| {
-            let pinned = targets.iter().map(|target| (target.dataset, target.file));
-            let mut output = output.told_of(changes, told).looked_at(survey, pinned);
+            let pins = own.remove(output.name.as_str()).unwrap_or_default();
+            let mut output = output.told_of(changes, told).looked_at(survey, &pins);
             output.tracked = git_tracked(root, &output.at, &differ);
-            output.line_ends = only_line_ends(root, &output, targets);
+            output.note_line_ends(root, |_| pins_by_path(&pins));
             output
         })
         .collect();
@@ -3730,46 +3898,90 @@ pub(crate) fn git_tracked(root: &Path, at: &str, paths: &[&str]) -> Vec<String> 
     tracked
 }
 
-/// which line ends every file `output` differs in holds where its pin holds the other kind, when
-/// that is all that differs and git tracks each, as `targets` pin them: none otherwise. it reads
-/// only those files.
-fn only_line_ends(root: &Path, output: &ChangedOutput, targets: &[Target]) -> Option<LineEnds> {
-    if output.added + output.removed > 0
-        || usize::try_from(output.changed).ok() != Some(output.tracked.len())
-    {
+/// those of `files`, each at its path in the project with the SHA-256 and size its pin holds, that
+/// differ from the pin only in their line ends, as git converts a whole file, by the kind they hold
+/// where the pin holds the other: none when none does. it hashes only a file whose size and line
+/// ends fit, as [`crate::digest::with_line_ends_made`] counts them, and for those holding CRLF
+/// reads what git's index and its last commit hold, so the commands that write a file fresh from
+/// that commit are offered only where they write the pin.
+pub(crate) fn line_ends(root: &Path, files: &[(&str, Sha256, u64)]) -> Option<LineEnds> {
+    let mut ends = LineEnds::default();
+    let mut crlf = Vec::new();
+    for (path, sha256, size) in files {
+        let made = fs::File::open(native(root, path)).ok().and_then(|file| {
+            let held = file.metadata().ok()?.len();
+            let made = crate::digest::with_line_ends_made(file, held, *size).ok()??;
+            (made == *sha256).then_some(held > *size)
+        });
+        match made {
+            Some(true) => crlf.push((*path, *sha256, *size)),
+            Some(false) => ends.lf.push((*path).to_owned()),
+            None => {}
+        }
+    }
+    if crlf.is_empty() && ends.lf.is_empty() {
         return None;
     }
-    let pinned: HashMap<&str, &Target> = targets
-        .iter()
-        .filter(|target| target.dataset == output.name)
-        .map(|target| (target.path.as_str(), target))
-        .collect();
-    // whether each holds CRLF where its pin holds LF, rather than the other way
-    let mut crlf = None;
-    for path in &output.tracked {
-        let target = pinned.get(path.as_str())?;
-        let file = fs::File::open(native(root, path)).ok()?;
-        let [as_lf, as_crlf] = crate::digest::with_other_line_ends(file).ok()?;
-        let here = if as_lf == (target.sha256, target.size) {
-            true
-        } else if as_crlf == (target.sha256, target.size) {
-            false
-        } else {
-            return None;
-        };
-        if crlf.is_some_and(|crlf| crlf != here) {
-            return None;
-        }
-        crlf = Some(here);
+    let (restorable, stale) = restorable(root, &crlf);
+    ends.restore = (!restorable.is_empty()).then(|| {
+        let (literal, paths) = crate::source::local::git_paths(&restorable);
+        [
+            crate::suggested::git(root, &format!("{literal}rm --cached -q -- {paths}")),
+            crate::suggested::git(root, &format!("{literal}checkout HEAD -- {paths}")),
+        ]
+    });
+    ends.crlf = crlf.iter().map(|(path, ..)| (*path).to_owned()).collect();
+    ends.stale = stale;
+    Some(ends)
+}
+
+/// `files`, each at its path in the project with the SHA-256 and size its pin holds, split into
+/// those whose one blob in git's index and its last commit holds the pinned bytes, read raw, so no
+/// filter or program the project configures runs, and the rest. unstaging one of the first loses
+/// nothing, and a checkout from that commit then writes the pin, once git keeps its bytes as they
+/// are.
+fn restorable(root: &Path, files: &[(&str, Sha256, u64)]) -> (Vec<String>, Vec<String>) {
+    if files.is_empty() {
+        return (Vec::new(), Vec::new());
     }
-    Some(if crlf? {
-        let folder = crate::suggested::shell_word(&output.at);
-        LineEnds::Crlf {
-            checkout: crate::suggested::git(root, &format!("checkout -- {folder}")),
-        }
-    } else {
-        LineEnds::Lf
+    let git = crate::project::git::on_path();
+    let listed = git.as_deref().and_then(|git| {
+        let paths: Vec<&str> = files.iter().map(|(path, ..)| *path).collect();
+        Some((
+            crate::project::git::staged(git, root, &paths)?,
+            crate::project::git::blobs(git, root, "HEAD", &paths)?,
+        ))
+    });
+    let (staged, committed) = listed.unwrap_or_default();
+    split_restorable(files, (&staged, &committed), |object| {
+        crate::project::git::blob(git.as_deref()?, root, object)
     })
+}
+
+/// `files`, each at its path with the SHA-256 and size its pin holds, split in one pass, each part
+/// in their order, into those whose blob, one in `staged` and `committed` alike, each naming a
+/// blob by path, holds the pinned bytes, as `read` gives a blob's bytes by its name, and the rest.
+fn split_restorable(
+    files: &[(&str, Sha256, u64)],
+    (staged, committed): (&BTreeMap<String, String>, &BTreeMap<String, String>),
+    mut read: impl FnMut(&str) -> Option<Vec<u8>>,
+) -> (Vec<String>, Vec<String>) {
+    let (mut restorable, mut stale) = (Vec::new(), Vec::new());
+    for (path, sha256, size) in files {
+        let pinned = staged
+            .get(*path)
+            .filter(|object| committed.get(*path) == Some(*object))
+            .and_then(|object| read(object))
+            .is_some_and(|bytes| {
+                bytes.len() as u64 == *size && crate::digest::sha256(&bytes) == *sha256
+            });
+        if pinned {
+            restorable.push((*path).to_owned());
+        } else {
+            stale.push((*path).to_owned());
+        }
+    }
+    (restorable, stale)
 }
 
 /// `at`, a folder in the project at `root`, as a command run in the current folder names it.
@@ -4217,6 +4429,92 @@ pub(crate) fn doubtful(doubt: &Doubt) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a file is checked out fresh only where git's index and last commit hold one blob for it,
+    /// the pinned bytes: a staged change, a commit or a stage it lacks, other bytes or another
+    /// size leave it to LF line ends by hand, and each part keeps the files' order.
+    #[test]
+    fn only_a_blob_staged_and_committed_as_pinned_is_checked_out_fresh() {
+        let (pinned, other) = (b"a,b\n1,2\n".to_vec(), b"a,b\n3,4\n".to_vec());
+        let (one, two) = ("1".repeat(40), "2".repeat(40));
+        let blobs = HashMap::from([(one.clone(), pinned.clone()), (two.clone(), other)]);
+        let pin = (crate::digest::sha256(&pinned), pinned.len() as u64);
+        let by_path = |objects: &[(&str, &String)]| -> BTreeMap<String, String> {
+            objects
+                .iter()
+                .map(|(path, object)| ((*path).to_owned(), (*object).clone()))
+                .collect()
+        };
+        let staged = by_path(&[
+            ("r/a.csv", &one),
+            ("r/b.csv", &two),
+            ("r/c.csv", &one),
+            ("r/d.csv", &one),
+            ("r/f.csv", &one),
+            ("r/g.csv", &one),
+        ]);
+        let committed = by_path(&[
+            ("r/a.csv", &one),
+            ("r/b.csv", &two),
+            ("r/c.csv", &two),
+            ("r/e.csv", &one),
+            ("r/f.csv", &one),
+            ("r/g.csv", &one),
+        ]);
+        let files: Vec<(&str, Sha256, u64)> = [
+            "r/g.csv", "r/b.csv", "r/c.csv", "r/a.csv", "r/d.csv", "r/e.csv",
+        ]
+        .into_iter()
+        .map(|path| (path, pin.0, pin.1))
+        .chain([("r/f.csv", pin.0, pin.1 + 1)])
+        .collect();
+        let (restorable, stale) = split_restorable(&files, (&staged, &committed), |object| {
+            blobs.get(object).cloned()
+        });
+        assert_eq!(restorable, ["r/g.csv", "r/a.csv"]);
+        assert_eq!(
+            stale,
+            ["r/b.csv", "r/c.csv", "r/d.csv", "r/e.csv", "r/f.csv"]
+        );
+    }
+
+    /// each output gets its own pins from one pass, in data.lock's order, and a dataset not asked
+    /// for gets none.
+    #[test]
+    fn each_output_gets_its_own_pins_from_one_pass() {
+        let file = |path: &str| crate::project::lock::LockedFile {
+            path: path.to_owned(),
+            size: 1,
+            sha256: crate::digest::sha256(path.as_bytes()),
+            md5: None,
+            url: String::new(),
+            unpacks_to: None,
+        };
+        let files = [file("a1"), file("b1"), file("a2"), file("c1")];
+        let targets: Vec<Target> = [("a", 0), ("b", 1), ("a", 2), ("c", 3)]
+            .into_iter()
+            .map(|(dataset, at)| Target {
+                dataset,
+                path: format!("{dataset}/{}", files[at].path),
+                sha256: files[at].sha256,
+                size: 1,
+                copy: false,
+                file: &files[at],
+            })
+            .collect();
+        let grouped = targets_by_dataset(&targets, |name| name != "c");
+        let paths = |name: &str| {
+            grouped.get(name).map(|pins| {
+                pins.iter()
+                    .map(|target| target.path.as_str())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(paths("a"), Some(vec!["a/a1", "a/a2"]));
+        assert_eq!(paths("b"), Some(vec!["b/b1"]));
+        assert_eq!(paths("c"), None);
+        assert_eq!(grouped.len(), 2);
+    }
     use crate::output::{Level, Style};
     use crate::project::state::State;
 
@@ -4528,6 +4826,7 @@ mod tests {
             unmarking: Vec::new(),
             still_marked: Vec::new(),
             elsewhere: Vec::new(),
+            forced: Vec::new(),
         };
 
         placing
@@ -4727,6 +5026,7 @@ mod tests {
             unmarking: Vec::new(),
             still_marked: Vec::new(),
             elsewhere: Vec::new(),
+            forced: Vec::new(),
         };
         placing
             .apply(
@@ -4800,6 +5100,7 @@ mod tests {
                 unmarking: Vec::new(),
                 still_marked: Vec::new(),
                 elsewhere: Vec::new(),
+                forced: Vec::new(),
             };
 
             let placed = placing.apply(
@@ -4878,6 +5179,7 @@ mod tests {
                 unmarking: Vec::new(),
                 still_marked: Vec::new(),
                 elsewhere: Vec::new(),
+                forced: Vec::new(),
             };
 
             let placed = placing.apply(
@@ -4960,6 +5262,7 @@ mod tests {
             unmarking: Vec::new(),
             still_marked: Vec::new(),
             elsewhere: Vec::new(),
+            forced: Vec::new(),
         };
 
         placing
@@ -5160,6 +5463,7 @@ mod tests {
             unmarking: Vec::new(),
             still_marked: Vec::new(),
             elsewhere: Vec::new(),
+            forced: Vec::new(),
         };
         let holding: Vec<String> = placing
             .holding()

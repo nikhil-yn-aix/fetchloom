@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use crate::support::{Result, Sandbox, edit, json, look, skipped, text, warned, zip_of};
+use crate::support::{Result, Sandbox, edit, json, look, ok, skipped, text, warned, zip_of};
 
 /// a folder of two files, one of them in a folder of its own.
 fn flowers(sandbox: &Sandbox) -> Result<std::path::PathBuf> {
@@ -677,6 +677,46 @@ fn an_import_from_inside_the_work_tree_says_git_takes_it() -> Result {
     Ok(())
 }
 
+/// the git command an import from a folder inside the project tells starts in the project's
+/// folder and names the file from there, so run as told in that folder it takes that file out of
+/// git's index, never one of the same name in the project's folder.
+#[test]
+fn an_import_in_a_subfolder_tells_git_to_untrack_its_own_file() -> Result {
+    let sandbox = Sandbox::new()?;
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    let work = sandbox.work();
+    let sub = work.join("sub");
+    fs::create_dir_all(&sub)?;
+    fs::write(work.join("sepals.csv"), b"length\n5.1\n")?;
+    for folder in [&work, &sub] {
+        fs::write(folder.join("petals.csv"), b"length\n1.4\n")?;
+    }
+    crate::merge::ok(&sandbox, &["add", "petals.csv", "sub/petals.csv"])?;
+    ok(&sandbox.run(&["add", "./sepals.csv"])?)?;
+    let mut command = sandbox.command_in(&sub, &["--json", "add", "./petals.csv"]);
+    for name in crate::merge::git_variables() {
+        command.env_remove(name);
+    }
+    let added = command.output()?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stdout)?);
+    let told = "git -C .. rm -r --cached sub/petals.csv";
+    let warnings = warned(&json(&added)?);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains(&format!("run `{told}`"))),
+        "{warnings:?}"
+    );
+    let words: Vec<&str> = told.split(' ').skip(1).collect();
+    let ran = crate::merge::git(&sandbox, &sub, &words)?.ok_or("git runs")?;
+    assert!(ran.status.success(), "{}", text(&ran.stderr)?);
+    let listed = crate::merge::git(&sandbox, &work, &["ls-files"])?.ok_or("git runs")?;
+    assert_eq!(text(&listed.stdout)?, "petals.csv\n");
+    Ok(())
+}
+
 /// a folder imported again with other files, under the name its import has, is refused with both
 /// ways on: a number would leave data/flowers-2 beside the data/flowers scripts read.
 #[test]
@@ -1061,6 +1101,52 @@ fn status_says_how_to_bring_an_import_no_sync_can_get() -> Result {
     );
     assert!(!stderr.contains("places it"), "{stderr}");
     Ok(())
+}
+
+/// as above with a mirror set that lacks the import: a sync asks it, fails and records nothing,
+/// so status names no sync before or after that failure, and `--check` gives the import's line,
+/// which claims only what the cache lacks and says what a mirror holding the files would do.
+#[test]
+fn status_with_a_mirror_set_says_how_to_bring_an_import_no_sync_got() -> Result {
+    let sandbox = Sandbox::new()?;
+    flowers(&sandbox)?;
+    crate::support::ok(&sandbox.run(&["add", "../flowers"])?)?;
+    let clone = clone_of(&sandbox)?;
+    let elsewhere = sandbox.folder("another-cache")?;
+    let mirror = sandbox.folder("mirror")?;
+    let run = |args: &[&str]| -> Result<(Option<i32>, String)> {
+        let output = sandbox
+            .command_in(&clone, args)
+            .env("FETCHLOOM_CACHE", &elsewhere)
+            .env("FETCHLOOM_MIRRORS", &mirror)
+            .output()?;
+        Ok((output.status.code(), text(&output.stderr)?))
+    };
+    let checked = |when: &str| -> Result {
+        let (code, stderr) = run(&["status", "--check"])?;
+        assert_eq!(code, Some(1), "{when}: {stderr}");
+        assert!(
+            stderr.contains(&format!("  hint: {NO_SYNC_BRINGS}\n")),
+            "{when}: {stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("  {NO_SYNC_BRINGS}\n")),
+            "{when}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("`fetchloom sync` places"),
+            "{when}: {stderr}"
+        );
+        Ok(())
+    };
+    checked("before a sync")?;
+    let (code, synced) = run(&["sync"])?;
+    assert_eq!(code, Some(10), "{synced}");
+    assert!(
+        synced.contains("error: flowers was imported from files, and neither this machine's cache nor a mirror holds them\n"),
+        "{synced}"
+    );
+    checked("after the failed sync")
 }
 
 /// a file of an import edited through its link takes the cache's copy with it, so no sync puts

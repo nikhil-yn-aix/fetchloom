@@ -2,7 +2,7 @@
 //! writable for a teammate, and never partly healed once it changed.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::project::{IRIS, PATH};
 use crate::support::{
@@ -1204,6 +1204,318 @@ fn status_names_the_outputs_out_of_reach_in_one_hint() -> Result {
         "the files a pins are in no cache or mirror here",
         "{document}"
     );
+    Ok(())
+}
+
+/// a teammate's sync placed an output's first pin; the author pinned a second run with another
+/// cache and pushed nothing. the teammate's outdated copy is one a sync must replace, and nothing
+/// here holds the new pin's bytes, so sync and `status --check` name it in the same neutral words,
+/// and nothing sends the person to a sync that places nothing.
+#[test]
+fn an_outdated_output_no_cache_holds_reads_alike_in_status_and_sync() -> Result {
+    let sandbox = Sandbox::new()?;
+    let work = sandbox.work();
+    fs::create_dir_all(work.join("results"))?;
+    fs::write(work.join("results/a.csv"), b"v1\n")?;
+    ok(&sandbox.run(&["add", "results", "--as", "results"])?)?;
+    let teammate = sandbox.folder("teammate")?;
+    for file in ["data.toml", "data.lock"] {
+        fs::copy(work.join(file), teammate.join(file))?;
+    }
+    ok(&sandbox.command_in(&teammate, &["sync"]).output()?)?;
+    assert_eq!(fs::read(teammate.join("results/a.csv"))?, b"v1\n");
+    let other = sandbox.folder("other-cache")?;
+    fs::write(work.join("results/a.csv"), b"v2\n")?;
+    ok(&sandbox
+        .command(&["add", "./results", "--as", "results", "--yes"])
+        .env("FETCHLOOM_CACHE", &other)
+        .output()?)?;
+    fs::copy(work.join("data.lock"), teammate.join("data.lock"))?;
+    let unreached = "the files results pins are in no cache or mirror here";
+    let synced = sandbox.command_in(&teammate, &["sync"]).output()?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(&format!("warning: {unreached}\n")),
+        "{stderr}"
+    );
+    let checked = sandbox
+        .command_in(&teammate, &["status", "--check"])
+        .output()?;
+    let stderr = text(&checked.stderr)?;
+    assert_eq!(checked.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "  {unreached}: push them from a machine that has them"
+        )),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("replaces it"), "{stderr}");
+    assert!(
+        !stderr.contains("places missing or updated files"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// a teammate of an author who pinned an output's first run, `results`, and pushed it to the team's
+/// mirror, from which the teammate's sync placed it; the author then pinned a second run with a
+/// cache only they hold, pushed nothing, and the teammate took the new data.lock.
+struct Teammate<'s> {
+    sandbox: &'s Sandbox,
+    folder: PathBuf,
+    cache: PathBuf,
+    mirror: String,
+    /// the author's cache, which alone holds their runs since the first.
+    other: PathBuf,
+}
+
+impl<'s> Teammate<'s> {
+    fn new(sandbox: &'s Sandbox) -> Result<Teammate<'s>> {
+        let work = sandbox.work();
+        fs::create_dir_all(work.join("results"))?;
+        fs::write(work.join("results/a.csv"), b"v1\n")?;
+        ok(&sandbox.run(&["add", "results", "--as", "results"])?)?;
+        let mirror = sandbox.folder("mirror")?.to_string_lossy().into_owned();
+        ok(&sandbox.run(&["push", "--to", &mirror, "--yes"])?)?;
+        let folder = sandbox.folder("teammate")?;
+        for file in ["data.toml", "data.lock"] {
+            fs::copy(work.join(file), folder.join(file))?;
+        }
+        let teammate = Teammate {
+            sandbox,
+            folder,
+            cache: sandbox.folder("teammate-cache")?,
+            mirror,
+            other: sandbox.folder("other-cache")?,
+        };
+        let (code, synced) = teammate.run(&["sync"])?;
+        assert_eq!(code, Some(0), "{synced}");
+        assert_eq!(fs::read(teammate.folder.join("results/a.csv"))?, b"v1\n");
+        teammate.pin(b"v2\n")?;
+        Ok(teammate)
+    }
+
+    /// `args` run in the teammate's folder with their cache and the mirror set: the exit code and
+    /// what the run wrote to stderr.
+    fn run(&self, args: &[&str]) -> Result<(Option<i32>, String)> {
+        let output = self
+            .sandbox
+            .command_in(&self.folder, args)
+            .env("FETCHLOOM_CACHE", &self.cache)
+            .env("FETCHLOOM_MIRRORS", &self.mirror)
+            .output()?;
+        Ok((output.status.code(), text(&output.stderr)?))
+    }
+
+    /// `args` run by the author with the cache that holds their later runs.
+    fn author(&self, args: &[&str]) -> Result {
+        ok(&self
+            .sandbox
+            .command(args)
+            .env("FETCHLOOM_CACHE", &self.other)
+            .output()?)
+    }
+
+    /// the author pins `bytes` as the output's next run, and the teammate takes the new data.lock.
+    fn pin(&self, bytes: &[u8]) -> Result {
+        let work = self.sandbox.work();
+        fs::write(work.join("results/a.csv"), bytes)?;
+        self.author(&["add", "./results", "--as", "results", "--yes"])?;
+        fs::copy(work.join("data.lock"), self.folder.join("data.lock"))?;
+        Ok(())
+    }
+}
+
+/// the c4 case with the team's mirror set: the author pushed the first pin there, pinned a second
+/// run and pushed nothing. until a sync asks the mirror, `status --check` names sync, as the
+/// mirror may hold the files; once a sync found them in no cache or mirror, status and `status
+/// --check` say so in sync's words, so a gate on status stops sending people to a sync that places
+/// nothing. a newer pin, which no sync asked the mirror for, names sync again, and once the author
+/// pushed it, one sync places it and the check passes.
+#[test]
+fn status_names_sync_until_a_sync_finds_the_mirror_lacks_the_pin() -> Result {
+    let sandbox = Sandbox::new()?;
+    let teammate = Teammate::new(&sandbox)?;
+    let replaces = "  results/a.csv is from an older data.lock: `fetchloom sync` replaces it\n";
+    let unreached = "the files results pins are in no cache or mirror here";
+    let (code, before) = teammate.run(&["status", "--check"])?;
+    assert_eq!(code, Some(1), "{before}");
+    assert!(before.contains(replaces), "{before}");
+    assert!(!before.contains(unreached), "{before}");
+    let (code, synced) = teammate.run(&["sync"])?;
+    assert_eq!(code, Some(0), "{synced}");
+    assert!(
+        synced.contains(&format!("warning: {unreached}\n")),
+        "{synced}"
+    );
+    let (code, after) = teammate.run(&["status", "--check"])?;
+    assert_eq!(code, Some(1), "{after}");
+    assert!(
+        after.contains(&format!(
+            "  {unreached}: push them from a machine that has them"
+        )),
+        "{after}"
+    );
+    assert!(!after.contains("replaces it"), "{after}");
+    let (_, status) = teammate.run(&["status"])?;
+    assert!(
+        status.contains(&format!(
+            "  hint: {unreached}: push them from a machine that has them"
+        )),
+        "{status}"
+    );
+    assert!(
+        !status.contains("places missing or updated files"),
+        "{status}"
+    );
+    teammate.pin(b"v3\n")?;
+    teammate.author(&["push", "--to", &teammate.mirror, "--yes"])?;
+    let (code, pinned) = teammate.run(&["status", "--check"])?;
+    assert_eq!(code, Some(1), "{pinned}");
+    assert!(pinned.contains(replaces), "{pinned}");
+    let (code, placed) = teammate.run(&["sync"])?;
+    assert_eq!(code, Some(0), "{placed}");
+    assert_eq!(fs::read(teammate.folder.join("results/a.csv"))?, b"v3\n");
+    let (code, settled) = teammate.run(&["status", "--check"])?;
+    assert_eq!(code, Some(0), "{settled}");
+    Ok(())
+}
+
+/// the ways on from an output's files a sync found in no cache or mirror here, `pin` the add that
+/// pins what its pipeline makes, ending in what `sync --force` does once the files are pushed.
+fn lacked_ways(pin: &str, back: &str) -> String {
+    format!(
+        "the files results pins are in no cache or mirror here, so push them from a machine that has them with `fetchloom push --to <mirror>` and add that mirror here with `fetchloom settings set mirrors <mirror>`, or run your pipeline here, then `{pin}`{back}"
+    )
+}
+
+/// the c4m case where the teammate then adds a file of their own to the output's folder, which a
+/// plain sync leaves whole and asks no mirror about: once a sync found the new pin's files in no
+/// cache or mirror, status, sync and an add offer no `sync --force`, which would place nothing,
+/// across plain syncs too, and name the way back instead. `sync --force` asks the mirror again,
+/// and once the author pushed the pin, places it.
+#[test]
+fn a_changed_output_a_sync_found_lacking_offers_force_once_pushed() -> Result {
+    let sandbox = Sandbox::new()?;
+    let teammate = Teammate::new(&sandbox)?;
+    let (code, synced) = teammate.run(&["sync"])?;
+    assert_eq!(code, Some(0), "{synced}");
+    let notes = teammate.folder.join("results/notes.txt");
+    fs::write(&notes, b"mine\n")?;
+    let back = "; once the files are pushed, `fetchloom sync --force results` makes it hold just the files results pins";
+    let ways = lacked_ways("fetchloom add ./results --as results", back);
+    let told = format!("  hint: results changed since results was pinned, 1 extra file: {ways}\n");
+    let (_, status) = teammate.run(&["status"])?;
+    assert!(status.contains(&told), "{status}");
+    let (code, synced) = teammate.run(&["sync"])?;
+    assert_eq!(code, Some(0), "{synced}");
+    assert!(synced.contains(&format!("  help: {ways}\n")), "{synced}");
+    let (_, status) = teammate.run(&["status"])?;
+    assert!(status.contains(&told), "{status}");
+    let (code, added) = teammate.run(&["add", "./results", "--as", "results"])?;
+    assert_ne!(code, Some(0), "{added}");
+    let yes = lacked_ways("fetchloom add ./results --as results --yes", back);
+    assert!(added.contains(&yes), "{added}");
+    let (code, forced) = teammate.run(&["sync", "--force", "results"])?;
+    assert_eq!(code, Some(0), "{forced}");
+    assert!(notes.is_file(), "{forced}");
+    let (_, status) = teammate.run(&["status"])?;
+    assert!(status.contains(&told), "{status}");
+    teammate.author(&["push", "--to", &teammate.mirror, "--yes"])?;
+    let (code, forced) = teammate.run(&["sync", "--force", "results"])?;
+    assert_eq!(code, Some(0), "{forced}");
+    assert_eq!(fs::read(teammate.folder.join("results/a.csv"))?, b"v2\n");
+    assert!(!notes.exists(), "{forced}");
+    let (code, settled) = teammate.run(&["status", "--check"])?;
+    assert_eq!(code, Some(0), "{settled}");
+    Ok(())
+}
+
+/// as above with the output's folder deleted: status and an add of the folder offer no `sync
+/// --force` and name the way back, which puts the pinned files back once the author pushed them.
+#[test]
+fn a_gone_output_a_sync_found_lacking_names_the_way_back() -> Result {
+    let sandbox = Sandbox::new()?;
+    let teammate = Teammate::new(&sandbox)?;
+    let (code, synced) = teammate.run(&["sync"])?;
+    assert_eq!(code, Some(0), "{synced}");
+    delete_folder(&teammate.folder.join("results"))?;
+    let ways = lacked_ways(
+        "fetchloom add ./results --as results",
+        ", or if you moved it, set at = \"<new folder>\" for results in data.toml; once the files are pushed, `fetchloom sync --force results` puts back the files results pins",
+    );
+    let (_, status) = teammate.run(&["status"])?;
+    assert!(
+        status.contains(&format!("  hint: results is gone: {ways}\n")),
+        "{status}"
+    );
+    let (code, added) = teammate.run(&["add", "./results", "--as", "results"])?;
+    assert_ne!(code, Some(0), "{added}");
+    assert!(added.contains(&ways), "{added}");
+    teammate.author(&["push", "--to", &teammate.mirror, "--yes"])?;
+    let (code, forced) = teammate.run(&["sync", "--force", "results"])?;
+    assert_eq!(code, Some(0), "{forced}");
+    assert_eq!(fs::read(teammate.folder.join("results/a.csv"))?, b"v2\n");
+    let (code, settled) = teammate.run(&["status", "--check"])?;
+    assert_eq!(code, Some(0), "{settled}");
+    Ok(())
+}
+
+/// a teammate whose mirror holds an output's files, named by `--mirror` or by the settings, is
+/// told of them as of any dataset's missing files, which `fetchloom sync` places, as it does from
+/// that mirror; without a mirror, nothing here can, and status says so in the neutral words.
+#[test]
+fn status_tells_an_output_a_mirror_holds_as_missing_files() -> Result {
+    let sandbox = Sandbox::new()?;
+    let work = sandbox.work();
+    fs::create_dir_all(work.join("results"))?;
+    fs::write(work.join("results/a.csv"), b"v1\n")?;
+    fs::write(work.join("results/b.csv"), b"w1\n")?;
+    ok(&sandbox.run(&["add", "results", "--as", "results"])?)?;
+    let mirror = sandbox.folder("mirror")?;
+    let mirror = mirror.to_string_lossy().into_owned();
+    ok(&sandbox.run(&["push", "--to", &mirror, "--yes"])?)?;
+    let teammate = sandbox.folder("teammate")?;
+    for file in ["data.toml", "data.lock"] {
+        fs::copy(work.join(file), teammate.join(file))?;
+    }
+    let cache = sandbox.folder("teammate-cache")?;
+    let run = |args: &[&str], mirrors: Option<&str>| -> Result<(Option<i32>, String)> {
+        let mut command = sandbox.command_in(&teammate, args);
+        command.env("FETCHLOOM_CACHE", &cache);
+        match mirrors {
+            Some(mirrors) => command.env("FETCHLOOM_MIRRORS", mirrors),
+            None => command.env_remove("FETCHLOOM_MIRRORS"),
+        };
+        let output = command.output()?;
+        Ok((output.status.code(), text(&output.stderr)?))
+    };
+    let sync = "  hint: `fetchloom sync` places missing or updated files and reports any conflicts it keeps\n";
+    let unreached = "the files results pins are in no cache or mirror here";
+    let (_, flagged) = run(&["--mirror", &mirror, "status"], None)?;
+    assert!(flagged.contains(sync), "{flagged}");
+    assert!(!flagged.contains(unreached), "{flagged}");
+    let (_, set) = run(&["status"], Some(&mirror))?;
+    assert!(set.contains(sync), "{set}");
+    assert!(!set.contains(unreached), "{set}");
+    let (code, checked) = run(&["--mirror", &mirror, "status", "--check"], None)?;
+    assert_eq!(code, Some(1), "{checked}");
+    for file in ["a.csv", "b.csv"] {
+        assert!(
+            checked.contains(&format!(
+                "  results/{file} is missing: `fetchloom sync` places it\n"
+            )),
+            "{checked}"
+        );
+    }
+    assert!(!checked.contains(unreached), "{checked}");
+    let (_, alone) = run(&["status"], None)?;
+    assert!(alone.contains(unreached), "{alone}");
+    assert!(!alone.contains(sync), "{alone}");
+    let (code, synced) = run(&["--mirror", &mirror, "sync"], None)?;
+    assert_eq!(code, Some(0), "{synced}");
+    assert_eq!(fs::read(teammate.join("results/a.csv"))?, b"v1\n");
     Ok(())
 }
 
@@ -2976,10 +3288,11 @@ fn force_updates_a_tracked_copy_sync_placed_as_a_plain_sync_does() -> Result {
 }
 
 /// an output git tracks, pinned with LF line ends and checked out where git makes them CRLF, as git
-/// for windows does by default, differs from its pin only in those line ends: status, its check and
-/// a forced sync say so, with the .gitattributes line and the checkout that write the bytes git
-/// keeps, never a re-pin, which would only move the difference to the other system, nor a doubt
-/// about `at`. it stays not ready, as a pin is exact bytes, until that checkout.
+/// for windows does by default, differs from its pin only in those line ends: status, its check, the
+/// re-pin's refusal and a forced sync say so, with the .gitattributes line and the fresh checkout
+/// that write the bytes git keeps, never a re-pin, which would only move the difference to the
+/// other system, nor a doubt about `at`. it stays not ready, as a pin is exact bytes, until that
+/// checkout, which writes the file even where git trusts its record of the CRLF one.
 #[test]
 fn an_outputs_line_ends_git_converted_are_told_with_their_fix() -> Result {
     let sandbox = Sandbox::new()?;
@@ -3000,12 +3313,14 @@ fn an_outputs_line_ends_git_converted_are_told_with_their_fix() -> Result {
     crate::merge::ok(&sandbox, &["config", "core.autocrlf", "true"])?;
     fs::create_dir_all(work.join("results"))?;
     fs::write(work.join("results/a.csv"), b"a,b\r\n1,2\r\n")?;
+    aged(&work.join("results/a.csv"))?;
     crate::merge::ok(&sandbox, &["add", "results"])?;
     crate::merge::ok(&sandbox, &["commit", "-qm", "results"])?;
-    let told = "results/a.csv differs from the pin only in its line ends, made CRLF by git's checkout; add `results/** -text` to the .gitattributes beside data.toml, then `git checkout -- results` writes the bytes git keeps, which the pin holds";
+    let told = "results/a.csv differs from the pin only in its line ends, made CRLF by git's checkout; add `results/** -text` to the .gitattributes beside data.toml and commit it, then `git rm --cached -q -- results/a.csv` and `git checkout HEAD -- results/a.csv` write the bytes git keeps, which the pin holds";
     for (args, code) in [
         (&["status"][..], 0),
         (&["status", "--check"], 1),
+        (&["add", "./results", "--as", "results"], 1),
         (&["sync", "--force"], 0),
     ] {
         let output = sandbox.run(args)?;
@@ -3013,6 +3328,7 @@ fn an_outputs_line_ends_git_converted_are_told_with_their_fix() -> Result {
         assert_eq!(output.status.code(), Some(code), "{args:?}: {stderr}");
         assert!(stderr.contains(told), "{args:?}: {stderr}");
         assert!(!stderr.contains("fetchloom add"), "{args:?}: {stderr}");
+        assert!(!stderr.contains("--yes"), "{args:?}: {stderr}");
         assert!(!stderr.contains("`at`"), "{args:?}: {stderr}");
     }
     let rows = text(&sandbox.run(&["status"])?.stdout)?;
@@ -3020,15 +3336,196 @@ fn an_outputs_line_ends_git_converted_are_told_with_their_fix() -> Result {
         rows.contains("Committed results/a.csv · git's copy differs from the pinned bytes only in its line ends"),
         "{rows}"
     );
-    // line ends are told as the fix only when they are all that differs
+    // line ends are told file by file: a file no pin holds is a change, pinned after their fix
     fs::write(work.join("results/extra.csv"), b"x\n")?;
     let mixed = text(&sandbox.run(&["status"])?.stderr)?;
-    assert!(!mixed.contains(told), "{mixed}");
+    assert!(
+        mixed.contains(&format!(
+            "{told}; after that, `fetchloom add ./results --as results` pins what it holds now"
+        )),
+        "{mixed}"
+    );
+    assert!(!mixed.contains("`at`"), "{mixed}");
     fs::remove_file(work.join("results/extra.csv"))?;
     fs::write(work.join(".gitattributes"), b"results/** -text\n")?;
-    crate::merge::ok(&sandbox, &["checkout", "--", "results"])?;
+    crate::merge::ok(&sandbox, &["add", ".gitattributes"])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "keep the results' bytes"])?;
+    crate::merge::ok(&sandbox, &["rm", "--cached", "-q", "--", "results/a.csv"])?;
+    crate::merge::ok(&sandbox, &["checkout", "HEAD", "--", "results/a.csv"])?;
     assert_eq!(fs::read(work.join("results/a.csv"))?, b"a,b\n1,2\n");
     ok(&sandbox.run(&["status", "--check"])?)?;
+    Ok(())
+}
+
+/// line ends are decided file by file: beside a rerun of a file git tracks, a file that differs
+/// from the pin only in the line ends git's checkout gave it is told so, with the fresh checkout
+/// of it alone, never as other bytes, and with no doubt about `at`. the re-pin comes after that
+/// fix, so it pins the rerun beside the file as pinned, never its CRLF.
+#[test]
+fn line_ends_are_told_file_by_file_beside_a_rerun() -> Result {
+    let sandbox = Sandbox::new()?;
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    let work = sandbox.work();
+    let author = sandbox.folder("author")?;
+    fs::create_dir_all(author.join("results"))?;
+    fs::write(author.join("results/a.csv"), b"a\n1\n")?;
+    fs::write(author.join("results/b.csv"), b"b\n1\n")?;
+    ok(&sandbox
+        .command_in(&author, &["add", "results", "--as", "results"])
+        .output()?)?;
+    for file in ["data.toml", "data.lock"] {
+        fs::copy(author.join(file), work.join(file))?;
+    }
+    // a clone where git converts line ends, and a rerun of b.csv
+    crate::merge::ok(&sandbox, &["config", "core.autocrlf", "true"])?;
+    let results = work.join("results");
+    fs::create_dir_all(&results)?;
+    fs::write(results.join("a.csv"), b"a\r\n1\r\n")?;
+    fs::write(results.join("b.csv"), b"b\r\n1\r\n")?;
+    aged(&results.join("a.csv"))?;
+    crate::merge::ok(&sandbox, &["add", "results"])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "results"])?;
+    fs::write(results.join("b.csv"), b"b\n2\n")?;
+    let fix = "results/a.csv differs from the pin only in its line ends, made CRLF by git's checkout; add `results/** -text` to the .gitattributes beside data.toml and commit it, then `git rm --cached -q -- results/a.csv` and `git checkout HEAD -- results/a.csv` write the bytes git keeps, which the pin holds; after that, ";
+    for (args, code, pin) in [
+        (&["status"][..], 0, "`fetchloom add ./results --as results`"),
+        (
+            &["status", "--check"],
+            1,
+            "`fetchloom add ./results --as results`",
+        ),
+        (
+            &["add", "./results", "--as", "results"],
+            1,
+            "`fetchloom add ./results --as results --yes`",
+        ),
+        (
+            &["sync", "--force"],
+            0,
+            "`fetchloom add ./results --as results`",
+        ),
+    ] {
+        let output = sandbox.run(args)?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(code), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!("{fix}{pin} pins what it holds now")),
+            "{args:?}: {stderr}"
+        );
+        // every re-pin offered comes after the fix of a.csv's line ends
+        assert_eq!(
+            stderr.matches("fetchloom add").count(),
+            stderr.matches("; after that, `fetchloom add").count(),
+            "{args:?}: {stderr}"
+        );
+        assert!(!stderr.contains("`at`"), "{args:?}: {stderr}");
+    }
+    let rows = text(&sandbox.run(&["status"])?.stdout)?;
+    for row in [
+        "Committed results/a.csv · git's copy differs from the pinned bytes only in its line ends",
+        "Committed results/b.csv · git's copy holds other bytes than data.lock pins",
+    ] {
+        assert!(rows.contains(row), "{rows}");
+    }
+    fs::write(work.join(".gitattributes"), b"results/** -text\n")?;
+    crate::merge::ok(&sandbox, &["add", ".gitattributes"])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "keep the results' bytes"])?;
+    crate::merge::ok(&sandbox, &["rm", "--cached", "-q", "--", "results/a.csv"])?;
+    crate::merge::ok(&sandbox, &["checkout", "HEAD", "--", "results/a.csv"])?;
+    assert_eq!(fs::read(results.join("a.csv"))?, b"a\n1\n");
+    ok(&sandbox.run(&["add", "./results", "--as", "results", "--yes"])?)?;
+    let lock = fs::read_to_string(work.join("data.lock"))?;
+    for pinned in [&b"a\n1\n"[..], b"b\n2\n"] {
+        assert!(lock.contains(&crate::support::sha256_hex(pinned)), "{lock}");
+    }
+    ok(&sandbox.run(&["status", "--check"])?)?;
+    Ok(())
+}
+
+/// the line-ends fix told in a folder inside the project starts git in the project's folder: run
+/// as told there, it rewrites the output's file and leaves a file of the same path below that
+/// folder as it was, its staged edit and its edit not staged alike. told in the project's folder,
+/// it names no folder.
+#[test]
+fn the_line_ends_fix_told_in_a_subfolder_starts_git_in_the_project() -> Result {
+    let sandbox = Sandbox::new()?;
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    let work = sandbox.work();
+    let author = sandbox.folder("author")?;
+    fs::create_dir_all(author.join("results"))?;
+    fs::write(author.join("results/table1.csv"), b"a,b\n1,2\n")?;
+    ok(&sandbox
+        .command_in(&author, &["add", "results", "--as", "results"])
+        .output()?)?;
+    for file in ["data.toml", "data.lock"] {
+        fs::copy(author.join(file), work.join(file))?;
+    }
+    crate::merge::ok(&sandbox, &["config", "core.autocrlf", "true"])?;
+    let paper = work.join("paper");
+    let (pinned, shadow) = (
+        work.join("results/table1.csv"),
+        paper.join("results/table1.csv"),
+    );
+    fs::create_dir_all(work.join("results"))?;
+    fs::create_dir_all(paper.join("results"))?;
+    fs::write(&pinned, b"a,b\r\n1,2\r\n")?;
+    aged(&pinned)?;
+    fs::write(&shadow, b"paper copy\n")?;
+    crate::merge::ok(&sandbox, &["add", "results", "paper"])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "results and paper"])?;
+    fs::write(work.join(".gitattributes"), b"results/** -text\n")?;
+    crate::merge::ok(&sandbox, &["add", ".gitattributes"])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "keep the results' bytes"])?;
+    fs::write(&shadow, b"staged edit\n")?;
+    crate::merge::ok(&sandbox, &["add", "paper/results/table1.csv"])?;
+    fs::write(&shadow, b"edit not staged\n")?;
+    let at_root = text(&sandbox.run(&["status"])?.stderr)?;
+    assert!(
+        at_root.contains("then `git rm --cached -q -- results/table1.csv` and `git checkout HEAD -- results/table1.csv` write"),
+        "{at_root}"
+    );
+    assert!(!at_root.contains("git -C"), "{at_root}");
+    let told = text(&sandbox.command_in(&paper, &["status"]).output()?.stderr)?;
+    assert!(
+        told.contains("then `git -C .. rm --cached -q -- results/table1.csv` and `git -C .. checkout HEAD -- results/table1.csv` write"),
+        "{told}"
+    );
+    // each git command told, run as told in paper/, the next one too where one fails, as a
+    // person runs a list of commands
+    let mut failed = Vec::new();
+    for command in told.split('`').skip(1).step_by(2) {
+        let Some(words) = command.strip_prefix("git ") else {
+            continue;
+        };
+        let words: Vec<&str> = words.split(' ').collect();
+        let ran = crate::merge::git(&sandbox, &paper, &words)?.ok_or("git runs")?;
+        if !ran.status.success() {
+            failed.push(format!("{command}: {}", text(&ran.stderr)?));
+        }
+    }
+    assert_eq!(fs::read(&shadow)?, b"edit not staged\n", "{failed:?}");
+    let staged = crate::merge::git(&sandbox, &work, &["show", ":paper/results/table1.csv"])?
+        .ok_or("git runs")?;
+    assert_eq!(text(&staged.stdout)?, "staged edit\n", "{failed:?}");
+    assert_eq!(fs::read(&pinned)?, b"a,b\n1,2\n", "{failed:?}");
+    assert!(failed.is_empty(), "{failed:?}");
+    ok(&sandbox.run(&["status", "--check"])?)?;
+    Ok(())
+}
+
+/// gives the file at `path` a modified time long past before git records it, so git trusts its
+/// record of the file, as one a checkout wrote long ago leaves it, and a checkout that compares
+/// the file with that record alone skips it.
+fn aged(path: &Path) -> Result {
+    let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    fs::File::options()
+        .write(true)
+        .open(path)?
+        .set_modified(long_ago)?;
     Ok(())
 }
 
@@ -3061,7 +3558,7 @@ fn an_outputs_line_ends_git_kept_as_lf_are_told_with_their_fix() -> Result {
     let stderr = text(&checked.stderr)?;
     assert_eq!(checked.status.code(), Some(1), "{stderr}");
     assert!(
-        stderr.contains("results/a.csv differs from the pin only in its line ends, which git keeps as LF where the pin has CRLF; where the pinned files are, add `results/** -text` to the .gitattributes beside data.toml, then `git add --renormalize results` and commit, so a pull brings them as pinned"),
+        stderr.contains("results/a.csv differs from the pin only in its line ends, which git keeps as LF where the pin has CRLF; where the pinned files are, add `results/** -text` to the .gitattributes beside data.toml and commit it, then `git add --renormalize -- results/a.csv` and commit, so a pull brings them as pinned"),
         "{stderr}"
     );
     assert!(!stderr.contains("fetchloom add"), "{stderr}");
@@ -3069,11 +3566,274 @@ fn an_outputs_line_ends_git_kept_as_lf_are_told_with_their_fix() -> Result {
     fs::write(work.join("results/a.csv"), b"a,b\r\n1,2\r\n")?;
     fs::write(work.join(".gitattributes"), b"results/** -text\n")?;
     crate::merge::ok(&sandbox, &["add", ".gitattributes"])?;
-    crate::merge::ok(&sandbox, &["add", "--renormalize", "results"])?;
+    crate::merge::ok(&sandbox, &["add", "--renormalize", "--", "results/a.csv"])?;
     crate::merge::ok(&sandbox, &["commit", "-qm", "keep the pinned bytes"])?;
     fs::remove_file(work.join("results/a.csv"))?;
     crate::merge::ok(&sandbox, &["checkout", "--", "results"])?;
     assert_eq!(fs::read(work.join("results/a.csv"))?, b"a,b\r\n1,2\r\n");
+    ok(&sandbox.run(&["status", "--check"])?)?;
+    Ok(())
+}
+
+/// a rerun pinned but not committed, which git wrote back with CRLF line ends while its index still
+/// holds the first run, as `git stash`, a pull and `git stash pop` leave it, differs from the pin
+/// only in line ends, though no checkout brings the pin back, as git keeps the first run: none is
+/// offered, nor a re-pin, and nothing fetchloom does writes the first run over the rerun.
+#[test]
+fn line_ends_over_a_rerun_git_has_not_staged_offer_no_checkout() -> Result {
+    let sandbox = Sandbox::new()?;
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    let work = sandbox.work();
+    let author = sandbox.folder("author")?;
+    fs::create_dir_all(author.join("results"))?;
+    fs::write(author.join("results/table1.csv"), b"a,b\n3,4\n")?;
+    ok(&sandbox
+        .command_in(&author, &["add", "results", "--as", "results"])
+        .output()?)?;
+    for file in ["data.toml", "data.lock"] {
+        fs::copy(author.join(file), work.join(file))?;
+    }
+    crate::merge::ok(&sandbox, &["config", "core.autocrlf", "true"])?;
+    fs::create_dir_all(work.join("results"))?;
+    fs::write(work.join("results/table1.csv"), b"a,b\r\n1,2\r\n")?;
+    crate::merge::ok(&sandbox, &["add", "results"])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "the first run"])?;
+    let rerun = b"a,b\r\n3,4\r\n";
+    fs::write(work.join("results/table1.csv"), rerun)?;
+    let told = "results/table1.csv differs from the pin only in its line ends, made CRLF by git's checkout, but git's staged or committed copy is not the pinned one, so no checkout brings the pin back; add `results/** -text` to the .gitattributes beside data.toml and commit it, then give it LF line ends";
+    for (args, code) in [
+        (&["status"][..], 0),
+        (&["status", "--check"], 1),
+        (&["add", "./results", "--as", "results"], 1),
+        (&["sync", "--force"], 0),
+    ] {
+        let output = sandbox.run(args)?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(code), "{args:?}: {stderr}");
+        assert!(stderr.contains(told), "{args:?}: {stderr}");
+        assert!(!stderr.contains("git checkout"), "{args:?}: {stderr}");
+        assert!(!stderr.contains("git rm"), "{args:?}: {stderr}");
+        assert!(!stderr.contains("fetchloom add"), "{args:?}: {stderr}");
+    }
+    assert_eq!(fs::read(work.join("results/table1.csv"))?, rerun);
+    Ok(())
+}
+
+/// a rerun pinned and staged but not committed, which git's checkout gave CRLF line ends, is never
+/// written from the last commit, which holds the first run: unstaging it and checking it out from
+/// there would write the first run over the rerun, so no command is offered for it.
+#[test]
+fn a_rerun_staged_but_not_committed_is_never_checked_out_from_the_last_commit() -> Result {
+    let sandbox = Sandbox::new()?;
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    let work = sandbox.work();
+    let author = sandbox.folder("author")?;
+    fs::create_dir_all(author.join("results"))?;
+    fs::write(author.join("results/table1.csv"), b"a,b\n3,4\n")?;
+    ok(&sandbox
+        .command_in(&author, &["add", "results", "--as", "results"])
+        .output()?)?;
+    for file in ["data.toml", "data.lock"] {
+        fs::copy(author.join(file), work.join(file))?;
+    }
+    crate::merge::ok(&sandbox, &["config", "core.autocrlf", "true"])?;
+    let table = work.join("results/table1.csv");
+    fs::create_dir_all(work.join("results"))?;
+    fs::write(&table, b"a,b\r\n1,2\r\n")?;
+    crate::merge::ok(&sandbox, &["add", "results"])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "the first run"])?;
+    fs::write(&table, b"a,b\r\n3,4\r\n")?;
+    crate::merge::ok(&sandbox, &["add", "results"])?;
+    let stderr = text(&sandbox.run(&["status"])?.stderr)?;
+    assert!(
+        stderr.contains("results/table1.csv differs from the pin only in its line ends, made CRLF by git's checkout, but git's staged or committed copy is not the pinned one, so no checkout brings the pin back"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("git checkout"), "{stderr}");
+    assert!(!stderr.contains("git rm"), "{stderr}");
+    Ok(())
+}
+
+/// beside a rerun git has not staged, a file git keeps as pinned is checked out alone: the fix
+/// names that file's checkout and asks LF line ends for the rerun, and following it leaves the rerun
+/// as it was, still to be made ready.
+#[test]
+fn the_line_ends_checkout_leaves_out_a_file_git_staged_otherwise() -> Result {
+    let sandbox = Sandbox::new()?;
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    let work = sandbox.work();
+    let author = sandbox.folder("author")?;
+    fs::create_dir_all(author.join("results"))?;
+    fs::write(author.join("results/b.csv"), b"x\n")?;
+    fs::write(author.join("results/table1.csv"), b"a,b\n3,4\n")?;
+    ok(&sandbox
+        .command_in(&author, &["add", "results", "--as", "results"])
+        .output()?)?;
+    for file in ["data.toml", "data.lock"] {
+        fs::copy(author.join(file), work.join(file))?;
+    }
+    crate::merge::ok(&sandbox, &["config", "core.autocrlf", "true"])?;
+    let results = work.join("results");
+    fs::create_dir_all(&results)?;
+    fs::write(results.join("b.csv"), b"x\r\n")?;
+    fs::write(results.join("table1.csv"), b"a,b\r\n1,2\r\n")?;
+    aged(&results.join("b.csv"))?;
+    crate::merge::ok(&sandbox, &["add", "results"])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "the first run"])?;
+    let rerun = b"a,b\r\n3,4\r\n";
+    fs::write(results.join("table1.csv"), rerun)?;
+    let checked = sandbox.run(&["status", "--check"])?;
+    let stderr = text(&checked.stderr)?;
+    assert_eq!(checked.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("2 files git tracks in results's folder, such as results/b.csv, differ from the pin only in their line ends, made CRLF by git's checkout; add `results/** -text` to the .gitattributes beside data.toml and commit it, then `git rm --cached -q -- results/b.csv` and `git checkout HEAD -- results/b.csv` write the bytes git keeps for those it keeps as pinned, and give results/table1.csv LF line ends, as git's staged or committed copy is not the pinned one"),
+        "{stderr}"
+    );
+    fs::write(work.join(".gitattributes"), b"results/** -text\n")?;
+    crate::merge::ok(&sandbox, &["add", ".gitattributes"])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "keep the results' bytes"])?;
+    crate::merge::ok(&sandbox, &["rm", "--cached", "-q", "--", "results/b.csv"])?;
+    crate::merge::ok(&sandbox, &["checkout", "HEAD", "--", "results/b.csv"])?;
+    assert_eq!(fs::read(results.join("b.csv"))?, b"x\n");
+    assert_eq!(fs::read(results.join("table1.csv"))?, rerun);
+    let checked = sandbox.run(&["status", "--check"])?;
+    assert_eq!(checked.status.code(), Some(1), "{}", text(&checked.stderr)?);
+    Ok(())
+}
+
+/// the line-ends fix checks out just the pinned files whose staged copy holds the pinned bytes,
+/// never the output's folder: a system file and a link git tracks there, which the pin leaves out,
+/// keep the edits made to them, and the output is ready after the fix.
+#[test]
+fn the_line_ends_checkout_names_only_the_pinned_files() -> Result {
+    let sandbox = Sandbox::new()?;
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    let work = sandbox.work();
+    let author = sandbox.folder("author")?;
+    fs::create_dir_all(author.join("results"))?;
+    fs::write(author.join("results/table1.csv"), b"a,b\n1,2\n")?;
+    ok(&sandbox
+        .command_in(&author, &["add", "results", "--as", "results"])
+        .output()?)?;
+    for file in ["data.toml", "data.lock"] {
+        fs::copy(author.join(file), work.join(file))?;
+    }
+    crate::merge::ok(&sandbox, &["config", "core.autocrlf", "true"])?;
+    let results = work.join("results");
+    fs::create_dir_all(&results)?;
+    fs::write(results.join("table1.csv"), b"a,b\r\n1,2\r\n")?;
+    aged(&results.join("table1.csv"))?;
+    fs::write(results.join(".DS_Store"), b"first")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("table1.csv", results.join("latest"))?;
+    crate::merge::ok(&sandbox, &["add", "-f", "results"])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "results"])?;
+    fs::write(results.join(".DS_Store"), b"edited")?;
+    #[cfg(unix)]
+    {
+        fs::remove_file(results.join("latest"))?;
+        std::os::unix::fs::symlink("../notes/run2.csv", results.join("latest"))?;
+    }
+    let status = sandbox.run(&["status"])?;
+    let stderr = text(&status.stderr)?;
+    assert!(
+        stderr.contains("; add `results/** -text` to the .gitattributes beside data.toml and commit it, then `git rm --cached -q -- results/table1.csv` and `git checkout HEAD -- results/table1.csv` write the bytes git keeps, which the pin holds"),
+        "{stderr}"
+    );
+    fs::write(work.join(".gitattributes"), b"results/** -text\n")?;
+    crate::merge::ok(&sandbox, &["add", ".gitattributes"])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "keep the results' bytes"])?;
+    crate::merge::ok(
+        &sandbox,
+        &["rm", "--cached", "-q", "--", "results/table1.csv"],
+    )?;
+    crate::merge::ok(&sandbox, &["checkout", "HEAD", "--", "results/table1.csv"])?;
+    assert_eq!(fs::read(results.join("table1.csv"))?, b"a,b\n1,2\n");
+    assert_eq!(fs::read(results.join(".DS_Store"))?, b"edited");
+    #[cfg(unix)]
+    assert_eq!(
+        fs::read_link(results.join("latest"))?,
+        Path::new("../notes/run2.csv")
+    );
+    ok(&sandbox.run(&["status", "--check"])?)?;
+    Ok(())
+}
+
+/// the .gitattributes line the line-ends fix tells names the output's folder as git reads a
+/// pattern: brackets and a space in its name are escaped and quoted, so git keeps that folder's
+/// bytes and goes on converting the line ends of a folder the brackets would otherwise match.
+#[test]
+fn the_told_attributes_line_keeps_just_the_outputs_folder() -> Result {
+    let sandbox = Sandbox::new()?;
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return Ok(());
+    }
+    let work = sandbox.work();
+    let author = sandbox.folder("author")?;
+    let at = "results/[run] 1";
+    fs::create_dir_all(author.join(at))?;
+    fs::write(author.join(at).join("a.csv"), b"a,b\n1,2\n")?;
+    ok(&sandbox
+        .command_in(&author, &["add", &format!("./{at}"), "--as", "run"])
+        .output()?)?;
+    for file in ["data.toml", "data.lock"] {
+        fs::copy(author.join(file), work.join(file))?;
+    }
+    crate::merge::ok(&sandbox, &["config", "core.autocrlf", "true"])?;
+    for folder in [at, "results/r 1"] {
+        fs::create_dir_all(work.join(folder))?;
+        fs::write(work.join(folder).join("a.csv"), b"a,b\r\n1,2\r\n")?;
+        aged(&work.join(folder).join("a.csv"))?;
+    }
+    crate::merge::ok(&sandbox, &["add", "results"])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "results"])?;
+    let stderr = text(&sandbox.run(&["status"])?.stderr)?;
+    assert!(
+        stderr.contains("add `\"results/\\\\[run\\\\] 1/**\" -text` to the .gitattributes beside data.toml and commit it"),
+        "{stderr}"
+    );
+    let line = stderr
+        .split_once("add `")
+        .and_then(|(_, rest)| rest.split_once("` to the .gitattributes"))
+        .ok_or("the .gitattributes line is told")?
+        .0;
+    fs::write(work.join(".gitattributes"), format!("{line}\n"))?;
+    let files = ["results/[run] 1/a.csv", "results/r 1/a.csv"];
+    let mut args = vec!["check-attr", "text", "--"];
+    args.extend(files);
+    let checked = crate::merge::git(&sandbox, &work, &args)?.ok_or("git runs")?;
+    assert_eq!(
+        text(&checked.stdout)?,
+        "results/[run] 1/a.csv: text: unset\nresults/r 1/a.csv: text: unspecified\n"
+    );
+    // the fresh checkout takes the folder's name as written, never as a pattern
+    for told in [
+        "git --literal-pathspecs rm --cached -q -- ",
+        "git --literal-pathspecs checkout HEAD -- ",
+    ] {
+        assert!(stderr.contains(told), "{stderr}");
+    }
+    crate::merge::ok(&sandbox, &["add", ".gitattributes"])?;
+    crate::merge::ok(&sandbox, &["commit", "-qm", "keep the run's bytes"])?;
+    let file = "results/[run] 1/a.csv";
+    crate::merge::ok(
+        &sandbox,
+        &["--literal-pathspecs", "rm", "--cached", "-q", "--", file],
+    )?;
+    crate::merge::ok(
+        &sandbox,
+        &["--literal-pathspecs", "checkout", "HEAD", "--", file],
+    )?;
+    assert_eq!(fs::read(work.join(file))?, b"a,b\n1,2\n");
+    assert_eq!(fs::read(work.join("results/r 1/a.csv"))?, b"a,b\r\n1,2\r\n");
     ok(&sandbox.run(&["status", "--check"])?)?;
     Ok(())
 }

@@ -529,7 +529,7 @@ fn git_commands_after_a_run_with_c_reach_the_project() -> Result {
     crate::merge::ok(&sandbox, &["add", "tracked.csv"])?;
     paste(
         &run(&["add", "./tracked.csv"])?,
-        &format!("git -C {typed} rm -r --cached {typed}/tracked.csv"),
+        &format!("git -C {typed} rm -r --cached tracked.csv"),
     )?;
     let listed =
         crate::merge::git(&sandbox, &work, &["ls-files", "tracked.csv"])?.ok_or("no git")?;
@@ -4492,6 +4492,50 @@ fn a_list_that_comes_back_is_placed_by_the_next_sync() -> Result {
     Ok(())
 }
 
+/// in a project whose list of big is gone, plain `export`, and `remove` or `exclude` of another
+/// dataset work, export telling that big waits; `export big` and an exclude inside big's folder
+/// say that its list is not there.
+#[test]
+fn commands_of_other_datasets_go_on_while_a_list_is_missing() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (_, part) = clone_without_big(&sandbox)?;
+    let pair = sandbox.folder("pair")?;
+    for name in ["d.csv", "e.csv"] {
+        fs::write(pair.join(name), name)?;
+    }
+    let pair = pair.to_string_lossy();
+    let added = listing_in(&sandbox, &sandbox.work(), &["add", &pair, "--as", "pair"])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    fs::remove_file(sandbox.work().join(&part))?;
+    let exported = listing_in(&sandbox, &sandbox.work(), &["export"])?;
+    let stderr = text(&exported.stderr)?;
+    assert_eq!(exported.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("so big waits for it"), "{stderr}");
+    let stdout = text(&exported.stdout)?;
+    assert!(
+        stdout.contains("data/small/c.csv") && !stdout.contains("data/big/"),
+        "{stdout}"
+    );
+    for args in [
+        &["remove", "small", "--dry-run"][..],
+        &["exclude", "data/pair/d.csv", "--dry-run"],
+    ] {
+        let output = listing_in(&sandbox, &sandbox.work(), args)?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+    }
+    let said = format!("data.lock names {part}, the file list of big, which is not there");
+    for args in [
+        &["--json", "export", "big"][..],
+        &["--json", "exclude", "data/big/a.csv", "--dry-run"],
+    ] {
+        let output = listing_in(&sandbox, &sandbox.work(), args)?;
+        assert_eq!(output.status.code(), Some(50), "{args:?}");
+        assert_eq!(json(&output)?["errors"][0]["message"], said, "{args:?}");
+    }
+    Ok(())
+}
+
 /// a waiting dataset whose table data.toml no longer has, deleted, renamed or changed, is no pin
 /// data.toml asks for: `lock` takes its entry out and says so, pins a new or changed table from
 /// its source, and `lock --check` passes after it, rather than `lock` saying all is up to date
@@ -4594,6 +4638,31 @@ fn a_partial_sync_never_counts_a_waiting_dataset_as_placed() -> Result {
     );
     assert_eq!(fs::read(clone.join("data/small/c.csv"))?, b"c.csv");
     assert!(!clone.join("data/big").exists());
+    Ok(())
+}
+
+/// a sync's closing line counts only the datasets it placed and names big, which waits for its
+/// file list, and the next sync never calls every pinned file in place.
+#[test]
+fn a_sync_names_the_dataset_that_waits_in_its_closing_line() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (clone, _) = clone_without_big(&sandbox)?;
+    let first = listing_in(&sandbox, &clone, &["sync"])?;
+    let stderr = text(&first.stderr)?;
+    assert_eq!(first.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("Synced 1 dataset into data · big waits for its file list\n"),
+        "{stderr}"
+    );
+    let again = listing_in(&sandbox, &clone, &["sync"])?;
+    let stderr = text(&again.stderr)?;
+    assert_eq!(again.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(
+            "Ok all pinned files but big's are in place by size and time, nothing to do\n"
+        ),
+        "{stderr}"
+    );
     Ok(())
 }
 

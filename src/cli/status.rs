@@ -21,6 +21,7 @@ use crate::project::lock::archives;
 use crate::project::lock::{Drift, Lock, LockedFile, Waiting};
 use crate::project::manifest::{self, Manifest};
 use crate::project::{Project, git, native};
+use crate::source::local::Reach;
 use crate::stop::Stop;
 use crate::threads::Threads;
 use crate::units;
@@ -740,10 +741,12 @@ fn check(
         status.dataset_of = datasets_of(&planned, &status.not_unpacked);
     }
     survey.retarget(&project.root, &planned.targets);
-    compare(&mut status, project, &manifest, &survey, &planned)?;
-    for changed in &mut status.changed_outputs {
-        changed.note_reach(&cache, mirrored);
-    }
+    let actions = compare(&mut status, (project, &manifest), (&survey, &planned))?;
+    note_unsupplied(
+        &mut status,
+        (&lock, &planned, &actions),
+        (&cache, mirrored, &survey),
+    );
     // a dataset dropped here whose files a drop cut short left is told in one line
     let dropped: HashSet<&str> = status.dropped.iter().map(String::as_str).collect();
     for path in &status.unneeded {
@@ -759,7 +762,6 @@ fn check(
         }
     }
     status.downloads = downloads(&status, &planned, &cache);
-    status.imported_elsewhere = imported_elsewhere(&status, &manifest, &planned, &cache);
     status.gone = gone(&status.missing, &manifest, &survey, &planned);
     let listed: HashSet<&String> = status.damaged.iter().collect();
     status.hashed_only.retain(|path| listed.contains(path));
@@ -848,35 +850,45 @@ fn downloads(
         .collect()
 }
 
-/// the imports of `planned` with a file of `status` this machine cannot give back, each with those
-/// files: a missing or damaged one whose bytes `cache` lacks, as when an edit through a link
-/// changed the cache's copy with it.
-fn imported_elsewhere(
-    status: &Status,
-    manifest: &Manifest,
-    planned: &plan::Plan<'_>,
-    cache: &Cache,
-) -> BTreeMap<String, Vec<String>> {
-    let missing: HashSet<&str> = status.missing.iter().map(String::as_str).collect();
-    let damaged: HashSet<&str> = status.damaged.iter().map(String::as_str).collect();
-    let mut lacking: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for target in &planned.targets {
-        let path = target.path.as_str();
-        let lost = (missing.contains(path) || damaged.contains(path))
-            && cache.find(&target.sha256, Some(target.size)).is_none();
-        if lost
-            && manifest
-                .datasets
-                .get(target.dataset)
-                .is_some_and(manifest::Entry::is_import)
-        {
-            lacking
-                .entry(target.dataset.to_owned())
-                .or_default()
-                .push(target.path.clone());
+/// notes in `status` what nothing here can supply, as sync finds it among the writes `actions`
+/// decide for the targets `planned` lists from `lock`: those a plain sync makes, by import and
+/// output, and those `--force` makes in a changed output's folder, which mark the output out of
+/// reach. a mirror set, as `mirrored` says, may supply an output's, unless a sync here asked it for
+/// the files `lock` pins and found some lacking, as the state `survey` read records. sync records
+/// that for outputs alone, so an import's files count only where the cache holds them, and its
+/// line says what a mirror holding them would do.
+fn note_unsupplied(
+    status: &mut Status,
+    (lock, planned, actions): (&Lock, &plan::Plan<'_>, &[Action]),
+    (cache, mirrored, survey): (&Cache, bool, &Survey),
+) {
+    let targets = &planned.targets;
+    let plain = targets
+        .iter()
+        .zip(actions)
+        .filter(|(_, action)| place::needs_bytes(action))
+        .map(|(target, _)| target);
+    let mirrors = place::mirror_reach(mirrored, &survey.state.told, |name| {
+        place::pinned_files(lock, name)
+    });
+    let outputs = &status.outputs;
+    let held = |name: &str| {
+        if outputs.contains_key(name) {
+            mirrors(name)
+        } else {
+            Reach::Lost
         }
-    }
-    lacking
+    };
+    status.imported_elsewhere = place::unsupplied(plain, (cache, held))
+        .into_iter()
+        .map(|(name, (_, files))| {
+            let paths = files.iter().map(|target| target.path.clone()).collect();
+            (name.to_owned(), paths)
+        })
+        .collect();
+    let forced = place::forced_writes(targets, actions, &status.changed_outputs);
+    let forced = forced.iter().map(|at| &targets[*at]);
+    place::note_lost(&mut status.changed_outputs, forced, (cache, &mirrors));
 }
 
 /// the files of `missing` in a folder that holds no file now, as one deleted whole, each with
@@ -907,14 +919,13 @@ fn gone(
 }
 
 /// files each target of `planned` into the list of what differs, by how `survey` saw it, and
-/// lists as extra every other file in the data folder.
+/// lists as extra every other file in the data folder. it hands back what a sync would do with
+/// each target.
 fn compare(
     status: &mut Status,
-    project: &Project,
-    manifest: &Manifest,
-    survey: &Survey,
-    planned: &plan::Plan<'_>,
-) -> Result<(), Error> {
+    (project, manifest): (&Project, &Manifest),
+    (survey, planned): (&Survey, &plan::Plan<'_>),
+) -> Result<Vec<Action>, Error> {
     let targets = &planned.targets;
     let going = OnceCell::new();
     let going_now = || {
@@ -1023,7 +1034,7 @@ fn compare(
     status.committed = committed(&project.root, manifest, &status.untracked);
     status.refused =
         place::refuse_first_follows(project, manifest, (targets, &actions), survey).err();
-    Ok(())
+    Ok(actions)
 }
 
 /// sorts `extra` of `status`, the files no dataset places, `wanted` naming those placed: a changed
@@ -1216,11 +1227,15 @@ impl Status {
             .iter()
             .partition(|path| self.committed.contains(*path));
         // git's copy that holds the pinned bytes but for the line ends git converted
-        let (converted, committed) = committed.into_iter().partition(|path| {
-            self.changed_outputs
-                .iter()
-                .any(|output| output.line_ends.is_some() && output.tracked.contains(*path))
-        });
+        let converted: HashSet<&str> = self
+            .changed_outputs
+            .iter()
+            .filter_map(|output| output.line_ends.as_ref())
+            .flat_map(crate::source::local::LineEnds::files)
+            .collect();
+        let (converted, committed) = committed
+            .into_iter()
+            .partition(|path| converted.contains(path.as_str()));
         [
             ("Missing", self.missing.iter().collect(), None),
             ("Edited", self.edited.iter().collect(), None),
@@ -1347,7 +1362,7 @@ impl Status {
             })
             || self.fetchable(&self.missing)
             || !self.not_unpacked.is_empty()
-            || self.outdated.iter().any(|path| !self.left_whole(path))
+            || self.fetchable(&self.outdated)
             || self.fetchable(&self.damaged)
     }
 }

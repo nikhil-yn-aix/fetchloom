@@ -41,69 +41,136 @@ pub(crate) fn output_pin(name: &str, folder: &str) -> String {
 
 /// what became of an output's folder since it was pinned, as the ways on from it differ. `yes`
 /// when the add that pins what it holds must say yes ahead, as a run that cannot ask a person
-/// does, and `lost` when nothing here can write the pinned files it lacks or holds changed: no
-/// cache here holds one and no mirror is set to ask, so no `sync --force` puts them back.
+/// does, and `reach` whether a `sync --force` here can write the pinned files it lacks or holds
+/// changed, so none is offered that would put nothing back.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Since<'a> {
     /// it holds other files than the pin.
-    Changed { yes: bool, lost: bool },
+    Changed { yes: bool, reach: Reach },
     /// nothing is at it.
-    Gone { lost: bool },
+    Gone { reach: Reach },
     /// nothing is at it, and the folder data.toml named before, `from` as a command names it,
     /// still holds the pin.
-    Left { from: &'a str, lost: bool },
+    Left { from: &'a str, reach: Reach },
     /// it holds other files than the pin, and this machine placed none of the output there, as a
     /// clone whose data.toml may name a folder of code: nothing offered deletes them.
     Unplaced { yes: bool },
     /// it holds other files than the pin, and git tracks `files` of them, which `--force` leaves as
     /// they are; `yes` as for [`Since::Changed`].
     Tracked { files: &'a [String], yes: bool },
-    /// its files differ from the pin only in their line ends, `ends` here, and git tracks each of
-    /// `files`, in the folder data.toml names `at`.
+    /// files of it git tracks differ from the pin only in their line ends, `ends` here, in the
+    /// folder whose files `.gitattributes` names by `pattern`, and when others differ too, `rest`
+    /// says how, as the ways on from them once those line ends are fixed.
     LineEnds {
-        files: &'a [String],
-        at: &'a str,
+        pattern: &'a str,
         ends: &'a LineEnds,
+        rest: Option<&'a Since<'a>>,
     },
 }
 
-/// the line ends an output's file holds where its pin holds the other kind, the one difference
-/// between them, as git converts line ends when it checks a file out or keeps it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum LineEnds {
-    /// CRLF where the pin has LF, as a checkout writes them where git converts line ends, with
-    /// the git command that checks the folder out again.
-    Crlf { checkout: String },
-    /// LF where the pin has CRLF, as git keeps the CRLF file it was given where it converts them.
-    Lf,
+/// whether a sync here can write the pinned files an output's folder lacks or holds changed, as a
+/// `sync --force` would.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// a cache here holds each, or a mirror set may.
+    Reachable,
+    /// no cache here holds one of them and no mirror is set, so no sync writes it.
+    Lost,
+    /// no cache here holds one of them, and the mirrors set lacked one when a sync here asked, so
+    /// none writes it until a machine that has them pushes them there.
+    Lacked,
 }
 
-/// that `files`, which git tracks in the folder of the output `name`, `at` as data.toml names it,
-/// differ from the pin only in their line ends, `ends` here, with the fix: git keeping that
-/// folder's bytes as they are, then a checkout that writes the bytes git keeps, which the pin
-/// holds, or, where git kept them as LF, a commit of the pinned bytes where they are.
-fn line_ends_said(name: &str, at: &str, files: &[String], ends: &LineEnds) -> String {
-    let (these, differ, its) = match files {
-        [one] => (one.clone(), "differs", "its"),
-        _ => (
-            format!(
-                "{} files git tracks in {name}'s folder, such as {}",
-                files.len(),
-                files.first().map_or("", String::as_str)
-            ),
-            "differ",
-            "their",
+/// the files git tracks in an output's folder that differ from the pin only in their line ends, as
+/// git converts them when it checks a file out or keeps it, each by its path in the project and in
+/// path order, by the kind they hold where the pin holds the other.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LineEnds {
+    /// CRLF where the pin has LF, as a checkout writes them where git converts line ends.
+    pub(crate) crlf: Vec<String>,
+    /// the git commands that write those of `crlf` whose blob in git's index and last commit is
+    /// the pinned bytes fresh from that commit, if any: unstaging them first, so git holds no
+    /// record of the file it could skip one by.
+    pub(crate) restore: Option<[String; 2]>,
+    /// those of `crlf` whose blob is not, which no checkout gives back.
+    pub(crate) stale: Vec<String>,
+    /// LF where the pin has CRLF, as git keeps the CRLF file it was given where it converts them.
+    pub(crate) lf: Vec<String>,
+}
+
+impl LineEnds {
+    /// each file it holds, by its path in the project.
+    pub(crate) fn files(&self) -> impl Iterator<Item = &str> {
+        self.crlf.iter().chain(&self.lf).map(String::as_str)
+    }
+}
+
+/// that files git tracks in the folder of the output `name`, whose files `.gitattributes` names by
+/// `pattern`, differ from the pin only in their line ends, as `ends` holds them, with the fix: git
+/// keeping that folder's bytes as they are, committed, then a fresh checkout of just the files
+/// whose blob git keeps is the pinned bytes, and LF line ends for the rest, which no command writes
+/// for them, or, where git kept them as LF, a commit of the pinned bytes where they are.
+fn line_ends_said(name: &str, pattern: &str, ends: &LineEnds) -> String {
+    let named = |files: &[String]| match files {
+        [one] => one.clone(),
+        _ => format!(
+            "{} files git tracks in {name}'s folder, such as {},",
+            files.len(),
+            files.first().map_or("", String::as_str)
         ),
     };
-    let rule = format!("add `{at}/** -text` to the .gitattributes beside data.toml");
-    match ends {
-        LineEnds::Crlf { checkout } => format!(
-            "{these} {differ} from the pin only in {its} line ends, made CRLF by git's checkout; {rule}, then `{checkout}` writes the bytes git keeps, which the pin holds"
-        ),
-        LineEnds::Lf => format!(
-            "{these} {differ} from the pin only in {its} line ends, which git keeps as LF where the pin has CRLF; where the pinned files are, {rule}, then `git add --renormalize {at}` and commit, so a pull brings them as pinned"
-        ),
+    let forms = |files: &[String]| {
+        if files.len() == 1 {
+            ("differs", "its", "it")
+        } else {
+            ("differ", "their", "them")
+        }
+    };
+    let rule =
+        format!("add `{pattern} -text` to the .gitattributes beside data.toml and commit it");
+    let mut said = Vec::new();
+    if !ends.crlf.is_empty() {
+        let (these, (differ, its, them)) = (named(&ends.crlf), forms(&ends.crlf));
+        said.push(match &ends.restore {
+            Some([unstage, checkout]) if ends.stale.is_empty() => format!(
+                "{these} {differ} from the pin only in {its} line ends, made CRLF by git's checkout; {rule}, then `{unstage}` and `{checkout}` write the bytes git keeps, which the pin holds"
+            ),
+            Some([unstage, checkout]) => format!(
+                "{these} differ from the pin only in their line ends, made CRLF by git's checkout; {rule}, then `{unstage}` and `{checkout}` write the bytes git keeps for those it keeps as pinned, and give {} LF line ends, as git's staged or committed copy is not the pinned one",
+                named(&ends.stale)
+            ),
+            None => format!(
+                "{these} {differ} from the pin only in {its} line ends, made CRLF by git's checkout, but git's staged or committed copy is not the pinned one, so no checkout brings the pin back; {rule}, then give {them} LF line ends"
+            ),
+        });
     }
+    if !ends.lf.is_empty() {
+        let (these, (differ, its, _)) = (named(&ends.lf), forms(&ends.lf));
+        let (literal, paths) = git_paths(&ends.lf);
+        said.push(format!(
+            "{these} {differ} from the pin only in {its} line ends, which git keeps as LF where the pin has CRLF; where the pinned files are, {rule}, then `git {literal}add --renormalize -- {paths}` and commit, so a pull brings them as pinned"
+        ));
+    }
+    said.join("; ")
+}
+
+/// `paths`, files in the project, as the words a git command a person runs names them by: each a
+/// word of the shell, with `--literal-pathspecs ` to give git ahead of the command where one holds
+/// a character git reads as a pattern or a leading `:`, which would name other files too.
+pub(crate) fn git_paths(paths: &[String]) -> (&'static str, String) {
+    let patterned = paths
+        .iter()
+        .any(|path| path.contains(['*', '?', '[', '\\']) || path.starts_with(':'));
+    let words: Vec<String> = paths
+        .iter()
+        .map(|path| crate::suggested::shell_word(path).into_owned())
+        .collect();
+    let literal = if patterned {
+        "--literal-pathspecs "
+    } else {
+        ""
+    };
+    (literal, words.join(" "))
 }
 
 /// why `sync --force` leaves a file git tracks in an output's folder as it is, in every line that
@@ -127,12 +194,22 @@ pub(crate) fn kept_by_git(name: &str, files: &[String]) -> String {
 /// a command names `shown`: pinning what it holds now, saying yes ahead for `yes`, or bringing
 /// git's copy to the pin.
 pub(crate) fn git_ways(name: &str, shown: &str, yes: bool) -> String {
-    let pin = if yes {
-        pinned_yes(name, shown)
-    } else {
-        pinned_again(name, shown)
-    };
-    format!("`{pin}` pins what it holds now, or make git's copy match data.lock")
+    format!(
+        "`{}` pins what it holds now, or make git's copy match data.lock",
+        pinned(name, shown, yes)
+    )
+}
+
+/// the ways on from the other changes in the folder of the output `name`, `shown` as a command
+/// names it, beside files that differ from its pin only in their line ends, once those are fixed,
+/// as `since` tells them: such a file shows the folder is the output's, so `at` is not in doubt,
+/// and the lines that tell of the files git tracks say they stay.
+fn after_line_ends(name: &str, shown: &str, since: Since<'_>) -> String {
+    match since {
+        Since::Unplaced { yes } => format!("`{}` pins what it holds now", pinned(name, shown, yes)),
+        Since::Tracked { yes, .. } => git_ways(name, shown, yes),
+        since => ways_on(name, shown, since),
+    }
 }
 
 /// the ways on for the output `name`, whose folder, `shown` as a command names it, is not as it
@@ -141,42 +218,46 @@ pub(crate) fn git_ways(name: &str, shown: &str, yes: bool) -> String {
 /// left, else put back or named where it went.
 pub(crate) fn ways_on(name: &str, shown: &str, since: Since<'_>) -> String {
     let force = crate::suggested::command(&format!("sync --force {name}"));
-    let pin = |yes: bool| {
-        if yes {
-            pinned_yes(name, shown)
-        } else {
-            pinned_again(name, shown)
-        }
-    };
+    let pin = |yes: bool| pinned(name, shown, yes);
     match since {
-        Since::Changed { yes, lost: false } => format!(
+        Since::Changed {
+            yes,
+            reach: Reach::Reachable,
+        } => format!(
             "`{}` pins what it holds now, or `{force}` makes it hold just the files {name} pins",
             pin(yes)
         ),
-        Since::Changed { yes, lost: true } => format!(
-            "{}, so {}",
+        Since::Changed { yes, reach } => format!(
+            "{}, so {}{}",
             unreached(&[name]),
-            reach_ways(&format!("`{}`", pin(yes)))
+            reach_ways(&format!("`{}`", pin(yes))),
+            way_back(
+                reach,
+                &format!("`{force}` makes it hold just the files {name} pins")
+            )
         ),
-        Since::Gone { lost: false } => format!(
+        Since::Gone {
+            reach: Reach::Reachable,
+        } => format!(
             "`{force}` puts back the files {name} pins, or if you moved it, {}",
             set_moved(name, true)
         ),
-        Since::Gone { lost: true } => format!(
-            "{}, so {}, or if you moved it, {}",
+        Since::Gone { reach } => format!(
+            "{}, so {}, or if you moved it, {}{}",
             unreached(&[name]),
             reach_ways(&format!("`{}`", pin(false))),
-            set_moved(name, true)
+            set_moved(name, true),
+            way_back(reach, &format!("`{force}` puts back the files {name} pins"))
         ),
-        Since::Left { from, lost } => {
+        Since::Left { from, reach } => {
             let moved = format!(
                 "{} moves it where data.toml puts it now",
                 crate::suggested::moving(from, shown)
             );
-            if lost {
-                moved
-            } else {
+            if reach == Reach::Reachable {
                 format!("{moved}, or `{force}` puts back the files {name} pins")
+            } else {
+                moved
             }
         }
         Since::Unplaced { yes } => format!(
@@ -188,7 +269,20 @@ pub(crate) fn ways_on(name: &str, shown: &str, since: Since<'_>) -> String {
             kept_by_git(name, files),
             git_ways(name, shown, yes)
         ),
-        Since::LineEnds { files, at, ends } => line_ends_said(name, at, files, ends),
+        Since::LineEnds {
+            pattern,
+            ends,
+            rest,
+        } => {
+            let said = line_ends_said(name, pattern, ends);
+            match rest {
+                Some(rest) => format!(
+                    "{said}; after that, {}",
+                    after_line_ends(name, shown, *rest)
+                ),
+                None => said,
+            }
+        }
     }
 }
 
@@ -208,6 +302,15 @@ fn pinned_again(name: &str, at: &str) -> String {
 /// [`pinned_again`] saying yes ahead, for a run that cannot ask a person.
 pub(crate) fn pinned_yes(name: &str, at: &str) -> String {
     crate::suggested::command(&format!("{} --yes", output_pin(name, at)))
+}
+
+/// [`pinned_yes`] for `yes`, else [`pinned_again`].
+fn pinned(name: &str, at: &str, yes: bool) -> String {
+    if yes {
+        pinned_yes(name, at)
+    } else {
+        pinned_again(name, at)
+    }
 }
 
 /// the refusal of a changed data.toml entry of `name`: an import, which only importing the files
@@ -337,6 +440,17 @@ fn reach_ways(pin: &str) -> String {
     )
 }
 
+/// what `sync --force` does once the files are pushed, `what` saying it, when the mirrors set
+/// lacked them as `reach` says: no sync asks them again for a folder it leaves whole, so the way
+/// back is named rather than offered.
+fn way_back(reach: Reach, what: &str) -> String {
+    if reach == Reach::Lacked {
+        format!("; once the files are pushed, {what}")
+    } else {
+        String::new()
+    }
+}
+
 /// where files no link fetches are not, `files` naming them: this machine's cache, and every
 /// mirror too when `mirrored`, as a run that asked them knows.
 fn lacking(mirrored: bool, files: &str) -> String {
@@ -462,6 +576,22 @@ mod tests {
                 !(path && crate::source::search::is_search(text)),
                 "{text:?} would be searched for"
             );
+        }
+    }
+
+    #[test]
+    fn a_told_git_command_takes_a_path_git_would_read_as_a_pattern_literally() {
+        for (path, literal) in [
+            ("results/a.csv", false),
+            ("my results/a b.csv", false),
+            ("results/[run]/a.csv", true),
+            ("out/*.csv", true),
+            ("out/a?.csv", true),
+            ("out/a\\b.csv", true),
+            (":out/a.csv", true),
+        ] {
+            let (flag, _) = git_paths(&[String::from("results/z.csv"), path.to_owned()]);
+            assert_eq!(flag == "--literal-pathspecs ", literal, "{path}");
         }
     }
 
