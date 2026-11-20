@@ -2211,3 +2211,199 @@ fn a_cache_folder_outside_the_windows_profile_is_warned_about() -> Result {
     }
     Ok(())
 }
+
+/// gc frees imports spread over hundreds of fan folders, a fan at a time, one of them still needed
+/// by another import: a dry run counts what the sweep then frees, and both lists of imports stay,
+/// since each names an object the cache still holds.
+#[test]
+fn gc_frees_imports_over_many_fan_folders() -> Result {
+    let bodies: Vec<String> = (0..300).map(|n| format!("row {n}\n")).collect();
+    let sandbox = Sandbox::new()?;
+    let first = sandbox.folder("first")?;
+    for (n, body) in bodies.iter().enumerate() {
+        fs::write(first.join(format!("{n}.csv")), body)?;
+    }
+    let second = sandbox.folder("second")?;
+    fs::write(second.join("kept.csv"), &bodies[0])?;
+    for folder in ["../first", "../second"] {
+        let added = sandbox.run(&["add", folder])?;
+        assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    }
+    let removed = sandbox.run(&["remove", "first", "--yes"])?;
+    assert_eq!(removed.status.code(), Some(0), "{}", text(&removed.stderr)?);
+    let object = |body: &String| {
+        let hex = crate::support::sha256_hex(body.as_bytes());
+        sandbox
+            .cache()
+            .join("objects")
+            .join(&hex[..2])
+            .join(&hex[2..])
+    };
+    let counted =
+        |output: &std::process::Output| -> Result<(serde_json::Value, serde_json::Value)> {
+            let result = &json(output)?["result"];
+            Ok((
+                result["imported_objects"].clone(),
+                result["imported_bytes"].clone(),
+            ))
+        };
+    let bytes: usize = bodies[1..].iter().map(String::len).sum();
+    let dry = sandbox.run(&["--json", "cache", "gc", "--now", "--dry-run"])?;
+    assert_eq!(dry.status.code(), Some(0), "{}", text(&dry.stdout)?);
+    assert_eq!(
+        counted(&dry)?,
+        (
+            serde_json::json!(bodies.len() - 1),
+            serde_json::json!(bytes)
+        )
+    );
+    assert!(bodies.iter().all(|body| object(body).exists()));
+    let freed = sandbox.run(&["--json", "cache", "gc", "--now", "--yes"])?;
+    assert_eq!(freed.status.code(), Some(0), "{}", text(&freed.stdout)?);
+    assert_eq!(counted(&freed)?, counted(&dry)?);
+    assert!(object(&bodies[0]).exists());
+    assert!(bodies[1..].iter().all(|body| !object(body).exists()));
+    let lists = fs::read_dir(sandbox.cache().join("imported")).map_or(0, Iterator::count);
+    assert_eq!(
+        lists, 2,
+        "both lists name the object the second import holds"
+    );
+    Ok(())
+}
+
+/// whether this machine lets a run hash on more than one thread, as a large file's reads ahead
+/// need: one of a single processor keeps each hash's reads on its own, as a run held to one does.
+fn hashes_on_threads() -> bool {
+    std::thread::available_parallelism().is_ok_and(|processors| processors.get() > 1)
+}
+
+/// `status --verify` of a project's one large file reads it ahead on a second thread, once no
+/// other hash of its batch waits, as `-vv` tells, and says what a run held to one thread, which
+/// reads it in turn, says.
+#[test]
+fn status_verify_reads_a_lone_large_file_ahead() -> Result {
+    let sandbox = Sandbox::new()?;
+    let big = sandbox.folder("big")?;
+    let bytes: Vec<u8> = (0..5_u32 << 20).map(|at| (at * 7 % 251) as u8).collect();
+    fs::write(big.join("large.bin"), &bytes)?;
+    let added = sandbox.run(&["add", "../big"])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let mut told = Vec::new();
+    for one_thread in [false, true] {
+        let mut command = sandbox.command(&["-vv", "status", "--verify"]);
+        if one_thread {
+            command.env("FETCHLOOM_THREADS", "1");
+        }
+        let output = command.output()?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        let ahead = stderr.contains("a hash reads its file a block ahead");
+        assert_eq!(ahead, !one_thread && hashes_on_threads(), "{stderr}");
+        told.push(text(&output.stdout)?);
+    }
+    assert_eq!(told[0], told[1]);
+    Ok(())
+}
+
+/// a large object is read on a second thread while it is hashed, as `-vv` tells, and verifies as
+/// a run held to one thread, which reads it in turn, verifies it: intact, or changed once a byte in
+/// its middle differs from its name's.
+#[test]
+fn verify_reads_a_large_object_ahead() -> Result {
+    let sandbox = Sandbox::new()?;
+    let bytes: Vec<u8> = (0..5_u32 << 20).map(|at| (at * 7 % 251) as u8).collect();
+    let digest = crate::support::sha256_hex(&bytes);
+    let mut damaged = bytes.clone();
+    damaged[3 << 20] ^= 1;
+    for (held, code) in [(&bytes, 0), (&damaged, 30)] {
+        for one_thread in [false, true] {
+            let cache = sandbox.folder(&format!("cache {code} {one_thread}"))?;
+            sandbox.make_cache(&cache)?;
+            let object = cache.join("objects").join(&digest[..2]).join(&digest[2..]);
+            fs::create_dir_all(object.parent().ok_or("no fan folder")?)?;
+            fs::write(&object, held)?;
+            let mut command = sandbox.command(&["-vv", "--json", "cache", "verify"]);
+            command.env("FETCHLOOM_CACHE", &cache);
+            if one_thread {
+                command.env("FETCHLOOM_THREADS", "1");
+            }
+            let output = command.output()?;
+            let document = json(&output)?;
+            assert_eq!(output.status.code(), Some(code), "{document}");
+            let changed = if code == 0 {
+                vec![]
+            } else {
+                vec![digest.clone()]
+            };
+            assert_eq!(document["result"]["changed"], serde_json::json!(changed));
+            let stderr = text(&output.stderr)?;
+            let told = stderr.contains("a hash reads its file a block ahead");
+            assert_eq!(told, !one_thread && hashes_on_threads(), "{stderr}");
+        }
+    }
+    Ok(())
+}
+
+/// a sandbox whose project holds, as a typical one does, two largest files of 6 MiB, three of
+/// 5 MiB, which are large enough to read ahead too, and small ones, added from a local folder.
+fn two_largest_among_others() -> Result<Sandbox> {
+    let sandbox = Sandbox::new()?;
+    let big = sandbox.folder("big")?;
+    let files = [
+        ("one.bin", 7_u32, 6_u32),
+        ("two.bin", 11, 6),
+        ("three.bin", 13, 5),
+        ("four.bin", 17, 5),
+        ("five.bin", 19, 5),
+    ];
+    for (name, seed, mib) in files {
+        let bytes: Vec<u8> = (0..mib << 20).map(|at| (at * seed % 251) as u8).collect();
+        fs::write(big.join(name), &bytes)?;
+    }
+    for n in 0..20 {
+        fs::write(big.join(format!("small{n}.csv")), format!("{n}\n"))?;
+    }
+    let added = sandbox.run(&["add", "../big"])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    Ok(sandbox)
+}
+
+/// how many of `-vv`'s lines in `output`, which must have ended well, tell a hash read ahead on a
+/// reader its batch kept.
+fn kept_readers(output: &std::process::Output) -> Result<usize> {
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    Ok(stderr
+        .matches("a hash reads ahead on a reader its batch kept")
+        .count())
+}
+
+/// `status --verify` of a project's two largest files, among three others large enough to read
+/// ahead and small ones, gives each of the two a reader its batch kept, from its first block, as
+/// `-vv` tells once a hash, and says what a run on one thread says, where no hash reads ahead.
+#[test]
+fn status_verify_reads_both_large_files_ahead() -> Result {
+    let sandbox = two_largest_among_others()?;
+    let mut told = Vec::new();
+    for threads in [None, Some("1")] {
+        let mut command = sandbox.command(&["-vv", "status", "--verify"]);
+        if let Some(threads) = threads {
+            command.env("FETCHLOOM_THREADS", threads);
+        }
+        let output = command.output()?;
+        let expected = if threads.is_none() && hashes_on_threads() {
+            2
+        } else {
+            0
+        };
+        assert_eq!(
+            kept_readers(&output)?,
+            expected,
+            "{}",
+            text(&output.stderr)?
+        );
+        told.push(text(&output.stdout)?);
+    }
+    assert_eq!(told[0], told[1]);
+    Ok(())
+}

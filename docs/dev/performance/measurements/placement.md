@@ -1,5 +1,27 @@
 # Placement
 
+## get with sync's thread counts, 2026-11-20
+
+round 1 gave sync two thread counts it measured: at most three threads placing into btrfs, and on linux a run of 2 to 64 files that each flush on their own placed on two threads after the first. `get` kept one thread for such a run and every worker on btrfs until it was measured on its own. the round-2 fs window measured it: `get --dir` of zip archives of 4 KiB members from a local server into a new folder with an empty cache, the cache and the folder each on xfs or btrfs (loop images on nvme) or ext4 (nvme), off against on in shuffled rounds, 30 for archives of up to 65 members and 12 for 10,000, on build 0542b5227 over main dd9fae1e3.
+
+| case: members, cache's filesystem -> folder's | a whole `get`, median ms, off -> on | wall | cpu | peak memory |
+|---|---:|---:|---:|---:|
+| 10,000, btrfs -> btrfs | 2,374 -> 2,137 | 0.905 [0.884, 0.917] | 0.816 [0.811, 0.831] | 0.802, 117.0 -> 96.6 MiB |
+| 20, btrfs -> btrfs: clones, each flushed alone | 40.1 -> 35.5 | 0.885 [0.879, 0.909] | 1.026 [1.010, 1.042] | 1.003 |
+| 20, xfs -> xfs: clones | 25.2 -> 22.7 | 0.904 [0.898, 0.920] | 1.008 [0.988, 1.018] | 0.967 |
+| 20, ext4 -> xfs: copies across filesystems | 27.3 -> 23.6 | 0.867 [0.858, 0.876] | 1.004 [0.993, 1.013] | 0.942 |
+| 64, btrfs -> btrfs | 100.8 -> 88.7 | 0.888 [0.841, 0.920] | 1.054 [1.019, 1.073] | 0.996 |
+| 64, xfs -> xfs | 64.5 -> 56.3 | 0.883 [0.846, 0.900] | 1.024 [1.007, 1.041] | 1.002 |
+| 64, ext4 -> xfs | 63.8 -> 54.2 | 0.846 [0.809, 0.888] | 1.030 [1.011, 1.039] | 0.998 |
+| 2, on each of the three | 14.3 to 17.2, unchanged | 0.995 to 1.005 | 1.001 to 1.007 | 1.000 to 1.002 |
+| 300, btrfs -> btrfs | 112.5 -> 114.5 | 1.008 [0.984, 1.035] | 0.938 [0.924, 0.956] | 0.964 |
+| 65, one batch flush, on each of the three | 42.4 to 57.9 -> 42.1 to 56.6 | 0.993 to 1.015 | 1.001 to 1.017 | 0.999 to 1.000 |
+| 20 and 64, ext4 -> ext4: hardlinks | 17.2 -> 17.2, 35.0 -> 36.0 | 1.005 [0.994, 1.011], 1.029 [1.002, 1.085] | 0.999, 1.025 | 0.963, 0.999 |
+
+the milliseconds are each arm's median over its rounds, for a whole `get`: the download from a local server, the unpack into the cache and its flush, and the placing. they are not the placement-only budget for 10,000 cached files, which times a sync placing from a warm cache.
+
+the gains are the runs that flush one by one, where two flushes wait on the disk at once, and the 10,000 members on btrfs, where fewer threads queue on its tree locks. the price is cpu on the flushed runs: medians up to 1.054, none of their intervals wholly above 1.02, accepted for 10 to 15% of the wall. a hardlink needs no flush and ext4 is not btrfs, so neither count reaches a run that links, and the ext4 runs did link: they wrote 1,088 blocks a run, as the xfs clones did, against 1,600 for copies, and switched context as often on as off (342 times), so no flushing thread started. what moved the 64-member row's median to 1.029 [1.002, 1.085] is not established; it is the only row near the 1.03 line, and it passes. kept: every placement now takes both counts.
+
 ## flushing a few files on a busy disk, 2026-11-09
 
 the readme's first `add`, 18 KiB from hugging face, took 14 s on this machine's os disk, which a training job kept busy: the batch's one `syncfs` waits for everything any program wrote to the filesystem, and one took 16.7 s. the final benchmark measured d2bc3e7, and this change was measured on its own, below. the other commits since change nothing the lab times but a check for a git repository after each sync, a few system calls.
@@ -245,3 +267,59 @@ one bounded retry prefetched at most 64 names on the caller, kept worker-local r
 functional CLI checks compared all errors, totals, changed marks and bytes for a damaged object, a link, a directory and an unreadable fan: eight comparisons in the first version and four glibc comparisons in the retry. the streaming regression failed against the eager scan. deliberately collecting the full name walk and disabling the one-shot total guard then failed both `verification_reads_before_finishing_the_name_walk` and `discovered_total_waits_for_metadata_and_is_reported_once`. after restoration, 91 upkeep, partial and link tests and all-target clippy passed.
 
 reproduction records of this cache-verification experiment stay under `/datadisk/fl-perf/io/impl2/`: its immutable builds, both source patches and base identities, the a/b results of both versions, the corresponding analysis JSON, syscall counts, contract outputs and red/restored logs. the scripts that run, compare and analyze it select either version with `--experiment v1` or `v2`; the unchanged sweep harness's identity is recorded with each batch.
+
+## a sync's placing told as it starts, 2026-11-20
+
+a sync that places files said nothing about them until its first `Placed` line, written once the first dataset's files were in: 24 ms after start for 1,000 files from the cache and 80 ms for 5,000, most of a run that short. it now says `Placing <n> files` as placing starts, once settling has found the n files it places; an add, `-q`, `--json`, a run that places nothing and one whose count changed while it settled say no such line. the round-2 feel window measured it with a sync placing every file of a project from a warm cache into an emptied data folder, 1,000 files in 20 datasets and 5,000 in 50, at a pseudo-terminal and into a pipe, off against on in shuffled rounds on ext4: 30 for 1,000 files and 20 for 5,000, on the musl build 9f8b27802 over main dd9fae1e3. at a pseudo-terminal, first visible output is the time to the first printable character drawn.
+
+| case | median ms, off -> on | ratio |
+|---|---:|---:|
+| 1,000 files at a terminal: first visible output | 24.0 -> 17.0 | 0.708 [0.708, 0.739] |
+| 5,000 files at a terminal: first visible output | 80.0 -> 53.5 | 0.668 [0.618, 0.732] |
+| 1,000 files at a terminal: exit | 25.0 -> 25.0 | 1.000 [0.981, 1.020] |
+| 5,000 files at a terminal: exit | 83.0 -> 85.5 | 1.012 [0.987, 1.068] |
+| 1,000 files into a pipe | 23.8 -> 24.0 | 1.005 [0.988, 1.014] |
+| 5,000 files into a pipe | 70.4 -> 70.6 | 1.013 [0.964, 1.027] |
+
+cpu stayed flat: 0.993 and 1.004 into a pipe, 1.017 [1.000, 1.017] and 1.000 at a terminal. peak memory: 38.8 -> 38.9 MiB for 1,000 files, 1.001 [0.999, 1.006], and 73.1 -> 74.9 MiB for 5,000, 1.016 [1.003, 1.027], 1.8 MiB more, within the rule, a lower end at most 1.02. what raised it is not established: the count the line needs allocates nothing. the output gains the one line, at a terminal and in plain stderr alike. kept.
+
+## one look at the cache when the room is plain, 2026-11-20
+
+a sync placing from the cache looked up every object it needs twice: once to count what the cache's disk must hold, then after the fill to find what to download. the first look is now skipped where the sizes data.lock gives prove room for every file, cached or not, on the cache's disk and for the data folder's copies; the strong look after the fill stays as it was. at 1,000 cached objects it was 2,000 `lstat` and 1,000 `statx` calls fewer, 10,609 to 7,462 system calls in all. the round-3 feel window measured it as round 2's placing rows did, a sync placing every file of a project from a warm cache into an emptied data folder, into a pipe, off against on in shuffled rounds on ext4: 30 rounds for 1,000 files in 20 datasets, 20 for 5,000 in 50, 10 for the larger cases, on the musl build 7a68d56e3 over main 03078ac56.
+
+| case | median ms, off -> on | wall | cpu | peak memory |
+|---|---:|---:|---:|---:|
+| 1,000 files from the cache | 23.9 -> 22.2 | 0.939 [0.930, 0.950] | 0.853 [0.848, 0.866] | 1.004, 38.8 -> 38.9 MiB |
+| 5,000 files from the cache | 68.9 -> 63.4 | 0.921 [0.908, 0.936] | 0.834 [0.829, 0.847] | 0.979, 74.6 -> 72.9 MiB |
+| 10,000 files from the cache | 119.6 -> 110.7 | 0.928 [0.917, 0.936] | 0.862 [0.857, 0.866] | 0.978 |
+| 100,000 files from a mirror into an empty cache | 7,603 -> 7,373 | 0.973 [0.969, 0.980] | | 0.973 |
+| a settled sync of 3 files | 4.7 -> 4.7 | 1.004 [0.989, 1.020] | | 1.000 |
+| a settled sync of 5,000 files | 18.9 -> 18.9 | 0.998 [0.991, 1.008] | | 1.001 |
+| first sync of 1,000 zip datasets, where it steps aside | 1,839 -> 1,873 | 1.018 [0.990, 1.060] | | 0.977 |
+
+the p90s moved with the medians, 0.935 and 0.912, and no resource rose. the 10,000-file row ran beside the others as a diagnostic. kept.
+
+## placing 100,000 cached files against the memory budget, 2026-11-20
+
+placing a dataset of 100,001 cached files in a new project peaks above the [150 MB budget](../budgets.md) for 100,000 project files on musl, the static linux build. each run was `-q --yes sync` in a new folder holding only data.toml and data.lock, every object already in a warm cache, with peak RSS from GNU time, on ubuntu 24.04 over ext4 on nvme, 24 cores of an AMD EPYC 7V13, with builds running beside. the build was a musl release of an experiment branch with every switch off, so placement ran the code of dd9fae1e3; three or four runs a row, and 150 MB is 143.1 MiB:
+
+| run | peak |
+|---|---|
+| as it ships | 178.2 to 186.6 MiB |
+| `run_work`'s result vectors made at their final size, an experiment | 164.4 to 168.4 MiB |
+| `MIMALLOC_ALLOW_THP=0` | 144.6 to 152.8 MiB |
+| `MIMALLOC_PURGE_DELAY=0` | 122.8 to 124.5 MiB |
+
+heaptrack on a glibc build of the same code with frame pointers put the live heap's peak at 96.9 MB, reached while the new state is written:
+
+| live at the peak | MB |
+|---|---:|
+| the new state rendered whole into one buffer before it is written, `src/project/state.rs` | 33.5 |
+| the new state's records, one for each placed file, `src/cli/sync/place/put.rs` | 25.6 |
+| the plan's targets and their paths, `src/plan.rs` | 17.4 |
+| the dataset's rows from data.lock, `src/project/lock.rs` | 16.2 |
+| the rest | 4.2 |
+
+the rest of the musl peak is the process's base, about 18 MiB for `status` in a 3-file project, and memory mimalloc keeps for a second after it is freed, about a third of the peak: handing that back at once took the peak under the budget. both allocator settings are trades measured before. a zero [purge delay](process.md#a-shorter-purge-delay-for-lean-on-musl-2026-11-12) made the three runs it measured 6.7 to 12.5% slower, and the process can take it only from the environment it starts with. turning [huge pages](process.md#mimallocs-huge-pages-at-the-release-candidate-2026-11-13) off made placing these files 13% slower and still leaves the peak over.
+
+without those trades, the miss stays until the live heap shrinks. that takes the state written without being rendered whole, which cost 4.6 to 5.9% of the time in its first trial, placing 10,000 files and putting back one deleted file among 100,000 and 1,000,000, and the plan and the lock's rows freed before the state is written, which changes the order of the end of `sync`. making `run_work`'s result vectors at their final size lowered the peak but changed no live allocation at it and left the run over the budget, so it was dropped.

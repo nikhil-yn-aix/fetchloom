@@ -41,9 +41,9 @@ const PER_THREAD: usize = 64;
 /// flushed 60 copies a quarter faster than one, and more threads cost a small run about 1 MiB each.
 const FLUSHERS: usize = 2;
 
-/// the most threads a sync's placement into btrfs takes, placing files or naming those that waited
-/// for its flush: each create, clone and rename there updates the same trees, and past a few
-/// threads placing took longer and more cpu.
+/// the most threads a placement into btrfs takes, placing files or naming those that waited for its
+/// flush: each create, clone and rename there updates the same trees, and past a few threads
+/// placing took longer and more cpu.
 const BTRFS_THREADS: usize = 3;
 
 /// hashing this many bytes repays starting a worker even for a short file list.
@@ -98,9 +98,6 @@ pub(crate) struct Placer {
     /// whether the root itself must be a real folder, as a project's data folder must. a folder
     /// someone named for `get` may be a link to one.
     checks_root: bool,
-    /// whether placing takes the thread counts measured for sync's placement, which only sync's
-    /// placer asks for, as `get` was not measured with them.
-    sync_threads: bool,
     /// folders under the root already seen to be real folders, not links.
     folders: HashSet<PathBuf>,
     synced: Option<&'static str>,
@@ -360,7 +357,6 @@ impl Placer {
             root,
             opened_at: None,
             checks_root: true,
-            sync_threads: false,
             folders: HashSet::new(),
             synced,
             can_reflink: AtomicBool::new(first == Method::Reflink),
@@ -379,14 +375,6 @@ impl Placer {
 
     pub(crate) fn with_threads(mut self, threads: Threads) -> Placer {
         self.threads = threads;
-        self
-    }
-
-    /// places with the thread counts measured for sync's placement, the one caller that asks: at
-    /// most [`BTRFS_THREADS`] on btrfs, and on linux a run of files that each flush on their own on
-    /// up to [`FLUSHERS`] threads.
-    pub(crate) fn with_sync_threads(mut self) -> Placer {
-        self.sync_threads = true;
         self
     }
 
@@ -541,10 +529,10 @@ impl Placer {
         let grouped = folders.finish(serial);
         let threads = grouped.threads(this.threads);
         // the filesystem is asked only for work, as an empty placement must not latch a failed probe
-        let threads = if this.sync_threads && !ready.is_empty() {
-            placing_threads(threads, this.filesystem())
-        } else {
+        let threads = if ready.is_empty() {
             threads
+        } else {
+            placing_threads(threads, this.filesystem())
         };
         // on linux a few copies flush one by one, since one flush of the filesystem also waits
         // for everything other programs wrote there
@@ -581,7 +569,6 @@ impl Placer {
             // on linux a put that flushes on its own waits on the disk far longer than a thread
             // takes to start
             let flushing = cfg!(target_os = "linux")
-                && this.sync_threads
                 && !batch
                 && placed
                     .1
@@ -1479,12 +1466,34 @@ pub(crate) fn run_hashes<T: Sync, R: Send>(
     ahead: Option<&ReadAhead<'_, T>>,
     job: impl Fn(&T) -> R + Sync,
 ) -> Vec<R> {
+    run_hashes_sized(items, &|_| 0, bytes, cap, ahead, job)
+}
+
+/// [`run_hashes`] of items of the sizes `size` gives, so the batch may keep a reading thread for
+/// each of its two largest files that are large, both or none.
+pub(crate) fn run_hashes_sized<T: Sync, R: Send>(
+    items: &[T],
+    size: &dyn Fn(&T) -> u64,
+    bytes: u64,
+    cap: Threads,
+    ahead: Option<&ReadAhead<'_, T>>,
+    job: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
     let processors = crate::threads::available_parallelism().map_or(1, NonZero::get);
+    let largest = if crate::digest::batches_read_ahead() {
+        crate::digest::largest(items.iter().map(size))
+    } else {
+        Vec::new()
+    };
+    let queued = crate::digest::Queued::of_sized(items.len(), largest);
     run_work(
         items,
         hash_workers(items.len(), bytes, processors, cap),
         ahead,
-        job,
+        |item| {
+            let _begun = queued.begun();
+            job(item)
+        },
     )
 }
 
@@ -1827,6 +1836,29 @@ pub(crate) fn remove_below(root: &Path, path: &Path) -> io::Result<()> {
     Parents::default()
         .locate(root, below, false, false)?
         .remove_file()
+}
+
+/// a folder below a root, opened as [`remove_below`] opens a file's folder, from which files are
+/// removed by name: once it is open, a folder swapped for a link sends no removal elsewhere.
+#[cfg(unix)]
+pub(crate) struct Opened(File);
+
+#[cfg(unix)]
+impl Opened {
+    /// `root` itself, as [`remove_below`] opens it, following a link at the root alone.
+    pub(crate) fn root(root: &Path) -> io::Result<Opened> {
+        parents::open_root(root, false, false).map(Opened)
+    }
+
+    /// the folder `relative` below this one, reached without following a link.
+    pub(crate) fn below(&self, relative: &Path) -> io::Result<Opened> {
+        parents::open_relative(&self.0, relative, false, false).map(Opened)
+    }
+
+    /// removes the file `name` in this folder.
+    pub(crate) fn remove_file(&self, name: &std::ffi::OsStr) -> io::Result<()> {
+        rustix::fs::unlinkat(&self.0, name, rustix::fs::AtFlags::empty()).map_err(Into::into)
+    }
 }
 
 /// the folders between `root` and `path`, held until the result is dropped so none can be

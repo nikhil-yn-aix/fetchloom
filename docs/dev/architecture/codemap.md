@@ -87,7 +87,7 @@ unit tests sit beside their module, in `tests.rs`, `*_tests.rs` or another file 
 | `src/cli/sync/place/mark.rs` | the `.gitignore` holding `*` in each dataset folder placement fills, recorded in the state before it is made and deleted only by that record, and the root `.gitignore` line hiding the whole data folder, told once | `wanted`, `to_make`, `make`, `retire` | `settled`, `take_back`, `unmarkable`, `tell_hiding_line` |
 | `src/cli/sync/place/put.rs` | many files placed at once, their tally, and how each looked right after | `put_all`, `Tally` |  |
 | `src/cli/sync/place/tell.rs` | the lines placement prints: costs, removals, and each file left alone or put back, with its reason | `tell` | `tell_preview` |
-| `src/cli/sync/unpack.rs` | archives unpacked a few at a time, checked against data.lock, then dropped from the cache unless still needed | `unpack_all`, `drop_archives` | `Unpack`, `unpack_drafts`, `unpack_locked` |
+| `src/cli/sync/unpack.rs` | archives unpacked a few at a time, in a sync of a few downloads each as soon as its own files are in the cache while the others download, checked against data.lock, then dropped from the cache unless still needed | `unpack_all`, `drop_archives` | `Unpack`, `unpack_drafts`, `unpack_locked`, `unpack_arriving` |
 
 ## project
 
@@ -292,7 +292,7 @@ most files here add methods to `Cache`. [cache](cache.md) gives the layout and w
 | file | owns | start at | other items |
 |---|---|---|---|
 | `src/plan.rs` | where every pinned file lands: destinations expanded, clashes found before anything is written, names compared as a disk that ignores case does | `Plan`, `Target` | `Patterns`, `folder`, `from_cache`, `inputs`, `foresee`, `expand`, `unpacked_paths`, `check` |
-| `src/place.rs` | the filesystem work that fills destinations: reflink, else hardlink, else copy, and copies made durable | `Placer`, `Method` | `Order`, `Unlinked`, `place_all`, `relink_all`, `copy_file`, `move_aside`, `move_back`, `batches_copies`, `flush_copies`, `run_all`, `run_coarse`, `run_hashes` |
+| `src/place.rs` | the filesystem work that fills destinations: reflink, else hardlink, else copy, and copies made durable | `Placer`, `Method` | `Order`, `Unlinked`, `place_all`, `relink_all`, `copy_file`, `move_aside`, `move_back`, `batches_copies`, `flush_copies`, `run_all`, `run_coarse`, `run_hashes`, `Opened` |
 | `src/place/parents.rs` | on unix, directory handles that keep later path swaps out of placement | `Parents` |  |
 | `src/place/parents_windows.rs` | the windows twin: folder handles that deny deletion while placement uses their paths | `Parents` |  |
 | `src/place/schedule.rs` | a cap on concurrent changes to one folder's entries, apart from the worker ceiling | `Folders` |  |
@@ -320,7 +320,7 @@ every layer shares these small types and limits; [primitives](primitives.md) giv
 
 | file | owns | start at | other items |
 |---|---|---|---|
-| `src/digest.rs` | typed digests: SHA-256, the identity of a file, and MD5, which is checked but never trusted as one; incremental hashing | `Sha256`, `Hasher` | `Md5`, `from_hex`, `of_reader`, `sha256` |
+| `src/digest.rs` | typed digests: SHA-256, the identity of a file, and MD5, which is checked but never trusted as one; incremental hashing, and a large file's reads a block ahead of its hash on a second thread while it hashes alone or is one of its batch's two largest | `Sha256`, `Hasher` | `Md5`, `from_hex`, `of_reader`, `sha256`, `read_ahead`, `taken_ahead`, `Hashing`, `Queued`, `largest` |
 | `src/name.rs` | names windows and linux can both store: suggested names, path checks, dataset names, typo suggestions, alias folding, and `folder/name` as listings write it | `sanitize`, `fold` | `dataset_name`, `title_name`, `reference_name`, `escapes`, `metadata`, `unstorable`, `closest`, `joined` |
 | `src/glob.rs` | `select` and `exclude` patterns, matched against a whole path inside a dataset | `Glob` | `Glob::new`, `matches`, `is_top_level_only` |
 | `src/units.rs` | one way to write sizes, rates, durations, counts, lists and paths everywhere: lists of names cut to the first few, and sizes typed as `512M` read back | `size`, `duration` | `rate`, `speed`, `count`, `clip`, `clip_middle`, `grouped`, `listed`, `some_of`, `bytes` |

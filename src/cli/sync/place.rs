@@ -1085,6 +1085,9 @@ pub(crate) struct Placing<'a> {
     /// where in `targets` the files are that `--force` would write in the folders of `changed`,
     /// as decided before the run left those outputs whole.
     forced: Vec<usize>,
+    /// how many files a run that tells `Placing <n> files` as placing starts expects to place,
+    /// as its live line names them, and what says whether that line's plain lines said so.
+    told_at_once: Option<(usize, crate::output::Begun)>,
 }
 
 impl<'a> Placing<'a> {
@@ -1201,6 +1204,7 @@ impl<'a> Placing<'a> {
             still_marked: Vec::new(),
             elsewhere: Vec::new(),
             forced,
+            told_at_once: None,
         })
     }
 
@@ -1371,8 +1375,9 @@ impl<'a> Placing<'a> {
         let path: place::FilePath<'_, (Sha256, u64, &str)> =
             &|(digest, ..)| std::borrow::Cow::Owned(cache.object_path(digest));
         let ahead = place::ReadAhead::when_cold(&objects, path);
-        let intact = place::run_hashes(
+        let intact = place::run_hashes_sized(
             &objects,
+            &|(_, size, _)| *size,
             total,
             self.survey.threads,
             ahead.as_ref(),
@@ -1522,6 +1527,8 @@ impl<'a> Placing<'a> {
         &self,
         holds: impl Fn(&Sha256, u64) -> Result<bool, Error> + Sync,
     ) -> Result<Vec<(String, &'a LockedFile)>, Error> {
+        #[cfg(test)]
+        tests::looking_through();
         let needed: Vec<&Target> = self
             .targets
             .iter()
@@ -1757,9 +1764,42 @@ impl<'a> Placing<'a> {
         left_by_move(&mut preview.placement.retired, &preview.placement.kept);
     }
 
+    /// the most bytes the run could download for placing: the size of the locked file of each
+    /// target it needs, a file two share counted twice, so at least what the room counts were the
+    /// cache to lack them all. none where a file is an archive, whose download the room counts with
+    /// its parts, or too large for a FAT32 cache, which the room refuses by name.
+    pub(crate) fn placing_bound(&self) -> Option<u64> {
+        self.targets
+            .iter()
+            .zip(&self.actions)
+            .filter(|(_, action)| needs_bytes(action))
+            .try_fold(0, |bound: u64, (target, _)| {
+                let file = target.file;
+                (file.unpacks_to.is_none() && file.size <= crate::space::FAT_LARGEST)
+                    .then_some(bound.saturating_add(file.size))
+            })
+    }
+
     /// how many files the plan puts in the data folder, placed already or not.
     pub(crate) fn files(&self) -> usize {
         self.targets.len()
+    }
+
+    /// how many files the run places as decided: missing, outdated or in the way. one found
+    /// changed since the survey once placing starts, or behind what cannot be cleared, stays.
+    pub(crate) fn placing_now(&self) -> usize {
+        #[cfg(test)]
+        tests::counting();
+        self.actions
+            .iter()
+            .filter(|action| needs_bytes(action))
+            .count()
+    }
+
+    /// has the run say `Placing <n> files` as placing starts, once settling found it places the
+    /// `files` it expects, unless the plain lines `begun` belongs to said so first.
+    pub(crate) fn told_at_once(&mut self, files: usize, begun: crate::output::Begun) {
+        self.told_at_once = Some((files, begun));
     }
 
     /// what placing copies rather than links to `cache` or clones, told before trying: all on
@@ -1842,6 +1882,7 @@ impl<'a> Placing<'a> {
             still_marked: _,
             elsewhere,
             forced: _,
+            told_at_once,
         } = self;
         let root = placing_root(project, manifest)?;
         let mut placement = Placement {
@@ -1852,7 +1893,6 @@ impl<'a> Placing<'a> {
         let wanted: HashSet<&str> = targets.iter().map(|target| target.path.as_str()).collect();
         let mut placer = Placer::new(&root)
             .with_threads(survey.threads)
-            .with_sync_threads()
             .with_stop(std::sync::Arc::clone(stop));
         // removing first means a file that moved never collides with its own old copy
         let removed = remove_unwanted(
@@ -1956,6 +1996,12 @@ impl<'a> Placing<'a> {
         let checked = survey.started;
         let threads = survey.threads;
         let state = &mut survey.state;
+        if let Some((files, begun)) = &told_at_once
+            && todo.len() == *files
+        {
+            let placing = crate::units::count(*files as u64, "file", "files");
+            output.beginning(begun, "Placing", &placing);
+        }
         let (tallies, failure) = put_all(project, &mut placer, cache, &todo, state, checked, work);
         let failure = unsettled.or(failure);
         // one look at the stop decides flushing, taking back an add's files and the result, so
@@ -4849,6 +4895,7 @@ mod tests {
             still_marked: Vec::new(),
             elsewhere: Vec::new(),
             forced: Vec::new(),
+            told_at_once: None,
         };
 
         placing
@@ -4964,6 +5011,189 @@ mod tests {
         );
     }
 
+    /// an output that tells at `level`, or `json`, on no terminal.
+    fn placing_told(level: Level, json: bool) -> Output {
+        let style = Style {
+            color: false,
+            unicode: false,
+            interactive: false,
+            watched: false,
+            links: false,
+            accessible: false,
+        };
+        Output::new(style, level, json, false)
+    }
+
+    thread_local! {
+        static COUNTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn counting() {
+        COUNTS.set(COUNTS.get() + 1);
+    }
+
+    /// what a run of the sync loop on `output` placing weather's three files did: the lines it
+    /// told, the work its live lines named, and how often it counted the files it places now.
+    /// `placed` is missing, `replaced` outdated and `kept` in place, all three in place if
+    /// `kept_all`. `edited` has a person change `replaced` after the survey, and `adding` makes
+    /// the run an add of weather.
+    fn placing_said(
+        output: Output,
+        (kept_all, edited, adding): (bool, bool, bool),
+    ) -> (Vec<String>, Vec<String>, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("cache")).unwrap();
+        let bytes = b"station,temperature\nlerwick,9.1\n";
+        let stored = crate::cache::tests::store(&cache, bytes);
+        let locked = LockedFile {
+            path: "weather.csv".to_owned(),
+            size: bytes.len() as u64,
+            sha256: stored.digest,
+            md5: None,
+            url: "https://example.org/weather.csv".to_owned(),
+            unpacks_to: None,
+        };
+        let names = ["placed", "replaced", "kept"];
+        let targets: Vec<Target> = names
+            .iter()
+            .map(|name| Target {
+                dataset: "weather",
+                path: format!("data/weather/{name}.csv"),
+                sha256: stored.digest,
+                size: bytes.len() as u64,
+                copy: false,
+                file: &locked,
+            })
+            .collect();
+        let project = Project::at(dir.path().join("project"));
+        fs::create_dir_all(project.root.join("data/weather")).unwrap();
+        let mut state = State::default();
+        for target in targets.iter().skip(usize::from(!kept_all)) {
+            let path = project.root.join(&target.path);
+            fs::write(&path, bytes).unwrap();
+            state.files.insert(
+                target.path.clone(),
+                Placed {
+                    dataset: target.dataset.to_owned(),
+                    sha256: target.sha256,
+                    method: Method::Copy,
+                    look: now(&path).unwrap(),
+                    writable: false,
+                    checked: 0,
+                    adopted: false,
+                    output: false,
+                    unlinkable: false,
+                    racy_intact: std::sync::OnceLock::new(),
+                },
+            );
+        }
+        project.write_state(&state).unwrap();
+        let survey = surveyed(&project);
+        if edited {
+            fs::write(project.root.join(&targets[1].path), b"my own notes\n").unwrap();
+        }
+        let actions = if kept_all {
+            vec![Action::Keep, Action::Keep, Action::Keep]
+        } else {
+            vec![
+                Action::Place,
+                Action::Replace(Stale::Outdated),
+                Action::Keep,
+            ]
+        };
+        let manifest =
+            Manifest::parse("[datasets.weather]\nref = \"https://example.org/weather.csv\"\n")
+                .unwrap();
+        let placing = Placing {
+            project: &project,
+            manifest: &manifest,
+            targets,
+            unknown: Vec::new(),
+            waiting: Vec::new(),
+            actions,
+            survey,
+            scope: Scope::All,
+            unlisted: plan::Unlisted::new(),
+            vouched: true,
+            outputs: Outputs::default(),
+            changed: Vec::new(),
+            extras: Vec::new(),
+            unmarking: Vec::new(),
+            still_marked: Vec::new(),
+            elsewhere: Vec::new(),
+            forced: Vec::new(),
+            told_at_once: None,
+        };
+        let context = crate::cli::Context::new(output);
+        let net = std::sync::Arc::new(context.net());
+        let mut run = crate::cli::sync::Loop::new(&context, &project, net, cache);
+        if adding {
+            run = run.adding("weather");
+        }
+        let counted = COUNTS.get();
+        run.apply(&manifest, &Lock::default(), placing, None)
+            .unwrap();
+        let counts = COUNTS.get() - counted;
+        (context.output.said(), context.output.lasted(), counts)
+    }
+
+    /// a sync says `Placing <n> files` as it starts placing them, n the files it places, once and
+    /// before what it placed, its live line naming the same files.
+    #[test]
+    fn a_sync_says_what_it_places_as_it_starts() {
+        let (said, lasted, counts) =
+            placing_said(placing_told(Level::Normal, false), (false, false, false));
+        let at = |wanted: &str| {
+            said.iter()
+                .position(|line| line.trim_start().starts_with(wanted))
+                .unwrap_or_else(|| panic!("no {wanted}: {said:?}"))
+        };
+        assert_eq!(said[at("Placing")].trim_start(), "Placing 2 files");
+        assert!(at("Placing") < at("Placed"), "{said:?}");
+        assert!(said[at("Placed")].contains(" 2 files "), "{said:?}");
+        let told = said.iter().filter(|line| line.contains("Placing")).count();
+        assert_eq!(told, 1, "{said:?}");
+        assert_eq!(lasted, ["Placing 2 files"]);
+        assert_eq!(counts, 1);
+    }
+
+    /// a file a person changes after the survey stays as they left it, so the run places fewer
+    /// files than it expected and says none at once, since its count would be wrong.
+    #[test]
+    fn a_sync_that_finds_a_file_changed_meanwhile_says_none_at_once() {
+        let (said, _, _) = placing_said(placing_told(Level::Normal, false), (false, true, false));
+        assert!(
+            !said.iter().any(|line| line.contains("Placing")),
+            "{said:?}"
+        );
+        assert!(
+            said.iter().any(|line| line.contains(" 1 file ")),
+            "{said:?}"
+        );
+    }
+
+    /// only a run that tells its placing says it at once: an add tells what it placed in its own
+    /// lines, `-q` and `--json` tell no step, and a run that places nothing has nothing to say.
+    /// their live lines name every file the plan puts in the data folder, and only the last counts
+    /// the files it places now.
+    #[test]
+    fn only_a_run_that_tells_its_placing_says_it_at_once() {
+        for (output, (kept_all, adding)) in [
+            (placing_told(Level::Normal, false), (false, true)),
+            (placing_told(Level::Quiet, false), (false, false)),
+            (placing_told(Level::Normal, true), (false, false)),
+            (placing_told(Level::Normal, false), (true, false)),
+        ] {
+            let (said, lasted, counts) = placing_said(output, (kept_all, false, adding));
+            assert_eq!(counts, usize::from(kept_all), "{adding} {kept_all}");
+            assert!(
+                !said.iter().any(|line| line.contains("Placing")),
+                "{said:?}"
+            );
+            assert_eq!(lasted, ["Placing 3 files"]);
+        }
+    }
+
     #[test]
     fn placements_are_checked_no_later_than_their_survey() {
         let dir = tempfile::tempdir().unwrap();
@@ -5049,6 +5279,7 @@ mod tests {
             still_marked: Vec::new(),
             elsewhere: Vec::new(),
             forced: Vec::new(),
+            told_at_once: None,
         };
         placing
             .apply(
@@ -5123,6 +5354,7 @@ mod tests {
                 still_marked: Vec::new(),
                 elsewhere: Vec::new(),
                 forced: Vec::new(),
+                told_at_once: None,
             };
 
             let placed = placing.apply(
@@ -5202,6 +5434,7 @@ mod tests {
                 still_marked: Vec::new(),
                 elsewhere: Vec::new(),
                 forced: Vec::new(),
+                told_at_once: None,
             };
 
             let placed = placing.apply(
@@ -5227,6 +5460,234 @@ mod tests {
                 assert_eq!(kept, [b"my notes\n"]);
             }
         }
+    }
+
+    thread_local! {
+        static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn looking_through() {
+        PASSES.set(PASSES.get() + 1);
+    }
+
+    /// what one sync from the cache of weather's three files did, with a cache `budget`, which keeps
+    /// the room's own look at what the cache lacks, and the first file's object left writable (in
+    /// doubt) if `writable`: the looks at what placing lacks that preparing made, and the sync's
+    /// answer, after `between` had its way with the cache and the three objects' digests once
+    /// prepared. `after` then sees the cache and the project. the files' links are on this machine,
+    /// which no download may reach.
+    fn synced_from_cache(
+        (budget, writable): (Option<u64>, bool),
+        between: impl FnOnce(&Cache, &[Sha256]),
+        after: impl FnOnce(usize, Result<Placement, Error>, &Cache, &[Sha256], &Project),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("cache")).unwrap();
+        let contents: [&[u8]; 3] = [b"lerwick,9.1\n", b"wick,8.4\n", b"kirkwall,8.9\n"];
+        let files: Vec<LockedFile> = contents
+            .iter()
+            .zip(["a.csv", "b.csv", "c.csv"])
+            .map(|(bytes, path)| LockedFile {
+                path: path.to_owned(),
+                size: bytes.len() as u64,
+                sha256: crate::cache::tests::store(&cache, bytes).digest,
+                md5: None,
+                url: format!("http://127.0.0.1/{path}"),
+                unpacks_to: None,
+            })
+            .collect();
+        let digests: Vec<Sha256> = files.iter().map(|file| file.sha256).collect();
+        if writable {
+            let object = cache.object_path(&digests[0]);
+            let mut permissions = fs::metadata(&object).unwrap().permissions();
+            #[expect(
+                clippy::permissions_set_readonly_false,
+                reason = "a writable object is one in doubt"
+            )]
+            permissions.set_readonly(false);
+            fs::set_permissions(&object, permissions).unwrap();
+        }
+        let lock = Lock {
+            datasets: vec![crate::project::lock::Locked {
+                name: "weather".to_owned(),
+                reference: "http://127.0.0.1/weather".to_owned(),
+                spec: String::new(),
+                extract: true,
+                decompress: false,
+                web_page: false,
+                at: None,
+                resolved: "http://127.0.0.1/weather".to_owned(),
+                title: None,
+                license: None,
+                doi: None,
+                access: crate::source::Access::Unknown,
+                timestamp: "2026-01-01T00:00:00Z".to_owned(),
+                files,
+            }],
+            ..Lock::default()
+        };
+        let manifest =
+            Manifest::parse("[datasets.weather]\nref = \"http://127.0.0.1/weather\"\n").unwrap();
+        let project = Project::at(dir.path().join("project"));
+        fs::create_dir_all(&project.root).unwrap();
+        let mut context = crate::cli::Context::new(quiet());
+        context.settings.cache_budget.value = budget;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let net = std::sync::Arc::new(context.net());
+        let work = crate::cli::sync::Loop::new(&context, &project, net, cache.clone());
+        let plan = plan::from_cache(&manifest, &lock, &cache).unwrap();
+        let passes = PASSES.get();
+        let prepared =
+            runtime.block_on(work.prepare(&manifest, &lock, plan, false, surveyed(&project)));
+        let passes = PASSES.get() - passes;
+        let placed = prepared.and_then(|placing| {
+            between(&cache, &digests);
+            work.apply(&manifest, &lock, placing, None)
+        });
+        after(passes, placed, &cache, &digests, &project);
+    }
+
+    /// a sync from the cache with room for every file looks once at what the cache lacks, after
+    /// the fill, and places the same files as one that looks twice: a cache budget, which only the
+    /// room's look can weigh, keeps that look.
+    #[test]
+    fn a_sync_with_room_for_every_file_looks_once() {
+        for (budget, expected) in [(None, 1), (Some(1 << 40), 2)] {
+            synced_from_cache(
+                (budget, false),
+                |_, _| {},
+                |passes, placed, _, _, project| {
+                    assert_eq!(passes, expected, "budget: {budget:?}");
+                    placed.unwrap();
+                    let placed = fs::read(project.root.join("data/weather/b.csv")).unwrap();
+                    assert_eq!(placed, b"wick,8.4\n");
+                },
+            );
+        }
+    }
+
+    /// an object in doubt, as a writable one is, still gets the strong look after the fill, which
+    /// seals it before it is placed, whether the room's look ran or not.
+    #[test]
+    fn a_doubted_object_is_sealed_before_it_is_placed() {
+        for budget in [None, Some(1 << 40)] {
+            synced_from_cache(
+                (budget, true),
+                |_, _| {},
+                |_, placed, cache, digests, _| {
+                    placed.unwrap();
+                    let object = fs::metadata(cache.object_path(&digests[0])).unwrap();
+                    assert!(object.permissions().readonly(), "budget: {budget:?}");
+                },
+            );
+        }
+    }
+
+    /// an object removed from the cache after preparing and before placing is never placed blind:
+    /// placing stops and names it, and says to run the command again, whether the room's look ran
+    /// or not.
+    #[test]
+    fn an_object_gone_before_placing_is_named() {
+        for budget in [None, Some(1 << 40)] {
+            synced_from_cache(
+                (budget, false),
+                |cache, digests| cache.drop_object(&digests[1]).unwrap(),
+                |_, placed, cache, digests, _| {
+                    let error = placed.unwrap_err();
+                    let object = cache.object_path(&digests[1]).display().to_string();
+                    assert!(
+                        error
+                            .message
+                            .starts_with(&format!("the cache lost {object}")),
+                        "budget: {budget:?}: {}",
+                        error.message
+                    );
+                    assert_eq!(
+                        error.help.as_deref(),
+                        Some("run the same command again to download it")
+                    );
+                },
+            );
+        }
+    }
+
+    /// the most a placing could download is the size of the file of every target it needs, one
+    /// two share twice, and of none it keeps; an archive, or a file larger than FAT32 holds, gives
+    /// no bound, as the room refuses that by name.
+    #[test]
+    fn the_bound_of_a_placing_is_the_size_of_every_file_it_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::at(dir.path().join("project"));
+        fs::create_dir_all(&project.root).unwrap();
+        let manifest =
+            Manifest::parse("[datasets.weather]\nref = \"http://127.0.0.1/weather\"\n").unwrap();
+        let file = |path: &str, size: u64, unpacks: bool| LockedFile {
+            path: path.to_owned(),
+            size,
+            sha256: crate::digest::sha256(path.as_bytes()),
+            md5: None,
+            url: format!("http://127.0.0.1/{path}"),
+            unpacks_to: unpacks.then(|| crate::digest::sha256(b"tree")),
+        };
+        let bound = |files: &[LockedFile], actions: Vec<Action>| {
+            let targets = files
+                .iter()
+                .enumerate()
+                .map(|(at, file)| Target {
+                    dataset: "weather",
+                    path: format!("data/weather/{at}"),
+                    sha256: file.sha256,
+                    size: file.size,
+                    copy: false,
+                    file,
+                })
+                .collect();
+            Placing {
+                project: &project,
+                manifest: &manifest,
+                targets,
+                unknown: Vec::new(),
+                waiting: Vec::new(),
+                actions,
+                survey: surveyed(&project),
+                scope: Scope::All,
+                unlisted: plan::Unlisted::new(),
+                vouched: true,
+                outputs: Outputs::default(),
+                changed: Vec::new(),
+                extras: Vec::new(),
+                unmarking: Vec::new(),
+                still_marked: Vec::new(),
+                elsewhere: Vec::new(),
+                forced: Vec::new(),
+                told_at_once: None,
+            }
+            .placing_bound()
+        };
+        let a = file("a.csv", 10, false);
+        let b = file("b.csv", 20, false);
+        let placed = [a.clone(), b, a, file("kept.csv", 40, false)];
+        let actions = vec![
+            Action::Place,
+            Action::Replace(Stale::Outdated),
+            Action::Place,
+            Action::Keep,
+        ];
+        assert_eq!(bound(&placed, actions), Some(40));
+        assert_eq!(
+            bound(&[file("set.zip", 10, true)], vec![Action::Place]),
+            None
+        );
+        let largest = crate::space::FAT_LARGEST;
+        let fits = file("fits.bin", largest, false);
+        assert_eq!(bound(&[fits], vec![Action::Place]), Some(largest));
+        let huge = file("huge.bin", largest + 1, false);
+        assert_eq!(bound(&[huge], vec![Action::Place]), None);
+        assert_eq!(bound(&[], Vec::new()), Some(0));
     }
 
     fn quiet() -> Output {
@@ -5285,6 +5746,7 @@ mod tests {
             still_marked: Vec::new(),
             elsewhere: Vec::new(),
             forced: Vec::new(),
+            told_at_once: None,
         };
 
         placing
@@ -5486,6 +5948,7 @@ mod tests {
             still_marked: Vec::new(),
             elsewhere: Vec::new(),
             forced: Vec::new(),
+            told_at_once: None,
         };
         let holding: Vec<String> = placing
             .holding()
@@ -5544,6 +6007,7 @@ mod tests {
             still_marked: Vec::new(),
             elsewhere: Vec::new(),
             forced: Vec::new(),
+            told_at_once: None,
         }
     }
 

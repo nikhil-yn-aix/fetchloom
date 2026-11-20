@@ -7,6 +7,44 @@ use std::io::Write as _;
 use crate::mirrors::IRIS;
 use crate::support::{Result, Routes, Sandbox, delete, file, json, ok, text};
 
+/// windows looks through each placed hardlink with one information call, as `-vv` tells, and
+/// `status` reports a file edited through the cache's name for it.
+#[cfg(windows)]
+#[test]
+fn status_reports_a_hardlink_edited_through_the_caches_name() -> Result {
+    use crate::support::{edit, object, skipped};
+
+    let sandbox = Sandbox::new()?;
+    if !sandbox.links()?.hardlinks_read_only() {
+        return skipped(
+            "hardlinks",
+            "this disk places no read-only file as a hardlink",
+        );
+    }
+    let source = Routes::start(vec![
+        ("/files/iris.csv".to_owned(), file(IRIS, "\"i\"")),
+        ("/files/notes.txt".to_owned(), file(b"notes\n", "\"n\"")),
+    ])?;
+    sandbox.allow(&source.url);
+    for name in ["iris.csv", "notes.txt"] {
+        ok(&sandbox.run(&["add", &format!("{}/files/{name}", source.url)])?)?;
+    }
+    edit(
+        &object(&sandbox.cache(), b"notes\n"),
+        b"notes, edited through the cache's name\n",
+    )?;
+    let output = sandbox.command(&["-vv", "status"]).output()?;
+    let stderr = text(&output.stderr)?;
+    assert!(
+        stderr.contains("looks through the hardlinks, one information call each"),
+        "{stderr}"
+    );
+    let stdout = text(&output.stdout)?;
+    assert!(stdout.contains("data/notes/notes.txt"), "{stdout}");
+    assert!(!stdout.contains("data/iris/iris.csv"), "{stdout}");
+    Ok(())
+}
+
 /// a file named as sync names the changed copy it keeps of a file it put back gets a row saying
 /// what it is and what to do with it; any other file of a person's in the folder is theirs, kept,
 /// with no row, and only `-v` names it.
@@ -294,8 +332,10 @@ fn a_settled_status_answers_in_a_room_its_unread_rows_would_overrun() -> Result 
     } else {
         8 << 20
     };
-    // the three files' count fits, and the first row's excess, but not the first two rows'
-    let room = base + 3 * 650 + 300;
+    // the three files' count fits beside data.toml's manifest, its text and 1,000 bytes a dataset,
+    // and the first row's excess, but not the first two rows'
+    let held = fs::metadata(sandbox.work().join("data.toml"))?.len() + 1_000;
+    let room = base + 3 * 650 + 300 + held;
     let refused = |output: &std::process::Output| -> Result {
         let document = json(output)?;
         assert_eq!(output.status.code(), Some(50), "{document}");
@@ -323,6 +363,63 @@ fn listed(sandbox: &Sandbox, args: &[&str]) -> std::io::Result<std::process::Out
         .command(args)
         .env("FETCHLOOM_TEST_INLINE", "0")
         .output()
+}
+
+/// status finds the lists data.lock names once, from the text it parsed, for its warnings of the
+/// lists git does not have and of those data.lock no longer names: a list's, alike when the key of
+/// the list is spelled with an escape, which only parsing finds, and none for files inline.
+#[test]
+fn status_warns_of_lists_it_found_once() -> Result {
+    let sandbox = Sandbox::new()?;
+    let in_git = crate::merge::ok(&sandbox, &["init", "-q"])?.is_some();
+    let folder = sandbox.folder("parts")?;
+    for name in ["a.csv", "b.csv"] {
+        fs::write(folder.join(name), name)?;
+    }
+    let work = sandbox.work();
+    let stale = "data.lock.d/parts.0123456789ab.tsv.zst";
+    let unnamed = format!("data.lock no longer names {stale}, so nothing reads it");
+    let warned = || -> Result<Vec<String>> {
+        let output = sandbox.run(&["--json", "status"])?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+        Ok(crate::support::warned(&json(&output)?))
+    };
+    let stale_only = |warned: &[String]| {
+        warned
+            .iter()
+            .filter(|warning| warning.contains("no longer names"))
+            .all(|warning| warning.starts_with(&unnamed))
+            && warned.iter().any(|warning| warning.starts_with(&unnamed))
+    };
+    ok(&listed(&sandbox, &["add", "../parts"])?)?;
+    fs::write(work.join(stale), b"a list of another data.lock")?;
+    let lists = warned()?;
+    let untracked = lists
+        .iter()
+        .filter(|warning| warning.contains("which git does not have"))
+        .count();
+    assert_eq!(untracked, usize::from(in_git), "{lists:?}");
+    assert!(stale_only(&lists), "{lists:?}");
+    let lock = fs::read_to_string(work.join("data.lock"))?;
+    let escaped = lock.replace("files_in = [", "\"files\\u005fin\" = [");
+    assert!(!escaped.contains("files_in"), "{escaped}");
+    fs::write(work.join("data.lock"), escaped)?;
+    assert_eq!(warned()?, lists);
+    fs::write(work.join("data.lock"), lock)?;
+    ok(&sandbox.run(&["--yes", "remove", "parts"])?)?;
+    ok(&sandbox.run(&["add", "../parts"])?)?;
+    assert!(!fs::read_to_string(work.join("data.lock"))?.contains("files_in"));
+    fs::create_dir_all(work.join("data.lock.d"))?;
+    fs::write(work.join(stale), b"a list of another data.lock")?;
+    let inline = warned()?;
+    assert!(
+        inline
+            .iter()
+            .all(|warning| !warning.contains("which git does not have")),
+        "{inline:?}"
+    );
+    assert!(stale_only(&inline), "{inline:?}");
+    Ok(())
 }
 
 /// asserts that `status` and its json say the same as when data.lock ends with one more blank

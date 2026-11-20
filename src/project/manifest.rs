@@ -73,7 +73,7 @@ pub(crate) struct Entry {
     /// drop` freed here, which a run that does not name it leaves out.
     pub(crate) place: bool,
     /// each key's line in data.toml, as `data.toml:7   select = ["*.edf"]`, for messages.
-    pub(crate) lines: BTreeMap<&'static str, String>,
+    pub(crate) lines: Lines,
 }
 
 /// a dataset fetched from a source.
@@ -239,6 +239,54 @@ impl<'m> IntoIterator for &'m Members {
     }
 }
 
+/// each key's line in data.toml, by its key, for messages. a table has few keys, so they are a
+/// list: a map's first node holds room for eleven, about 450 bytes a dataset.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Lines(Vec<(&'static str, String)>);
+
+impl Lines {
+    /// the line of `key`, if the table has it.
+    pub(crate) fn get(&self, key: &str) -> Option<&String> {
+        self.0
+            .iter()
+            .find(|(held, _)| *held == key)
+            .map(|(_, line)| line)
+    }
+
+    /// keeps `line` as `key`'s, in place of any it had.
+    pub(crate) fn insert(&mut self, key: &'static str, line: String) {
+        match self.0.iter_mut().find(|(held, _)| *held == key) {
+            Some((_, held)) => *held = line,
+            None => self.0.push((key, line)),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Extend<(&'static str, String)> for Lines {
+    fn extend<I: IntoIterator<Item = (&'static str, String)>>(&mut self, lines: I) {
+        for (key, line) in lines {
+            self.insert(key, line);
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<&str> for Lines {
+    type Output = String;
+
+    fn index(&self, key: &str) -> &String {
+        self.get(key).unwrap_or_else(|| panic!("no line for {key}"))
+    }
+}
+
 /// the files kept of each archive the key covers, by their paths in it, top folder included.
 /// they change where files go, not what data.lock pins, so they stay out of the spec.
 #[derive(Clone, Debug)]
@@ -246,7 +294,7 @@ pub(crate) struct MemberFilter {
     pub(crate) select: glob::Set,
     pub(crate) exclude: glob::Set,
     /// the table's line in data.toml, as `members`, and each key's, for messages.
-    pub(crate) lines: BTreeMap<&'static str, String>,
+    pub(crate) lines: Lines,
 }
 
 impl MemberFilter {
@@ -282,10 +330,32 @@ impl Manifest {
         })
     }
 
+    /// data.toml's `text` read: line by line, as [`read_counted`] reads it, when it holds only what
+    /// `add` writes, else by the parser.
     pub(crate) fn parse(text: &str) -> Result<Manifest, Error> {
+        Manifest::parse_weighed(text, false)
+    }
+
+    /// [`Manifest::parse`] of data.toml's `text`, which, when `weighed`, refuses it before reading
+    /// it when the read would overrun the room a container leaves, as [`PER_ITEM`] and
+    /// [`LIGHT_PER_DATASET`] count it and [`crate::project::lock::fits_manifest`] weighs it.
+    pub(crate) fn parse_weighed(text: &str, weighed: bool) -> Result<Manifest, Error> {
         #[cfg(test)]
         tests::reading();
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let light = plain_count(text);
+        if weighed {
+            let need = light.map_or_else(|| parse_weight(text), |count| light_weight(text, count));
+            crate::project::lock::fits_manifest(text.len() as u64, need)?;
+        }
+        if let Some(count) = light {
+            return Ok(read_counted(text, count));
+        }
+        Manifest::parse_tree(text)
+    }
+
+    /// data.toml's `text`, with no byte-order mark, read by the parser into its tree first.
+    fn parse_tree(text: &str) -> Result<Manifest, Error> {
         let document = Document::parse(text).map_err(|err| not_toml(text, &err))?;
         let root = document.as_table();
         let reader = Reader {
@@ -358,64 +428,31 @@ pub(crate) fn read_plain(text: &str) -> Option<Manifest> {
     let mut datasets = BTreeMap::new();
     let mut open: Option<(String, Option<String>)> = None;
     let mut required = false;
-    for line in text.split_inclusive('\n') {
-        // a carriage return ends a line only before a line feed
-        let line = line
-            .strip_suffix('\n')
-            .map_or(line, |line| line.strip_suffix('\r').unwrap_or(line));
-        let line = line.trim_matches([' ', '\t']);
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('#') {
-            if line.contains(|c: char| c.is_control() && c != '\t') {
-                return None;
+    for line in plain_lines(text) {
+        match plain_line(line)? {
+            Plain::Nothing => {}
+            Plain::Table(name) => {
+                put_plain(&mut datasets, open.take())?;
+                if datasets.contains_key(name) {
+                    return None;
+                }
+                open = Some((name.to_owned(), None));
             }
-            continue;
-        }
-        if let Some(name) = line
-            .strip_prefix("[datasets.")
-            .and_then(|rest| rest.strip_suffix(']'))
-        {
-            put_plain(&mut datasets, open.take())?;
-            // a bare key of valid name characters, so no quote, dot or space can nest a table
-            let bare = name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
-            if !bare || name::dataset_name_problem(name).is_some() || datasets.contains_key(name) {
-                return None;
+            Plain::Ref(value) => {
+                let (_, reference) = open.as_mut()?;
+                if reference.is_some() {
+                    return None;
+                }
+                *reference = Some(value.to_owned());
             }
-            open = Some((name.to_owned(), None));
-            continue;
-        }
-        let Some((_, reference)) = open.as_mut() else {
             // above the tables, only a range the parser lets this fetchloom through
-            let value = line
-                .strip_prefix(required::KEY)
-                .and_then(|rest| rest.strip_prefix(" = \""))
-                .and_then(|rest| rest.strip_suffix('"'))?;
-            if required || value.contains(['"', '\\']) || value.contains(char::is_control) {
-                return None;
+            Plain::Required(range) => {
+                if open.is_some() || required || !allowed(range) {
+                    return None;
+                }
+                required = true;
             }
-            let range = required::Range::parse(value).ok()?;
-            if range.verdict(required::RUNNING) != required::Verdict::Allowed {
-                return None;
-            }
-            required = true;
-            continue;
-        };
-        let value = line
-            .strip_prefix("ref = \"")
-            .and_then(|rest| rest.strip_suffix('"'))?;
-        // no escape or quote, so the string is its text
-        if reference.is_some() || value.contains(['"', '\\']) || value.contains(char::is_control) {
-            return None;
         }
-        let value = value.trim();
-        if value.is_empty() {
-            return None;
-        }
-        *reference = Some(value.to_owned());
     }
     put_plain(&mut datasets, open)?;
     Some(Manifest {
@@ -450,10 +487,299 @@ fn put_plain(
             path: None,
             at: None,
             place: true,
-            lines: BTreeMap::new(),
+            lines: Lines::default(),
         },
     );
     Some(())
+}
+
+/// one line of data.toml of a kind `add` writes, as [`plain_line`] reads it.
+enum Plain<'t> {
+    /// a blank line or a comment.
+    Nothing,
+    /// `[datasets.<name>]`, of a bare name that is a valid dataset name.
+    Table(&'t str),
+    /// `ref = "<reference>"`, a string with no escape, quote or control character, trimmed.
+    Ref(&'t str),
+    /// `required_version = "<range>"`, a string of the same kind, untrimmed.
+    Required(&'t str),
+}
+
+/// the lines of data.toml's `text` without their endings: a carriage return ends a line only
+/// before a line feed, as the parser reads it.
+fn plain_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split_inclusive('\n').map(|line| {
+        line.strip_suffix('\n')
+            .map_or(line, |line| line.strip_suffix('\r').unwrap_or(line))
+    })
+}
+
+/// `line` as one of the kinds `add` writes, which the parser reads alike; none for any other.
+fn plain_line(line: &str) -> Option<Plain<'_>> {
+    let line = line.trim_matches([' ', '\t']);
+    if line.is_empty() {
+        return Some(Plain::Nothing);
+    }
+    if line.starts_with('#') {
+        return (!line.contains(|c: char| c.is_control() && c != '\t')).then_some(Plain::Nothing);
+    }
+    if let Some(name) = line
+        .strip_prefix("[datasets.")
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        // a bare key of valid name characters, so no quote, dot or space can nest a table
+        let bare = name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+        return (bare && name::dataset_name_problem(name).is_none()).then_some(Plain::Table(name));
+    }
+    if let Some(reference) = plain_string(line, "ref") {
+        let reference = reference.trim();
+        return (!reference.is_empty()).then_some(Plain::Ref(reference));
+    }
+    plain_string(line, required::KEY).map(Plain::Required)
+}
+
+/// whether `range`, a `required_version`, is a range of versions this fetchloom is in.
+fn allowed(range: &str) -> bool {
+    required::Range::parse(range)
+        .is_ok_and(|range| range.verdict(required::RUNNING) == required::Verdict::Allowed)
+}
+
+/// the text of `line` when it is `key = "<text>"`, a string with no escape, quote or control
+/// character, which is its own text.
+fn plain_string<'t>(line: &'t str, key: &str) -> Option<&'t str> {
+    let value = line
+        .strip_prefix(key)?
+        .strip_prefix(" = \"")?
+        .strip_suffix('"')?;
+    (!value.contains(['"', '\\']) && !value.contains(char::is_control)).then_some(value)
+}
+
+/// how many datasets data.toml's `text` holds when every line is one [`plain_line`] reads, in
+/// the order `add` writes them: a `required_version` this fetchloom is in above the tables, once
+/// at most, and a ref in each table, once, no name twice. none for any other text.
+fn plain_count(text: &str) -> Option<usize> {
+    let mut count = 0;
+    let mut open = false;
+    let mut required = false;
+    let mut last: Option<&str> = None;
+    let mut ascending = true;
+    for line in plain_lines(text) {
+        match plain_line(line)? {
+            Plain::Nothing => {}
+            Plain::Table(name) => {
+                if open {
+                    return None;
+                }
+                ascending &= last.is_none_or(|last| last < name);
+                last = Some(name);
+                count += 1;
+                open = true;
+            }
+            Plain::Ref(_) if open => open = false,
+            Plain::Ref(_) => return None,
+            Plain::Required(range) => {
+                if count > 0 || required || !allowed(range) {
+                    return None;
+                }
+                required = true;
+            }
+        }
+    }
+    if open {
+        return None;
+    }
+    // names out of order are sorted to find one written twice, which only the parser refuses
+    if !ascending {
+        let mut names: Vec<&str> = plain_lines(text)
+            .filter_map(|line| match plain_line(line) {
+                Some(Plain::Table(name)) => Some(name),
+                _ => None,
+            })
+            .collect();
+        names.sort_unstable();
+        if names.windows(2).any(|pair| pair[0] == pair[1]) {
+            return None;
+        }
+    }
+    Some(count)
+}
+
+/// [`read_counted`] of data.toml's `text` when [`plain_count`] reads it; none for any other text.
+#[cfg(test)]
+pub(crate) fn read_light(text: &str) -> Option<Manifest> {
+    plain_count(text).map(|count| read_counted(text, count))
+}
+
+/// [`Manifest::parse`] of data.toml's `text`, with no byte-order mark, which holds only what `add`
+/// writes, as [`plain_count`] found it with `count` datasets: the same manifest, each entry with
+/// the select its link implies and its ref's line cited, read line by line with no TOML tree.
+/// every line is checked before any is kept.
+fn read_counted(text: &str, count: usize) -> Manifest {
+    let mut read = Vec::with_capacity(count);
+    let mut open = None;
+    for (at, line) in plain_lines(text).enumerate() {
+        match plain_line(line) {
+            Some(Plain::Table(name)) => open = Some(name),
+            Some(Plain::Ref(reference)) => {
+                if let Some(name) = open.take() {
+                    read.push((name.to_owned(), light_entry(reference, at + 1)));
+                }
+            }
+            _ => {}
+        }
+    }
+    Manifest {
+        data_dir: DATA_DIR.to_owned(),
+        // made from the whole list, its nodes are full, not half full as one by one in order
+        datasets: read.into_iter().collect(),
+    }
+}
+
+/// the most memory the parser and the manifest made beside it took for one item of data.toml, a
+/// table, a key and its value, a value in an array or an inline table, of the shapes measured
+/// with `toml_edit` 0.25: 1,089 bytes for tables of dotted keys, 1,066 for the tables `add`
+/// writes, with their manifest.
+const PER_ITEM: u64 = 1_100;
+/// what the parser holds for each byte of the text while it reads it, items aside.
+const PARSER_PER_BYTE: u64 = 8;
+/// what [`read_counted`] takes a dataset at its peak: its entry in the list it makes and in the map
+/// made from it, held together for a moment, its name, ref and cited line.
+const LIGHT_PER_DATASET: u64 = 1_100;
+/// what the manifest holds of a dataset once read: its entry in the map, its name, ref and lines.
+const HELD_PER_DATASET: u64 = 1_000;
+
+/// what reading data.toml's `text` with the parser takes of memory at its peak, the text with it.
+pub(crate) fn parse_weight(text: &str) -> u64 {
+    let bytes = text.len() as u64;
+    bytes
+        .saturating_add(bytes.saturating_mul(PARSER_PER_BYTE))
+        .saturating_add(items(text).saturating_mul(PER_ITEM))
+}
+
+/// what [`read_counted`] takes of memory at its peak for `count` datasets of data.toml's `text`.
+fn light_weight(text: &str, count: usize) -> u64 {
+    (text.len() as u64).saturating_add((count as u64).saturating_mul(LIGHT_PER_DATASET))
+}
+
+/// what reading data.toml's `text` as [`read_plain`] reads it takes of memory at its peak: as
+/// [`read_counted`], a dataset for each table it may hold.
+pub(crate) fn plain_weight(text: &str) -> u64 {
+    light_weight(text, text.matches("[datasets.").count())
+}
+
+/// what a merge keeps of data.toml's `text` once read, while it parses the next: its manifest
+/// and each dataset's own text, about twice the text and [`HELD_PER_DATASET`] for each dataset it
+/// may hold, which each has a `=` of its own for its ref, outside strings and comments.
+pub(crate) fn kept(text: &str) -> u64 {
+    (text.len() as u64)
+        .saturating_mul(2)
+        .saturating_add(counted(text, b"=").saturating_mul(HELD_PER_DATASET))
+}
+
+/// what `manifest`, read from data.toml's `text`, holds with that text while the run goes on.
+pub(crate) fn held(text: &str, manifest: &Manifest) -> u64 {
+    (text.len() as u64)
+        .saturating_add((manifest.datasets.len() as u64).saturating_mul(HELD_PER_DATASET))
+}
+
+/// how many items the parser may build of `text`: each table, key and value, value in an array
+/// and inline table takes a `=`, `[`, `{`, `,` or a dotted key's `.` of its own, outside strings
+/// and comments, so their count bounds them.
+fn items(text: &str) -> u64 {
+    counted(text, b"=[{,.")
+}
+
+/// how many of the bytes `tokens` `text` holds outside strings and comments.
+fn counted(text: &str, tokens: &[u8]) -> u64 {
+    let bytes = text.as_bytes();
+    let mut count = 0;
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        at = match byte {
+            b'#' => bytes[at..]
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(bytes.len(), |end| at + end),
+            b'"' | b'\'' => string_end(bytes, at),
+            byte if tokens.contains(&byte) => {
+                count += 1;
+                at + 1
+            }
+            _ => at + 1,
+        };
+    }
+    count
+}
+
+/// where the string that opens at `at` in `bytes` ends: past its closing quote, or at the end of
+/// its line when a one-line string is left open. three quotes open and close a multi-line string,
+/// and up to two more beside the closing three are its own; a `\` escapes the next byte in a
+/// string of `"`.
+fn string_end(bytes: &[u8], at: usize) -> usize {
+    let quote = bytes[at];
+    let three = [quote; 3];
+    let multi = bytes[at..].starts_with(&three);
+    let mut next = at + if multi { 3 } else { 1 };
+    while let Some(&byte) = bytes.get(next) {
+        if quote == b'"' && byte == b'\\' {
+            next += 2;
+            continue;
+        }
+        if !multi && byte == b'\n' {
+            return next;
+        }
+        if byte == quote && !multi {
+            return next + 1;
+        }
+        if byte == quote && bytes[next..].starts_with(&three) {
+            let mut end = next + 3;
+            while end < next + 5 && bytes.get(end) == Some(&quote) {
+                end += 1;
+            }
+            return end;
+        }
+        next += 1;
+    }
+    bytes.len()
+}
+
+/// the entry of a dataset whose table holds only its `reference`, on line `line` of data.toml,
+/// as the parser reads it.
+fn light_entry(reference: &str, line: usize) -> Entry {
+    let mut lines = Lines::default();
+    // a ref's line may hold a key, so it is cited by its number alone
+    lines.insert("ref", format!("{FILE}:{line}"));
+    Entry {
+        source: Source {
+            reference: reference.to_owned(),
+            select: implied(reference),
+            exclude: Vec::new(),
+            extract: true,
+            decompress: false,
+            members: Members::new(),
+            web_page: false,
+        },
+        copy: false,
+        path: None,
+        at: None,
+        place: true,
+        lines,
+    }
+}
+
+/// the select patterns a link to one file or folder implies, as `add` writes it: that file, or
+/// every file in that folder.
+fn implied(reference: &str) -> Vec<Glob> {
+    let Ok(parsed) = crate::source::Reference::parse(reference) else {
+        return Vec::new();
+    };
+    parsed
+        .select()
+        .iter()
+        .filter_map(|pattern| Glob::new(pattern).ok())
+        .collect()
 }
 
 /// where data.toml may hold a secret, sorted and merged: each ref, whose query can carry a key.
@@ -508,7 +834,7 @@ impl Reader<'_> {
             )
         })?;
         self.known(table, &DATASET_KEYS, &format!(" in datasets.{name}"))?;
-        let mut lines = BTreeMap::new();
+        let mut lines = Lines::default();
         for key in DATASET_KEYS {
             if let Some(span) = table.key(key).and_then(Key::span) {
                 lines.insert(key, self.cite(span.start));
@@ -669,15 +995,8 @@ impl Reader<'_> {
         let mut select = self.patterns(table.get("select"), "select")?;
         // a link to one file or folder means that file or folder, as `add` writes it, unless
         // select says otherwise
-        if select.is_empty()
-            && let Ok(parsed) = crate::source::Reference::parse(&reference)
-        {
-            select.extend(
-                parsed
-                    .select()
-                    .iter()
-                    .filter_map(|pattern| Glob::new(pattern).ok()),
-            );
+        if select.is_empty() {
+            select = implied(&reference);
         }
         let extract = self.boolean(table.get("extract"), "extract", true)?;
         Ok(Source {
@@ -738,7 +1057,7 @@ impl Reader<'_> {
                 &MEMBER_KEYS,
                 &format!(" in datasets.{name}.members.\"{archive}\""),
             )?;
-            let mut lines = BTreeMap::new();
+            let mut lines = Lines::default();
             lines.extend(span.map(|span| ("members", self.cite(span.start))));
             for key in MEMBER_KEYS {
                 if let Some(span) = filter.key(key).and_then(Key::span) {

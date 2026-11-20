@@ -1706,7 +1706,32 @@ const NEAR_MISSES: [&str; 28] = [
     "\r",
 ];
 
-/// [`read_plain`] reads a data.toml only as [`Manifest::parse`] reads it: the data folder and each
+/// the lines a table cites read as the map they replaced: the line a key was given last, none
+/// for a key never given, and none at all until one is given and once cleared.
+#[test]
+fn cited_lines_read_as_a_map_of_them() {
+    let mut lines = Lines::default();
+    lines.insert("ref", "data.toml:1".to_owned());
+    lines.insert("ref", "data.toml:2".to_owned());
+    assert_eq!(lines.get("ref").map(String::as_str), Some("data.toml:2"));
+    let mut rng = fastrand::Rng::with_seed(6);
+    for _ in 0..500 {
+        let (mut map, mut lines) = (BTreeMap::new(), Lines::default());
+        for at in 0..rng.usize(0..12) {
+            let key = DATASET_KEYS[rng.usize(..4)];
+            map.insert(key, format!("data.toml:{at}"));
+            lines.insert(key, format!("data.toml:{at}"));
+        }
+        for key in DATASET_KEYS.into_iter().chain(["members", "nothing"]) {
+            assert_eq!(lines.get(key), map.get(key), "{key}");
+        }
+        assert_eq!(lines.is_empty(), map.is_empty());
+        lines.clear();
+        assert!(lines.is_empty());
+    }
+}
+
+/// [`read_plain`] reads a data.toml only as the parser reads it: the data folder and each
 /// dataset's name and ref. tables `add` writes, some lines swapped for near misses, check it; what
 /// it declines goes to the parser.
 #[test]
@@ -1751,7 +1776,7 @@ fn a_plain_data_toml_reads_as_the_parser_reads_it() {
         if text.contains("required_version") {
             required_plain += 1;
         }
-        let whole = Manifest::parse(&text)
+        let whole = Manifest::parse_tree(text.strip_prefix('\u{feff}').unwrap_or(&text))
             .unwrap_or_else(|error| panic!("{text:?} read plain, but {}", error.message));
         assert_eq!(plain.data_dir, whole.data_dir, "{text:?}");
         let names = |manifest: &Manifest| manifest.datasets.keys().cloned().collect::<Vec<_>>();
@@ -1797,6 +1822,187 @@ fn a_plain_data_toml_reads_as_the_parser_reads_it() {
     .unwrap();
     let plain = read_plain(&added).unwrap_or_else(|| panic!("{added:?} is not read plain"));
     assert_eq!(plain.datasets.keys().collect::<Vec<_>>(), ["iris", "paper"]);
+}
+
+/// what the parser built of a table: each table in it, of a header or of a dotted key, each key
+/// and its value, each value in an array and each inline table, as [`items`] means them.
+fn built(table: &dyn TableLike) -> u64 {
+    fn value(of: &Value) -> u64 {
+        match of {
+            Value::Array(array) => array.iter().map(|inside| 1 + value(inside)).sum(),
+            Value::InlineTable(table) => table.iter().map(|(_, inside)| 1 + value(inside)).sum(),
+            _ => 0,
+        }
+    }
+    table
+        .iter()
+        .map(|(_, item)| match item {
+            Item::Table(inside) => 1 + built(inside),
+            Item::Value(inside) => 1 + value(inside),
+            Item::ArrayOfTables(tables) => tables.iter().map(|inside| 1 + built(inside)).sum(),
+            Item::None => 0,
+        })
+        .sum()
+}
+
+/// the items [`items`] counts outside strings and comments are at least what the parser builds:
+/// tables of every kind, dotted keys, arrays nested and inline tables, beside strings of every
+/// kind and comments holding `=`, `[`, `{`, `,`, `.`, quotes and escapes, which count none.
+#[test]
+fn the_items_counted_bound_what_the_parser_builds() {
+    let texts = [
+        "[datasets.iris]\nref = \"https://example.org/iris.csv?a=1,b=[2]\"\n",
+        "[datasets.eeg]\nref = 'zenodo:1'\nselect = [\"**/*.edf\", 'participants.tsv']\n[datasets.eeg.members.\"raw/b.tar.gz\"]\nexclude = [\"old/*\"]\n",
+        "a.b.c.d = 1\n[x.y.z]\nq.r = { s = 1, t = [1, [2, {u = 3}]], v.w = 'x' }\n",
+        "[[aot]]\nk = 1\n[[aot]]\n[[aot.inner]]\nm = [[], [[]], {}]\n",
+        "s = \"\"\"\nx = [1, 2]\n\\\"\"\" . = [ { ,\n\"\"\"\"\"\nt = '''\n[a.b] = ,\n'''''\nu = 1 # v = [w.x, {y}]\n",
+        "e = \"a\\\\\" # still a comment . = [\nf = \"\\\"\" # ' . = [\ng = 'lit\\' # \" . =\n",
+        "\"quoted.key\" = 1\n'lit.key' = { \"a.b\" = 2 }\n[\"t.u\".'v.w']\nx = 1.5\ny = 1979-05-27T07:32:00.999Z\n",
+        "# only a comment, with = [ { , . inside\n",
+        "",
+    ];
+    for text in texts {
+        let document = Document::parse(text).unwrap_or_else(|error| panic!("{text:?}: {error}"));
+        let built = built(document.as_table());
+        assert!(items(text) >= built, "{text:?}: {} < {built}", items(text));
+    }
+    assert_eq!(items("s = \"x.y=[{,\" # z.w=[{,\n"), 1);
+    assert_eq!(items("s = \"\"\"\nx.y = [ {,\n\"\"\"\"\"\n"), 1);
+    assert_eq!(items("s = '''\nx.y = [{,\n'''''\n"), 1);
+    assert_eq!(items("s = \"a\\\".b = [\" # c\n"), 1);
+    assert_eq!(items("s = 'a\\'.b"), 2);
+    let added = (0..300).fold(String::new(), |mut text, at| {
+        let _ = write!(
+            text,
+            "[datasets.d{at:03}]\nref = \"https://example.org/d.csv?k=1,2\"\n"
+        );
+        text
+    });
+    assert_eq!(items(&added), 900);
+    assert_eq!(
+        built(Document::parse(added.as_str()).unwrap().as_table()),
+        601
+    );
+}
+
+/// what a merge keeps of a data.toml is at least what its manifest holds, however its tables are
+/// spelled: quoted or spaced headers, dotted keys, inline tables, and the tables `add` writes.
+#[test]
+fn a_merge_keeps_at_least_what_a_read_holds() {
+    let added = (0..300).fold(String::new(), |mut text, at| {
+        let _ = write!(text, "[datasets.d{at:03}]\nref = \"zenodo:{at}\"\n");
+        text
+    });
+    for text in [
+        "[\"datasets\".\"iris\"]\nref = \"zenodo:1\"\n",
+        "[ datasets.iris ]\nref = \"zenodo:1\"\n",
+        "[datasets.\"iris\"]\nref = \"zenodo:1\"\n[datasets.a]\nref = 'zenodo:2'\n",
+        "datasets.iris.ref = \"zenodo:1\"\ndatasets.a.ref = \"zenodo:2\"\n",
+        "[datasets]\niris = { ref = \"zenodo:1\" }\na = { ref = \"zenodo:2\", select = [\"*.csv\"] }\n",
+        added.as_str(),
+    ] {
+        let read =
+            Manifest::parse(text).unwrap_or_else(|error| panic!("{text:?}: {}", error.message));
+        assert!(!read.datasets.is_empty(), "{text:?}");
+        let (kept, held) = (kept(text), held(text, &read));
+        assert!(kept >= held, "{text:?}: {kept} < {held}");
+    }
+}
+
+/// refs whose links imply a select, besides [`PLAIN_LINES`], and lines of the kinds `add` writes
+/// but for a space no TOML parser reads as one, or a carriage return alone.
+const LIGHT_LINES: [&str; 3] = [
+    "ref = \"https://huggingface.co/datasets/HuggingFaceFW/fineweb/tree/main/sample/10BT\"",
+    "ref = \"https://huggingface.co/datasets/org/name/blob/main/data[1].csv\"",
+    "ref = \"https://dandiarchive.org/dandiset/000027/draft/files?location=sub-RAT123%2F\"",
+];
+const LIGHT_MISSES: [&str; 9] = [
+    "\u{a0}ref = \"zenodo:1\"",
+    "ref = \"zenodo:1\"\u{3000}",
+    "ref\u{a0}= \"zenodo:1\"",
+    "[datasets.iris]\u{2003}",
+    "\u{feff}",
+    "\u{2028}",
+    "ref = \"zenodo:1\"\rref = \"zenodo:2\"",
+    "# a note\r# another",
+    "ref = \"zenodo:1\"\r",
+];
+
+/// [`read_light`] reads a data.toml only into the manifest the parser gives, every field
+/// of every entry alike, the line each cites and the select its link implies included, and makes
+/// none of any other text: near misses, spaces of other kinds, lone carriage returns, a name
+/// twice, and a long text whose last line is of another kind, which the parser reads.
+#[test]
+fn a_light_read_is_the_parsers_read() {
+    let mut rng = fastrand::Rng::with_seed(5);
+    let (mut light, mut implied, mut declined) = (0, 0, 0);
+    let lines: Vec<&str> = PLAIN_LINES.into_iter().chain(LIGHT_LINES).collect();
+    let misses: Vec<&str> = NEAR_MISSES.into_iter().chain(LIGHT_MISSES).collect();
+    for round in 0..4_000 {
+        let mut text_lines: Vec<String> = Vec::new();
+        for _ in 0..rng.usize(0..5) {
+            text_lines.push(format!(
+                "[datasets.{}]",
+                PLAIN_NAMES[rng.usize(..PLAIN_NAMES.len())]
+            ));
+            for _ in 0..rng.usize(0..3) {
+                text_lines.push(lines[rng.usize(..lines.len())].to_owned());
+            }
+        }
+        if !text_lines.is_empty() && rng.bool() {
+            let at = rng.usize(..text_lines.len());
+            text_lines[at] = misses[rng.usize(..misses.len())].to_owned();
+        }
+        if round % 3 == 0 {
+            text_lines.insert(
+                0,
+                PLAIN_REQUIRED[rng.usize(..PLAIN_REQUIRED.len())].to_owned(),
+            );
+        }
+        let mut text = text_lines.join(if round % 2 == 0 { "\n" } else { "\r\n" });
+        if rng.bool() {
+            text.push('\n');
+        }
+        if round % 7 == 0 {
+            text.insert(0, '\u{feff}');
+        }
+        let stripped = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let whole = Manifest::parse_tree(stripped);
+        let Some(read) = read_light(stripped) else {
+            declined += usize::from(whole.is_ok());
+            continue;
+        };
+        let whole =
+            whole.unwrap_or_else(|error| panic!("{text:?} read light, but {}", error.message));
+        assert_eq!(format!("{read:#?}"), format!("{whole:#?}"), "{text:?}");
+        light += 1;
+        implied += read
+            .datasets
+            .values()
+            .filter(|entry| !entry.source.select.is_empty())
+            .count();
+    }
+    // a run that read nothing light, or declined only what the parser refuses, would prove less
+    assert!(light > 300, "only {light} texts read light");
+    assert!(implied > 30, "only {implied} implied selects");
+    assert!(declined > 100, "only {declined} parsed texts declined");
+    let long = (0..300).fold(String::new(), |mut long, at| {
+        let _ = write!(long, "[datasets.d{at:03}]\nref = \"zenodo:{at}\"\n\n");
+        long
+    });
+    assert!(read_light(&long).is_some());
+    for last in [
+        "select = [\"*.csv\"]\n",
+        "copy = true\n",
+        "[project]\ndata_dir = \"raw\"\n",
+        "# a note with a \u{85}\n",
+        "[datasets.d000]\nref = \"zenodo:0\"\n",
+    ] {
+        let text = format!("{long}{last}");
+        assert!(read_light(&text).is_none(), "{last:?}");
+        let parsed = Manifest::parse_tree(&text);
+        assert_eq!(parsed.is_ok(), !last.contains("d000"), "{last:?}");
+    }
 }
 
 /// an output's `at` names a folder from the project's top, as a pipeline writes it, and an output
