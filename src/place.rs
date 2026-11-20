@@ -9,7 +9,7 @@ mod schedule;
 mod synced;
 pub(crate) use synced::remember as remember_synced;
 
-use parents::{Location, Parents, Staged};
+use parents::{FolderHandles, Location, Parents, Staged};
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -36,6 +36,15 @@ const THREADS: usize = 8;
 
 /// the fewest items worth a thread of their own, since starting one costs more than a few calls.
 const PER_THREAD: usize = 64;
+
+/// the most flushes that wait on the disk at once on linux, for files flushed one at a time: two
+/// flushed 60 copies a quarter faster than one, and more threads cost a small run about 1 MiB each.
+const FLUSHERS: usize = 2;
+
+/// the most threads a sync's placement into btrfs takes, placing files or naming those that waited
+/// for its flush: each create, clone and rename there updates the same trees, and past a few
+/// threads placing took longer and more cpu.
+const BTRFS_THREADS: usize = 3;
 
 /// hashing this many bytes repays starting a worker even for a short file list.
 const HASH_BYTES: u64 = 4 << 20;
@@ -89,6 +98,9 @@ pub(crate) struct Placer {
     /// whether the root itself must be a real folder, as a project's data folder must. a folder
     /// someone named for `get` may be a link to one.
     checks_root: bool,
+    /// whether placing takes the thread counts measured for sync's placement, which only sync's
+    /// placer asks for, as `get` was not measured with them.
+    sync_threads: bool,
     /// folders under the root already seen to be real folders, not links.
     folders: HashSet<PathBuf>,
     synced: Option<&'static str>,
@@ -112,6 +124,9 @@ pub(crate) struct Placer {
     /// what every clone does instead of asking the filesystem, as a disk that clones would.
     #[cfg(all(test, target_os = "linux"))]
     clone_with: Option<fn(&File, &File) -> io::Result<()>>,
+    /// what a test sees of each new file [`Placer::flush_new`] flushes, just before the flush.
+    #[cfg(test)]
+    flushing: Option<Box<Flushing>>,
     /// on linux 5.8 and later, the root's filesystem, opened before the first copy so one syncfs
     /// flushes every copy and reports a write-back that failed since. a flush per copy cost 33
     /// times the placing of 10,000 small copies.
@@ -125,6 +140,9 @@ pub(crate) struct Placer {
 
 #[cfg(test)]
 type Observation = dyn Fn(&Metadata) + Send + Sync;
+
+#[cfg(test)]
+type Flushing = dyn Fn(&File) + Send + Sync;
 
 #[cfg(test)]
 type Swap = Box<dyn FnOnce(&Path)>;
@@ -335,11 +353,14 @@ impl Placer {
             link_refusal: None,
             #[cfg(all(test, target_os = "linux"))]
             clone_with: None,
+            #[cfg(test)]
+            flushing: None,
             threads: Threads::default(),
             stop: Arc::default(),
             root,
             opened_at: None,
             checks_root: true,
+            sync_threads: false,
             folders: HashSet::new(),
             synced,
             can_reflink: AtomicBool::new(first == Method::Reflink),
@@ -361,6 +382,14 @@ impl Placer {
         self
     }
 
+    /// places with the thread counts measured for sync's placement, the one caller that asks: at
+    /// most [`BTRFS_THREADS`] on btrfs, and on linux a run of files that each flush on their own on
+    /// up to [`FLUSHERS`] threads.
+    pub(crate) fn with_sync_threads(mut self) -> Placer {
+        self.sync_threads = true;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn observing(
         mut self,
@@ -368,6 +397,37 @@ impl Placer {
     ) -> Self {
         self.observed = Some(Box::new(observed));
         self
+    }
+
+    /// the most threads the run lets this placer's work take.
+    pub(crate) fn threads(&self) -> Threads {
+        self.threads
+    }
+
+    /// sees each new file [`Placer::flush_new`] flushes, as the flush begins.
+    #[cfg(test)]
+    pub(crate) fn observing_flushes(
+        mut self,
+        seen: impl Fn(&File) + Send + Sync + 'static,
+    ) -> Self {
+        self.flushing = Some(Box::new(seen));
+        self
+    }
+
+    /// flushes `file`, a new file written under a hidden name, before it takes its own.
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "tests see each flush through the placer"
+        )
+    )]
+    pub(crate) fn flush_new(&self, file: &File) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(seen) = &self.flushing {
+            seen(file);
+        }
+        file.sync_all()
     }
 
     pub(crate) fn with_stop(mut self, stop: Arc<Stop>) -> Placer {
@@ -409,7 +469,7 @@ impl Placer {
         writable: bool,
     ) -> io::Result<Method> {
         self.check_folders(destination, true)?;
-        match self.put(object, destination, writable, false)? {
+        match self.put(object, destination, writable, false, None)? {
             Put::Placed(method, _) => Ok(method),
             Put::Waiting(method, staged) => staged.publish().map(|_| method),
         }
@@ -418,6 +478,10 @@ impl Placer {
     /// places every order and says how each went, in order, with what `seen` keeps of each file's
     /// metadata, read right after placing it. the first goes alone to learn which methods the
     /// filesystem allows; copies flushed as a batch take their names only after the flush.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "a placement's checks, its thread and flush choices and its publication stay in order in one place"
+    )]
     pub(crate) fn place_all<T: Send>(
         &mut self,
         count: usize,
@@ -428,12 +492,19 @@ impl Placer {
         let mut folders = schedule::Folders::new(count);
         // whether each folder passed its check, so the check runs once per folder, not per file
         let mut checked = Vec::new();
+        // the folder below the root of each file, for the folders a windows batch holds once
+        #[cfg(windows)]
+        let mut relatives = Vec::new();
         let ready = spread((0..count).filter_map(|index| {
             if let Err(err) = self.stop.check_io() {
                 results.push((index, Err(err)));
                 return None;
             }
             let order = order(index);
+            #[cfg(windows)]
+            if let Ok(below) = self.below_root(&order.destination) {
+                relatives.push(below.parent().map(Path::to_path_buf).unwrap_or_default());
+            }
             let (group, first) = folders.record(index, &order.destination);
             if first {
                 checked.push(false);
@@ -452,6 +523,12 @@ impl Placer {
             }
             Some((index, group))
         }));
+        #[cfg(windows)]
+        let held = held_by_batch(&relatives);
+        #[cfg(windows)]
+        let handles = Some(&held);
+        #[cfg(not(windows))]
+        let handles: Option<&FolderHandles> = None;
         let this = &*self;
         let observe = |metadata: &Metadata| {
             #[cfg(test)]
@@ -463,6 +540,12 @@ impl Placer {
         let serial = !ready.is_empty() && this.filesystem().serializes();
         let grouped = folders.finish(serial);
         let threads = grouped.threads(this.threads);
+        // the filesystem is asked only for work, as an empty placement must not latch a failed probe
+        let threads = if this.sync_threads && !ready.is_empty() {
+            placing_threads(threads, this.filesystem())
+        } else {
+            threads
+        };
         // on linux a few copies flush one by one, since one flush of the filesystem also waits
         // for everything other programs wrote there
         let batch = (cfg!(not(target_os = "linux")) || count > crate::volume::MOST_FLUSHED_ALONE)
@@ -472,7 +555,13 @@ impl Placer {
             let _permit = grouped.enter(*index);
             let order = order(*index);
             let placed = this
-                .put(&order.object, &order.destination, order.writable, batch)
+                .put(
+                    &order.object,
+                    &order.destination,
+                    order.writable,
+                    batch,
+                    handles,
+                )
                 .map(|put| match put {
                     Put::Placed(method, metadata) => Put::Placed(method, observe(&metadata)),
                     Put::Waiting(method, staged) => Put::Waiting(method, staged),
@@ -489,8 +578,21 @@ impl Placer {
                     "placed the first file, the rest try the same methods"
                 );
             }
+            // on linux a put that flushes on its own waits on the disk far longer than a thread
+            // takes to start
+            let flushing = cfg!(target_os = "linux")
+                && this.sync_threads
+                && !batch
+                && placed
+                    .1
+                    .as_ref()
+                    .is_ok_and(|placed| flushes_alone(placed.method()));
             done.push(placed);
-            done.extend(run_all(rest, threads, put));
+            done.extend(if flushing {
+                run_flushing(rest, threads, put)
+            } else {
+                run_all(rest, threads, put)
+            });
         }
         let mut waiting = Vec::new();
         for (index, placed) in done {
@@ -519,9 +621,13 @@ impl Placer {
         destination: &Path,
         writable: bool,
         batch: bool,
+        handles: Option<&FolderHandles>,
     ) -> io::Result<Put<Metadata>> {
         self.stop.check_io()?;
-        let location = Arc::new(self.location(destination, false)?);
+        let location = Arc::new(match handles {
+            Some(handles) => self.location_kept(handles, destination)?,
+            None => self.location(destination, false)?,
+        });
         let early_hardlink = cfg!(windows)
             && !writable
             && self.synced.is_none()
@@ -1190,6 +1296,15 @@ impl Placer {
         self.parents.locate(root, &below, self.checks_root, make)
     }
 
+    /// [`Placer::location`] of a file of the batch whose folders `handles` counts, making no
+    /// folder: the folders on its way are held once for the batch's files there.
+    fn location_kept(&self, handles: &FolderHandles, destination: &Path) -> io::Result<Location> {
+        let below = self.below_root(destination)?;
+        let root = self.opened_at.as_deref().unwrap_or(&self.root);
+        self.parents
+            .locate_kept(handles, root, &below, self.checks_root)
+    }
+
     fn can_hardlink(&self) -> Option<bool> {
         if let Some(links) = self.links.get() {
             return Some(*links);
@@ -1301,6 +1416,43 @@ pub(crate) fn run_all<T: Sync, R: Send>(
     run_work(items, workers(items.len(), cap), None, job)
 }
 
+/// runs `job` on every item as [`run_all`] does, for jobs that each wait on a flush of the disk,
+/// which repay a thread of their own from the second item.
+pub(crate) fn run_flushing<T: Sync, R: Send>(
+    items: &[T],
+    cap: Threads,
+    job: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    run_work(items, flushers(items.len(), cap), None, job)
+}
+
+/// runs `job` on every item as [`run_flushing`] does until one fails: no item past the first failure
+/// in the items' order starts, and every item before it finishes, so that failure is among the
+/// results, as when the items run in turn, with at most a few begun past it.
+pub(crate) fn run_flushing_until_failure<T: Sync, R: Send, E: Send>(
+    items: &[T],
+    cap: Threads,
+    job: impl Fn(&T) -> Result<R, E> + Sync,
+) -> Vec<Option<Result<R, E>>> {
+    run_until_failure(items, flushers(items.len(), cap), job)
+}
+
+/// how many threads flush `items` files that each flush on their own.
+fn flushers(items: usize, cap: Threads) -> usize {
+    let threads = crate::threads::available_parallelism().map_or(1, NonZero::get);
+    cap.limit(threads.min(FLUSHERS).min(items))
+}
+
+/// whether a file placed by `method` outside a batch flushed on its own: a copy does, and on linux
+/// a clone, whose blocks a crash could otherwise lose.
+fn flushes_alone(method: Method) -> bool {
+    match method {
+        Method::Copy => true,
+        Method::Reflink => cfg!(target_os = "linux"),
+        Method::Hardlink => false,
+    }
+}
+
 /// runs `job` on every item in order on up to [`THREADS`] workers, one per `per` items, for
 /// coarse items such as the cache's 256 fan folders, each holding many objects.
 pub(crate) fn run_coarse<T: Sync, R: Send>(
@@ -1336,6 +1488,43 @@ pub(crate) fn run_hashes<T: Sync, R: Send>(
     )
 }
 
+/// runs `job` on every item as [`run_hashes`] does, `bytes` in all, until one fails: no item past
+/// the first failure in the items' order starts, and every item before it finishes, so that
+/// failure is among the results, as when the items run in turn, with at most a few begun past it.
+pub(crate) fn run_hashes_until_failure<T: Sync, R: Send, E: Send>(
+    items: &[T],
+    bytes: u64,
+    cap: Threads,
+    job: impl Fn(&T) -> Result<R, E> + Sync,
+) -> Vec<Option<Result<R, E>>> {
+    let processors = crate::threads::available_parallelism().map_or(1, NonZero::get);
+    run_until_failure(
+        items,
+        hash_workers(items.len(), bytes, processors, cap),
+        job,
+    )
+}
+
+/// runs `job` on every item on `threads` workers until one fails: the items are taken in order, no
+/// item past the first failure in their order starts, and every item before it finishes.
+fn run_until_failure<T: Sync, R: Send, E: Send>(
+    items: &[T],
+    threads: usize,
+    job: impl Fn(&T) -> Result<R, E> + Sync,
+) -> Vec<Option<Result<R, E>>> {
+    let failed = AtomicUsize::new(usize::MAX);
+    run_work_indexed(items, threads, None, |index, item| {
+        if index > failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let done = job(item);
+        if done.is_err() {
+            failed.fetch_min(index, Ordering::Relaxed);
+        }
+        Some(done)
+    })
+}
+
 /// small ceilings keep their existing hash-buffer count; larger groups can spend spare CPUs.
 fn hash_workers(items: usize, bytes: u64, processors: usize, cap: Threads) -> usize {
     let by_count = items / PER_THREAD;
@@ -1355,6 +1544,16 @@ fn run_work<T: Sync, R: Send>(
     ahead: Option<&ReadAhead<'_, T>>,
     job: impl Fn(&T) -> R + Sync,
 ) -> Vec<R> {
+    run_work_indexed(items, threads, ahead, |_, item| job(item))
+}
+
+/// [`run_work`] for a job that is told each item's index too.
+fn run_work_indexed<T: Sync, R: Send>(
+    items: &[T],
+    threads: usize,
+    ahead: Option<&ReadAhead<'_, T>>,
+    job: impl Fn(usize, &T) -> R + Sync,
+) -> Vec<R> {
     let take = |index: usize| {
         if let Some(ahead) = ahead {
             ahead.took(index);
@@ -1363,7 +1562,7 @@ fn run_work<T: Sync, R: Send>(
     };
     if threads < 2 {
         return (0..items.len())
-            .map_while(|index| take(index).map(&job))
+            .map_while(|index| take(index).map(|item| job(index, item)))
             .collect();
     }
     let next = AtomicUsize::new(0);
@@ -1378,7 +1577,7 @@ fn run_work<T: Sync, R: Send>(
                         let Some(item) = take(index) else {
                             return done;
                         };
-                        done.push((index, job(item)));
+                        done.push((index, job(index, item)));
                     }
                 })
             })
@@ -1485,6 +1684,17 @@ fn cold<T>(_: &[T], _: FilePath<'_, T>) -> bool {
     false
 }
 
+/// the folders a windows batch of files at `relatives`, below the root, holds once, from the first
+/// file placed in each to the last.
+#[cfg(windows)]
+fn held_by_batch(relatives: &[PathBuf]) -> FolderHandles {
+    tracing::debug!(
+        files = relatives.len(),
+        "the batch holds each folder once for its files"
+    );
+    FolderHandles::of(relatives.iter().map(PathBuf::as_path))
+}
+
 /// `results`, each tagged with the index of its item among `count`, in the order of the items.
 /// each result moves twice, where sorting 100,000 large results moved each many times.
 fn in_order<R>(count: usize, results: impl IntoIterator<Item = (usize, R)>) -> Vec<R> {
@@ -1495,6 +1705,16 @@ fn in_order<R>(count: usize, results: impl IntoIterator<Item = (usize, R)>) -> V
         }
     }
     slots.into_iter().flatten().collect()
+}
+
+/// the most threads placing into `filesystem` takes, within `threads`: at most [`BTRFS_THREADS`]
+/// on btrfs.
+fn placing_threads(threads: Threads, filesystem: Filesystem) -> Threads {
+    if filesystem == Filesystem::Btrfs {
+        threads.at_most(BTRFS_THREADS)
+    } else {
+        threads
+    }
 }
 
 /// how many threads share `items` items of work.

@@ -911,7 +911,8 @@ pub(crate) fn run() -> ExitCode {
     let output = Output::new(style, level, global.json, logs.on_stderr())
         .without_hints(crate::machine::is_on(&var, "FETCHLOOM_NO_HINTS"))
         .with_progress(global.progress)
-        .fitted(crate::output::story_columns());
+        .fitted(crate::output::story_columns())
+        .started_at(started);
     let mut context = Context::new(output);
     if let Some(refused) = &logs.refused {
         context.output.warn(Warning::TraceUnwritable, refused);
@@ -2073,6 +2074,24 @@ mod tests {
             .count();
         assert_eq!(about, 1, "{told:?}");
         assert!(!told.iter().any(|text| text.contains("abc")), "{told:?}");
+    }
+
+    /// a command's network lets a source's walk of folders ask a host for as many at once as the
+    /// host takes requests.
+    #[test]
+    fn a_walk_of_folders_asks_as_many_at_once_as_its_host_takes() {
+        use crate::net::Api as _;
+        let tree = url::Url::parse("https://openneuro.org/crn/graphql").unwrap();
+        assert_eq!(quiet(true).net().walk_window(&tree), net::HOST_JOBS);
+    }
+
+    /// a command's network lets a listing ask a host for as many of its numbered pages at once
+    /// as the host takes requests.
+    #[test]
+    fn a_listing_asks_as_many_numbered_pages_at_once_as_its_host_takes() {
+        use crate::net::Api as _;
+        let files = url::Url::parse("https://datadryad.org/api/v2/versions/1/files").unwrap();
+        assert_eq!(quiet(true).net().pages_window(&files), net::HOST_JOBS);
     }
 
     /// keys are looked for when a request first needs one, so a settled sync reads no key files.
