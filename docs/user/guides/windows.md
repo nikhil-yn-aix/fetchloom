@@ -29,6 +29,10 @@ error: windows has not finished giving D:\docs-sample\.fetchloom\.gitignore its 
 
 restart windows, then run the command again. the files fetchloom finished before the lock-up stay in the cache, so the next run does not download them again. until the restart the window may stay open, and other programs that use the drive may wait too. fetchloom's [tests on a new ReFS volume](../../dev/engineering/ci.md#filesystem-runs) met this about once in 160 runs, each within a minute of the volume's format.
 
+## ReFS on windows server 2022
+
+windows server 2022's ReFS, version 3.7, refuses the flag that lets a program delete a read-only file in one step, which later versions accept. fetchloom clears a file's read-only mark first where it can, so adding and placing work there. it can't for a file with a second name: the mark belongs to the file, not the name, and a file placed as a link to the cache shares it with the cache's copy. so `copy = true`, `remove` and `cache gc` can stop there with `permission was denied`. keep the cache and the project on NTFS there, or use the ReFS of windows 11 or windows server 2025.
+
 ## short name
 
 the installer also makes `fl.exe` beside `fetchloom.exe`, made again on every install so it never runs an old version. `fl sync` runs `fetchloom sync` in cmd and other shells. powershell runs an alias before any program, and there `fl` is the alias of `Format-List`, so type `fl.exe sync`, or give `fl` to fetchloom in your powershell profile:
@@ -57,6 +61,17 @@ do not make a managed hardlink writable to edit it. set `copy = true` on the dat
 ## red text in windows powershell
 
 fetchloom writes its progress and results to stderr. windows powershell 5.1 shows stderr as red `NativeCommandError` text when you redirect it with `2>&1`, even when the command worked. the text is harmless; the exit code still tells you whether the command worked. powershell 7, or running without `2>&1`, shows the lines as they are.
+
+## paths with accents in scripts
+
+fetchloom writes its output as utf-8, as cargo, uv and other rust programs do. powershell reads what a program prints with `[Console]::OutputEncoding`, which follows the console's code page, 437 on a new english windows, so `$p = fetchloom path iris` in a folder named `Datos Económicos` gives `Datos Econ├│micos`, and `Test-Path $p` finds nothing. windows powershell 5.1 and powershell 7 both read it so. set utf-8 for the session, or in your `$PROFILE`, before you capture a path:
+
+```powershell
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$p = fetchloom path iris
+```
+
+in cmd, run `chcp 65001` before a `for /f` that captures one. `--json` needs neither: its document is ASCII, with every other character written as a `\u` escape, so `(fetchloom --json path iris | ConvertFrom-Json).result.path` is right under any code page.
 
 ## commands in help lines
 
