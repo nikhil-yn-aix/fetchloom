@@ -73,26 +73,99 @@ class FixtureTests(unittest.TestCase):
         self.assertNotEqual(a, fixtures.content(17, "b", 4096))
         self.assertGreater(len(set(a)), 240)
 
-    def test_cases_use_only_design_profiles(self):
-        cases = fixtures.case_specs(["lan", "home"], ["s1", "s3", "s7"], False)
-        self.assertEqual([(c["profile"], c["id"]) for c in cases],
-                         [("lan", "s1"), ("lan", "s3"), ("home", "s1"), ("home", "s7")])
-        self.assertEqual(cases[0]["size"], 1073741824)
-        self.assertEqual(cases[1]["count"], 10000)
+    def test_each_scenario_runs_on_the_links_of_the_design(self):
+        cases = fixtures.case_specs(list(lab.PROFILES), fixtures.ALL_SCENARIOS, False)
+        self.assertEqual(sorted((c["id"], c["profile"]) for c in cases),
+                         sorted([("s1", "home"), ("s1", "poor"), ("s2r", "home"), ("s2r", "poor"), ("s3", "home"),
+                                 ("s3", "lan"), ("s4", "home"), ("s5", "lan"), ("s6", "lan"), ("s7", "home"),
+                                 ("s7", "poor"), ("s8", "home"), ("s9", "lan"), ("s10", "home")]))
+        sized = {(c["id"], c["profile"]): (c["count"], c["size"]) for c in cases}
+        self.assertEqual(sized["s1", "home"], (1, 256 * 1024 * 1024))
+        self.assertEqual(sized["s1", "poor"], (1, 64 * 1024 * 1024))
+        self.assertEqual(sized["s7", "poor"], sized["s1", "poor"])
+        self.assertEqual(sized["s10", "home"], sized["s1", "home"])
+        self.assertEqual(sized["s2r", "home"], (1000, 102400))
+        self.assertEqual(sized["s2r", "poor"], (200, 102400))
+        self.assertEqual(sized["s3", "home"], (10000, 4096))
+        # the resume keeps its whole file in a smoke run, on every link it runs on
+        quick = {(c["id"], c["profile"]): c["size"] for c in fixtures.case_specs(list(lab.PROFILES), ["s1", "s7", "s10"], True)}
+        self.assertEqual(quick, {("s1", "home"): 2 * 1024 * 1024, ("s1", "poor"): 2 * 1024 * 1024,
+                                 ("s7", "home"): 256 * 1024 * 1024, ("s7", "poor"): 64 * 1024 * 1024,
+                                 ("s10", "home"): 256 * 1024 * 1024})
 
-    def test_the_compressed_archive_and_the_large_no_op_run_on_lan(self):
+    def test_the_compressed_archive_runs_at_home_and_the_large_no_op_on_lan(self):
         cases = fixtures.case_specs(["lan", "home"], ["s8", "s9"], False)
-        self.assertEqual([(c["profile"], c["id"], c["base"]) for c in cases], [("lan", "s8", "s8"), ("lan", "s9", "s3")])
+        self.assertEqual([(c["profile"], c["id"], c["base"]) for c in cases], [("lan", "s9", "s3"), ("home", "s8", "s8")])
         [tiny] = fixtures.case_specs(["lan"], ["s3"], False)
-        self.assertEqual((cases[1]["count"], cases[1]["size"]), (tiny["count"], tiny["size"]))
-        self.assertEqual(cases[1]["size"], 4096)
+        self.assertEqual((cases[0]["count"], cases[0]["size"]), (tiny["count"], tiny["size"]))
+        self.assertEqual(cases[0]["size"], 4096)
 
     def test_shaping_splits_roundtrip_and_limits_server(self):
         client, server = lab.shaping("home")
         self.assertIn("10ms", client)
         self.assertIn("10ms", server)
         self.assertNotIn("rate", client)
-        self.assertEqual(server[-2:], ["rate", "100mbit"])
+        self.assertNotIn("limit", client)
+        self.assertEqual(server[-4:], ["rate", "100mbit", "limit", "4250"])
+
+    def test_a_queue_holds_its_time_at_the_rate_beside_the_delay(self):
+        # (0.5 s + 10 ms) at 100 Mbit/s is 4250 packets of 1500 bytes; (1 s + 150 ms) at 10 Mbit/s is 958.3
+        self.assertEqual([lab.queue_limit(name) for name in ("home", "poor", "lan")], [4250, 959, None])
+        recorded = lab.network_profiles()
+        self.assertEqual(recorded["home"], dict(delay_ms=20, loss_percent=0, rate_mbit=100, queue_ms=500, limit_packets=4250))
+        self.assertEqual(recorded["lan"]["limit_packets"], None)
+        self.assertEqual(sorted(recorded), ["home", "lan", "poor"])
+
+    def test_a_dropped_link_loses_every_new_packet_both_ways_and_gets_its_own_loss_back(self):
+        server = ["ip", "netns", "exec", lab.NS]
+        for on, loss in ((True, "100%"), (False, "3%")):
+            with mock.patch.object(lab, "call") as call:
+                lab.blackhole("poor", on)
+            self.assertEqual([c.args[0] for c in call.call_args_list],
+                             [["tc", "qdisc", "change", "dev", lab.CLIENT, "root", "netem", "delay", "150ms", "loss", loss],
+                              [*server, "tc", "qdisc", "change", "dev", lab.SERVER, "root", "netem", "delay", "150ms", "loss", loss,
+                               "rate", "10mbit", "limit", "959"]])
+
+    def test_a_link_drop_comes_back_and_never_outlives_its_run(self):
+        import threading
+        import time
+
+        def watched(fail=None):
+            steps, dropped = [], threading.Event()
+
+            def hole(profile, on):
+                if on is fail:
+                    raise RuntimeError("tc failed")
+                steps.append((profile, on))
+                if on:
+                    dropped.set()
+            return steps, dropped, hole
+
+        # a run that ends during the drop gets its link back as it ends
+        steps, dropped, hole = watched()
+        drop = lab.LinkDrop("home", after=0, length=3600)
+        with mock.patch.object(lab, "blackhole", side_effect=hole):
+            drop.begin(time.monotonic())
+            self.assertTrue(dropped.wait(30))
+            drop.end()
+        self.assertEqual(steps, [("home", True), ("home", False)])
+        self.assertLessEqual(drop.record["dropped_at"], drop.record["restored_at"])
+        self.assertEqual((drop.record["after_seconds"], drop.record["length_seconds"], drop.record["error"]), (0, 3600, None))
+        # one that ends first never sees it
+        steps, dropped, hole = watched()
+        drop = lab.LinkDrop("home", after=3600, length=10)
+        with mock.patch.object(lab, "blackhole", side_effect=hole):
+            drop.begin(time.monotonic())
+            drop.end()
+        self.assertEqual((steps, drop.record["dropped_at"], drop.record["restored_at"]), ([], None, None))
+        # a link that cannot come back is said, for the run to fail on
+        steps, dropped, hole = watched(fail=False)
+        drop = lab.LinkDrop("home", after=0, length=3600)
+        with mock.patch.object(lab, "blackhole", side_effect=hole):
+            drop.begin(time.monotonic())
+            self.assertTrue(dropped.wait(30))
+            drop.end()
+        self.assertEqual((drop.record["restored_at"], drop.record["error"]), (None, "RuntimeError: tc failed"))
 
     def test_forgetting_connections_resets_only_the_lab(self):
         from unittest import mock
@@ -114,13 +187,14 @@ class MeasurementTests(unittest.TestCase):
         def server_shaping():
             return subprocess.check_output(["ip", "netns", "exec", lab.NS, "tc", "qdisc", "show", "dev",
                                             lab.SERVER, "root"], text=True).split()
-        for name in ("poor", "lan", "home", "far", "lan"):
+        for name in ("poor", "lan", "home", "lan"):
             lab.profile(name)
-            rate = lab.PROFILES[name][2]
+            rate = lab.PROFILES[name]["rate_mbit"]
             shown = server_shaping()
             self.assertEqual("rate" in shown, bool(rate), (name, shown))
             if rate:
                 self.assertIn(f"{rate}Mbit", shown, (name, shown))
+                self.assertEqual(shown[shown.index("limit") + 1], str(lab.queue_limit(name)), (name, shown))
 
     @unittest.skipUnless(os.environ.get("FL_BENCH_LAB_CHECKS") == "1", "needs a set-up lab")
     def test_server_answers_a_later_if_modified_since_with_not_modified(self):
@@ -151,6 +225,13 @@ class MeasurementTests(unittest.TestCase):
         with mock.patch.dict(lab.os.environ, inherited, clear=True):
             env = lab.environment()
         self.assertEqual({key for key in inherited if key in env}, {"PATH", "LANG"})
+
+    def test_fetchloom_may_reach_the_lab_server_and_nothing_else_the_shell_allowed(self):
+        # fetchloom refuses a private address that data.toml names unless the setting lists its origin
+        with mock.patch.dict(lab.os.environ, dict(PATH="/usr/bin", FETCHLOOM_ALLOWED_ORIGINS="http://10.0.0.5:9000"), clear=True):
+            env = lab.environment()
+        self.assertEqual(env["FETCHLOOM_ALLOWED_ORIGINS"], "https://lab.flb,https://store.flb")
+        self.assertEqual(tools.Fetchloom("unused").env(Path("/work"))["FETCHLOOM_ALLOWED_ORIGINS"], "https://lab.flb,https://store.flb")
 
     def test_exclusive_lock_rejects_overlapping_runs(self):
         from pathlib import Path
@@ -223,6 +304,7 @@ class MeasurementTests(unittest.TestCase):
         import tools
         root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
         child = root / "child"
+        (root / "project").mkdir()
         try:
             class Slow(tools.Tool):
                 def command(self, scenario, workdir):
@@ -315,7 +397,8 @@ class MeasurementTests(unittest.TestCase):
             '{"request":"GET /a HTTP/2.0","status":206,"bytes":13}',
             '{"request":"GET /other HTTP/1.1","status":200,"bytes":7}',
         ], {"/a"})
-        self.assertEqual(result, {"requests": 3, "bytes_served": 20, "file_bytes_served": 13})
+        self.assertEqual({key: result[key] for key in ("requests", "bytes_served", "file_bytes_served")},
+                         {"requests": 3, "bytes_served": 20, "file_bytes_served": 13})
 
 
 class MetadataTests(unittest.TestCase):
@@ -422,7 +505,7 @@ class ScenarioTests(unittest.TestCase):
                                                      url="https://lab.flb/key/members.tar.gz")])
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)
-            for adapter in (tools.Curl, tools.Wget, tools.Aria2c):
+            for adapter in (tools.Curl, tools.Aria2c):
                 adapter("unused").command(case, work)
                 self.assertEqual((work / "command.sh").read_text().splitlines()[-1],
                                  "tar -xzf data/members.tar.gz -C data", adapter.name)
@@ -438,7 +521,7 @@ class ScenarioTests(unittest.TestCase):
         files = [dict(name="file-00000.bin", sha256="0" * 64, size=1, url="https://lab.flb/key/file-00000.bin")]
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)
-            for adapter, flag in ((tools.Curl, "-z"), (tools.Wget, "-nc"), (tools.Aria2c, "--check-integrity=true")):
+            for adapter, flag in ((tools.Curl, "-z"), (tools.Aria2c, "--check-integrity=true")):
                 adapter("unused").command(dict(id="s9", files=files, members=[]), work)
                 self.assertIn(flag, (work / "command.sh").read_text().split(), adapter.name)
             seen = []
@@ -504,6 +587,21 @@ class ToolTests(unittest.TestCase):
         adapter("unused").command(dict(id=scenario, files=files or self.FILES[:1], members=list(members)), self.work)
         return (self.work / "command.sh").read_text().splitlines()
 
+    def test_every_arm_and_tool_runs_in_paths_of_one_length(self):
+        # past about 165 bytes every path lookup costs more kernel time, so a longer name runs slower
+        work = Path("/srv/fl-bench/fs/ext4/work")
+        adapters = tools.available("/bin/fetchloom", [("aa", {"FETCHLOOM_EXP_NONE": "1"}),
+                                                     ("a-longer-label", {"FETCHLOOM_EXP_LONGER": "1"})])
+
+        def paths(tool):
+            env = tool.env(work)
+            return [tool.cwd(work), tool.cache(work)] + [env[key] for key in (
+                "HOME", "TMPDIR", "XDG_CACHE_HOME", "FETCHLOOM_CACHE", "POOCH_CACHE", "DVC_SITE_CACHE_DIR")]
+
+        lengths = {name: [len(str(path)) for path in paths(tool)] for name, tool in adapters.items()}
+        self.assertEqual(len(lengths), len(tools.CLASSES) + 2)
+        self.assertEqual(len({tuple(value) for value in lengths.values()}), 1, lengths)
+
     def test_a_version_the_tool_cannot_give_is_the_reason_why(self):
         class Missing(tools.Tool):
             name = "no-such-benchmark-tool"
@@ -527,30 +625,95 @@ class ToolTests(unittest.TestCase):
         # one transfer each, one after another in a single parallel curl
         self.assertEqual(curl.count("--next"), 1)
         self.assertEqual(curl.count("--output"), 2)
-        # each continues the file the interrupted first attempt left, and only then
+        # curl continues the file the interrupted first attempt left, and only then
         resumed = self.lines(tools.Curl, "s7")[2].split()
         self.assertEqual(resumed[resumed.index("-C") + 1], "-")
-        self.assertIn("-c", self.lines(tools.Wget, "s7")[2].split())
-        for adapter, flag in [(tools.Curl, "-C"), (tools.Wget, "-c")]:
-            with self.subTest(adapter.name):
-                self.assertNotIn(flag, self.lines(adapter, "s1")[2].split())
+        self.assertNotIn("-C", self.lines(tools.Curl, "s1")[2].split())
 
     def test_the_zip_is_unpacked_and_each_member_checked_where_its_tool_puts_it(self):
         zipped = [dict(name="members.zip", sha256="0" * 64, size=1, url="https://lab.flb/key/members.zip")]
         members = [dict(name="file-00000.bin", sha256="1" * 64)]
-        for adapter in (tools.Curl, tools.Wget, tools.Aria2c):
+        for adapter in (tools.Curl, tools.Aria2c):
             with self.subTest(adapter.name):
                 self.assertEqual(self.lines(adapter, "s4", zipped, members)[-1], "unzip -q data/members.zip -d data")
         case = dict(id="s4", files=zipped, members=members)
         self.assertEqual(tools.Fetchloom("unused").outputs(case, self.work),
                          [(self.work / "project/data/f00000/file-00000.bin", "1" * 64)])
         self.assertEqual(tools.Pooch("unused").outputs(case, self.work),
-                         [(self.work / "cache/pooch/unpacked/file-00000.bin", "1" * 64)])
+                         [(self.work / "cache/tool/unpacked/file-00000.bin", "1" * 64)])
         plain = dict(id="s1", files=self.FILES, members=[])
         self.assertEqual(tools.Pooch("unused").outputs(plain, self.work),
-                         [(self.work / "cache/pooch" / item["name"], item["sha256"]) for item in self.FILES])
+                         [(self.work / "cache/tool" / item["name"], item["sha256"]) for item in self.FILES])
         self.assertEqual(tools.Curl("unused").outputs(plain, self.work),
                          [(self.work / "project/data" / item["name"], item["sha256"]) for item in self.FILES])
+
+    def test_curl_follows_each_redirect_and_every_tool_fetches_the_redirected_links(self):
+        redirected = [dict(item, url=fixtures.link("key", item["name"], True)) for item in self.FILES]
+        curl = self.lines(tools.Curl, "s2r", redirected)[2].split()
+        # every transfer after --next starts without the options before it, so each gets its own
+        self.assertEqual(curl.count("-L"), len(redirected))
+        self.assertEqual([word for word in curl if word.startswith("https://")], [item["url"] for item in redirected])
+        aria2 = (self.work / "aria2.txt")
+        tools.Aria2c("unused").command(dict(id="s2r", files=redirected, members=[]), self.work)
+        self.assertIn("https://lab.flb/r/key/file-00000.bin\n", aria2.read_text())
+        tools.Pooch("unused").command(dict(id="s2r", files=redirected, members=[]), self.work)
+        self.assertIn("https://lab.flb/r/key/file-00001.bin", (self.work / "registry.json").read_text())
+
+    def test_every_tool_keeps_to_four_requests_a_host_by_its_own_flags(self):
+        self.assertEqual(tools.BUDGET, 4)
+        self.assertEqual(tools.Fetchloom("unused").env(self.work)["FETCHLOOM_HOST_JOBS"], "4")
+        curl = self.lines(tools.Curl, "s2", self.FILES)[2].split()
+        self.assertEqual(curl[curl.index("--parallel-max") + 1], "4")
+        aria2 = self.lines(tools.Aria2c, "s2", self.FILES)[2].split()
+        self.assertEqual((aria2[aria2.index("-j") + 1], aria2[aria2.index("-x") + 1]), ("4", "4"))
+        self.assertEqual(tools.Dvc("unused").command(dict(id="s2"), self.work)[-2:], ["-j", "4"])
+        tools.Datalad("unused").command(dict(id="s2"), self.work)
+        self.assertEqual((self.work / "command.sh").read_text().splitlines()[-1], "datalad get -J 4 data")
+
+    def test_pooch_times_its_calls_inside_an_interpreter_that_has_already_imported_it(self):
+        stub = self.work / "stub"
+        stub.mkdir()
+        # a stand-in for pooch that writes down when it was imported and what each call asked for
+        (stub / "pooch.py").write_text(
+            "import os\n"
+            "with open(os.environ['STEPS'], 'a') as steps:\n"
+            "    steps.write('imported\\n')\n"
+            "def retrieve(url, known_hash, fname, path, processor):\n"
+            "    with open(os.environ['STEPS'], 'a') as steps:\n"
+            "        steps.write(f'{url} {known_hash} {fname} {path} {processor}\\n')\n"
+            "    if fname == os.environ.get('STOP_AT'):\n"
+            "        raise KeyboardInterrupt\n")
+        tool = tools.Pooch("unused")
+        argv = tool.command(dict(id="s1", files=self.FILES, members=[]), self.work)
+        steps = self.work / "steps"
+        env = dict(os.environ, PYTHONPATH=str(stub), STEPS=str(steps), POOCH_CACHE=str(self.work / "cache"))
+        ran = subprocess.run([sys.executable, argv[1]], env=env, capture_output=True, text=True)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(steps.read_text().splitlines(), ["imported"] + [
+            f"{item['url']} sha256:{item['sha256']} {item['name']} {self.work / 'cache'} None" for item in self.FILES])
+        calls = json.loads((self.work / "calls.json").read_text())
+        self.assertEqual(sorted(calls), ["import_seconds", "sys_seconds", "user_seconds", "wall_seconds"])
+        result = tool.timed(dict(wall_seconds=9.0, user_seconds=2.0, sys_seconds=1.0, maxrss_bytes=5), self.work)
+        self.assertEqual({key: result[key] for key in calls}, calls)
+        self.assertEqual(result["process"], dict(wall_seconds=9.0, user_seconds=2.0, sys_seconds=1.0))
+        self.assertEqual((result["clock"], result["maxrss_bytes"]), ("call inside a warm interpreter", 5))
+        self.assertFalse((self.work / "calls.json").exists())
+        # stopped in a call, as s7's first attempt is, the script still reports how long its calls ran
+        env["STOP_AT"] = self.FILES[0]["name"]
+        stopped = subprocess.run([sys.executable, argv[1]], env=env, capture_output=True, text=True)
+        self.assertNotEqual(stopped.returncode, 0)
+        self.assertEqual(sorted(json.loads((self.work / "calls.json").read_text())), sorted(calls))
+        # without a report the process's own times stand, and the row says which clock they are
+        (self.work / "calls.json").unlink()
+        self.assertEqual(tool.timed(dict(wall_seconds=9.0), self.work), dict(wall_seconds=9.0, clock="process start to exit"))
+        self.assertEqual(tools.Curl("unused").timed(dict(wall_seconds=9.0), self.work), dict(wall_seconds=9.0, clock="process start to exit"))
+
+    def test_the_compared_tools_have_no_wget_and_the_flush_only_where_data_is_written(self):
+        self.assertEqual([cls.name for cls in tools.CLASSES], ["fetchloom", "curl", "curl+sync", "aria2c", "pooch", "dvc", "datalad"])
+        flushed, plain = tools.DurableCurl("unused"), tools.Curl("unused")
+        self.assertEqual([s for s in fixtures.ALL_SCENARIOS if flushed.supports(dict(id=s))], ["s1", "s2r", "s3", "s4", "s7", "s8", "s10"])
+        # curl itself still asks the server in the no-op cases
+        self.assertTrue(all(plain.supports(dict(id=s)) for s in ("s6", "s9")))
 
     def test_a_second_project_is_set_up_after_the_untimed_first(self):
         populated = []
@@ -567,10 +730,10 @@ class ToolTests(unittest.TestCase):
 
         with mock.patch.object(tools.lab, "run_group") as run:
             Probe("unused").prepare(dict(id="s5"), self.work)
-        # the cache comes from an untimed run of s2, then a project of its own takes s5's files
-        self.assertEqual(populated, ["s2", "s5"])
+        # the cache comes from an untimed run of s2r, then a project of its own takes s5's files
+        self.assertEqual(populated, ["s2r", "s5"])
         self.assertEqual(run.call_count, 1)
-        self.assertEqual(sorted(path.name for path in (self.work / "first-project").iterdir()), ["s2"])
+        self.assertEqual(sorted(path.name for path in (self.work / "first-project").iterdir()), ["s2r"])
         self.assertEqual(sorted(path.name for path in (self.work / "project").iterdir()), ["s5"])
 
     def test_dvc_pulls_into_a_copy_of_its_prepared_project_with_its_cache_in_the_work_folder(self):
@@ -583,7 +746,7 @@ class ToolTests(unittest.TestCase):
             dvc.prepare(dict(id="s1", prepared=str(prepared)), workdir)
         self.assertEqual((workdir / "project/data.dvc").read_text(), "outs: []\n")
         # the cache is in the measured folder, so its disk use counts as fetchloom's does
-        self.assertEqual(configured.call_args.args[0], ["dvc", "config", "cache.dir", str(workdir / "cache/dvc")])
+        self.assertEqual(configured.call_args.args[0], ["dvc", "config", "cache.dir", str(workdir / "cache/tool")])
         self.assertEqual((configured.call_args.kwargs["cwd"], configured.call_args.kwargs["check"]), (workdir / "project", True))
         self.assertEqual(dvc.cwd(workdir), workdir / "project")
         self.assertEqual(dvc.command(dict(id="s1"), workdir), ["dvc", "pull", "-j", "4"])
@@ -689,8 +852,9 @@ class LabLifecycleTests(unittest.TestCase):
     def test_setup_refuses_to_replace_what_it_did_not_make(self):
         for name, made, networks, link, said in [
             ("a folder with files", lambda: (self.root / "results").mkdir(parents=True), "", 1, "refusing to overwrite unowned {root}$"),
-            ("a ca", lambda: self.ca.write_text("ca"), "", 1, "lab.flb or its CA already exists without an ownership marker"),
-            ("a hosts line", lambda: self.hosts.write_text(lab.HOST_LINE), "", 1, "lab.flb or its CA already exists"),
+            ("a ca", lambda: self.ca.write_text("ca"), "", 1, "lab.flb, store.flb or their CA already exists without an ownership marker"),
+            ("a hosts line", lambda: self.hosts.write_text(lab.HOST_LINE), "", 1, "or their CA already exists"),
+            ("the storage host's name", lambda: self.hosts.write_text("10.0.0.9 store.flb\n"), "", 1, "or their CA already exists"),
             ("a namespace", lambda: None, f"{lab.NS} (id: 0)\n", 1, "unowned benchmark network already exists"),
             ("a link", lambda: None, "", 0, "unowned benchmark network already exists"),
         ]:
@@ -720,6 +884,13 @@ class LabLifecycleTests(unittest.TestCase):
         self.assertEqual(seen, [{}, {"image_gib": 3}])
         self.assertEqual(call.call_args.args[0][:2], ["openssl", "req"])
         self.assertEqual(self.hosts.read_text(), "127.0.0.1 localhost\n")
+
+    def test_the_server_sends_each_redirected_path_on_to_the_storage_host(self):
+        config = lab.nginx_config(Path("/lab/cert"))
+        self.assertIn("        server_name lab.flb;\n        location ~ ^/r/(.*)$ {\n            return 302 https://store.flb/$1;\n", config)
+        self.assertIn("        server_name store.flb;\n", config)
+        self.assertIn(f"    log_format bench escape=json '{lab.ACCESS_FORMAT}';\n", config)
+        self.assertEqual((lab.HOST_LINE, lab.ORIGINS), ("10.77.0.2 lab.flb store.flb # fl-bench\n", ("https://lab.flb", "https://store.flb")))
 
     def test_teardown_removes_what_setup_made_and_leaves_the_rest_of_the_machine(self):
         with self.machine(), contextlib.redirect_stdout(io.StringIO()) as said:
@@ -751,16 +922,19 @@ class LabLifecycleTests(unittest.TestCase):
     def test_a_profile_starts_from_no_shaping_and_must_take_at_both_ends(self):
         with self.machine(), mock.patch.object(lab, "call") as call, \
              self.assertRaisesRegex(RuntimeError, "run lab.py setup before changing a profile"):
-            lab.profile("far")
+            lab.profile("poor")
         call.assert_not_called()
         self.root.mkdir()
         (self.root / "owned.json").write_text("{}")
         server = ["ip", "netns", "exec", lab.NS]
-        plain = "qdisc netem 8001: root refcnt 2 limit 1000 delay 75ms loss 1%"
-        for name, shown, said in [("far", {lab.CLIENT: plain, lab.SERVER: plain + " rate 50Mbit"}, None),
-                                  ("far", {lab.CLIENT: plain, lab.SERVER: plain}, f"{lab.SERVER} did not take the far profile: {plain}"),
+        plain = "qdisc netem 8001: root refcnt 2 limit 1000 delay 150ms loss 3%"
+        capped = "qdisc netem 8002: root refcnt 2 limit 959 delay 150ms loss 3% rate 10Mbit"
+        for name, shown, said in [("poor", {lab.CLIENT: plain, lab.SERVER: capped}, None),
+                                  ("poor", {lab.CLIENT: plain, lab.SERVER: plain}, f"{lab.SERVER} did not take the poor profile: {plain}"),
+                                  # a queue the netem default left at 1000 packets, not the profile's time
+                                  ("poor", {lab.CLIENT: plain, lab.SERVER: plain + " rate 10Mbit"}, f"{lab.SERVER} did not take the poor profile"),
                                   # a cap the last profile set and this one leaves out
-                                  ("lan", {lab.CLIENT: plain, lab.SERVER: plain + " rate 50Mbit"}, f"{lab.SERVER} did not take the lan profile")]:
+                                  ("lan", {lab.CLIENT: plain, lab.SERVER: capped}, f"{lab.SERVER} did not take the lan profile")]:
             steps = []
             with self.subTest(name=name, said=said), self.machine(shown=shown), \
                  mock.patch.object(lab.subprocess, "run", side_effect=lambda argv, **_: steps.append(argv)), \
@@ -771,16 +945,16 @@ class LabLifecycleTests(unittest.TestCase):
                 else:
                     lab.profile(name)
                     self.assertEqual(steps, [["tc", "qdisc", "del", "dev", lab.CLIENT, "root"],
-                                             ["tc", "qdisc", "add", "dev", lab.CLIENT, "root", "netem", "delay", "75ms", "loss", "1%"],
+                                             ["tc", "qdisc", "add", "dev", lab.CLIENT, "root", "netem", "delay", "150ms", "loss", "3%"],
                                              [*server, "tc", "qdisc", "del", "dev", lab.SERVER, "root"],
-                                             [*server, "tc", "qdisc", "add", "dev", lab.SERVER, "root", "netem", "delay", "75ms",
-                                              "loss", "1%", "rate", "50mbit"]])
+                                             [*server, "tc", "qdisc", "add", "dev", lab.SERVER, "root", "netem", "delay", "150ms",
+                                              "loss", "3%", "rate", "10mbit", "limit", "959"]])
 
     def test_the_command_sets_up_tears_down_or_changes_the_profile_under_the_lock(self):
         for argv, calls in [(["setup", "--image-gib", "3"], [mock.call.setup(3, (1,))]),
                             (["teardown"], [mock.call.teardown()]),
-                            (["profile", "--profile", "far"], [mock.call.exclusive(), mock.call.exclusive().__enter__(),
-                                                               mock.call.profile("far"), mock.call.exclusive().__exit__(None, None, None)])]:
+                            (["profile", "--profile", "poor"], [mock.call.exclusive(), mock.call.exclusive().__enter__(),
+                                                                mock.call.profile("poor"), mock.call.exclusive().__exit__(None, None, None)])]:
             stood = mock.MagicMock()
             with self.subTest(argv[0]), mock.patch.object(sys, "argv", ["lab.py", *argv, "--cpus", "1"]), \
                  mock.patch.object(lab.os, "sched_getaffinity", return_value={0, 1}), \

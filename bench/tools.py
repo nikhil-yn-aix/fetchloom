@@ -10,6 +10,8 @@ import lab
 
 # the scenarios that run again over files already in place, each with its tool's own way to skip work
 NOOP = ("s6", "s9")
+# the most requests any tool may have in flight to one host, fetchloom's own default
+BUDGET = 4
 
 
 def shell(argv):
@@ -35,6 +37,8 @@ class Tool:
     this base lays out the work folder and lists the files a run must leave."""
     name = ""
     scenarios = set(fixtures.ALL_SCENARIOS)
+    # what a run's wall and cpu time cover
+    clock = "process start to exit"
 
     def __init__(self, fetchloom):
         self.fetchloom = str(fetchloom)
@@ -56,15 +60,19 @@ class Tool:
         return self.name
 
     def cwd(self, workdir):
-        return workdir
+        return workdir / "project"
+
+    def cache(self, workdir):
+        """the tool's own cache: one path for every tool, since each runs alone in its work folder,
+        and a longer path costs every lookup more kernel time."""
+        return workdir / "cache" / "tool"
 
     def env(self, workdir):
         env = lab.environment()
         env.update(HOME=str(workdir / "home"), TMPDIR=str(workdir / "scratch"), XDG_CACHE_HOME=str(workdir / "cache"),
-                   FETCHLOOM_CACHE=str(workdir / "cache" / "fetchloom"),
-                   POOCH_CACHE=str(workdir / "cache" / "pooch"),
+                   FETCHLOOM_CACHE=str(self.cache(workdir)), POOCH_CACHE=str(self.cache(workdir)),
                    # dvc keeps its index under /var/tmp otherwise, outside the measured disk
-                   DVC_SITE_CACHE_DIR=str(workdir / "cache" / "dvc-site"))
+                   DVC_SITE_CACHE_DIR=str(workdir / "cache" / "site"))
         return env
 
     def prepare(self, scenario, workdir):
@@ -94,6 +102,10 @@ class Tool:
 
     def populate(self, scenario, workdir):
         (workdir / "project" / "data").mkdir(exist_ok=True)
+
+    def timed(self, result, workdir):
+        """a measured run's result, with the clock it covers."""
+        return dict(result, clock=self.clock)
 
     def outputs(self, scenario, workdir):
         """each file a run must leave, with its sha256."""
@@ -125,11 +137,11 @@ class Fetchloom(Tool):
         for name in ("data.toml", "data.lock"):
             shutil.copyfile(Path(scenario["prepared"]) / self.prepared_as / name, workdir / "project" / name)
 
-    def cwd(self, workdir):
-        return workdir / "project"
-
     def command(self, scenario, workdir):
         return [self.fetchloom, "-q", "--yes", "sync"]
+
+    def env(self, workdir):
+        return {**super().env(workdir), "FETCHLOOM_HOST_JOBS": str(BUDGET)}
 
     def outputs(self, scenario, workdir):
         if scenario["members"]:
@@ -155,6 +167,20 @@ class Variant(Fetchloom):
         return {**super().env(workdir), **self.settings}
 
 
+class Build(Fetchloom):
+    """another fetchloom executable as an arm of its own, syncing a project its own build locked, as
+    the release recheck's baseline, candidate and a/a arms do; `folder` is its fixed-length id."""
+
+    def __init__(self, fetchloom, name, folder):
+        super().__init__(fetchloom)
+        self.name = name
+        self.folder = folder
+
+    @property
+    def prepared_as(self):
+        return f"fetchloom-{self.folder}"
+
+
 def variant(value):
     """parses `label:KEY=VALUE,KEY=VALUE`, where every key is a fetchloom setting."""
     label, _, pairs = value.partition(":")
@@ -177,10 +203,12 @@ class Curl(Tool):
         return script(workdir / "command.sh", self.steps(scenario, workdir))
 
     def steps(self, scenario, workdir):
-        argv = ["curl", "-q", "--parallel", "--parallel-max", "4"]
+        argv = ["curl", "-q", "--parallel", "--parallel-max", str(BUDGET)]
         for i, item in enumerate(scenario["files"]):
             if i:
                 argv.append("--next")
+            # each transfer after --next starts without the options before it
+            argv.append("-L")
             if scenario["id"] in NOOP:
                 argv.extend(["-z", "data/" + item["name"]])
             if scenario["id"] == "s7":
@@ -192,8 +220,10 @@ class Curl(Tool):
 
 class DurableCurl(Curl):
     """curl as above, then a flush of the filesystem it wrote, as fetchloom flushes the files it
-    places, so the cost of making bytes survive a power cut is on both sides."""
+    places, so the cost of making bytes survive a power cut is on both sides; only in the cases that
+    write data."""
     name = "curl+sync"
+    scenarios = Curl.scenarios - set(NOOP)
 
     def version(self):
         return Curl("unused").version()
@@ -206,22 +236,6 @@ class DurableCurl(Curl):
         return [*super().steps(scenario, workdir), shell(["sync", "-f", "data"])]
 
 
-class Wget(Tool):
-    name = "wget"
-    scenarios = Curl.scenarios
-
-    def command(self, scenario, workdir):
-        urls = workdir / "urls.txt"
-        urls.write_text("".join(item["url"] + "\n" for item in scenario["files"]))
-        argv = ["wget", "--no-config", "-i", urls, "-P", "data"]
-        if scenario["id"] in NOOP:
-            argv.append("-nc")
-        if scenario["id"] == "s7":
-            argv.append("-c")
-        return script(workdir / "command.sh", [shell(["cd", workdir / "project"]), shell(argv),
-                                               self.checks(scenario, workdir), *self.unpack(scenario)])
-
-
 class Aria2c(Tool):
     name = "aria2c"
     scenarios = Curl.scenarios
@@ -230,7 +244,8 @@ class Aria2c(Tool):
         urls = workdir / "aria2.txt"
         urls.write_text("".join(f'{item["url"]}\n  out={item["name"]}\n  checksum=sha-256={item["sha256"]}\n'
                                 for item in scenario["files"]))
-        argv = ["aria2c", "-j", "4", "-x", "4", "-i", urls, "-d", "data"]
+        # -x splits only the large file, into BUDGET pieces
+        argv = ["aria2c", "-j", str(BUDGET), "-x", str(BUDGET), "-i", urls, "-d", "data"]
         if scenario["id"] in NOOP:
             argv.append("--check-integrity=true")
         return script(workdir / "command.sh", [shell(["cd", workdir / "project"]), shell(argv),
@@ -238,7 +253,12 @@ class Aria2c(Tool):
 
 
 class Pooch(Tool):
+    """pooch as a notebook uses it: retrieve calls in an interpreter that has already imported it.
+    the script times the calls itself, wall and cpu, and the import beside them."""
     name = "pooch"
+    clock = "call inside a warm interpreter"
+    # what the timed calls report, from inside the process
+    CALLS = "calls.json"
 
     def version(self):
         return subprocess.check_output([str(lab.VENV / "bin" / "python"), "-c",
@@ -250,15 +270,42 @@ class Pooch(Tool):
         processor = {"s4": "pooch.Unzip(extract_dir='unpacked')",
                      "s8": "pooch.Untar(extract_dir='unpacked')"}.get(scenario["id"], "None")
         source = workdir / "retrieve.py"
-        source.write_text("import json, os, pooch\n"
-                          f"for item in json.load(open({str(registry)!r})):\n"
-                          "    pooch.retrieve(url=item['url'], known_hash='sha256:' + item['sha256'],\n"
-                          "                   fname=item['name'], path=os.environ['POOCH_CACHE'],\n"
-                          f"                   processor={processor})\n")
+        # the report is written even when ctrl-c stops the calls, as s7's first attempt does
+        source.write_text("import json, os, resource, time\n"
+                          "started = time.perf_counter()\n"
+                          "import pooch\n"
+                          "imported = time.perf_counter()\n"
+                          f"items = json.load(open({str(registry)!r}))\n"
+                          "before, begun = resource.getrusage(resource.RUSAGE_SELF), time.perf_counter()\n"
+                          "try:\n"
+                          "    for item in items:\n"
+                          "        pooch.retrieve(url=item['url'], known_hash='sha256:' + item['sha256'],\n"
+                          "                       fname=item['name'], path=os.environ['POOCH_CACHE'],\n"
+                          f"                       processor={processor})\n"
+                          "finally:\n"
+                          "    ended, after = time.perf_counter(), resource.getrusage(resource.RUSAGE_SELF)\n"
+                          f"    with open({str(workdir / self.CALLS)!r}, 'w') as report:\n"
+                          "        json.dump(dict(import_seconds=imported - started, wall_seconds=ended - begun,\n"
+                          "                       user_seconds=after.ru_utime - before.ru_utime,\n"
+                          "                       sys_seconds=after.ru_stime - before.ru_stime), report)\n")
         return [str(lab.VENV / "bin" / "python"), str(source)]
 
+    def timed(self, result, workdir):
+        """the result with its clock moved to the calls: their wall and cpu time from the script's
+        report, the whole process's beside them and the import time; the process's alone, with its
+        clock, when the script left no report."""
+        report = workdir / self.CALLS
+        try:
+            calls = json.loads(report.read_text())
+            report.unlink()
+        except (OSError, ValueError):
+            return dict(result, clock=Tool.clock)
+        process = {key: result[key] for key in ("wall_seconds", "user_seconds", "sys_seconds")}
+        return dict(result, clock=self.clock, process=process, import_seconds=calls["import_seconds"],
+                    **{key: calls[key] for key in ("wall_seconds", "user_seconds", "sys_seconds")})
+
     def outputs(self, scenario, workdir):
-        root = workdir / "cache" / "pooch"
+        root = self.cache(workdir)
         if scenario["members"]:
             root /= "unpacked"
         return [(root / item["name"], item["sha256"]) for item in scenario["members"] or scenario["files"]]
@@ -271,14 +318,11 @@ class Dvc(Tool):
 
     def populate(self, scenario, workdir):
         shutil.copytree(Path(scenario["prepared"]) / self.name, workdir / "project", dirs_exist_ok=True)
-        subprocess.run(["dvc", "config", "cache.dir", str(workdir / "cache" / "dvc")],
+        subprocess.run(["dvc", "config", "cache.dir", str(self.cache(workdir))],
                        cwd=workdir / "project", env=self.env(workdir), check=True, capture_output=True)
 
-    def cwd(self, workdir):
-        return workdir / "project"
-
     def command(self, scenario, workdir):
-        return ["dvc", "pull", "-j", "4"]
+        return ["dvc", "pull", "-j", str(BUDGET)]
 
 
 class Datalad(Tool):
@@ -302,11 +346,11 @@ class Datalad(Tool):
 
     def command(self, scenario, workdir):
         lines = [shell(["cd", workdir / "project"]),
-                 f"git config annex.security.allowed-ip-addresses {lab.SERVER_ADDRESS}", "datalad get -J 4 data"]
+                 f"git config annex.security.allowed-ip-addresses {lab.SERVER_ADDRESS}", f"datalad get -J {BUDGET} data"]
         return script(workdir / "command.sh", lines)
 
 
-CLASSES = (Fetchloom, Curl, DurableCurl, Aria2c, Wget, Pooch, Dvc, Datalad)
+CLASSES = (Fetchloom, Curl, DurableCurl, Aria2c, Pooch, Dvc, Datalad)
 
 
 def available(fetchloom, variants=(), only=None):

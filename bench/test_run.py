@@ -67,6 +67,34 @@ class TimerTests(unittest.TestCase):
             ended.assert_called_once_with(987654)
             self.assertEqual(handler.call_args, mock.call(signal.SIGALRM, previous))
 
+    def test_what_runs_beside_a_command_begins_as_it_starts_and_ends_before_its_result(self):
+        class Beside:
+            def __init__(self):
+                self.steps = []
+
+            def begin(self, start):
+                self.steps.append(("begin", isinstance(start, float)))
+
+            def end(self):
+                self.steps.append(("end",))
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            beside = Beside()
+            with mock.patch.object(run.os, "posix_spawn", return_value=987654), \
+                 mock.patch.object(run.os, "wait4", return_value=(987654, 0, USAGE)), \
+                 mock.patch.object(run.signal, "setitimer"):
+                run.measure(["true"], root, {"PATH": "/usr/bin:/bin"}, root / "log", during=beside)
+            self.assertEqual(beside.steps, [("begin", True), ("end",)])
+            # and ends even when the wait for the command fails
+            beside = Beside()
+            with mock.patch.object(run.os, "posix_spawn", return_value=987654), \
+                 mock.patch.object(run.os, "wait4", side_effect=[OSError("wait failed"), (987654, 0, USAGE)]), \
+                 mock.patch.object(run.os, "killpg"), mock.patch.object(run.signal, "setitimer"), \
+                 mock.patch.object(lab, "end_group"), self.assertRaisesRegex(OSError, "wait failed"):
+                run.measure(["true"], root, {"PATH": "/usr/bin:/bin"}, root / "log", during=beside)
+            self.assertEqual(beside.steps, [("begin", True), ("end",)])
+
     def test_spawn_failure_restores_cwd_and_leaves_no_usage_file(self):
         before = os.getcwd()
         with tempfile.TemporaryDirectory() as folder, \
@@ -216,7 +244,7 @@ class ManyVariantTests(unittest.TestCase):
             for name in ("data.toml", "data.lock"):
                 (prepared / name).write_text(name)
             (root / "www").mkdir()
-            case = dict(id="s2", base="s2", profile="lan", quick=False, count=1, size=3, key="sample",
+            case = dict(id="s3", base="s3", profile="lan", quick=False, count=1, size=3, key="sample",
                         server_dir=str(root / "www"), prepared=str(prepared.parent), members=[],
                         files=[dict(name="payload.bin", size=3, url="https://lab.flb/payload.bin",
                                     sha256="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")])
@@ -232,7 +260,7 @@ class ManyVariantTests(unittest.TestCase):
             for iteration in range(2):
                 out = root / f"results-{iteration}"
                 argv = ["run.py", "--fetchloom", "/not-executed", "--only-tools", "fetchloom", "--fs", "ext4",
-                        "--profiles", "lan", "--scenarios", "s2", "--rounds", "2", "--seed", "13", "--out", str(out)]
+                        "--profiles", "lan", "--scenarios", "s3", "--rounds", "2", "--seed", "13", "--out", str(out)]
                 for n in range(12):
                     argv += ["--variant", f"v{n}:FETCHLOOM_EXP_V{n}={n}"]
                 with mock.patch.object(sys, "argv", argv), mock.patch.object(lab, "ROOT", root), \
@@ -253,6 +281,8 @@ class ManyVariantTests(unittest.TestCase):
                 meta = json.loads((out / "meta.json").read_text())
                 rows = [json.loads(line) for line in (out / "runs.jsonl").read_text().splitlines()]
                 self.assertEqual(len(rows), 39)
+                # every run's log has a name of its own, of one length
+                self.assertEqual([row["log"] for row in rows], [f"{n:06}.log" for n in range(1, 40)])
                 self.assertEqual(sum(r["warmup"] for r in rows), 13)
                 for row in rows:
                     settings = {key: value for key, value in row["environment"].items() if key.startswith("FETCHLOOM_EXP_")}
@@ -283,9 +313,52 @@ class HelperTests(unittest.TestCase):
             run.variant_choice("Lean:FETCHLOOM_EXP_A=1")
 
     def test_the_access_log_counts_every_request_and_the_bytes_of_measured_files(self):
-        lines = ['{"request": "GET /key/a.bin HTTP/1.1", "bytes": 10}', "", '{"request": "-", "bytes": 3}',
-                 '{"request": "GET /key/a.bin?x=1 HTTP/2.0", "bytes": 5}', '{"request": "HEAD /other HTTP/1.1", "bytes": 0}']
-        self.assertEqual(run.parse_access(lines, {"/key/a.bin"}), dict(requests=4, bytes_served=18, file_bytes_served=15))
+        # a refusal's or a redirect's page is no part of the file
+        lines = ['{"request": "GET /key/a.bin HTTP/1.1", "status": 200, "bytes": 10}', "", '{"request": "-", "status": 400, "bytes": 3}',
+                 '{"request": "GET /key/a.bin?x=1 HTTP/2.0", "status": 206, "bytes": 5}', '{"request": "HEAD /other HTTP/1.1", "status": 200, "bytes": 0}',
+                 '{"request": "GET /key/a.bin HTTP/1.1", "status": 416, "bytes": 197}', '{"request": "GET /key/a.bin HTTP/1.1", "status": 302, "bytes": 145}']
+        result = run.parse_access(lines, {"/key/a.bin"})
+        self.assertEqual({key: result[key] for key in ("requests", "bytes_served", "file_bytes_served")},
+                         dict(requests=6, bytes_served=360, file_bytes_served=15))
+
+    def test_the_server_log_format_reads_back_as_the_parser_expects(self):
+        sample = {"$request": "GET /key/a.bin HTTP/2.0", "$status": "200", "$body_bytes_sent": "13", "$host": "lab.flb",
+                  "$server_protocol": "HTTP/2.0", "$connection": "7", "$connection_requests": "2",
+                  "$request_time": "0.004", "$msec": "1700000000.125"}
+        line = lab.ACCESS_FORMAT
+        # a longer name first, so $connection does not eat $connection_requests
+        for name in sorted(sample, key=len, reverse=True):
+            line = line.replace(name, sample[name])
+        result = run.parse_access([line], {"/key/a.bin"}, rtt_ms=20)
+        self.assertEqual((result["file_bytes_served"], result["hosts"], result["protocols"], result["connections"],
+                          result["most_requests_per_connection"], result["peak_in_flight"]),
+                         (13, {"lab.flb": 1}, {"HTTP/2.0": 1}, 1, 2, {"lab.flb": 1}))
+
+    def test_requests_in_flight_count_streams_and_last_at_least_a_round_trip(self):
+        def line(host, connection, end_ms, took_ms, protocol="HTTP/2.0"):
+            return json.dumps(dict(request="GET /a HTTP/2.0", status=200, bytes=1, host=host, protocol=protocol,
+                                   connection=connection, connection_requests=1, request_time=took_ms / 1000,
+                                   msec=1700000000 + end_ms / 1000))
+        # four streams of one connection, each sending again 21 ms after its answer was handed over in
+        # under a millisecond: a client's own pace at home, never more than four at once
+        paced = [line("lab.flb", 1, worker + 21 * turn, 0) for worker in range(4) for turn in range(5)]
+        result = run.parse_access(paced, set(), rtt_ms=20)
+        self.assertEqual((result["peak_in_flight"], result["peak_connections"], result["connections"]),
+                         ({"lab.flb": 4}, {"lab.flb": 1}, 1))
+        # the same answers on lan, where nothing holds a request open but the server's own time
+        self.assertEqual(run.parse_access(paced, set(), rtt_ms=0)["peak_in_flight"], {"lab.flb": 0})
+        # six streams sent at once are six in flight however fast the server answered them
+        burst = [line("lab.flb", 1, 5, 0) for _ in range(6)]
+        self.assertEqual(run.parse_access(burst, set(), rtt_ms=20)["peak_in_flight"], {"lab.flb": 6})
+        # back to back on one connection, the next arrival logged a millisecond before the last end
+        chained = [line("lab.flb", 2, 10, 10, "HTTP/1.1"), line("lab.flb", 2, 20, 11, "HTTP/1.1")]
+        result = run.parse_access(chained, set(), rtt_ms=0)
+        self.assertEqual((result["peak_in_flight"], result["protocols"]), ({"lab.flb": 1}, {"HTTP/1.1": 2}))
+        # each host has its own budget, and each connection counts once
+        hosts = [line(host, number, 30, 25) for number, host in enumerate(["lab.flb"] * 4 + ["store.flb"] * 4)]
+        result = run.parse_access(hosts, set(), rtt_ms=20)
+        self.assertEqual((result["peak_in_flight"], result["peak_connections"], result["connections"]),
+                         ({"lab.flb": 4, "store.flb": 4}, {"lab.flb": 4, "store.flb": 4}, 8))
 
     def test_free_space_still_moving_after_every_try_is_its_last_reading(self):
         with mock.patch.object(lab, "flush") as flush, mock.patch.object(run, "free_bytes", side_effect=range(100)), \
@@ -353,9 +426,9 @@ class HelperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)
             (work / "command.sh").write_text("set -eu\n")
-            (work / "urls.txt").write_text("https://lab.flb/a\n")
+            (work / "aria2.txt").write_text("https://lab.flb/a\n")
             self.assertEqual(run.exact_command(["bash", work / "command.sh"], work),
-                             {"argv": ["bash", str(work / "command.sh")], "command.sh": "set -eu\n", "urls.txt": "https://lab.flb/a\n"})
+                             {"argv": ["bash", str(work / "command.sh")], "command.sh": "set -eu\n", "aria2.txt": "https://lab.flb/a\n"})
 
     @unittest.skipUnless(Path("/proc/self/stat").is_file(), "reads process groups from /proc")
     def test_a_process_group_lists_each_of_its_processes(self):
@@ -440,18 +513,18 @@ class OneRunTests(unittest.TestCase):
                          dict(wall_seconds=3, user_seconds=4, sys_seconds=8, maxrss_bytes=5, exit_code=0, timeout=False,
                               interruption_sent=False)])
 
-        def measured(argv, cwd, env, log, timeout, interrupt_after=None, cpus=None):
+        def measured(argv, cwd, env, log, timeout, interrupt_after=None, cpus=None, during=None):
             # a listing of the folder costs bytes too, but is no part of the file
             access = self.root / "access.jsonl"
-            access.write_text(access.read_text() + '{"request": "GET /key/a.bin HTTP/1.1", "bytes": 3}\n'
-                                                   '{"request": "GET /key/ HTTP/1.1", "bytes": 100}\n')
+            access.write_text(access.read_text() + '{"request": "GET /key/a.bin HTTP/1.1", "status": 206, "bytes": 3}\n'
+                                                   '{"request": "GET /key/ HTTP/1.1", "status": 200, "bytes": 100}\n')
             return next(attempts)
 
         row = self.one_run(Downloader("unused"), measured, dict(self.case, id="s7", profile="home"))
         self.assertEqual((row["wall_seconds"], row["user_seconds"], row["sys_seconds"], row["maxrss_bytes"]), (3, 5, 10, 7))
         self.assertEqual(row["first_attempt"]["exit_code"], 130)
         self.assertEqual(row["resume_command"]["argv"], ["true"])
-        self.assertEqual(row["download_ratio"], 6 / 4)
+        self.assertEqual((row["dataset_bytes"], row["body_bytes_ratio"]), (4, 6 / 4))
         self.assertEqual(row["checks"], ["no expected outputs", "first attempt ended before the prescribed interruption"])
         self.assertEqual(row["status"], "failed")
         attempts = iter([dict(wall_seconds=10, user_seconds=1, sys_seconds=2, maxrss_bytes=7, exit_code=130, timeout=False,
@@ -460,6 +533,121 @@ class OneRunTests(unittest.TestCase):
                               interruption_sent=False)])
         row = self.one_run(Downloader("unused"), measured, dict(self.case, id="s7", profile="home"))
         self.assertEqual(row["checks"], ["no expected outputs"])
+
+    def test_a_run_with_more_requests_in_flight_than_the_budget_is_flagged(self):
+        class Fast(tools.Tool):
+            name = "fast"
+
+            def command(self, scenario, workdir):
+                return ["true"]
+
+        for streams, flagged in ((4, False), (5, True)):
+            def measured(*args, **kwargs):
+                # every stream sent at once on one connection, each answered within the millisecond
+                (self.root / "access.jsonl").write_text("".join(
+                    json.dumps(dict(request="GET /key/a.bin HTTP/2.0", status=200, bytes=1, host="lab.flb", protocol="HTTP/2.0",
+                                    connection=1, connection_requests=n + 1, request_time=0.0, msec=1700000000.005)) + "\n"
+                    for n in range(streams)))
+                return dict(wall_seconds=1, user_seconds=0, sys_seconds=0, maxrss_bytes=1, exit_code=0, timeout=False)
+
+            row = self.one_run(Fast("unused"), measured, dict(self.case, profile="home"))
+            self.assertEqual((row["peak_in_flight"], row["connections"], row["over_budget"]), ({"lab.flb": streams}, 1, flagged))
+
+    def test_a_redirected_case_fails_unless_the_log_shows_both_hosts(self):
+        class Fetcher(tools.Tool):
+            name = "fetcher"
+
+            def command(self, scenario, workdir):
+                return ["true"]
+
+        redirected = dict(self.case, id="s2r", base="s2r", profile="home",
+                          files=[dict(self.case["files"][0], url="https://lab.flb/r/key/a.bin")])
+        for hosts, said in ((("lab.flb", "store.flb"), None), (("store.flb",), "lab.flb"), (("lab.flb",), "store.flb")):
+            def measured(*args, **kwargs):
+                # the 302's body is no part of the file; the storage host's answer is
+                (self.root / "access.jsonl").write_text("".join(
+                    json.dumps(dict(request=f"GET {'/r' if host == 'lab.flb' else ''}/key/a.bin HTTP/2.0",
+                                    status=302 if host == "lab.flb" else 200, bytes=145 if host == "lab.flb" else 4,
+                                    host=host, protocol="HTTP/2.0", connection=n, connection_requests=1,
+                                    request_time=0.001, msec=1700000000.005)) + "\n" for n, host in enumerate(hosts)))
+                return dict(wall_seconds=1, user_seconds=0, sys_seconds=0, maxrss_bytes=1, exit_code=0, timeout=False)
+
+            row = self.one_run(Fetcher("unused"), measured, redirected)
+            missing = [check for check in row["checks"] if check.startswith("the server log shows no request")]
+            self.assertEqual(missing, [f"the server log shows no request to {said}"] if said else [], hosts)
+            self.assertEqual(row["file_bytes_served"], 4 if "store.flb" in hosts else 0)
+        # a warm case may send nothing at all
+        row = self.one_run(Fetcher("unused"), lambda *args, **kwargs: dict(wall_seconds=1, user_seconds=0, sys_seconds=0,
+                                                                             maxrss_bytes=1, exit_code=0, timeout=False),
+                           dict(redirected, id="s5"))
+        self.assertFalse([check for check in row["checks"] if check.startswith("the server log")])
+
+    def test_a_library_run_keeps_the_times_of_its_calls_and_the_process_beside_them(self):
+        class Library(tools.Pooch):
+            def command(self, scenario, workdir):
+                # what the script reports as it exits
+                (workdir / self.CALLS).write_text(json.dumps(dict(import_seconds=.4, wall_seconds=2.0, user_seconds=.5, sys_seconds=.25)))
+                return ["true"]
+
+        row = self.one_run(Library("unused"), lambda *args, **kwargs: dict(wall_seconds=3.0, user_seconds=1.0, sys_seconds=.5,
+                                                                             maxrss_bytes=7, exit_code=0, timeout=False))
+        self.assertEqual((row["clock"], row["wall_seconds"], row["user_seconds"], row["sys_seconds"], row["import_seconds"]),
+                         ("call inside a warm interpreter", 2.0, .5, .25, .4))
+        self.assertEqual((row["process"], row["maxrss_bytes"]), (dict(wall_seconds=3.0, user_seconds=1.0, sys_seconds=.5), 7))
+
+    def test_a_dropped_link_counts_only_when_the_download_outlasts_it(self):
+        drop = dict(after_seconds=10, length_seconds=10, dropped_at=10.02, restored_at=20.03, error=None)
+        for ended, said in ((31.5, []), (20.0, ["the download ended before the link came back"]),
+                            (9.0, ["the download ended before the link dropped"])):
+            self.assertEqual(run.dropped(drop, ended), said, ended)
+        self.assertEqual(run.dropped(dict(drop, dropped_at=None, restored_at=None), 31.5), ["the download ended before the link dropped"])
+        self.assertEqual(run.dropped(dict(drop, restored_at=None, error="RuntimeError: tc failed"), 31.5),
+                         ["the link drop failed: RuntimeError: tc failed"])
+
+    def test_a_run_whose_link_drops_starts_on_the_whole_profile_and_keeps_the_drop_record(self):
+        class Fetcher(tools.Tool):
+            name = "fetcher"
+
+            def command(self, scenario, workdir):
+                return ["true"]
+
+        made = []
+
+        class Drop:
+            def __init__(self, profile, after, length):
+                made.append((profile, after, length))
+                self.record = dict(after_seconds=after, length_seconds=length, dropped_at=10.0, restored_at=20.0, error=None)
+
+        shaped = []
+
+        def measured(*args, during=None, **kwargs):
+            shaped.append(("measured", during))
+            (self.root / "access.jsonl").write_text('{"request": "GET /key/a.bin HTTP/1.1", "status": 200, "bytes": 6}\n')
+            return dict(wall_seconds=33, user_seconds=0, sys_seconds=0, maxrss_bytes=1, exit_code=0, timeout=False)
+
+        case = dict(self.case, id="s10", base="s1", profile="home")
+        with mock.patch.object(lab, "LinkDrop", Drop), mock.patch.object(lab, "profile", side_effect=lambda name: shaped.append(name)):
+            row = self.one_run(Fetcher("unused"), measured, case)
+        self.assertEqual(made, [("home", 10, 10)])
+        self.assertEqual([step if isinstance(step, str) else step[0] for step in shaped], ["home", "measured"])
+        self.assertIsInstance(shaped[1][1], Drop)
+        self.assertEqual((row["link_drop"]["dropped_at"], row["body_bytes_ratio"]), (10.0, 6 / 4))
+        self.assertNotIn("the download ended before the link came back", row["checks"])
+
+    def test_every_arm_logs_under_a_name_of_one_length(self):
+        logs = []
+
+        def measured(argv, cwd, env, logfile, *args, **kwargs):
+            logs.append(Path(logfile).name)
+            return dict(wall_seconds=1, user_seconds=0, sys_seconds=0, maxrss_bytes=1, exit_code=0, timeout=False)
+
+        rows = []
+        for name in ("a", "fetchloom+a-much-longer-label"):
+            named = type("Named", (tools.Tool,), dict(name=name, command=lambda self, scenario, workdir: ["true"]))
+            rows.append(self.one_run(named("unused"), measured))
+        self.assertEqual([row["log"] for row in rows], logs)
+        self.assertEqual(len({len(log) for log in logs}), 1, logs)
+        self.assertNotEqual(*logs)
 
     def test_dvc_bytes_count_by_the_paths_it_stores_files_under(self):
         class Dvc(tools.Tool):
@@ -478,8 +666,8 @@ class OneRunTests(unittest.TestCase):
 
         def measured(*args, **kwargs):
             (self.root / "access.jsonl").write_text(
-                '{"request": "GET /dvc/key/files/md5/90/0150983cd24fb0d6963f7d28e17f72 HTTP/1.1", "bytes": 3}\n'
-                '{"request": "GET /dvc/key/files/md5/90/abc.dir HTTP/1.1", "bytes": 2}\n')
+                '{"request": "GET /dvc/key/files/md5/90/0150983cd24fb0d6963f7d28e17f72 HTTP/1.1", "status": 200, "bytes": 3}\n'
+                '{"request": "GET /dvc/key/files/md5/90/abc.dir HTTP/1.1", "status": 200, "bytes": 2}\n')
             return dict(wall_seconds=1, user_seconds=0, sys_seconds=0, maxrss_bytes=1, exit_code=0, timeout=False)
 
         row = self.one_run(Dvc("unused"), measured)
@@ -495,7 +683,7 @@ class OneRunTests(unittest.TestCase):
 
         row = self.one_run(Broken("unused"), lambda *args, **kwargs: None)
         self.assertEqual((row["status"], row["error"]), ("failed", "RuntimeError: the clone failed"))
-        self.assertEqual((self.root / "ext4-lan-s1-1-broken-prepare.log").read_text(), "cloning\n")
+        self.assertEqual((self.root / f"{row['run_id']}-prepare.log").read_text(), "cloning\n")
         self.assertEqual(json.loads((self.root / "runs.jsonl").read_text()), row)
 
 
@@ -504,9 +692,9 @@ class MainPreparationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "owned.json").write_text("{}")
-            case = dict(id="s2", base="s2", profile="lan", quick=True, count=1, size=3, key="sample", members=[], files=[])
-            argv = ["run.py", "--fetchloom", "/not-executed", "--only-tools", "fetchloom", "--fs", "ext4", "--profiles", "lan",
-                    "--scenarios", "s2", "--quick", "--out", str(root / "results")]
+            case = dict(id="s2r", base="s2r", profile="home", quick=True, count=1, size=3, key="sample", members=[], files=[])
+            argv = ["run.py", "--fetchloom", "/not-executed", "--only-tools", "fetchloom", "--fs", "ext4", "--profiles", "home",
+                    "--scenarios", "s2r", "--quick", "--out", str(root / "results")]
             with mock.patch.object(sys, "argv", argv), mock.patch.object(lab, "ROOT", root), \
                  mock.patch.object(lab, "require_root"), mock.patch.object(lab, "profile"), \
                  mock.patch.object(lab, "pin_server", return_value={}), \
@@ -533,7 +721,7 @@ class MainRefusalTests(unittest.TestCase):
 
     def refused(self, *arguments, mounted=True):
         argv = ["run.py", "--fetchloom", "/not-executed", "--only-tools", "fetchloom", "--fs", "ext4",
-                "--profiles", "lan", "--scenarios", "s2", "--out", str(self.root / "results"), *arguments]
+                "--profiles", "home", "--scenarios", "s2r", "--out", str(self.root / "results"), *arguments]
         said = io.StringIO()
         with mock.patch.object(sys, "argv", argv), mock.patch.object(lab, "ROOT", self.root), \
              mock.patch.object(lab, "require_root"), mock.patch.object(run.os.path, "ismount", return_value=mounted), \
@@ -548,7 +736,7 @@ class MainRefusalTests(unittest.TestCase):
         self.assertEqual(self.refused("--out", "/elsewhere"), f"run.py: error: write results under {self.root}; copy them out after measurement")
         self.assertEqual(self.refused("--variant", "a:FETCHLOOM_EXP_A=1", "--variant", "a:FETCHLOOM_EXP_B=1"),
                          "run.py: error: each variant needs its own label")
-        self.assertEqual(self.refused("--scenarios", "s3", "--profiles", "home"),
+        self.assertEqual(self.refused("--scenarios", "s3", "--profiles", "poor"),
                          "run.py: error: no cases match these scenario/profile combinations")
         self.assertEqual(self.refused(mounted=False), "run.py: error: ext4 is not mounted")
         (self.root / "results").mkdir(exist_ok=True)

@@ -1,5 +1,6 @@
 """run sequential, checked linux benchmark cases."""
 import argparse
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -13,14 +14,16 @@ import signal
 import subprocess
 import time
 from urllib.parse import urlsplit
+import uuid
 
 import fixtures
 import lab
 import tools
 
-# measured rounds per profile, after one warmup. lossy links spread one tool's runs by several times,
-# so they get more rounds for a median that holds
-ROUNDS = {"lan": 5, "home": 5, "far": 7, "poor": 7}
+# measured rounds per profile, after one warmup; a verdict needs at least 10 pairs
+ROUNDS = {"lan": 10, "home": 10, "poor": 10}
+# s10's link drops this many seconds into the download, for this many seconds
+LINK_DROP = (10, 10)
 TIME = "/usr/bin/time"
 
 
@@ -58,9 +61,10 @@ def seconds_choice(value):
         raise argparse.ArgumentTypeError(str(error)) from None
 
 
-def measure(argv, cwd, env, logfile, timeout=1200, interrupt_after=None, *, cpus=None):
+def measure(argv, cwd, env, logfile, timeout=1200, interrupt_after=None, *, cpus=None, during=None):
     """wall, cpu, peak memory and exit code of argv under GNU time in its own process group, SIGINT
-    at the deadline then SIGKILL, and whether it timed out or was interrupted."""
+    at the deadline then SIGKILL, and whether it timed out or was interrupted. `during`, such as a
+    lab.LinkDrop, begins as the command starts and ends before this returns, whatever happened."""
     timeout = positive_seconds(timeout)
     if interrupt_after is not None:
         interrupt_after = positive_seconds(interrupt_after)
@@ -123,6 +127,8 @@ def measure(argv, cwd, env, logfile, timeout=1200, interrupt_after=None, *, cpus
                 os.chdir(home)
             finally:
                 os.close(log)
+        if during is not None:
+            during.begin(start)
         signal.signal(signal.SIGALRM, alarm)
         handler_set = True
         deadline = min(timeout, interrupt_after) if interrupt_after is not None else timeout
@@ -145,11 +151,15 @@ def measure(argv, cwd, env, logfile, timeout=1200, interrupt_after=None, *, cpus
         usage_file.unlink(missing_ok=True)
         raise
     finally:
-        if handler_set:
-            try:
-                signal.setitimer(signal.ITIMER_REAL, 0)
-            finally:
-                signal.signal(signal.SIGALRM, previous_handler)
+        try:
+            if handler_set:
+                try:
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                finally:
+                    signal.signal(signal.SIGALRM, previous_handler)
+        finally:
+            if during is not None:
+                during.end()
     # a shell may exit before a child handles SIGINT; keep the next run isolated
     if signalled is not None:
         lab.end_group(pid, signalled + 5 - time.monotonic())
@@ -187,10 +197,13 @@ def group(pgid):
     return members
 
 
-def parse_access(lines, file_paths):
-    """requests and bytes served, from the server's json access log, and the bytes of requests
-    for these file paths."""
-    result = dict(requests=0, bytes_served=0, file_bytes_served=0)
+def parse_access(lines, file_paths, rtt_ms=0):
+    """what the server's json access log says a run asked for: requests, bytes served, the body bytes
+    of whole and partial answers for these file paths, each host's and protocol's requests, the
+    connections, and per host the most requests and connections in flight at once."""
+    result = dict(requests=0, bytes_served=0, file_bytes_served=0, hosts=Counter(), protocols=Counter(),
+                  connections=0, most_requests_per_connection=0)
+    spans, connections = defaultdict(list), defaultdict(list)
     for line in lines:
         if not line.strip():
             continue
@@ -198,9 +211,50 @@ def parse_access(lines, file_paths):
         result["requests"] += 1
         result["bytes_served"] += row["bytes"]
         parts = row["request"].split()
-        if len(parts) >= 2 and urlsplit(parts[1]).path in file_paths:
+        # a refusal's or a redirect's page is no part of a file
+        if len(parts) >= 2 and urlsplit(parts[1]).path in file_paths and row.get("status") in (200, 206):
             result["file_bytes_served"] += row["bytes"]
+        host = row.get("host", "")
+        result["hosts"][host] += 1
+        result["protocols"][row.get("protocol", "")] += 1
+        result["most_requests_per_connection"] = max(result["most_requests_per_connection"],
+                                                     row.get("connection_requests", 0))
+        if "msec" in row and "request_time" in row:
+            span = in_flight_span(row["msec"], row["request_time"], rtt_ms)
+            spans[host].append(span)
+            connections[host, row.get("connection")].append(span)
+    result["connections"] = len({connection for _, connection in connections})
+    joined = defaultdict(list)
+    for (host, _), held in connections.items():
+        joined[host].append((min(start for start, _ in held), max(end for _, end in held)))
+    result["peak_in_flight"] = {host: most_at_once(held) for host, held in sorted(spans.items())}
+    result["peak_connections"] = {host: most_at_once(held) for host, held in sorted(joined.items())}
+    result["hosts"], result["protocols"] = dict(result["hosts"]), dict(result["protocols"])
     return result
+
+
+# nginx logs whole milliseconds of a clock it reads once per batch of events, so an arrival may look
+# up to 2 ms early beside the end before it
+SLACK_MS = 2
+
+
+def in_flight_span(msec, request_time, rtt_ms):
+    """when a request was open, in whole ms: from its arrival until nginx logged it, and for at least
+    a round trip, since a client cannot send its next request on a slot before the last answer
+    reaches it; both ends less the log's slack, so back-to-back requests never seem to overlap."""
+    end = round(msec * 1000)
+    start = end - round(request_time * 1000)
+    return start, max(end, start + rtt_ms) - SLACK_MS
+
+
+def most_at_once(spans):
+    """the most spans open at one moment; one that ends as another starts does not overlap it."""
+    events = sorted([(start, 1) for start, end in spans if end > start] + [(end, -1) for start, end in spans if end > start])
+    most = now = 0
+    for _, step in events:
+        now += step
+        most = max(most, now)
+    return most
 
 
 def free_bytes(path):
@@ -237,7 +291,7 @@ def repo_head():
     return "unavailable"
 
 
-def native_versions(packages=("nginx", "aria2", "wget", "curl", "git-annex", "git", "iproute2",
+def native_versions(packages=("nginx", "aria2", "curl", "git-annex", "git", "iproute2",
                               "python3", "xfsprogs", "e2fsprogs", "unzip", "openssl", "time")):
     """each package with its installed debian version or not installed; a note when dpkg cannot
     answer."""
@@ -300,7 +354,8 @@ def metadata(args, adapters):
                 repo_head=repo_head(),
                 fetchloom_binary=binary_identity(args.fetchloom) if any(
                     name == "fetchloom" or name.startswith("fetchloom+") for name in adapters) else None,
-                seed=args.seed, quick=args.quick, profiles=args.profiles, network_profiles=lab.PROFILES,
+                seed=args.seed, quick=args.quick, profiles=args.profiles, network_profiles=lab.network_profiles(),
+                budget=tools.BUDGET,
                 commands={}, orders=[], cases=[],
                 native_packages=native_versions(),
                 lock_sha256=hashlib.sha256(Path(__file__).with_name("uv.lock").read_bytes()).hexdigest(),
@@ -337,21 +392,22 @@ def append(path, row):
 def exact_command(argv, workdir):
     """argv with the scripts and lists it reads, so a row records exactly what ran."""
     result = {"argv": [str(x) for x in argv]}
-    for name in ("command.sh", "retrieve.py", "registry.json", "urls.txt", "aria2.txt", "SHA256SUMS"):
+    for name in ("command.sh", "retrieve.py", "registry.json", "aria2.txt", "SHA256SUMS"):
         path = workdir / name
         if path.exists():
             result[name] = path.read_text()
     return result
 
 
-def one_run(tool, case, workdir, out, number, warmup, timeout, *, cpus=None):
+def one_run(tool, case, workdir, out, number, warmup, timeout, *, cpus=None, run_id=None):
     """one measured run of a tool on a case, from cold caches unless the scenario is warm; appends
-    the row to runs.jsonl and returns it."""
+    the row to runs.jsonl and returns it. its log is named by a run id of one length for every arm,
+    as every path a run touches is, so no arm's names cost more lookups."""
+    run_id = run_id or uuid.uuid4().hex[:6]
     row = dict(kind="lab", tool=tool.name, scenario=case["id"], profile=case["profile"],
                filesystem=workdir.parent.name, round=number, warmup=warmup, quick=case["quick"],
-               count=case["count"], file_size=case["size"], status="failed")
-    label = f"{row['filesystem']}-{case['profile']}-{case['id']}-{number}-{tool.name}"
-    log = out / (label + ".log")
+               count=case["count"], file_size=case["size"], status="failed", run_id=run_id, log=f"{run_id}.log")
+    log = out / row["log"]
     try:
         tools.reset(workdir)
         cold = case["id"] not in fixtures.WARM
@@ -367,18 +423,26 @@ def one_run(tool, case, workdir, out, number, warmup, timeout, *, cpus=None):
             server_files = list(Path(case["server_dir"]).rglob("*"))
             server_files += list((lab.ROOT / "www" / "dvc" / case["key"]).rglob("*"))
             lab.drop_caches(path for path in server_files if path.is_file())
+        if case["id"] == "s10":
+            # each run starts on the whole profile, whatever an earlier drop left behind
+            lab.profile(case["profile"])
         lab.forget_connections()
         access = lab.ROOT / "access.jsonl"
         access.write_text("")
         before = settled_free_bytes(workdir)
         row["free_before_bytes"] = before
         if case["id"] == "s7":
-            first = measure(argv, tool.cwd(workdir), tool.env(workdir), log, timeout, interrupt_after=10, cpus=cpus)
+            first = tool.timed(measure(argv, tool.cwd(workdir), tool.env(workdir), log, timeout, interrupt_after=10,
+                                       cpus=cpus), workdir)
             row["first_attempt"] = first
             argv = tool.command(case, workdir)
             row["resume_command"] = exact_command(argv, workdir)
             row["resume_command"]["cwd"] = str(tool.cwd(workdir))
-        row.update(measure(argv, tool.cwd(workdir), tool.env(workdir), log, timeout, cpus=cpus))
+        drop = lab.LinkDrop(case["profile"], *LINK_DROP) if case["id"] == "s10" else None
+        row.update(tool.timed(measure(argv, tool.cwd(workdir), tool.env(workdir), log, timeout, cpus=cpus, during=drop),
+                              workdir))
+        if drop is not None:
+            row["link_drop"] = drop.record
         if case["id"] == "s7":
             row["user_seconds"] += first["user_seconds"]
             row["sys_seconds"] += first["sys_seconds"]
@@ -388,27 +452,49 @@ def one_run(tool, case, workdir, out, number, warmup, timeout, *, cpus=None):
         row["free_after_bytes"] = free_bytes(workdir)
         row["disk_bytes"] = before - row["free_after_bytes"]
         time.sleep(0.05)
-        paths = {urlsplit(item["url"]).path for item in case["files"]}
+        paths = {fixtures.served(item["url"]) for item in case["files"]}
         if tool.name == "dvc":
             # DVC addresses file bodies by MD5, not by the input filename
             for path in (lab.ROOT / "www" / "dvc" / case["key"]).rglob("*"):
                 if path.is_file() and not path.name.endswith(".dir"):
                     paths.add("/" + str(path.relative_to(lab.ROOT / "www")))
-        row.update(parse_access(access.read_text().splitlines(), paths))
+        row.update(parse_access(access.read_text().splitlines(), paths, lab.PROFILES[case["profile"]]["delay_ms"]))
+        # flagged rather than failed: the budget is shown, not asserted
+        row["over_budget"] = max(row["peak_in_flight"].values(), default=0) > tools.BUDGET
         row["checks"] = verify(tool.outputs(case, workdir))
-        if case["id"] == "s7":
-            row["download_ratio"] = row["file_bytes_served"] / sum(item["size"] for item in case["files"])
-            if not first["interruption_sent"]:
-                row["checks"].append("first attempt ended before the prescribed interruption")
+        if case.get("base") in fixtures.REDIRECTED and case["id"] not in fixtures.WARM:
+            unseen = [host for host in (lab.HOST, lab.STORE) if not row["hosts"].get(host)]
+            if unseen:
+                row["checks"].append(f"the server log shows no request to {' or '.join(unseen)}")
+        if case["id"] in fixtures.BROKEN:
+            # what the application asked for again, not the wire: nginx never sees a retransmitted packet
+            row["dataset_bytes"] = sum(item["size"] for item in case["files"])
+            row["body_bytes_ratio"] = row["file_bytes_served"] / row["dataset_bytes"]
+        if case["id"] == "s7" and not first["interruption_sent"]:
+            row["checks"].append("first attempt ended before the prescribed interruption")
+        if drop is not None:
+            row["checks"] += dropped(drop.record, row.get("process", row)["wall_seconds"])
         if row["exit_code"] == 0 and not row["timeout"] and not row["checks"]:
             row["status"] = "passed"
     except Exception as error:
         row["error"] = f"{type(error).__name__}: {error}"
     finally:
         if (workdir / "prepare.log").exists():
-            shutil.copyfile(workdir / "prepare.log", out / (label + "-prepare.log"))
+            shutil.copyfile(workdir / "prepare.log", out / f"{run_id}-prepare.log")
     append(out / "runs.jsonl", row)
     return row
+
+
+def dropped(record, ended):
+    """what is wrong with a link drop that ended `ended` seconds into its run: one that failed, or one
+    the download did not outlast; empty when the run went on after the link came back."""
+    if record["error"]:
+        return [f"the link drop failed: {record['error']}"]
+    if record["dropped_at"] is None or ended < record["dropped_at"]:
+        return ["the download ended before the link dropped"]
+    if record["restored_at"] is None or ended < record["restored_at"]:
+        return ["the download ended before the link came back"]
+    return []
 
 
 def csv_choices(value, allowed):
@@ -529,7 +615,9 @@ def measure_case(args, fs, specification, adapters, meta):
                            error=preparation_errors[name])
                 append(args.out / "runs.jsonl", row)
             else:
-                row = one_run(eligible[name], case, workdir, args.out, number, number == 0, args.timeout, cpus=args.cpus)
+                meta["runs"] = meta.get("runs", 0) + 1
+                row = one_run(eligible[name], case, workdir, args.out, number, number == 0, args.timeout, cpus=args.cpus,
+                              run_id=f"{meta['runs']:06}")
             meta["commands"][f"{fs}/{case['profile']}/{case['id']}/{name}"] = row.get("command")
             failures += row["status"] != "passed"
             wall = f"{row['wall_seconds']:.3f}s" if "wall_seconds" in row else row.get("error", "no timing")
