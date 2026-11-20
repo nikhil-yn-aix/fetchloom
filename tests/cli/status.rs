@@ -50,6 +50,137 @@ fn a_changed_copy_sync_kept_says_what_to_do_with_it() -> Result {
     Ok(())
 }
 
+/// status writes a list's rows together, each as it wrote them one at a time: the rows, their
+/// verbs, what it tells on stderr and its exit code, plain and with -v, and --json, which writes
+/// no row, names the same files.
+#[test]
+fn status_writes_a_lists_rows_together() -> Result {
+    let sandbox = Sandbox::new()?;
+    let names = ["a", "b", "c", "d"];
+    let source = Routes::start(
+        names
+            .iter()
+            .map(|name| (format!("/files/{name}.csv"), file(name.as_bytes(), "\"v\"")))
+            .collect(),
+    )?;
+    sandbox.allow(&source.url);
+    for name in names {
+        ok(&sandbox.run(&["add", &format!("{}/files/{name}.csv", source.url)])?)?;
+    }
+    let data = sandbox.work().join("data");
+    delete(&data.join("a/a.csv"))?;
+    delete(&data.join("b/b.csv"))?;
+    delete(&data.join("c/c.csv"))?;
+    fs::write(data.join("c/c.csv"), "mine\n")?;
+    fs::write(data.join("d/notes.txt"), "mine\n")?;
+    fs::write(data.join("d/more.txt"), "mine\n")?;
+    // a person's own files in a dataset folder get no row in a plain status
+    let rows = "    Missing data/a/a.csv\n    Missing data/b/b.csv\n     Edited data/c/c.csv\n";
+    let plain = sandbox.run(&["status"])?;
+    assert_eq!(plain.status.code(), Some(0));
+    assert_eq!(text(&plain.stdout)?, rows);
+    assert_eq!(
+        text(&plain.stderr)?,
+        "      Found 3 differences from data.lock\n  hint: `fetchloom sync` places missing or updated files and reports any conflicts it keeps\n  hint: save any changes you need, then use `fetchloom sync --force` to replace edited or conflicting files at paths in data.lock\n"
+    );
+    // -v's stderr names the resources it took, which follow the memory free at the moment
+    let verbose = sandbox.run(&["status", "-v"])?;
+    assert_eq!(verbose.status.code(), Some(0));
+    assert_eq!(text(&verbose.stdout)?, rows);
+    let document = json(&sandbox.run(&["--json", "status"])?)?;
+    let result = &document["result"];
+    assert_eq!(
+        (&result["missing"], &result["edited"], &result["yours"]),
+        (
+            &serde_json::json!(["data/a/a.csv", "data/b/b.csv"]),
+            &serde_json::json!(["data/c/c.csv"]),
+            &serde_json::json!(["data/d/more.txt", "data/d/notes.txt"])
+        ),
+        "{document}"
+    );
+    Ok(())
+}
+
+/// a run's exit code, what it showed and what it said on stderr.
+type Shown = (Option<i32>, String, String);
+
+/// a settled status whose data folder lists no more files than it records, which it answers
+/// without looking for others, answers as when the folder also holds a file the system made,
+/// which is no difference and has it look: with nothing else, with a person's file in a dataset's
+/// folder, with a changed copy sync kept, and with a file missing beside one extra. a person's
+/// file and a changed copy are still found.
+#[test]
+fn a_settled_status_answers_alike_with_only_its_recorded_files() -> Result {
+    let sandbox = Sandbox::new()?;
+    let source = Routes::start(vec![
+        ("/files/iris.csv".to_owned(), file(IRIS, "\"i\"")),
+        ("/files/b.csv".to_owned(), file(b"b\n", "\"b\"")),
+    ])?;
+    sandbox.allow(&source.url);
+    ok(&sandbox.run(&["add", &format!("{}/files/iris.csv", source.url)])?)?;
+    ok(&sandbox.run(&["add", &format!("{}/files/b.csv", source.url)])?)?;
+    let work = sandbox.work();
+    let system = work.join("data/iris/.DS_Store");
+    let answers = || -> Result<Vec<Shown>> {
+        let mut runs = Vec::new();
+        for args in [&["status"][..], &["--json", "status"]] {
+            let output = sandbox.run(args)?;
+            let shown = if args.contains(&"--json") {
+                let mut document = json(&output)?;
+                document["work"]["elapsed_ms"] = serde_json::Value::Null;
+                document.to_string()
+            } else {
+                text(&output.stdout)?
+            };
+            runs.push((output.status.code(), shown, text(&output.stderr)?));
+        }
+        Ok(runs)
+    };
+    let alike = |case: &str| -> Result<Vec<Shown>> {
+        let only = answers()?;
+        fs::write(&system, "made by the system\n")?;
+        let beside = answers()?;
+        fs::remove_file(&system)?;
+        assert_eq!(only, beside, "{case}");
+        Ok(only)
+    };
+    let found = |runs: &[Shown], kind: &str| -> Result<serde_json::Value> {
+        let document: serde_json::Value = serde_json::from_str(&runs[1].1)?;
+        Ok(document["result"][kind].clone())
+    };
+    let settled = alike("nothing extra")?;
+    assert_eq!(settled[0].0, Some(0));
+    assert_eq!(settled[0].1, "");
+    fs::write(work.join("data/b/notes.txt"), "mine\n")?;
+    let yours = alike("a person's file")?;
+    assert_eq!(
+        found(&yours, "yours")?,
+        serde_json::json!(["data/b/notes.txt"])
+    );
+    fs::write(work.join("data/b/b.csv.changed"), "theirs\n")?;
+    let kept = alike("a changed copy")?;
+    assert_eq!(
+        found(&kept, "extra")?,
+        serde_json::json!(["data/b/b.csv.changed"])
+    );
+    assert!(
+        kept[0].1.contains("Extra data/b/b.csv.changed"),
+        "{}",
+        kept[0].1
+    );
+    fs::remove_file(work.join("data/b/notes.txt"))?;
+    fs::remove_file(work.join("data/b/b.csv.changed"))?;
+    assert_eq!(alike("nothing extra again")?, settled);
+    delete(&work.join("data/b/b.csv"))?;
+    fs::write(work.join("data/b/notes.txt"), "mine\n")?;
+    let missing = alike("one missing beside one extra")?;
+    assert_eq!(
+        found(&missing, "missing")?,
+        serde_json::json!(["data/b/b.csv"])
+    );
+    Ok(())
+}
+
 /// the files finder, a mac on another disk and explorer make in a data folder are no difference,
 /// a person's own file there is theirs, kept, which json names, and a folder sync or remove leaves
 /// holding only the system's files goes, taking them with it.

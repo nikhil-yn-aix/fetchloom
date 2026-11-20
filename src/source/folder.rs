@@ -9,7 +9,10 @@ use std::cmp::Reverse;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::future::Future;
 use std::hash::{Hash as _, Hasher as _};
+use std::pin::Pin;
+use std::task::Poll;
 
 use percent_encoding::percent_decode_str;
 use url::Url;
@@ -756,9 +759,15 @@ impl Folder {
     }
 
     /// every file in the folder and in the folders inside it, by their listings, or only those in
-    /// the folders the `select` patterns may reach, when each says where its files lie. a link
-    /// ending in `/` that answers with a file, not a page, is that file's plain link.
-    pub(super) async fn resolve(&self, api: &impl Api, select: &[Glob]) -> Result<Listing, Error> {
+    /// the folders the `select` patterns may reach, when each says where its files lie, and none
+    /// in a folder an `exclude` pattern leaves out whole, which is not listed. a link ending in `/`
+    /// that answers with a file, not a page, is that file's plain link.
+    pub(super) async fn resolve(
+        &self,
+        api: &impl Api,
+        select: &[Glob],
+        exclude: &[Glob],
+    ) -> Result<Listing, Error> {
         let response = api.get_with(&self.url, LISTING).await?;
         self.answered(&response, &self.url, "")?;
         let text = response.text();
@@ -779,6 +788,8 @@ impl Folder {
             folder: self,
             most: api.most_files(),
             select: if scopes.is_some() { select } else { &[] },
+            exclude,
+            pruned: 0,
             files: Vec::new(),
             folders: VecDeque::new(),
             counted: 0,
@@ -787,13 +798,17 @@ impl Folder {
             rounded: HashMap::new(),
         };
         walk.add("", &self.url, index)?;
+        let window = api.listing_window(&self.url);
+        if window > 1 {
+            self.list_together(api, &mut walk, window).await?;
+        }
         while let Some((path, url)) = walk.folders.pop_front() {
             let response = api.get_with(&url, LISTING).await?;
             self.answered(&response, &url, &path)?;
             let index = self.listed(&response.text(), &response, &url, &path)?;
             walk.add(&path, &url, index)?;
         }
-        if walk.files.is_empty() && scopes.is_none() {
+        if walk.files.is_empty() && scopes.is_none() && walk.pruned == 0 {
             return Err(Error::new(
                 Kind::ReferenceUnresolved,
                 format!("{} lists no files", self.shown()),
@@ -819,6 +834,52 @@ impl Folder {
             within,
             rounded: (!walk.rounded.is_empty()).then_some(walk.rounded),
         })
+    }
+
+    /// lists the folders `walk` queues, `window` at once, reading each answer in the order the
+    /// walk queued its folder, so the walk finds, warns of and stops at what it would asking for
+    /// one listing at a time.
+    async fn list_together(
+        &self,
+        api: &impl Api,
+        walk: &mut Walk<'_>,
+        window: usize,
+    ) -> Result<(), Error> {
+        let ask = |path: String, url: Url| Asked {
+            answer: None,
+            asking: Box::pin(async move {
+                let response = api.get_with(&url, LISTING).await;
+                (path, url, response)
+            }),
+        };
+        let mut asked = VecDeque::new();
+        loop {
+            while asked.len() < window
+                && let Some((path, url)) = walk.folders.pop_front()
+            {
+                asked.push_back(ask(path, url));
+            }
+            if asked.is_empty() {
+                return Ok(());
+            }
+            let (path, url, response) = std::future::poll_fn(|cx| {
+                for each in &mut asked {
+                    each.poll(cx);
+                }
+                match asked.front_mut().and_then(|first| first.answer.take()) {
+                    Some(answer) => {
+                        asked.pop_front();
+                        Poll::Ready(answer)
+                    }
+                    None => Poll::Pending,
+                }
+            })
+            .await;
+            let response = response?;
+            self.answered(&response, &url, &path)?;
+            let index = self.listed(&response.text(), &response, &url, &path)?;
+            walk.add(&path, &url, index)?;
+        }
     }
 
     /// refuses the answer to the listing of the folder at `path`, the top one for an empty path,
@@ -990,12 +1051,33 @@ fn bucket_of(url: &Url) -> Option<&str> {
     crate::net::s3::is_bucket(bucket).then_some(bucket)
 }
 
+/// a listing [`Folder::list_together`] asked for: the request, until its answer comes.
+struct Asked<F: Future> {
+    asking: Pin<Box<F>>,
+    answer: Option<F::Output>,
+}
+
+impl<F: Future> Asked<F> {
+    /// lets the request make progress, keeping its answer once it comes.
+    fn poll(&mut self, cx: &mut std::task::Context<'_>) {
+        if self.answer.is_none()
+            && let Poll::Ready(answer) = self.asking.as_mut().poll(cx)
+        {
+            self.answer = Some(answer);
+        }
+    }
+}
+
 /// a folder's walk: the files listed so far, the folders still to list, by path and link, and
 /// the patterns whose files are wanted, none when every file is.
 struct Walk<'a> {
     folder: &'a Folder,
     most: usize,
     select: &'a [Glob],
+    /// the patterns whose files are not wanted, and how many folders one left out whole, which
+    /// the walk did not list.
+    exclude: &'a [Glob],
+    pruned: usize,
     files: Vec<Remote>,
     folders: VecDeque<(String, Url)>,
     /// the folders listed or waiting to be, which count against the most files as files do.
@@ -1023,8 +1105,12 @@ impl Walk<'_> {
             let at = crate::name::joined(path, &entry.name);
             if entry.folder {
                 if self.opens(&at) {
-                    self.counted += 1;
-                    self.folders.push_back((at, entry.link));
+                    if self.prunes(&at) {
+                        self.pruned += 1;
+                    } else {
+                        self.counted += 1;
+                        self.folders.push_back((at, entry.link));
+                    }
                 }
             } else if self.keeps(&at) {
                 if let Some(about) = entry.about {
@@ -1094,6 +1180,12 @@ impl Walk<'_> {
     /// whether the folder at `path` may hold a wanted file, at any depth.
     fn opens(&self, path: &str) -> bool {
         self.select.is_empty() || self.select.iter().any(|glob| glob.may_reach(path))
+    }
+
+    /// whether an exclude pattern leaves out every path below the folder at `path`, so its
+    /// listing holds nothing wanted.
+    fn prunes(&self, path: &str) -> bool {
+        self.exclude.iter().any(|glob| glob.covers(path))
     }
 
     /// whether the file at `path` lies in the folders a pattern's scope names, so the listing

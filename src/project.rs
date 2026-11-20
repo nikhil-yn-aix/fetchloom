@@ -419,6 +419,20 @@ impl Project {
         self.lock_by(|text| Lock::read_waiting(text, &self.root, keep))
     }
 
+    /// [`Project::lock_only`] with of dataset `name` only the files whose paths `row` takes, as
+    /// [`Lock::read_rows`] reads it: none when that would not answer as a whole read does, or
+    /// data.lock does not read, which [`Project::lock_only`] then says why.
+    pub(crate) fn lock_rows(
+        &self,
+        keep: &dyn Fn(&str) -> bool,
+        name: &str,
+        row: &dyn Fn(&str) -> bool,
+    ) -> Option<Lock> {
+        let _span = tracing::debug_span!("read_lock").entered();
+        let text = self.lock_text().ok()??;
+        Lock::read_rows(&text, &self.root, keep, name, row)
+    }
+
     fn lock_by(
         &self,
         read: impl Fn(&str) -> Result<Lock, Error>,
@@ -450,7 +464,7 @@ impl Project {
     /// on a fifo, and refused before a byte is read when it is no plain file, or larger than
     /// [`LOCK_MOST`] or the room a container leaves: gc reads every registered project's, so a
     /// planted one must not hang or fill another person's run.
-    fn lock_text(&self) -> Result<Option<String>, Error> {
+    pub(crate) fn lock_text(&self) -> Result<Option<String>, Error> {
         let path = self.root.join(lock::FILE);
         let file = match open_waitless(&path) {
             Ok(file) => file,

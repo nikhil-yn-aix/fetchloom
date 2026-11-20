@@ -38,7 +38,9 @@ clap = { version = "4.6", features = ["derive"] }
 clap_complete = "4.6"
 console = { version = "0.16", default-features = false }
 fastrand = "2.5"
-flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+# zlib-rs picks its avx2 inflate at run time only with runtime_detection, which sevenz-rust2's
+# defaults turn on today; without it every gzip and zip member took a third longer to inflate
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 # signs requests to the private S3 buckets the s3_buckets setting lists, with sha2. it is already
 # in the tree on linux, under keyring's secret service store
 hmac = "0.13"
@@ -56,7 +58,7 @@ keyring = "4.2"
 # the search of the system's credential store keyring sets up, which finds the key chromium's
 # browsers keep on linux by its attributes
 keyring-core = "1.0"
-liblzma = { version = "0.4.9", default-features = false, features = ["static"] }
+liblzma = { version = "0.4.9", default-features = false, features = ["parallel", "static"] }
 md-5 = "0.11"
 percent-encoding = "2.3"
 reqwest = { version = "0.13.5", default-features = false, features = ["cookies", "http2", "rustls-no-provider", "system-proxy"] }
