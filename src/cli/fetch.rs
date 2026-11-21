@@ -22,7 +22,7 @@ use crate::cache::Cache;
 use crate::digest::Sha256;
 use crate::error::{Error, FileFailure, Kind};
 use crate::net::{
-    Event, Expect, Fetch, Fetched, Listed, Net, NoVersion, Origin, Resumable, estimate,
+    Event, Expect, Fetch, Fetched, Listed, Net, NoVersion, Origin, Restart, Resumable, estimate,
 };
 use crate::output::{Bar, Output, Ticker, Warning};
 use crate::source::folder::PAGE_FLAG;
@@ -36,6 +36,9 @@ pub(super) struct Job {
     pub(super) fetch: Fetch,
     pub(super) label: String,
     pub(super) dataset: Option<String>,
+    /// the caller names the file the bytes land in, as `get -o` does, so the name its server
+    /// gives, or does not, changes nothing.
+    pub(super) named_by_caller: bool,
     /// where to ask again when the file is pinned and its recorded link is dead.
     pub(super) again: Option<Again>,
 }
@@ -263,6 +266,7 @@ pub(super) fn listed_job(remote: &Remote, name: &str, extract: bool) -> Job {
         },
         label: remote.path.clone(),
         dataset: None,
+        named_by_caller: false,
         again: None,
     }
 }
@@ -657,6 +661,9 @@ struct Watch<'a> {
     /// whether the bytes kept were found no longer as the download left them on this disk, the
     /// reason a start over that follows gives.
     spoiled: AtomicBool,
+    /// why the download said it goes back to its first byte, the reason a start over that
+    /// follows gives.
+    restart: Mutex<Option<Restart>>,
     /// the furthest point the overall progress counted, so bytes fetched again after a retry or
     /// a fresh start count once.
     counted: AtomicU64,
@@ -664,6 +671,11 @@ struct Watch<'a> {
     waiting: std::sync::Mutex<Option<Ticker>>,
     /// whether the warning about bytes the server compressed on their way was told.
     encoded: AtomicBool,
+    /// how the server compressed the answer that told it last, until that answer's bytes start.
+    encoding: Mutex<Option<String>>,
+    /// how the server compressed the bytes the download holds, which the warning names once the
+    /// download is done, so an answer a start over replaced warns of nothing.
+    kept_encoding: Mutex<Option<String>>,
     /// whether every byte is in and the disk keeps the file, as the run's stop counts it.
     arrived: AtomicBool,
     /// nanoseconds the download waited for a person to say whether it may go on.
@@ -711,9 +723,12 @@ impl<'a> Watch<'a> {
             earlier: AtomicU64::new(0),
             restarted: AtomicBool::new(false),
             spoiled: AtomicBool::new(false),
+            restart: Mutex::new(None),
             counted: AtomicU64::new(0),
             waiting: std::sync::Mutex::new(None),
             encoded: AtomicBool::new(false),
+            encoding: Mutex::new(None),
+            kept_encoding: Mutex::new(None),
             arrived: AtomicBool::new(false),
             asked: AtomicU64::new(0),
             named: Mutex::new(None),
@@ -806,22 +821,26 @@ impl<'a> Watch<'a> {
 
     /// `fetched` as [`Watch::answered`] tells it, unless it came as a web page where the link's
     /// name promised a data file and its first bytes in `cache` read as one: a server that calls a
-    /// csv a web page sends the csv.
+    /// csv a web page sends the csv. a file kept warns that it came compressed, if it did.
     fn checked(&self, cache: &Cache, fetched: Fetched) -> Result<Fetched, Error> {
         let fetched = self.answered(fetched);
-        if !self.page.load(Ordering::Relaxed) {
-            return Ok(fetched);
+        if self.page.load(Ordering::Relaxed) {
+            let mut head = Vec::with_capacity(HEAD);
+            if let Some(path) = cache.find(&fetched.digest, Some(fetched.size))
+                && let Ok(file) = crate::volume::read_unfollowed(&path)
+            {
+                let _ = std::io::Read::read_to_end(
+                    &mut std::io::Read::take(file, HEAD as u64),
+                    &mut head,
+                );
+            }
+            if reads_as_html(&head) {
+                return Err(self.page_refused(true, false));
+            }
         }
-        let mut head = Vec::with_capacity(HEAD);
-        if let Some(path) = cache.find(&fetched.digest, Some(fetched.size))
-            && let Ok(file) = std::fs::File::open(path)
-        {
-            let _ =
-                std::io::Read::read_to_end(&mut std::io::Read::take(file, HEAD as u64), &mut head);
-        }
-        if reads_as_html(&head) {
-            return Err(self.page_refused(true, false));
-        }
+        // told only once the bytes kept passed their checks: pieces that missed the hash gave way
+        // to a try that may have come plain
+        self.warn_encoded();
         Ok(fetched)
     }
 
@@ -831,6 +850,12 @@ impl<'a> Watch<'a> {
         let earlier = self.earlier.load(Ordering::Relaxed);
         let held = self.held.bytes.load(Ordering::Relaxed);
         let spoiled = self.spoiled.swap(false, Ordering::Relaxed);
+        let told = self
+            .restart
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .map(restarted_because);
         let lost = if resumed >= held {
             return;
         } else if held <= earlier {
@@ -839,27 +864,28 @@ impl<'a> Watch<'a> {
             if resumed > 0 {
                 return;
             }
-            let why = if spoiled {
-                format!(", since {SPOILED}")
-            } else {
-                String::new()
+            let why = match (spoiled, told) {
+                (true, _) => format!(", since {SPOILED}"),
+                (false, Some(told)) => format!(", since {told}"),
+                (false, None) => String::new(),
             };
             format!(
                 "the {} an earlier run kept cannot be continued{why}",
                 units::size(earlier)
             )
         } else {
-            let why = match (self.held.resumable(), resumable) {
+            let why = match (self.held.resumable(), resumable, told) {
                 _ if spoiled => SPOILED.to_owned(),
-                (Resumable::Unproven(why), _) => format!(
+                (_, _, Some(told)) => told,
+                (Resumable::Unproven(why), _, None) => format!(
                     "nothing shows they are the same file: {}",
                     unnamed(why, "the server")
                 ),
-                (Resumable::No, _) => "the server cannot continue from them".to_owned(),
-                (_, Resumable::No | Resumable::Unproven(_)) => {
+                (Resumable::No, _, None) => "the server cannot continue from them".to_owned(),
+                (_, Resumable::No | Resumable::Unproven(_), None) => {
                     "the server sent the whole file again instead of the rest".to_owned()
                 }
-                _ => "the file changed on the server".to_owned(),
+                _ => restarted_because(Restart::Changed),
             };
             format!(
                 "the {} downloaded so far cannot be continued, since {why}",
@@ -888,6 +914,42 @@ impl<'a> Watch<'a> {
         }
         self.held.keep(0, Resumable::Maybe);
         self.earlier.store(0, Ordering::Relaxed);
+    }
+
+    /// keeps the encoding of the answer whose bytes start at `resumed`: one from the first byte
+    /// replaces what an earlier answer left, and one going on from kept bytes keeps theirs unless
+    /// it names its own.
+    fn keep_encoding(&self, resumed: u64) {
+        let encoding = self
+            .encoding
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if resumed == 0 || encoding.is_some() {
+            *self
+                .kept_encoding
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = encoding;
+        }
+    }
+
+    /// warns once that the bytes the download keeps came compressed as the server sent them,
+    /// unless the file's name already says so.
+    fn warn_encoded(&self) {
+        let kept = self
+            .kept_encoding
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let label = &self.job.label;
+        if let Some(encoding) = kept
+            && !compressed_by_name(label, &encoding)
+            && !self.encoded.swap(true, Ordering::Relaxed)
+        {
+            let (said, help) = encoded(label, &encoding);
+            self.output
+                .warn_with(Warning::DownloadEncoded, &said, &help);
+        }
     }
 
     /// stops a download of no stated size once `received` passes the room it may take, before
@@ -1015,6 +1077,7 @@ impl<'a> Watch<'a> {
     /// first where its size calls for it, then shows its bar from there.
     fn started(&self, total: Option<u64>, resumed: u64, resumable: Resumable) -> Result<(), Error> {
         self.waited().take();
+        self.keep_encoding(resumed);
         // a try that starts over after every byte was in receives again
         if self.arrived.swap(false, Ordering::SeqCst) {
             self.overall.stop.arrived(true);
@@ -1181,6 +1244,9 @@ impl<'a> Watch<'a> {
             }
             Event::Lockless => self.held.lockless.store(true, Ordering::Relaxed),
             Event::Spoiled => self.spoiled.store(true, Ordering::Relaxed),
+            Event::Restart(why) => {
+                *self.restart.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
+            }
             Event::Moved => self.moved(),
             // no new bar: the download may still wait for a free slot. a lone download's bar,
             // already showing, says what it goes on from
@@ -1215,13 +1281,8 @@ impl<'a> Watch<'a> {
             }
             Event::Named(ref given) => self.renamed(given),
             Event::Encoded(ref encoding) => {
-                if !compressed_by_name(label, encoding)
-                    && !self.encoded.swap(true, Ordering::Relaxed)
-                {
-                    let (said, help) = encoded(label, encoding);
-                    self.output
-                        .warn_with(Warning::DownloadEncoded, &said, &help);
-                }
+                *self.encoding.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(encoding.clone());
             }
             Event::Arrived => {
                 if !self.arrived.swap(true, Ordering::SeqCst) {
@@ -1264,6 +1325,16 @@ impl Drop for Watch<'_> {
     fn drop(&mut self) {
         self.overall.stop.ended(*self.arrived.get_mut());
     }
+}
+
+/// what a start over says of why it goes back to the first byte.
+fn restarted_because(why: Restart) -> String {
+    match why {
+        Restart::Changed => "the file changed on the server",
+        Restart::Unjoinable => "the server did not send the rest as asked",
+        Restart::Mismatched => "the pieces it came in did not match its hash",
+    }
+    .to_owned()
 }
 
 /// whether the name at `path` already says its bytes are compressed with `encoding`, as
@@ -1768,6 +1839,7 @@ async fn run_each(
                 watch.ended();
                 let fetched = fetched.and_then(|found| watch.checked(&cache, found));
                 if let Ok(found) = &fetched
+                    && !job.named_by_caller
                     && found
                         .name
                         .as_deref()
@@ -2481,6 +2553,7 @@ mod tests {
             fetch: Fetch::new(Url::parse(&format!("https://{host}/{index}")).unwrap()),
             label: index.to_string(),
             dataset: None,
+            named_by_caller: false,
             again: None,
         })
         .collect();
@@ -2512,6 +2585,7 @@ mod tests {
                 fetch,
                 label: index.to_string(),
                 dataset: None,
+                named_by_caller: false,
                 again: None,
             })
         })
@@ -2562,6 +2636,7 @@ mod tests {
                     fetch: Fetch::new(Url::parse(&format!("https://example.org/{index}")).unwrap()),
                     label: index.to_string(),
                     dataset: None,
+                    named_by_caller: false,
                     again: None,
                 })
             })
@@ -2579,6 +2654,7 @@ mod tests {
                     fetch: Fetch::new(url),
                     label: index.to_string(),
                     dataset: None,
+                    named_by_caller: false,
                     again: None,
                 }
             },
@@ -2607,6 +2683,7 @@ mod tests {
             fetch: Fetch::new(Url::parse("https://example.org/big.bin").unwrap()),
             label: "big.bin".to_owned(),
             dataset: None,
+            named_by_caller: false,
             again: None,
         };
         let overall = overall();
@@ -2680,6 +2757,7 @@ mod tests {
             fetch: Fetch::new(Url::parse("https://example.org/big.bin").unwrap()),
             label: "big.bin".to_owned(),
             dataset: None,
+            named_by_caller: false,
             again: None,
         };
         let overall = overall();
@@ -2764,6 +2842,7 @@ mod tests {
             fetch: Fetch::new(Url::parse(&format!("https://example.org/{name}")).unwrap()),
             label: name.to_owned(),
             dataset: None,
+            named_by_caller: false,
             again: None,
         };
         let (one, two) = (job("one.bin"), job("two.bin"));
@@ -2850,6 +2929,7 @@ mod tests {
                 fetch,
                 label: "big.bin".to_owned(),
                 dataset: None,
+                named_by_caller: false,
                 again: None,
             }
         };
@@ -2920,6 +3000,7 @@ mod tests {
             ),
             label: "file.txt".to_owned(),
             dataset: None,
+            named_by_caller: false,
             again: None,
         };
         let overall = overall();
@@ -2963,6 +3044,7 @@ mod tests {
             fetch: Fetch::new(Url::parse(&format!("https://example.org/{name}")).unwrap()),
             label: name.to_owned(),
             dataset: None,
+            named_by_caller: false,
             again: None,
         };
         let first = job("first.bin");
@@ -3006,6 +3088,7 @@ mod tests {
                 fetch: Fetch::new(Url::parse(&format!("https://example.org/{name}")).unwrap()),
                 label: name.to_owned(),
                 dataset: None,
+                named_by_caller: false,
                 again: None,
             })
             .collect();
@@ -3060,6 +3143,7 @@ mod tests {
             fetch: Fetch::new(Url::parse("https://example.org/big.bin").unwrap()),
             label: "big.bin".to_owned(),
             dataset: None,
+            named_by_caller: false,
             again: None,
         };
         job.fetch.expect.size = Some(crate::settings::ASK_ABOVE + 1);
@@ -3103,6 +3187,7 @@ mod tests {
             fetch: Fetch::new(Url::parse("https://example.org/big.bin").unwrap()),
             label: "big.bin".to_owned(),
             dataset: None,
+            named_by_caller: false,
             again: None,
         };
         let started = |total| Event::Started {
@@ -3131,6 +3216,7 @@ mod tests {
             fetch: Fetch::new(Url::parse("https://example.org/small.bin").unwrap()),
             label: "small.bin".to_owned(),
             dataset: None,
+            named_by_caller: false,
             again: None,
         };
         Watch::new(&unlisted, &output, &overall, &asked, false, &held)
@@ -3164,6 +3250,7 @@ mod tests {
             fetch: Fetch::new(Url::parse("https://example.org/big.bin").unwrap()),
             label: "big/big.bin".to_owned(),
             dataset: None,
+            named_by_caller: false,
             again: None,
         };
         let overall = Overall::new(&context, std::slice::from_ref(&job));
@@ -3209,6 +3296,7 @@ mod tests {
             fetch: Fetch::new(Url::parse("https://example.org/titanic.csv").unwrap()),
             label: "titanic.csv".to_owned(),
             dataset: None,
+            named_by_caller: false,
             again: None,
         };
         let overall = Overall::new(&context, std::slice::from_ref(&job));
@@ -3249,6 +3337,7 @@ mod tests {
                 fetch,
                 label: "a/a.bin".to_owned(),
                 dataset: None,
+                named_by_caller: false,
                 again: None,
             }
         };
@@ -3312,6 +3401,7 @@ mod tests {
                 },
                 label: "gdrive-spam/download".to_owned(),
                 dataset: Some("gdrive-spam".to_owned()),
+                named_by_caller: false,
                 again: None,
             };
             let overall = Overall::new(&context, std::slice::from_ref(&job));
@@ -3343,6 +3433,7 @@ mod tests {
             },
             label: label.to_owned(),
             dataset: None,
+            named_by_caller: false,
             again: None,
         };
         assert_eq!(
@@ -3375,6 +3466,7 @@ mod tests {
             fetch: Fetch::new(Url::parse("https://example.org/big.bin").unwrap()),
             label: "big/big.bin".to_owned(),
             dataset: None,
+            named_by_caller: false,
             again: None,
         };
         let overall = Overall::new(&context, std::slice::from_ref(&job));
@@ -3402,6 +3494,7 @@ mod tests {
             fetch: Fetch::new(Url::parse("https://example.org/gone.csv").unwrap()),
             label: "iris/data.csv".to_owned(),
             dataset: None,
+            named_by_caller: false,
             again: None,
         };
         let output = Output::new(
@@ -3449,6 +3542,7 @@ mod tests {
             fetch: Fetch::new(Url::parse("https://example.org/big.bin").unwrap()),
             label: "big/big.bin".to_owned(),
             dataset: None,
+            named_by_caller: false,
             again: None,
         };
         for (resumed, said) in [
@@ -3531,6 +3625,7 @@ mod tests {
             },
             label: label.to_owned(),
             dataset: None,
+            named_by_caller: false,
             again: None,
         };
         let watch = Watch::new(&job, &output, &overall, &approval, false, &held);
@@ -3553,6 +3648,7 @@ mod tests {
             fetch: Fetch::new(Url::parse("http://lab.example/data.csv").unwrap()),
             label: "data.csv".to_owned(),
             dataset: None,
+            named_by_caller: false,
             again: None,
         };
         for (bytes, refused) in [
@@ -3636,6 +3732,56 @@ mod tests {
         }
     }
 
+    /// a download the cache found, then swapped for a link by someone sharing the cache before its
+    /// first bytes are read by its name, is never read through the link: a sign-in page there
+    /// says nothing of the download.
+    #[cfg(unix)]
+    #[test]
+    fn a_cached_download_swapped_for_a_link_is_never_read_through_it() {
+        let output = quiet();
+        let (overall, held) = (overall(), Held::default());
+        let approval = Approval::new(crate::settings::ASK_ABOVE);
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache::open(folder.path().join("cache")).unwrap();
+        let job = Job {
+            fetch: Fetch::new(Url::parse("http://lab.example/data.csv").unwrap()),
+            label: "data.csv".to_owned(),
+            dataset: None,
+            again: None,
+        };
+        let stored = crate::cache::tests::store(&cache, b"a,b\n1,2\n");
+        let page = folder.path().join("page.html");
+        std::fs::write(&page, b"<!DOCTYPE html><title>Sign in</title>").unwrap();
+        let object = cache.object_path(&stored.digest);
+        crate::cache::swap_once_found(move || {
+            std::fs::remove_file(&object).unwrap();
+            std::os::unix::fs::symlink(&page, &object).unwrap();
+        });
+        let watch = Watch::new(&job, &output, &overall, &approval, false, &held);
+        watch
+            .on(&Event::WebPage {
+                name: None,
+                slashed: false,
+            })
+            .unwrap();
+        let fetched = Fetched {
+            digest: stored.digest,
+            size: stored.size,
+            moved: stored.size,
+            name: None,
+            origin: crate::net::Origin::Network,
+            version: None,
+            began: None,
+            arrived: None,
+            asked: std::time::Duration::ZERO,
+        };
+        assert!(watch.checked(&cache, fetched).is_ok());
+        assert!(
+            crate::cache::swapped_once_found(),
+            "the download was swapped"
+        );
+    }
+
     /// a host that would mean more to a shell, which a link's parser lets through, is quoted in
     /// the sign-in a refusal suggests, so pasting it runs nothing.
     #[test]
@@ -3647,6 +3793,7 @@ mod tests {
             fetch: Fetch::new(Url::parse("http://x$(id).example/data.csv").unwrap()),
             label: "data.csv".to_owned(),
             dataset: None,
+            named_by_caller: false,
             again: None,
         };
         let watch = Watch::new(&job, &output, &overall, &approval, false, &held);
@@ -3738,6 +3885,7 @@ mod tests {
             },
             label: "data.csv".to_owned(),
             dataset: None,
+            named_by_caller: false,
             again: None,
         };
         let error = explain(
@@ -3760,6 +3908,7 @@ mod tests {
             fetch: Fetch::new(Url::parse("https://example.org/data.csv").unwrap()),
             label: "iris/data.csv".to_owned(),
             dataset: Some("iris".to_owned()),
+            named_by_caller: false,
             again: None,
         };
         assert_eq!(

@@ -229,6 +229,8 @@ pub(crate) enum Event {
     /// the bytes kept are no longer as the download left them on this disk, as when they no
     /// longer hash as recorded or were made read-only, so it starts over from the first byte.
     Spoiled,
+    /// the download starts over from the first byte, losing the bytes it held, for this reason.
+    Restart(Restart),
     /// the file's link is gone, so it is looked up again and comes from a new link, which goes on
     /// from nothing kept of the old one: no later run asks the old link again.
     Moved,
@@ -273,6 +275,18 @@ pub(crate) enum Event {
         limit: Option<String>,
         open: bool,
     },
+}
+
+/// why a download starts over from the first byte, as the person watching is told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Restart {
+    /// the server names another version of the file, or states another length for it.
+    Changed,
+    /// the server answered the request for the rest with no continuation of the bytes held:
+    /// another range, a refusal of it, or a form of answer fetchloom does not join.
+    Unjoinable,
+    /// the bytes joined from several answers did not match the file's hash.
+    Mismatched,
 }
 
 /// whether a later run can go on from a stopped download's bytes: it needs proof the rest is the
@@ -458,6 +472,17 @@ enum Instead {
     Divert(Url),
     /// a fresh link from the source, for one that expired.
     Relink(Box<dyn super::Relink>),
+}
+
+/// what an answer for the first byte of a file its record names by date alone says of it.
+#[derive(Clone, Copy)]
+enum Dated {
+    /// the date and the size are the recorded ones.
+    Unchanged,
+    /// it states another date or size.
+    Changed,
+    /// no answer told both, or the record names no date it reads.
+    Unknown,
 }
 
 /// what a revalidating request sent before its download is claimed came back with.
@@ -682,6 +707,7 @@ impl Reach {
             Event::Waiting
             | Event::Lockless
             | Event::Spoiled
+            | Event::Restart(_)
             | Event::Moved
             | Event::Kept { .. }
             | Event::WebPage { .. }
@@ -853,8 +879,21 @@ impl Net {
         on: Listener<'_>,
     ) -> Result<Fetched, Error> {
         let pinned = fetch.expect.sha256;
-        // a 304 on a date alone stands only once the link's size is checked, which the claimed
-        // download does
+        // a date alone stands only with the link's size, which an answer for the first byte states
+        // beside the date: one request asks both, where a 304 on the date needs a second
+        let mut known = known;
+        let dated = match &known {
+            Some(record) if record.validators.etag.is_none() => self.dated(fetch, record).await?,
+            _ => Dated::Unknown,
+        };
+        match (dated, &mut known) {
+            (Dated::Unchanged, Some(record)) => {
+                return recalled(record.clone(), Origin::NotModified, on);
+            }
+            // its bytes changed, so a condition would only bring a 304 to look past
+            (Dated::Changed, Some(record)) => record.validators = Validators::default(),
+            _ => {}
+        }
         let mut sent = match &known {
             Some(record) if record.validators.etag.is_some() => {
                 match self.unclaimed(fetch, &record.validators).await? {
@@ -909,6 +948,41 @@ impl Net {
             .await;
         unfinished.done = done.is_ok();
         done
+    }
+
+    /// whether the file `record` names by its date alone is still what the cache holds, asked
+    /// before the download is claimed, as [`Net::unclaimed`] asks one an `ETag` names: an answer
+    /// for its first byte states the date and the size, which a 304 on the date would need a
+    /// second request to learn, as NCBI's file server dates every GEO file.
+    ///
+    /// # Errors
+    ///
+    /// a stop.
+    async fn dated(&self, fetch: &Fetch, record: &UrlRecord) -> Result<Dated, Error> {
+        let Some(recorded) = record
+            .validators
+            .last_modified
+            .as_deref()
+            .and_then(|date| httpdate::parse_http_date(date).ok())
+        else {
+            return Ok(Dated::Unknown);
+        };
+        Ok(match self.probe(fetch).await? {
+            Probed::File {
+                total: Some(total),
+                modified: Some(modified),
+                page,
+                ..
+            } if total == record.size && modified == recorded && page == record.page => {
+                Dated::Unchanged
+            }
+            Probed::File {
+                total: Some(_),
+                modified: Some(_),
+                ..
+            } => Dated::Changed,
+            _ => Dated::Unknown,
+        })
     }
 
     /// asks for a revalidated file as its record names it before the download is claimed, since
@@ -1056,6 +1130,7 @@ impl Net {
                     // download that does not match starts over once, as one stream
                     Err(err) if resumed && !restarted => {
                         tracing::debug!(%err, "a download in pieces did not match, starting over");
+                        on(Event::Restart(Restart::Mismatched))?;
                         restarted = true;
                         state.split = false;
                         partial.discard();
@@ -1083,10 +1158,9 @@ impl Net {
                     unreachable,
                 }) => {
                     Self::release_for_wait(&mut state.permits);
-                    if unreachable {
-                        retry.unreachable(reason, has_copy).await?;
-                    } else {
-                        retry.wait(reason, retry_after, has_copy).await?;
+                    match unreachable {
+                        Some(cut) => retry.unreachable(cut, reason, has_copy).await?,
+                        None => retry.wait(reason, retry_after, has_copy).await?,
                     }
                 }
             }
@@ -1284,6 +1358,19 @@ impl Net {
                 && earlier
                     .as_ref()
                     .is_some_and(|(_, kept)| !other_version(kept, &validators));
+            if !state.sent_whole {
+                let stated = headers::total_length(&head, StatusCode::PARTIAL_CONTENT);
+                let changed = earlier
+                    .as_ref()
+                    .is_some_and(|(_, kept)| other_version(kept, &validators))
+                    || length.zip(stated).is_some_and(|(kept, now)| kept != now);
+                let why = if changed {
+                    Restart::Changed
+                } else {
+                    Restart::Unjoinable
+                };
+                on(Event::Restart(why)).map_err(Failure::Final)?;
+            }
             return Ok(Answer::StartOver);
         };
         let total = headers::total_length(&head, status);
@@ -1356,8 +1443,17 @@ impl Net {
         let capped = bounded(fetch, offset, on);
         let (writer, response, total, measured) = match watch {
             Some(total) if at_once => (writer, response, total, None),
+            // a body of no stated length ends with its connection, so one that ends before the
+            // pinned size was cut on its way, as a stated length would have shown
             _ => match self
-                .stream(from, writer, response, total, &capped, monitor)
+                .stream(
+                    from,
+                    writer,
+                    response,
+                    total.or(fetch.binding().size),
+                    &capped,
+                    monitor,
+                )
                 .await?
             {
                 Run::Whole(mut writer) => {

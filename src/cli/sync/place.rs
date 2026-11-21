@@ -3960,19 +3960,27 @@ pub(crate) fn git_tracked(root: &Path, at: &str, paths: &[&str]) -> Vec<String> 
 
 /// those of `files`, each at its path in the project with the SHA-256 and size its pin holds, that
 /// differ from the pin only in their line ends, as git converts a whole file, by the kind they hold
-/// where the pin holds the other: none when none does. it hashes only a file whose size and line
-/// ends fit, as [`crate::digest::with_line_ends_made`] counts them, and for those holding CRLF
+/// where the pin holds the other: none when none does. it hashes only a plain file whose size and
+/// line ends fit, as [`crate::digest::with_line_ends_made`] counts them, never following a link
+/// git tracks there, as a clone can hold one to a fifo or any file, and for those holding CRLF
 /// reads what git's index and its last commit hold, so the commands that write a file fresh from
 /// that commit are offered only where they write the pin.
 pub(crate) fn line_ends(root: &Path, files: &[(&str, Sha256, u64)]) -> Option<LineEnds> {
     let mut ends = LineEnds::default();
     let mut crlf = Vec::new();
     for (path, sha256, size) in files {
-        let made = fs::File::open(native(root, path)).ok().and_then(|file| {
-            let held = file.metadata().ok()?.len();
-            let made = crate::digest::with_line_ends_made(file, held, *size).ok()??;
-            (made == *sha256).then_some(held > *size)
-        });
+        let made = crate::volume::read_unfollowed(&native(root, path))
+            .ok()
+            .and_then(|file| {
+                let held = file.metadata().ok()?.len();
+                // each line end made the other kind takes a byte off or adds one, so a file over
+                // twice its pin's size, or under half of it, is no such file and is not read
+                if held.abs_diff(*size) > held.min(*size) {
+                    return None;
+                }
+                let made = crate::digest::with_line_ends_made(file, held, *size).ok()??;
+                (made == *sha256).then_some(held > *size)
+            });
         match made {
             Some(true) => crlf.push((*path, *sha256, *size)),
             Some(false) => ends.lf.push((*path).to_owned()),
@@ -4339,7 +4347,7 @@ fn adoption(
     checked: u64,
     writable: bool,
 ) -> Placed {
-    if same_file::is_same_file(path, cache.object_path(&target.sha256)).unwrap_or(false) {
+    if crate::volume::is_same_file(path, &cache.object_path(&target.sha256)) {
         placed(target, Method::Hardlink, look, false, checked)
     } else {
         placed(target, Method::Copy, look, target.copy && writable, checked)
@@ -4450,7 +4458,8 @@ pub(crate) fn cached_at(cache: &Cache, sha256: &Sha256, size: u64) -> Cached {
     match found {
         (found, _) if found == size => Cached::Here,
         (found, path)
-            if Sha256::of_file(&path, Block::sized(found.saturating_add(1)))
+            if crate::volume::read_unfollowed(&path)
+                .and_then(|file| Sha256::of_reader(file, Block::sized(found.saturating_add(1))))
                 .is_ok_and(|digest| digest == *sha256) =>
         {
             Cached::Other(found)
@@ -5898,6 +5907,26 @@ mod tests {
             Cached::Here,
             "as find trusts it at its size"
         );
+    }
+
+    /// an object the cache found, then swapped for a link by someone sharing the cache before it
+    /// is read by its name, is never hashed through the link: bytes elsewhere that hash to the pin
+    /// never show the pin's size wrong, and the object counts as absent.
+    #[cfg(unix)]
+    #[test]
+    fn a_cached_object_swapped_for_a_link_is_never_hashed_through_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("cache")).unwrap();
+        let digest = crate::cache::tests::store(&cache, b"twelve bytes").digest;
+        let elsewhere = dir.path().join("elsewhere");
+        fs::write(&elsewhere, b"twelve bytes").unwrap();
+        let object = cache.object_path(&digest);
+        crate::cache::swap_once_found(move || {
+            fs::remove_file(&object).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &object).unwrap();
+        });
+        assert_eq!(cached_at(&cache, &digest, 13), Cached::Absent);
+        assert!(crate::cache::swapped_once_found(), "the object was swapped");
     }
 
     /// kept, vouched and adopted files lend their bytes, and only to a file placed or replaced;

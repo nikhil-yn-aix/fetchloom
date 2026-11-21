@@ -31,6 +31,8 @@ struct Hosts {
     allowed: Allowed,
     /// names this run's lookups for a trusted origin found on a private address.
     private: HashSet<String>,
+    /// those of them found on a link-local or metadata address, as [`is_metadata`] says.
+    metadata: HashSet<String>,
     /// names this run's lookups found, which a lookup that later says they do not exist cannot
     /// make unknown: a mac whose network is gone is said to answer every lookup so.
     resolved: HashSet<String>,
@@ -148,9 +150,23 @@ impl Typed {
         }
     }
 
-    /// the refusal of `host`'s private address, `reason`, which `allowed_origins` can lift.
-    fn refused(&self, reason: String, host: &str) -> Refused {
-        self.hosts().refused(reason, &key(host))
+    /// whether `origin` is on a link-local or metadata address, as [`is_metadata`] says: its host
+    /// is one written out, or a name this run's lookups for a trusted origin found on one.
+    pub(crate) fn on_metadata_address(&self, origin: &url::Origin) -> bool {
+        let url::Origin::Tuple(_, host, _) = origin else {
+            return false;
+        };
+        match host {
+            Host::Ipv4(ip) => is_metadata(IpAddr::V4(*ip)),
+            Host::Ipv6(ip) => is_metadata(IpAddr::V6(*ip)),
+            Host::Domain(name) => self.hosts().metadata.contains(&key(name)),
+        }
+    }
+
+    /// the refusal of `host`'s private address, `reason`, which `allowed_origins` can lift,
+    /// offering no command that lists it for `no_command`.
+    fn refused(&self, reason: String, host: &str, no_command: Option<NoCommand>) -> Refused {
+        self.hosts().refused(reason, &key(host), no_command)
     }
 
     /// whether the origin of `url` is trusted.
@@ -205,7 +221,7 @@ impl Typed {
         }
         let host = key(host);
         if hosts.proxies.contains(&host) {
-            return Err(hosts.refused(PROXY_ASKED.to_owned(), &host));
+            return Err(hosts.refused(PROXY_ASKED.to_owned(), &host, None));
         }
         let ip = match url.host() {
             Some(Host::Ipv4(ip)) => IpAddr::V4(ip),
@@ -213,7 +229,11 @@ impl Typed {
             _ => return Ok(()),
         };
         if is_private(ip) {
-            return Err(hosts.refused(format!("it points at the private address {ip}"), &host));
+            return Err(hosts.refused(
+                format!("it points at the private address {ip}"),
+                &host,
+                is_metadata(ip).then_some(NoCommand::Metadata),
+            ));
         }
         Ok(())
     }
@@ -232,6 +252,12 @@ impl super::Net {
         self.typed.on_private_address(origin)
     }
 
+    /// whether `origin` is on a link-local or metadata address, as [`is_metadata`] says, as far
+    /// as its host or this run's lookups say.
+    pub(crate) fn on_metadata_address(&self, origin: &url::Origin) -> bool {
+        self.typed.on_metadata_address(origin)
+    }
+
     /// the refusal a request for `url` meets before it is sent, as a private address written out
     /// that no trusted origin covers; a name's address is known only once it is looked up.
     pub(crate) fn refusal(&self, url: &Url) -> Option<crate::error::Error> {
@@ -242,12 +268,14 @@ impl super::Net {
 
 impl Hosts {
     /// the refusal of `host`'s private address, `reason`, naming the origins trusted on `host`,
-    /// given as [`key`] makes it, and quoting `allowed_origins`, which can lift it.
-    fn refused(&self, reason: String, host: &str) -> Refused {
+    /// given as [`key`] makes it, and quoting `allowed_origins`, which can lift it, in a command
+    /// unless `no_command` says why none is offered.
+    fn refused(&self, reason: String, host: &str, no_command: Option<NoCommand>) -> Refused {
         Refused {
             reason,
             trusted_on_host: self.origins_on(host),
             allowed: Some(self.allowed.clone()),
+            no_command,
         }
     }
 
@@ -292,6 +320,19 @@ pub(crate) struct Refused {
     pub(crate) trusted_on_host: Vec<String>,
     /// the `allowed_origins` setting, for a refusal that listing the origin there lifts.
     pub(crate) allowed: Option<Allowed>,
+    /// why the refusal offers no command that lists the origin in `allowed_origins`, when it
+    /// offers none.
+    pub(crate) no_command: Option<NoCommand>,
+}
+
+/// why a refusal offers no command a person could paste to let the request through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoCommand {
+    /// the address is link-local or a cloud's metadata service, as [`is_metadata`] says.
+    Metadata,
+    /// a name of a private network this machine cannot look up, which may lead to one, as
+    /// metadata.google.internal does.
+    Unseen,
 }
 
 impl Refused {
@@ -301,6 +342,7 @@ impl Refused {
             reason: reason.into(),
             trusted_on_host: Vec::new(),
             allowed: None,
+            no_command: None,
         }
     }
 }
@@ -584,9 +626,14 @@ impl Proxies {
                     "this machine cannot look up {name}, a name of a private network, so only the proxy knows where it leads"
                 ),
                 &name,
+                Some(NoCommand::Unseen),
             )),
             Looked::Public | Looked::Unknown => Ok(()),
-            Looked::Private(reason) => Err(typed.refused(reason, &name)),
+            Looked::Private(reason, metadata) => Err(typed.refused(
+                reason,
+                &name,
+                metadata.then_some(NoCommand::Metadata),
+            )),
         }
     }
 
@@ -606,7 +653,7 @@ impl Proxies {
         if typed.trusts(url) || !self.hosts().contains(&host) {
             return Ok(());
         }
-        Err(typed.refused(PROXY_ASKED.to_owned(), &host))
+        Err(typed.refused(PROXY_ASKED.to_owned(), &host, None))
     }
 
     /// the hosts of the proxies requests go through, as [`key`] gives them: those the variables
@@ -666,7 +713,7 @@ impl Proxies {
         if let Some(lookup) = &self.test_lookup {
             return lookup(name.to_owned(), port)
                 .await
-                .map_or(Looked::Public, Looked::Private);
+                .map_or(Looked::Public, |reason| Looked::Private(reason, false));
         }
         system_lookup(name, port).await
     }
@@ -683,8 +730,9 @@ impl Proxies {
 enum Looked {
     /// public addresses alone.
     Public,
-    /// a private address, which the proxy would reach, for this reason.
-    Private(String),
+    /// a private address, which the proxy would reach, for this reason, and whether it is a
+    /// link-local or metadata address, as [`is_metadata`] says.
+    Private(String, bool),
     /// no address: a split dns, or a name such as metadata.google.internal, leads where only the
     /// proxy knows.
     Unknown,
@@ -729,10 +777,13 @@ fn looked(name: &str, found: std::io::Result<Vec<SocketAddr>>) -> Looked {
         return Looked::Unknown;
     };
     match found.iter().find(|address| is_private(address.ip())) {
-        Some(address) => Looked::Private(format!(
-            "{name} resolves to the private address {}, and a proxy would reach it",
-            address.ip()
-        )),
+        Some(address) => Looked::Private(
+            format!(
+                "{name} resolves to the private address {}, and a proxy would reach it",
+                address.ip()
+            ),
+            found.iter().any(|address| is_metadata(address.ip())),
+        ),
         None => Looked::Public,
     }
 }
@@ -814,8 +865,14 @@ impl reqwest::dns::Resolve for Resolver {
                 .filter(|address| allowed || !is_private(address.ip()))
                 .collect();
             if kept.is_empty() && !found.is_empty() {
-                let refused =
-                    typed.refused(format!("{host} resolves only to private addresses"), &host);
+                let refused = typed.refused(
+                    format!("{host} resolves only to private addresses"),
+                    &host,
+                    found
+                        .iter()
+                        .any(|address| is_metadata(address.ip()))
+                        .then_some(NoCommand::Metadata),
+                );
                 return Err(Box::new(refused) as Box<dyn std::error::Error + Send + Sync>);
             }
             // noted so an add can say its typed origin needs allowed_origins later, with no
@@ -824,11 +881,82 @@ impl reqwest::dns::Resolve for Resolver {
             if reach == Reach::Trusted && kept.iter().any(|address| is_private(address.ip())) {
                 hosts.private.insert(key(&host));
             }
+            if reach == Reach::Trusted && kept.iter().any(|address| is_metadata(address.ip())) {
+                hosts.metadata.insert(key(&host));
+            }
             hosts.resolved.insert(host);
             drop(hosts);
             Ok(Box::new(kept.into_iter()) as reqwest::dns::Addrs)
         })
     }
+}
+
+/// whether this machine has a route out of itself, as linux's routing tables list them: `None`
+/// where it cannot tell, so only a machine shown to have no route at all counts as one without a
+/// network.
+#[cfg(target_os = "linux")]
+pub(crate) fn routed() -> Option<bool> {
+    let read = |path| std::fs::read_to_string(path).ok();
+    routed_by(
+        read("/proc/net/route").as_deref(),
+        read("/proc/net/ipv6_route").as_deref(),
+    )
+}
+
+/// [`routed`] where no routing table can be read.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn routed() -> Option<bool> {
+    None
+}
+
+/// [`routed`] from linux's ipv4 and ipv6 routing tables, `four` and `six` as `/proc/net/route`
+/// and `/proc/net/ipv6_route` list them, either `None` where it could not be read. a route out in
+/// either shows a network; none shows there is none only where both were read, the ipv4 one with
+/// its head line, since a table this machine could not read may hold the route.
+#[cfg(any(target_os = "linux", test))]
+fn routed_by(four: Option<&str>, six: Option<&str>) -> Option<bool> {
+    let four = four.filter(|four| four.starts_with("Iface"));
+    if four.is_some_and(four_routes_out) || six.is_some_and(six_routes_out) {
+        Some(true)
+    } else if four.is_some() && six.is_some() {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// whether a route that is up, and no rejection, goes through `iface`, which is not loopback,
+/// with `flags` as linux's routing tables write them.
+#[cfg(any(target_os = "linux", test))]
+fn usable(iface: &str, flags: &str) -> bool {
+    const UP: u32 = 0x1;
+    const REJECT: u32 = 0x200;
+    iface != "lo"
+        && u32::from_str_radix(flags, 16).is_ok_and(|flags| flags & UP != 0 && flags & REJECT == 0)
+}
+
+/// whether linux's ipv4 routing table, `/proc/net/route`, holds a [`usable`] route.
+#[cfg(any(target_os = "linux", test))]
+fn four_routes_out(table: &str) -> bool {
+    table.lines().skip(1).any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        matches!(fields[..], [iface, _, _, flags, ..] if usable(iface, flags))
+    })
+}
+
+/// whether linux's ipv6 routing table, `/proc/net/ipv6_route`, holds a [`usable`] route other
+/// than a link-local or multicast one, which every interface that is up has, on a network or not.
+#[cfg(any(target_os = "linux", test))]
+fn six_routes_out(table: &str) -> bool {
+    table.lines().any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        matches!(fields[..], [to, _, _, _, _, _, _, _, flags, iface]
+        if usable(iface, flags)
+            && u128::from_str_radix(to, 16).is_ok_and(|to| {
+                let to = Ipv6Addr::from(to);
+                !to.is_multicast() && !to.is_unicast_link_local()
+            }))
+    })
 }
 
 /// addresses of this machine or its local network rather than the internet. 198.18.0.0/15 stays
@@ -870,6 +998,29 @@ pub(crate) fn is_private(ip: IpAddr) -> bool {
     }
 }
 
+/// whether `ip` is link-local, or where a cloud keeps the metadata service that hands each machine
+/// its own keys: `169.254.169.254` and the rest of `169.254.0.0/16`, `fe80::/10`, oracle's
+/// `192.0.0.192`, alibaba's `100.100.100.200` and aws's `fd00:ec2::254`, in IPv6 forms of them
+/// too. no dataset is served there, so a refusal offers no command that lets a request through.
+pub(crate) fn is_metadata(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            ip.is_link_local()
+                || ip == Ipv4Addr::new(192, 0, 0, 192)
+                || ip == Ipv4Addr::new(100, 100, 100, 200)
+        }
+        IpAddr::V6(ip) => {
+            ip.is_unicast_link_local()
+                || ip == Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)
+                || ip
+                    .to_ipv4()
+                    .or_else(|| nat64(ip))
+                    .or_else(|| six_to_four(ip))
+                    .is_some_and(|mapped| is_metadata(IpAddr::V4(mapped)))
+        }
+    }
+}
+
 // IPv6 documentation classification is still unstable in std
 fn documentation(ip: Ipv6Addr) -> bool {
     let [first, second, ..] = ip.segments();
@@ -906,6 +1057,50 @@ mod tests {
 
     fn ip(text: &str) -> IpAddr {
         text.parse().unwrap()
+    }
+
+    /// only a route out through an interface other than loopback shows a network, as one on a
+    /// lab's own network alone does; a machine whose interfaces are down or show nothing but
+    /// ipv6's own link-local and multicast routes has none. a table that could not be read, or
+    /// reads as no table, may hold the route, so without a route in the other it tells nothing.
+    #[test]
+    fn a_route_out_shows_a_network_and_only_both_tables_read_show_none() {
+        const FOUR: &str =
+            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
+        let four = |routes: &str| format!("{FOUR}{routes}");
+        let six = "00000000000000000000000000000001 80 00000000000000000000000000000000 00 00000000000000000000000000000000 00000000 00000002 00000000 80200001       lo\n\
+            00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200       lo\n\
+            fe800000000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001     eth0\n\
+            ff000000000000000000000000000000 08 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000002 00000000 00000001     eth0\n";
+        let global = format!(
+            "{six}20010db8000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001     eth0\n"
+        );
+        let lan = four("eth0\t0000000A\t00000000\t0001\t0\t0\t0\t000000FF\t0\t0\t0\n");
+        let default = four("eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n");
+        let rejected = four("eth0\t0000000A\t00000000\t0201\t0\t0\t0\t000000FF\t0\t0\t0\n");
+        let down = four("eth0\t0000000A\t00000000\t0000\t0\t0\t0\t000000FF\t0\t0\t0\n");
+        let looped = four("lo\t0000007F\t00000000\t0001\t0\t0\t0\t000000FF\t0\t0\t0\n");
+        let none = four("");
+        for (four, six, routed) in [
+            (Some(none.as_str()), Some(""), Some(false)),
+            (Some(none.as_str()), Some(six), Some(false)),
+            (Some(rejected.as_str()), Some(six), Some(false)),
+            (Some(down.as_str()), Some(six), Some(false)),
+            (Some(looped.as_str()), Some(""), Some(false)),
+            (Some(lan.as_str()), Some(""), Some(true)),
+            (Some(default.as_str()), Some(six), Some(true)),
+            (Some(none.as_str()), Some(global.as_str()), Some(true)),
+            // a table this machine could not read
+            (Some(none.as_str()), None, None),
+            (None, Some(six), None),
+            (None, None, None),
+            (Some(lan.as_str()), None, Some(true)),
+            (None, Some(global.as_str()), Some(true)),
+            // a file that reads as no ipv4 table at all
+            (Some(""), Some(six), None),
+        ] {
+            assert_eq!(routed_by(four, six), routed, "{four:?} {six:?}");
+        }
     }
 
     #[test]
@@ -1034,7 +1229,7 @@ mod tests {
         assert!(typed.may_resolve_privately("lab.local", Reach::Trusted));
         assert!(!typed.may_resolve_privately("lab.local", Reach::Public));
         assert!(!typed.may_resolve_privately("other.local", Reach::Trusted));
-        let on = |host| typed.refused(String::new(), host).trusted_on_host;
+        let on = |host| typed.refused(String::new(), host, None).trusted_on_host;
         assert_eq!(on("Lab.Local"), ["http://lab.local:8080"]);
         assert_eq!(on("other.local"), Vec::<String>::new());
     }

@@ -253,6 +253,9 @@ pub(crate) struct Limits {
     /// the threads an xz stream of several blocks may decode on; with one, every xz stream
     /// decodes on one.
     pub(crate) xz_threads: u32,
+    /// the most memory such a stream's threads may take together: the archive's share of the
+    /// run's memory budget, without the floor `memory` keeps to refuse a stream that asks for more.
+    pub(crate) xz_threading: u64,
 }
 
 impl Default for Limits {
@@ -263,6 +266,7 @@ impl Default for Limits {
             ratio: 1_000,
             memory: tar::XZ_MEMORY,
             xz_threads: 1,
+            xz_threading: tar::XZ_MEMORY,
         }
     }
 }
@@ -523,7 +527,7 @@ fn refused_member(path: &str, reason: &str) -> Error {
 }
 
 /// the error for what `unpacking` says unpacks, not read to its end within `memory`; a disk's own
-/// failure stays `local.io`.
+/// failure stays `local.io`, as does memory the system would not give a decoder.
 fn damaged(
     unpacking: Unpacking,
     at: Option<&str>,
@@ -531,12 +535,25 @@ fn damaged(
     memory: u64,
 ) -> Error {
     let noun = unpacking.noun();
+    if tar::stopped(err) {
+        return Error::new(Kind::Interrupted, "stopped while unpacking the archive");
+    }
     if let Some(error) = crate::error::io_cause(err) {
         let doing = match at {
             Some(path) => format!("could not read the cached {noun} at \"{path}\""),
             None => format!("could not read the cached {noun}"),
         };
         return Error::io(doing, error);
+    }
+    if tar::lacks_memory(err) {
+        return Error::new(
+            Kind::LocalIo,
+            format!(
+                "the system did not give fetchloom the memory to {} the {noun}'s xz stream",
+                unpacking.verb()
+            ),
+        )
+        .help("close programs that take much memory, or raise the container's memory limit, then run the same command again");
     }
     if tar::needs_too_much_memory(err) {
         return past(

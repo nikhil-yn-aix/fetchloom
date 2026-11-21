@@ -45,10 +45,13 @@ pub(crate) use azure::Given;
 pub(crate) use azure::test_identity_endpoint;
 pub(crate) use azure::{Azure, Sent};
 pub(crate) use download::{
-    Divert, Event, Expect, Expired, Fetch, Fetched, LFS_LARGEST, Listed, Origin, Probed, Resumable,
+    Divert, Event, Expect, Expired, Fetch, Fetched, LFS_LARGEST, Listed, Origin, Probed, Restart,
+    Resumable,
 };
 pub(crate) use endpoint::Endpoint;
-pub(crate) use failure::{MOST_RETRIES, MOVED_HELP, RETRIES, offline as offline_missing};
+pub(crate) use failure::{
+    METADATA_HELP, MOST_RETRIES, MOVED_HELP, RETRIES, offline as offline_missing,
+};
 #[cfg(debug_assertions)]
 pub(crate) use google::test_token_endpoint;
 pub(crate) use google::{Authorized, DriveAnswered, Google, Private};
@@ -65,6 +68,9 @@ use crate::work::Work;
 
 /// how long a connection may take to open, unless `FETCHLOOM_TIMEOUT` asks for longer.
 const CONNECT: Duration = Duration::from_secs(45);
+/// the header lines of an answer the http client reads, hyper's own count, named so that a reply
+/// with more says so.
+pub(crate) const MOST_HEADERS: usize = 100;
 const REDIRECTS: usize = 10;
 /// the most of a refusal's body read to learn why it refused: S3's error documents take a few
 /// hundred bytes.
@@ -289,6 +295,11 @@ pub(crate) struct Net {
     outage: failure::Outage,
     /// how long requests wait for a lost network before their tries count again.
     outage_wait: Duration,
+    /// a person watches the run, who may bring the network back, as a job's node will not.
+    watched: bool,
+    /// whether this machine has a route out of itself, if it can tell, which tells a machine
+    /// without a network from a lookup that failed for now.
+    routed: fn() -> Option<bool>,
     rate: Option<Arc<Rate>>,
     split: Split,
     /// how long a request waits for an answer, after its connection opens, and how long an
@@ -432,6 +443,7 @@ impl Wire {
             .dns_resolver(Arc::new(self.resolver(reach)))
             // `send` follows redirects itself, so that each hop is checked before it goes out
             .redirect(reqwest::redirect::Policy::none())
+            .http1_max_headers(MOST_HEADERS)
             // earthdata's archives sign a person in through a redirect to urs.earthdata.nasa.gov,
             // which hands back a cookie the archive then asks for. cookies live for this run only
             .cookie_provider(self.cookies.clone());
@@ -520,6 +532,8 @@ impl Net {
             paces: pace::Paces::default(),
             outage: failure::Outage::default(),
             outage_wait: failure::LONGEST_OUTAGE,
+            watched: true,
+            routed: address::routed,
             rate: None,
             idle: TIMEOUT,
             connect: CONNECT,
