@@ -14,7 +14,7 @@ use serde::Serialize;
 use super::Context;
 use super::args;
 use super::fetch::data_folder::DataFolder;
-use super::project::{find, known, locked};
+use super::project::{find, known_each, locked};
 use super::sync::{Loop, Scope, place};
 use crate::cache::Cache;
 use crate::digest::Sha256;
@@ -283,9 +283,7 @@ pub(super) fn run(context: &Context, args: &args::Push) -> Result<Report, Error>
     let target = target(context, args)?;
     let project = find(context)?;
     let (_, manifest) = project.manifest()?;
-    for name in &args.names {
-        known(&manifest, name, "push")?;
-    }
+    known_each(&manifest, &args.names, "push")?;
     let lock = project.lock()?;
     let datasets = pushed(context, &manifest, &args.names, lock.as_ref())?;
     if datasets.is_empty() {
@@ -1802,6 +1800,17 @@ fn tell(context: &Context, planned: &Planned, report: &Report) {
         );
     }
     output.done("Ok", &everything(&planned.datasets));
+    if let To::Folder { root, .. } = target {
+        let root = std::path::absolute(root).unwrap_or_else(|_| root.clone());
+        super::settings::tell_in_git(output, "push", &root);
+        // a mirror inside a project, or a repository git takes it into, is a folder of this
+        // machine's, no teammate's to name
+        if crate::project::Project::find(&root).is_some()
+            || crate::project::git::taking(&root).is_some()
+        {
+            return;
+        }
+    }
     output.next(&format!(
         "teammates run `fetchloom settings set mirrors {}`, naming any mirrors they use already too",
         crate::suggested::shell_word(&target.to_string())

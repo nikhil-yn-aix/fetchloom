@@ -73,6 +73,7 @@ pub(super) fn usage(path: &Path, links: &[String], listed: bool) -> Result<(), E
         )
         .help(format!("name the file inside it, as in `-o {named}`")));
     }
+    super::super::project::refuse_own_file(path)?;
     if let Some(reason) = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -860,12 +861,12 @@ async fn download(
         std::slice::from_ref(&remote.path),
         (false, to.is_some()),
     )?;
-    approve(context, cache, std::slice::from_ref(&job))?;
+    let plan = approve(context, cache, std::slice::from_ref(&job))?;
     let started = Instant::now();
     // nothing is written before the download is in, so a download cancelled at its question
     // changed nothing
     let [fetched] = <[Fetched; 1]>::try_from(
-        fetch::all(context, net, cache, vec![job])
+        fetch::all(context, net, cache, vec![job], plan)
             .await
             .map_err(Error::unchanged)?,
     )

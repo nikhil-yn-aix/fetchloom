@@ -107,7 +107,7 @@ mirrors = ["https://data.corp.internal/fetchloom"]
 mirrors_only = true
 ```
 
-then no request goes anywhere but to the mirrors: not to a source, not to a search site, not to check a key. each request is checked before its name is looked up, and every redirect too, so one that leads off a mirror's address is refused. a request to a mirror's host for anything but what the mirror holds is refused as well. `sync --locked` asks the mirror alone, and a file no mirror holds fails at once, before any download, naming each file and what each mirror said, with kind `network.refused`, exit 10:
+then no request goes anywhere but to the mirrors: not to a source, not to a search site, not to check a key. each request is checked before its name is looked up, and every redirect too, so one that leads off a mirror's address is refused. a request to a mirror's host for anything but what the mirror holds is refused as well. `sync --locked` asks the mirrors alone and never the source: it takes from them what they hold, places each dataset whose files all came, and then fails, naming each file no mirror holds and what each mirror said, with kind `network.refused`, exit 10. stderr of a run whose mirror lacked the project's one file:
 
 ```text
 error: 1 file data.lock names is on no mirror, and mirrors_only lets fetchloom ask its mirrors alone
@@ -123,7 +123,7 @@ error: 1 file data.lock names is on no mirror, and mirrors_only lets fetchloom a
 
 `mirrors_only` needs a mirror: set alone it stops every command with kind `usage`. offline mode is stricter: no network at all, so it reads folder mirrors and no web mirror.
 
-mirror-only mode is fetchloom's promise not to ask anything else; a person can turn it off, so a network that must not reach the internet still needs rules in its firewall or proxy. set `FETCHLOOM_SETTINGS` for every account to a settings file people cannot edit, so the same mirrors apply to all.
+mirror-only mode is fetchloom's promise not to ask anything else; a person can turn it off, so a network that must not reach the internet still needs rules in its firewall or proxy. set `FETCHLOOM_SETTINGS` for every account to a settings file people cannot edit, so the same mirrors apply to all. that file takes the place of each person's own settings file, which is then not read, as `fetchloom settings` says, so put in it every setting the accounts need, and tell people their own settings go quiet; a person can still set a `FETCHLOOM_*` variable.
 
 ## filling a folder mirror
 

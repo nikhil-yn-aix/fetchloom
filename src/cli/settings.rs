@@ -56,6 +56,8 @@ struct File {
     path: Option<String>,
     found: bool,
     bypassed: bool,
+    /// the usual settings file, there but unread, since `FETCHLOOM_SETTINGS` names another.
+    passed_over: Option<String>,
 }
 
 pub(super) fn run(context: &Context) -> Report {
@@ -81,6 +83,14 @@ pub(super) fn run(context: &Context) -> Report {
             "Settings",
             &format!("{} (bypassed by {by})", units::path(path)),
         ),
+        Some(path) if let Some(usual) = &file.passed_over => output.label(
+            "Settings",
+            &format!(
+                "{}, which FETCHLOOM_SETTINGS names, so {} is not read",
+                units::path(path),
+                units::path(usual)
+            ),
+        ),
         Some(path) if file.found => output.label("Settings", &units::path(path)),
         Some(path) => output.label("Settings", &format!("{} (no file yet)", units::path(path))),
         None => output.label("Settings", "no folder for a settings file"),
@@ -97,6 +107,10 @@ pub(super) fn run(context: &Context) -> Report {
             path: file.path.as_ref().map(|path| path.display().to_string()),
             found: file.found,
             bypassed: file.bypassed.is_some(),
+            passed_over: file
+                .passed_over
+                .as_ref()
+                .map(|path| path.display().to_string()),
         },
     }
 }
@@ -157,6 +171,11 @@ pub(super) fn change(
     };
     let overridden_by = crate::settings::edit::overridden(var, &changed.key);
     tell_changed(&context.output, &changed, overridden_by);
+    if changed.written {
+        for folder in &changed.written_in {
+            tell_in_git(&context.output, &changed.key, folder);
+        }
+    }
     if changed.key == "cache" && changed.written && overridden_by.is_none() {
         tell_old_cache(context, &changed);
     }
@@ -212,6 +231,44 @@ fn usable(settings: &crate::settings::Settings, sets_it: bool) -> Vec<Stops> {
         });
     }
     stops
+}
+
+/// warns when `folder`, which the setting `key` names for every project on this machine, or a
+/// push wrote to for `key` "push", is in a git work tree that would take what fetchloom writes
+/// there, as a relative folder given inside a project lands.
+pub(super) fn tell_in_git(output: &Output, key: &str, folder: &std::path::Path) {
+    let Some(top) = crate::project::git::taking(folder) else {
+        return;
+    };
+    let (what, help) = if key == "cache" {
+        (
+            format!(
+                "the cache folder {} is in the git repository at {}, so `git add .` there takes every file the cache holds, for every project on this machine",
+                units::path(folder),
+                units::path(&top)
+            ),
+            "choose a folder outside it with `fetchloom settings set cache <folder>`, or run `fetchloom settings unset cache` for the usual one".to_owned(),
+        )
+    } else {
+        (
+            format!(
+                "the mirror folder {} is in the git repository at {}, so `git add .` there takes every file pushed to it",
+                units::path(folder),
+                units::path(&top)
+            ),
+            if key == "push" {
+                format!(
+                    "push to a folder outside any repository, on a disk your teammates reach, as in `{}`",
+                    crate::suggested::command("push --to /mnt/lab/fetchloom")
+                )
+            } else {
+                format!(
+                    "keep a mirror outside any repository, on a disk your teammates reach, as in `fetchloom settings set {key} /mnt/lab/fetchloom`"
+                )
+            },
+        )
+    };
+    output.warn_with(Warning::GitFolderInTree, &what, &help);
 }
 
 /// says what `changed` did: the key's value before and after, and in which file, then, when a

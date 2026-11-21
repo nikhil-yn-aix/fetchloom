@@ -1034,11 +1034,16 @@ impl<'a> Loop<'a> {
             jobs.extend(draft.jobs(&self.cache).into_iter().map(|(_, job)| job));
         }
         let now = crate::units::timestamp(SystemTime::now());
-        let mut guessed = HashSet::new();
+        let (mut guessed, mut stated) = (HashSet::new(), HashMap::new());
         let mut drafted = Vec::with_capacity(drafts.len() + pinned.len());
         for draft in drafts {
             let (locked, stood_in) = draft.stand_in(&now)?;
-            guessed.extend(stood_in);
+            for (label, digest) in stood_in {
+                if let Some(digest) = digest {
+                    stated.insert(label.clone(), digest);
+                }
+                guessed.insert(label);
+            }
             drafted.push(locked);
         }
         for mut locked in pinned {
@@ -1055,6 +1060,7 @@ impl<'a> Loop<'a> {
             jobs,
             unpack,
             guessed,
+            stated,
         })
     }
 
@@ -1344,6 +1350,7 @@ impl<'a> Loop<'a> {
         self.refuse_unreachable(manifest, &[])?;
         self.refuse_unmirrored(jobs.iter().filter(|job| !gettable(job)))?;
         self.refuse_unasked(jobs.iter().map(|job| &job.fetch.from))?;
+        fetch::once_each(&mut jobs);
         // the run itself would ask before downloads the cache's disk may lack room for
         if !self.net.offline().enabled() {
             let needed = jobs
@@ -1722,9 +1729,9 @@ impl<'a> Loop<'a> {
         )
         .map_err(|error| self.as_left(error))?;
         self.roomy.fetch_or(roomy, Ordering::Relaxed);
-        fetch::tell_planned(&self.context.output, &called, &planned);
+        let plan = fetch::planned_line(&self.context.output, &called, &planned);
         let started = Instant::now();
-        let fetched = fetch::all_telling(self.context, &self.net, &self.cache, jobs, came)
+        let fetched = fetch::all_telling(self.context, &self.net, &self.cache, jobs, plan, came)
             .await
             .map_err(|error| self.as_left(error))?;
         if ahead.is_empty() {
@@ -1876,8 +1883,13 @@ impl<'a> Loop<'a> {
     }
 
     /// asks before placing downloads `untold`, the files relocking did not ask about and tell
-    /// ahead, when their size or the `room` all its downloads take needs it; then tells them.
-    fn ask_then_tell(&self, untold: &[&fetch::Description], room: u64) -> Result<(), Error> {
+    /// ahead, when their size or the `room` all its downloads take needs it; then gives the line
+    /// that tells them, for the downloads to tell once one goes ahead.
+    fn ask_then_tell(
+        &self,
+        untold: &[&fetch::Description],
+        room: u64,
+    ) -> Result<Option<String>, Error> {
         let size = untold
             .iter()
             .filter_map(|description| description.size)
@@ -1902,8 +1914,7 @@ impl<'a> Loop<'a> {
             untold.iter().map(|description| description.label.as_str()),
             planned.files,
         );
-        fetch::tell_planned(&self.context.output, &called, &planned);
-        Ok(())
+        Ok(fetch::planned_line(&self.context.output, &called, &planned))
     }
 
     /// what downloading for placing takes on the cache's disk; an archive of unknown files counts
@@ -2064,13 +2075,13 @@ impl<'a> Loop<'a> {
             .filter_map(|(description, _)| description.size)
             .fold(0, u64::saturating_add);
         let untold = untold(&descriptions, files, available, told.as_ref());
-        self.ask_then_tell(&untold, size)?;
+        let plan = self.ask_then_tell(&untold, size)?;
         let started = Instant::now();
         let fetched = fetch::prepared(
             self.context,
             &self.net,
             &self.cache,
-            descriptions,
+            (descriptions, plan),
             urls,
             |index, url| {
                 let (dataset, file) = &files[index];
@@ -2329,8 +2340,9 @@ impl<'a> Loop<'a> {
         })
     }
 
-    /// the error for the files of `import` an offline run lacks: no link fetches an import, so its
-    /// help offers only the folder it came from or a folder mirror.
+    /// the error for the files of `import` an offline run lacks: no link fetches an import, so it
+    /// is the error an online run gives, and its help offers only the folder the files came from or
+    /// a folder mirror.
     fn offline_imported(
         &self,
         manifest: &Manifest,
@@ -2339,7 +2351,7 @@ impl<'a> Loop<'a> {
     ) -> Error {
         let folder = plan::folder(manifest, import);
         let mirrored = !self.context.mirrors.mirrors.list.is_empty();
-        let message = local::imported_elsewhere(import, &folder, mirrored).message;
+        let elsewhere = local::imported_elsewhere(import, &folder, mirrored);
         let labels: Vec<String> = lacking
             .iter()
             .filter(|(dataset, file)| *dataset == import && file.url.is_empty())
@@ -2349,7 +2361,8 @@ impl<'a> Loop<'a> {
             "no link fetches an import, so going online does not help: copy its files from the folder they came from to {folder} by hand, then run `{}`, or sync with `--mirror <folder>` naming a folder mirror that holds them",
             super::project::command("sync")
         );
-        Error::new(Kind::OfflineMissing, message)
+        // going online supplies no import, so the run fails as it does online
+        Error::new(elsewhere.kind, elsewhere.message)
             .details_up_to(&labels, NAMED)
             .help(help)
     }
@@ -2393,6 +2406,9 @@ pub(super) struct DryRelock {
     pub(super) unpack: Vec<String>,
     /// files, as `<dataset>/<path>`, whose hash in `lock` is a stand-in.
     pub(super) guessed: HashSet<String>,
+    /// the SHA-256 the source of each of `guessed` states for it, where it states one with no
+    /// size, which tells whether its bytes changed before any download.
+    pub(super) stated: HashMap<String, Sha256>,
 }
 
 /// data.lock's entries as relocking sorts them, before it resolves anything.
@@ -3208,13 +3224,14 @@ fn tell_facts(output: &Output, listing: &Listing, kept: &[Remote]) {
 /// prints each dataset that moved to another version since `before`, and returns their names:
 /// `Upgraded` where its ref is the one it was pinned for, so its source moved on, and `Moved`
 /// where data.toml names another version, which may be older; `Would` ones for a `dry_run`. files
-/// `guessed` by a dry run never count as changed.
+/// `guessed` by a dry run count as changed only by the SHA-256 their source `stated`, as only
+/// their download tells otherwise.
 pub(super) fn tell_upgrades(
     output: &Output,
     before: &Before,
     new: &Lock,
     dry_run: bool,
-    guessed: &HashSet<String>,
+    (guessed, stated): (&HashSet<String>, &HashMap<String, Sha256>),
 ) -> Vec<String> {
     let mut moved = Vec::new();
     for dataset in &new.datasets {
@@ -3232,13 +3249,18 @@ pub(super) fn tell_upgrades(
                 .collect::<std::collections::BTreeMap<_, _>>()
         };
         let (was, now) = (paths(before), paths(dataset));
-        let unsure = |path: &str| guessed.contains(&format!("{}/{path}", dataset.name));
+        let label = |path: &str| format!("{}/{path}", dataset.name);
+        let unsure = |path: &str| {
+            let label = label(path);
+            guessed.contains(&label) && !stated.contains_key(&label)
+        };
         let added = now.keys().filter(|path| !was.contains_key(*path)).count();
         let removed = was.keys().filter(|path| !now.contains_key(*path)).count();
         let changed = now
             .iter()
             .filter(|(path, sha256)| {
-                !unsure(path) && was.get(*path).is_some_and(|before| before != *sha256)
+                let sha256 = stated.get(&label(path)).unwrap_or(sha256);
+                !unsure(path) && was.get(*path).is_some_and(|before| before != sha256)
             })
             .count();
         if before.resolved == dataset.resolved
@@ -3856,7 +3878,7 @@ mod tests {
                 &Before::whole(Some(old.clone())),
                 &new,
                 false,
-                &HashSet::new()
+                (&HashSet::new(), &HashMap::new())
             ),
             ["changed", "revision"]
         );
@@ -3866,7 +3888,7 @@ mod tests {
                 &Before::whole(Some(old.clone())),
                 &old,
                 false,
-                &HashSet::new()
+                (&HashSet::new(), &HashMap::new())
             ),
             Vec::<String>::new()
         );
@@ -3985,7 +4007,7 @@ mod tests {
                 &Before::whole(Some(old)),
                 &new,
                 true,
-                &guessed
+                (&guessed, &HashMap::new())
             ),
             ["moved"],
             "only a new version is told when the bytes are a guess"

@@ -479,9 +479,9 @@ fn a_data_toml_too_big_for_its_container_is_refused_before_it_is_read() -> Resul
         std::fs::write(&toml, text)
     };
     let base: u64 = if cfg!(target_env = "musl") {
-        20 << 20
+        28 << 20
     } else {
-        8 << 20
+        16 << 20
     };
     let list = |room: u64| {
         sandbox
@@ -606,6 +606,99 @@ fn no_config_bypasses_the_settings_file_for_one_run() -> Result {
         unread["errors"][0]["message"],
         "FETCHLOOM_NO_CONFIG is \"maybe\", which is not true or false"
     );
+    Ok(())
+}
+
+/// a settings file `FETCHLOOM_SETTINGS` names, as a lab's for every account, is read in place of
+/// the usual one, and `settings` says the usual one is not read, so its values going quiet is no
+/// surprise; with no usual file, or when the variable names it, nothing is said.
+#[test]
+fn settings_says_the_usual_file_is_unread_under_a_named_one() -> Result {
+    let sandbox = Sandbox::new()?;
+    let usual = settings_file(&sandbox)?;
+    let lab = sandbox.folder("lab")?.join("settings.toml");
+    std::fs::write(&lab, "jobs = 4\n")?;
+    let shown_with = |named: &std::path::Path| -> Result<(String, serde_json::Value)> {
+        let told = sandbox
+            .command(&["settings"])
+            .env("FETCHLOOM_SETTINGS", named)
+            .output()?;
+        assert_eq!(told.status.code(), Some(0), "{}", text(&told.stderr)?);
+        let document = json(
+            &sandbox
+                .command(&["--json", "settings"])
+                .env("FETCHLOOM_SETTINGS", named)
+                .output()?,
+        )?;
+        Ok((text(&told.stderr)?, document))
+    };
+    let (stderr, document) = shown_with(&lab)?;
+    assert!(!stderr.contains("is not read"), "{stderr}");
+    assert_eq!(
+        document["result"]["file"]["passed_over"],
+        serde_json::Value::Null
+    );
+    std::fs::write(&usual, "timeout = \"2min\"\n")?;
+    let (stderr, document) = shown_with(&lab)?;
+    assert!(
+        stderr.contains(", which FETCHLOOM_SETTINGS names, so ")
+            && stderr.contains(" is not read\n"),
+        "{stderr}"
+    );
+    assert_eq!(
+        document["result"]["file"]["passed_over"],
+        usual.display().to_string()
+    );
+    assert_eq!(shown(&document, "timeout")["origin"], "default");
+    let (stderr, document) = shown_with(&usual)?;
+    assert!(!stderr.contains("is not read"), "{stderr}");
+    assert_eq!(
+        document["result"]["file"]["passed_over"],
+        serde_json::Value::Null
+    );
+    Ok(())
+}
+
+/// a cache or mirror folder `settings set` saves in a git work tree, its top too, as a relative
+/// folder given in a project lands, is warned of, since `git add .` there would take what
+/// fetchloom writes in it for every project; one an ignore rule keeps out of git, or one outside
+/// any repository, is not.
+#[test]
+fn a_folder_saved_in_a_git_work_tree_is_warned_of() -> Result {
+    let sandbox = Sandbox::new()?;
+    settings_file(&sandbox)?;
+    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        return crate::support::skipped("git", "git is not installed");
+    }
+    std::fs::write(sandbox.work().join(".gitignore"), "/kept/\n")?;
+    let outside = sandbox.folder("elsewhere")?;
+    let warned = |key: &str, folder: &str| -> Result<Vec<String>> {
+        let output = sandbox.run(&["--json", "settings", "set", key, folder])?;
+        let document = json(&output)?;
+        assert_eq!(output.status.code(), Some(0), "{document}");
+        Ok(document["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|warning| warning["kind"] == "git.folder_in_tree")
+            .map(|warning| warning["message"].as_str().unwrap_or_default().to_owned())
+            .collect())
+    };
+    let cache = warned("cache", "relative/path")?;
+    let [message] = cache.as_slice() else {
+        return Err(format!("one warning for the cache, not {cache:?}").into());
+    };
+    assert!(
+        message.starts_with("the cache folder ")
+            && message.contains("relative")
+            && message.contains(" is in the git repository at "),
+        "{message}"
+    );
+    assert_eq!(warned("push_to", "mirror")?.len(), 1);
+    assert_eq!(warned("mirrors", ".")?.len(), 1, "the repository's own top");
+    assert_eq!(warned("cache", "kept/cache")?, Vec::<String>::new());
+    let elsewhere = outside.join("cache").display().to_string();
+    assert_eq!(warned("cache", &elsewhere)?, Vec::<String>::new());
     Ok(())
 }
 
@@ -1277,5 +1370,42 @@ fn a_yes_to_the_size_question_does_not_answer_the_budget_one() -> Result {
     );
     assert_ne!(code, Some(0), "{screen}");
     assert!(!sandbox.work().join("huge.bin").exists(), "{screen}");
+    Ok(())
+}
+
+/// `path <name>` reads that dataset alone, so when it alone is too big for the room a container
+/// leaves, the refusal does not send the person back to `fetchloom path <name>`; a file of it,
+/// whose list rows path reads one by one and keeps only the file's, still answers there.
+#[test]
+fn a_dataset_too_big_for_its_container_is_refused_without_naming_path_again() -> Result {
+    let sandbox = Sandbox::new()?;
+    let folder = sandbox.folder("parts")?;
+    for row in 0..20 {
+        std::fs::write(folder.join(format!("{row:02}.csv")), format!("{row}\n"))?;
+    }
+    let run = |args: &[&str], room: Option<u64>| {
+        let mut command = sandbox.command(args);
+        command.env("FETCHLOOM_TEST_INLINE", "0");
+        if let Some(room) = room {
+            command.env("FETCHLOOM_TEST_ROOM", room.to_string());
+        }
+        command.output()
+    };
+    let added = run(&["add", "../parts"], None)?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let base: u64 = if cfg!(target_env = "musl") {
+        28 << 20
+    } else {
+        16 << 20
+    };
+    // room for the pins of ten files, not the twenty the dataset holds
+    let room = base + 10 * 650;
+    let whole = run(&["--json", "path", "parts"], Some(room))?;
+    let document = json(&whole)?;
+    assert_eq!(whole.status.code(), Some(50), "{document}");
+    let help = document["errors"][0]["help"].as_str().unwrap_or_default();
+    assert!(!help.contains("path <name>"), "{document}");
+    let one = run(&["--json", "path", "parts/03.csv"], Some(room))?;
+    assert_eq!(one.status.code(), Some(0), "{}", text(&one.stdout)?);
     Ok(())
 }

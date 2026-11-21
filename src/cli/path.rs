@@ -44,7 +44,7 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<Report, 
         None => (target.as_str(), None),
     };
     let rest = &target[name.len()..];
-    known_with_rest(&manifest, name, rest, "path").map_err(|error| {
+    known_with_rest(&manifest, name, rest, "path", &[]).map_err(|error| {
         match held_by(&project, &manifest, &target) {
             Some(help) => error.help(help),
             None => error,
@@ -67,7 +67,7 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<Report, 
             Waited::Ready(path) => path,
             Waited::Held(held) => {
                 let (text, manifest) = project.manifest()?;
-                known_with_rest(&manifest, name, rest, "path")?;
+                known_with_rest(&manifest, name, rest, "path", &[])?;
                 let read = project.lock_and_text()?;
                 if let Some(path) = ready_path(
                     context,
@@ -548,7 +548,7 @@ async fn hold_path(
         }
         before = current;
         let (_, manifest) = project.manifest()?;
-        known_with_rest(&manifest, name, rest, "path")?;
+        known_with_rest(&manifest, name, rest, "path", &[])?;
         let lock = pins(project, &manifest, name)?;
         ready_path(
             context,
@@ -683,7 +683,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn path_waiters_recheck_changed_state_without_claiming_the_owner() {
-        let (dir, project, context) = waiting_project();
+        let (dir, project, context, _other) = waiting_project();
         let owner = project.own_folder().join("owner");
         let owner_before = std::fs::read(&owner).unwrap();
         let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);

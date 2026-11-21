@@ -335,11 +335,77 @@ fn a_folder_the_group_cannot_write_in_a_shared_cache_is_told() -> Result {
     Ok(())
 }
 
+/// in a cache a group shares, a folder of unfinished downloads only its owner may write keeps the
+/// group's other members from downloading: a run warns of it as of a folder of objects, and the
+/// download it refuses names the folder, its owner and the `chmod` that gives the group its write,
+/// never that the member should leave the group's cache. a debug build told it runs as another
+/// user stands for the member, and a folder its owner may not write either for one they may not.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn a_partial_folder_the_group_cannot_write_is_told_with_its_fix() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        return crate::support::skipped("unprivileged", "root ignores file permissions");
+    }
+    let sandbox = Sandbox::new()?;
+    if !crate::folders::shared_cache(&sandbox)? {
+        return crate::support::skipped("permissions", "this disk keeps no setgid folder");
+    }
+    let server = Server::start("/iris.csv", vec![file(IRIS, "\"v1\"")])?;
+    sandbox.make_cache(&sandbox.cache())?;
+    let digit = &crate::support::sha256_hex(server.url.as_bytes())[..1];
+    let shard = sandbox.cache().join("partial").join(digit);
+    fs::create_dir(&shard)?;
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o2550))?;
+
+    let output = sandbox
+        .command(&["--json", "get", &server.url])
+        .env("FETCHLOOM_TEST_EUID", "3999999999")
+        .output();
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o2770))?;
+
+    let output = output?;
+    let document = json(&output)?;
+    assert_eq!(output.status.code(), Some(50), "{document}");
+    let told = document["warnings"]
+        .as_array()
+        .and_then(|warnings| {
+            warnings
+                .iter()
+                .find(|warning| warning["kind"] == "cache.unshared")
+        })
+        .ok_or_else(|| format!("no cache.unshared warning: {document}"))?;
+    let shown = shard.display().to_string();
+    assert!(
+        told["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(&shown)),
+        "{told}"
+    );
+    let error = &document["errors"][0];
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with(&format!(
+            "could not write to the cache: permission was denied in {shown}, which belongs to "
+        )),
+        "{error}"
+    );
+    assert_eq!(
+        error["help"],
+        format!(
+            "a group shares the cache, but only the folder's owner may write to it: they give the group its write with `chmod g+rwx {shown}`"
+        ),
+        "{error}"
+    );
+    Ok(())
+}
+
 /// a lab's cache is a setgid folder its group may write. what a run makes there with the usual
 /// `umask 022` lets the group's other members add to each folder, as `umask 002` would, and with
-/// `umask 077` read each file too; nothing becomes writable by every user, and an object stays
-/// read-only for everyone. a run as root in the group, as a lab's container may be, gives the
-/// group the same, though only what it makes is root's.
+/// `umask 077` read each file too; nothing becomes writable by every user, an object stays
+/// read-only for everyone, and the records a member keeps as their own stay theirs alone. a run
+/// as root in the group, as a lab's container may be, gives the group the same, though only what
+/// it makes is root's.
 #[cfg(unix)]
 #[test]
 fn the_group_may_add_to_what_a_run_makes_in_its_cache() -> Result {
@@ -380,10 +446,24 @@ fn the_group_may_add_to_what_a_run_makes_in_its_cache() -> Result {
         }
 
         let group = fs::metadata(&cache)?.gid();
+        let urls = cache.join("urls");
+        // the folder of a member's own records, and what it holds, are theirs alone
+        let own = |path: &std::path::Path| {
+            path.strip_prefix(&urls)
+                .ok()
+                .and_then(|rest| rest.components().next())
+                .is_some_and(|first| first.as_os_str().to_string_lossy().starts_with("user-"))
+        };
         let mut wrong = Vec::new();
         for (path, found) in below(&cache)? {
             let mode = found.mode() & 0o7777;
             let shown = format!("{mode:o} {}", path.display());
+            if own(&path) {
+                if path.parent() == Some(urls.as_path()) && mode & 0o077 != 0 {
+                    wrong.push(format!("others may enter {shown}"));
+                }
+                continue;
+            }
             if mode & 0o002 != 0 {
                 wrong.push(format!("every user may write {shown}"));
             }
@@ -823,7 +903,7 @@ fn a_links_record_in_another_users_cache_pins_nothing() -> Result {
     assert_eq!(another.status.code(), Some(20), "{stderr}");
     assert!(
         stderr.contains(&format!(
-            "error: offline, and {} is not in the cache\n",
+            "error: offline, and {} is in this cache only by a download that may not be yours\n",
             server.url
         )),
         "{stderr}"
@@ -2132,6 +2212,25 @@ fn imported_then_removed(sandbox: &Sandbox) -> Result<std::path::PathBuf> {
         .join(&hex[2..]))
 }
 
+/// a registered project whose data.lock pins nothing now, as after its one dataset went, needs
+/// nothing: the report names it on no `Needed` line, and gc says no project needs a file.
+#[test]
+fn a_project_that_pins_nothing_needs_nothing() -> Result {
+    let sandbox = Sandbox::new()?;
+    imported_then_removed(&sandbox)?;
+    let report = text(&sandbox.run(&["cache"])?.stderr)?;
+    assert!(report.contains("Used by "), "{report}");
+    assert!(!report.contains("Needed"), "{report}");
+    let freed = sandbox.run(&["cache", "gc", "--now", "--yes"])?;
+    let stderr = text(&freed.stderr)?;
+    assert_eq!(freed.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("Cleaned the cache; no project needs any of its files\n"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
 /// a file imported from a folder comes back from no source once the cache frees it, so gc counts
 /// such bytes apart, and `--now` frees them only after a yes.
 #[test]
@@ -2466,5 +2565,46 @@ fn status_verify_reads_both_large_files_ahead() -> Result {
         told.push(text(&output.stdout)?);
     }
     assert_eq!(told[0], told[1]);
+    Ok(())
+}
+
+/// a sync that places some datasets and then fails for another, as one whose link answers 404,
+/// still registers its project, as every sync does, so `cache gc` keeps the files it placed.
+#[test]
+fn a_sync_that_places_some_datasets_registers_its_project() -> Result {
+    let sandbox = Sandbox::new()?;
+    let source = Routes::start(vec![
+        ("/files/iris.csv".to_owned(), file(IRIS, "\"i\"")),
+        ("/files/wine.csv".to_owned(), file(WINE, "\"w\"")),
+    ])?;
+    sandbox.allow(&source.url);
+    ok(&sandbox.run(&[
+        "add",
+        &format!("{}/files/iris.csv", source.url),
+        &format!("{}/files/wine.csv", source.url),
+    ])?)?;
+    let clone = sandbox.folder("clone")?;
+    for name in ["data.toml", "data.lock"] {
+        fs::copy(sandbox.work().join(name), clone.join(name))?;
+    }
+    source.change(vec![(
+        "/files/wine.csv".to_owned(),
+        crate::support::reply("404 Not Found", &[("Content-Length", "0")], b""),
+    )]);
+    let cache = sandbox.folder("clone-cache")?;
+    let run = |args: &[&str]| {
+        sandbox
+            .command_in(&clone, args)
+            .env("FETCHLOOM_CACHE", &cache)
+            .output()
+    };
+    let synced = run(&["sync"])?;
+    assert_eq!(synced.status.code(), Some(10), "{}", text(&synced.stderr)?);
+    assert!(clone.join("data/iris/iris.csv").exists());
+    let freed = run(&["--json", "cache", "gc", "--now"])?;
+    ok(&freed)?;
+    let document = json(&freed)?;
+    assert_eq!(document["result"]["removed_objects"], 0, "{document}");
+    assert!(crate::support::object(&cache, IRIS).exists());
     Ok(())
 }

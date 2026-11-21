@@ -18,7 +18,7 @@ fetchloom push [options] [name]...
 
 | option | effect |
 |---|---|
-| `--to <folder>` | the mirror's folder, or an S3 bucket below a prefix, as `s3://lab-data/fetchloom`. without it, the `push_to` setting names it, from the [settings file](../reference/environment.md#settings-file) or `FETCHLOOM_PUSH_TO`; with neither, push stops with `usage`, exit 2 |
+| `--to <folder>` | the mirror's folder, or an S3 bucket below a prefix, as `s3://lab-data/fetchloom`. without it, the `push_to` setting names it, from the [settings file](../reference/environment.md#settings-file) or `FETCHLOOM_PUSH_TO`; with neither, push stops with `usage`, exit 2. a folder in a git work tree that no ignore rule keeps it out of, as `--to mirror` inside a project is, gets a `git.folder_in_tree` warning, and a mirror inside a project or such a work tree gets no closing line for teammates, since it is a folder of this machine's |
 | `--verify` | read back each copy already on a folder mirror and replace one whose bytes are not the pinned ones; without it a copy of the right size counts as there. a bucket refuses it, since S3 checked each file when push sent it |
 | `-n`, `--dry-run` | say what would be downloaded, what would be copied and what is there already; change nothing |
 
@@ -60,7 +60,7 @@ a copy of another size, or a link or anything else that is no file in a file's p
 
 one look cannot see a copy of the right size with other bytes. a reader never uses it, since it checks every file, and `sync` warns that the mirror holds a damaged copy; delete that file, and the next push writes it again.
 
-two pushes into one mirror at once need no lock. each holds a lock of its own in the mirror's `tmp/` while it writes, so a later push removes at once what a stopped one left, and never what one still writing wrote, however long it writes; on a disk that gives no locks, as lustre mounted with noflock, a push writes without one, and what a stopped push left goes once it is a day old. a link someone planted inside the mirror is refused, never written through, though the top folder itself may be a link. new folders take the permissions mask of the account that makes them, so a lab folder with the setgid bit and `umask 002` lets the whole group push, as a [shared cache](../guides/clusters.md#the-cache-on-a-shared-disk) does.
+two pushes into one mirror at once need no lock. each holds a lock of its own in the mirror's `tmp/` while it writes, so a later push removes at once what a stopped one left, and never what one still writing wrote, however long it writes; on a disk that gives no locks, as lustre mounted with noflock, a push writes without one, and what a stopped push left goes once it is a day old. a link someone planted inside the mirror is refused, never written through, though the top folder itself may be a link. in a mirror's folder a group shares, setgid and writable by its group as a [lab's cache](../guides/clusters.md#one-cache-for-a-whole-lab) is made, each folder and file push makes gives the group what it gives its owner, whatever the umask, so every member may push there; elsewhere new folders take the umask of the account that makes them. a folder there the group cannot write, as another tool may leave one, stops a member's push with `local.io`, exit 50, naming the folder, its owner and the `chmod` that gives the group its write.
 
 ## where it writes
 
@@ -164,7 +164,8 @@ the work counters count what push downloaded, as for a sync, and `data_folder_ob
 | 0 | every file the datasets need is on the mirror |
 | 1 | nobody said yes to data that asks first, or data.lock is out of date |
 | 2 | a usage error, such as no folder or a web address |
-| 20 | a file it needs could not be downloaded, as offline or in mirror-only mode |
+| 10 | in mirror-only mode, a file it needs is on no mirror, `network.refused` |
+| 20 | offline, a file it needs is not in the cache, `offline.missing` |
 | 30 | a download or a pushed file read back holds other bytes than expected, or the cache's copy holds other bytes than its pin |
 | 50 | the folder is not a mirror, something else replaced a file push wrote, data.lock pins a file at a size its cached bytes do not have, or the disk refused a write or is full |
 | 130 | a stop |

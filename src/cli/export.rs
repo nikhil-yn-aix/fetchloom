@@ -104,11 +104,12 @@ pub(super) fn run(context: &Context, args: &args::Export) -> Result<Report, Erro
         return Err(Error::new(Kind::Usage, "-o names a file, not - for stdout")
             .help("leave -o out to print on stdout"));
     }
+    if let Some(path) = &args.output {
+        super::project::refuse_own_file(path)?;
+    }
     let project = super::project::find(context)?;
     let (_, manifest) = project.manifest()?;
-    for name in &args.names {
-        super::project::known(&manifest, name, "export")?;
-    }
+    super::project::known_each(&manifest, &args.names, "export")?;
     let lock = if args.names.is_empty() {
         project.lock()?
     } else {

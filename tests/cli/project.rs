@@ -1272,6 +1272,52 @@ fn an_owner_record_no_fetchloom_writes_is_removed_with_a_warning() -> Result {
     Ok(())
 }
 
+/// a record another system wrote, as a project copied from windows to a linux disk carries, for a
+/// folder this system cannot match with its own, holds the project for no process this machine
+/// runs or can check, so a command stops at once rather than wait for ever, says what to do, and
+/// leaves the record for a person to judge.
+#[test]
+fn another_systems_owner_record_for_an_unmatched_folder_stops_at_once() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let owner = sandbox.work().join(".fetchloom").join("owner");
+    let (os, folder) = if cfg!(windows) {
+        ("linux", "/home/ada/cc")
+    } else {
+        ("windows", r"C:\Users\ada\cc")
+    };
+    let record = serde_json::json!({
+        "os": os,
+        "pid": 4242,
+        "started": "2026-11-19T02:00:00Z",
+        "command": "sync",
+        "folder": { "inode": 1, "os": os, "path": folder },
+    })
+    .to_string();
+    fs::write(&owner, &record)?;
+    let output = sandbox.run(&["--json", "sync"])?;
+    let document = json(&output)?;
+    assert_eq!(output.status.code(), Some(50), "{document}");
+    let error = &document["errors"][0];
+    assert_eq!(error["kind"], "project.invalid", "{document}");
+    assert_eq!(
+        error["message"],
+        format!(
+            "`fetchloom sync` ({os}, pid 4242, started 2026-11-19T02:00:00Z) may be working in this project from another system, which this machine cannot check, so this command did not wait for it"
+        )
+    );
+    assert_eq!(
+        error["help"],
+        format!(
+            "if no fetchloom runs in this project there, as when the project was copied from that system, delete {}, then run `fetchloom --json sync` again",
+            owner.display()
+        )
+    );
+    assert_eq!(fs::read_to_string(&owner)?, record);
+    Ok(())
+}
+
 /// a project begun outside git, by an add or by a sync of a hand-written data.toml, keeps each
 /// dataset's folder out of git from its start, so a `git init` and `git add -A` right after it
 /// commit no data file, and no .gitignore beside data.toml is written. the line that says so
@@ -1491,7 +1537,8 @@ fn every_command_that_places_files_keeps_the_dataset_folder_out_of_git() -> Resu
 
 /// each row goes to stdout, where a pipe gets it, and the closing line and hints to stderr, so
 /// `fetchloom status | grep Missing` finds what is missing. a file of the person's own in a
-/// dataset's folder is no difference, and a plain status says nothing of it; json names it.
+/// dataset's folder, which git never sees, is extra, a row and a difference like any other, and
+/// a hint says why.
 #[test]
 fn status_lists_what_differs() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1509,10 +1556,13 @@ fn status_lists_what_differs() -> Result {
     fs::write(folder.join("iris.csv"), "mine")?;
     fs::write(folder.join("notes.txt"), "mine")?;
     let edited = sandbox.run(&["status"])?;
-    assert_eq!(text(&edited.stdout)?, "     Edited data/iris/iris.csv\n");
+    assert_eq!(
+        text(&edited.stdout)?,
+        "     Edited data/iris/iris.csv\n      Extra data/iris/notes.txt\n"
+    );
     let stderr = text(&edited.stderr)?;
     assert!(
-        stderr.starts_with("      Found 1 difference from data.lock\n  hint: "),
+        stderr.starts_with("      Found 2 differences from data.lock\n  hint: "),
         "{stderr}"
     );
     assert!(!stderr.contains("data/iris/iris.csv"), "{stderr}");
@@ -1528,14 +1578,17 @@ fn status_lists_what_differs() -> Result {
     // the rows are the answer -q keeps; the closing line and hints are what it drops
     let quiet = sandbox.run(&["-q", "status"])?;
     assert_eq!(quiet.status.code(), Some(0));
-    assert_eq!(text(&quiet.stdout)?, "    Missing data/iris/iris.csv\n");
+    assert_eq!(
+        text(&quiet.stdout)?,
+        "    Missing data/iris/iris.csv\n      Extra data/iris/notes.txt\n"
+    );
     assert_eq!(
         crate::support::without_copy_warning(&text(&quiet.stderr)?),
         ""
     );
     let document = json(&sandbox.run(&["--json", "status"])?)?;
     assert_eq!(document["result"]["missing"][0], "data/iris/iris.csv");
-    assert_eq!(document["result"]["yours"][0], "data/iris/notes.txt");
+    assert_eq!(document["result"]["extra"][0], "data/iris/notes.txt");
     Ok(())
 }
 

@@ -34,7 +34,7 @@ names, as data.toml gives them, limit the sync to those datasets, as [named data
 
 1. find the project and read its manifest and lock.
 2. fail if `--locked` finds a missing or stale lock; otherwise update it, keeping unchanged entries. a fetched dataset [renamed](../reference/data-toml.md#dataset-names) in data.toml keeps its pin under the new name, with no request, and says `Renamed iris to flowers in data.lock · its pin stays`. a dataset pinned for the first time gets a `Pinned` line with what it resolved to, its title, file count and size, so an id with a typo that pins an unrelated record stands out.
-3. reuse unchanged placed files and cached files, then take what the cache lacks from files [already in place](#already-in-place) in the data folder, then from [other caches](../guides/other-tools.md#reusing-other-caches) on this machine, such as hugging face's, then from the [mirrors](../guides/mirrors.md) you named, and download the rest. in [mirror-only mode](../guides/mirrors.md#mirror-only-mode), a file no mirror holds fails the run before any download.
+3. reuse unchanged placed files and cached files, then take what the cache lacks from files [already in place](#already-in-place) in the data folder, then from [other caches](../guides/other-tools.md#reusing-other-caches) on this machine, such as hugging face's, then from the [mirrors](../guides/mirrors.md) you named, and download the rest. in [mirror-only mode](../guides/mirrors.md#mirror-only-mode), a file no mirror holds fails the run once the mirrors gave what they hold, without asking its source.
 4. check downloads against their pinned sizes and hashes, then place files, saying `Placing <n> files` as placing starts, and remove the unchanged files fetchloom placed that no dataset needs now. a dataset's folder gets a `.gitignore` before its files land, which keeps them out of git, in a git repository or not; fetchloom never edits the project's own `.gitignore`.
 5. save the project's state and register the project with the cache.
 
@@ -50,7 +50,7 @@ error: iris/iris.csv is not the file data.lock records
 
 a [folder mirror](../guides/mirrors.md) that holds the pinned bytes gives them back. upgrade only when you mean to change the input, since it pins what the source serves now. with `--json` the error's `fix` is null. [recovery](../concepts/offline-and-recovery.md#recovery) covers expired download links and interrupted transfers.
 
-a sync that cannot get every file still gets and places the rest. an archive that cannot be fetched or fails to unpack, an import this machine's cache lacks or a file that fails to download leaves its own dataset waiting, and the run downloads, unpacks and places every other dataset before it fails. the error names each file that failed and each archive that failed to unpack, as `errors[0].failures` does in JSON, then the datasets it placed and those that wait, which `result.datasets` and `result.waiting` give. when placing the datasets it has whole fails too, as in a folder it may not write, a line of the error says why. a server that stops answering ends the downloads still running, so their datasets wait too, and the file that failed first in the run's order gives the [exit code](../reference/exit-codes.md).
+a sync that cannot get every file still gets and places the rest, and registers the project with the cache, so `cache gc` keeps what it placed. an archive that cannot be fetched or fails to unpack, an import this machine's cache lacks or a file that fails to download leaves its own dataset waiting, and the run downloads, unpacks and places every other dataset before it fails. the error names each file that failed and each archive that failed to unpack, as `errors[0].failures` does in JSON, then the datasets it placed and those that wait, which `result.datasets` and `result.waiting` give. when placing the datasets it has whole fails too, as in a folder it may not write, a line of the error says why. a server that stops answering ends the downloads still running, so their datasets wait too, and the file that failed first in the run's order gives the [exit code](../reference/exit-codes.md).
 
 ## named datasets
 
@@ -108,8 +108,10 @@ sync deletes only unchanged files it placed, and only inside the data folder. wh
 
 ```text
 warning: data/pets still holds data/pets/own.txt, a file fetchloom did not place, so the folder stays
-  help: `fetchloom status` lists it as extra; delete it when you no longer need it
+  help: it is yours, and fetchloom no longer looks at it
 ```
+
+the folder's .gitignore goes with the dataset's last file, so git sees what stays there, and status no longer lists it.
 
 when `data_dir` changes, sync places the files in the new data folder and deletes nothing in the old one. it names the old folder once, since it then stops recording those files, as `warning: data still holds 2 files fetchloom placed before data_dir changed to inputs/raw, such as data/iris/iris.csv. fetchloom leaves them there`, with the help `delete data when you no longer need what it holds`. when the old folder also holds files fetchloom did not place, the warning names up to three, and its help says to move them out first. stderr from a real run after `data_dir` changed to `inputs`, with four such files in data:
 
@@ -131,7 +133,7 @@ warning: put back data/pets/images/dog_010_corrupt.png, which was deleted or mov
 
 [`fetchloom exclude`](exclude.md) writes a pattern into data.toml, so every clone leaves the file out too. the help names exclude only where it works: the only file of a dataset goes with the dataset, through `fetchloom remove`. a folder deleted whole inside a dataset is named once, as `put back 60 files that were deleted or moved, since data.lock pins them: the 30 in data/many/part03/, the 30 in data/many/part04/`, with the `fetchloom exclude` of that folder.
 
-a dataset's own folder, or the whole data folder, deleted to start afresh is no mistake, so sync places it again with no warning and says why, as `Placed data/many · 120 files linked to the cache · the folder was missing`. a copy you moved elsewhere in the data folder stays, and status lists it as extra. a dry run warns the same way, as `a sync would put back`.
+a dataset's own folder, or the whole data folder, deleted to start afresh is no mistake, so sync places it again with no warning and says why, as `Placed data/many · 120 files linked to the cache · the folder was missing`. a copy you moved elsewhere stays: status lists it as extra while it is in a dataset's folder, whose .gitignore hides it from git, and never once it is outside them, where git sees it. a dry run warns the same way, as `a sync would put back`.
 
 without `--force`, edited files and untracked files at pinned paths stay in place, and JSON lists them in `result.placement.kept`; other extra files are not listed there, and [status](status.md) finds them. the warning about each names the `fetchloom sync --force` that replaces it. a sync that placed files ends with where a script finds the dataset, as `` next: `fetchloom path cows` tells your scripts where cows is``.
 

@@ -116,6 +116,87 @@ fn a_checksum_list_at_a_link_pins_every_file_it_lists() -> Result {
     Ok(())
 }
 
+/// files a list states one SHA-256 for share their bytes, which the add downloads once: its dry
+/// run counts that one download, as get's does, and the add places every file.
+#[test]
+fn files_a_list_gives_one_sha256_are_one_download() -> Result {
+    let sandbox = Sandbox::new()?;
+    let sums = format!("{}  copy/iris.csv\n{}", sha256_hex(IRIS), gnu());
+    let copy = String::from_utf8(IRIS.to_vec())?;
+    let server = served(&[("SHA256SUMS", sums), ("copy/iris.csv", copy)])?;
+    let list = format!("{}/data/SHA256SUMS", server.url);
+    let got = json(&sandbox.run(&["--json", "get", &list, "--dry-run"])?)?;
+    let changes = &got["result"]["changes"];
+    assert_eq!(changes["to_download"]["files"], 2, "{got}");
+    assert_eq!(
+        changes["download"].as_array().map(Vec::len),
+        Some(2),
+        "{got}"
+    );
+    let dry = json(&sandbox.run(&["--json", "add", &list, "--dry-run"])?)?;
+    let changes = &dry["result"]["changes"];
+    assert_eq!(changes["to_download"]["files"], 2, "{dry}");
+    // a SHA256SUMS states no sizes
+    assert_eq!(changes["to_download"]["sizes_unknown"], 2, "{dry}");
+    assert_eq!(
+        changes["download"].as_array().map(Vec::len),
+        Some(2),
+        "{dry}"
+    );
+    let told = text(&sandbox.run(&["add", &list, "--dry-run"])?.stderr)?;
+    assert_eq!(told.matches("Would fetch").count(), 2, "{told}");
+    let added = sandbox.run(&["add", &list])?;
+    let stderr = text(&added.stderr)?;
+    assert_eq!(added.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("Downloaded 2 files"), "{stderr}");
+    let folder = sandbox.work().join("data/data");
+    for (path, bytes) in [
+        ("copy/iris.csv", IRIS),
+        ("iris.csv", IRIS),
+        ("sub/tips.csv", TIPS),
+    ] {
+        assert_eq!(fs::read(folder.join(path))?, bytes, "{path}");
+    }
+    Ok(())
+}
+
+/// a list that states another SHA-256 for a file data.lock pins tells the change before any
+/// download: the dry run of an upgrade says it would upgrade the file, as the upgrade then says it
+/// did, though only that download learns the file's size.
+#[test]
+fn a_dry_upgrade_tells_the_file_a_list_states_anew() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = served(&[("SHA256SUMS", gnu())])?;
+    sandbox.allow(&server.url);
+    let list = format!("{}/data/SHA256SUMS", server.url);
+    let added = sandbox.run(&["add", &list, "--as", "listed"])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let new: &[u8] = b"sepal,petal\n6.3,4.9\n";
+    let sums = format!(
+        "{}  iris.csv\n{}  sub/tips.csv\n",
+        sha256_hex(new),
+        sha256_hex(TIPS)
+    );
+    server.change(vec![
+        ("/data/iris.csv".to_owned(), file(new, "\"i2\"")),
+        (
+            "/data/SHA256SUMS".to_owned(),
+            file(sums.as_bytes(), "\"l2\""),
+        ),
+    ]);
+    let line = format!("upgrade listed \u{b7} list:{list} \u{b7} 1 file changed");
+    let dry = text(&sandbox.run(&["lock", "--upgrade", "--dry-run"])?.stderr)?;
+    assert!(dry.contains(&format!("Would {line}")), "{dry}");
+    let upgraded = sandbox.run(&["lock", "--upgrade"])?;
+    let stderr = text(&upgraded.stderr)?;
+    assert_eq!(upgraded.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(&format!("Upgraded {}", &line["upgrade ".len()..])),
+        "{stderr}"
+    );
+    Ok(())
+}
+
 /// an MD5SUMS line checks the first download: other bytes are refused, naming the file, and the
 /// project stays as it was.
 #[test]
@@ -603,5 +684,28 @@ fn a_list_cut_off_partway_is_read_again_from_its_start() -> Result {
         2,
         "{asked:?}"
     );
+    Ok(())
+}
+
+/// a list that is not there, as a typo in its name gives, is a usage error with help, as a path
+/// `add` is given that names nothing is, and changes nothing.
+#[test]
+fn a_list_that_is_not_there_is_a_usage_error() -> Result {
+    let sandbox = Sandbox::new()?;
+    for command in ["add", "get"] {
+        let output = sandbox.run(&["--json", command, "-i", "linsk.txt"])?;
+        let document = json(&output)?;
+        assert_eq!(output.status.code(), Some(2), "{command}: {document}");
+        assert_eq!(
+            document["errors"][0]["kind"], "usage",
+            "{command}: {document}"
+        );
+        assert!(
+            document["errors"][0]["help"].is_string(),
+            "{command}: {document}"
+        );
+        assert!(!sandbox.work().join("data.toml").exists());
+        assert!(!sandbox.work().join(".fetchloom").exists());
+    }
     Ok(())
 }

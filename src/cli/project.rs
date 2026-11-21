@@ -473,9 +473,7 @@ pub(super) fn selected(
     if names.is_empty() {
         return Ok(Scope::All);
     }
-    for name in names {
-        known(manifest, name, command)?;
-    }
+    known_each(manifest, names, command)?;
     Ok(Scope::Only(names.iter().cloned().collect()))
 }
 
@@ -956,8 +954,8 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
             Upgrade::All
         }
         Some(names) => {
+            known_each(&manifest, &names, "lock --upgrade")?;
             for name in &names {
-                known(&manifest, name, "lock --upgrade")?;
                 if manifest.datasets[name].is_import() {
                     let at = output_from_here(&project, &manifest, name);
                     return Err(local::no_newer(name, at.as_deref()));
@@ -989,7 +987,10 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
         &before,
         &lock,
         false,
-        &std::collections::HashSet::new(),
+        (
+            &std::collections::HashSet::new(),
+            &std::collections::HashMap::new(),
+        ),
     );
     work.tell_versions_kept(&manifest, &before, &lock, &upgrade);
     let pins = engine::repinned(&before, &lock);
@@ -1156,7 +1157,13 @@ async fn preview_lock(
             &engine::sizeless(&dry.jobs),
         );
     }
-    engine::tell_upgrades(output, &dry.before, &dry.lock, true, &dry.guessed);
+    engine::tell_upgrades(
+        output,
+        &dry.before,
+        &dry.lock,
+        true,
+        (&dry.guessed, &dry.stated),
+    );
     let download: Vec<Download> = dry
         .jobs
         .iter()
@@ -1685,10 +1692,18 @@ async fn sync_surveyed(
         complete: false,
     });
     let refetched = refetched(&survey, &work.scope);
-    let placement = work
+    let placement = match work
         .place(manifest, &lock, plan, force, survey, synced)
         .await
-        .map_err(|error| refetched.iter().cloned().fold(error, Error::detail))?;
+    {
+        Ok(placement) => placement,
+        Err(error) => {
+            // data.lock pins what this run placed and downloaded before it failed, which gc keeps
+            // only for a registered project
+            register(work);
+            return Err(refetched.iter().cloned().fold(error, Error::detail));
+        }
+    };
     work.context.stop.finish();
     work.drop_unpacked(&lock);
     register(work);
@@ -1875,6 +1890,82 @@ pub(super) fn data_links(context: &Context) -> crate::project::DataLinks {
     }
 }
 
+/// refuses `path`, the one file `-o` names, when it is a project's own data.toml or data.lock,
+/// or lies in its data.lock.d: writing it would take the pins, `--force` or not. names are
+/// compared ignoring case, as a disk that ignores case compares them.
+pub(super) fn refuse_own_file(path: &Path) -> Result<(), Error> {
+    let Ok(target) = std::path::absolute(path) else {
+        return Ok(());
+    };
+    let (Some(folder), Some(name)) = (target.parent(), target.file_name()) else {
+        return Ok(());
+    };
+    let folder = resolved(folder);
+    let is = |name: &std::ffi::OsStr, own: &str| {
+        name.to_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(own))
+    };
+    let lists = lock::lists::FOLDER;
+    let own = [manifest::FILE, lock::FILE, lists]
+        .into_iter()
+        .find(|own| is(name, own))
+        .filter(|_| folder.join(manifest::FILE).is_file())
+        .or_else(|| {
+            folder
+                .ancestors()
+                .any(|above| {
+                    above.file_name().is_some_and(|name| is(name, lists))
+                        && above
+                            .parent()
+                            .is_some_and(|root| root.join(manifest::FILE).is_file())
+                })
+                .then_some(lists)
+        });
+    let Some(own) = own else {
+        return Ok(());
+    };
+    Err(Error::new(
+        Kind::Usage,
+        format!(
+            "-o names {}, and fetchloom never writes over a project's {own}",
+            path.display()
+        ),
+    )
+    .help(
+        "give -o another file name: data.toml, data.lock and data.lock.d hold the project's pins",
+    ))
+}
+
+/// `folder`, an absolute path, with its links and `..` resolved as the system resolves them once
+/// the folders it lacks are made: the part that exists through the disk, and the rest by its
+/// names, since a folder made there is no link. `new/..` is the folder `new` would be made in.
+fn resolved(folder: &Path) -> PathBuf {
+    let mut made = Vec::new();
+    let mut there = folder;
+    let mut resolved = loop {
+        if let Ok(real) = std::fs::canonicalize(there) {
+            break real;
+        }
+        match (there.parent(), there.components().next_back()) {
+            (Some(parent), Some(last)) => {
+                made.push(last);
+                there = parent;
+            }
+            _ => return folder.to_path_buf(),
+        }
+    };
+    for part in made.into_iter().rev() {
+        match part {
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            std::path::Component::CurDir => {}
+            part => resolved.push(part),
+        }
+    }
+    resolved
+}
+
 /// the project around the current folder.
 pub(super) fn find(context: &Context) -> Result<Project, Error> {
     let output = &context.output;
@@ -2059,6 +2150,7 @@ pub(super) async fn hold_until<T>(
                 told = true;
                 told_owner = true;
             }
+            Hold::Unchecked { who, path } => return Err(unchecked(&who, &path)),
             Hold::Busy(_) | Hold::Owner(_) => {}
         }
         tokio::select! {
@@ -2068,19 +2160,47 @@ pub(super) async fn hold_until<T>(
     }
 }
 
+/// the error for a project another system's fetchloom, `who`, may hold from a machine this one
+/// cannot check, by the record at `path`, which waiting would not end if it is gone.
+fn unchecked(who: &str, path: &std::path::Path) -> Error {
+    Error::new(
+        Kind::ProjectInvalid,
+        format!(
+            "{who} may be working in this project from another system, which this machine cannot check, so this command did not wait for it"
+        ),
+    )
+    .help(format!(
+        "if no fetchloom runs in this project there, as when the project was copied from that system, delete {}, then run the command again",
+        path.display()
+    ))
+}
+
 /// refuses a name data.toml does not have, suggesting the closest as `command` would take it, as
 /// `path` in `fetchloom path iris`; a link typed as a name is shown with its secrets masked.
 pub(super) fn known(manifest: &Manifest, name: &str, command: &str) -> Result<(), Error> {
-    known_with_rest(manifest, name, "", command)
+    known_with_rest(manifest, name, "", command, &[])
+}
+
+/// [`known`] for each of `names`, given together: an example names a dataset none of them is,
+/// or leaves the name out where it would repeat one given.
+pub(super) fn known_each(
+    manifest: &Manifest,
+    names: &[String],
+    command: &str,
+) -> Result<(), Error> {
+    names
+        .iter()
+        .try_for_each(|name| known_with_rest(manifest, name, "", command, names))
 }
 
 /// [`known`] for a name typed with `rest` after it, such as `/iris.csv` in `irs/iris.csv`,
-/// which a guess at the name keeps.
+/// which a guess at the name keeps, among the names `given` together, none or all with it.
 pub(super) fn known_with_rest(
     manifest: &Manifest,
     name: &str,
     rest: &str,
     command: &str,
+    given: &[String],
 ) -> Result<(), Error> {
     if manifest.datasets.contains_key(name) {
         return Ok(());
@@ -2093,8 +2213,22 @@ pub(super) fn known_with_rest(
         ),
     );
     let typed = format!("{name}{rest}");
+    let others: Vec<&str> = given
+        .iter()
+        .map(String::as_str)
+        .filter(|other| *other != name)
+        .collect();
+    let leave_out = |error: Error| {
+        let shown = super::meant(
+            &[&typed],
+            &[],
+            format!("fetchloom {command} {}", others.join(" ")),
+        );
+        error.help(format!("leave it out, as in `{shown}`"))
+    };
     Err(
         match name::closest(name, manifest.datasets.keys().map(String::as_str)) {
+            Some(best) if others.contains(&best) => leave_out(error),
             Some(best) => {
                 let shown = super::meant(
                     &[&typed],
@@ -2112,11 +2246,11 @@ pub(super) fn known_with_rest(
             )),
             None => {
                 let names: Vec<&str> = manifest.datasets.keys().map(String::as_str).collect();
-                let shown = super::meant(
-                    &[&typed],
-                    &names[..1],
-                    format!("fetchloom {command} {}", names[0]),
-                );
+                let Some(other) = names.iter().find(|name| !others.contains(name)) else {
+                    return Err(leave_out(error));
+                };
+                let shown =
+                    super::meant(&[&typed], &[other], format!("fetchloom {command} {other}"));
                 error.help(format!("name one of {}, as in `{shown}`", names.join(", ")))
             }
         },
@@ -2181,23 +2315,14 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn waiting_project() -> (tempfile::TempDir, Project, Context) {
+    /// a project another fetchloom holds for a sync, as the hold given, which dropping lets go.
+    pub(crate) fn waiting_project() -> (tempfile::TempDir, Project, Context, Held) {
         let dir = tempfile::tempdir().unwrap();
         let project = Project::at(dir.path().to_path_buf());
         std::fs::create_dir(project.own_folder()).unwrap();
-        let os = if cfg!(windows) { "linux" } else { "windows" };
-        let owner = serde_json::json!({
-            "os": os,
-            "pid": 42,
-            "started": "2026-10-30T12:00:00Z",
-            "command": "sync",
-            "folder": crate::project::state::Folder::of_on(&project.root, os),
-        });
-        std::fs::write(
-            project.own_folder().join("owner"),
-            serde_json::to_vec(&owner).unwrap(),
-        )
-        .unwrap();
+        let Hold::Held(held) = project.hold("sync").unwrap() else {
+            panic!("nothing else holds a new project")
+        };
         let style = Style {
             color: false,
             unicode: false,
@@ -2207,12 +2332,12 @@ pub(crate) mod tests {
             accessible: false,
         };
         let context = Context::new(Output::new(style, Level::Quiet, false, false));
-        (dir, project, context)
+        (dir, project, context, held)
     }
 
     #[test]
     fn an_owner_wait_stops_on_ctrl_c() {
-        let (_dir, project, context) = waiting_project();
+        let (_dir, project, context, _held) = waiting_project();
         let path = project.own_folder().join("owner");
         let before = std::fs::read(&path).unwrap();
         block_on(async {
@@ -2242,8 +2367,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_owner_wait_resumes_when_the_record_is_removed() {
-        let (_dir, project, context) = waiting_project();
+    fn an_owner_wait_resumes_once_the_other_lets_go() {
+        let (_dir, project, context, other) = waiting_project();
         let path = project.own_folder().join("owner");
         block_on(async {
             let mut waiting = Box::pin(hold(&context, &project, "remove"));
@@ -2252,7 +2377,7 @@ pub(crate) mod tests {
                 std::task::Poll::Ready(())
             })
             .await;
-            std::fs::remove_file(&path).unwrap();
+            drop(other);
             let held = tokio::time::timeout(Duration::from_secs(2), &mut waiting)
                 .await
                 .unwrap()

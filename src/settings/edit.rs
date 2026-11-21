@@ -9,8 +9,8 @@ use std::path::{Component, Path, PathBuf};
 use toml_edit::{DocumentMut, Item};
 
 use super::{
-    BOOLEANS, CLEARED, File, KEYS, LISTS, OTHERS, Settings, Value, located, parse, plain, split,
-    table, text_at,
+    BOOLEANS, CLEARED, File, KEYS, LISTS, Level, OTHERS, Settings, Value, located, parse, plain,
+    split, table, text_at,
 };
 use crate::error::{Error, Kind};
 use crate::machine::{Machine, Var};
@@ -50,6 +50,9 @@ pub(crate) struct Changed {
     pub(crate) broken: Option<Stops>,
     /// the mirror or push folders the new value names that are not there.
     pub(crate) missing: Vec<PathBuf>,
+    /// the folders the new value names that fetchloom writes in: the cache's, or a mirror's or a
+    /// push's.
+    pub(crate) written_in: Vec<PathBuf>,
 }
 
 /// sets `name` to `values` in the settings file `var` locates: for a list, every value, each split
@@ -79,7 +82,7 @@ pub(crate) fn set(
         held: _held,
     } = open(var, true)?;
     let mut document = document(&path, &text)?;
-    check(key, &after, &path)?;
+    check(key, &after, &path, &document)?;
     let before = document.get(key).and_then(Item::as_value).cloned();
     let mut changed = Changed {
         key: key.to_owned(),
@@ -91,6 +94,7 @@ pub(crate) fn set(
         created: !found,
         broken: None,
         missing: missing(key, &value),
+        written_in: written_in(key, &value),
     };
     if before.is_some() && before.as_ref().and_then(read_as) == read_as(&after) {
         changed.broken = whole(&changed.found_at, &text, &text, usable)?;
@@ -142,6 +146,7 @@ pub(crate) fn unset(var: Var<'_>, name: &str, usable: Usable<'_>) -> Result<Chan
         created: false,
         broken: None,
         missing: Vec::new(),
+        written_in: Vec::new(),
     };
     if !removed(&mut document, name) {
         changed.broken = whole(&changed.found_at, &text, &text, usable)?;
@@ -209,6 +214,7 @@ fn reads(path: &Path, text: &str, usable: Usable<'_>) -> Vec<Stops> {
         values,
         found: true,
         bypassed: None,
+        passed_over: None,
     };
     match Settings::read(&|_| None, file, Machine::default()) {
         Ok(settings) => usable(&settings),
@@ -340,6 +346,26 @@ fn missing(key: &str, value: &Value) -> Vec<PathBuf> {
             _ => None,
         })
         .collect()
+}
+
+/// the folders `value` names for `key` that fetchloom writes in: the cache's, and each folder a
+/// mirror or a push names.
+fn written_in(key: &str, value: &Value) -> Vec<PathBuf> {
+    let items = match value {
+        Value::Text(text) => std::slice::from_ref(text),
+        Value::List(items) => items.as_slice(),
+    };
+    match key {
+        "cache" => items.iter().map(PathBuf::from).collect(),
+        "mirrors" | "push_to" => items
+            .iter()
+            .filter_map(|item| match crate::mirror::Location::parse(item, None) {
+                Ok(crate::mirror::Location::Folder(folder)) => Some(folder),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// the folders a folder given on the command line may lead from.
@@ -535,17 +561,30 @@ fn document(path: &Path, text: &str) -> Result<DocumentMut, Error> {
     })
 }
 
-/// refuses `value` for `key` as a run reading it from the settings file at `path` would: the
-/// reader takes the line that would be written and reads the setting from it, naming the value as
-/// the command line gave it.
-fn check(key: &str, value: &toml_edit::Value, path: &Path) -> Result<(), Error> {
+/// refuses `value` for `key` as a run reading it from the settings file at `path`, holding
+/// `document`, would: the reader takes the line that would be written and reads the setting from
+/// it, naming the value as the command line gave it. the file's level goes with it, so a refusal
+/// names the value a level gives once the key is unset.
+fn check(
+    key: &str,
+    value: &toml_edit::Value,
+    path: &Path,
+    document: &DocumentMut,
+) -> Result<(), Error> {
     let mut line = DocumentMut::new();
+    let level = document.get("resources").and_then(Item::as_value).filter(
+        |level| matches!(read_as(level), Some(Value::Text(text)) if Level::parse(&text).is_some()),
+    );
+    if let Some(level) = level.filter(|_| key != "resources") {
+        line.insert("resources", Item::Value(level.clone()));
+    }
     line.insert(key, Item::Value(value.clone()));
     let file = File {
         path: Some(path.to_owned()),
         values: parse(path, &line.to_string())?,
         found: true,
         bypassed: None,
+        passed_over: None,
     };
     Settings::read_asked(&|_| None, file, Machine::default(), Some(key))
         .map(drop)

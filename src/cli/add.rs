@@ -473,7 +473,7 @@ fn list_in_project(path: &Path, root: &Path, here: &Path) -> Result<String, Erro
         ));
     }
     let found = std::fs::canonicalize(here.join(path))
-        .map_err(|err| Error::io(format_args!("could not read {typed}"), &err))?;
+        .map_err(|err| super::links::unread(&typed, path, here, &err))?;
     if !found.is_file() {
         return Err(Error::new(
             Kind::Usage,
@@ -1975,10 +1975,10 @@ async fn learn_names(
             .map(|job| (fetch::host_of(job), job.fetch.expect.size)),
     );
     let called = fetch::called(lacking.iter().map(|job| job.label.as_str()), planned.files);
-    fetch::tell_planned(&context.output, &called, &planned);
+    let plan = fetch::planned_line(&context.output, &called, &planned);
     let started = std::time::Instant::now();
     // the add changes nothing before its downloads are done
-    let fetched = fetch::all(context, net, cache, jobs)
+    let fetched = fetch::all(context, net, cache, jobs, plan)
         .await
         .map_err(Error::unchanged)?;
     let mut downloaded = Vec::new();
