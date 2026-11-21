@@ -30,6 +30,7 @@ def summarize(rows):
         return median(values) if values else None
     cpu = [r.get("user_seconds", 0) + r.get("sys_seconds", 0) for r in successful]
     peaks = [max(r["peak_in_flight"].values(), default=0) for r in rows if r.get("peak_in_flight") is not None]
+    floors = [r.get("in_flight_floor_ms") or 0 for r in rows if r.get("peak_in_flight") is not None]
     process = [r["process"]["wall_seconds"] for r in successful if r.get("process")]
     return dict(clock=next((r["clock"] for r in successful if r.get("clock")), None),
                 import_seconds=metric("import_seconds"), process=median(process) if process else None,
@@ -39,7 +40,8 @@ def summarize(rows):
                 skipped=sum(r.get("status") == "skipped" for r in rows), rounds=len(rows),
                 cpu=median(cpu) if cpu else None, memory=metric("maxrss_bytes"), disk=metric("disk_bytes"),
                 requests=metric("requests"), connections=metric("connections"), body_bytes_ratio=metric("body_bytes_ratio"),
-                in_flight=max(peaks) if peaks else None, over_budget=sum(bool(r.get("over_budget")) for r in rows))
+                in_flight=max(peaks) if peaks else None, in_flight_floor_ms=max(floors, default=0),
+                over_budget=sum(bool(r.get("over_budget")) for r in rows))
 
 
 def link(profile, shaping=None):
@@ -184,8 +186,8 @@ EVEN = (.95, 1.05)
 AA = "fetchloom+aa"
 AA_GATE = (.97, 1.03)
 GATED = ("lan", "home")
-# the only cases a claim comes from, each fetchloom against the fastest other tool: six comparisons
-# sharing a 5% error, so 99.2% intervals each
+# the only cases a claim comes from, each fetchloom against one tool frozen from the pilot before
+# the runs: six comparisons sharing a 5% error, so 99.2% intervals each
 HEADLINE = (("ext4", "home", "s1"), ("ext4", "home", "s2r"), ("ext4", "poor", "s2r"), ("ext4", "lan", "s5"),
             ("ext4", "home", "s7"), ("ext4", "home", "s10"))
 FAMILY = 1 - .05 / len(HEADLINE)
@@ -205,13 +207,40 @@ def word(interval, rival):
     return "inconclusive"
 
 
-def judge(case, runs):
+def over_budget(measured):
+    """why runs were not at the same politeness, as a phrase after the tool's name, or None."""
+    over = sum(bool(row.get("over_budget")) for row in measured.values())
+    return f"went over the budget in {over} of {len(measured)} runs" if over else None
+
+
+def standing(base, measured, comparison):
+    """why a comparison with fetchloom cannot stand, as a phrase after the tool's name, or None: a
+    failed run, a run over the politeness budget, rounds other than fetchloom's, or fewer than
+    ab.MIN_PAIRS paired rounds. the measurements stay in the table either way."""
+    failed = sum(row.get("status") != "passed" for row in measured.values())
+    if failed:
+        return f"failed {failed} of {len(measured)} runs"
+    if over_budget(measured):
+        return over_budget(measured)
+    if measured.keys() != base.keys():
+        return "ran other rounds than fetchloom"
+    if comparison["pairs"] < ab.MIN_PAIRS or comparison["interval"] is None or None in comparison["interval"]:
+        return f"has {comparison['pairs']} paired rounds, fewer than {ab.MIN_PAIRS}"
+    return None
+
+
+def judge(case, runs, comparator=None):
     """a case's comparisons and verdict: each other tool's time over fetchloom's, rounds paired, at
-    99.2% in a headline case and 95% elsewhere; the a/a arm's 95% interval; and the verdict against
-    the fastest other tool that passed every run, or the reason there is none."""
+    99.2% in a headline case and 95% elsewhere; the a/a arm's 95% interval; and the one verdict, a
+    headline case's against the comparator frozen before its runs, or the reason there is none. every
+    other comparison only describes, as a case outside the headline set does against the fastest
+    other tool that passed every run. a reason that holds for the whole case, such as a noisy
+    machine, a campaign cut short of the rounds it planned or no frozen comparator, withholds it."""
     key = (case["filesystem"], case["profile"], case["scenario"])
     headline = key in HEADLINE
     level = FAMILY if headline else .95
+    planned = case.get("planned")
+    plan = set(range(1, planned + 1)) if isinstance(planned, int) and planned > 0 else None
     rounds = {tool: {row["round"]: row for row in rows if isinstance(row.get("round"), int)} for tool, rows in runs.items()}
     base = rounds.get(ab.BASE, {})
     comparisons = {}
@@ -219,32 +248,93 @@ def judge(case, runs):
         if tool == ab.BASE:
             continue
         comparison = ab.paired(base, measured, level=.95 if tool == AA else level, seed=f"{SEED}/{'/'.join(key)}/{tool}")
-        failed = sum(row.get("status") != "passed" for row in measured.values())
-        decided = not failed and comparison["pairs"] >= ab.MIN_PAIRS and comparison["interval"] and None not in comparison["interval"]
-        comparisons[tool] = dict(comparison, failed=failed, rounds=len(measured),
-                                 word=word(comparison["interval"], tool) if decided else None)
+        comparisons[tool] = dict(comparison, failed=sum(row.get("status") != "passed" for row in measured.values()),
+                                 rounds=len(measured), unmet=standing(base, measured, comparison))
     aa = comparisons.get(AA)
     own_failed = sum(row.get("status") != "passed" for row in base.values())
+    if not base:
+        withheld = "fetchloom did not run"
+    elif plan is None:
+        withheld = "its campaign's meta.json records no planned rounds for it"
+    elif base.keys() != plan:
+        # a campaign stopped early stops every arm alike, so its rounds still pair; only the plan shows it
+        withheld = (f"fetchloom ran {len(base)} of the {planned} planned rounds" if base.keys() < plan
+                    else f"fetchloom ran rounds other than the {planned} planned")
+    elif own_failed:
+        withheld = f"fetchloom failed {own_failed} of {len(base)} runs"
+    elif over_budget(base) or (AA in rounds and over_budget(rounds[AA])):
+        withheld = f"fetchloom {over_budget(base) or over_budget(rounds[AA])}, so no comparison is at the same politeness"
+    elif case["profile"] in GATED and aa is None:
+        withheld = "no a/a arm measured this machine's noise"
+    elif case["profile"] in GATED and aa["unmet"]:
+        withheld = f"the a/a arm {aa['unmet']}, so it cannot measure this machine's noise"
+    elif case["profile"] in GATED and not (AA_GATE[0] <= aa["interval"][0] and aa["interval"][1] <= AA_GATE[1]):
+        withheld = f"the a/a arm's 95% interval, {bounds(aa)}, is not inside {AA_GATE[0]} to {AA_GATE[1]}, so the machine was too noisy"
+    elif headline and comparator is None:
+        withheld = "no comparator was frozen for it before its runs"
+    else:
+        withheld = None
     summaries = case["summaries"]
     rivals = [tool for tool, comparison in comparisons.items()
               if not tool.startswith(ab.BASE + "+") and not comparison["failed"] and summaries[tool]["median"] is not None]
-    rival = min(rivals, key=lambda tool: (summaries[tool]["median"], tool)) if rivals else None
-    if not base:
-        reason = "fetchloom did not run"
-    elif own_failed:
-        reason = f"fetchloom failed {own_failed} of {len(base)} runs"
-    elif case["profile"] in GATED and (aa is None or aa["interval"] is None):
-        reason = "no a/a arm measured this machine's noise"
-    elif case["profile"] in GATED and not (AA_GATE[0] <= aa["interval"][0] and aa["interval"][1] <= AA_GATE[1]):
-        reason = f"the a/a arm's 95% interval, {bounds(aa)}, is not inside {AA_GATE[0]} to {AA_GATE[1]}, so the machine was too noisy"
+    # a headline case's rival is never chosen from the data that judges it
+    rival = comparator if headline else min(rivals, key=lambda tool: (summaries[tool]["median"], tool)) if rivals else None
+    named = f"{rival}, the frozen comparator," if headline else rival
+    if withheld:
+        reason = withheld
     elif rival is None:
         reason = "no other tool passed every run"
-    elif comparisons[rival]["word"] is None:
-        reason = f"{comparisons[rival]['pairs']} rounds paired with {rival}, fewer than {ab.MIN_PAIRS}"
+    elif rival not in comparisons:
+        reason = f"{named} did not run"
+    elif comparisons[rival]["unmet"]:
+        reason = f"{named} {comparisons[rival]['unmet']}"
     else:
         reason = None
-    return dict(headline=headline, level=level, comparisons=comparisons, aa=aa, reason=reason,
-                rival=rival if reason is None else None)
+    # only the frozen comparator's verdict is one of the six the 5% family error covers
+    for tool, comparison in comparisons.items():
+        comparison["word"] = word(comparison["interval"], tool) if headline and reason is None and tool == rival else None
+    return dict(headline=headline, level=level, comparisons=comparisons, aa=aa, reason=reason, withheld=withheld,
+                rival=rival if reason is None else None, comparator=comparator if headline else None)
+
+
+def planned(metas):
+    """the measured rounds each case's campaign planned before its runs, from its meta.json, as
+    fs/profile/scenario."""
+    return {f"{case['filesystem']}/{case['profile']}/{case['id']}": case.get("rounds")
+            for meta in metas for case in meta.get("cases") or []}
+
+
+def frozen(metas):
+    """the comparator each headline case was frozen with before its runs, from the meta.json of the
+    lab campaign that measured it, so one a later chunk recorded never judges it; ValueError when
+    two campaigns froze different ones for a case."""
+    chosen, recorded = {}, {}
+    for meta in metas:
+        cases = meta.get("cases")
+        own = {f"{case['filesystem']}/{case['profile']}/{case['id']}" for case in cases or []}
+        for case, tool in (meta.get("comparators") or {}).items():
+            if recorded.setdefault(case, tool) != tool:
+                raise ValueError(f"lab campaigns froze different comparators for {case}; render them separately")
+            if not cases or case in own:
+                chosen[case] = tool
+    return chosen
+
+
+def pick(rows):
+    """the comparator to freeze for each headline case a pilot measured: the fastest other tool that
+    passed every run within the budget, the a/a arm and fetchloom's variants never among them."""
+    runs = defaultdict(lambda: defaultdict(list))
+    for row in rows:
+        if row.get("kind") == "lab" and not row.get("warmup") and "tool" in row:
+            runs[row["filesystem"], row["profile"], row["scenario"]][row["tool"]].append(row)
+    chosen = {}
+    for key in HEADLINE:
+        measured = {tool: summarize(values) for tool, values in runs.get(key, {}).items()
+                    if not tool.startswith(ab.BASE) and not any(row.get("over_budget") for row in values)}
+        passing = [tool for tool, entry in measured.items() if not entry["failures"] and entry["median"] is not None]
+        if passing:
+            chosen["/".join(key)] = min(passing, key=lambda tool: (measured[tool]["median"], tool))
+    return chosen
 
 
 def bounds(comparison):
@@ -350,6 +440,8 @@ def load_results(results):
     live_origins = {}
     for path in paths:
         meta, records = read_campaign(path)
+        # a case's plan is read from the campaign that lists it, so its rows must be that campaign's
+        listed = {(case.get("filesystem"), case.get("profile"), case.get("id")) for case in meta.get("cases") or []}
         datasets = {dataset["service"]: dataset for dataset in meta.get("datasets", [])}
         if len(datasets) != len(meta.get("datasets", [])):
             raise ValueError(f"live metadata repeats a service in {path.with_name('meta.json')}")
@@ -359,6 +451,8 @@ def load_results(results):
                 continue
             if row.get("kind") != meta["kind"] or row.get("quick") != meta["quick"]:
                 raise ValueError(f"mixed benchmark conditions in {path}")
+            if listed and row["kind"] == "lab" and (row.get("filesystem"), row.get("profile"), row.get("scenario")) not in listed:
+                raise ValueError(f"a row of a case its campaign never listed in {path}")
             if "tool" not in row:
                 if meta["kind"] == "live" and row.get("status") == "skipped":
                     continue
@@ -423,14 +517,18 @@ def group(rows, metas):
         if conditions.setdefault(key, condition) != condition:
             raise ValueError(f"mixed benchmark conditions for {key}; render campaigns separately")
         lab[key][row["tool"]].append(row)
-    check_chunks([meta for meta in metas if meta.get("kind") == "lab"])
+    campaigns = [meta for meta in metas if meta.get("kind") == "lab"]
+    check_chunks(campaigns)
+    comparators = frozen(campaigns)
+    plans = planned(campaigns)
     shaping = network_profiles(metas)
     cases = []
     for scenario, profile, fs in sorted(lab, key=lambda key: (lead(key[1]), key)):
         _, count, file_size = conditions[scenario, profile, fs]
         case = dict(scenario=scenario, profile=profile, filesystem=fs, count=count, file_size=file_size,
-                    link=link(profile, shaping.get(profile)), summaries=summaries(lab[scenario, profile, fs]))
-        cases.append(dict(case, judged=judge(case, lab[scenario, profile, fs])))
+                    link=link(profile, shaping.get(profile)), summaries=summaries(lab[scenario, profile, fs]),
+                    planned=plans.get(f"{fs}/{profile}/{scenario}"))
+        cases.append(dict(case, judged=judge(case, lab[scenario, profile, fs], comparators.get(f"{fs}/{profile}/{scenario}"))))
     # a dropped link's cost is set against the same tool's s1, the same file on the same link
     for case in cases:
         if case["scenario"] == "s10" and conditions.get(("s1", case["profile"], case["filesystem"]), ())[1:] == (
@@ -440,8 +538,18 @@ def group(rows, metas):
     for service in sorted(live):
         sample = next(iter(live[service].values()))[0]
         services[service] = dict(count=sample["count"], file_size=sample["file_size"],
-                                 summaries=summaries(live[service]))
+                                 summaries=summaries(live[service]), judged=live_ratios(service, live[service]))
     return cases, services
+
+
+def live_ratios(service, runs):
+    """a live service's own tool's time over fetchloom's, rounds paired, with its 95% interval: a
+    ratio that holds for that campaign alone, so it gets no verdict."""
+    rounds = {tool: {row["round"]: row for row in rows if isinstance(row.get("round"), int)} for tool, rows in runs.items()}
+    base = rounds.get(ab.BASE, {})
+    return dict(comparisons={tool: dict(ab.paired(base, measured, seed=f"{SEED}/live/{service}/{tool}"), rounds=len(measured),
+                                        failed=sum(row.get("status") == "failed" for row in measured.values()))
+                             for tool, measured in rounds.items() if tool != ab.BASE})
 
 
 def check_chunks(campaigns):
@@ -527,7 +635,11 @@ def page(rows, metas, cases, services):
     for case in cases:
         lines += case_section(case)
     if any(row.get("kind") == "live" for row in rows):
-        lines += ["## live services\n", "live timings show ranges without ratios. file comparisons retain layout and content differences.\n"]
+        lines += ["## live services, on this machine's datacenter link\n",
+                  "each service's own tool runs beside fetchloom in every round, in alternating order (ABBA), so a service's "
+                  "slow minute meets both alike, and its time over fetchloom's pairs the rounds. the ratios hold for that "
+                  "campaign alone, so they get no verdict and confirm none of the lab's. file comparisons retain layout and "
+                  "content differences, and a content difference fails the run.\n"]
     for service, measured in services.items():
         lines += live_section(service, measured)
     lines += notes(rows)
@@ -596,13 +708,19 @@ def case_section(case):
     title = TITLES[case["scenario"]]
     rounds = max(item["rounds"] for item in summaries.values())
     judged = case["judged"]
+    floor = max(item.get("in_flight_floor_ms") or 0 for item in summaries.values())
     lines = [f"## {case['scenario']}: {title}, {link(case['profile'])} ({case['filesystem']})\n",
              f"{case['link']}: {story(case['scenario'], case['count'], case['file_size'])}, median of {rounds} runs.\n",
-             f"| tool | median | min to max | time over fetchloom's, {percent(judged['level'])} interval | verdict | CPU | peak memory | disk | requests | connections | most in flight to a host | failures |",
+             f"| tool | median | min to max | time over fetchloom's, {percent(judged['level'])} interval | verdict | CPU | peak memory | disk | requests | connections | most in flight to a host{', estimated' if floor else ''} | failures |",
              "|---|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|"]
     for tool, entry in sorted(summaries.items(), key=lambda item: item[1]["median"] or float("inf")):
         lines.append(f"| {tool} | {seconds(entry['median'])} | {seconds(entry['low'])} to {seconds(entry['high'])} | {over(tool, judged)} | {said(tool, judged)} | {seconds(entry['cpu'])} | {size(entry['memory'])} | {size(entry['disk'])} | {shown(entry['requests'])} | {shown(entry['connections'])} | {in_flight(entry)} | {failures(entry)} |")
     lines += verdict_lines(case)
+    if floor:
+        lines.append(f"\nthe most in flight on this link is an estimate, with a floor of {floor} ms: with no round trip to wait "
+                     f"for, a request counts only while nginx served it, less {floor} ms for its log's millisecond clock, so "
+                     f"a request answered within {floor} ms is not counted, and a tool over the budget by such short "
+                     "requests can go unflagged.")
     if case["scenario"] in NOOP:
         lines.append(f"\n{NOOP_CHECKS}")
     for tool, entry in summaries.items():
@@ -649,7 +767,9 @@ def over(tool, judged):
 
 
 def said(tool, judged):
-    """what a tool's interval says against fetchloom, in the table's verdict column."""
+    """what a tool's interval says against fetchloom, in the table's verdict column: the verdict, or
+    why there is none, for a headline case's frozen comparator alone; withheld when the whole case
+    has no verdict, as the line under the table says why; descriptive for every other tool."""
     comparison = judged["comparisons"].get(tool)
     if comparison is None or comparison["failed"]:
         return ""
@@ -657,23 +777,28 @@ def said(tool, judged):
         return "a/a arm, never a rival"
     if tool.startswith(ab.BASE + "+"):
         return "fetchloom variant, never a rival"
-    return comparison["word"] or f"fewer than {ab.MIN_PAIRS} paired rounds"
+    if judged["withheld"]:
+        return "withheld"
+    if judged["headline"] and tool == judged["comparator"]:
+        return comparison["word"] or comparison["unmet"]
+    return "descriptive"
 
 
 def verdict_lines(case):
-    """the case's verdict, the seconds before the ratio, or why it has none, and what the a/a arm saw."""
+    """the case's verdict, the seconds before the ratio, or why it has none, and what the a/a arm saw;
+    a case outside the headline set describes its fastest other tool instead, with no verdict."""
     judged = case["judged"]
     rival = judged["rival"]
-    kind = (f"headline, {percent(judged['level'])} interval" if judged["headline"]
-            else f"descriptive, {percent(judged['level'])} interval, not a claim")
     if rival is None:
         lines = [f"\nno verdict: {judged['reason']}."]
     else:
         comparison = judged["comparisons"][rival]
-        lines = [f"\nverdict ({kind}): fetchloom {seconds(case['summaries'][ab.BASE]['median'])} against "
-                 f"{seconds(case['summaries'][rival]['median'])} for {rival}, the fastest other tool that passed every run; "
-                 f"{rival}'s time over fetchloom's is {comparison['median_ratio']:.2f}, interval {bounds(comparison)}: "
-                 f"{comparison['word']}."]
+        chosen = "the comparator frozen before these runs" if judged["headline"] else "the fastest other tool that passed every run"
+        compared = (f"fetchloom {seconds(case['summaries'][ab.BASE]['median'])} against {seconds(case['summaries'][rival]['median'])} "
+                    f"for {rival}, {chosen}; {rival}'s time over fetchloom's is {comparison['median_ratio']:.2f}, "
+                    f"interval {bounds(comparison)}")
+        lines = [f"\nverdict (headline, {percent(judged['level'])} interval): {compared}: {comparison['word']}." if judged["headline"]
+                 else f"\ndescriptive, {percent(judged['level'])} interval, no verdict: {compared}."]
     aa = judged["aa"]
     if aa is not None and aa["interval"] is not None:
         noise = "" if case["profile"] in GATED else ", on this lossy link the network's own randomness"
@@ -682,10 +807,14 @@ def verdict_lines(case):
 
 
 def live_section(service, measured):
-    """a live service's heading, table of both clients and its card."""
-    lines = [f"### {service}\n", "| tool | median | min to max | CPU | peak memory | disk | requests | failures |", "|---|---:|---|---:|---:|---:|---:|---:|"]
+    """a live service's heading, table of both clients with the other's time over fetchloom's, and
+    its card."""
+    judged = measured["judged"]
+    lines = [f"### {service}\n", "| tool | median | min to max | time over fetchloom's, 95% interval | paired rounds | CPU | peak memory | disk | requests | failures |",
+             "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|"]
     for name, entry in measured["summaries"].items():
-        lines.append(f"| {name} | {seconds(entry['median'])} | {seconds(entry['low'])} to {seconds(entry['high'])} | {seconds(entry['cpu'])} | {size(entry['memory'])} | {size(entry['disk'])} | n/a | {entry['failures']}/{entry['rounds']} |")
+        pairs = judged["comparisons"].get(name, {}).get("pairs", "")
+        lines.append(f"| {name} | {seconds(entry['median'])} | {seconds(entry['low'])} to {seconds(entry['high'])} | {over(name, judged)} | {pairs} | {seconds(entry['cpu'])} | {size(entry['memory'])} | {size(entry['disk'])} | n/a | {entry['failures']}/{entry['rounds']} |")
     return lines + ["", picture(f"live-{service}", service)]
 
 
@@ -705,7 +834,13 @@ def render(results, repo):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", type=Path)
+    parser.add_argument("--comparators", action="store_true",
+                        help="print, as json for run.py --comparators, the comparator each headline case of these pilot results freezes")
     args = parser.parse_args()
+    if args.comparators:
+        rows, _ = load_results(args.results.resolve())
+        print(json.dumps(pick(rows), indent=2, sort_keys=True))
+        return
     render(args.results.resolve(), Path(__file__).resolve().parent.parent)
 
 

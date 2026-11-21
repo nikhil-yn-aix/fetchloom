@@ -74,7 +74,7 @@ class RenderTests(Quiet):
         try:
             rows = headline_rows(curl=2)
             (root / "runs.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
-            (root / "meta.json").write_text(json.dumps(dict(kind="lab", quick=False)))
+            (root / "meta.json").write_text(json.dumps(lab_meta(rows, comparators={"ext4/home/s1": "curl"})))
             render.render(root, root / "report")
             self.assertTrue((charts / "hero-s1-home-ext4.svg").exists())
             self.assertTrue((charts / "hero-s1-home-ext4-dark.svg").exists())
@@ -127,7 +127,8 @@ class RenderTests(Quiet):
             self.assertEqual(page.count("- CPU:"), 1)
             self.assertEqual(page.count("- recorded"), 3)
             self.assertIn("xfs/lan/s1", page)
-            twice = dict(kind="lab", quick=False, cases=[dict(filesystem="ext4", profile="lan", id="s1")])
+            twice = dict(kind="lab", quick=False, cases=[dict(filesystem="ext4", profile="home", id="s1"),
+                                                         dict(filesystem="ext4", profile="lan", id="s1")])
             (root / "two" / "meta.json").write_text(json.dumps(twice))
             with self.assertRaisesRegex(ValueError, "twice"):
                 render.render(root, root / "report")
@@ -246,6 +247,17 @@ def lab_row(**changes):
                      count=1, file_size=4, status="passed", wall_seconds=1, round=1), **changes)
 
 
+def lab_meta(rows, rounds=None, **changes):
+    """a full lab campaign's meta.json for these rows, each case planned for `rounds` measured
+    rounds, by default as many as its rows ran."""
+    ran = {}
+    for row in rows:
+        key = (row["filesystem"], row["profile"], row["scenario"])
+        ran[key] = max(ran.get(key, 0), row["round"])
+    cases = [dict(filesystem=fs, profile=profile, id=scenario, rounds=rounds or most) for (fs, profile, scenario), most in ran.items()]
+    return dict(dict(kind="lab", quick=False, cases=cases), **changes)
+
+
 def headline_rows(rounds=10, scenario="s1", profile="home", aa=(1,), **walls):
     """ten full rounds of a case: fetchloom at 1 s, its a/a arm at the given walls in turn, and each
     other tool at its own wall."""
@@ -280,6 +292,8 @@ class LoadResultsTests(Quiet):
             ("a full run in a smoke campaign", [lab_row(quick=False)], dict(kind="lab", quick=True), "mixed benchmark conditions in"),
             ("no tool", [{k: v for k, v in lab_row().items() if k != "tool"}], dict(kind="lab", quick=True), "a measured row has no tool"),
             ("a round twice", [lab_row(), lab_row()], dict(kind="lab", quick=True), "duplicate measured row"),
+            ("a case not planned", [lab_row(), lab_row(scenario="s3")], lab_meta([lab_row()], quick=True),
+             "a row of a case its campaign never listed"),
             ("no reference", [dict(live_row, service="kaggle")], live, "live metadata has no reference dataset for kaggle"),
             ("other bytes", [dict(live_row, files={"a": "2"})], live, "live checked bytes do not match metadata for zenodo"),
         ]
@@ -309,6 +323,30 @@ class LoadResultsTests(Quiet):
 
 
 class PageTests(Quiet):
+    def test_a_live_service_sets_its_own_tool_against_fetchloom_round_by_round(self):
+        expected = {"a": "1"}
+        datasets = [dict(service=service, bytes=3, expected_sha256=expected) for service in ("figshare", "zenodo")]
+
+        def live_row(service, tool, number, wall, status="passed"):
+            return dict(kind="live", service=service, tool=tool, round=number, quick=False, count=1, file_size=3,
+                        status=status, wall_seconds=wall, files=expected)
+
+        rows = []
+        for number in range(1, 11):
+            # a slow minute of the service slows both tools of its round alike
+            slow = 3 if number == 4 else 1
+            rows += [live_row("zenodo", "fetchloom", number, slow), live_row("zenodo", "zenodo_get", number, 2 * slow),
+                     live_row("figshare", "fetchloom", number, 1),
+                     live_row("figshare", "datahugger", number, 2, "failed" if number == 7 else "passed")]
+        page = self.render(rows, dict(kind="live", quick=False, datasets=datasets))
+        self.assertIn("## live services, on this machine's datacenter link\n", page)
+        self.assertIn("in alternating order (ABBA)", page)
+        self.assertNotIn("without ratios", page)
+        self.assertIn("| tool | median | min to max | time over fetchloom's, 95% interval | paired rounds | CPU |", page)
+        self.assertIn("| zenodo_get | 2.00 s | 2.00 s to 6.00 s | 2.00 [2.00, 2.00] | 10 |", page)
+        self.assertIn("| fetchloom | 1.00 s | 1.00 s to 3.00 s |  |  |", page)
+        self.assertIn("| datahugger | 2.00 s | 2.00 s to 2.00 s | failed 1 of 10 | 9 |", page)
+
     def render(self, rows, meta):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -358,7 +396,16 @@ class PageTests(Quiet):
         # fetchloom failed a run of the headline case; s3 on lan is clear, but describes and claims nothing
         rows = headline_rows(curl=2) + headline_rows(scenario="s3", profile="lan", curl=2)
         rows[0] = dict(rows[0], status="failed")
-        self.render(rows, dict(kind="lab", quick=False))
+        self.render(rows, lab_meta(rows, comparators={"ext4/home/s1": "curl"}))
+        cards = Path(self.printed.getvalue().split(" and ")[1].strip())
+        self.assertEqual(sorted(card.name for card in cards.glob("hero-*")), [])
+
+    def test_a_campaign_cut_short_of_its_planned_rounds_publishes_no_verdict(self):
+        # every arm stopped after 10 of the 20 planned rounds, so each still pairs with fetchloom
+        rows = headline_rows(curl=2)
+        page = self.render(rows, lab_meta(rows, rounds=20, comparators={"ext4/home/s1": "curl"}))
+        self.assertIn("| curl | 2.00 s | 2.00 s to 2.00 s | 2.00 [2.00, 2.00] | withheld |", page)
+        self.assertIn("\nno verdict: fetchloom ran 10 of the 20 planned rounds.", page)
         cards = Path(self.printed.getvalue().split(" and ")[1].strip())
         self.assertEqual(sorted(card.name for card in cards.glob("hero-*")), [])
 
@@ -377,7 +424,7 @@ class PageTests(Quiet):
         import xml.etree.ElementTree as ET
         rows = headline_rows(curl=3)
         rows[0] = dict(rows[0], wall_seconds=2)
-        self.render(rows, dict(kind="lab", quick=False))
+        self.render(rows, lab_meta(rows, comparators={"ext4/home/s1": "curl"}))
         cards = Path(self.printed.getvalue().split(" and ")[1].strip())
         drawn = sorted(card.name for card in cards.glob("*.svg"))
         self.assertEqual(drawn, ["hero-s1-home-ext4-dark.svg", "hero-s1-home-ext4.svg", "s1-home-ext4-dark.svg", "s1-home-ext4.svg"])
@@ -405,7 +452,7 @@ class PageTests(Quiet):
         """one face rides in each card, source serif 4, and a hero card names its scenario as written,
         never in capitals."""
         import xml.etree.ElementTree as ET
-        self.render(headline_rows(curl=3), dict(kind="lab", quick=False))
+        self.render(headline_rows(curl=3), lab_meta(headline_rows(curl=3), comparators={"ext4/home/s1": "curl"}))
         cards = Path(self.printed.getvalue().split(" and ")[1].strip())
         svg = "{http://www.w3.org/2000/svg}"
         hero = ET.parse(cards / "hero-s1-home-ext4.svg")
@@ -423,6 +470,20 @@ class PageTests(Quiet):
         self.assertIn("| n/a | 2 | 4 | 0/1 |", page)
         self.assertIn("| n/a | 1 | 6, over the budget in 1 of 1 runs | 0/1 |", page)
         self.assertIn("- politeness budget: at most 4 requests in flight to one host, for every tool", page)
+
+    def test_the_most_in_flight_on_lan_is_called_an_estimate_with_its_floor(self):
+        rows = [lab_row(peak_in_flight={"lab.flb": 3}, in_flight_floor_ms=2), lab_row(tool="curl", peak_in_flight={"lab.flb": 4}),
+                lab_row(profile="home", peak_in_flight={"lab.flb": 4}, in_flight_floor_ms=0)]
+        page = self.render(rows, dict(kind="lab", quick=True, budget=4))
+        cases = {part.splitlines()[0]: part for part in page.split("\n## ")[1:]}
+        lan = next(part for heading, part in cases.items() if heading.startswith("s1: ") and render.LINKS["lan"] in heading)
+        home = next(part for heading, part in cases.items() if heading.startswith("s1: ") and render.LINKS["home"] in heading)
+        self.assertIn("| connections | most in flight to a host, estimated | failures |", lan)
+        self.assertIn("\nthe most in flight on this link is an estimate, with a floor of 2 ms: with no round trip to wait for, a "
+                      "request counts only while nginx served it, less 2 ms for its log's millisecond clock, so a request "
+                      "answered within 2 ms is not counted, and a tool over the budget by such short requests can go unflagged.", lan)
+        self.assertIn("| connections | most in flight to a host | failures |", home)
+        self.assertNotIn("an estimate", home)
 
     def test_a_library_timed_inside_a_warm_interpreter_says_so_with_its_import_beside(self):
         rows = [lab_row(), lab_row(tool="pooch", wall_seconds=2, clock="call inside a warm interpreter", import_seconds=.42,
@@ -447,12 +508,16 @@ class PageTests(Quiet):
         self.assertIn("| fetchloom | 33.00 s | n/a | n/a | 1.000x |", page)
 
     def test_a_verdict_gives_the_seconds_before_the_ratio(self):
-        page = self.render(headline_rows(curl=2), dict(kind="lab", quick=False))
+        rows = headline_rows(curl=2, aria2c=1.5)
+        page = self.render(rows, lab_meta(rows, comparators={"ext4/home/s1": "curl"}))
         self.assertIn("| time over fetchloom's, 99.2% interval | verdict |", page)
         self.assertIn("| curl | 2.00 s | 2.00 s to 2.00 s | 2.00 [2.00, 2.00] | fetchloom faster |", page)
+        # faster in these runs, but not the comparator frozen before them, so it only describes
+        self.assertIn("| aria2c | 1.50 s | 1.50 s to 1.50 s | 1.50 [1.50, 1.50] | descriptive |", page)
         self.assertIn("| fetchloom+aa | 1.00 s | 1.00 s to 1.00 s | 1.00 [1.00, 1.00] | a/a arm, never a rival |", page)
-        self.assertIn("\nverdict (headline, 99.2% interval): fetchloom 1.00 s against 2.00 s for curl, the fastest other tool "
-                      "that passed every run; curl's time over fetchloom's is 2.00, interval 2.00 to 2.00: fetchloom faster.", page)
+        # against the comparator frozen before the runs, though aria2c was faster in them
+        self.assertIn("\nverdict (headline, 99.2% interval): fetchloom 1.00 s against 2.00 s for curl, the comparator frozen "
+                      "before these runs; curl's time over fetchloom's is 2.00, interval 2.00 to 2.00: fetchloom faster.", page)
         self.assertIn("the a/a arm, fetchloom against itself, came to 1.00, 95% interval 1.00 to 1.00.", page)
 
     def test_a_no_op_says_what_each_tool_checks(self):
@@ -473,30 +538,36 @@ class PageTests(Quiet):
 
 
 class VerdictTests(unittest.TestCase):
-    def judged(self, rows, scenario="s1", profile="home", filesystem="ext4"):
+    def judged(self, rows, scenario="s1", profile="home", filesystem="ext4", comparator=None, planned=10):
         runs = {}
         for row in rows:
             runs.setdefault(row["tool"], []).append(row)
-        case = dict(scenario=scenario, profile=profile, filesystem=filesystem, summaries=render.summaries(runs))
-        return render.judge(case, runs)
+        case = dict(scenario=scenario, profile=profile, filesystem=filesystem, summaries=render.summaries(runs), planned=planned)
+        return render.judge(case, runs, comparator)
 
-    def test_a_headline_case_sets_fetchloom_against_the_fastest_tool_that_passed_every_run(self):
+    def test_a_headline_case_sets_fetchloom_against_the_comparator_frozen_before_its_runs(self):
         rows = headline_rows(curl=2, aria2c=1.5)
         # faster still, but it failed a run
         rows += [lab_row(profile="home", quick=False, round=n, tool="pooch", wall_seconds=1.2,
                          status="failed" if n == 3 else "passed") for n in range(1, 11)]
-        judged = self.judged(rows)
-        self.assertEqual((judged["headline"], judged["rival"], judged["reason"]), (True, "aria2c", None))
+        judged = self.judged(rows, comparator="aria2c")
+        self.assertEqual((judged["headline"], judged["rival"], judged["reason"], judged["comparator"]), (True, "aria2c", None, "aria2c"))
+        # the data that judges a headline case never chooses its rival: not the fastest, and none at all unfrozen
+        self.assertEqual(self.judged(rows, comparator="curl")["rival"], "curl")
+        self.assertEqual(self.judged(rows)["reason"], "no comparator was frozen for it before its runs")
+        self.assertEqual((self.judged(rows, comparator="pooch")["rival"], self.judged(rows, comparator="pooch")["reason"]),
+                         (None, "pooch, the frozen comparator, failed 1 of 10 runs"))
+        self.assertEqual(self.judged(rows, comparator="dvc")["reason"], "dvc, the frozen comparator, did not run")
         self.assertAlmostEqual(judged["level"], 1 - .05 / 6)
         aria2c = judged["comparisons"]["aria2c"]
         self.assertEqual((aria2c["pairs"], aria2c["word"]), (10, "fetchloom faster"))
         self.assertEqual([round(value, 9) for value in (aria2c["median_ratio"], *aria2c["interval"])], [1.5, 1.5, 1.5])
         self.assertEqual((judged["comparisons"]["pooch"]["failed"], judged["comparisons"]["pooch"]["word"]), (1, None))
-        self.assertEqual(judged["comparisons"]["curl"]["word"], "fetchloom faster")
 
     def test_the_aa_arm_is_never_a_rival_and_its_noise_withholds_a_verdict_on_lan_and_home(self):
         # on the poor link fetchloom against itself may spread as the network does, and is still no rival
-        judged = self.judged(headline_rows(scenario="s2r", profile="poor", aa=(.5,), curl=2), scenario="s2r", profile="poor")
+        judged = self.judged(headline_rows(scenario="s2r", profile="poor", aa=(.5,), curl=2), scenario="s2r", profile="poor",
+                             comparator="curl")
         self.assertEqual((judged["headline"], judged["rival"], judged["reason"]), (True, "curl", None))
         noisy = self.judged(headline_rows(aa=(.8, 1.25), curl=2))
         self.assertIsNone(noisy["rival"])
@@ -505,16 +576,109 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual((alone["rival"], alone["reason"]), (None, "no a/a arm measured this machine's noise"))
 
     def test_a_verdict_needs_ten_paired_rounds_and_a_fetchloom_that_never_failed(self):
-        self.assertEqual(self.judged(headline_rows(rounds=9, curl=2))["reason"], "9 rounds paired with curl, fewer than 10")
+        poor = self.judged(headline_rows(rounds=9, scenario="s2r", profile="poor", curl=2), scenario="s2r", profile="poor",
+                           comparator="curl", planned=9)
+        self.assertEqual((poor["rival"], poor["reason"]), (None, "curl, the frozen comparator, has 9 paired rounds, fewer than 10"))
         rows = headline_rows(curl=2)
         rows[0] = dict(rows[0], status="failed")
         self.assertEqual(self.judged(rows)["reason"], "fetchloom failed 1 of 10 runs")
 
-    def test_a_case_outside_the_headline_set_is_judged_at_95_percent(self):
-        judged = self.judged(headline_rows(scenario="s3", profile="lan", curl=.5), scenario="s3", profile="lan")
-        self.assertEqual((judged["headline"], judged["level"], judged["rival"]), (False, .95, "curl"))
-        self.assertEqual(judged["comparisons"]["curl"]["word"], "curl faster")
+    def test_the_aa_gate_needs_every_round_passed_and_paired_and_withholds_every_verdict_of_its_case(self):
+        rows = headline_rows(curl=2)
+        failed = [dict(row, status="failed") if (row["tool"], row["round"]) == ("fetchloom+aa", 4) else row for row in rows]
+        missing = [row for row in rows if (row["tool"], row["round"]) != ("fetchloom+aa", 10)]
+        for changed, planned, said in (
+                (failed, 10, "the a/a arm failed 1 of 10 runs, so it cannot measure this machine's noise"),
+                (missing, 10, "the a/a arm ran other rounds than fetchloom, so it cannot measure this machine's noise"),
+                (headline_rows(rounds=9, curl=2), 9, "the a/a arm has 9 paired rounds, fewer than 10, so it cannot measure this machine's noise")):
+            judged = self.judged(changed, comparator="curl", planned=planned)
+            self.assertEqual((judged["rival"], judged["reason"], judged["withheld"]), (None, said, said))
+            # the table's verdicts are withheld too, though curl's interval alone would say fetchloom faster
+            self.assertIsNone(judged["comparisons"]["curl"]["word"])
+            self.assertEqual(render.said("curl", judged), "withheld")
+        # on the lossy link the a/a arm reports the network's spread and gates nothing
+        poor = self.judged([dict(row, scenario="s2r", profile="poor") for row in failed], scenario="s2r", profile="poor",
+                           comparator="curl")
+        self.assertEqual((poor["rival"], poor["withheld"]), ("curl", None))
+
+    def test_every_arm_must_run_the_rounds_its_campaign_planned(self):
+        # cut short together after 10 of 20 planned rounds, every arm still pairs with fetchloom
+        cut = headline_rows(curl=2)
+        judged = self.judged(cut, comparator="curl", planned=20)
+        said = "fetchloom ran 10 of the 20 planned rounds"
+        self.assertEqual((judged["rival"], judged["reason"], judged["withheld"]), (None, said, said))
+        self.assertEqual((judged["comparisons"]["curl"]["word"], render.said("curl", judged)), (None, "withheld"))
+        self.assertIsNone(render.hero(dict(scenario="s1", profile="home", summaries={}, judged=judged)))
+        self.assertEqual(self.judged(cut, comparator="curl")["rival"], "curl")
+        # no plan on record, or rounds the plan never had, keep no plan either
+        self.assertEqual(self.judged(cut, comparator="curl", planned=None)["reason"],
+                         "its campaign's meta.json records no planned rounds for it")
+        self.assertEqual(self.judged(cut, comparator="curl", planned=8)["reason"], "fetchloom ran rounds other than the 8 planned")
+        # fetchloom ran its plan, the a/a arm stopped short with the comparator: still no verdict
+        short = [row for row in headline_rows(rounds=20, curl=2) if row["tool"] == "fetchloom" or row["round"] <= 10]
+        self.assertEqual(self.judged(short, comparator="curl", planned=20)["withheld"],
+                         "the a/a arm ran other rounds than fetchloom, so it cannot measure this machine's noise")
+
+    def test_a_run_over_the_budget_withholds_its_verdict_and_keeps_its_measurements(self):
+        rows = headline_rows(curl=2, aria2c=1.5)
+        impolite = [dict(row, over_budget=row["tool"] == "aria2c" and row["round"] == 3) for row in rows]
+        judged = self.judged(impolite, comparator="aria2c")
+        aria2c = judged["comparisons"]["aria2c"]
+        # the frozen comparator was impolite once, so the case has no verdict, though its ratio stays
+        self.assertEqual((judged["rival"], judged["reason"]), (None, "aria2c, the frozen comparator, went over the budget in 1 of 10 runs"))
+        self.assertEqual((aria2c["word"], render.said("aria2c", judged), round(aria2c["median_ratio"], 9)),
+                         (None, "went over the budget in 1 of 10 runs", 1.5))
+        own = self.judged([dict(row, over_budget=row["tool"] == "fetchloom" and row["round"] == 7) for row in rows], comparator="curl")
+        self.assertEqual((own["rival"], own["reason"]),
+                         (None, "fetchloom went over the budget in 1 of 10 runs, so no comparison is at the same politeness"))
+        self.assertEqual([render.said(tool, own) for tool in ("curl", "aria2c")], ["withheld", "withheld"])
+        self.assertEqual(round(own["comparisons"]["curl"]["median_ratio"], 9), 2)
+
+    def test_a_pilot_freezes_the_fastest_polite_tool_that_passed_for_each_headline_case_alone(self):
+        rows = headline_rows(rounds=1, curl=2, aria2c=1.5, pooch=1.2, dvc=1.1)
+        rows = [dict(row, status="failed") if row["tool"] == "pooch" else dict(row, over_budget=True) if row["tool"] == "dvc" else row
+                for row in rows]
+        rows += headline_rows(rounds=1, scenario="s3", profile="lan", datalad=.5)
+        # the a/a arm, faster than all, is fetchloom and never a comparator
+        rows += [lab_row(profile="home", quick=False, tool="fetchloom+aa", wall_seconds=.1, round=1)]
+        self.assertEqual(render.pick([dict(row, warmup=False) for row in rows]), {"ext4/home/s1": "aria2c"})
+
+    def test_campaigns_that_froze_different_comparators_cannot_be_read_as_one(self):
+        self.assertEqual(render.frozen([dict(comparators={"ext4/home/s1": "curl"}), dict(comparators={"ext4/home/s1": "curl"}), {}]),
+                         {"ext4/home/s1": "curl"})
+        with self.assertRaisesRegex(ValueError, "froze different comparators for ext4/home/s1"):
+            render.frozen([dict(comparators={"ext4/home/s1": "curl"}), dict(comparators={"ext4/home/s1": "aria2c"})])
+        # a comparator counts only from the campaign that measured its case, never from a later chunk's record
+        def measured(scenario):
+            return [dict(filesystem="ext4", profile="home", id=scenario)]
+        self.assertEqual(render.frozen([dict(cases=measured("s1")),
+                                        dict(cases=measured("s2r"), comparators={"ext4/home/s1": "curl", "ext4/home/s2r": "aria2c"})]),
+                         {"ext4/home/s2r": "aria2c"})
+
+    def test_only_the_frozen_comparator_gets_a_verdict_and_every_other_tool_describes(self):
+        rows = headline_rows(curl=2, aria2c=1.5, pooch=.5)
+        judged = self.judged(rows, comparator="curl")
+        self.assertEqual({tool: comparison["word"] for tool, comparison in judged["comparisons"].items()},
+                         {"fetchloom+aa": None, "curl": "fetchloom faster", "aria2c": None, "pooch": None})
+        self.assertEqual([render.said(tool, judged) for tool in ("curl", "aria2c", "pooch")], ["fetchloom faster", "descriptive", "descriptive"])
+        # a headline case with no comparator frozen before its runs has no verdict at all, nor any row
+        unfrozen = self.judged(rows)
+        self.assertEqual((unfrozen["rival"], unfrozen["withheld"]), (None, "no comparator was frozen for it before its runs"))
+        self.assertEqual({comparison["word"] for comparison in unfrozen["comparisons"].values()}, {None})
+        self.assertEqual({render.said(tool, unfrozen) for tool in ("curl", "aria2c", "pooch")}, {"withheld"})
+        self.assertIsNone(render.hero(dict(scenario="s1", profile="home", summaries={}, judged=unfrozen)))
+
+    def test_a_case_outside_the_headline_set_describes_its_fastest_tool_with_no_verdict(self):
+        rows = headline_rows(scenario="s3", profile="lan", curl=.5, aria2c=.8)
+        judged = self.judged(rows, scenario="s3", profile="lan")
+        self.assertEqual((judged["headline"], judged["level"], judged["rival"], judged["reason"]), (False, .95, "curl", None))
+        self.assertEqual({comparison["word"] for comparison in judged["comparisons"].values()}, {None})
+        self.assertEqual([render.said(tool, judged) for tool in ("curl", "aria2c")], ["descriptive", "descriptive"])
         self.assertIsNone(render.hero(dict(scenario="s3", profile="lan", summaries={}, judged=judged)))
+        case = dict(scenario="s3", profile="lan", summaries=render.summaries({"fetchloom": rows[:1], "curl": rows[2:3]}), judged=judged)
+        self.assertEqual(render.verdict_lines(case)[0],
+                         "\ndescriptive, 95% interval, no verdict: fetchloom 1.00 s against 500 ms for curl, the fastest other tool "
+                         "that passed every run; curl's time over fetchloom's is 0.50, interval 0.50 to 0.50.")
 
 
 class WordingTests(unittest.TestCase):

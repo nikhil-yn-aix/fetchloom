@@ -25,6 +25,8 @@ ROUNDS = {"lan": 10, "home": 10, "poor": 10}
 # s10's link drops this many seconds into the download, for this many seconds
 LINK_DROP = (10, 10)
 TIME = "/usr/bin/time"
+# how often an interruption counted from a command's own anchor looks for it
+POLL = .01
 
 
 def verify(outputs):
@@ -61,10 +63,12 @@ def seconds_choice(value):
         raise argparse.ArgumentTypeError(str(error)) from None
 
 
-def measure(argv, cwd, env, logfile, timeout=1200, interrupt_after=None, *, cpus=None, during=None):
+def measure(argv, cwd, env, logfile, timeout=1200, interrupt_after=None, *, cpus=None, during=None, anchor=None):
     """wall, cpu, peak memory and exit code of argv under GNU time in its own process group, SIGINT
     at the deadline then SIGKILL, and whether it timed out or was interrupted. `during`, such as a
-    lab.LinkDrop, begins as the command starts and ends before this returns, whatever happened."""
+    lab.LinkDrop, begins as the command starts and ends before this returns, whatever happened.
+    `anchor`, a callable giving the time.monotonic() reading a command's own work began at, or None
+    until it has, moves the interruption and `during` from the command's start to that moment."""
     timeout = positive_seconds(timeout)
     if interrupt_after is not None:
         interrupt_after = positive_seconds(interrupt_after)
@@ -83,9 +87,25 @@ def measure(argv, cwd, env, logfile, timeout=1200, interrupt_after=None, *, cpus
     waited = False
     handler_set = False
     previous_handler = signal.getsignal(signal.SIGALRM)
+    # an interruption counted from an anchor looks for it every POLL seconds until it is there
+    waiting = interrupt_after is not None and anchor is not None
+    anchored = None
 
     def alarm(_signal, _frame):
-        nonlocal interrupted, timed_out, signalled, stage
+        nonlocal interrupted, timed_out, signalled, stage, waiting, anchored
+        if waiting:
+            elapsed = time.monotonic() - start
+            at = anchor()
+            if at is None and elapsed < timeout:
+                signal.setitimer(signal.ITIMER_REAL, POLL)
+                return
+            waiting = False
+            if at is not None:
+                anchored = at - start
+                fire = min(anchored + interrupt_after, timeout)
+                if fire > elapsed:
+                    signal.setitimer(signal.ITIMER_REAL, fire - elapsed)
+                    return
         stage += 1
         if stage == 1:
             now = time.monotonic()
@@ -94,7 +114,10 @@ def measure(argv, cwd, env, logfile, timeout=1200, interrupt_after=None, *, cpus
             except ProcessLookupError:
                 return
             signalled = now
-            interrupted = interrupt_after is not None and interrupt_after < timeout
+            if anchor is not None and interrupt_after is not None:
+                interrupted = anchored is not None and anchored + interrupt_after < timeout
+            else:
+                interrupted = interrupt_after is not None and interrupt_after < timeout
             timed_out = not interrupted
             signal.setitimer(signal.ITIMER_REAL, 5)
         elif stage == 2:
@@ -128,10 +151,10 @@ def measure(argv, cwd, env, logfile, timeout=1200, interrupt_after=None, *, cpus
             finally:
                 os.close(log)
         if during is not None:
-            during.begin(start)
+            during.begin(start, anchor)
         signal.signal(signal.SIGALRM, alarm)
         handler_set = True
-        deadline = min(timeout, interrupt_after) if interrupt_after is not None else timeout
+        deadline = POLL if waiting else min(timeout, interrupt_after) if interrupt_after is not None else timeout
         signal.setitimer(signal.ITIMER_REAL, max(1e-6, deadline - (time.monotonic() - start)))
         _, status, usage = os.wait4(pid, 0)
         waited = True
@@ -166,7 +189,7 @@ def measure(argv, cwd, env, logfile, timeout=1200, interrupt_after=None, *, cpus
     result = dict(wall_seconds=now - start, user_seconds=usage.ru_utime, sys_seconds=usage.ru_stime,
                   maxrss_bytes=None, exit_code=os.waitstatus_to_exitcode(status), timeout=timed_out,
                   interruption_sent=interrupted, cpu_affinity=effective_cpus,
-                  timeout_seconds=timeout, interrupt_after_seconds=interrupt_after)
+                  timeout_seconds=timeout, interrupt_after_seconds=interrupt_after, anchor_seconds=anchored)
     try:
         report = usage_file.read_text().splitlines()
         usage_file.unlink()
@@ -200,7 +223,8 @@ def group(pgid):
 def parse_access(lines, file_paths, rtt_ms=0):
     """what the server's json access log says a run asked for: requests, bytes served, the body bytes
     of whole and partial answers for these file paths, each host's and protocol's requests, the
-    connections, and per host the most requests and connections in flight at once."""
+    connections, and per host the most requests and connections in flight at once, with the
+    request time at or under which a request is not counted in flight, 0 when every one is."""
     result = dict(requests=0, bytes_served=0, file_bytes_served=0, hosts=Counter(), protocols=Counter(),
                   connections=0, most_requests_per_connection=0)
     spans, connections = defaultdict(list), defaultdict(list)
@@ -229,6 +253,7 @@ def parse_access(lines, file_paths, rtt_ms=0):
         joined[host].append((min(start for start, _ in held), max(end for _, end in held)))
     result["peak_in_flight"] = {host: most_at_once(held) for host, held in sorted(spans.items())}
     result["peak_connections"] = {host: most_at_once(held) for host, held in sorted(joined.items())}
+    result["in_flight_floor_ms"] = SLACK_MS if rtt_ms <= SLACK_MS else 0
     result["hosts"], result["protocols"] = dict(result["hosts"]), dict(result["protocols"])
     return result
 
@@ -355,7 +380,7 @@ def metadata(args, adapters):
                 fetchloom_binary=binary_identity(args.fetchloom) if any(
                     name == "fetchloom" or name.startswith("fetchloom+") for name in adapters) else None,
                 seed=args.seed, quick=args.quick, profiles=args.profiles, network_profiles=lab.network_profiles(),
-                budget=tools.BUDGET,
+                budget=tools.BUDGET, comparators=getattr(args, "comparators", {}),
                 commands={}, orders=[], cases=[],
                 native_packages=native_versions(),
                 lock_sha256=hashlib.sha256(Path(__file__).with_name("uv.lock").read_bytes()).hexdigest(),
@@ -433,14 +458,14 @@ def one_run(tool, case, workdir, out, number, warmup, timeout, *, cpus=None, run
         row["free_before_bytes"] = before
         if case["id"] == "s7":
             first = tool.timed(measure(argv, tool.cwd(workdir), tool.env(workdir), log, timeout, interrupt_after=10,
-                                       cpus=cpus), workdir)
+                                       cpus=cpus, anchor=tool.anchor(workdir)), workdir)
             row["first_attempt"] = first
             argv = tool.command(case, workdir)
             row["resume_command"] = exact_command(argv, workdir)
             row["resume_command"]["cwd"] = str(tool.cwd(workdir))
         drop = lab.LinkDrop(case["profile"], *LINK_DROP) if case["id"] == "s10" else None
-        row.update(tool.timed(measure(argv, tool.cwd(workdir), tool.env(workdir), log, timeout, cpus=cpus, during=drop),
-                              workdir))
+        row.update(tool.timed(measure(argv, tool.cwd(workdir), tool.env(workdir), log, timeout, cpus=cpus, during=drop,
+                                      anchor=tool.anchor(workdir) if drop is not None else None), workdir))
         if drop is not None:
             row["link_drop"] = drop.record
         if case["id"] == "s7":
@@ -510,6 +535,22 @@ def case_rng(seed, fs, case):
     return random.Random(f"{seed}/{fs}/{case['profile']}/{case['id']}")
 
 
+def comparators_choice(value):
+    """a json file of the comparator each headline case froze from its pilot, `render.py
+    --comparators` output, as fs/profile/scenario to the name of a tool other than fetchloom."""
+    try:
+        chosen = json.loads(Path(value).read_text())
+    except (OSError, ValueError) as error:
+        raise argparse.ArgumentTypeError(f"cannot read the frozen comparators: {error}") from None
+    names = {cls.name for cls in tools.CLASSES} - {tools.Fetchloom.name}
+    if not isinstance(chosen, dict) or not all(
+            isinstance(case, str) and isinstance(tool, str) and len(case.split("/")) == 3 and tool in names
+            and case.split("/")[0] in ("ext4", "xfs") and case.split("/")[1] in lab.PROFILES
+            and case.split("/")[2] in fixtures.ALL_SCENARIOS for case, tool in chosen.items()):
+        raise argparse.ArgumentTypeError("frozen comparators map fs/profile/scenario to another tool's name")
+    return chosen
+
+
 def variant_choice(value):
     try:
         return tools.variant(value)
@@ -535,6 +576,8 @@ def arguments():
     parser.add_argument("--timeout", type=seconds_choice, default=1200)
     parser.add_argument("--cpus", type=lab.cpu_choice, default=os.environ.get("FL_BENCH_CPUS", ""),
                         help="CPU list inherited by measured commands and nginx; defaults to available CPUs")
+    parser.add_argument("--comparators", type=comparators_choice, default={},
+                        help="the comparator each headline case froze from the pilot, from render.py --comparators")
     return parser
 
 
@@ -556,6 +599,11 @@ def campaign(parser, args):
              if any(tool.supports(case) for tool in adapters.values())]
     if not cases:
         parser.error("no cases match these scenario/profile combinations")
+    for fs in args.fs:
+        for case in cases:
+            tool = args.comparators.get(f"{fs}/{case['profile']}/{case['id']}")
+            if tool is not None and (tool not in adapters or not adapters[tool].supports(case)):
+                parser.error(f"{tool}, the comparator frozen for {fs}/{case['profile']}/{case['id']}, is not measured in it")
     if (args.out / "runs.jsonl").exists():
         parser.error("output already contains runs; use a new directory")
     args.out.mkdir(parents=True, exist_ok=True)

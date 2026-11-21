@@ -24,7 +24,6 @@ import subprocess
 import sys
 import threading
 import tomllib
-from collections import Counter
 import hashlib
 import zipfile
 
@@ -133,6 +132,17 @@ def environment(root, cache, origin):
     return env
 
 
+def one_each(links):
+    """the dataset the harness names for each link of a project it writes, by the link: the link's
+    last part without its suffix."""
+    return {link: Path(link).stem for link in links}
+
+
+def zipped(origin):
+    """the zip case's one dataset, by its link."""
+    return {f"{origin}/members.zip": "members"}
+
+
 def conflict(ours, theirs):
     """two sides of a file as git leaves them after a merge in diff3 style, with an empty base."""
     return f"<<<<<<< ours\n{ours}||||||| base\n=======\n{theirs}>>>>>>> theirs\n"
@@ -156,12 +166,12 @@ def prepare(root, arm, binary, signature, origin):
         if done.returncode:
             raise RuntimeError(f"{arm}: fetchloom {' '.join(map(str, args))} exited {done.returncode}: {done.stderr.strip()}")
 
-    def one_each(project, cache, listing):
+    def each(project, cache, listing):
         """a project with a dataset for each link of the list, pinned by `lock`, as several links
         typed for one add make them."""
         project.mkdir(parents=True, exist_ok=True)
-        links = (src / listing).read_text().split()
-        (project / "data.toml").write_text("".join(f'[datasets.{Path(link).stem}]\nref = "{link}"\n\n' for link in links))
+        datasets = one_each((src / listing).read_text().split())
+        (project / "data.toml").write_text("".join(f'[datasets.{name}]\nref = "{link}"\n\n' for link, name in datasets.items()))
         fetchloom(project, cache, "lock")
 
     for name in ("files", "tiny"):
@@ -169,12 +179,12 @@ def prepare(root, arm, binary, signature, origin):
     fetchloom(folder / "tiny", "tiny-cache", "add", src / "tiny")
     fetchloom(folder / "tiny", "tiny-cache", "sync")
     fetchloom(folder / "large", "large-cache", "add", src / "large")
-    one_each(folder / "many", "many-cache", "many.txt")
+    each(folder / "many", "many-cache", "many.txt")
     (folder / "zip").mkdir()
-    (folder / "zip" / "data.toml").write_text(f'[datasets.members]\nref = "{origin}/members.zip"\n')
+    (folder / "zip" / "data.toml").write_text("".join(f'[datasets.{name}]\nref = "{link}"\n' for link, name in zipped(origin).items()))
     fetchloom(folder / "zip", "zip-cache", "lock")
     for side in ("ours", "theirs"):
-        one_each(folder / side, "merge-cache", f"{side}.txt")
+        each(folder / side, "merge-cache", f"{side}.txt")
     for name in ("data.toml", "data.lock"):
         write(folder / "merge" / name, conflict((folder / "ours" / name).read_text(),
                                                 (folder / "theirs" / name).read_text()).encode())
@@ -199,39 +209,69 @@ def fresh(target, template):
             (shutil.copytree if item.is_dir() else shutil.copyfile)(item, target / item.name)
 
 
-def expected(root):
-    """the SHA-256 of every file each case that downloads or places files must leave: the files the
-    server serves for it and the zip's members."""
+def expected(root, origin):
+    """the SHA-256 of what the server serves: each link's file, by link, each member of the zip, by
+    name, and the 1 GiB file."""
     www = root / "www"
-
-    def digests(paths):
-        return Counter(fixtures.sha256(path) for path in paths)
-
+    links = {f"{origin}/{path.relative_to(www).as_posix()}": fixtures.sha256(path)
+             for folder in ("links", "many") for path in sorted((www / folder).iterdir())}
     with zipfile.ZipFile(www / "members.zip") as archive:
-        members = Counter(hashlib.sha256(archive.read(info)).hexdigest() for info in archive.infolist())
-    return dict(place=digests(sorted((www / "many").iterdir())), add_links=digests(sorted((www / "links").iterdir())),
-                zip=members, get=digests([www / "big.bin"]))
+        members = {info.filename: hashlib.sha256(archive.read(info)).hexdigest() for info in archive.infolist()}
+    return dict(links=links, members=members, big=fixtures.sha256(www / "big.bin"))
 
 
-def placed(folder, digests):
-    """what is wrong with the files a run left under folder, against the SHA-256 it must leave, each
-    as often as given: one line counting those missing or wrong, or none. hidden files are
-    fetchloom's own, so they are left out."""
-    folder = Path(folder)
-    found = Counter(fixtures.sha256(path) for path in (folder.rglob("*") if folder.is_dir() else [])
-                    if path.is_file() and not any(part.startswith(".") for part in path.relative_to(folder).parts))
-    missing = digests - found
-    if not missing:
-        return []
-    return [f"{sum(missing.values())} of {sum(digests.values())} expected files are missing or wrong under {folder}"]
+def named(project, refs):
+    """the dataset name a project's data.toml gives each requested ref once the run that added them
+    is over; a ref it left out, or a data.toml it left unreadable, has none."""
+    try:
+        datasets = tomllib.loads((project / "data.toml").read_text())["datasets"]
+        names = {entry.get("ref"): name for name, entry in datasets.items()}
+    except (OSError, ValueError, KeyError, AttributeError):
+        names = {}
+    return {ref: names.get(ref) for ref in refs}
 
 
-def cases(root, arm, binary, folder, origin, digests):
+def expect_files(requested, sources):
+    """each file the requested refs must leave, at the path fetchloom places it in the dataset named
+    for each, with the SHA-256 its source serves: a link's file under the link's last part, and a
+    zip's members, as a sole archive's are. a ref with no dataset, or one the server never served,
+    expects bytes no file has."""
+    expect = {}
+    for ref, name in requested.items():
+        files = dict(sources["members"]) if ref.endswith(".zip") else {ref.rsplit("/", 1)[-1]: sources["links"].get(ref)}
+        for file, digest in files.items():
+            if name is None:
+                expect[f"{ref} has no dataset: {file}"] = None
+            else:
+                expect[f"data/{name}/{file}"] = digest
+    return expect
+
+
+def placed(folder, expect):
+    """what is wrong with the files a run left under folder, against each path's SHA-256: one line
+    counting those missing or wrong, or none; an empty expectation checks nothing, so it fails."""
+    if not expect:
+        return [f"no file was expected under {folder}, so nothing was checked"]
+    wrong = 0
+    for path, digest in expect.items():
+        try:
+            wrong += digest is None or fixtures.sha256(Path(folder) / path) != digest
+        except OSError:
+            wrong += 1
+    return [f"{wrong} of {len(expect)} expected files are missing or wrong under {folder}"] if wrong else []
+
+
+def cases(root, arm, binary, folder, origin, sources):
     """each case's command, folder and environment for one arm, and for a case that downloads or
-    places files, the folder it leaves them in and their SHA-256; prep and post run outside the clock."""
+    places files, what gives the folder it leaves them in and each one's path and SHA-256 once it
+    ran: the refs the case requests, read from the harness's own inputs before any clock starts, at
+    the paths the arm's layout gives them; prep and post run outside the clock."""
     work = root / "work" / FOLDERS[arm]
     env = functools.partial(environment, root, origin=origin)
     fl = str(binary)
+    added = (root / "src" / "links.txt").read_text().split()
+    places = expect_files(one_each((root / "src" / "many.txt").read_text().split()), sources)
+    unpacks = expect_files(zipped(origin), sources)
 
     def emptied(*paths):
         return lambda: [remove(path) for path in paths]
@@ -244,17 +284,19 @@ def cases(root, arm, binary, folder, origin, digests):
         verify=dict(argv=[fl, "--json", "status", "--verify"], cwd=folder / "large", env=env(folder / "large-cache")),
         place=dict(argv=[fl, "-q", "--yes", "sync"], cwd=work / "place", env=env(folder / "many-cache"),
                    prep=lambda: fresh(work / "place", folder / "many"), post=emptied(work / "place"),
-                   outputs=(work / "place", digests["place"])),
-        add_links=dict(argv=[fl, "-q", "--yes", "add", *(root / "src" / "links.txt").read_text().split()], cwd=work / "links",
+                   outputs=lambda: (work / "place", places)),
+        # add names its datasets as the arm does, so each link it was given is looked up in what it wrote
+        add_links=dict(argv=[fl, "-q", "--yes", "add", *added], cwd=work / "links",
                        env=env(work / "links-cache"), post=emptied(work / "links", work / "links-cache"),
                        prep=lambda: (work / "links").mkdir(parents=True, exist_ok=True),
-                       outputs=(work / "links", digests["add_links"])),
+                       outputs=lambda: (work / "links", expect_files(named(work / "links", added), sources))),
         zip=dict(argv=[fl, "-q", "--yes", "sync"], cwd=work / "zip", env=env(work / "zip-cache"),
                  prep=lambda: fresh(work / "zip", folder / "zip"), post=emptied(work / "zip", work / "zip-cache"),
-                 outputs=(work / "zip", digests["zip"])),
+                 outputs=lambda: (work / "zip", unpacks)),
         get=dict(argv=[fl, "-q", "--yes", "get", f"{origin}/big.bin", "-o", str(work / "get" / "big.bin")],
                  cwd=root, env=env(work / "get-cache"), post=emptied(work / "get", work / "get-cache"),
-                 prep=lambda: (work / "get").mkdir(parents=True, exist_ok=True), outputs=(work / "get", digests["get"])),
+                 prep=lambda: (work / "get").mkdir(parents=True, exist_ok=True),
+                 outputs=lambda: (work / "get", {"big.bin": sources["big"]})),
         merge=dict(argv=[fl, "--json", "--offline", "lock", "--dry-run"], cwd=folder / "merge",
                    env=env(folder / "merge-cache")),
         exclude=dict(argv=[fl, "--json", "--offline", "exclude", "--dry-run", *exclude_paths(folder / "exclude")],
@@ -307,13 +349,16 @@ def measure(name, specs, rounds, seed, out, cpus, timeout):
                 spec["prep"]()
             result = run.measure(spec["argv"], spec["cwd"], spec["env"], out / "logs" / f"{name}-{FOLDERS[arm]}.log",
                                  timeout, cpus=cpus)
-            checks = placed(*spec["outputs"]) if spec.get("outputs") else []
+            outputs = spec["outputs"]() if spec.get("outputs") else None
+            checks = placed(*outputs) if outputs else []
             if spec.get("post"):
                 spec["post"]()
             status = "passed" if result["exit_code"] == 0 and not result["timeout"] and not checks else "failed"
             row = dict(result, kind="recheck", tool=arm, scenario=name, filesystem="local", profile="recheck",
                        round=number, warmup=number == 0, status=status, checks=checks, quick=False, count=None,
                        file_size=None, load=os.getloadavg()[0])
+            if outputs:
+                row["expected_files"] = len(outputs[1])
             run.append(out / "runs.jsonl", row)
 
 
@@ -347,9 +392,12 @@ def links(binaries, out, *, seed, rounds, cpus, timeout, lock=None):
 
 
 def summary(rows):
-    """per case and arm: pairs, medians, and the time, cpu and memory ratios with their intervals."""
-    lines = ["| case | arm | pairs | wall, baseline → arm | time ratio [95%] | cpu ratio [95%] | peak MiB, baseline → arm | memory ratio [95%] |",
-             "|---|---|---:|---|---|---|---|---|"]
+    """per case and arm: pairs, failed runs, medians, and the time, cpu and memory ratios with their
+    intervals; a comparison with a failed or unmatched run shows no performance at all, since its
+    times may not be of the same work."""
+    lines = ["| case | arm | pairs | failed, baseline/arm | wall, baseline → arm | time ratio [95%] | cpu ratio [95%] | "
+             "peak MiB, baseline → arm | memory ratio [95%] |",
+             "|---|---|---:|---:|---|---|---|---|---|"]
     measured = [row for row in rows if not row["warmup"] and row["status"] == "passed"]
     for result in ab.compare(rows, threshold=.02, min_pairs=5):
         key = tuple(result["case"].split("/"))
@@ -367,7 +415,11 @@ def summary(rows):
             return f"{data['median_ratio']:.3f} [{bounds[0]:.3f}, {bounds[1]:.3f}]" if bounds else "-"
 
         arm = result["variant"]
-        lines.append(f"| {case} | {arm.removeprefix('fetchloom+')} | {result['rounds']} | "
+        failed = f"{result['failed']['base']}/{result['failed']['variant']}"
+        if any(result["failed"].values()) or any(result["unmatched"].values()):
+            lines.append(f"| {case} | {arm.removeprefix('fetchloom+')} | {result['rounds']} | {failed} | failed | - | - | - | - |")
+            continue
+        lines.append(f"| {case} | {arm.removeprefix('fetchloom+')} | {result['rounds']} | {failed} | "
                      f"{median('fetchloom', 'wall_seconds') * 1000:.1f} → {median(arm, 'wall_seconds') * 1000:.1f} ms | "
                      f"{ratio('wall')} | {ratio('cpu')} | {median('fetchloom', 'maxrss_bytes') / 2**20:.1f} → "
                      f"{median(arm, 'maxrss_bytes') / 2**20:.1f} | {ratio('memory')} |")
@@ -439,12 +491,12 @@ def main(argv=None):
     server = serve(root / "www", args.port)
     try:
         signature = sources(root, args.scale, args.seed, origin)
-        digests = expected(root)
+        served = expected(root, origin)
         specs = {}
         for arm, binary in binaries.items():
             print(f"preparing {arm}", file=sys.stderr, flush=True)
             folder = prepare(root, arm, binary, signature, origin)
-            for name, spec in cases(root, arm, binary, folder, origin, digests).items():
+            for name, spec in cases(root, arm, binary, folder, origin, served).items():
                 specs.setdefault(name, {})[arm] = spec
         given = dict(zip(ARMS, (args.baseline, args.candidate, args.baseline)))
         meta = dict(date=datetime.now(timezone.utc).isoformat(), seed=args.seed, scale=args.scale,
@@ -475,6 +527,13 @@ def main(argv=None):
     (out / "summary.md").write_text(text + "\n")
     print(text)
     print(f"\nruns and logs: {out}", file=sys.stderr)
+    failed = [row for row in rows if row["status"] != "passed"]
+    for row in failed[:5]:
+        why = "; ".join(row.get("checks") or []) or row.get("error") or f"exit {row.get('exit_code')}"
+        print(f"recheck: {row['scenario']} {row['tool']} round {row['round']} failed: {why}", file=sys.stderr)
+    if failed:
+        print(f"recheck: {len(failed)} of {len(rows)} runs failed, so their cases show no ratio", file=sys.stderr)
+        return 1
     return 0
 
 
