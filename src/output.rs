@@ -102,8 +102,13 @@ pub(crate) struct Output {
     /// the verb and what of each [`Output::lasting`] made, in order, for tests.
     #[cfg(test)]
     lasted: Mutex<Vec<String>>,
-    /// the width of the terminal stderr goes to, which a line wraps at between words, or none.
-    columns: Option<usize>,
+    /// reads the width of the terminal stderr goes to as each line is told, which a line wraps at
+    /// between words, so a terminal resized during a run gets lines as wide as it is now; none for
+    /// a pipe, a file or a coding agent.
+    columns: Option<Width>,
+    /// reads the width of stdout where a person reads both streams at a terminal, which a report's
+    /// row wraps at between words, as a story line does; none where a script reads stdout.
+    answer_columns: Option<Width>,
     /// the words withheld from the commands rows on stdout name, so every row of the run gives
     /// one name one placeholder, said once.
     withheld: Mutex<crate::suggested::Withheld>,
@@ -402,6 +407,7 @@ impl Output {
             #[cfg(test)]
             lasted: Mutex::new(Vec::new()),
             columns: None,
+            answer_columns: style.watched.then_some(stdout_columns as Width),
             started: Instant::now(),
             joining,
         };
@@ -660,11 +666,16 @@ impl Output {
         }
     }
 
-    /// wraps each line told on stderr between words at `columns`, the width of the terminal it
-    /// goes to, so the terminal never wraps one inside a word.
-    pub(crate) fn fitted(mut self, columns: Option<usize>) -> Self {
+    /// wraps each line told on stderr between words at the width `columns` reads as it is told,
+    /// that of the terminal it goes to, so the terminal never wraps one inside a word.
+    pub(crate) fn fitted(mut self, columns: Option<Width>) -> Self {
         self.columns = columns;
         self
+    }
+
+    /// the width a line told now wraps at, as [`Output::fitted`] reads it.
+    fn columns(&self) -> Option<usize> {
+        self.columns.and_then(|read| read())
     }
 
     pub(crate) fn without_hints(mut self, off: bool) -> Self {
@@ -767,6 +778,13 @@ impl Output {
         self.style.unicode
     }
 
+    /// the arrow fetchloom writes between a value and the one that replaced it, as in `not set →
+    /// 5`: `->` where only ascii shows. a line takes it as it is made, since [`shown`] leaves alone
+    /// the arrow a name holds, as `x→y.csv` in a command a line suggests.
+    pub(crate) fn arrow(&self) -> &'static str {
+        if self.style.unicode { "\u{2192}" } else { "->" }
+    }
+
     /// the width of the terminal a person watches the story on, or none for a pipe or a file.
     pub(crate) fn width(&self) -> Option<usize> {
         self.style
@@ -776,9 +794,7 @@ impl Output {
 
     /// the width of stdout when it is a terminal, or none when a script reads it.
     pub(crate) fn answer_width(&self) -> Option<usize> {
-        self.style
-            .watched
-            .then(|| usize::from(console::Term::stdout().size().1))
+        self.answer_columns.and_then(|read| read())
     }
 
     /// one match of a search: what to type, padded to `pad`, then its padded title and dim facts,
@@ -890,6 +906,12 @@ impl Output {
     /// whether a person watches stderr, so a list there is read rather than logged twice.
     pub(crate) fn watched_story(&self) -> bool {
         self.style.interactive
+    }
+
+    /// whether stdout goes to a pipe or a file while a person watches stderr at a terminal, as in
+    /// `fetchloom search iris | less`: what stderr tells then lands among what reads the pipe.
+    pub(crate) fn pipes_answer(&self) -> bool {
+        self.style.interactive && !self.style.watched
     }
 
     /// a dim remark for a person at a terminal, never for a script, such as which project a
@@ -1036,14 +1058,24 @@ impl Output {
     }
 
     /// a wait for another program, which a person may sit through for a while: on a terminal a
-    /// live line that counts its seconds until dropped, elsewhere one line, as a log needs.
+    /// live line that counts its seconds until dropped, elsewhere one line, as a log needs. words
+    /// too long for the terminal's line are told whole once, wrapped, and the live line under them
+    /// counts the seconds alone, so what they say stays after a ctrl-c.
     pub(crate) fn waiting(&self, verb: &'static str, text: &str) -> Bar {
-        if self.bars.is_some() {
-            self.bar(verb, text.to_owned())
-        } else {
+        if self.bars.is_none() {
             self.step(verb, text);
-            Bar::hidden()
+            return Bar::hidden();
         }
+        // a live line cut to fit hid the file to delete in the middle of the folder's path
+        let line = verb_line(verb, text, Tone::Work, false);
+        if self
+            .columns()
+            .is_some_and(|width| units::columns(&line) > width)
+        {
+            self.step(verb, text);
+            return self.bar(verb, String::new());
+        }
+        self.bar(verb, text.to_owned())
     }
 
     /// a wait ends when dropped, with elapsed time on a terminal and occasional lines elsewhere.
@@ -1062,6 +1094,18 @@ impl Output {
         what: String,
         sizes: impl IntoIterator<Item = Option<u64>>,
     ) -> Ticker {
+        self.ticker_foreseen(verb, what, sizes, None)
+    }
+
+    /// [`Output::ticker`] for a download batch whose sizes are all known and which takes about
+    /// `time`, which its first line says where the run told no plan, as under `--json`.
+    pub(crate) fn ticker_foreseen(
+        &self,
+        verb: &'static str,
+        what: String,
+        sizes: impl IntoIterator<Item = Option<u64>>,
+        time: Option<String>,
+    ) -> Ticker {
         let told = self.level >= Level::Normal && (!self.json || self.progress);
         let Some(moment) = self.moment.filter(|_| self.bars.is_none() && told) else {
             return Ticker::quiet();
@@ -1078,20 +1122,26 @@ impl Output {
         let held = Arc::clone(&self.held);
         // a download batch's plan is a step, which --json hides
         let planned = self.tells(Level::Normal);
-        Ticker::start(verb, what, known, (moment, planned), move |verb, text| {
-            let line = verb_line(verb, text, Tone::Work, color);
-            let line = shown(&line, unicode);
-            let line = match columns {
-                Some(columns) => fit::fit(&line, columns),
-                None => line.into_owned(),
-            };
-            // a question holds the lines told meanwhile, as [`Output::asking`] says
-            let mut waiting = held.lock().unwrap_or_else(PoisonError::into_inner);
-            match waiting.as_mut() {
-                Some(lines) => lines.push(line),
-                None => write_line(color, &line),
-            }
-        })
+        Ticker::start(
+            verb,
+            what,
+            known,
+            (moment, planned, time),
+            move |verb, text| {
+                let line = verb_line(verb, text, Tone::Work, color);
+                let line = shown(&line, unicode);
+                let line = match columns.and_then(|read| read()) {
+                    Some(columns) => fit::fit(&line, columns),
+                    None => line.into_owned(),
+                };
+                // a question holds the lines told meanwhile, as [`Output::asking`] says
+                let mut waiting = held.lock().unwrap_or_else(PoisonError::into_inner);
+                match waiting.as_mut() {
+                    Some(lines) => lines.push(line),
+                    None => write_line(color, &line),
+                }
+            },
+        )
     }
 
     /// how long downloads `took`, as their closing line tells it: where a test turned off what
@@ -1132,7 +1182,7 @@ impl Output {
             let choices = if default { "[Y/n]" } else { "[y/N]" };
             // wrapped between words at the terminal's width, as the story's lines are
             let asked = format!("{question} {choices}");
-            let asked = match self.columns {
+            let asked = match self.columns() {
                 Some(columns) => fit::fit(&asked, columns),
                 None => asked,
             };
@@ -1532,7 +1582,7 @@ impl Output {
     /// from the start of the line.
     fn prepared(&self, text: &str) -> String {
         let text = shown(text, self.style.unicode);
-        match self.columns {
+        match self.columns() {
             Some(columns) => self.at_start(&fit::fit(&text, columns)),
             None => self.at_start(&text),
         }
@@ -1605,8 +1655,9 @@ impl Output {
         texts: impl Iterator<Item = T>,
     ) -> std::io::Result<()> {
         let mut rows = String::new();
+        let width = self.answer_width();
         for text in texts {
-            let Some(line) = self.report_text(verb, text.as_ref()) else {
+            let Some(line) = self.report_line(verb, text.as_ref(), width) else {
                 continue;
             };
             for line in self.answered(&line) {
@@ -1622,12 +1673,19 @@ impl Output {
     }
 
     fn report_text(&self, verb: &str, text: &str) -> Option<String> {
+        self.report_line(verb, text, self.answer_width())
+    }
+
+    /// a report's row as stdout takes it: wrapped between words at `width`, the terminal's, so the
+    /// terminal never wraps one inside a word, and whole for a script.
+    fn report_line(&self, verb: &str, text: &str, width: Option<usize>) -> Option<String> {
         self.tells(Level::Quiet).then(|| {
-            shown(
-                &verb_line(verb, text, difference(verb), self.report_color),
-                self.style.unicode,
-            )
-            .into_owned()
+            let line = verb_line(verb, text, difference(verb), self.report_color);
+            let line = shown(&line, self.style.unicode);
+            match width {
+                Some(width) => fit::fit(&line, width),
+                None => line.into_owned(),
+            }
         })
     }
 }
@@ -1708,15 +1766,32 @@ pub(crate) fn release_terminal() {
     raw::release();
 }
 
-/// the width of the terminal stderr goes to, which a line told there wraps at between words, or
-/// none for a pipe, a file or a coding agent, which reads each line whole.
-pub(crate) fn story_columns() -> Option<usize> {
+/// reads the width a line told on stderr wraps at as it is told.
+pub(crate) type Width = fn() -> Option<usize>;
+
+/// how a line told on stderr finds the width it wraps at between words: that of the terminal
+/// stderr goes to, read as each line is told, or none for a pipe, a file or a coding agent, which
+/// reads each line whole.
+pub(crate) fn story_columns() -> Option<Width> {
     let terminal =
         std::io::stderr().is_terminal() && !style::by_agent(&|name| std::env::var_os(name));
-    terminal
-        .then(|| console::Term::stderr().size_checked())
-        .flatten()
+    terminal.then_some(stderr_columns as Width)
+}
+
+/// the width of the terminal stderr goes to now, none when it gives none.
+fn stderr_columns() -> Option<usize> {
+    console::Term::stderr()
+        .size_checked()
         .map(|(_, columns)| usize::from(columns))
+}
+
+/// the width of the terminal stdout goes to now, or console's default where it gives none.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "it reads a width as stderr's reader does"
+)]
+fn stdout_columns() -> Option<usize> {
+    Some(usize::from(console::Term::stdout().size().1))
 }
 
 /// prints help with the chosen palette and terminal width. a reader closing its pipe is no failure.

@@ -96,6 +96,13 @@ struct Moved {
     /// when, and at how many bytes moved, the rate is measured from, the older first, each
     /// moving on every [`WINDOW`].
     marks: Mutex<[(Instant, u64); 2]>,
+    /// whether the bar leaves its time left to the bar of its batch, so a screen shows one.
+    untimed: AtomicBool,
+    /// about how long the transfer takes, as fetchloom foresaw it from the speeds it remembers,
+    /// which the bar shows until it can tell its own time left.
+    foreseen: Mutex<Option<String>>,
+    /// the most room the bar's counters took so far, which they keep.
+    room: Mutex<Room>,
 }
 
 /// a download's next try, as its bar tells it.
@@ -121,6 +128,9 @@ impl Moved {
             rerated: AtomicBool::new(false),
             behind: AtomicBool::new(false),
             marks: Mutex::new([(Instant::now(), 0); 2]),
+            untimed: AtomicBool::new(false),
+            foreseen: Mutex::new(None),
+            room: Mutex::new(Room::default()),
         }
     }
 
@@ -184,8 +194,71 @@ impl Moved {
     }
 
     fn now(&self) {
-        let millis = u64::try_from(self.born.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.at.store(millis, Ordering::Relaxed);
+        self.heard_at(Instant::now());
+    }
+
+    /// marks `at` as when the last bytes or answer came.
+    fn heard_at(&self, at: Instant) {
+        let millis = at.saturating_duration_since(self.born).as_millis();
+        self.at
+            .store(u64::try_from(millis).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    /// when the last bytes or answer came.
+    fn last(&self) -> Instant {
+        self.born + Duration::from_millis(self.at.load(Ordering::Relaxed))
+    }
+
+    /// the rate and the time left of a transfer `length` bytes long with `moved` bytes moved, by
+    /// `now`: the rate up to the last bytes, which a link sending them in bursts leaves steady
+    /// between them, and the time left from then, so it only counts down until more come.
+    fn pace(&self, moved: u64, length: Option<u64>, now: Instant) -> (f64, Duration) {
+        let last = self.last().min(now);
+        let rate = self.rate(moved, last);
+        // a transfer under way never reads `0 s left`, however long since its last bytes
+        let left = length
+            .filter(|_| rate > 0.0)
+            .map_or(Duration::ZERO, |length| {
+                time_left(length.saturating_sub(moved), rate)
+                    .saturating_sub(now.saturating_duration_since(last))
+                    .max(Duration::from_nanos(1))
+            });
+        (rate, left)
+    }
+
+    /// what a bar saying `verb` knows of its time left, `left` its own: none in a batch, whose bar
+    /// tells it, and the time foreseen only while it downloads, never while it waits or checks.
+    fn timed(&self, verb: &str, left: Duration) -> Timed {
+        let foreseen = (verb == "Downloading")
+            .then(|| {
+                self.foreseen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+            })
+            .flatten();
+        Timed {
+            left: (!self.untimed.load(Ordering::Relaxed)).then_some(left),
+            foreseen,
+        }
+    }
+
+    /// widens `counters` to the most room each took on this bar, which it keeps: the count, the
+    /// rate and a time left only ever widen the line, so the cut in its name stays put as they
+    /// narrow, while a stall's or a try's words take their own room only as long as they show.
+    fn hold(&self, counters: &mut Counters) {
+        let mut held = self.room.lock().unwrap_or_else(PoisonError::into_inner);
+        let room = counters.room;
+        held.count = held.count.max(room.count);
+        held.done = held.done.max(room.done);
+        held.rate = held.rate.max(room.rate);
+        if counters.timed {
+            held.then = held.then.max(room.then);
+        }
+        counters.room = Room {
+            then: room.then.max(held.then),
+            ..*held
+        };
     }
 
     /// how long since the bar last moved.
@@ -275,6 +348,22 @@ impl Bar {
         self.moved.behind.store(behind, Ordering::Relaxed);
     }
 
+    /// leaves the time left to the bar of the batch this download is one of, whose time covers
+    /// every download in it, so a screen never shows a batch ending before one of its files.
+    pub(crate) fn untimed(&self) {
+        self.moved.untimed.store(true, Ordering::Relaxed);
+    }
+
+    /// says about how long the transfer takes, as `about 2 min`, until the bar can tell its own
+    /// time left.
+    pub(crate) fn foreseen(&self, time: String) {
+        *self
+            .moved
+            .foreseen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(time);
+    }
+
     /// a transfer of `total` bytes that goes on from `resumed`, which it does not rate.
     pub(crate) fn start(&self, total: Option<u64>, resumed: u64) {
         if let Some(bar) = &self.drawn {
@@ -335,6 +424,20 @@ impl Bar {
     #[cfg(test)]
     pub(crate) fn told(&self) -> Option<String> {
         self.drawn.as_ref().map(ProgressBar::message)
+    }
+
+    /// whether the bar tells a time left of its own, and about how long it was foreseen to take,
+    /// for tests.
+    #[cfg(test)]
+    pub(crate) fn timing(&self) -> (bool, Option<String>) {
+        (
+            !self.moved.untimed.load(Ordering::Relaxed),
+            self.moved
+                .foreseen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        )
     }
 
     /// what the bar fills to as it draws it, none while it has no length, for tests.
@@ -500,33 +603,44 @@ fn style(
             "line",
             move |state: &ProgressState, out: &mut dyn fmt::Write| {
                 let (done, total) = moved.shown(state.pos(), state.len());
-                let bar = if matches!(verb, "Downloading" | "Unpacking" | "Checking") {
-                    total.map_or_else(|| meter(0, 1, color), |total| meter(done, total, color))
-                } else {
-                    String::new()
-                };
+                let bar = matches!(verb, "Downloading" | "Unpacking" | "Checking").then(|| {
+                    total.map_or_else(
+                        || (meter(0, 1, color), None),
+                        |total| (meter(done, total, color), Some(percent(done, total))),
+                    )
+                });
                 // unpacking and checking read local files, whose pauses mean nothing
                 let quiet = (verb == "Downloading").then(|| moved.quiet());
                 let stopping = moved.stopping.load(Ordering::Relaxed);
                 let behind = quiet.filter(|_| moved.behind.load(Ordering::Relaxed));
-                let amount = waiting(done, total, moved.retrying(), behind)
+                let mut counters = waiting(done, total, moved.retrying(), behind)
                     .filter(|_| !stopping)
                     .unwrap_or_else(|| {
                         // this run's bytes over its own time, as the time left is
-                        let rate = moved.rate(state.pos(), Instant::now());
-                        let left = state
-                            .len()
-                            .filter(|_| rate > 0.0)
-                            .map_or(Duration::ZERO, |length| {
-                                time_left(length.saturating_sub(state.pos()), rate)
-                            });
-                        measure(done, total, rate, state.elapsed(), left, quiet, stopping)
+                        let (rate, left) = moved.pace(state.pos(), state.len(), Instant::now());
+                        let timed = moved.timed(verb, left);
+                        measure((done, total), rate, state.elapsed(), timed, quiet, stopping)
                     });
+                // a transfer's counters keep the room they grow to, so its name's cut stays put
+                if bar.is_some() {
+                    counters.steady(total);
+                    moved.hold(&mut counters);
+                }
                 let width = usize::from(console::Term::stderr().size().1);
-                let line = render(&name, &heading, &bar, &amount, width, color);
+                let meter = bar.as_ref().map(|(bar, percent)| (bar.as_str(), *percent));
+                let line = render(&name, &heading, meter, &counters, width, color);
                 let _ = out.write_str(&super::shown(&line, unicode));
             },
         )
+}
+
+/// how far `done` got of `total`, in whole percent, rounded down, so a bar short of its end never
+/// reads `100%`.
+fn percent(done: u64, total: u64) -> u8 {
+    if total == 0 {
+        return 100;
+    }
+    u8::try_from(u128::from(done.min(total)) * 100 / u128::from(total)).unwrap_or(100)
 }
 
 fn meter(done: u64, total: u64, color: bool) -> String {
@@ -545,60 +659,199 @@ fn meter(done: u64, total: u64, color: bool) -> String {
     )
 }
 
-/// the fewest columns a name keeps beside its counters before the counters give way.
+/// the fewest columns a name keeps beside a bar, beside a percent, and at the last.
+const NAME_ROOMY: usize = 24;
 const NAME_LEAST: usize = 16;
+const NAME_SHORTEST: usize = 8;
 
-/// facts before decoration: as the terminal narrows, the bar goes first, then the verb, then the
-/// name down to [`NAME_LEAST`], then the counters from the end; a name alone is cut to fit.
-fn render(name: &str, verb: &str, bar: &str, amount: &str, width: usize, color: bool) -> String {
-    let dim = super::paint(color, anstyle::Style::new().dimmed());
-    let line = |parts: &[&str], amount: &str| {
-        let amount = if amount.is_empty() {
-            String::new()
-        } else {
-            format!("{dim}{amount}{dim:#}")
+/// the room a transfer keeps for its rate, as wide as `1023.9 KiB/s`, and for its time left, as
+/// wide as `59 s left`, before they show, so its line keeps one shape while it runs.
+const RATE_WIDEST: usize = 12;
+const LEFT_WIDEST: usize = 9;
+
+/// a bar's counters apart, so a narrow line lets the least useful go first, each with the room it
+/// keeps, which a transfer's counters grow to.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Counters {
+    /// how far the bar got: `98.1/234.5 MiB`, or the bytes alone with no total.
+    count: Option<String>,
+    /// the rate, the first counter to give way.
+    rate: Option<String>,
+    /// what comes after: the time left, a stall, a try to come, a stop, or how long a wait lasted.
+    then: Option<String>,
+    room: Room,
+    /// whether what comes after is a time left.
+    timed: bool,
+}
+
+/// the room a bar's counters keep: the count, whole and as its bytes alone, the rate and what
+/// comes after.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Room {
+    count: usize,
+    done: usize,
+    rate: usize,
+    then: usize,
+}
+
+/// which form of a bar's count a line keeps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Count {
+    Whole,
+    /// the bytes done alone, as `98.1 MiB`.
+    Done,
+    Uncounted,
+}
+
+impl Counters {
+    /// counters with `count`, a `rate` and what comes `then`, each given the room it takes now.
+    fn new(count: Option<String>, rate: Option<String>, then: Option<String>) -> Counters {
+        let width = |part: &Option<String>| part.as_deref().map_or(0, console::measure_text_width);
+        let room = Room {
+            count: width(&count),
+            done: width(&count.as_deref().map(done_alone)),
+            rate: width(&rate),
+            then: width(&then),
         };
-        parts
-            .iter()
-            .copied()
-            .chain([amount.as_str()])
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let fits = |shown: &str| console::measure_text_width(shown) <= width;
-    for shown in [
-        line(&[verb, name, bar], amount),
-        line(&[verb, name], amount),
-    ] {
-        if fits(&shown) {
-            return shown;
+        Counters {
+            count,
+            rate,
+            then,
+            room,
+            timed: false,
         }
     }
-    let mut kept = std::borrow::Cow::Borrowed(amount);
-    loop {
-        let shown = line(&[name], &kept);
-        if fits(&shown) {
-            return shown;
+
+    /// gives a transfer's counters the room they grow to, with `total` its length when known:
+    /// the count at its widest, at its end or below one of its unit, as `0.94/6.0 MiB` is, whole
+    /// and as its bytes alone, and the rate and the time left at theirs.
+    fn steady(&mut self, total: Option<u64>) {
+        if let Some(total) = total {
+            for count in [fraction(total, total), fraction(0, total)] {
+                let done = console::measure_text_width(&done_alone(&count));
+                self.room.count = self.room.count.max(console::measure_text_width(&count));
+                self.room.done = self.room.done.max(done);
+            }
+            self.room.then = self.room.then.max(LEFT_WIDEST);
         }
-        if kept.is_empty() {
-            break;
-        }
-        let room = width.saturating_sub(console::measure_text_width(&kept) + 1);
-        if room >= NAME_LEAST {
-            return line(&[&middle(name, room)], &kept);
-        }
-        let shorter = match kept.rsplit_once(" · ") {
-            Some((head, _)) => head.to_owned(),
-            // a fraction that shares one unit, as in 1.0/4.0 MiB, keeps that unit
-            None => kept
-                .split_once('/')
-                .map_or_else(String::new, |(done, total)| match total.rsplit_once(' ') {
-                    Some((_, unit)) if !done.contains(' ') => format!("{done} {unit}"),
-                    _ => done.to_owned(),
-                }),
+        self.room.rate = self.room.rate.max(RATE_WIDEST);
+    }
+
+    /// what a line shows of them, with `rate`, the count in its `count` form and what comes
+    /// `then`, and the room that takes, a transfer's counters yet to come with theirs.
+    fn kept(&self, rate: bool, count: Count, then: bool) -> (String, usize) {
+        let count = match count {
+            Count::Whole => Some((self.count.clone(), self.room.count)),
+            Count::Done => Some((self.count.as_deref().map(done_alone), self.room.done)),
+            Count::Uncounted => None,
         };
-        kept = shorter.into();
+        let parts: Vec<(Option<String>, usize)> = [
+            count,
+            rate.then(|| (self.rate.clone(), self.room.rate)),
+            then.then(|| (self.then.clone(), self.room.then)),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|(part, room)| part.is_some() || *room > 0)
+        .collect();
+        let room = parts.iter().map(|(_, room)| room + 3).sum::<usize>();
+        let shown: Vec<String> = parts.into_iter().filter_map(|(part, _)| part).collect();
+        (shown.join(" · "), room.saturating_sub(3))
+    }
+
+    /// every counter, as a line wide enough shows them, for tests.
+    #[cfg(test)]
+    fn said(&self) -> String {
+        self.kept(true, Count::Whole, true).0
+    }
+}
+
+/// the bytes a count says were done, with the unit they share with its total: `98.1 MiB` of
+/// `98.1/234.5 MiB`, or the count as it is without a total.
+fn done_alone(count: &str) -> String {
+    count.split_once('/').map_or_else(
+        || count.to_owned(),
+        |(done, total)| match total.rsplit_once(' ') {
+            Some((_, unit)) if !done.contains(' ') => format!("{done} {unit}"),
+            _ => done.to_owned(),
+        },
+    )
+}
+
+/// what of a bar shows in place of its meter: the meter, its percent, or neither.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    Meter,
+    Percent,
+    Unmarked,
+}
+
+/// the least a name keeps that is the whole name.
+const WHOLE: usize = usize::MAX;
+
+/// a bar's line at `width` columns, its progress kept before its name: as the terminal narrows,
+/// the name is cut in the middle first, then the verb goes, then the bar gives way to its percent,
+/// then the counters go from the least useful, the rate first; the time left and the percent stay
+/// longest. a name alone is cut to fit.
+fn render(
+    name: &str,
+    verb: &str,
+    meter: Option<(&str, Option<u8>)>,
+    counters: &Counters,
+    width: usize,
+    color: bool,
+) -> String {
+    use Count::{Done, Uncounted, Whole};
+    use Mark::{Meter, Percent, Unmarked};
+    // what a line keeps: the verb, its mark, the rate, its count, what comes then, and the least
+    // its name keeps
+    const LINES: [(bool, Mark, bool, Count, bool, usize); 11] = [
+        (true, Meter, true, Whole, true, WHOLE),
+        (true, Meter, true, Whole, true, NAME_ROOMY),
+        (false, Meter, true, Whole, true, NAME_ROOMY),
+        (false, Percent, true, Whole, true, WHOLE),
+        (false, Percent, true, Whole, true, NAME_LEAST),
+        (false, Percent, false, Whole, true, NAME_LEAST),
+        (false, Percent, false, Whole, true, NAME_SHORTEST),
+        (false, Percent, false, Done, true, NAME_SHORTEST),
+        (false, Percent, false, Uncounted, true, NAME_SHORTEST),
+        (false, Percent, false, Uncounted, false, NAME_SHORTEST),
+        (false, Unmarked, false, Uncounted, false, NAME_SHORTEST),
+    ];
+    let dim = super::paint(color, anstyle::Style::new().dimmed());
+    let tone = super::paint(color, super::tinted(super::Tone::Work));
+    let named = console::measure_text_width(name);
+    for (with_verb, mark, rate, count, then, least) in LINES {
+        let mark = match (mark, meter) {
+            (Meter, Some((bar, _))) => Some(bar.to_owned()),
+            (Percent, Some((_, Some(percent)))) => Some(format!("{tone}{percent:>3}%{tone:#}")),
+            _ => None,
+        };
+        let (amount, kept) = counters.kept(rate, count, then);
+        let verb = with_verb.then_some(verb);
+        let amount = (!amount.is_empty()).then(|| format!("{dim}{amount}{dim:#}"));
+        // what the line takes beside the name, each part with the space that parts it from the
+        // next, the counters at the room they keep
+        let taken = verb.map_or(0, |verb| console::measure_text_width(verb) + 1)
+            + mark
+                .as_deref()
+                .map_or(0, |mark| console::measure_text_width(mark) + 1)
+            + if kept > 0 { kept + 1 } else { 0 };
+        let room = width.saturating_sub(taken);
+        if room < least.min(named) {
+            continue;
+        }
+        let shown = middle(name, room);
+        return [
+            verb.map(str::to_owned),
+            Some(shown).filter(|shown| !shown.is_empty()),
+            mark,
+            amount,
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
     }
     middle(name, width)
 }
@@ -623,55 +876,71 @@ fn middle(name: &str, width: usize) -> String {
     format!("{head}~{tail}")
 }
 
-/// the counters: elapsed time until a settled rate gives a time left, `no data` once `quiet`, which
-/// local work leaves none, passes [`STALL`], the disk once every byte is in, and `stopping` alone.
+/// what a bar knows of its time left: its own, unless the bar of its batch tells it, and about
+/// how long fetchloom foresaw the transfer taking, shown until the bar can tell its own.
+struct Timed {
+    left: Option<Duration>,
+    foreseen: Option<String>,
+}
+
+/// the counters of a bar that got `done` of `total`: the rate once it settles and the time left
+/// once it holds, `no data` once `quiet`, which local work leaves none, passes [`STALL`], the disk
+/// once every byte is in, and `stopping` alone. a wait with nothing counted says how long it has
+/// lasted; a transfer shows its bytes, rate and time left instead.
 fn measure(
-    done: u64,
-    total: Option<u64>,
+    (done, total): (u64, Option<u64>),
     rate: f64,
     elapsed: Duration,
-    left: Duration,
+    timed: Timed,
     quiet: Option<Duration>,
     stopping: bool,
-) -> String {
-    let mut parts = Vec::new();
-    if done > 0 {
-        parts.push(counted(done, total));
-    }
+) -> Counters {
+    let count = (done > 0).then(|| counted(done, total));
     if stopping {
-        parts.push("stopping".to_owned());
-        return parts.join(" · ");
+        return Counters::new(count, None, Some("stopping".to_owned()));
     }
     if let Some(quiet) = quiet {
         if every_byte_in(done, total) {
-            parts.push("waiting for the disk".to_owned());
-            if quiet >= MOMENT {
-                parts.push(units::seconds(quiet));
-            }
-            return parts.join(" · ");
+            let then = if quiet >= MOMENT {
+                format!("waiting for the disk · {}", units::seconds(quiet))
+            } else {
+                "waiting for the disk".to_owned()
+            };
+            return Counters::new(count, None, Some(then));
         }
         if quiet >= STALL {
-            parts.push(format!("no data for {}", units::seconds(quiet)));
-            return parts.join(" · ");
+            let then = format!("no data for {}", units::seconds(quiet));
+            return Counters::new(count, None, Some(then));
         }
     }
     let settled = done > 0 && rate > 0.0 && elapsed >= SETTLE;
     // a download that just went quiet still has a rate, but no time left it can keep to
     let still = quiet.is_some_and(|quiet| quiet >= STILL);
-    let foreseen = settled
-        && !still
-        && total.is_some()
-        && (elapsed >= STEADY || left <= elapsed.saturating_mul(REACH));
-    if settled {
-        parts.push(units::speed(rate));
-        if foreseen {
-            parts.push(format!("{} left", units::seconds(whole_up(left))));
-        }
+    let left = timed.left.filter(|left| {
+        settled
+            && !still
+            && total.is_some()
+            && (elapsed >= STEADY || *left <= elapsed.saturating_mul(REACH))
+    });
+    let rate = settled.then(|| units::speed(rate));
+    // before its length is known, a bar has yet to start the transfer it foresaw
+    let foreseen = timed
+        .foreseen
+        .filter(|_| timed.left.is_some() && total.is_some() && !still)
+        .map(|foreseen| format!("{foreseen} left"));
+    let (then, timed) = match left {
+        Some(left) => (
+            Some(format!("{} left", units::seconds(whole_up(left)))),
+            true,
+        ),
+        None if foreseen.is_some() => (foreseen, true),
+        None if done == 0 && elapsed >= MOMENT && !still => (Some(units::seconds(elapsed)), false),
+        None => (None, false),
+    };
+    Counters {
+        timed,
+        ..Counters::new(count, rate, then)
     }
-    if elapsed >= MOMENT && !foreseen && !still {
-        parts.push(units::seconds(elapsed));
-    }
-    parts.join(" · ")
 }
 
 /// how long the `rest` of a transfer takes at `rate` bytes a second, the longest duration when a
@@ -700,7 +969,7 @@ fn waiting(
     total: Option<u64>,
     retry: Option<String>,
     behind: Option<Duration>,
-) -> Option<String> {
+) -> Option<Counters> {
     let what = match (retry, behind) {
         (Some(next), _) => next,
         (None, Some(quiet)) if quiet >= STALL && !every_byte_in(done, total) => {
@@ -708,11 +977,11 @@ fn waiting(
         }
         _ => return None,
     };
-    Some(if done > 0 {
-        format!("{} · {what}", counted(done, total))
-    } else {
-        what
-    })
+    Some(Counters::new(
+        (done > 0).then(|| counted(done, total)),
+        None,
+        Some(what),
+    ))
 }
 
 /// how far a bar got: `done` of `total` when it is known.
@@ -996,15 +1265,23 @@ impl Ticker {
 
     /// tells `verb` and `what` through `say` once the batch lasts `moment`, its known sizes adding
     /// up to `total`, with `unknown` more files whose downloads have yet to tell theirs. `planned`
-    /// says the run told a download batch's plan, which then said it began.
+    /// says the run told a download batch's plan, which then said it began; otherwise a batch
+    /// whose sizes are all known says it began itself, with `time` when there are grounds.
     pub(super) fn start(
         verb: &'static str,
         what: String,
         (total, unknown): (u64, usize),
-        (moment, planned): (Duration, bool),
+        (moment, planned, time): (Duration, bool, Option<String>),
         say: impl Fn(&str, &str) + Send + Sync + 'static,
     ) -> Ticker {
-        Ticker::paced(verb, what, (total, unknown), (moment, EVERY), planned, say)
+        Ticker::paced(
+            verb,
+            what,
+            (total, unknown),
+            (moment, EVERY),
+            (planned, time),
+            say,
+        )
     }
 
     fn paced(
@@ -1012,7 +1289,7 @@ impl Ticker {
         what: String,
         (total, unknown): (u64, usize),
         pace: (Duration, Duration),
-        planned: bool,
+        (planned, time): (bool, Option<String>),
         say: impl Fn(&str, &str) + Send + Sync + 'static,
     ) -> Ticker {
         let shared = Arc::new(Shared {
@@ -1032,7 +1309,7 @@ impl Ticker {
         // the run told its plan, which --json hides
         let sized = shared.first == First::Sized && unknown == 0;
         if shared.first == First::Now || (sized && !planned) {
-            shared.begin(None);
+            shared.begin(time.as_deref());
         } else if sized {
             shared.begun.store(true, Ordering::Relaxed);
         }
@@ -1181,6 +1458,23 @@ fn report(
 mod tests {
     use super::*;
     use crate::output::screen::Screen;
+
+    /// [`measure`]'s counters as one line, with `left` the bar's own time left.
+    fn measured(
+        done: u64,
+        total: Option<u64>,
+        rate: f64,
+        elapsed: Duration,
+        left: Duration,
+        quiet: Option<Duration>,
+        stopping: bool,
+    ) -> String {
+        let timed = Timed {
+            left: Some(left),
+            foreseen: None,
+        };
+        measure((done, total), rate, elapsed, timed, quiet, stopping).said()
+    }
 
     /// a wait for a person's answer counts neither as data that stopped coming nor in the bar's
     /// time: 4 s of waiting in a bar born 5 s ago leave it neither quiet nor 2 s old.
@@ -1391,20 +1685,58 @@ mod tests {
         );
     }
 
+    /// counters as `amount` shows them, ` · ` between them: the count first where the first is a
+    /// size, a rate, which ends in `/s`, then what comes after, the last.
+    fn counters(amount: &str) -> Counters {
+        let parts: Vec<&str> = amount
+            .split(" · ")
+            .filter(|part| !part.is_empty())
+            .collect();
+        let rate = parts.iter().find(|part| part.ends_with("/s"));
+        let count = parts
+            .first()
+            .filter(|part| part.contains('B') && !part.ends_with("/s"));
+        let then = parts
+            .last()
+            .filter(|part| Some(*part) != count && Some(*part) != rate);
+        Counters::new(
+            count.map(|part| (*part).to_owned()),
+            rate.map(|part| (*part).to_owned()),
+            then.map(|part| (*part).to_owned()),
+        )
+    }
+
+    /// [`render`] of a transfer with `bar` as its meter, `percent` done, and `amount` its counters,
+    /// keeping the room they grow to for a total of `total`.
+    fn drawn(
+        name: &str,
+        (bar, percent): (&str, u8),
+        (amount, total): (&str, u64),
+        width: usize,
+        color: bool,
+    ) -> String {
+        let mut counters = counters(amount);
+        counters.steady(Some(total));
+        render(
+            name,
+            "Downloading",
+            Some((bar, Some(percent))),
+            &counters,
+            width,
+            color,
+        )
+    }
+
     #[test]
     fn bars_keep_the_name_and_fit_at_every_fraction() {
+        let mib = 1024 * 1024;
         for color in [false, true] {
             for done in [0, 1, 25, 50, 99, 100, 150] {
                 let bar = meter(done, 100, color);
+                let shown = (bar.as_str(), percent(done, 100));
                 for width in [0, 1, 7, 8, 12, 20, 40, 60, 80, 120] {
-                    let line = render(
-                        "iris.csv",
-                        "Downloading",
-                        &bar,
-                        "12.3/39.4 MiB · 4.1 MiB/s · 7 s left",
-                        width,
-                        color,
-                    );
+                    let amount = ("12.3/39.4 MiB · 4.1 MiB/s · 7 s left", 39 * mib);
+                    let line = drawn("iris.csv", shown, amount, width, color);
                     assert!(
                         console::measure_text_width(&line) <= width,
                         "{width}: {line}"
@@ -1422,30 +1754,28 @@ mod tests {
 
     #[test]
     fn narrow_progress_keeps_the_file_name() {
-        let amount = "1.0/4.0 MiB · 512 KiB/s · 6 s left · 12 s";
-        let bar = "#####---------------";
+        let amount = ("1.0/4.0 MiB · 512 KiB/s · 6 s left", 4 << 20);
+        let bar = ("#####---------------", 25);
         for width in [128, 100, 80, 60, 40, 20, 12, 8] {
-            let line = render("iris.csv", "Downloading", bar, amount, width, false);
+            let line = drawn("iris.csv", bar, amount, width, false);
             assert!(line.contains("iris.csv"), "{width}: {line}");
             assert!(
                 console::measure_text_width(&line) <= width,
                 "{width}: {line}"
             );
         }
-        assert_eq!(
-            render("iris.csv", "Downloading", bar, amount, 8, false),
-            "iris.csv"
-        );
-        let wide = render("iris.csv", "Downloading", bar, amount, 128, false);
+        assert_eq!(drawn("iris.csv", bar, amount, 8, false), "iris.csv");
+        let wide = drawn("iris.csv", bar, amount, 128, false);
         assert!(wide.contains("512 KiB/s"), "{wide}");
         assert!(wide.contains("6 s left"), "{wide}");
     }
 
+    /// a counter keeps its unit, and the time left outlasts the rate and the count.
     #[test]
     fn narrow_progress_never_shows_a_number_without_its_unit() {
-        let amount = "1.0/4.0 MiB · 512 KiB/s · 6 s left";
+        let amount = counters("1.0/4.0 MiB · 512 KiB/s · 6 s left");
         for width in 0..=80 {
-            let line = render("iris.csv", "Downloading", "", amount, width, false);
+            let line = render("iris.csv", "Downloading", None, &amount, width, false);
             let counter = line.rsplit(' ').next().unwrap_or_default();
             assert!(
                 !counter.starts_with(|c: char| c.is_ascii_digit()),
@@ -1453,32 +1783,112 @@ mod tests {
             );
         }
         assert_eq!(
-            render("iris.csv", "Downloading", "", amount, 16, false),
-            "iris.csv 1.0 MiB"
+            render("iris.csv", "Downloading", None, &amount, 28, false),
+            "iris.csv 1.0 MiB · 6 s left"
         );
         assert_eq!(
-            render("iris.csv", "Downloading", "", "512 KiB/4.0 MiB", 16, false),
-            "iris.csv 512 KiB"
+            render("iris.csv", "Downloading", None, &amount, 17, false),
+            "iris.csv 6 s left"
+        );
+        assert_eq!(
+            render(
+                "iris.csv",
+                "Downloading",
+                None,
+                &counters("512 KiB/4.0 MiB · 6 s left"),
+                28,
+                false
+            ),
+            "iris.csv 512 KiB · 6 s left"
         );
     }
 
-    /// a narrow line drops the bar, then the verb, then the name's middle; the counters keep room.
+    /// a hugging face shard's line at 80 and 40 columns once showed no bar, no percent and no time
+    /// left: the name is cut in the middle first, the verb goes, the bar gives way to its percent,
+    /// then the rate, then the count, and the time left stays.
     #[test]
-    fn narrow_progress_drops_decoration_before_facts() {
-        let name = "train-00000-of-00004.parquet";
-        let bar = "#####---------------";
-        let amount = "113.9/190.7 MiB · 47.7 MiB/s · 2 s left";
-        let at = |width| render(name, "Downloading", bar, amount, width, false);
-        assert_eq!(at(101), format!("Downloading {name} {bar} {amount}"));
-        assert_eq!(at(80), format!("Downloading {name} {amount}"));
-        assert_eq!(at(68), format!("{name} {amount}"));
-        let narrow = at(60);
-        assert!(narrow.ends_with(&format!(" {amount}")), "{narrow}");
+    fn narrow_progress_cuts_the_name_before_the_progress() {
+        let name = "tinystories1/data/train-00001-of-00004-5852b56a2bd28fd9.parquet";
+        let bar = ("#################---", 89);
+        let amount = ("211.3/236.7 MiB · 31.5 MiB/s · 1 s left", 248_200_000);
+        let at = |width| drawn(name, bar, amount, width, false);
+        let wide = at(160);
+        assert_eq!(wide, format!("Downloading {name} {} {}", bar.0, amount.0));
+        let roomy = at(120);
+        assert!(roomy.starts_with("Downloading tinystories1/"), "{roomy}");
+        assert!(roomy.contains('~') && roomy.contains(bar.0), "{roomy}");
+        let eighty = at(80);
         assert!(
-            narrow.starts_with("train-") && narrow.contains('~'),
-            "{narrow}"
+            eighty.starts_with("tinystories1/") && eighty.contains('~'),
+            "{eighty}"
         );
-        assert_eq!(console::measure_text_width(&narrow), 60, "{narrow}");
+        assert!(eighty.ends_with(&format!(" 89% {}", amount.0)), "{eighty}");
+        let forty = at(40);
+        assert!(forty.ends_with(" 89% 211.3 MiB · 1 s left"), "{forty}");
+        for width in [160, 120, 80, 40] {
+            assert!(
+                console::measure_text_width(&at(width)) <= width,
+                "{width}: {}",
+                at(width)
+            );
+        }
+    }
+
+    /// the cut in a name once moved as the numbers beside it changed width, so the name jumped
+    /// with each frame: a transfer's counters keep the room they grow to.
+    #[test]
+    fn a_names_cut_stays_put_while_its_counters_grow() {
+        let name = "imdbtest/plain_text/test-00000-of-00001.parquet";
+        let total = 20_447_232;
+        let cut = |amount: &str| {
+            let line = drawn(name, ("#---", 15), (amount, total), 80, false);
+            line.split(' ').next().unwrap_or_default().to_owned()
+        };
+        let early = cut("2.9/19.5 MiB");
+        assert_eq!(early, cut("3.3/19.5 MiB · 979.7 KiB/s · 17 s left"));
+        assert_eq!(early, cut("13.3/19.5 MiB · 1022.9 KiB/s · 7 s left"));
+        assert!(early.contains('~'), "{early}");
+    }
+
+    /// a 6.0 MiB download once moved its name's cut as `0.94/6.0 MiB` became `1.0/6.0 MiB` at 80
+    /// columns, and `0.13 MiB` became `1.0 MiB` at 40, and a time left under a minute moved it
+    /// too: each counter keeps the most room it took on its bar, and a stall's words take theirs
+    /// only while they show.
+    #[test]
+    fn a_names_cut_stays_put_while_its_counters_narrow() {
+        let name = "tinystories1-data-train-00001-of-00004-5852b56a2bd28fd9.parquet";
+        let total = 6 << 20;
+        for width in [80, 40] {
+            let moved = Moved::new(Arc::default());
+            let cut = |done: u64, then: Option<&str>, timed: bool| {
+                let mut counters = Counters {
+                    timed,
+                    ..Counters::new(
+                        (done > 0).then(|| fraction(done, total)),
+                        Some("1.0 MiB/s".to_owned()),
+                        then.map(str::to_owned),
+                    )
+                };
+                counters.steady(Some(total));
+                moved.hold(&mut counters);
+                let meter = Some(("#---", Some(15)));
+                let line = render(name, "Downloading", meter, &counters, width, false);
+                line.split(' ').next().unwrap_or_default().to_owned()
+            };
+            // as a link once read at 40 columns, its time foreseen from its first frame
+            let first = cut(0, Some("under 10 s left"), true);
+            assert!(first.contains('~'), "{width}: {first}");
+            for (done, then) in [
+                (130 << 10, "under 10 s left"),
+                (1 << 20, "1 min 04 s left"),
+                (2 << 20, "59 s left"),
+            ] {
+                assert_eq!(first, cut(done, Some(then), true), "{width}: {done} {then}");
+            }
+            cut(3 << 20, Some("no data for 1 min 05 s"), false);
+            let after = cut(4 << 20, Some("3 s left"), true);
+            assert_eq!(first, after, "{width}: after a stall");
+        }
     }
 
     #[test]
@@ -1490,11 +1900,10 @@ mod tests {
             (1, "~"),
             (0, ""),
         ] {
-            let line = render(
+            let line = drawn(
                 "specimen_replicate_01.fastq.gz",
-                "Downloading",
-                "#####---------------",
-                "1.0/4.0 MiB · 512 KiB/s · 6 s left",
+                ("#####---------------", 25),
+                ("1.0/4.0 MiB · 512 KiB/s · 6 s left", 4 << 20),
                 width,
                 false,
             );
@@ -1513,19 +1922,34 @@ mod tests {
             "mesures_e\u{301}chantillon.csv",
         ] {
             for (bar, amount) in [
-                ("\x1b[36m━━━━━━━━━━━━━━━━━━━━\x1b[0m", "1.0/4.0 MiB · 12 s"),
-                ("", "1.0 MiB · 12 s"),
-                ("", ""),
+                (
+                    Some(("\x1b[36m━━━━━━━━━━━━━━━━━━━━\x1b[0m", Some(25))),
+                    "1.0/4.0 MiB · 6 s left",
+                ),
+                (None, "1.0 MiB · 6 s left"),
+                (None, ""),
             ] {
+                let amount = counters(amount);
+                // the verb, and the bar or nothing, each with its space
+                let around = 12 + if bar.is_some() { 21 } else { 0 };
                 for width in 0..=100 {
-                    let line = render(name, "\x1b[36mDownloading\x1b[0m", bar, amount, width, true);
+                    let line = render(
+                        name,
+                        "\x1b[36mDownloading\x1b[0m",
+                        bar,
+                        &amount,
+                        width,
+                        true,
+                    );
                     assert!(
                         console::measure_text_width(&line) <= width,
                         "{width}: {line}"
                     );
                     assert!(!line.contains('\n'), "{width}: {line}");
-                    let beside =
-                        console::measure_text_width(name) + 1 + console::measure_text_width(amount);
+                    let beside = around
+                        + console::measure_text_width(name)
+                        + 1
+                        + console::measure_text_width(&amount.said());
                     if width >= beside {
                         assert!(line.contains(name), "{width}: {line}");
                     } else if width > 0 {
@@ -1547,7 +1971,7 @@ mod tests {
             "3 files".to_owned(),
             (300, 0),
             pace,
-            true,
+            (true, None),
             say,
         ));
         assert!(heard.lock().unwrap().is_empty());
@@ -1558,7 +1982,7 @@ mod tests {
             "3 files".to_owned(),
             (300, 0),
             pace,
-            false,
+            (false, None),
             say,
         ));
         assert_eq!(*heard.lock().unwrap(), ["Downloading 3 files · 300 B"]);
@@ -1568,7 +1992,7 @@ mod tests {
             "iris.csv".to_owned(),
             (0, 1),
             pace,
-            true,
+            (true, None),
             say,
         );
         assert!(heard.lock().unwrap().is_empty());
@@ -1582,7 +2006,7 @@ mod tests {
             "iris.csv".to_owned(),
             (0, 1),
             pace,
-            true,
+            (true, None),
             say,
         );
         ticker.sized(0, None);
@@ -1595,7 +2019,7 @@ mod tests {
                 "iris".to_owned(),
                 (0, 1),
                 pace,
-                true,
+                (true, None),
                 say,
             ));
             assert_eq!(*heard.lock().unwrap(), [format!("{verb} iris")]);
@@ -1607,7 +2031,14 @@ mod tests {
     fn a_download_batch_says_its_time_once_its_sizes_are_known() {
         let pace = (Duration::from_mins(1), Duration::from_mins(2));
         let (heard, _reported, say) = ear();
-        let ticker = Ticker::paced("Downloading", "2 files".to_owned(), (0, 2), pace, true, say);
+        let ticker = Ticker::paced(
+            "Downloading",
+            "2 files".to_owned(),
+            (0, 2),
+            pace,
+            (true, None),
+            say,
+        );
         ticker.sized(32, None);
         assert!(heard.lock().unwrap().is_empty());
         ticker.sized(64, Some("under 10 s"));
@@ -1629,7 +2060,7 @@ mod tests {
             "10 files".to_owned(),
             (0, 1),
             (hour, hour),
-            false,
+            (false, None),
             say,
         );
         let begun = ticker.begun();
@@ -1645,7 +2076,7 @@ mod tests {
             "10 files".to_owned(),
             (0, 1),
             (hour, hour),
-            false,
+            (false, None),
             say,
         );
         assert!(ticker.shared.as_ref().unwrap().begin(None));
@@ -1666,7 +2097,7 @@ mod tests {
             "3 files".to_owned(),
             (300, 0),
             pace,
-            true,
+            (true, None),
             say,
         ));
         assert!(heard.lock().unwrap().is_empty());
@@ -1681,7 +2112,7 @@ mod tests {
             "3 files".to_owned(),
             (200, 1),
             pace,
-            true,
+            (true, None),
             say,
         );
         ticker.sized(100, None);
@@ -1717,28 +2148,30 @@ mod tests {
         assert_eq!(fraction(9 * 1024, 136 * mib), "0.01/136.0 MiB");
     }
 
+    /// a wait with nothing counted says how long it has lasted, while a transfer once showed
+    /// `1.1/4.2 MiB · 2 s`, its time so far read as time left: a transfer shows no bare time.
     #[test]
     fn a_bar_shows_how_long_it_has_waited_past_two_seconds() {
         let second = Duration::from_secs(1);
         let busy = Some(Duration::ZERO);
         assert_eq!(
-            measure(0, None, 0.0, second, Duration::ZERO, busy, false),
+            measured(0, None, 0.0, second, Duration::ZERO, busy, false),
             ""
         );
         assert_eq!(
-            measure(1024, None, 512.0, 12 * second, Duration::ZERO, busy, false),
-            "1.0 KiB · 512 B/s · 12 s"
+            measured(1024, None, 512.0, 12 * second, Duration::ZERO, busy, false),
+            "1.0 KiB · 512 B/s"
         );
         assert_eq!(
-            measure(0, Some(4096), 0.0, 12 * second, Duration::ZERO, busy, false),
+            measured(0, Some(4096), 0.0, 12 * second, Duration::ZERO, busy, false),
             "12 s"
         );
         assert_eq!(
-            measure(1024, Some(4096), 0.0, second, Duration::ZERO, busy, false),
+            measured(1024, Some(4096), 0.0, second, Duration::ZERO, busy, false),
             "1.0/4.0 KiB"
         );
         assert_eq!(
-            measure(
+            measured(
                 1024,
                 Some(4096),
                 512.0,
@@ -1755,7 +2188,7 @@ mod tests {
     fn a_download_that_stopped_receiving_says_so_instead_of_a_fading_rate() {
         let second = Duration::from_secs(1);
         assert_eq!(
-            measure(
+            measured(
                 1024,
                 Some(4096),
                 300.0,
@@ -1767,7 +2200,7 @@ mod tests {
             "1.0/4.0 KiB · no data for 12 s"
         );
         assert_eq!(
-            measure(
+            measured(
                 0,
                 Some(4096),
                 0.0,
@@ -1779,7 +2212,7 @@ mod tests {
             "no data for 9 s"
         );
         assert_eq!(
-            measure(
+            measured(
                 1024,
                 Some(4096),
                 512.0,
@@ -1792,7 +2225,7 @@ mod tests {
             "two seconds of nothing is a stall to tell"
         );
         assert_eq!(
-            measure(
+            measured(
                 1024,
                 Some(4096),
                 512.0,
@@ -1805,7 +2238,7 @@ mod tests {
             "a second of nothing drops a time left it cannot keep to"
         );
         assert_eq!(
-            measure(
+            measured(
                 1024,
                 Some(4096),
                 512.0,
@@ -1819,13 +2252,110 @@ mod tests {
         );
     }
 
+    /// a batch ending in 15 s once had a file of it needing 29 s on the line under it: a file's bar
+    /// in a batch tells no time left, the batch's bar does. until a bar can tell its own, it says
+    /// about how long fetchloom foresaw the transfer taking.
+    #[test]
+    fn one_time_left_shows_for_a_batch_and_a_foreseen_one_until_then() {
+        let second = Duration::from_secs(1);
+        let mib = 1024 * 1024;
+        let rate = 1.9 * 1_048_576.0;
+        let at = |elapsed, left: Option<Duration>| {
+            let timed = Timed {
+                left,
+                foreseen: Some("about 20 s".to_owned()),
+            };
+            measure(
+                (8 * mib, Some(34 * mib)),
+                rate,
+                elapsed,
+                timed,
+                Some(Duration::ZERO),
+                false,
+            )
+            .said()
+        };
+        assert_eq!(
+            at(4 * second, Some(15 * second)),
+            "8.0/34.0 MiB · 1.9 MiB/s · 15 s left"
+        );
+        assert_eq!(
+            at(2 * second, Some(15 * second)),
+            "8.0/34.0 MiB · about 20 s left",
+            "a rate yet to settle has the time foreseen"
+        );
+        assert_eq!(
+            at(4 * second, None),
+            "8.0/34.0 MiB · 1.9 MiB/s",
+            "a file in a batch"
+        );
+        assert_eq!(at(2 * second, None), "8.0/34.0 MiB");
+        let lengthless = Timed {
+            left: Some(Duration::ZERO),
+            foreseen: Some("about 20 s".to_owned()),
+        };
+        let busy = Some(Duration::ZERO);
+        assert_eq!(
+            measure((0, None), 0.0, second, lengthless, busy, false).said(),
+            "",
+            "a bar yet to learn its length"
+        );
+    }
+
+    /// a bar that waits for another fetchloom or checks the bytes an earlier run kept is no
+    /// transfer, so it never shows the time its download was foreseen to take.
+    #[test]
+    fn a_foreseen_time_shows_only_while_a_bar_downloads() {
+        let moved = Moved::new(Arc::default());
+        *moved.foreseen.lock().unwrap() = Some("about 20 s".to_owned());
+        let second = Duration::from_secs(1);
+        let downloading = moved.timed("Downloading", second);
+        assert_eq!(downloading.foreseen.as_deref(), Some("about 20 s"));
+        assert_eq!(downloading.left, Some(second));
+        for verb in ["Waiting", "Checking"] {
+            assert_eq!(moved.timed(verb, second).foreseen, None, "{verb}");
+        }
+        moved.untimed.store(true, Ordering::Relaxed);
+        assert_eq!(moved.timed("Downloading", second).left, None);
+    }
+
+    /// a link sending its bytes in bursts once had its time left climb between them, 17 s to 20 s
+    /// in 0.3 s: the rate runs up to the last bytes, and the time left counts down from them.
+    #[test]
+    fn a_bursty_links_time_left_only_counts_down() {
+        let moved = Moved::new(Arc::default());
+        let begun = Instant::now();
+        moved.restart(begun);
+        let second = Duration::from_secs(1);
+        moved.mark(begun + second, 0);
+        let length = Some(20 * 1024 * 1024);
+        let mut lefts = Vec::new();
+        // 400 KiB every 0.4 s from a second in, looked at every 0.1 s
+        for burst in 1..=10_u32 {
+            let arrived = begun + second + burst * Duration::from_millis(400);
+            moved.heard_at(arrived);
+            for look in 0..4 {
+                let now = arrived + look * Duration::from_millis(100);
+                let (_, left) = moved.pace(u64::from(burst) * 400 * 1024, length, now);
+                lefts.push(left);
+            }
+        }
+        assert!(lefts.windows(2).all(|pair| pair[1] <= pair[0]), "{lefts:?}");
+        assert!(
+            lefts[0] > Duration::from_secs(19) && lefts[39] > Duration::from_secs(15),
+            "{lefts:?}"
+        );
+    }
+
     /// the bar never says no data came, which would send a person to check the network.
     #[test]
     fn a_download_held_by_the_disk_says_so() {
         let second = Duration::from_secs(1);
         let mib = 1024 * 1024;
         assert_eq!(
-            waiting(680 * mib, Some(800 * mib), None, Some(3 * second)).as_deref(),
+            waiting(680 * mib, Some(800 * mib), None, Some(3 * second))
+                .map(|counters| counters.said())
+                .as_deref(),
             Some("680.0/800.0 MiB · waiting for the disk · 3 s")
         );
         assert_eq!(
@@ -1835,7 +2365,9 @@ mod tests {
         );
         assert_eq!(waiting(680 * mib, Some(800 * mib), None, None), None);
         assert_eq!(
-            waiting(0, None, Some("try 2 of 5".to_owned()), Some(3 * second)).as_deref(),
+            waiting(0, None, Some("try 2 of 5".to_owned()), Some(3 * second))
+                .map(|counters| counters.said())
+                .as_deref(),
             Some("try 2 of 5")
         );
     }
@@ -1845,7 +2377,7 @@ mod tests {
     fn a_full_bar_says_it_waits_for_the_disk() {
         let second = Duration::from_secs(1);
         assert_eq!(
-            measure(
+            measured(
                 57,
                 Some(57),
                 4.0,
@@ -1857,7 +2389,7 @@ mod tests {
             "57/57 B · waiting for the disk · 12 s"
         );
         assert_eq!(
-            measure(
+            measured(
                 57,
                 Some(57),
                 40.0,
@@ -1964,7 +2496,7 @@ mod tests {
         let second = Duration::from_secs(1);
         let mib = 1024 * 1024;
         assert_eq!(
-            measure(
+            measured(
                 74 * mib,
                 Some(300 * mib),
                 4.6 * 1_048_576.0,
@@ -1976,7 +2508,7 @@ mod tests {
             "74.0/300.0 MiB · stopping"
         );
         assert_eq!(
-            measure(
+            measured(
                 0,
                 Some(4096),
                 0.0,
@@ -1988,7 +2520,7 @@ mod tests {
             "stopping"
         );
         assert_eq!(
-            measure(
+            measured(
                 57,
                 Some(57),
                 4.0,
@@ -2000,7 +2532,7 @@ mod tests {
             "57/57 B · stopping"
         );
         assert_eq!(
-            measure(
+            measured(
                 1024,
                 Some(4096),
                 0.0,
@@ -2020,7 +2552,7 @@ mod tests {
         let busy = Some(Duration::ZERO);
         let mib = 1024 * 1024;
         assert_eq!(
-            measure(
+            measured(
                 9 * 1024,
                 Some(136 * mib),
                 2970.0,
@@ -2029,11 +2561,11 @@ mod tests {
                 busy,
                 false
             ),
-            "0.01/136.0 MiB · 2.9 KiB/s · 3 s",
+            "0.01/136.0 MiB · 2.9 KiB/s",
             "three seconds at the start of a slow link cannot tell thirteen hours"
         );
         assert_eq!(
-            measure(
+            measured(
                 9 * mib,
                 Some(136 * mib),
                 2.0 * 1_048_576.0,
@@ -2045,7 +2577,7 @@ mod tests {
             "9.0/136.0 MiB · 2.0 MiB/s · 1 min 04 s left"
         );
         assert_eq!(
-            measure(
+            measured(
                 1024,
                 Some(136 * mib),
                 2970.0,
@@ -2058,7 +2590,8 @@ mod tests {
             "half a minute of a steady slow rate is worth telling"
         );
         let rate = 4.0 * 1_048_576.0;
-        let after = |done, left| measure(done, Some(20 * mib), rate, 5 * second, left, busy, false);
+        let after =
+            |done, left| measured(done, Some(20 * mib), rate, 5 * second, left, busy, false);
         assert_eq!(
             after(13 * mib, Duration::from_millis(1750)),
             "13.0/20.0 MiB · 4.0 MiB/s · 2 s left",
@@ -2085,7 +2618,14 @@ mod tests {
     fn a_wait_without_bytes_says_what_it_waits_for() {
         let (heard, reported, say) = ear();
         let pace = (Duration::from_millis(30), Duration::from_millis(90));
-        let ticker = Ticker::paced("Resolving", "zenodo:1".to_owned(), (0, 1), pace, true, say);
+        let ticker = Ticker::paced(
+            "Resolving",
+            "zenodo:1".to_owned(),
+            (0, 1),
+            pace,
+            (true, None),
+            say,
+        );
         for _ in 0..2 {
             reported.recv_timeout(Duration::from_mins(1)).unwrap();
         }

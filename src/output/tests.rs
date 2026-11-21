@@ -703,6 +703,40 @@ fn report_rows_follow_stdout_alone() {
     json.report("Missing", "data/iris/iris.csv");
 }
 
+/// a status row once broke inside `data.lock` at an 80-column terminal, which got each row whole:
+/// at a terminal a row wraps between words under its verb, as a story line does, and a script
+/// reading a pipe still gets each row on one line.
+#[test]
+fn a_row_wraps_at_a_terminals_width_and_stays_whole_in_a_pipe() {
+    let style = |watched| Style {
+        color: false,
+        unicode: true,
+        interactive: watched,
+        watched,
+        links: false,
+        accessible: false,
+    };
+    let text = "rat · not in data.toml, so `fetchloom sync` takes it out of data.lock";
+    let rows = |output: &Output| {
+        let mut rows = Vec::new();
+        output
+            .write_rows(&mut rows, "Removed", std::iter::once(text))
+            .unwrap();
+        String::from_utf8(rows).unwrap()
+    };
+    let mut terminal = Output::new(style(true), Level::Normal, false, false);
+    terminal.bars = None;
+    terminal.report_color = false;
+    terminal.answer_columns = Some(|| Some(80));
+    assert_eq!(
+        rows(&terminal),
+        "    Removed rat · not in data.toml, so `fetchloom sync` takes it out of\n            data.lock\n"
+    );
+    let mut piped = Output::new(style(false), Level::Normal, false, false);
+    piped.report_color = false;
+    assert_eq!(rows(&piped), format!("    Removed {text}\n"));
+}
+
 /// a placement from bytes the cache held is not a skipped download, and a file a one-off
 /// `get -o` wrote to the cache, then moved out, is not said to be in it still.
 #[test]
@@ -855,6 +889,21 @@ fn a_terminal_without_unicode_gets_the_name_alone() {
         super::pinned_title("0.1.0", "exact data", 80, false, false),
         "fetchloom 0.1.0\nexact data\n\n"
     );
+}
+
+/// under `LANG=C` a cron log once read `Saved retries - not set → 5`, and writing every `→` as
+/// `->` then changed `x→y.csv` in the command a warning suggests: fetchloom's symbols have ascii
+/// forms, its arrow chosen as a line is made, and a name's own letters stay as they are.
+#[test]
+fn a_terminal_that_shows_only_ascii_gets_every_symbol_in_ascii() {
+    let line = "Saved retries \u{b7} a\u{2026} \u{203a} \u{2501} r\u{e9}sum\u{e9}";
+    assert_eq!(
+        super::shown(line, false),
+        "Saved retries - a... > - r\u{e9}sum\u{e9}"
+    );
+    assert_eq!(super::shown(line, true), line);
+    let suggested = "to keep your own, run `fetchloom exclude data/sim/x\u{2192}y.csv`";
+    assert_eq!(super::shown(suggested, false), suggested);
 }
 
 /// `Would` ends where every other verb does, however long its action.
@@ -1215,6 +1264,27 @@ fn telling(interactive: bool) -> Output {
     output
 }
 
+/// a resized terminal once got every later line wrapped for the width the run began at, which the
+/// terminal then broke inside words: each line wraps at the width the terminal has as it is told.
+#[test]
+fn a_line_wraps_at_the_width_the_terminal_has_as_it_is_told() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static WIDTH: AtomicUsize = AtomicUsize::new(200);
+    let output = telling(false).fitted(Some(|| Some(WIDTH.load(Ordering::Relaxed))));
+    let text = "s9.bin - 2.0 MiB in 5.2 s - 393.2 KiB/s";
+    output.step("Downloaded", text);
+    WIDTH.store(30, Ordering::Relaxed);
+    output.step("Downloaded", text);
+    assert_eq!(
+        output.said(),
+        [
+            format!(" Downloaded {text}"),
+            " Downloaded s9.bin - 2.0 MiB\n            in 5.2 s -\n            393.2 KiB/s"
+                .to_owned()
+        ]
+    );
+}
+
 /// plain batch lines wait for answers too, so none writes over a question in accessible output.
 #[test]
 fn lines_told_during_a_question_wait_for_the_answer() {
@@ -1315,6 +1385,42 @@ fn a_wait_for_another_program_counts_on_a_terminal() {
     let none = piped.waiting("Waiting", text);
     assert_eq!(none.told(), None);
     assert_eq!(piped.said(), [format!("    Waiting {text}")]);
+}
+
+/// a wait on an owner record another system wrote lost its verb and, at 80 columns, the middle of
+/// the path to delete, and a ctrl-c erased it: words too long for a line are told whole once, the
+/// live line counting under them.
+#[test]
+fn a_wait_too_long_for_a_line_is_told_whole_and_counts_below() {
+    let owner = "/datadisk/fl-perf/qa-ux/p5-adversary/work/conc/cc/.fetchloom/owner";
+    let text = format!(
+        "for `fetchloom sync` (windows, pid 4242, started 2026-11-19T02:00:00Z) working in this project; if that process is gone, delete {owner}"
+    );
+    let mut terminal = telling(false).fitted(Some(|| Some(80)));
+    terminal.bars = Some(indicatif::MultiProgress::with_draw_target(
+        indicatif::ProgressDrawTarget::term_like(Box::new(Screen::default())),
+    ));
+    let live = terminal.waiting("Waiting", &text);
+    assert_eq!(live.told().as_deref(), Some(""));
+    let said = terminal.said();
+    assert_eq!(said.len(), 1, "{said:?}");
+    let lines: Vec<&str> = said[0].lines().collect();
+    assert!(
+        lines[0].starts_with("    Waiting for `fetchloom sync` (windows, pid 4242,"),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.trim_start() == owner),
+        "{lines:#?}"
+    );
+    assert!(lines.iter().all(|line| line.len() <= 80), "{lines:#?}");
+    let short = "for `fetchloom add` (pid 7) working in this project";
+    let quick = terminal.waiting("Waiting", short);
+    assert_eq!(
+        quick.told().as_deref(),
+        Some(short),
+        "a line that fits stays live"
+    );
 }
 
 /// placing many files once went untold for seconds after `Imported`.
