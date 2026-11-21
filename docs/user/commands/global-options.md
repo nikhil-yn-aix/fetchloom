@@ -16,7 +16,7 @@ Every command takes `-q`, `-v`, `--json`, `--progress`, `--offline`, `--yes`, `-
 | `--mirror <url>` | ask the [mirror](../guides/mirrors.md) at this web address, folder or S3 bucket, as `s3://bucket/prefix`, for pinned files before their sources; repeat it for more. these come before the mirrors the settings name |
 | `--no-config` | leave the [settings file](../reference/environment.md#settings-file) unread for this run, also one that would stop it, so its values give way to the variables and defaults; `settings` says the file was bypassed. `FETCHLOOM_NO_CONFIG=1` does the same. data.toml, data.lock and keys are read as always |
 | `-n`, `--dry-run` | with `add`, `remove`, `exclude`, `sync`, `lock` and `cache gc`, plan project and cache changes without applying them; sources may still be asked what a link holds. with `get`, tell what would be fetched and where it would land, and write nothing. with `push`, say what would be copied to the mirror, and copy nothing. explicit `FETCHLOOM_TRACE` output is still written |
-| `-h` | print the short help, including after a command: examples and the commands and options used most, or a command's usage, examples and own options, then where the rest is |
+| `-h` | print the short help, which fits a 24-row screen, including after a command: examples, the commands a newcomer uses first and where the R and python helpers are, or a command's usage, examples and the options used most, then where the rest is |
 | `--help` | print the whole help, including after a command. the first of `-h` and `--help` on a line decides |
 | `-V`, `--version` | print the version; with `-v`, also the OS, the architecture, the git commit the build came from and the cache folder; root-level option |
 
@@ -35,7 +35,7 @@ fetchloom help --json
 |---|---|---|
 | `help concepts` | explain data.toml, data.lock, the cache and sync, with an analogy, then mirrors and how to edit a dataset's files | learn the [project model](../concepts/README.md) |
 | `help environment`, `help exit-codes` | summarize settings, or explain what each exit code means | the [environment](../reference/environment.md) and [exit code](../reference/exit-codes.md) pages have the details |
-| `help agents` | sum up what a script or an AI agent relies on: the JSON document, the kind each exit code means, which `fix` is safe to run, when nothing asks a question, and which commands change nothing | the [AI agents](../guides/ai-agents.md) guide and [JSON output](../reference/json-output.md) have the details |
+| `help agents` | sum up what a script or an AI agent relies on: the JSON document, the kind each exit code means, which `fix` is safe to run, when nothing asks a question, and which commands change nothing | the [AI agents](../guides/ai-agents.md) and [scripting](../guides/scripts.md) guides, and [JSON output](../reference/json-output.md), have the details |
 | `help <command>` | show a command's help | check syntax at the terminal |
 
 ## project discovery

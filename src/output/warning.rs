@@ -88,6 +88,8 @@ pub(crate) enum Warning {
     /// a merge kept one side's entry of a dataset, which the other side writes differently
     /// only in comments or spacing.
     MergeFormatting,
+    /// a side a person chose in a merge left out the other side's change of a dataset.
+    MergeLeftOut,
     /// after a merge, neither side's data.lock pins datasets as data.toml now asks.
     MergeUnpinned,
     /// a mirror holds a damaged copy, so it was not used.
@@ -124,8 +126,6 @@ pub(crate) enum Warning {
     PlaceOverwritten,
     /// a dataset's `path` makes a folder named like the one file it holds.
     PlacePathFolder,
-    /// files fetchloom placed were deleted or moved, so they were put back.
-    PlacePutBack,
     /// a changed file was put back as data.lock pins it.
     PlaceRestored,
     /// a file `sync --force` moved out of the way could not go back, so it is kept under a hidden
@@ -209,6 +209,7 @@ impl Warning {
             Warning::LockListMissing => "lock.list_missing",
             Warning::LockStalePart => "lock.stale_part",
             Warning::MergeFormatting => "merge.formatting",
+            Warning::MergeLeftOut => "merge.left_out",
             Warning::MergeUnpinned => "merge.unpinned",
             Warning::MirrorDamaged => "mirror.damaged",
             Warning::MirrorSkipped => "mirror.skipped",
@@ -226,7 +227,6 @@ impl Warning {
             Warning::PlaceLeftBehind => "place.left_behind",
             Warning::PlaceOverwritten => "place.overwritten",
             Warning::PlacePathFolder => "place.path_folder",
-            Warning::PlacePutBack => "place.put_back",
             Warning::PlaceRestored => "place.restored",
             Warning::PlaceSetAside => "place.set_aside",
             Warning::PlaceUnportable => "place.unportable",
@@ -305,6 +305,7 @@ mod tests {
             LockListMissing,
             LockStalePart,
             MergeFormatting,
+            MergeLeftOut,
             MergeUnpinned,
             MirrorDamaged,
             MirrorSkipped,
@@ -322,7 +323,6 @@ mod tests {
             PlaceLeftBehind,
             PlaceOverwritten,
             PlacePathFolder,
-            PlacePutBack,
             PlaceRestored,
             PlaceSetAside,
             PlaceUnportable,

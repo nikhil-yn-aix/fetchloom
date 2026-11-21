@@ -530,7 +530,8 @@ fn exclude_and_remove_point_at_each_other() -> Result {
     Ok(())
 }
 
-/// data.lock still pins the file, and the warning says how to leave one out for good.
+/// data.lock still pins the file, so a sync puts it back as its own work, never as a warning, which
+/// `-q` would keep, and a hint says how to leave one out for good.
 #[test]
 fn a_sync_says_it_puts_back_files_someone_deleted() -> Result {
     let sandbox = Sandbox::new()?;
@@ -542,7 +543,17 @@ fn a_sync_says_it_puts_back_files_someone_deleted() -> Result {
     ok(&output)?;
     let stderr = text(&output.stderr)?;
     assert!(
-        stderr.contains("warning: put back data/pets/images/dog_010_corrupt.png, which was deleted or moved, since data.lock pins it\n  help: there is nothing to do: each sync puts back the files data.lock pins; to leave a file out for good, run `fetchloom exclude data/pets/images/dog_010_corrupt.png`\n"),
+        stderr.contains("   Put back data/pets/images/dog_010_corrupt.png, which was deleted or moved, since data.lock pins it\n  hint: to leave a file out for good, run `fetchloom exclude data/pets/images/dog_010_corrupt.png`\n"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("warning: put back"), "{stderr}");
+    assert_eq!(fs::read(&dog)?, b"broken");
+    delete(&dog)?;
+    let quiet = sandbox.run(&["-q", "sync"])?;
+    ok(&quiet)?;
+    let stderr = text(&quiet.stderr)?;
+    assert!(
+        !stderr.contains("put back") && !stderr.contains("Put back"),
         "{stderr}"
     );
     assert_eq!(fs::read(&dog)?, b"broken");
@@ -561,12 +572,11 @@ fn a_sync_says_it_puts_back_files_someone_deleted() -> Result {
         json!(["data/pets/images/cat_001.png", "data/pets/labels.csv"])
     );
     assert_eq!(document["result"]["placement"]["placed"], 2);
-    // a drive that cannot link warns of that too, so the warning is found, not counted
-    let warning = "put back 2 files that were deleted or moved, since data.lock pins them: data/pets/images/cat_001.png, data/pets/labels.csv; there is nothing to do: each sync puts back the files data.lock pins; to leave a file out for good, run `fetchloom exclude data/pets/images/cat_001.png`";
+    // a drive that cannot link warns of that, so only a warning of putting back is looked for
     assert!(
-        crate::support::warned(&document)
+        !crate::support::warned(&document)
             .iter()
-            .any(|told| *told == warning),
+            .any(|told| told.contains("put back")),
         "{}",
         document["warnings"]
     );
@@ -574,7 +584,7 @@ fn a_sync_says_it_puts_back_files_someone_deleted() -> Result {
     Ok(())
 }
 
-/// the warning names the exclude that leaves the folder out; a deleted dataset or data folder is a
+/// the hint names the exclude that leaves the folder out; a deleted dataset or data folder is a
 /// fresh start, told only as a missing folder.
 #[test]
 fn a_sync_names_a_deleted_folder_once_and_refills_a_deleted_dataset_quietly() -> Result {
@@ -585,7 +595,7 @@ fn a_sync_names_a_deleted_folder_once_and_refills_a_deleted_dataset_quietly() ->
     ok(&output)?;
     let stderr = text(&output.stderr)?;
     assert!(
-        stderr.contains("warning: put back the 3 files in data/tree/sub/, which was deleted or moved, since data.lock pins them\n  help: there is nothing to do: each sync puts back the files data.lock pins; to leave a folder out for good, run `fetchloom exclude data/tree/sub`\n"),
+        stderr.contains("   Put back the 3 files in data/tree/sub/, which was deleted or moved, since data.lock pins them\n  hint: to leave a folder out for good, run `fetchloom exclude data/tree/sub`\n"),
         "{stderr}"
     );
     for gone in [folder.clone(), sandbox.work().join("data")] {
@@ -698,6 +708,59 @@ fn a_folder_of_a_downloaded_dataset_leaves_as_one_pattern() -> Result {
     ok(&locked)?;
     assert_eq!(json(&locked)?["work"]["requests"], 0);
     assert_eq!(routes.requests().len(), asked);
+    Ok(())
+}
+
+/// a folder left out whole takes out of select each pattern that chose only files inside it, so
+/// data.toml never asks for files it leaves out, and says so; one choosing files elsewhere stays.
+#[cfg(debug_assertions)]
+#[test]
+fn a_folder_left_out_takes_the_select_patterns_inside_it_along() -> Result {
+    use crate::buckets::{s3_listing, s3_page};
+    use crate::support::md5_hex;
+    let sandbox = Sandbox::new()?;
+    let base = "/s3.amazonaws.com/openneuro.org/";
+    let objects: [(&str, &[u8]); 4] = [
+        ("ds000001/README", b"a tiny dataset\n"),
+        ("ds000001/sub-01/anat.tsv", b"anat\n"),
+        ("ds000001/sub-02/anat.tsv", b"other anat\n"),
+        ("ds000001/sub-02/func.tsv", b"other func\n"),
+    ];
+    let mut routes = vec![(s3_listing(base, "ds000001/", None), s3_page(&objects, None))];
+    for (key, body) in objects {
+        routes.push((
+            format!("{base}{key}"),
+            file(body, &format!("\"{}\"", md5_hex(body))),
+        ));
+    }
+    let routes = crate::support::Routes::start(routes)?;
+    let run = |arguments: &[&str]| {
+        sandbox
+            .command(arguments)
+            .env("FETCHLOOM_TEST_HOSTS", &routes.url)
+            .output()
+    };
+    ok(&run(&[
+        "add",
+        "s3://openneuro.org/ds000001/",
+        "--select",
+        "sub-01/**",
+        "--select",
+        "sub-02/func.tsv",
+    ])?)?;
+    let output = run(&["exclude", "data/ds000001/sub-02"])?;
+    ok(&output)?;
+    assert!(
+        text(&output.stderr)?.contains("   Excluded 1 file of ds000001 in data.toml and data.lock\n            select no longer asks for \"sub-02/func.tsv\", whose files are all left out\n"),
+        "{}",
+        text(&output.stderr)?
+    );
+    let manifest = fs::read_to_string(sandbox.work().join("data.toml"))?;
+    assert!(
+        manifest.contains("select = [\"sub-01/**\"]\nexclude = [\"sub-02/**\"]\n"),
+        "{manifest}"
+    );
+    ok(&run(&["sync", "--locked"])?)?;
     Ok(())
 }
 

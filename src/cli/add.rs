@@ -349,9 +349,12 @@ fn request(args: &mut Add, project: &Project, mirrored: bool) -> Result<Request,
     if let Some(refused) = output_gone(&link, project, mirrored) {
         return Err(refused);
     }
-    // with --as, a folder of the project is pinned where it is, as `add data/processed --as
-    // processed` reads; without it, the word may be search words too
-    if local::is_path(&link) || (args.name.is_some() && names_project_folder(&link, project)) {
+    // with --as, a folder of the project a bare word names is pinned where it is, as `add results
+    // --as results` reads; without it, a bare word may be search words too
+    if local::is_path(&link)
+        || (args.name.is_some() && names_project_folder(&link, project))
+        || written_here(&link)
+    {
         if args.no_sync {
             // a mistyped path is told first, as an add without --no-sync tells it
             let here = std::env::current_dir()
@@ -363,6 +366,17 @@ fn request(args: &mut Add, project: &Project, mirrored: bool) -> Result<Request,
     }
     super::search::refuse_local(&link, true)?;
     Ok(Request::Link(link))
+}
+
+/// whether `word`, which is no path as typed, names a file or folder here and holds what no
+/// dataset's name can, a `/` or `\` between names or a file type, so no search could mean it:
+/// `data/processed` is `./data/processed`, while a bare `iris` beside a folder may be search words.
+fn written_here(word: &str) -> bool {
+    let word = word.trim();
+    let written = word.contains(['/', '\\']) || local::reads_as_path(word);
+    written
+        && !word.contains(':')
+        && std::env::current_dir().is_ok_and(|here| local::here(word, &here).is_some())
 }
 
 /// whether `word`, which is no path as typed, names a folder inside `project`, the one the add
@@ -594,37 +608,84 @@ async fn before_holding(
 }
 
 /// asks before starting a project in `root` when it is the home folder or a disk's root, which
-/// take in far more than one project's folders. with nobody to ask it refuses, unless `--yes`.
+/// take in far more than one project's folders, or when a folder below holds a project already,
+/// which the new one would wrap. with nobody to ask it refuses, unless `--yes`.
 fn start_here(context: &Context, root: &Path, home: Option<&Path>) -> Result<(), Error> {
-    let what = if root.parent().is_none() {
-        "the root of a disk"
-    } else if home.is_some_and(|home| same_file::is_same_file(home, root).unwrap_or(false)) {
-        "your home folder"
-    } else {
-        return Ok(());
-    };
     if context.yes {
         return Ok(());
     }
-    let why = format!(
-        "{} is {what}, and a project there takes in every folder below it",
-        root.display()
-    );
+    let what = if root.parent().is_none() {
+        Some("the root of a disk")
+    } else if home.is_some_and(|home| same_file::is_same_file(home, root).unwrap_or(false)) {
+        Some("your home folder")
+    } else {
+        None
+    };
+    let below = super::project::projects_below(root);
+    let (why, question) = match what {
+        None if below.is_empty() => return Ok(()),
+        Some(what) => (
+            format!(
+                "{} is {what}, and a project there takes in every folder below it",
+                root.display()
+            ),
+            start_question(root, what),
+        ),
+        None => {
+            let (named, held, them) = held_below(&below);
+            (
+                format!(
+                    "{named} below {} {held} already, so fetchloom did not start another project around {them}",
+                    root.display()
+                ),
+                format!(
+                    "{named} below this folder {held} already.\nstart another project here, around {them}?"
+                ),
+            )
+        }
+    };
     // the command runs again from that new folder, so a relative path in it starts one further up
-    let again = super::typed::one_folder_down().map_or_else(
+    let down = super::typed::one_folder_down();
+    let again = down.as_ref().map_or_else(
         || "run the command again".to_owned(),
         |line| format!("run `{line}` again"),
     );
-    let elsewhere = format!(
-        "make a folder for the project and go into it, such as with `mkdir my-project` and `cd my-project`, then {again}"
-    );
+    // a line naming paths from here would miss them from a folder further down
+    let there = |folder: &str| {
+        down.as_ref().filter(|_| !folder.contains('/')).map_or_else(
+            || "add from there".to_owned(),
+            |line| format!("run `{line}` again"),
+        )
+    };
+    let first = below.iter().flatten().next();
+    let elsewhere = match (below.len(), first) {
+        (0, _) => format!(
+            "make a folder for the project and go into it, such as with `mkdir my-project` and `cd my-project`, then {again}"
+        ),
+        (1, Some(one)) => format!(
+            "to add to the project in {one}/, go into its folder with `cd {}`, then {}",
+            crate::suggested::shell_folder(one),
+            there(one)
+        ),
+        (_, Some(first)) => format!(
+            "to add to one of those projects, go into its folder, as with `cd {}`, then {}",
+            crate::suggested::shell_folder(first),
+            there(first)
+        ),
+        (1, None) => {
+            "to add to the project below, go into its folder and add from there".to_owned()
+        }
+        (_, None) => {
+            "to add to one of the projects below, go into its folder and add from there".to_owned()
+        }
+    };
     let cancel = format!(
         "starting a project in {}, so nothing changed",
         root.display()
     );
     match context
         .output
-        .ask_yes_no(&start_question(root, what), false)
+        .ask_yes_no(&question, false)
         .map_err(|error| error.cancelling(&cancel))?
     {
         Some(true) => Ok(()),
@@ -648,6 +709,16 @@ fn start_question(root: &Path, what: &str) -> String {
         "{} is {what}.\na project there takes in every folder below it. start one anyway?",
         root.display()
     )
+}
+
+/// how a question names `below`, the folders below that hold a project: the folders, what they
+/// hold, and the word for them.
+fn held_below(below: &[Option<String>]) -> (String, &'static str, &'static str) {
+    let named = super::project::named_below(below);
+    match (below.len(), named.as_slice()) {
+        (1, [one]) => (one.clone(), "holds a project", "it"),
+        (_, many) => (units::listed(many, "and"), "hold projects", "them"),
+    }
 }
 
 /// `error`, saying what state the project is in when a stop ended the add. `restored` says whether
@@ -1579,7 +1650,7 @@ pub(super) fn render_add(
 ) {
     tell_started(work, starting);
     tell_marked(&work.context.output, placed);
-    tell_added(work, manifest, added, here, (private, list));
+    tell_added(work, manifest, added, here, starting, (private, list));
 }
 
 fn tell_started(work: &Loop<'_>, starting: bool) {
@@ -1608,8 +1679,9 @@ fn private_origins<'r>(
 
 /// the last lines of an add: a warning for each `private` origin the settings do not list, since
 /// typing its link trusted it for this run alone, then what to commit, the `list` in the project
-/// the add read among it, and what a clone runs.
-fn close(work: &Loop<'_>, private: &[url::Origin], list: Option<&str>) {
+/// the add read among it, and what a clone runs. the files of `imported`, a dataset of files from
+/// this machine, reach a clone only through a mirror, so the line names the push that fills one.
+fn close(work: &Loop<'_>, private: &[url::Origin], list: Option<&str>, imported: Option<&str>) {
     let context = work.context;
     let unlisted: Vec<&url::Origin> = private
         .iter()
@@ -1654,6 +1726,18 @@ fn close(work: &Loop<'_>, private: &[url::Origin], list: Option<&str>) {
         ),
         None => committed(work.project).to_owned(),
     };
+    if let Some(name) = imported {
+        let to = if context.settings.push_to.value.is_some() {
+            ""
+        } else {
+            " --to <folder>"
+        };
+        context.output.next(&format!(
+            "commit {committed}; the files of {name} are in this machine's cache only, so to share them, push them to a mirror with `{}`",
+            super::project::command(&format!("push {name}{to}"))
+        ));
+        return;
+    }
     // a clone is never told to paste a command that lets a link-local or metadata address in
     let pasted: Vec<&url::Origin> = private
         .iter()
@@ -1913,6 +1997,7 @@ fn tell_added(
     manifest: &Manifest,
     (name, has_files): (&str, bool),
     here: &Path,
+    starting: bool,
     (private, list): (&[url::Origin], Option<&str>),
 ) {
     if has_files {
@@ -1924,13 +2009,37 @@ fn tell_added(
             "scripts can find it with `{}`",
             super::project::command(&format!("path {name}"))
         ));
+        if starting {
+            tell_read_only(&work.context.output, manifest, name);
+        }
     } else {
         work.context.output.done(
             "Added",
             &format!("{name}, its archives contain no regular files"),
         );
     }
-    close(work, private, list);
+    let imported = manifest
+        .datasets
+        .get(name)
+        .is_some_and(manifest::Entry::is_import);
+    close(work, private, list, imported.then_some(name));
+}
+
+/// why the files of `name` are read-only, and how to edit or delete them, for a person at a
+/// terminal, who meets them as an editor's permission denied or `rm -r` asking about each file.
+/// a script needs no telling, and the first add of a project tells it once.
+fn tell_read_only(output: &Output, manifest: &Manifest, name: &str) {
+    let writable = manifest
+        .datasets
+        .get(name)
+        .is_none_or(|entry| entry.copy || entry.is_output());
+    if writable || !output.shows_next() {
+        return;
+    }
+    output.hint(&format!(
+        "its files are read-only, which protects the cache's copy: to edit them, set copy = true for {name} in data.toml; to delete them, run `{}`",
+        super::project::command(&format!("remove {name}"))
+    ));
 }
 
 /// `path`, relative to the project's folder, as it reads from `here`, a folder inside it.
@@ -2517,6 +2626,42 @@ mod tests {
         context.yes = true;
         assert!(start_here(&context, root, None).is_ok());
         assert!(start_here(&context, dir.path(), Some(dir.path())).is_ok());
+    }
+
+    /// a new project would wrap the one in a folder below, which the person more likely meant, so
+    /// with nobody to ask the add refuses and names that folder, unless --yes.
+    #[test]
+    fn starting_a_project_around_another_asks_first() {
+        let style = Style {
+            color: false,
+            unicode: false,
+            interactive: false,
+            watched: false,
+            links: false,
+            accessible: false,
+        };
+        let mut context = Context::new(Output::new(style, Level::Quiet, false, false));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("myproj")).unwrap();
+        assert!(start_here(&context, dir.path(), None).is_ok());
+        std::fs::write(dir.path().join("myproj").join(manifest::FILE), "").unwrap();
+        let refused = start_here(&context, dir.path(), None).unwrap_err();
+        assert_eq!(refused.kind, Kind::Unconfirmed);
+        assert_eq!(
+            refused.message,
+            format!(
+                "myproj/ below {} holds a project already, so fetchloom did not start another project around it",
+                dir.path().display()
+            )
+        );
+        assert_eq!(
+            refused.help.as_deref(),
+            Some(
+                "to add to the project in myproj/, go into its folder with `cd myproj`, then add from there, or add --yes to start the project there anyway"
+            )
+        );
+        context.yes = true;
+        assert!(start_here(&context, dir.path(), None).is_ok());
     }
 
     /// the counts are of system files an import skips and links one add with `--as` was given.

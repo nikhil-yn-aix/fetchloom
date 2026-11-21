@@ -110,6 +110,51 @@ fn clone_of(sandbox: &Sandbox) -> Result<std::path::PathBuf> {
     Ok(clone)
 }
 
+/// the files of an import are in this machine's cache alone, so the closing line names the push
+/// that shares them rather than a plain sync, and a clone syncs them from the mirror it fills.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_import_names_the_push_a_clone_needs() -> Result {
+    let sandbox = Sandbox::new()?;
+    flowers(&sandbox)?;
+    let Some(screen) = sandbox.on_a_terminal(&["add", "../flowers"])? else {
+        return Ok(());
+    };
+    assert!(
+        screen.contains("\n  next: commit data.toml and data.lock; the files of flowers are in this machine's cache only, so to share them, push them to a mirror with `fetchloom push flowers --to <folder>`\n"),
+        "{screen}"
+    );
+    assert!(!screen.contains("anyone who clones"), "{screen}");
+    let mirror = sandbox.folder("mirror")?;
+    let mirror = mirror.to_str().ok_or("the mirror's path is not text")?;
+    ok(&sandbox.run(&["push", "flowers", "--to", mirror, "--yes"])?)?;
+    let clone = clone_of(&sandbox)?;
+    let synced = sandbox
+        .command_in(&clone, &["sync", "--mirror", mirror])
+        .env("FETCHLOOM_CACHE", sandbox.folder("another-cache")?)
+        .output()?;
+    ok(&synced)?;
+    assert_eq!(
+        fs::read(clone.join("data/flowers/sepals.csv"))?,
+        b"length,width\n5.1,3.5\n"
+    );
+    // with a mirror to push to set, the push needs no folder
+    let set = sandbox.folder("set")?;
+    let set = set.to_str().ok_or("the folder's path is not text")?;
+    let mut command = sandbox.command(&["-C", set, "add", "../flowers"]);
+    command.env("FETCHLOOM_PUSH_TO", mirror);
+    let Some(screen) = sandbox.on_a_terminal_running(&command)? else {
+        return Ok(());
+    };
+    assert!(
+        screen.contains(&format!(
+            "push them to a mirror with `fetchloom -C {set} push flowers`\n"
+        )),
+        "{screen}"
+    );
+    Ok(())
+}
+
 #[test]
 fn a_clone_without_the_bytes_recovers_by_copying_them() -> Result {
     let sandbox = Sandbox::new()?;
@@ -545,27 +590,15 @@ fn a_folder_that_holds_the_project_or_a_datasets_files_is_refused() -> Result {
 }
 
 /// data a project keeps in data/ already, as cookiecutter's data/raw, is pinned where it is, as
-/// an output: its files stay, writable, and a teammate gets them at data/raw. its bare name may
-/// be search words too, so without --as it is refused with the line that adds it.
+/// an output: its files stay, writable, and a teammate gets them at data/raw. no dataset's name
+/// holds a `/`, so the folder is the one meant, typed with `./` or without.
 #[test]
 fn data_already_in_the_data_folder_is_pinned_where_it_is() -> Result {
     let sandbox = Sandbox::new()?;
     let work = sandbox.work();
     fs::create_dir_all(work.join("data/raw"))?;
     fs::write(work.join("data/raw/visits.csv"), b"id\n1\n")?;
-    let output = sandbox.run(&["--json", "add", "data/raw"])?;
-    assert_eq!(output.status.code(), Some(2), "{}", text(&output.stdout)?);
-    let error = &json(&output)?["errors"][0];
-    assert_eq!(
-        error["message"],
-        "\"data/raw\" is a folder here, so fetchloom did not search for it"
-    );
-    assert_eq!(
-        error["help"],
-        "run `fetchloom add ./data/raw` to pin it, or `fetchloom search data/raw` to search"
-    );
-    assert!(!work.join("data.toml").exists());
-    let added = sandbox.run(&["add", "./data/raw"])?;
+    let added = sandbox.run(&["add", "data/raw"])?;
     assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
     assert_eq!(
         fs::read_to_string(work.join("data.toml"))?,
@@ -575,6 +608,13 @@ fn data_already_in_the_data_folder_is_pinned_where_it_is() -> Result {
     assert!(
         !work.join("data/raw/raw").exists(),
         "never nested in itself"
+    );
+    let again = sandbox.run(&["add", "./data/raw"])?;
+    let stderr = text(&again.stderr)?;
+    assert_eq!(again.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("Ok raw is pinned as data/raw holds it"),
+        "{stderr}"
     );
     Ok(())
 }

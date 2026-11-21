@@ -12,7 +12,7 @@ cd iris-study
 fetchloom add iris
 ```
 
-fetchloom searches hugging face, kaggle, zenodo, GEO and openneuro for iris and shows a list. move to `hf:datasets/scikit-learn/iris` with the arrow keys and press enter. to skip the list, give the dataset's link instead:
+fetchloom searches hugging face, kaggle, zenodo, GEO and openneuro for iris and shows a list. move to `hf:datasets/scikit-learn/iris` with the arrow keys and press enter. the dataset takes its name from the one you pick, so another pick gets another name, such as `iris-species` for kaggle's `uciml/iris`; the `Added` line says which. to skip the list, give the dataset's link instead:
 
 ```sh
 fetchloom add https://huggingface.co/datasets/scikit-learn/iris
@@ -56,6 +56,8 @@ fetchloom path iris/Iris.csv
 ```
 
 `fetchloom list` shows every dataset in the project with its size and folder.
+
+the files are read-only, which protects the cache's copy, so an editor says permission denied and `rm -r data` asks before each file. to edit a dataset's files, set `copy = true` for it in data.toml, as [edit input files](../guides/edit-input-files.md) shows; to delete them, run `fetchloom remove iris`, as [undo](#undo) shows.
 
 ## restore it somewhere else
 

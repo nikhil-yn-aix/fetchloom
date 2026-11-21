@@ -37,13 +37,15 @@ fetchloom add [options] -i <file>
 
 ## what happens
 
-1. find the nearest project, or start one in the current folder, which a closing `Started a project in <folder>` line names. in your home folder or at the root of a disk, where a project would take in every folder below it, `add` asks first; without a terminal it refuses unless `--yes` is given. its help suggests a folder of its own, `mkdir my-project` and `cd my-project`, and repeats your command for that folder, each relative path one folder further up, as `fetchloom add ../stuff` for `fetchloom add ./stuff`.
+1. find the nearest project, or start one in the current folder, which a closing `Started a project in <folder>` line names. in your home folder or at the root of a disk, where a project would take in every folder below it, `add` asks first; without a terminal it refuses unless `--yes` is given. its help suggests a folder of its own, `mkdir my-project` and `cd my-project`, and repeats your command for that folder, each relative path one folder further up, as `fetchloom add ../stuff` for `fetchloom add ./stuff`. a folder whose folders up to three below hold a project already is asked about the same way, since a new project would wrap that one, as `myproj/ below this folder holds a project already. start another project here, around it? [y/N]`; the help then names that project's folder, as `cd myproj`, rather than a new one.
 2. resolve the reference, filter its files and choose a dataset name. a `Resolved` line names what the reference resolved to, and counts the files kept, as `1 of 4 files`, when a file link, `--select` or `--exclude` keeps fewer than the source lists. [webdataset shards](../reference/archives.md#webdataset-shards) get a hint before anything downloads.
 3. download the new dataset's files the cache lacks, with the project still as it was.
 4. write the entry in `data.toml`, pin its files in `data.lock` and place them. entries are kept in name order, so two people adding different datasets rarely change the same lines. every other dataset keeps its pin and files as they are, even one whose entry changed or whose files are not here, as in a fresh clone, so a link of another dataset that no longer answers never stops the add: `fetchloom sync` does the rest.
 5. put a `.gitignore` in the dataset's folder before its files land, which keeps them out of git, in a git repository or not, so a later `git init` leaves the data out. fetchloom never edits the project's own `.gitignore`.
 
 below a project's folder, `add` works on that project, says `using the project in <folder>` once at a terminal, and gives the dataset's folder from where you stand, such as `../data/iris`. the search for a project stops at a git repository, so in a repository with no `data.toml` of its own, `add` starts a project there, as [finding the project](../reference/project-folder.md#finding-the-project) explains. there is no `init` command: `fetchloom init` is a usage error, exit 2, whose help says `add` starts a project.
+
+at a terminal, the add that starts a project also says its files are read-only, which protects the cache's copy, and how to edit them, with `copy = true` in data.toml, or delete them, with `fetchloom remove <name>`.
 
 stderr for a single-file addition in a new project, from a test snapshot, where `[time]` stands for the duration and `[sandbox]` for the test's folder:
 
@@ -81,7 +83,7 @@ a failed add puts `data.toml` and `data.lock` back as they were, or removes them
 
 ## files on this machine
 
-a path, such as `./flowers`, `../shared/flowers`, `/data/flowers`, `~/flowers`, `C:\data\flowers` or a `file:` link, imports the files there: every plain file in a folder, or one file. data.toml gets `ref = "local"`, never the path, which would mean nothing on a teammate's machine and would say where your files are. data.lock pins each file by its path below the folder, its size and its SHA-256, with an empty `url`. a plain word that names a folder here, such as `iris` beside an `iris` folder, is neither imported nor searched: `"iris" is a folder here, so fetchloom did not search for it` exits 2, and its help offers `fetchloom add ./iris` and `fetchloom search iris`. a word written as a path that names nothing here, such as `flowerz/` or `visits.csv`, is never searched either: it exits 2 with the near name, as [search](search.md#choosing-a-dataset) shows.
+a path, such as `./flowers`, `../shared/flowers`, `/data/flowers`, `~/flowers`, `C:\data\flowers` or a `file:` link, imports the files there: every plain file in a folder, or one file. data.toml gets `ref = "local"`, never the path, which would mean nothing on a teammate's machine and would say where your files are. data.lock pins each file by its path below the folder, its size and its SHA-256, with an empty `url`. a plain word that names a folder here, such as `iris` beside an `iris` folder, is neither imported nor searched: `"iris" is a folder here, so fetchloom did not search for it` exits 2, and its help offers `fetchloom add ./iris` and `fetchloom search iris`. a word written as a path, with a `/` or `\` between names, a `/` at its end or a file type, can be no dataset's name: one that names a file or folder here is that path, so `data/processed` adds what `./data/processed` does, and one that names nothing here, such as `flowerz/` or `visits.csv`, is never searched either: it exits 2 with the near name, as [search](search.md#choosing-a-dataset) shows.
 
 the files are copied into the cache and hashed as they are copied, as many at once as [`FETCHLOOM_THREADS`](../reference/environment.md) allows. on linux, a disk that clones files, such as btrfs or xfs, gets a clone that shares the file's blocks; elsewhere the cache holds a copy, so on ext4 the files take their room twice until you remove the folder. your files are only read, never changed, moved or linked, since a link to the cache's copy would make them read-only. an import bigger than the free space on the cache's disk asks first, as a big download does. everyone who can read the cache can read what you import, which is only you unless you made it [one cache for a whole lab](../guides/clusters.md#one-cache-for-a-whole-lab). stderr from a project whose data.toml already existed:
 
@@ -91,7 +93,13 @@ the files are copied into the cache and hashed as they are copied, as many at on
   hint: scripts can find it with `fetchloom path flowers`
 ```
 
-the folder stays where it was. inside a git repository, where `git add .` would commit the raw data, maybe to a public remote, the import warns, `git.import_in_tree` in `--json`, unless .gitignore leaves the folder out already:
+the folder stays where it was. the files are in this machine's cache only, so a clone's sync cannot get them until you push them to a [mirror](../guides/mirrors.md) the clone reads. at a terminal, the closing line says so and names the push, without `--to` when the `push_to` setting names the mirror:
+
+```text
+  next: commit data.toml and data.lock; the files of flowers are in this machine's cache only, so to share them, push them to a mirror with `fetchloom push flowers --to <folder>`
+```
+
+inside a git repository, where `git add .` would commit the raw data, maybe to a public remote, the import warns, `git.import_in_tree` in `--json`, unless .gitignore leaves the folder out already:
 
 ```text
 warning: ./flowers is still in the project, and git will take it
@@ -104,11 +112,11 @@ a folder of many files takes a while to read before anything is copied, so a ter
 
 below the folder, `.git`, `.hg`, `.svn` and `.fetchloom` are left out unseen. files a system writes by itself are left out too, and one `Skipped` line names them: finder's `.DS_Store`, `._` files and `__MACOSX`, the `.Spotlight-V100`, `.Trashes`, `.fseventsd`, `.TemporaryItems` and `.Trash-<uid>` folders of removable disks, and windows' `Thumbs.db`, `ehthumbs.db`, `desktop.ini`, `$RECYCLE.BIN` and `System Volume Information`. links and special files, such as named pipes, are left out with a warning and never followed. names are checked as an archive's members are, before anything is copied: a name with a control character or a `\`, one longer than 4096 bytes, one this machine cannot store, or two names that are one on disks that ignore case or unicode composition, stop the import with `source.invalid`, exit 10. `--select` and `--exclude` match the paths below the folder, and a select pattern that keeps nothing is a usage error. a folder holding more files than [`most_files`](../reference/environment.md) is refused before it is all read. archives in the folder unpack as a downloaded dataset's do.
 
-a folder that holds the project, sits in its data folder, or holds or sits in the cache, is refused with `usage`, exit 2. data a project keeps in its data folder already, such as cookiecutter's `data/raw`, is refused the same way whether it is typed `data/raw` or `./data/raw`, and the help gives the commands that move it out and add it back, or the `data_dir` that keeps `data/` as it is. stderr from a first run in a folder that holds `data/raw`:
+a folder that holds the project, the data folder or a dataset's files, or holds or sits in the cache, is refused with `usage`, exit 2. a folder a project keeps in its data folder already, such as cookiecutter's `data/raw`, is pinned where it is, as an output, typed `data/raw` or `./data/raw`. a file there is refused the same way either way, and the help gives the commands that move it out and add it back, or the `data_dir` that keeps `data/` as it is. stderr from a first run in a folder that holds `data/raw/visits.csv`:
 
 ```text
-error: data/raw is in the data folder, where fetchloom places what data.lock pins
-  help: move it out first, with `mv data/raw raw`, then run `fetchloom add ./raw` to place its files in data/raw, or keep data/ as it is by setting data_dir under [project] in data.toml to another folder
+error: data/raw/visits.csv is in the data folder, where fetchloom places what data.lock pins
+  help: move it out first, with `mv data/raw/visits.csv visits.csv`, then run `fetchloom add ./visits.csv` to place its files in data/visits, or keep data/ as it is by setting data_dir under [project] in data.toml to another folder
 ```
 
 the same files imported again under their own name change nothing and say `<name> is already in data.toml`. other files under the name of an import data.toml has, as a folder that gained a file, are refused with `usage`, exit 2, rather than given the next number, which would leave a second copy beside the folder your scripts read. the help gives both ways on, as stderr after `flowers` gained `b.csv`:
@@ -123,6 +131,10 @@ paths and sizes are compared before anything is copied, so a dry run is refused 
 
 no source can list an import again. `fetchloom lock --upgrade <name>` refuses it, plain `lock --upgrade` skips it and says so, and a changed `select` or `exclude` in data.toml is refused with `reference.unresolved`, exit 10. to pin other files, run `fetchloom remove <name>`, then add them again. a switch of `extract` keeps the pinned files and asks no source, but once a cached archive is unpacked its own bytes leave the cache, so a switch to `extract = false` then needs them supplied again.
 
+### a folder of the project
+
+a folder inside the project, typed as a path, as `data/processed`, `./results` or `results/`, is pinned where it is, as an [output](../reference/data-toml.md#outputs): its files stay yours, writable, and data.toml gets `at` with the folder instead of a place in the data folder. a bare word that names a folder here, such as `results`, may be search words too, so it needs `--as`, as in `fetchloom add results --as results`.
+
 ### a clone without the files
 
 a teammate's clone has data.toml and data.lock but not the files, which only your cache holds. sync then stops before any download, exit 10, offline too, since going online cannot supply them, naming up to ten of the files it lacks. with `--json`, `fix` is null, since sync fails again until the files are there:
@@ -131,7 +143,7 @@ a teammate's clone has data.toml and data.lock but not the files, which only you
 error: flowers was imported from files, and this machine's cache does not hold them
   flowers/petals/red.csv
   flowers/sepals.csv
-  help: copy them to data/flowers by hand, then run `fetchloom sync`, or run `fetchloom add <folder> --as flowers` where they are
+  help: a folder mirror that holds them brings them back, as `fetchloom sync flowers --mirror <folder>`; else copy them to data/flowers by hand, then run `fetchloom sync`, or run `fetchloom add <folder> --as flowers` where they are
 ```
 
 a [mirror](../guides/mirrors.md) that `fetchloom push` filled gives them instead; when the mirrors asked lack them or hold damaged copies, the error says `neither this machine's cache nor a mirror holds them`, and whoever keeps the mirror can push them again. files copied to `data/flowers` by hand are taken when they hold the pinned bytes.
@@ -228,4 +240,4 @@ the [dataset naming rules](../reference/data-toml.md#dataset-names) choose a nam
 
 ## exit codes
 
-0 means the add succeeded, also when sync kept local conflicts, which JSON lists in `result.placement.kept`. 1 means a question went unanswered or was answered no: a large download, or a project in the home folder or at a disk's root. 2 means invalid usage, a path that names no file or folder among it. 10 includes an import's files this machine's cache lacks, and 50 a supplied folder holding other files than data.lock pins. the others are the [shared exit codes](../reference/exit-codes.md).
+0 means the add succeeded, also when sync kept local conflicts, which JSON lists in `result.placement.kept`. 1 means a question went unanswered or was answered no: a large download, or a project in the home folder, at a disk's root or around another project. 2 means invalid usage, a path that names no file or folder among it. 10 includes an import's files this machine's cache lacks, and 50 a supplied folder holding other files than data.lock pins. the others are the [shared exit codes](../reference/exit-codes.md).
