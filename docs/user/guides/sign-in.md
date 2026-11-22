@@ -65,7 +65,7 @@ a website with nothing saved for it that answers 401 or 403 gets the same offer 
 
 in a script or CI there is nobody to ask: set the source's variable from the CI system's secrets, as [CI](ci.md#keys) says, or pipe the key to `fetchloom auth login <account> --with-token`, as [auth](../commands/auth.md#scripts-and-ci) shows.
 
-at a terminal, a command refused for want of an account offers to sign in, then runs once more. the offer comes before any `error:`, its first line naming what was refused, and defaults to no: enter alone starts no sign-in, and a no ends the run with one `Cancelled` line and the refusal's exit code, 40. hugging face and kaggle answer a name that does not exist as they answer a private one, so for those the offer first says to check the name, and where. hugging face asked without a key is `reference.unresolved`, exit 10, since its answer says nothing of a sign-in:
+at a terminal, a command refused for want of an account offers to sign in, then runs once more. the offer comes before any `error:`, its first line naming what was refused, and defaults to no: enter alone starts no sign-in, and a no ends the run with one `Cancelled` line and the refusal's exit code, 40. hugging face, kaggle, github and gitlab answer a name that does not exist as they answer a private one, so for those the offer first says to check the name, and where. one of them asked without a key is `reference.unresolved`, exit 10, since its answer says nothing of a sign-in:
 
 ```text
     Refused huggingface.co has no dataset acme-lab/field-notes, or it is private
@@ -100,13 +100,13 @@ a website fetchloom has no account for, with nothing saved for it, gets the offe
          3. paste it below; it is sent in Authorization: Bearer
       token ******** · 8 characters
 no credential store here, so it would go in a file only you can read
-save it to ~/.config/fetchloom/credentials.json? [y/N] y
+save it to ~/.config/fetchloom/credentials.json? [Y/n] y
   Signed in to 127.0.0.1:19371 with a token · saved to ~/.config/fetchloom/credentials.json
  Downloaded open.csv · 8 B in 1 ms
       Saved open.csv
 ```
 
-the picker clears itself once you choose, so the screen keeps the lines from `Sign in` on. with `--json`, or in a script, the help names the command and each way instead, and `fix` stays null.
+the picker clears itself once you choose, so the screen keeps the lines from `Sign in` on. enter at the save question saves the key, as for any key you type; a no saves nothing and uses the key for this run alone, as `Signed in to 127.0.0.1:19371 with a token for this run alone, not saved` says, so the next run that needs it asks again. with `--json`, or in a script, the help names the command and each way instead, and `fix` stays null.
 
 a gated hugging face dataset, a restricted zenodo record or a kaggle competition also needs you to accept its terms on its page. without a key on this machine, the offer says that first, as `First accept the terms at https://huggingface.co/datasets/bigcode/the-stack while signed in there`, then asks whether to sign in; with a key, it shows that link and asks whether to try again once you have. a key cannot accept terms for you. scripts and `--json` never get these questions: the error names the command to run.
 

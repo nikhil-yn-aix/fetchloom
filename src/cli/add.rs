@@ -250,6 +250,9 @@ pub(super) async fn add(context: &Context, mut args: Add) -> Result<Report, Erro
             .output
             .aside(&format!("using the project in {}", project.root.display()));
     }
+    if starting && dry_run {
+        tell_would_start(context, &project.root, std::env::home_dir().as_deref());
+    }
     before_holding(context, &mut request, &project.root, starting && !dry_run)
         .await
         .map_err(|error| stopped(context, error, true))?;
@@ -607,13 +610,14 @@ async fn before_holding(
     Ok(())
 }
 
-/// asks before starting a project in `root` when it is the home folder or a disk's root, which
-/// take in far more than one project's folders, or when a folder below holds a project already,
-/// which the new one would wrap. with nobody to ask it refuses, unless `--yes`.
-fn start_here(context: &Context, root: &Path, home: Option<&Path>) -> Result<(), Error> {
-    if context.yes {
-        return Ok(());
-    }
+/// why an add asks before starting a project in `root`, and its question, or none when it
+/// starts one unasked: `root` is the home folder or a disk's root, which take in far more than
+/// one project's folders, or folders below hold projects, `below`, which the new one would wrap.
+fn start_asked(
+    root: &Path,
+    home: Option<&Path>,
+    below: &[Option<String>],
+) -> Option<(String, String)> {
     let what = if root.parent().is_none() {
         Some("the root of a disk")
     } else if home.is_some_and(|home| same_file::is_same_file(home, root).unwrap_or(false)) {
@@ -621,19 +625,18 @@ fn start_here(context: &Context, root: &Path, home: Option<&Path>) -> Result<(),
     } else {
         None
     };
-    let below = super::project::projects_below(root);
-    let (why, question) = match what {
-        None if below.is_empty() => return Ok(()),
-        Some(what) => (
+    match what {
+        None if below.is_empty() => None,
+        Some(what) => Some((
             format!(
                 "{} is {what}, and a project there takes in every folder below it",
                 root.display()
             ),
             start_question(root, what),
-        ),
+        )),
         None => {
-            let (named, held, them) = held_below(&below);
-            (
+            let (named, held, them) = held_below(below);
+            Some((
                 format!(
                     "{named} below {} {held} already, so fetchloom did not start another project around {them}",
                     root.display()
@@ -641,8 +644,49 @@ fn start_here(context: &Context, root: &Path, home: Option<&Path>) -> Result<(),
                 format!(
                     "{named} below this folder {held} already.\nstart another project here, around {them}?"
                 ),
-            )
+            ))
         }
+    }
+}
+
+/// `add --dry-run`'s word that the add would start a project in `root`, around the projects
+/// below it if any, and the question the add asks first, unless `--yes` answers it.
+fn tell_would_start(context: &Context, root: &Path, home: Option<&Path>) {
+    let output = &context.output;
+    let below = super::project::projects_below(root);
+    let around = if below.is_empty() {
+        String::new()
+    } else {
+        let named = super::project::named_below(&below);
+        let projects = if below.len() == 1 {
+            "the project"
+        } else {
+            "the projects"
+        };
+        format!(", around {projects} in {}", units::listed(&named, "and"))
+    };
+    output.step(
+        "Would start",
+        &format!("a project in {}{around}", units::path(root)),
+    );
+    if let Some((_, question)) = start_asked(root, home, &below).filter(|_| !context.yes) {
+        output.hint(&format!(
+            "without --dry-run, the add asks first: {} [y/N]",
+            question.replace('\n', " ")
+        ));
+    }
+}
+
+/// asks before starting a project in `root` when it is the home folder or a disk's root, which
+/// take in far more than one project's folders, or when a folder below holds a project already,
+/// which the new one would wrap. with nobody to ask it refuses, unless `--yes`.
+fn start_here(context: &Context, root: &Path, home: Option<&Path>) -> Result<(), Error> {
+    if context.yes {
+        return Ok(());
+    }
+    let below = super::project::projects_below(root);
+    let Some((why, question)) = start_asked(root, home, &below) else {
+        return Ok(());
     };
     // the command runs again from that new folder, so a relative path in it starts one further up
     let down = super::typed::one_folder_down();
@@ -659,6 +703,9 @@ fn start_here(context: &Context, root: &Path, home: Option<&Path>) -> Result<(),
     };
     let first = below.iter().flatten().next();
     let elsewhere = match (below.len(), first) {
+        (0, _) if root.parent().is_none() => format!(
+            "go into your project's folder, or make one for it in your home folder and go into that, then {again}"
+        ),
         (0, _) => format!(
             "make a folder for the project and go into it, such as with `mkdir my-project` and `cd my-project`, then {again}"
         ),
@@ -1336,6 +1383,15 @@ async fn resolve_add(
     let told = kept.as_deref().ok();
     engine::tell_kept(&context.output, &listing, told.unwrap_or(&listing.files));
     kept?;
+    engine::tell_unmatched_excludes(
+        &context.output,
+        (
+            &parsed.reference.shown(),
+            crate::plan::Patterns::OnCommandLine,
+        ),
+        (&entry.source.exclude, entry.source.extract),
+        &listing,
+    );
     Ok(Addition {
         listing,
         reference,
@@ -1653,7 +1709,14 @@ pub(super) fn render_add(
 ) {
     tell_started(work, starting);
     tell_marked(&work.context.output, placed);
-    tell_added(work, manifest, added, here, starting, (private, list));
+    tell_added(
+        work,
+        manifest,
+        added,
+        here,
+        (starting, placed.copied.is_some()),
+        (private, list),
+    );
 }
 
 fn tell_started(work: &Loop<'_>, starting: bool) {
@@ -2000,7 +2063,7 @@ fn tell_added(
     manifest: &Manifest,
     (name, has_files): (&str, bool),
     here: &Path,
-    starting: bool,
+    (starting, copied): (bool, bool),
     (private, list): (&[url::Origin], Option<&str>),
 ) {
     if has_files {
@@ -2013,7 +2076,7 @@ fn tell_added(
             super::project::command(&format!("path {name}"))
         ));
         if starting {
-            tell_read_only(&work.context.output, manifest, name);
+            tell_read_only(&work.context.output, manifest, name, copied);
         }
     } else {
         work.context.output.done(
@@ -2030,8 +2093,9 @@ fn tell_added(
 
 /// why the files of `name` are read-only, and how to edit or delete them, for a person at a
 /// terminal, who meets them as an editor's permission denied or `rm -r` asking about each file.
-/// a script needs no telling, and the first add of a project tells it once.
-fn tell_read_only(output: &Output, manifest: &Manifest, name: &str) {
+/// a script needs no telling, and the first add of a project tells it once. files `copied`
+/// rather than linked share nothing with the cache, so they are read-only only to stay as pinned.
+fn tell_read_only(output: &Output, manifest: &Manifest, name: &str, copied: bool) {
     let writable = manifest
         .datasets
         .get(name)
@@ -2039,8 +2103,13 @@ fn tell_read_only(output: &Output, manifest: &Manifest, name: &str) {
     if writable || !output.shows_next() {
         return;
     }
+    let why = if copied {
+        "its files are read-only copies, so they stay as data.lock pins them"
+    } else {
+        "its files are read-only, which protects the cache's copy"
+    };
     output.hint(&format!(
-        "its files are read-only, which protects the cache's copy: to edit them, set copy = true for {name} in data.toml; to delete them, run `{}`",
+        "{why}: to edit them, set copy = true for {name} in data.toml; to delete them, run `{}`",
         super::project::command(&format!("remove {name}"))
     ));
 }

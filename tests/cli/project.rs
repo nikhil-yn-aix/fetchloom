@@ -1465,7 +1465,7 @@ fn a_linked_data_toml_or_data_lock_is_refused_unread() -> Result {
                     assert!(said.contains(&refused), "{name}, {args:?}: {said}");
                     assert!(
                         said.contains(&format!(
-                            "help: replace {name} with the file it names before running this command"
+                            "help: check where {name} points: delete the link if it came with a clone, and put a real {name} in its place only if the link was yours"
                         )),
                         "{said}"
                     );
@@ -1690,6 +1690,73 @@ fn a_project_right_below_is_named_and_never_wrapped_unasked() -> Result {
         .output()?;
     assert_eq!(wrapped.status.code(), Some(0), "{}", text(&wrapped.stderr)?);
     assert!(above.join("data.toml").is_file());
+    Ok(())
+}
+
+/// at the root of a disk, where a project below is as likely another user's as the person's own,
+/// no help names one: status says to go into the project's folder, and so does the add that asks
+/// before starting a project there.
+#[cfg(unix)]
+#[test]
+fn at_the_root_of_a_disk_no_help_names_a_project_below() -> Result {
+    let sandbox = Sandbox::new()?;
+    let root = std::path::Path::new("/");
+    let status = sandbox.command_in(root, &["--json", "status"]).output()?;
+    let document = json(&status)?;
+    let help = document["errors"][0]["help"].as_str().unwrap_or_default();
+    assert!(
+        help.starts_with("/ is the root of a disk: go into your project's folder first"),
+        "{document}"
+    );
+    let add = sandbox
+        .command_in(root, &["--json", "add", "https://example.org/x.csv"])
+        .output()?;
+    let document = json(&add)?;
+    assert_eq!(add.status.code(), Some(1), "{document}");
+    let help = document["errors"][0]["help"].as_str().unwrap_or_default();
+    assert!(
+        help.starts_with("go into your project's folder"),
+        "{document}"
+    );
+    for said in [&status.stderr, &add.stderr] {
+        let said = text(said)?;
+        assert!(!said.contains("there is one in"), "{said}");
+    }
+    Ok(())
+}
+
+/// a dry run of an add that would start a project says so, around the project below when there
+/// is one, with the question the add would ask before it; nothing is written.
+#[test]
+fn a_dry_run_says_it_would_start_a_project_and_what_it_asks() -> Result {
+    let sandbox = Sandbox::new()?;
+    let measurements = sandbox.folder("measurements")?;
+    fs::write(measurements.join("heights.csv"), b"cm\n170\n")?;
+    let above = sandbox.folder("above")?;
+    fs::create_dir(above.join("myproj"))?;
+    fs::write(above.join("myproj").join("data.toml"), "")?;
+    let empty = sandbox.folder("empty")?;
+    let wraps = "without --dry-run, the add asks first: myproj/ below this folder holds a project already. start another project here, around it? [y/N]";
+    for (folder, around, asked) in [
+        (&above, ", around the project in myproj/", Some(wraps)),
+        (&empty, "", None),
+    ] {
+        let output = sandbox
+            .command_in(folder, &["add", "../measurements", "--dry-run"])
+            .output()?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "Would start a project in {}{around}\n",
+                folder.display()
+            )),
+            "{stderr}"
+        );
+        assert_eq!(stderr.contains("asks first"), asked.is_some(), "{stderr}");
+        assert!(asked.is_none_or(|asked| stderr.contains(asked)), "{stderr}");
+        assert!(!folder.join("data.toml").exists());
+    }
     Ok(())
 }
 

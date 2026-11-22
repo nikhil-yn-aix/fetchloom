@@ -4,7 +4,7 @@ the project folder holds `data.toml` and `data.lock`, and its `.fetchloom/` hold
 
 `.fetchloom` must be a real folder; a link or junction there is refused. a first `add` that adds nothing removes the `.fetchloom` it made.
 
-`data.toml` and `data.lock` must be plain files in the project folder. fetchloom never follows a link there, since a cloned repository could point one at any file of yours, and an error could then show a line of it: a link is refused with `project.invalid`, exit 50, and a folder or a special file, such as a pipe, with `local.io`, before a byte is read. fetchloom reads at most 256 MiB of `data.toml` and 1 GiB of `data.lock`.
+`data.toml` and `data.lock` must be plain files in the project folder. fetchloom never follows a link there, since a cloned repository could point one at any file of yours, and an error could then show a line of it: a link is refused with `project.invalid`, exit 50, and a folder or a special file, such as a pipe, with `local.io`, before a byte is read. the refusal of a link says to delete it if it came with a clone, and to put a real file in its place only if the link was yours, since a copy of what a clone's link names, such as your cloud keys, would sit where git takes it. fetchloom reads at most 256 MiB of `data.toml` and 1 GiB of `data.lock`.
 
 | path | contents |
 |---|---|
@@ -15,7 +15,7 @@ the project folder holds `data.toml` and `data.lock`, and its `.fetchloom/` hold
 | `.fetchloom/state` | compact JSON describing tracked placements |
 | `.fetchloom/data.toml.recovery.<16 hex digits>`, `.fetchloom/data.lock.recovery.<16 hex digits>` | exact pre-add metadata, retained if rollback fails |
 | `.fetchloom/pending-lock` | the data.lock `exclude` writes after data.toml, below the SHA-256 of that data.toml and the project folder it ran in, there only between its first write and its last. a hard kill between them leaves it, and the next command that changes the project writes that data.lock when data.toml is still the one exclude wrote in this folder, then removes it; one a clone or a copy of the project brought along is removed unused |
-| `.fetchloom/.<name>.<8 hex digits>.tmp` | metadata being written; a hard kill can leave this file behind, and the next command that changes the project removes one of `data.toml`, `data.lock`, the state or a list's part |
+| `.fetchloom/.<name>.<8 hex digits>.tmp` | metadata being written; a hard kill or a power cut can leave this file behind, and the next command that changes the project removes one of `data.toml`, `data.lock`, the state, `.fetchloom/.gitignore` or a list's part |
 | `.fetchloom/.fetchloom-<16 hex digits>.probe` | an empty hidden file, there only while a removal tests whether the volume can hardlink |
 
 every command that places files, `add`, `sync` and a `path` that syncs its dataset first, puts a `.gitignore` in each dataset's folder before its files land, which keeps them out of git, in a git repository or not. fetchloom never edits the project's own `.gitignore`. `.fetchloom/` ignores itself.
@@ -28,7 +28,7 @@ project commands use the nearest folder at or above the working directory that h
 
 in a git repository with no `data.toml` of its own, project commands fail with exit 50 and name the repository, and `add` starts a new project in the working directory. to use a project above the repository on purpose, name its folder with `-C`, as in `fetchloom -C .. sync`.
 
-where no project is found, a folder up to three below that holds a `data.toml` is most likely the one meant, as after one `cd ..` too many, so the help names it with the command to run there, as ``there is one in myproj/: run `fetchloom -C myproj sync` ``. with none below, the help says to go into the project's folder, or to start a project there with `fetchloom add <link>`. hidden folders and links are passed by. a folder whose name a shell needs quoted, as `my project`, is named quoted, and one whose name no command in a help can carry, as one holding a backtick, still counts but goes unnamed, so a first `add` never wraps it unasked either.
+where no project is found, a folder up to three below that holds a `data.toml` is most likely the one meant, as after one `cd ..` too many, so the help names it with the command to run there, as ``there is one in myproj/: run `fetchloom -C myproj sync` ``. with none below, the help says to go into the project's folder, or to start a project there with `fetchloom add <link>`. at the root of a disk, a project below is as likely another user's as yours, so none is named, and the help says to go into your project's folder. hidden folders and links are passed by. a folder whose name a shell needs quoted, as `my project`, is named quoted, and one whose name no command in a help can carry, as one holding a backtick, still counts but goes unnamed, so a first `add` never wraps it unasked either.
 
 ## owner record
 

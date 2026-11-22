@@ -821,6 +821,41 @@ fn a_first_add_that_fails_leaves_the_folder_as_it_was() -> Result {
     Ok(())
 }
 
+/// a disk that fills while an add downloads keeps what reached it, so the add run again once
+/// there is room goes on from there: in the download's first second, before its first record,
+/// all but the last MiB, which makes room for the record; later, what its last record names.
+#[cfg(debug_assertions)]
+#[test]
+fn an_add_a_full_disk_stopped_goes_on_from_the_bytes_it_kept() -> Result {
+    const MIB: usize = 1 << 20;
+    let sandbox = Sandbox::new()?;
+    let body: Vec<u8> = (0..=250u8).cycle().take(4 * MIB).collect();
+    let site = crate::support::Ranged::start("/files/big.bin", body.clone(), 0)?;
+    sandbox.allow(&site.url);
+    let full = sandbox
+        .command(&["add", &site.url, "--as", "big"])
+        .env("FETCHLOOM_TEST_FULL_AT", (3 * MIB).to_string())
+        .output()?;
+    let stderr = text(&full.stderr)?;
+    assert_eq!(full.status.code(), Some(50), "{stderr}");
+    assert!(stderr.contains("the disk is full"), "{stderr}");
+    let again = sandbox.run(&["add", &site.url, "--as", "big"])?;
+    ok(&again)?;
+    assert_eq!(fs::read(sandbox.work().join("data/big/big.bin"))?, body);
+    let requests = site.requests();
+    let from: Option<usize> = requests.get(1).and_then(|head| {
+        head.lines()
+            .find_map(|line| line.strip_prefix("range: bytes="))
+            .and_then(|range| range.trim().strip_suffix('-'))
+            .and_then(|start| start.parse().ok())
+    });
+    assert!(
+        requests.len() == 2 && from.is_some_and(|from| (1..3 * MIB).contains(&from)),
+        "{requests:?}"
+    );
+    Ok(())
+}
+
 #[cfg(debug_assertions)]
 const SEARCHED: [(&str, &[u8]); 7] = [
     (
@@ -1651,6 +1686,58 @@ fn a_private_link_is_told_before_the_closing_line() -> Result {
     Ok(())
 }
 
+/// a link-local or cloud metadata address, where a cloud machine gives out its own keys, gets the
+/// warning with no command to paste, in text and in json, and the closing line asks anyone who
+/// clones for nothing that lets it in, since a cloned project may ask for such an address to read
+/// those keys.
+#[test]
+fn a_metadata_address_gets_no_command_that_lets_it_in() -> Result {
+    let routes = Routes::start(vec![(
+        "/169.254.169.254/iris.csv".to_owned(),
+        file(IRIS, "\"v1\""),
+    )])?;
+    let link = "http://169.254.169.254/iris.csv";
+    let warning = "a later run downloads from http://169.254.169.254, a private address, only once allowed_origins lists it";
+    let add = |sandbox: &Sandbox, args: &[&str]| {
+        let mut command = sandbox.command(args);
+        command.env("FETCHLOOM_TEST_HOSTS", &routes.url);
+        command
+    };
+    let pasted = |said: &str| said.contains("allowed_origins http") || said.contains("ORIGINS=");
+    let sandbox = Sandbox::new()?;
+    let added = add(&sandbox, &["--json", "add", link]).output()?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stdout)?);
+    let warnings = warned(&json(&added)?);
+    let about: Vec<&String> = warnings
+        .iter()
+        .filter(|said| said.starts_with(warning))
+        .collect();
+    assert_eq!(about.len(), 1, "{warnings:?}");
+    assert!(!pasted(about[0]), "{}", about[0]);
+    let sandbox = Sandbox::new()?;
+    let told = add(&sandbox, &["add", link]).output()?;
+    let stderr = text(&told.stderr)?;
+    assert_eq!(told.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(&format!("warning: {warning}\n")),
+        "{stderr}"
+    );
+    assert!(!pasted(&stderr), "{stderr}");
+    #[cfg(target_os = "linux")]
+    {
+        let sandbox = Sandbox::new()?;
+        let Some(screen) = sandbox.on_a_terminal_running(&add(&sandbox, &["add", link]))? else {
+            return Ok(());
+        };
+        assert!(
+            screen.contains("anyone who clones runs `fetchloom sync`"),
+            "{screen}"
+        );
+        assert!(!pasted(&screen), "{screen}");
+    }
+    Ok(())
+}
+
 /// a person meets the read-only files of a project's first add as an editor's permission denied
 /// or `rm -r` asking about each one, so that add says why and how to edit or delete them, once:
 /// the next add says nothing of it, and neither does a pipe, where no person reads it.
@@ -1981,7 +2068,8 @@ fn the_search_line_shows_only_where_a_search_asks() -> Result {
             .env("FETCHLOOM_TEST_TICKER", "on")
             .output()?;
         let stderr = text(&output.stderr)?;
-        assert_eq!(output.status.code(), Some(40), "{link}: {stderr}");
+        // asked without a key, a repository github or gitlab does not show may be a typo
+        assert_eq!(output.status.code(), Some(10), "{link}: {stderr}");
         assert!(!stderr.contains("Searching"), "{link}: {stderr}");
     }
     Ok(())
