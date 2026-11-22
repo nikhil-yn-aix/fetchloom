@@ -1725,6 +1725,41 @@ fn at_the_root_of_a_disk_no_help_names_a_project_below() -> Result {
     Ok(())
 }
 
+/// in the home folder with no project below it, status never says to start a project there,
+/// where add would ask first and take no for an answer: it says to make a folder for one.
+#[test]
+fn status_in_the_home_folder_starts_a_project_in_a_folder_of_its_own() -> Result {
+    let sandbox = Sandbox::new()?;
+    let home = sandbox.folder("home")?;
+    let status = sandbox.command_in(&home, &["--json", "status"]).output()?;
+    let document = json(&status)?;
+    let help = document["errors"][0]["help"].as_str().unwrap_or_default();
+    assert!(!help.contains("start a project here"), "{document}");
+    assert!(help.contains("make a folder for it"), "{document}");
+    Ok(())
+}
+
+/// a removal says what it took out of data.toml and data.lock before the files it removed from
+/// the data folder, the order it does them in.
+#[test]
+fn a_removal_tells_the_dataset_before_its_files() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    added(&sandbox, &server)?;
+    let removed = sandbox.run(&["remove", "iris"])?;
+    let stderr = text(&removed.stderr)?;
+    assert_eq!(removed.status.code(), Some(0), "{stderr}");
+    let dataset = stderr.find("Removed iris from data.toml and data.lock\n");
+    let files = stderr.find("Removed 1 file from data/ that no dataset needs\n");
+    assert!(
+        dataset
+            .zip(files)
+            .is_some_and(|(dataset, files)| dataset < files),
+        "{stderr}"
+    );
+    Ok(())
+}
+
 /// a dry run of an add that would start a project says so, around the project below when there
 /// is one, with the question the add would ask before it; nothing is written.
 #[test]
@@ -5796,5 +5831,106 @@ fn a_newer_fetchloom_s_settled_project_is_refused() -> Result {
         assert_eq!(output.status.code(), Some(50), "{file} {inline}: {told}");
         assert!(told.starts_with(&refusal), "{file} {inline}: {told}");
     }
+    Ok(())
+}
+
+/// a sync of named datasets that pinned anew says to commit only once data.lock answers every
+/// entry: one it left whose entry changed since its pin is named, with the command that pins it,
+/// since a clone of that commit would find data.lock behind data.toml.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_named_sync_names_the_entries_it_left_behind_before_a_commit() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = crate::merge::three_files()?;
+    for name in ["alpha", "beta"] {
+        add_ok(&sandbox, &format!("{}/{name}.csv", routes.url))?;
+    }
+    let manifest = sandbox.work().join("data.toml");
+    let mut text = fs::read_to_string(&manifest)?;
+    for name in ["alpha", "beta"] {
+        let entry = format!("ref = \"{}/{name}.csv\"\n", routes.url);
+        text = text.replace(&entry, &format!("{entry}extract = false\n"));
+    }
+    fs::write(&manifest, text)?;
+    let Some(screen) = sandbox.on_a_terminal(&["sync", "alpha"])? else {
+        return Ok(());
+    };
+    assert!(
+        screen.contains(
+            "next: run `fetchloom lock`, which pins beta as data.toml asks, then commit data.toml and data.lock, so other clones use these pins"
+        ),
+        "{screen}"
+    );
+    let Some(screen) = sandbox.on_a_terminal(&["sync", "beta"])? else {
+        return Ok(());
+    };
+    assert!(
+        screen.contains("next: commit data.toml and data.lock, so other clones use these pins"),
+        "{screen}"
+    );
+    Ok(())
+}
+
+/// a named sync tells what it left behind from the lock it wrote, never from data.lock read
+/// again: a lock grown past what the run may read, its container's room set for a small one,
+/// still names the entry left behind, and one data.toml dropped is told as removed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_named_sync_that_grows_its_lock_names_what_it_left_behind() -> Result {
+    use std::fmt::Write as _;
+    let sandbox = Sandbox::new()?;
+    let mut routes: Vec<(String, Vec<crate::support::Part>)> = ["alpha", "beta", "core"]
+        .map(|name| (format!("/{name}.csv"), file(name.as_bytes(), "\"1\"")))
+        .into();
+    let mut sums = String::new();
+    for at in 0..200 {
+        let body = format!("{at}\n");
+        let _ = writeln!(sums, "{}  part/{at:03}.csv", sha256_hex(body.as_bytes()));
+        routes.push((
+            format!("/big/part/{at:03}.csv"),
+            file(body.as_bytes(), "\"1\""),
+        ));
+    }
+    routes.push(("/big/SHA256SUMS".to_owned(), file(sums.as_bytes(), "\"1\"")));
+    let server = Routes::start(routes)?;
+    for name in ["alpha", "beta", "core"] {
+        add_ok(&sandbox, &format!("{}/{name}.csv", server.url))?;
+    }
+    let manifest = sandbox.work().join("data.toml");
+    let entry = |name: &str| format!("ref = \"{}/{name}.csv\"\n", server.url);
+    let text = fs::read_to_string(&manifest)?
+        .replace(
+            &entry("alpha"),
+            &format!("ref = \"list:{}/big/SHA256SUMS\"\n", server.url),
+        )
+        .replace(
+            &entry("beta"),
+            &format!("{}extract = false\n", entry("beta")),
+        );
+    let core = text.find("[datasets.core]").ok_or("no core entry")?;
+    let text = format!(
+        "{}{}",
+        &text[..core],
+        text[core..].replacen(&entry("core"), "", 1)
+    )
+    .replace("[datasets.core]\n", "");
+    fs::write(&manifest, text)?;
+    // room for the two pins data.lock holds and data.toml beside them, not for 200 more
+    let base: u64 = if cfg!(target_env = "musl") {
+        28 << 20
+    } else {
+        16 << 20
+    };
+    let mut sync = sandbox.command(&["sync", "alpha"]);
+    sync.env("FETCHLOOM_TEST_ROOM", (base + (64 << 10)).to_string());
+    let Some(screen) = sandbox.on_a_terminal_running(&sync)? else {
+        return Ok(());
+    };
+    assert!(
+        screen.contains(
+            "next: run `fetchloom lock`, which pins beta and removes core as data.toml asks, then commit data.toml and data.lock, so other clones use these pins"
+        ),
+        "{screen}"
+    );
     Ok(())
 }

@@ -93,6 +93,8 @@ struct Moved {
     /// whether the download waits for the disk to take what arrived, so its silence is the
     /// disk's rather than the network's.
     behind: AtomicBool,
+    /// whether a server answered or bytes came, before which the bar waits rather than stalls.
+    heard: AtomicBool,
     /// when, and at how many bytes moved, the rate is measured from, the older first, each
     /// moving on every [`WINDOW`].
     marks: Mutex<[(Instant, u64); 2]>,
@@ -127,6 +129,7 @@ impl Moved {
             started: AtomicU64::new(0),
             rerated: AtomicBool::new(false),
             behind: AtomicBool::new(false),
+            heard: AtomicBool::new(false),
             marks: Mutex::new([(Instant::now(), 0); 2]),
             untimed: AtomicBool::new(false),
             foreseen: Mutex::new(None),
@@ -262,10 +265,24 @@ impl Moved {
     }
 
     /// how long since the bar last moved.
+    #[cfg(test)]
     fn quiet(&self) -> Duration {
-        self.born
-            .elapsed()
+        self.quiet_at(Instant::now())
+    }
+
+    /// how long the bar had not moved at `now`.
+    fn quiet_at(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.born)
             .saturating_sub(Duration::from_millis(self.at.load(Ordering::Relaxed)))
+    }
+
+    /// how long a download's data had not come at `now`, once a server answered or bytes came:
+    /// until then the bar waits for an answer, as a check of a cached file does, which is no
+    /// stall.
+    fn silence(&self, now: Instant) -> Option<Duration> {
+        self.heard
+            .load(Ordering::Relaxed)
+            .then(|| self.quiet_at(now))
     }
 }
 
@@ -369,6 +386,7 @@ impl Bar {
         if let Some(bar) = &self.drawn {
             // the answer is news, before the wait for it ends, so no frame between calls it quiet
             self.moved.now();
+            self.moved.heard.store(true, Ordering::Relaxed);
             self.moved
                 .retry
                 .lock()
@@ -413,6 +431,7 @@ impl Bar {
         if let Some(bar) = &self.drawn {
             bar.inc(bytes);
             self.moved.now();
+            self.moved.heard.store(true, Ordering::Relaxed);
             let now = Instant::now();
             if self.moved.rerate(now) {
                 self.moved.mark(now, bar.position());
@@ -424,6 +443,12 @@ impl Bar {
     #[cfg(test)]
     pub(crate) fn told(&self) -> Option<String> {
         self.drawn.as_ref().map(ProgressBar::message)
+    }
+
+    /// whether a server answered the bar or bytes came, for tests.
+    #[cfg(test)]
+    pub(crate) fn heard(&self) -> bool {
+        self.moved.heard.load(Ordering::Relaxed)
     }
 
     /// whether the bar tells a time left of its own, and about how long it was foreseen to take,
@@ -610,14 +635,17 @@ fn style(
             "line",
             move |state: &ProgressState, out: &mut dyn fmt::Write| {
                 let (done, total) = moved.shown(state.pos(), state.len());
+                let drawn = (color, unicode);
                 let bar = matches!(verb, "Downloading" | "Unpacking" | "Checking").then(|| {
                     total.map_or_else(
-                        || (meter(0, 1, color), None),
-                        |total| (meter(done, total, color), Some(percent(done, total))),
+                        || (meter(0, 1, drawn), None),
+                        |total| (meter(done, total, drawn), Some(percent(done, total))),
                     )
                 });
                 // unpacking and checking read local files, whose pauses mean nothing
-                let quiet = (verb == "Downloading").then(|| moved.quiet());
+                let quiet = (verb == "Downloading")
+                    .then(|| moved.silence(Instant::now()))
+                    .flatten();
                 let stopping = moved.stopping.load(Ordering::Relaxed);
                 let behind = quiet.filter(|_| moved.behind.load(Ordering::Relaxed));
                 let mut counters = waiting(done, total, moved.retrying(), behind)
@@ -650,13 +678,20 @@ fn percent(done: u64, total: u64) -> u8 {
     u8::try_from(u128::from(done.min(total)) * 100 / u128::from(total)).unwrap_or(100)
 }
 
-fn meter(done: u64, total: u64, color: bool) -> String {
+/// a bar 20 wide filled as far as `done` got of `total`. in color with `unicode` the fill is told
+/// by its color alone; with plain ASCII it is `#`, colored or not, since the ASCII `-` both would
+/// become shows no fill where color is hard to tell apart.
+fn meter(done: u64, total: u64, (color, unicode): (bool, bool)) -> String {
     let filled = if total == 0 {
         20
     } else {
         usize::try_from(u128::from(done.min(total)) * 20 / u128::from(total)).unwrap_or(20)
     };
-    let (fill, empty) = if color { ("━", "━") } else { ("#", "-") };
+    let (fill, empty) = if color && unicode {
+        ("━", "━")
+    } else {
+        ("#", "-")
+    };
     let tone = super::paint(color, super::tinted(super::Tone::Work));
     let dim = super::paint(color, anstyle::Style::new().dimmed());
     format!(
@@ -1540,6 +1575,32 @@ mod tests {
         );
     }
 
+    /// a download's bar that no server answered yet, as one checking a cached file, waits and
+    /// says how long; once an answer or bytes came, silence past 2 s is no data.
+    #[test]
+    fn a_bar_stalls_only_once_its_server_answered() {
+        let five = Duration::from_secs(5);
+        let born = Instant::now();
+        let now = born + five;
+        let bar = Bar {
+            drawn: Some(ProgressBar::hidden()),
+            color: false,
+            unicode: false,
+            moved: Arc::new(Moved {
+                born,
+                ..Moved::new(Arc::default())
+            }),
+            later: None,
+        };
+        let line =
+            |bar: &Bar| measured(0, Some(10), 0.0, five, five, bar.moved.silence(now), false);
+        bar.length(10);
+        assert_eq!(line(&bar), "5 s");
+        bar.start(Some(10), 0);
+        bar.moved.heard_at(born);
+        assert_eq!(line(&bar), "no data for 5 s");
+    }
+
     type Heard = Arc<Mutex<Vec<String>>>;
 
     fn ear() -> (
@@ -1708,14 +1769,22 @@ mod tests {
             (0, 0, "####################"),
             (u64::MAX, u64::MAX, "####################"),
         ] {
-            let bar = meter(done, total, false);
+            let bar = meter(done, total, (false, true));
             assert_eq!(bar, expected);
             assert!(!bar.contains('\u{1b}'));
         }
         assert_eq!(
-            meter(25, 100, true),
+            meter(25, 100, (true, true)),
             "\u{1b}[36m━━━━━\u{1b}[0m\u{1b}[2m━━━━━━━━━━━━━━━\u{1b}[0m"
         );
+    }
+
+    /// in color without unicode, as with LANG=C, the fill is `#` beside `-`, so a bar shows how
+    /// far it got by its characters too, as its ASCII form makes every `━` a `-`.
+    #[test]
+    fn an_ascii_bar_in_color_shows_its_fill_by_its_characters() {
+        let bar = meter(25, 100, (true, false));
+        assert_eq!(console::strip_ansi_codes(&bar), "#####---------------");
     }
 
     /// counters as `amount` shows them, ` · ` between them: the count first where the first is a
@@ -1765,7 +1834,7 @@ mod tests {
         let mib = 1024 * 1024;
         for color in [false, true] {
             for done in [0, 1, 25, 50, 99, 100, 150] {
-                let bar = meter(done, 100, color);
+                let bar = meter(done, 100, (color, true));
                 let shown = (bar.as_str(), percent(done, 100));
                 for width in [0, 1, 7, 8, 12, 20, 40, 60, 80, 120] {
                     let amount = ("12.3/39.4 MiB · 4.1 MiB/s · 7 s left", 39 * mib);
