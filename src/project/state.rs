@@ -473,6 +473,22 @@ impl State {
         reading.streamed(keep)
     }
 
+    /// the bytes a read of the state in `file`, `length` long, may hold, leaving `file` at its
+    /// start: all of them, since a header or an index that does not fit sends the read through the
+    /// whole document, but none for a file whose first byte past any blank is no json's, as one of
+    /// zeros, since its parse stops there.
+    pub(crate) fn weighed(file: &mut (impl Read + Seek), length: u64) -> u64 {
+        let mut head = Vec::with_capacity(START);
+        let read = file.by_ref().take(START as u64).read_to_end(&mut head);
+        if file.seek(SeekFrom::Start(0)).is_err() || read.is_err() {
+            return length;
+        }
+        match head.iter().find(|byte| !byte.is_ascii_whitespace()) {
+            Some(first) if *first != b'{' => 0,
+            _ => length,
+        }
+    }
+
     /// [`State::parse`] of `file`, `length` bytes from its start, with how many bytes it read. a
     /// state of one block is one read; a larger one is read [`State::read_blocks`].
     pub(crate) fn read_whole(
@@ -1885,6 +1901,33 @@ mod tests {
                 let read = indexed(&mut reading, &folders, &keep).expect(&case);
                 assert_same(&read, &whole_within(&bytes, &folders), &case);
             }
+        }
+    }
+
+    /// a state is weighed whole, as its read may hold it: with its header, without one, with its
+    /// `at` unset or a blank before it, which send the read through the whole document; a file
+    /// that is no json, as one of zeros, holds none, since its read stops at its first byte. each
+    /// is left at its start to be read.
+    #[test]
+    fn a_state_is_weighed_whole_unless_it_is_no_json() {
+        let bytes = crowded().render();
+        let mut unset = bytes.clone();
+        let slot = HEAD.len()..HEAD.len() + SLOT;
+        unset[slot.clone()].copy_from_slice(&[b' '; SLOT]);
+        unset[slot.start] = b'0';
+        let blank = [b"\n".as_slice(), &bytes].concat();
+        let headless = br#"{"files":{},"version":3}"#.to_vec();
+        for (case, file, weighed) in [
+            ("a state", bytes.clone(), bytes.len()),
+            ("at unset", unset, bytes.len()),
+            ("a blank first", blank, bytes.len() + 1),
+            ("no header", headless.clone(), headless.len()),
+            ("zeros", vec![0; 4096], 0),
+        ] {
+            let length = file.len() as u64;
+            let mut file = io::Cursor::new(file);
+            assert_eq!(State::weighed(&mut file, length), weighed as u64, "{case}");
+            assert_eq!(file.position(), 0, "{case}");
         }
     }
 

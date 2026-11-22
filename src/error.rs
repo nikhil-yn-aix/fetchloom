@@ -478,6 +478,17 @@ pub(crate) fn said(err: &io::Error) -> String {
     }
 }
 
+/// what a disk out of files, though not of bytes, refused, as [`crate::volume::out_of_files`]
+/// tells it.
+pub(crate) const NO_FILES: &str = "the disk has no room for more files";
+
+/// what to do about [`NO_FILES`].
+pub(crate) const FEWER_FILES: &str =
+    "remove files you no longer need from that disk, then run the command again";
+
+/// [`FEWER_FILES`] where an archive's members were being made, which keeping it packed avoids.
+pub(crate) const FEWER_MEMBERS: &str = "remove files you no longer need from that disk, or keep the archive packed with extract = false in data.toml or --no-extract, then run the same command again";
+
 /// an io error in words that say what to fix, with the help that fits it better than its kind's,
 /// which keeps the error it explains as its source, so the system's own code stays within reach of
 /// [`io_cause`].

@@ -103,8 +103,14 @@ struct Moved {
     /// about how long the transfer takes, as fetchloom foresaw it from the speeds it remembers,
     /// which the bar shows until it can tell its own time left.
     foreseen: Mutex<Option<String>>,
+    /// how long the rest of a batch whose sizes are unknown takes, as the files done foretell
+    /// it, and when they did.
+    by_files: Mutex<Option<(Instant, Duration)>>,
     /// the most room the bar's counters took so far, which they keep.
     room: Mutex<Room>,
+    /// whether a line above already says what the bar's work does, so the bar tells only its
+    /// time.
+    told: Arc<AtomicBool>,
 }
 
 /// a download's next try, as its bar tells it.
@@ -133,7 +139,9 @@ impl Moved {
             marks: Mutex::new([(Instant::now(), 0); 2]),
             untimed: AtomicBool::new(false),
             foreseen: Mutex::new(None),
+            by_files: Mutex::new(None),
             room: Mutex::new(Room::default()),
+            told: Arc::default(),
         }
     }
 
@@ -240,9 +248,16 @@ impl Moved {
                     .clone()
             })
             .flatten();
+        let by_files = self
+            .by_files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map(|(at, left)| left.saturating_sub(at.elapsed()))
+            .filter(|left| !left.is_zero());
         Timed {
             left: (!self.untimed.load(Ordering::Relaxed)).then_some(left),
             foreseen,
+            by_files,
         }
     }
 
@@ -302,10 +317,23 @@ impl Bar {
         bars: &MultiProgress,
         verb: &'static str,
         message: String,
-        (color, unicode): (bool, bool),
+        look: (bool, bool),
         stopping: Arc<AtomicBool>,
     ) -> Bar {
-        let moved = Arc::new(Moved::new(stopping));
+        Bar::live(bars, (verb, message), look, (stopping, Arc::default()))
+    }
+
+    /// [`Bar::add`] for work that `told` says a line above names once set, from then on.
+    fn live(
+        bars: &MultiProgress,
+        (verb, message): (&'static str, String),
+        (color, unicode): (bool, bool),
+        (stopping, told): (Arc<AtomicBool>, Arc<AtomicBool>),
+    ) -> Bar {
+        let moved = Arc::new(Moved {
+            told,
+            ..Moved::new(stopping)
+        });
         let bar = bars.add(ProgressBar::no_length().with_message(message));
         bar.set_style(style(verb, color, unicode, &bar.message(), moved.clone()));
         bar.enable_steady_tick(TICK);
@@ -379,6 +407,16 @@ impl Bar {
             .foreseen
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(time);
+    }
+
+    /// says the rest of the batch takes about `left` from now, as the files it has done foretell
+    /// while their sizes are unknown.
+    pub(crate) fn files_left(&self, left: Duration) {
+        *self
+            .moved
+            .by_files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), left));
     }
 
     /// a transfer of `total` bytes that goes on from `resumed`, which it does not rate.
@@ -656,6 +694,7 @@ fn style(
                         let timed = moved.timed(verb, left);
                         measure((done, total), rate, state.elapsed(), timed, quiet, stopping)
                     });
+                parted(verb, &mut counters);
                 // a transfer's counters keep the room they grow to, so its name's cut stays put
                 if bar.is_some() {
                     counters.steady(total);
@@ -663,10 +702,39 @@ fn style(
                 }
                 let width = usize::from(console::Term::stderr().size().1);
                 let meter = bar.as_ref().map(|(bar, percent)| (bar.as_str(), *percent));
-                let line = render(&name, &heading, meter, &counters, width, color);
+                let line = if moved.told.load(Ordering::Relaxed) {
+                    told_below(&mut counters, stopping);
+                    render("", &" ".repeat(11), meter, &counters, width, color)
+                } else {
+                    render(&name, &heading, meter, &counters, width, color)
+                };
                 let _ = out.write_str(&super::shown(&line, unicode));
             },
         )
+}
+
+/// the counters of a live line under a line that says what its work does, which keeps the verb
+/// column blank: its time, said as the time so far, since nothing beside it says so.
+fn told_below(counters: &mut Counters, stopping: bool) {
+    if let Some(then) = counters
+        .then
+        .as_mut()
+        .filter(|_| !counters.timed && !stopping)
+    {
+        then.push_str(" so far");
+    }
+}
+
+/// `counters` of a bar that waits for its server, parted from the host the line names, as in
+/// `Connecting to example.org · 6 s`.
+fn parted(verb: &str, counters: &mut Counters) {
+    if let Some(then) = counters
+        .then
+        .as_mut()
+        .filter(|_| verb == "Connecting" && !counters.timed)
+    {
+        then.insert_str(0, "· ");
+    }
 }
 
 /// how far `done` got of `total`, in whole percent, rounded down, so a bar short of its end never
@@ -831,10 +899,11 @@ enum Mark {
 /// the least a name keeps that is the whole name.
 const WHOLE: usize = usize::MAX;
 
-/// a bar's line at `width` columns, its progress kept before its name: as the terminal narrows,
-/// the name is cut in the middle first, then the verb goes, then the bar gives way to its percent,
-/// then the counters go from the least useful, the rate first; the time left and the percent stay
-/// longest. a name alone is cut to fit.
+/// a bar's line at `width` columns, its verb kept, so a person always sees what is happening, and
+/// its progress kept before its name: as the terminal narrows, the name is cut in the middle
+/// first, then the bar gives way to its percent, then the counters go from the least useful, the
+/// rate first; the time left and the percent stay longest. a terminal too narrow for the verb and
+/// the shortest name loses the verb, then the rest in the same order; a name alone is cut to fit.
 fn render(
     name: &str,
     verb: &str,
@@ -847,11 +916,17 @@ fn render(
     use Mark::{Meter, Percent, Unmarked};
     // what a line keeps: the verb, its mark, the rate, its count, what comes then, and the least
     // its name keeps
-    const LINES: [(bool, Mark, bool, Count, bool, usize); 11] = [
+    const LINES: [(bool, Mark, bool, Count, bool, usize); 17] = [
         (true, Meter, true, Whole, true, WHOLE),
         (true, Meter, true, Whole, true, NAME_ROOMY),
-        (false, Meter, true, Whole, true, NAME_ROOMY),
-        (false, Percent, true, Whole, true, WHOLE),
+        (true, Percent, true, Whole, true, WHOLE),
+        (true, Percent, true, Whole, true, NAME_LEAST),
+        (true, Percent, false, Whole, true, NAME_LEAST),
+        (true, Percent, false, Whole, true, NAME_SHORTEST),
+        (true, Percent, false, Done, true, NAME_SHORTEST),
+        (true, Percent, false, Uncounted, true, NAME_SHORTEST),
+        (true, Percent, false, Uncounted, false, NAME_SHORTEST),
+        (true, Unmarked, false, Uncounted, false, NAME_SHORTEST),
         (false, Percent, true, Whole, true, NAME_LEAST),
         (false, Percent, false, Whole, true, NAME_LEAST),
         (false, Percent, false, Whole, true, NAME_SHORTEST),
@@ -923,6 +998,8 @@ fn middle(name: &str, width: usize) -> String {
 struct Timed {
     left: Option<Duration>,
     foreseen: Option<String>,
+    /// the time left the files done foretell, for a batch whose sizes are unknown.
+    by_files: Option<Duration>,
 }
 
 /// the counters of a bar that got `done` of `total`: the rate once it settles and the time left
@@ -970,12 +1047,18 @@ fn measure(
         .foreseen
         .filter(|_| timed.left.is_some() && total.is_some() && !still)
         .map(|foreseen| format!("{foreseen} left"));
+    // a batch whose sizes are unknown has its files done to go by
+    let by_files = timed
+        .by_files
+        .filter(|_| total.is_none() && !still)
+        .map(|left| format!("about {} left", units::seconds(whole_up(left))));
     let (then, timed) = match left {
         Some(left) => (
             Some(format!("{} left", units::seconds(whole_up(left)))),
             true,
         ),
         None if foreseen.is_some() => (foreseen, true),
+        None if by_files.is_some() => (by_files, true),
         None if done == 0 && elapsed >= MOMENT && !still => (Some(units::seconds(elapsed)), false),
         None => (None, false),
     };
@@ -1144,6 +1227,8 @@ impl TermLike for Rested {
 pub(crate) struct Setup {
     ended: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<JoinHandle<()>>,
+    /// set once a line above names the step, after which its live line tells only its time.
+    told: Arc<AtomicBool>,
 }
 
 /// how long a step before a command's own work goes untold at a terminal.
@@ -1154,7 +1239,13 @@ impl Setup {
         Setup {
             ended: Arc::default(),
             thread: None,
+            told: Arc::default(),
         }
+    }
+
+    /// what a line above sets once it names the step.
+    pub(super) fn told(&self) -> Arc<AtomicBool> {
+        self.told.clone()
     }
 
     /// shows `verb` and `what` on `bars` once the step has lasted `untold`, usually [`UNTOLD`],
@@ -1170,6 +1261,8 @@ impl Setup {
         let watched = ended.clone();
         let bars = bars.clone();
         let began = Instant::now();
+        let told: Arc<AtomicBool> = Arc::default();
+        let named = told.clone();
         // without a thread the step goes untold, which costs nothing but the line
         let thread = std::thread::Builder::new()
             .name("setup".to_owned())
@@ -1182,7 +1275,7 @@ impl Setup {
                 if *ended {
                     return;
                 }
-                let bar = Bar::add(&bars, verb, what, look, stopping);
+                let bar = Bar::live(&bars, (verb, what), look, (stopping, named));
                 if let Some(drawn) = &bar.drawn {
                     drawn.set_elapsed(began.elapsed());
                 }
@@ -1192,7 +1285,11 @@ impl Setup {
                 drop(bar);
             })
             .ok();
-        Setup { ended, thread }
+        Setup {
+            ended,
+            thread,
+            told,
+        }
     }
 }
 
@@ -1267,15 +1364,25 @@ impl Shared {
 
 /// whether a batch's plain lines said what it does, shared with a step that may say it first.
 #[derive(Clone)]
-pub(crate) struct Begun(Option<Arc<Shared>>);
+pub(crate) struct Begun(Option<Arc<Shared>>, Option<Arc<AtomicBool>>);
 
 impl Begun {
     /// whether this is the first to say what the batch does, which its plain lines then never
-    /// say: always, where the batch has none.
+    /// say: always, where the batch has none. the first leaves a live line only its time.
     pub(crate) fn first(&self) -> bool {
-        self.0
+        let first = self
+            .0
             .as_ref()
-            .is_none_or(|shared| !shared.begun.swap(true, Ordering::Relaxed))
+            .is_none_or(|shared| !shared.begun.swap(true, Ordering::Relaxed));
+        if let Some(told) = self.1.as_ref().filter(|_| first) {
+            told.store(true, Ordering::Relaxed);
+        }
+        first
+    }
+
+    /// this, telling the live line `told` names once the batch says what it does.
+    pub(super) fn naming(self, told: Arc<AtomicBool>) -> Begun {
+        Begun(self.0, Some(told))
     }
 }
 
@@ -1375,7 +1482,7 @@ impl Ticker {
 
     /// what says whether the batch said what it does, for a step that may say it first.
     pub(crate) fn begun(&self) -> Begun {
-        Begun(self.shared.clone())
+        Begun(self.shared.clone(), None)
     }
 
     /// adds the size a download just told; the one that makes its batch's size known says what the
@@ -1540,6 +1647,7 @@ mod tests {
         let timed = Timed {
             left: Some(left),
             foreseen: None,
+            by_files: None,
         };
         measure((done, total), rate, elapsed, timed, quiet, stopping).said()
     }
@@ -1599,6 +1707,45 @@ mod tests {
         bar.start(Some(10), 0);
         bar.moved.heard_at(born);
         assert_eq!(line(&bar), "no data for 5 s");
+    }
+
+    /// a download no server answered yet reads as a wait for its host, its time parted from the
+    /// host, never a bare number beside a file.
+    #[test]
+    fn a_bar_waiting_for_its_server_names_the_host_and_its_time() {
+        let six = Duration::from_secs(6);
+        let timed = Timed {
+            left: None,
+            foreseen: None,
+            by_files: None,
+        };
+        let mut counters = measure((0, None), 0.0, six, timed, None, false);
+        parted("Connecting", &mut counters);
+        assert_eq!(
+            render("to 192.0.2.1", "Connecting", None, &counters, 80, false),
+            "Connecting to 192.0.2.1 · 6 s"
+        );
+    }
+
+    /// a batch with no total says the time left its files done foretell, as an estimate; one with
+    /// a total keeps to its own.
+    #[test]
+    fn a_batch_without_a_total_tells_the_time_its_files_foretell() {
+        let timed = |by_files| Timed {
+            left: None,
+            foreseen: None,
+            by_files,
+        };
+        let second = Duration::from_secs(1);
+        let twenty = Some(Duration::from_secs(20));
+        assert_eq!(
+            measure((10, None), 0.0, second, timed(twenty), None, false).said(),
+            "10 B · about 20 s left"
+        );
+        assert_eq!(
+            measure((10, Some(100)), 0.0, second, timed(twenty), None, false).said(),
+            "10/100 B"
+        );
     }
 
     type Heard = Arc<Mutex<Vec<String>>>;
@@ -1674,6 +1821,49 @@ mod tests {
         );
         assert!(screen.shows("Opening the cache"), "no line for a long step");
         drop(setup);
+    }
+
+    /// a live line under a line that names its work, as `Placing 100,000 files` told at once,
+    /// tells only its time so far from the frame after that line is told, never the work again.
+    #[test]
+    fn a_live_line_under_a_line_naming_its_work_tells_only_its_time() {
+        let screen = Screen::default();
+        let bars = MultiProgress::with_draw_target(ProgressDrawTarget::term_like(Box::new(
+            screen.clone(),
+        )));
+        let told: Arc<AtomicBool> = Arc::default();
+        let bar = Bar::live(
+            &bars,
+            ("Placing", "100,000 files".to_owned()),
+            (false, false),
+            (Arc::default(), told.clone()),
+        );
+        // past the moment a time first shows, so its time shows at once; the second it reads is
+        // the clock's
+        if let Some(drawn) = &bar.drawn {
+            drawn.set_elapsed(Duration::from_secs(8));
+        }
+        assert!(screen.shows("Placing 100,000 files"));
+        told.store(true, Ordering::Relaxed);
+        assert!(screen.shows(" s so far"));
+        let records = screen.records();
+        let below = records
+            .iter()
+            .position(|record| record.contains(" s so far"))
+            .unwrap_or_default();
+        let line = records[below]
+            .strip_prefix("text ")
+            .or_else(|| records[below].strip_prefix("line "))
+            .unwrap_or_default();
+        let time = line.strip_prefix(&" ".repeat(12)).unwrap_or_default();
+        assert!(time.starts_with(|c: char| c.is_ascii_digit()), "{line:?}");
+        assert!(
+            records[below..]
+                .iter()
+                .all(|record| !record.contains("100,000 files")),
+            "{records:?}"
+        );
+        drop(bar);
     }
 
     /// waiting for each bar's next tick once kept a busy machine showing `9 s left` for 6 s.
@@ -1885,8 +2075,13 @@ mod tests {
             );
         }
         assert_eq!(
+            render("iris.csv", "Downloading", None, &amount, 39, false),
+            "Downloading iris.csv 1.0 MiB · 6 s left"
+        );
+        // the verb outlasts the counters, and goes only where it leaves no room for the name
+        assert_eq!(
             render("iris.csv", "Downloading", None, &amount, 28, false),
-            "iris.csv 1.0 MiB · 6 s left"
+            "Downloading iris.csv"
         );
         assert_eq!(
             render("iris.csv", "Downloading", None, &amount, 17, false),
@@ -1898,15 +2093,16 @@ mod tests {
                 "Downloading",
                 None,
                 &counters("512 KiB/4.0 MiB · 6 s left"),
-                28,
+                39,
                 false
             ),
-            "iris.csv 512 KiB · 6 s left"
+            "Downloading iris.csv 512 KiB · 6 s left"
         );
     }
 
     /// a hugging face shard's line at 80 and 40 columns once showed no bar, no percent and no time
-    /// left: the name is cut in the middle first, the verb goes, the bar gives way to its percent,
+    /// left, and then no verb once its counters took their room: the verb stays, so a person sees
+    /// what is happening, the name is cut in the middle first, the bar gives way to its percent,
     /// then the rate, then the count, and the time left stays.
     #[test]
     fn narrow_progress_cuts_the_name_before_the_progress() {
@@ -1919,14 +2115,11 @@ mod tests {
         let roomy = at(120);
         assert!(roomy.starts_with("Downloading tinystories1/"), "{roomy}");
         assert!(roomy.contains('~') && roomy.contains(bar.0), "{roomy}");
-        let eighty = at(80);
-        assert!(
-            eighty.starts_with("tinystories1/") && eighty.contains('~'),
-            "{eighty}"
+        assert_eq!(
+            at(80),
+            format!("Downloading tinystori~d9.parquet  89% {}", amount.0)
         );
-        assert!(eighty.ends_with(&format!(" 89% {}", amount.0)), "{eighty}");
-        let forty = at(40);
-        assert!(forty.ends_with(" 89% 211.3 MiB · 1 s left"), "{forty}");
+        assert_eq!(at(40), "Downloading tinyst~arquet  89% 1 s left");
         for width in [160, 120, 80, 40] {
             assert!(
                 console::measure_text_width(&at(width)) <= width,
@@ -1934,6 +2127,11 @@ mod tests {
                 at(width)
             );
         }
+        // the first frame's verb once went as soon as the counters took their room
+        let shard = "train-00002-of-00004-a26307300439e943-w80.parquet";
+        let amount = ("0.36/57.2 MiB · under 10 s left", 60_000_000);
+        let started = drawn(shard, ("-".repeat(20).as_str(), 0), amount, 80, false);
+        assert!(started.starts_with("Downloading train-0"), "{started}");
     }
 
     /// the cut in a name once moved as the numbers beside it changed width, so the name jumped
@@ -1944,7 +2142,7 @@ mod tests {
         let total = 20_447_232;
         let cut = |amount: &str| {
             let line = drawn(name, ("#---", 15), (amount, total), 80, false);
-            line.split(' ').next().unwrap_or_default().to_owned()
+            line.split(' ').nth(1).unwrap_or_default().to_owned()
         };
         let early = cut("2.9/19.5 MiB");
         assert_eq!(early, cut("3.3/19.5 MiB · 979.7 KiB/s · 17 s left"));
@@ -1975,7 +2173,7 @@ mod tests {
                 moved.hold(&mut counters);
                 let meter = Some(("#---", Some(15)));
                 let line = render(name, "Downloading", meter, &counters, width, false);
-                line.split(' ').next().unwrap_or_default().to_owned()
+                line.split(' ').nth(1).unwrap_or_default().to_owned()
             };
             // as a link once read at 40 columns, its time foreseen from its first frame
             let first = cut(0, Some("under 10 s left"), true);
@@ -2366,6 +2564,7 @@ mod tests {
             let timed = Timed {
                 left,
                 foreseen: Some("about 20 s".to_owned()),
+                by_files: None,
             };
             measure(
                 (8 * mib, Some(34 * mib)),
@@ -2395,6 +2594,7 @@ mod tests {
         let lengthless = Timed {
             left: Some(Duration::ZERO),
             foreseen: Some("about 20 s".to_owned()),
+            by_files: None,
         };
         let busy = Some(Duration::ZERO);
         assert_eq!(

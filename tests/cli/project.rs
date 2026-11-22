@@ -3,8 +3,8 @@
 use std::fs;
 
 use crate::support::{
-    Result, Routes, Sandbox, Server, add_ok, delete, edit, file, json, ok, reply, sha256_hex, text,
-    ways_left_out, zip_of,
+    Result, Routes, Sandbox, Server, add_ok, delete, delete_folder, edit, file, json, ok, reply,
+    sha256_hex, text, ways_left_out, zip_of,
 };
 #[cfg(unix)]
 use crate::support::{Running, wait_until};
@@ -5727,9 +5727,9 @@ fn a_settled_sync_finds_every_change_before_reading_data_lock() -> Result {
 }
 
 /// a settled project's sync with nothing changed builds none of its pins, so it answers in a
-/// container whose memory would not hold them, as a status there would not; once a file changed,
-/// the sync reads its pins and the container refuses it before it reads them, as before: files
-/// listed in data.lock itself and in data.lock.d.
+/// container whose memory would not hold them, as a status there would not, though it holds the
+/// state it reads; once a file changed, the sync reads its pins and the container refuses it
+/// before it reads them, as before: files listed in data.lock itself and in data.lock.d.
 #[test]
 fn a_settled_sync_answers_in_a_container_too_small_for_its_pins() -> Result {
     for inline in ["", "1"] {
@@ -5748,10 +5748,11 @@ fn a_settled_sync_answers_in_a_container_too_small_for_its_pins() -> Result {
         assert_eq!(settled.status.code(), Some(0), "{}", text(&settled.stderr)?);
         let work = sandbox.work();
         assert_eq!(work.join("data.lock.d").exists(), !inline.is_empty());
+        // past the 12 MiB a state's read takes beside its records, short of the base the pins need
         let small = |args: &[&str]| {
             sandbox
                 .command(args)
-                .env("FETCHLOOM_TEST_ROOM", (1_u64 << 20).to_string())
+                .env("FETCHLOOM_TEST_ROOM", (14_u64 << 20).to_string())
                 .output()
         };
         let answered = small(&["sync"])?;
@@ -5766,10 +5767,60 @@ fn a_settled_sync_answers_in_a_container_too_small_for_its_pins() -> Result {
         assert_eq!(error["kind"], "local.io", "{inline}: {document}");
         let message = error["message"].as_str().unwrap_or_default();
         assert!(
-            message.contains("3 files") && message.contains("1.0 MiB this container leaves"),
+            message.contains("3 files") && message.contains("14.0 MiB this container leaves"),
             "{inline}: {message}"
         );
         assert!(!work.join("data/parts/b.csv").exists(), "{inline}");
+    }
+    Ok(())
+}
+
+/// a sync of a settled project whose data folder is gone reads the state before data.lock's files,
+/// which the shortcut leaves uncounted, so a container too small for the state refuses it before
+/// it reads it, naming the state, rather than being ended partway through the read: a state as
+/// written, and one whose header no longer says where its records end, which is read whole.
+#[test]
+fn a_sync_whose_data_folder_is_gone_weighs_the_state_before_reading_it() -> Result {
+    for unset in [false, true] {
+        let sandbox = Sandbox::new()?;
+        let folder = sandbox.folder("parts")?;
+        for row in 0..200 {
+            fs::write(folder.join(format!("{row:03}.csv")), format!("{row}\n"))?;
+        }
+        ok(&sandbox.run(&["add", "../parts"])?)?;
+        ok(&sandbox.run(&["sync"])?)?;
+        let work = sandbox.work();
+        let state = work.join(".fetchloom").join("state");
+        let mut bytes = fs::read(&state)?;
+        if unset {
+            // the 20 bytes after `{"version":3,"at":` say where the records end
+            bytes[18..38].copy_from_slice(b"0                   ");
+            fs::write(&state, &bytes)?;
+        }
+        delete_folder(&work.join("data"))?;
+        // the 12 MiB a state's read takes beside it and twice the state hold data.toml and
+        // data.lock, but not the state's read, and not the base data.lock's files need
+        let room = (12 << 20) + 2 * bytes.len();
+        let refused = sandbox
+            .command(&["--json", "sync"])
+            .env("FETCHLOOM_TEST_ROOM", room.to_string())
+            .output()?;
+        let document = json(&refused)?;
+        assert_eq!(refused.status.code(), Some(50), "{unset}: {document}");
+        let error = &document["errors"][0];
+        assert_eq!(error["kind"], "local.io", "{unset}: {document}");
+        let message = error["message"].as_str().unwrap_or_default();
+        assert!(
+            message.starts_with("reading this project's .fetchloom/state")
+                && message.contains("this container leaves fetchloom"),
+            "{unset}: {message}"
+        );
+        let help = error["help"].as_str().unwrap_or_default();
+        assert!(
+            help.starts_with("raise the container's memory limit by"),
+            "{unset}: {help}"
+        );
+        assert!(!work.join("data").exists(), "{unset}");
     }
     Ok(())
 }

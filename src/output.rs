@@ -198,14 +198,15 @@ impl Alone<'_> {
 
 /// work told once it lasts, as [`Output::lasting`] makes it, until dropped.
 pub(crate) struct Lasting {
-    _setup: Setup,
+    setup: Setup,
     ticker: Ticker,
 }
 
 impl Lasting {
-    /// what says whether the work's plain lines said what it does, for a step that says it first.
+    /// what says whether the work's plain lines said what it does, for a step that says it first,
+    /// after which its live line tells only its time.
     pub(crate) fn begun(&self) -> Begun {
-        self.ticker.begun()
+        self.ticker.begun().naming(self.setup.told())
     }
 }
 
@@ -859,16 +860,28 @@ impl Output {
     }
 
     /// one match of a search whose title has no room beside what to type, as a paper's on a
-    /// narrow terminal: the title on a line of its own under it, then its dim facts.
-    pub(crate) fn candidate_under(&self, typed: &str, title: &str, facts: &str) {
+    /// narrow terminal: the title on a line of its own under it, then its dim facts, without the
+    /// spaces that line sizes up in a column. `narrow` says some match's id has no room past the
+    /// verb column, so every match's id starts near the edge and what is under it just past.
+    pub(crate) fn candidate_under(&self, typed: &str, title: &str, facts: &str, narrow: bool) {
         if !self.tells(Level::Normal) {
             return;
         }
-        self.candidate(typed, 0, "", ("", false));
-        self.line(&format!("{:>11} {}", "", plain(title)));
+        let under = if narrow {
+            let accent = paint(self.style.color, accent());
+            self.line(&format!("  {accent}{}{accent:#}", plain(typed)));
+            "    ".to_owned()
+        } else {
+            self.candidate(typed, 0, "", ("", false));
+            format!("{:>11} ", "")
+        };
+        if !title.is_empty() {
+            self.line(&format!("{under}{}", plain(title)));
+        }
+        let facts = facts.trim_start();
         if !facts.is_empty() {
             let dim = paint(self.style.color, Paint::new().dimmed());
-            self.line(&format!("{:>11} {dim}{}{dim:#}", "", plain(facts)));
+            self.line(&format!("{under}{dim}{}{dim:#}", plain(facts)));
         }
     }
 
@@ -1057,7 +1070,7 @@ impl Output {
             .unwrap_or_else(PoisonError::into_inner)
             .push(format!("{verb} {what}"));
         Lasting {
-            _setup: self.untold(verb, what.clone()),
+            setup: self.untold(verb, what.clone()),
             ticker: self.ticker(verb, what, [None]),
         }
     }
@@ -1074,7 +1087,7 @@ impl Output {
     fn lasting_at(&self, verb: &'static str, what: String, now: Instant) -> Lasting {
         let left = (self.started + self.untold).saturating_duration_since(now);
         Lasting {
-            _setup: self.untold_for(left, verb, what.clone()),
+            setup: self.untold_for(left, verb, what.clone()),
             ticker: self.ticker(verb, what, [None]),
         }
     }

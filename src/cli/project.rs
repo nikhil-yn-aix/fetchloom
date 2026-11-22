@@ -383,6 +383,10 @@ async fn sync_plain(
         (old, seen, waiting)
     };
     let work = Loop::new(context, project, Arc::new(context.net()), open_cache()?).filling();
+    // the shortcut leaves data.lock's files uncounted, so the state read first is weighed instead
+    if tried {
+        project.fits_state()?;
+    }
     let mut survey = surveyed(&work, &Folders::of(plain), false)?;
     let dropped = survey.state.dropped.clone();
     super::drop::tell_left_out(&context.output, plain, &Scope::All, &dropped);
@@ -1963,21 +1967,187 @@ pub(super) fn data_links(context: &Context) -> crate::project::DataLinks {
     }
 }
 
-/// refuses `path`, the one file `-o` names, when it is a project's own data.toml or data.lock,
-/// or lies in its data.lock.d: writing it would take the pins, `--force` or not. names are
-/// compared ignoring case, as a disk that ignores case compares them.
+/// refuses `path`, the one file `-o` names, `--force` or not, when writing it would break the
+/// project or git where no command notices: a project's own data.toml or data.lock, anything in
+/// its data.lock.d, in a `.git` or a `.fetchloom` folder, and what a sync made in a data folder,
+/// a file it placed or the .gitignore it keeps there. names are compared as [`name::fold`] keys,
+/// so a spelling that a disk ignoring case or unicode composition takes for one of these counts.
 pub(super) fn refuse_own_file(path: &Path) -> Result<(), Error> {
     let Ok(target) = std::path::absolute(path) else {
         return Ok(());
     };
-    let (Some(folder), Some(name)) = (target.parent(), target.file_name()) else {
+    let (Some(lexical), Some(name)) = (target.parent(), target.file_name()) else {
         return Ok(());
     };
-    let folder = resolved(folder);
+    let folder = resolved(lexical);
     let is = |name: &std::ffi::OsStr, own: &str| {
         name.to_str()
             .is_some_and(|name| name.eq_ignore_ascii_case(own))
     };
+    refuse_pins(path, &folder, name, &is)?;
+    let inside = folder
+        .join(name)
+        .components()
+        .chain(target.components())
+        .find_map(|part| {
+            let std::path::Component::Normal(part) = part else {
+                return None;
+            };
+            let part = part.to_str()?;
+            name::metadata(part).map(|reason| (part.to_owned(), reason))
+        });
+    if let Some((part, reason)) = inside {
+        let keeper = if reason == name::OWN_FOLDER {
+            "fetchloom"
+        } else {
+            "the repository"
+        };
+        return Err(Error::new(
+            Kind::Usage,
+            format!(
+                "-o names {}, inside {part}, which {keeper} keeps for itself, so fetchloom never writes there",
+                path.display()
+            ),
+        )
+        .help(format!("give -o a file outside {part}")));
+    }
+    let made = [folder.as_path(), lexical]
+        .into_iter()
+        .find_map(|folder| made_by_sync(folder, name));
+    match made {
+        None => Ok(()),
+        Some(Made::Placed(dataset, recorded)) => {
+            let placed = if typed_as(&target, &recorded) {
+                String::new()
+            } else {
+                format!(" which some disks take for {},", name::spelled(&recorded))
+            };
+            Err(Error::new(
+                Kind::Usage,
+                format!(
+                    "-o names {},{placed} a file sync placed for {dataset}, and fetchloom never writes over the files it placed",
+                    name::spelled(&path.to_string_lossy())
+                ),
+            )
+            .help("give -o another file name: data.lock pins this one"))
+        }
+        Some(Made::Marker(at)) => Err(Error::new(
+            Kind::Usage,
+            format!(
+                "-o names {}, the .gitignore that keeps the dataset files in {at} out of git, and fetchloom never writes over it",
+                path.display()
+            ),
+        )
+        .help("give -o another file name")),
+    }
+}
+
+/// what a sync made in a project's data folder, as the project's state records it.
+enum Made {
+    /// a file it placed, by the dataset it placed it for and the path the state records.
+    Placed(String, String),
+    /// the .gitignore it keeps in a dataset's folder, by that folder's path in the project.
+    Marker(String),
+}
+
+/// what a sync made at `name` in `folder`, as the state of any project around it records it, or
+/// none: a data.toml in a dataset's folder hides no record of the project that placed it there,
+/// and a folder named through `..` holds nothing a sync made.
+fn made_by_sync(folder: &Path, name: &std::ffi::OsStr) -> Option<Made> {
+    let name = name.to_str()?;
+    folder
+        .ancestors()
+        .filter(|root| root.join(manifest::FILE).exists())
+        .find_map(|root| made_in(&Project::at(root.to_path_buf()), folder, name))
+}
+
+/// what a sync of `project` made at `name` in `folder`, a folder inside it, as its state records.
+fn made_in(project: &Project, folder: &Path, name: &str) -> Option<Made> {
+    let mut at = String::new();
+    for part in folder.strip_prefix(&project.root).ok()?.components() {
+        let std::path::Component::Normal(part) = part else {
+            return None;
+        };
+        if !at.is_empty() {
+            at.push('/');
+        }
+        at.push_str(part.to_str()?);
+    }
+    if at.is_empty() {
+        return None;
+    }
+    let path = format!("{at}/{name}");
+    let key = name::fold(&path);
+    let folders = spellings(project, &at);
+    let (state, _) = project.state_within(&folders, &|placed| {
+        name::fold(placed) == key
+            && folders.iter().any(|folder| {
+                placed
+                    .strip_prefix(folder.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+    });
+    let marker = name::fold(&at);
+    if name::fold(name) == ".gitignore"
+        && state
+            .markers
+            .keys()
+            .any(|marked| name::fold(marked) == marker)
+    {
+        return Some(Made::Marker(at));
+    }
+    let placed = state.files.iter().map(|(at, placed)| (at, &placed.dataset));
+    placed
+        .chain(&state.copied.files)
+        .next()
+        .map(|(placed, dataset)| Made::Placed(dataset.clone(), placed.clone()))
+}
+
+/// whether `target`, the path `-o` names as typed, ends in `recorded`, a path in a project, spelled
+/// alike: a disk that ignores case finds the typed folder in the recorded spelling.
+fn typed_as(target: &Path, recorded: &str) -> bool {
+    let parts: Vec<&str> = recorded.split('/').collect();
+    let typed: Vec<std::path::Component<'_>> =
+        target.components().rev().take(parts.len()).collect();
+    typed.len() == parts.len()
+        && typed
+            .iter()
+            .rev()
+            .zip(&parts)
+            .all(|(typed, part)| typed.as_os_str() == std::ffi::OsStr::new(part))
+}
+
+/// the folders whose records could hold what `at`, a folder in `project`, names: `at` as written
+/// and composed, and each dataset folder `at` lies in as a disk that folds names compares them.
+fn spellings(project: &Project, at: &str) -> Vec<String> {
+    let folded = name::fold(at);
+    let mut folders = vec![at.to_owned(), name::composed(at)];
+    if let Ok((_, manifest)) = project.manifest() {
+        let datasets = manifest.datasets.keys();
+        folders.extend(
+            datasets
+                .map(|dataset| plan::folder(&manifest, dataset))
+                .filter(|folder| {
+                    let key = name::fold(folder);
+                    folded
+                        .strip_prefix(&key)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                }),
+        );
+    }
+    folders.sort_unstable();
+    folders.dedup();
+    folders
+}
+
+/// refuses `path` when it is a project's own data.toml or data.lock, or lies in its
+/// data.lock.d: writing it would take the pins.
+fn refuse_pins(
+    path: &Path,
+    folder: &Path,
+    name: &std::ffi::OsStr,
+    is: &dyn Fn(&std::ffi::OsStr, &str) -> bool,
+) -> Result<(), Error> {
     let lists = lock::lists::FOLDER;
     let own = [manifest::FILE, lock::FILE, lists]
         .into_iter()
