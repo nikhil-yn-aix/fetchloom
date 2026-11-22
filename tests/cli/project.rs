@@ -1651,8 +1651,32 @@ fn project_commands_outside_a_project_say_how_to_start_one() -> Result {
     );
     assert_eq!(
         error["help"],
-        "go into your project's folder first, or give -C its folder, as in `fetchloom -C <folder> <command>`; to start a project here, run `fetchloom add <link>`"
+        "go into your project's folder first, or run `fetchloom -C <folder> <command>`; to start a project here, run `fetchloom add <link>`"
     );
+    Ok(())
+}
+
+/// at a terminal 40 or 80 columns wide, the help for a command outside a project leaves no word
+/// alone on its line.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_help_outside_a_project_leaves_no_word_alone() -> Result {
+    let sandbox = Sandbox::new()?;
+    let status = sandbox.command(&["status"]);
+    for size in ["rows 30 cols 40", "rows 30 cols 80"] {
+        let Some((code, screen)) = crate::support::typed(&sandbox.work(), &status, size, "", "")?
+        else {
+            return Ok(());
+        };
+        assert_eq!(code, Some(50), "{screen}");
+        let screen = screen.replace('\r', "");
+        assert!(
+            screen
+                .lines()
+                .all(|line| line.contains('`') || line.split_whitespace().count() != 1),
+            "{size}\n{screen}"
+        );
+    }
     Ok(())
 }
 
@@ -1750,7 +1774,7 @@ fn a_removal_tells_the_dataset_before_its_files() -> Result {
     let stderr = text(&removed.stderr)?;
     assert_eq!(removed.status.code(), Some(0), "{stderr}");
     let dataset = stderr.find("Removed iris from data.toml and data.lock\n");
-    let files = stderr.find("Removed 1 file from data/ that no dataset needs\n");
+    let files = stderr.find("Removed 1 file from data/ that no remaining dataset needs\n");
     assert!(
         dataset
             .zip(files)
@@ -3233,14 +3257,12 @@ fn a_cancel_at_a_question_stops_the_other_downloads() -> Result {
     )?;
     let mut sync = sandbox.command(&["sync"]);
     sync.env("FETCHLOOM_ASK_ABOVE", "1G");
+    // the large file's own question, or the batch's when the other server answers first, which
+    // counts the large file's stated size with its own
+    let asked = "GiB)? [y/N]";
     // -isig lets ctrl-c reach the question as the key it reads
-    let Some((exit, screen)) = crate::support::typed(
-        &sandbox.work(),
-        &sync,
-        "-isig",
-        "download huge/huge.bin (2.0 GiB)?",
-        "\u{3}",
-    )?
+    let Some((exit, screen)) =
+        crate::support::typed(&sandbox.work(), &sync, "-isig", asked, "\u{3}")?
     else {
         return Ok(());
     };

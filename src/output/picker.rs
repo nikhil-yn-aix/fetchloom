@@ -1,5 +1,7 @@
 //! drawing and key handling for a dataset choice.
 
+use std::sync::atomic::AtomicBool;
+
 use anstyle::Style as Paint;
 use console::{Key, Term};
 
@@ -11,6 +13,7 @@ pub(super) fn choose(
     options: &[String],
     footer: &str,
     style: Style,
+    cut: &AtomicBool,
 ) -> Result<Option<usize>, Error> {
     if options.is_empty() {
         return Err(nothing_chosen(Kind::Usage));
@@ -18,7 +21,7 @@ pub(super) fn choose(
     let terminal = Term::stderr();
     // too few rows for the question, one option and the footer: a list drawn once never stacks
     if terminal.size().0 < 5 {
-        return numbered(question, options, footer, style);
+        return numbered(question, options, footer, style, cut);
     }
     let escapes = escapes();
     let _ = terminal.hide_cursor();
@@ -34,7 +37,8 @@ pub(super) fn choose(
     draw(cursor, &mut top, &mut shown);
     let answer = loop {
         let previous = cursor;
-        match selection_key(terminal.read_key_raw(), &mut cursor, options.len()) {
+        let key = super::key(|| terminal.read_key_raw(), cut);
+        match selection_key(key, &mut cursor, options.len()) {
             Ok(None) => {
                 if previous != cursor {
                     draw(cursor, &mut top, &mut shown);
@@ -55,6 +59,7 @@ pub(super) fn numbered(
     options: &[String],
     footer: &str,
     style: Style,
+    cut: &AtomicBool,
 ) -> Result<Option<usize>, Error> {
     if options.is_empty() {
         return Err(nothing_chosen(Kind::Usage));
@@ -78,7 +83,7 @@ pub(super) fn numbered(
             "  type a number from 1 to {count} and press enter, or q to cancel: "
         ));
         let typed = super::typed_line(
-            || terminal.read_key_raw(),
+            || super::key(|| terminal.read_key_raw(), cut),
             |edit| super::echo(&terminal, edit, style.interactive),
         );
         // keys read one by one bring no line break of their own
@@ -221,20 +226,46 @@ fn frame(
     let mut lines = vec![format!("  {bold}{question}{bold:#}  {dim}{keys}{dim:#}")];
     let mut rows_listed = listed(options, cursor, style, width);
     let heights: Vec<usize> = rows_listed.iter().map(|row| rows(row, width)).collect();
+    let separator = if style.unicode { " \u{b7} " } else { ", " };
+    // the caller's footer, as `more matches: <command>`, puts its command on a line of its own
+    // where one line would not hold it after the counts, so the command is never cut
+    let counted = format!(
+        "{0} more above{separator}{0} more below{separator}",
+        options.len()
+    );
+    let command = footer.split_once(": ").filter(|_| {
+        4 + console::measure_text_width(&counted) + console::measure_text_width(footer) > width
+    });
+    let footer_rows = match (footer.is_empty(), command.is_some()) {
+        (true, _) => 0,
+        (false, false) => 1,
+        (false, true) => 2,
+    };
     // a frame as tall as the screen scrolls it, and the next draw cannot climb back to its top.
-    // the question, the footer and the row the cursor waits on take three
-    let all = 1 + heights.iter().sum::<usize>() + usize::from(!footer.is_empty());
+    // the question, the footer and the row the cursor waits on take what stays
+    let all = 1 + heights.iter().sum::<usize>() + footer_rows;
     let (start, end) = if all < height {
         (0, options.len())
     } else {
-        window(&heights, cursor, *top, height.saturating_sub(3))
+        window(
+            &heights,
+            cursor,
+            *top,
+            height.saturating_sub(2 + footer_rows.max(1)),
+        )
     };
     *top = start;
-    let separator = if style.unicode { " \u{b7} " } else { ", " };
+    let told = command.map_or(footer, |(label, _)| label);
     let footer = [
         (start > 0).then(|| format!("{start} more above")),
         (end < options.len()).then(|| format!("{} more below", options.len() - end)),
-        (!footer.is_empty()).then(|| footer.to_owned()),
+        (!told.is_empty()).then(|| {
+            if command.is_some() {
+                format!("{told}:")
+            } else {
+                told.to_owned()
+            }
+        }),
     ]
     .into_iter()
     .flatten()
@@ -245,6 +276,9 @@ fn frame(
         let more = if style.unicode { "\u{2026}" } else { "..." };
         let footer = console::truncate_str(&footer, width.saturating_sub(5), more);
         lines.push(format!("    {dim}{}{dim:#}", plain(&footer)));
+    }
+    if let Some((_, command)) = command {
+        lines.push(format!("    {dim}{}{dim:#}", plain(command)));
     }
     lines
 }
@@ -348,8 +382,21 @@ fn row(
     let more = if style.unicode { "\u{2026}" } else { "..." };
     let wide = console::measure_text_width(rest);
     let under = width.saturating_sub(lead + 1);
+    // a reference too long for its row goes on under itself, from its own column, never from the
+    // first, where the terminal would wrap it
+    let long = reference.chars().count() > under && under >= 8;
+    let reference = if long {
+        let chars: Vec<char> = reference.chars().collect();
+        chars
+            .chunks(under)
+            .map(|chunk| chunk.iter().collect::<String>())
+            .collect::<Vec<_>>()
+            .join(&format!("\n{:1$}", "", lead + 1))
+    } else {
+        reference.to_owned()
+    };
     // what has no room beside the reference goes on the line under it, cut there if it must be
-    let below = !rest.is_empty() && wide > room && (wide <= under || room < 8);
+    let below = !rest.is_empty() && (long || (wide > room && (wide <= under || room < 8)));
     let beside = if below || room < 8 {
         String::new()
     } else {
@@ -565,8 +612,16 @@ mod tests {
             style(false, false),
             30,
         );
+        // too long for its row, it goes on under itself, whole
+        let joined: String = tight.lines().map(str::trim).collect();
         assert!(
-            tight.contains("kaggle:owner/a-very-long-dataset-name"),
+            joined.contains("kaggle:owner/a-very-long-dataset-name"),
+            "{tight}"
+        );
+        assert!(
+            tight
+                .lines()
+                .all(|line| console::measure_text_width(line) <= 30),
             "{tight}"
         );
     }
@@ -599,6 +654,49 @@ mod tests {
         assert_eq!(
             lines[2],
             format!("    2 {long}\n      Huberman  90.0 KiB  2 downloads")
+        );
+    }
+
+    /// a footer offering more matches at 40 columns was cut to `more matches: fetch…`: its command
+    /// goes whole on a line of its own under the counts, and the frame still fits the screen.
+    #[test]
+    fn a_footers_command_stays_whole_at_a_narrow_terminal() {
+        let options: Vec<String> = (1..=12)
+            .map(|n| format!("{:9}  Iris {n}", format!("zenodo:{n}")))
+            .collect();
+        let footer = "more matches: fetchloom search iris --limit 20";
+        let lines = frame(
+            "which one?",
+            &options,
+            footer,
+            (0, &mut 0),
+            style(false, true),
+            (40, 10),
+        );
+        let last = lines.len() - 1;
+        assert_eq!(lines[last], "    fetchloom search iris --limit 20");
+        assert!(
+            lines[last - 1].ends_with(" more below \u{b7} more matches:"),
+            "{lines:?}"
+        );
+        assert!(lines.len() < 10, "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .all(|line| console::measure_text_width(line) <= 40),
+            "{lines:?}"
+        );
+        let wide = frame(
+            "which one?",
+            &options,
+            footer,
+            (0, &mut 0),
+            style(false, true),
+            (120, 30),
+        );
+        assert_eq!(
+            wide.last().map(String::as_str),
+            Some(format!("    {footer}").as_str())
         );
     }
 
@@ -724,6 +822,30 @@ mod tests {
             assert!(
                 console::strip_ansi_codes(first).ends_with("hf:datasets/scikit-learn/iris"),
                 "{cursor}: {first:?}"
+            );
+        }
+    }
+
+    /// an id too long for its row at 40 columns broke at the terminal's edge and went on at the
+    /// first column: it goes on under itself instead, and its facts below it.
+    #[test]
+    fn a_reference_too_long_for_its_row_goes_on_under_itself() {
+        let reference = "hf:datasets/Hebrish/Irish-English-Sentences";
+        let option = format!("{reference}  76.5 MiB  needs access");
+        for cursor in [0, 2] {
+            let shown = row(&option, (2, 12), cursor, style(false, true), 40);
+            let lines: Vec<&str> = shown.lines().collect();
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| line.starts_with("  ") && console::measure_text_width(line) <= 40),
+                "{cursor}: {shown}"
+            );
+            let joined: String = lines.iter().map(|line| line.trim()).collect();
+            assert!(joined.contains(reference), "{cursor}: {shown}");
+            assert!(
+                shown.ends_with("76.5 MiB  needs access"),
+                "{cursor}: {shown}"
             );
         }
     }

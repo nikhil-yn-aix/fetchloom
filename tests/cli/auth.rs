@@ -937,7 +937,7 @@ fn the_offer_to_sign_in_comes_before_any_error_and_defaults_to_no() -> Result {
     for (reference, refused, first, exit) in [
         (
             "hf:datasets/scikit-learn/irs",
-            "huggingface.co has no dataset scikit-learn/irs, or it is private",
+            "dataset scikit-learn/irs at huggingface.co, or it is private",
             "Check the name first at https://huggingface.co/datasets/scikit-learn/irs\n            hugging face answers alike for a name that does not exist and for a private one\n",
             10,
         ),
@@ -1135,7 +1135,7 @@ fn an_invenio_sign_in_for_a_host_data_toml_chose_says_so() -> Result {
         std::fs::write(sandbox.work().join("data.toml"), toml)?;
         let mut command = sandbox.command(&["sync"]);
         command.env("FETCHLOOM_TEST_HOSTS", &routes.url);
-        let asked = "sign in to rdm.example.org with";
+        let asked = "how do you sign in to rdm.example.org?";
         let Some((_, screen)) = crate::support::typed(&sandbox.work(), &command, "", asked, "q")?
         else {
             return Ok(());

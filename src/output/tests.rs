@@ -187,7 +187,11 @@ fn help_examples_wrap_as_a_shell_reads_them() {
             "examples:\n  fetchloom add iris\n    # at a terminal, pick one from a list\n  fetchloom add hf:datasets/scikit-learn/iris {mark}\n    --select \"*.csv\" --dry-run\n  fetchloom add ./flowers\n    # files on this machine, copied into the cache\n  fetchloom add -i links.txt\n    # a dataset for each link in a list"
         )
     );
-    assert_eq!(super::wrap_help(examples, 80, true), examples);
+    // at 80 the comments line up past the widest command that has one
+    assert_eq!(
+        super::wrap_help(examples, 80, true),
+        "examples:\n  fetchloom add iris            # at a terminal, pick one from a list\n  fetchloom add hf:datasets/scikit-learn/iris --select \"*.csv\" --dry-run\n  fetchloom add ./flowers       # files on this machine, copied into the cache\n  fetchloom add -i links.txt    # a dataset for each link in a list"
+    );
     assert_eq!(super::wrap_help(examples, 60, false), examples);
     let wide = "examples:\n  fetchloom add ./鸢尾花数据集/鸢尾花.csv --as iris";
     let wrapped = super::wrap_help(wide, 40, true);
@@ -1824,4 +1828,188 @@ fn rows_written_together_go_out_in_few_writes_of_whole_rows() {
         "{:?}",
         counted.ends
     );
+}
+
+/// a stop heard while a question waits ends the question, which says what it cancelled, so no
+/// `Stopping` line comes first; a stop during other work still says `Stopping`.
+#[test]
+fn a_stop_at_a_question_tells_no_stopping_line() {
+    let output = Output::new(
+        Style {
+            color: false,
+            unicode: false,
+            interactive: false,
+            watched: false,
+            links: false,
+            accessible: false,
+        },
+        Level::Normal,
+        false,
+        false,
+    );
+    *output.held.lock().unwrap() = Some(Vec::new());
+    output.alone().stopping();
+    let held = output.held.lock().unwrap().take().unwrap_or_default();
+    assert!(
+        held.iter().all(|line| !line.contains("Stopping")),
+        "{held:?}"
+    );
+    output.alone().stopping();
+    assert!(
+        output.said().iter().any(|line| line.contains("Stopping")),
+        "{:?}",
+        output.said()
+    );
+}
+
+/// a signal from another process, as `kill -INT` sends, cuts a question's read short, which reads
+/// as a ctrl-c key, and the question can end before the stop it brings is heard. it says what it
+/// cancelled, so that stop tells no `Stopping` line either; a stop after other keys does.
+#[test]
+fn a_signal_that_ends_a_question_first_tells_no_stopping_line() {
+    let output = Output::new(
+        Style {
+            color: false,
+            unicode: false,
+            interactive: false,
+            watched: false,
+            links: false,
+            accessible: false,
+        },
+        Level::Normal,
+        false,
+        false,
+    );
+    let read = super::key(|| Ok(console::Key::CtrlC), &output.cut);
+    assert!(read.is_ok());
+    output.alone().stopping();
+    assert!(
+        output.said().iter().all(|line| !line.contains("Stopping")),
+        "{:?}",
+        output.said()
+    );
+    let read = super::key(|| Ok(console::Key::Char('y')), &output.cut);
+    assert!(read.is_ok());
+    output.alone().stopping();
+    assert!(
+        output.said().iter().any(|line| line.contains("Stopping")),
+        "{:?}",
+        output.said()
+    );
+}
+
+/// a backtick in an output's `at` never moves where a command of its help starts or ends: the
+/// word holding it is withheld from the commands, so `fetchloom sync --force figs` stays on one
+/// line at every width, in the help for a changed folder and for one left elsewhere.
+#[test]
+fn a_backtick_in_a_folder_never_splits_a_command_of_its_help() {
+    use crate::source::local::{Reach, Since, ways_on};
+    let changed = Since::Changed {
+        yes: false,
+        reach: Reach::Reachable,
+    };
+    let left = Since::Left {
+        from: "results/fi`gs",
+        reach: Reach::Reachable,
+    };
+    for (shown, since) in [("results/fi`gs", changed), ("results/figures", left)] {
+        let help = ways_on("figs", shown, since);
+        let (help, _) = crate::suggested::withheld(&help);
+        let line = format!("  help: {help}");
+        for width in 60..=200 {
+            let fitted = super::fit::fit(&line, width);
+            assert!(
+                fitted
+                    .lines()
+                    .any(|shown| shown.contains("`fetchloom sync --force figs`")),
+                "{width}\n{fitted}"
+            );
+        }
+    }
+}
+
+/// the help for an output's folder with line ends git changed, `name` "figs" at `at`, with
+/// `file` the one file git tracks there: its fix, then the ways on from the rest.
+fn line_ends_help(at: &str, file: &str) -> String {
+    use crate::source::local::{LineEnds, Reach, Since, ways_on};
+    let ends = LineEnds {
+        crlf: vec![file.to_owned()],
+        ..LineEnds::default()
+    };
+    let rest = Since::Changed {
+        yes: false,
+        reach: Reach::Reachable,
+    };
+    let pattern = format!("{at}/**");
+    let since = Since::LineEnds {
+        pattern: &pattern,
+        ends: &ends,
+        rest: Some(&rest),
+    };
+    crate::suggested::withheld(&ways_on("figs", at, since))
+        .0
+        .into_owned()
+}
+
+/// whether `text`, told as a help line, keeps `command` on one line at every width from 60 to
+/// 200 columns.
+fn keeps_whole(label: &str, text: &str, command: &str) -> Result<(), String> {
+    let line = format!("  {label}: {text}");
+    for width in 60..=200 {
+        let fitted = super::fit::fit(&line, width);
+        if !fitted.lines().any(|shown| shown.contains(command)) {
+            return Err(format!("{width}\n{fitted}"));
+        }
+    }
+    Ok(())
+}
+
+/// a backtick a name from data brings into the prose of a line never ends a command early: a
+/// command opens at a backtick before a program's name whatever came before it, so each stays
+/// on one line at every width, with a file ``a`b.csv`` git tracks, a folder ``fi`gs`` named in
+/// .gitattributes' pattern, or a data folder ``da`ta`` named before the command.
+#[test]
+fn a_backtick_in_a_name_never_opens_a_command_early() {
+    let force = "`fetchloom sync --force figs`";
+    for (at, file) in [
+        ("results/figs", "results/figs/a`b.csv"),
+        ("results/fi`gs", "results/fi`gs/a.csv"),
+    ] {
+        let help = line_ends_help(at, file);
+        keeps_whole("help", &help, force).unwrap();
+    }
+    let hint = "`fetchloom sync` puts the pinned files in da`ta/; `fetchloom status` lists them";
+    keeps_whole("hint", hint, "`fetchloom status`").unwrap();
+    let files = ["results/figs/a`b.csv".to_owned()];
+    let since = crate::source::local::Since::Tracked {
+        files: &files,
+        yes: false,
+    };
+    let help = crate::source::local::ways_on("figs", "results/figs", since);
+    let (help, _) = crate::suggested::withheld(&help);
+    let start = help.find("`fetchloom add").unwrap();
+    let end = start + 1 + help[start + 1..].find('`').unwrap();
+    keeps_whole("help", &help, &help[start..=end]).unwrap();
+    let seven = "`& \"C:\\Program Files\\7-Zip\\7z.exe\" x \"da.7z\" -o\"data\"`";
+    let hint = format!("unpack da`ta.7z with {seven}, once `winget install 7zip.7zip` is done");
+    keeps_whole("hint", &hint, seven).unwrap();
+}
+
+/// stray backticks at any place in the prose of the line-ends help, one, two or one before a
+/// program's name, never split its `sync --force` command at any width.
+#[test]
+fn stray_backticks_anywhere_in_prose_never_split_a_command() {
+    let force = "`fetchloom sync --force figs`";
+    let help = line_ends_help("results/figs", "results/figs/ab.csv");
+    // where each command in the help starts and ends, which no stray backtick goes inside
+    let ticks: Vec<usize> = help.match_indices('`').map(|(at, _)| at).collect();
+    let inside = |at: usize| ticks.chunks(2).any(|pair| pair[0] < at && at <= pair[1]);
+    for at in (0..=help.len()).filter(|&at| help.is_char_boundary(at) && !inside(at)) {
+        for stray in ["`", "``", "x`fetchloom y"] {
+            let text = format!("{}{stray}{}", &help[..at], &help[at..]);
+            keeps_whole("help", &text, force).unwrap_or_else(|failed| {
+                panic!("{stray:?} at {at}: {failed}");
+            });
+        }
+    }
 }

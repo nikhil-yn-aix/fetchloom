@@ -71,6 +71,8 @@ fn breaks(shown: &[(usize, char)], indent: usize, width: usize) -> Vec<(usize, u
     let mut column = 0;
     // the last space a line may break at, and the column it stands at
     let mut last: Option<(usize, usize)> = None;
+    // where the line being laid out starts in `shown`
+    let mut line = 0;
     for (at, &(_, c)) in shown.iter().enumerate() {
         if breakable[at] {
             last = Some((at, column));
@@ -81,34 +83,136 @@ fn breaks(shown: &[(usize, char)], indent: usize, width: usize) -> Vec<(usize, u
             continue;
         }
         if ticked[at] {
-            if let Some((space, before)) = last.take() {
-                let start = if after[space] > room { 0 } else { indent };
-                breaks.push((space, start));
-                column = start + column - before - 1;
+            // a command moves whole to the next line, its punctuation with it, under the text, or
+            // as far left as it needs to fit whole; one wider than a line runs on there, and the
+            // terminal wraps it, since a shell runs the first line of a split command alone
+            match last.take() {
+                Some((space, before)) => {
+                    let unit = after[space];
+                    let start = if unit <= room || unit >= width {
+                        indent
+                    } else {
+                        width - unit
+                    };
+                    breaks.push((space, start));
+                    column = start + column - before - 1;
+                    line = space + 1;
+                }
+                None => column -= width,
             }
             continue;
         }
         // a break at the space that ends a label would leave the label alone on its line
         if let Some((space, before)) = last.take()
             && before >= indent
-            && (after[space] <= room || width - before - 1 < ROOM)
+            && (after[space] <= room || width.saturating_sub(before + 1) < ROOM)
         {
             breaks.push((space, indent));
             column = indent + column - before - 1;
+            line = space + 1;
             if column <= width {
                 continue;
             }
         }
-        breaks.push((at, indent));
-        column = indent + wide;
+        // a word too wide for a line, as a long path or link, is cut at the edge, after the last
+        // `/` before it where it has one, so a name in it stays whole. the cut looks only in that
+        // word, past any command in it, which is never cut
+        let word = (line..at)
+            .rev()
+            .find(|&before| shown[before].1 == ' ' || ticked[before])
+            .map_or(line, |before| before + 1);
+        let cut = (word + 1..at)
+            .rev()
+            .find(|&before| shown[before - 1].1 == '/' && shown[before].1 != '/')
+            .unwrap_or(at);
+        breaks.push((cut, indent));
+        column = indent
+            + shown[cut..=at]
+                .iter()
+                .map(|&(_, c)| console::measure_text_width(c.encode_utf8(&mut [0; 4])))
+                .sum::<usize>();
+        line = cut;
     }
     breaks
 }
 
-/// whether each of `shown` belongs to a command in backticks, the backticks with it.
-fn ticked(shown: &[(usize, char)]) -> Vec<bool> {
+/// the first words of the commands fetchloom suggests. a backtick before one and a space opens
+/// a command whatever backticks came before it on the line, as one in a file's name may.
+const PROGRAMS: &[&str] = &[
+    "fetchloom",
+    "fl",
+    "git",
+    "sudo",
+    "chmod",
+    "chown",
+    "mkdir",
+    "cd",
+    "cp",
+    "mv",
+    "rm",
+    "az",
+    "gcloud",
+    "aws",
+    "hf",
+    "kaggle",
+    "winget",
+    "unzip",
+    "umask",
+    "xz",
+    "zstd",
+    "tar",
+    "sha256sum",
+    "rsync",
+    "echo",
+    "ulimit",
+    "export",
+    "setx",
+    "set",
+    "id",
+    "curl",
+    "copy",
+    "move",
+    "unrar",
+    "unar",
+    "zip",
+    "gzip",
+    "Expand-Archive",
+    "brew",
+    "kill",
+    "docker",
+    "uname",
+    "security",
+    "md5",
+    // powershell's call operator, which starts the windows 7-zip command
+    "&",
+    "add",
+    "remove",
+    "exclude",
+    "drop",
+    "sync",
+    "lock",
+    "status",
+    "audit",
+    "diff",
+    "list",
+    "path",
+    "push",
+    "cache",
+    "settings",
+    "get",
+    "search",
+    "auth",
+    "completions",
+    "help",
+];
+
+/// whether each of `shown` belongs to a command in backticks, the backticks with it: between two
+/// backticks paired in order, or from a backtick a program's name and a space follow, as in
+/// `` `fetchloom sync` ``, to the next backtick or the end of the line. a backtick that came with
+/// a name, as in a file ``a`b.csv``, can only make more of a line a command, never end one early.
+fn spans(shown: &[(usize, char)]) -> Vec<bool> {
     let mut inside = false;
-    shown
+    let mut spans: Vec<bool> = shown
         .iter()
         .map(|&(_, c)| {
             if c == '`' {
@@ -117,7 +221,49 @@ fn ticked(shown: &[(usize, char)]) -> Vec<bool> {
             }
             inside
         })
-        .collect()
+        .collect();
+    for (at, &(_, c)) in shown.iter().enumerate() {
+        if c == '`' && opens(&shown[at + 1..]) {
+            let end = shown[at + 1..]
+                .iter()
+                .position(|&(_, c)| c == '`')
+                .map_or(shown.len() - 1, |next| at + 1 + next);
+            spans[at..=end].fill(true);
+        }
+    }
+    spans
+}
+
+/// whether `rest`, what follows a backtick, starts with a program's name and a space, or with
+/// `$env:`, as a powershell command does.
+fn opens(rest: &[(usize, char)]) -> bool {
+    let word: String = rest
+        .iter()
+        .map(|&(_, c)| c)
+        .take_while(|&c| c != ' ' && c != '`')
+        .collect();
+    word.starts_with("$env:")
+        || (PROGRAMS.contains(&word.as_str())
+            && rest
+                .get(word.chars().count())
+                .is_some_and(|&(_, c)| c == ' '))
+}
+
+/// [`spans`], with the punctuation right after a command's closing backtick, as in
+/// `` `fetchloom sync`, ``, which goes with it.
+fn ticked(shown: &[(usize, char)]) -> Vec<bool> {
+    let mut ticked = spans(shown);
+    let mut closed = false;
+    for at in 0..shown.len() {
+        let c = shown[at].1;
+        if c == '`' && ticked[at] {
+            closed = !ticked.get(at + 1).copied().unwrap_or_default();
+            continue;
+        }
+        closed &= c.is_ascii_punctuation();
+        ticked[at] |= closed;
+    }
+    ticked
 }
 
 /// [`breakable`], with the spaces inside a name in double quotes too wide for `room`, the columns
@@ -131,13 +277,13 @@ fn spanning(shown: &[(usize, char)], indent: usize, room: usize) -> Vec<bool> {
         .map(|(_, c)| console::measure_text_width(c.encode_utf8(&mut [0; 4])))
         .sum::<usize>();
     let mut wide = first > room;
-    let (mut ticked, mut quoted) = (false, false);
+    let ticked = spans(shown);
+    let mut quoted = false;
     for (at, &(_, c)) in shown.iter().enumerate() {
         match c {
-            '`' => ticked = !ticked,
-            '"' if !ticked => quoted = !quoted,
+            '"' if !ticked[at] => quoted = !quoted,
             ' ' if breakable[at] => wide = after[at] > room,
-            ' ' if wide && quoted && !ticked && at > 0 && shown[at - 1].1 != ' ' => {
+            ' ' if wide && quoted && !ticked[at] && at > 0 && shown[at - 1].1 != ' ' => {
                 breakable[at] = true;
             }
             _ => {}
@@ -152,16 +298,16 @@ fn spanning(shown: &[(usize, char)], indent: usize, room: usize) -> Vec<bool> {
 fn breakable(shown: &[(usize, char)], indent: usize) -> Vec<bool> {
     let mut breakable = vec![false; shown.len()];
     let mut column = 0;
-    let (mut ticked, mut quoted) = (false, false);
+    let ticked = spans(shown);
+    let mut quoted = false;
     // whether the word before this character is a number, such as the 2.0 of 2.0 MiB
     let mut number = false;
     for (at, &(_, c)) in shown.iter().enumerate() {
         match c {
-            '`' => ticked = !ticked,
-            '"' if !ticked => quoted = !quoted,
+            '"' if !ticked[at] => quoted = !quoted,
             // the space that ends a label or a verb too, so a command too wide to follow it
             // there goes on the next line rather than past the edge
-            ' ' if !ticked
+            ' ' if !ticked[at]
                 && !quoted
                 && !number
                 && column + 1 >= indent
@@ -290,6 +436,29 @@ pub(super) fn example(line: &str, width: usize, below: bool) -> Vec<String> {
     lines
 }
 
+/// the column past the widest command of an examples block, `lines`, that has a comment, where
+/// [`align`] puts every comment of the block, so they read as one column.
+pub(super) fn comment_column<'a>(lines: impl IntoIterator<Item = &'a str>) -> usize {
+    lines
+        .into_iter()
+        .filter_map(|line| line.split_once(COMMENT))
+        .map(|(command, _)| columns(command))
+        .max()
+        .unwrap_or_default()
+}
+
+/// `line` of an examples block with its comment, if any, at `column`, as [`comment_column`] finds
+/// it for the block.
+pub(super) fn align(line: &str, column: usize) -> String {
+    match line.split_once(COMMENT) {
+        Some((command, comment)) => format!(
+            "{command}{}{COMMENT}{comment}",
+            " ".repeat(column.saturating_sub(columns(command)))
+        ),
+        None => line.to_owned(),
+    }
+}
+
 /// whether an example of help's `examples`, the lines of one block, has a comment that does not
 /// fit beside its command, which then puts every comment in the block below its command.
 pub(super) fn comments_below<'a>(
@@ -393,8 +562,9 @@ mod tests {
     use super::fit;
 
     /// a command in backticks too wide to follow its label on the first line goes on the next,
-    /// whole, rather than past the edge or split, since a shell would run a split command's first
-    /// line alone.
+    /// whole, under the text or as far left as it needs to fit, never at the first column, and
+    /// never split, since a shell would run a split command's first line alone. its punctuation
+    /// stays with it, so no line starts with a comma.
     #[test]
     fn a_command_too_wide_beside_its_label_goes_on_the_next_line() {
         assert_eq!(
@@ -402,14 +572,27 @@ mod tests {
                 "  next: `fetchloom add kaggle:uciml/iris` puts the first match in a project",
                 40
             ),
-            "  next:\n`fetchloom add kaggle:uciml/iris` puts\n        the first match in a project"
+            "  next:\n       `fetchloom add kaggle:uciml/iris`\n        puts the first match in a\n        project"
         );
         assert_eq!(
             fit(
                 "  help: `fetchloom sync --force data/iris/iris.csv` discards your edit",
                 40
             ),
-            "  help:\n`fetchloom sync --force data/iris/iris.csv`\n        discards your edit"
+            "  help:\n        `fetchloom sync --force data/iris/iris.csv` discards your edit",
+            "wider than the line, the command runs on, and the terminal wraps it"
+        );
+        let mirror = "/datadisk/fl-perf/qa-ux/p8-gate/homes/newcomer/mirror";
+        assert_eq!(
+            fit(
+                &format!(
+                    "  next: teammates run `fetchloom settings set mirrors {mirror}`, plus any mirrors they already use"
+                ),
+                80
+            ),
+            format!(
+                "  next: teammates run\n        `fetchloom settings set mirrors {mirror}`, plus any mirrors they already use"
+            )
         );
     }
 
@@ -478,10 +661,10 @@ mod tests {
         assert_eq!(
             fit(&format!("  help: open {link} in a browser"), 40),
             format!(
-                "  help: open {}\n        {}\n        {} in a\n        browser",
-                &link[..27],
-                &link[27..59],
-                &link[59..]
+                "  help: open {}\n        {}\n        {} in\n        a browser",
+                &link[..20],
+                &link[20..52],
+                &link[52..]
             )
         );
         assert_eq!(fit("short\n  also short", 60), "short\n  also short");
@@ -498,8 +681,8 @@ mod tests {
             fit(&format!("      Would fetch {path} · 45.1 MiB"), 80),
             format!(
                 "      Would fetch {}\n            {} · 45.1 MiB",
-                &path[..62],
-                &path[62..]
+                &path[..17],
+                &path[17..]
             )
         );
         let command =
@@ -512,7 +695,7 @@ mod tests {
                 80
             ),
             format!(
-                "  help: if you made it to keep data on another disk, list that folder with\n{command}\n        first"
+                "  help: if you made it to keep data on another disk, list that folder with\n  {command}\n        first"
             )
         );
         let link = "http://127.0.0.1:18871/slow/6000000/3/clean/train-00001-of-00004-5852b56a2bd28fd9.parquet";
@@ -520,8 +703,8 @@ mod tests {
             fit(&format!("  shard · {link} · 1 file · 5.7 MiB"), 80),
             format!(
                 "  shard · {}\n  {} · 1 file · 5.7 MiB",
-                &link[..70],
-                &link[70..]
+                &link[..44],
+                &link[44..]
             )
         );
         let fits = "bart/sub-01/func/sub-01_task-balloonanalogrisktask_run-01_events.tsv";
@@ -530,5 +713,57 @@ mod tests {
             format!("      Would fetch\n            {fits}\n            · 8.4 KiB"),
             "a path that fits past the indent stays there"
         );
+    }
+
+    /// a cut for a word too wide for a line looks only in that word, never back into a command
+    /// before it, and punctuation right after a command goes with it: each command here stays
+    /// on one line at 80 columns, where the terminal wraps one wider than a line.
+    #[test]
+    fn a_cut_never_lands_inside_a_command() {
+        let iris = format!("`fetchloom sync --force data/iris/{}`", "n".repeat(37));
+        let path = format!("/home/ada/{}/fetchloom", "c".repeat(118 - 20));
+        let chown = format!("`sudo chown -R $(id -u):$(id -g) {path}`");
+        let checkout = format!(
+            "`git -C /home/ada/projects/study-2026a checkout HEAD -- data.lock.d/{}.toml`",
+            "d".repeat(63)
+        );
+        for (line, command) in [
+            (
+                format!("  help: {iris}, then run `fetchloom status`"),
+                &iris,
+            ),
+            (
+                format!(
+                    "  help: root made it, as a container run as root does: take the cache back with {chown}, then run the command again"
+                ),
+                &chown,
+            ),
+            (
+                format!(
+                    "  help: bring it back from our side's commit with {checkout}, then run the same command again"
+                ),
+                &checkout,
+            ),
+        ] {
+            let fitted = fit(&line, 80);
+            assert!(
+                fitted
+                    .lines()
+                    .any(|shown| shown.contains(&format!("{command},"))),
+                "{fitted}"
+            );
+        }
+        // a word with no `/` that crosses the edge after a command is cut at the edge
+        let fitted = fit(
+            &format!(
+                "  help: run `sudo chown -R me /srv/cache` then{}",
+                "x".repeat(71)
+            ),
+            80,
+        );
+        assert!(fitted.contains("`sudo chown -R me /srv/cache`"), "{fitted}");
+        // a space ending exactly at the edge, before a word wider than the room past the label
+        let edge = format!("  help: {} {}", "a".repeat(12), "b".repeat(30));
+        assert!(fit(&edge, 20).contains(&"b".repeat(12)));
     }
 }

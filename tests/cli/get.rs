@@ -38,10 +38,37 @@ fn a_get_at_a_terminal_says_its_file_is_read_only() -> Result {
     let Some(screen) = sandbox.on_a_terminal(&["get", &server.url])? else {
         return Ok(());
     };
+    // a disk that clones, as btrfs does, gives a file of its own, which protects no cache's copy
+    let reason = if screen.contains(" · linked to the cache") {
+        ", which protects the cache's copy"
+    } else {
+        ""
+    };
     assert!(
-        screen.contains("\n  hint: the file is read-only, which protects the cache's copy: to edit it, write a file of your own with -o <file>, or copy it and make the copy writable\n"),
+        screen.contains(&format!("\n  hint: the file is read-only{reason}: to edit it, write a file of your own with -o <file>, or copy it and make the copy writable\n")),
         "{screen}"
     );
+    Ok(())
+}
+
+/// a file a get copied or cloned is read-only as well, but writing to it could not harm the cache,
+/// so its hint gives no such reason: only a hard link is the cache's copy itself.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_copied_get_says_its_file_is_read_only_without_the_cache_s_reason() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    // a folder a sync service watches gets a copy or a clone, never a link
+    let mut get = sandbox.command(&["get", &server.url]);
+    get.env("OneDrive", sandbox.work());
+    let Some(screen) = sandbox.on_a_terminal_running(&get)? else {
+        return Ok(());
+    };
+    assert!(
+        screen.contains("\n  hint: the file is read-only: to edit it, write a file of your own with -o <file>, or copy it and make the copy writable\n"),
+        "{screen}"
+    );
+    assert!(!screen.contains("protects the cache's copy"), "{screen}");
     Ok(())
 }
 
@@ -1012,7 +1039,8 @@ fn an_archive_saved_under_another_kind_of_name_gets_a_warning() -> Result {
 }
 
 /// the server names the archive, and its name may hold what a shell runs: the `--dir` the
-/// warning suggests is quoted as every suggested word is, so a pasted line runs only what it shows.
+/// warning suggests names it by a placeholder, since its backtick would end the command, and a
+/// line says which name that stands for, so a pasted line runs only what it shows.
 #[test]
 fn a_folder_named_by_the_server_is_quoted_in_the_warning() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1029,21 +1057,15 @@ fn a_folder_named_by_the_server_is_quoted_in_the_warning() -> Result {
     let document = json(&output)?;
     let warning = &document["warnings"][0];
     assert_eq!(warning["kind"], "archive.packed", "{document}");
-    if cfg!(windows) {
-        assert_eq!(
-            warning["help"],
-            r#"use `--dir "<folder>"` to unpack it into a folder"#
-        );
-        assert_eq!(
-            warning["details"][0],
-            "<folder> is $(touch PWNED)`id`, which no command here can hold safely"
-        );
-    } else {
-        assert_eq!(
-            warning["help"],
-            "use `--dir '$(touch PWNED)`id`'` to unpack it into a folder"
-        );
-    }
+    // no command holds the name safely anywhere, since its backtick would end the command
+    assert_eq!(
+        warning["help"],
+        r#"use `--dir "<folder>"` to unpack it into a folder"#
+    );
+    assert_eq!(
+        warning["details"][0],
+        "<folder> is $(touch PWNED)`id`, which no command here can hold safely"
+    );
     Ok(())
 }
 
@@ -1496,6 +1518,42 @@ fn recorded(sandbox: &Sandbox) -> Option<u64> {
             let record: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
             record["received"].as_u64()
         })
+}
+
+/// a stop before a host answered never says fetchloom was talking to it: a server that took the
+/// connection and never answered is one fetchloom waited for.
+#[cfg(unix)]
+#[test]
+fn a_stop_before_an_answer_says_it_waited_for_one() -> Result {
+    use crate::support::{Running, wait_until};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let sandbox = Sandbox::new()?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let taken = std::sync::Arc::new(AtomicBool::new(false));
+    let took = std::sync::Arc::clone(&taken);
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming().flatten() {
+            held.push(stream);
+            took.store(true, Ordering::Relaxed);
+        }
+    });
+    let link = format!("http://127.0.0.1:{port}/x.csv");
+    let running = Running::start(&mut sandbox.command(&["get", &link]))?;
+    wait_until("the server to take the connection", || {
+        Ok(taken.load(Ordering::Relaxed))
+    })?;
+    running.interrupt()?;
+    let output = running.finish()?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(130), "{stderr}");
+    assert!(
+        stderr.contains("    Stopped while waiting for 127.0.0.1 to answer"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("talking to"), "{stderr}");
+    Ok(())
 }
 
 /// a stop the person asked for is no error: a note offers a second ctrl-c, then a `Stopped` line
