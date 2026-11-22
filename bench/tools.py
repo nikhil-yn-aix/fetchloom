@@ -12,6 +12,9 @@ import lab
 NOOP = ("s6", "s9")
 # the most requests any tool may have in flight to one host, fetchloom's own default
 BUDGET = 4
+# the control arm's label and settings: the same fetchloom again, under a setting it never reads, so
+# the spread between the two is the machine's own noise
+CONTROL = ("control", {"FETCHLOOM_EXP_NONE": "1"})
 
 
 def shell(argv):
@@ -77,7 +80,7 @@ class Tool:
 
     def prepare(self, scenario, workdir):
         """the work folder before the clock starts; a warm scenario first fetches its base scenario,
-        untimed."""
+        and the next version the version before it, untimed."""
         workdir.mkdir(parents=True, exist_ok=True)
         for folder in ("home", "cache", "project", "scratch"):
             (workdir / folder).mkdir(exist_ok=True)
@@ -87,8 +90,47 @@ class Tool:
             self.untimed(base, workdir)
             if scenario["id"] == "s5":
                 self.second_project(scenario, workdir)
+        elif scenario["id"] in fixtures.NEXT:
+            previous = dict(scenario, files=scenario["previous"], version="previous")
+            self.populate(previous, workdir)
+            self.untimed(previous, workdir)
+            self.next_version(scenario, workdir)
+        elif scenario["id"] in fixtures.CHECKED:
+            self.populate(scenario, workdir)
+            self.untimed(dict(scenario, id=fixtures.CHECKED[scenario["id"]]), workdir)
+        elif scenario["id"] in fixtures.SHARED:
+            first = dict(scenario, id=fixtures.SHARED[scenario["id"]])
+            self.populate(first, workdir)
+            self.untimed(first, workdir)
+            (workdir / "shared").mkdir()
+            self.share(scenario, workdir)
         else:
             self.populate(scenario, workdir)
+
+    def share(self, scenario, workdir):
+        """sets the team's shared folder up for the first teammate's push, outside the clock."""
+
+    def push(self, scenario, workdir):
+        """the command the first teammate pushes the data to the shared folder with."""
+        raise NotImplementedError(f"{self.name} has no push")
+
+    def receive(self, scenario, workdir):
+        """sets the first teammate's project, home and caches aside and gives the second their own,
+        empty but for the project itself, outside the clock."""
+        for name in ("project", "home", "cache"):
+            (workdir / name).rename(workdir / f"teammate-{name}")
+        for name in ("home", "cache"):
+            (workdir / name).mkdir()
+        self.join(scenario, workdir)
+
+    def join(self, scenario, workdir):
+        """the second teammate's project, as a clone of the team's repository gives it."""
+        (workdir / "project").mkdir()
+        self.populate(scenario, workdir)
+
+    def next_version(self, scenario, workdir):
+        """tells the tool of the dataset's next version, outside the clock, as a git pull of the
+        project would; nothing for a tool whose list of files is its command."""
 
     def untimed(self, scenario, workdir):
         with (workdir / "prepare.log").open("a") as log:
@@ -139,10 +181,24 @@ class Fetchloom(Tool):
         return subprocess.check_output([self.fetchloom, "--version"], env=lab.environment(), text=True).strip()
 
     def populate(self, scenario, workdir):
+        source = Path(scenario["prepared"]) / self.prepared_as / scenario.get("version", "")
         for name in ("data.toml", "data.lock"):
-            shutil.copyfile(Path(scenario["prepared"]) / self.prepared_as / name, workdir / "project" / name)
+            shutil.copyfile(source / name, workdir / "project" / name)
+
+    def next_version(self, scenario, workdir):
+        # the next version's data.toml and data.lock, as a git pull brings them
+        self.populate(scenario, workdir)
+
+    def push(self, scenario, workdir):
+        return [self.fetchloom, "-q", "--yes", "push", "--to", str(workdir / "shared")]
 
     def command(self, scenario, workdir):
+        if scenario.get("id") in fixtures.SHARED:
+            # a teammate's documented cold sync from the lab's folder mirror
+            return [self.fetchloom, "-q", "--yes", "sync", "--locked", "--mirror", str(workdir / "shared")]
+        if scenario.get("id") in fixtures.CHECKED:
+            # its documented full check: the hash of every placed file
+            return [self.fetchloom, "status", "--verify"]
         return [self.fetchloom, "-q", "--yes", "sync"]
 
     def env(self, workdir):
@@ -172,20 +228,6 @@ class Variant(Fetchloom):
         return {**super().env(workdir), **self.settings}
 
 
-class Build(Fetchloom):
-    """another fetchloom executable as an arm of its own, syncing a project its own build locked, as
-    the release recheck's baseline, candidate and a/a arms do; `folder` is its fixed-length id."""
-
-    def __init__(self, fetchloom, name, folder):
-        super().__init__(fetchloom)
-        self.name = name
-        self.folder = folder
-
-    @property
-    def prepared_as(self):
-        return f"fetchloom-{self.folder}"
-
-
 def variant(value):
     """parses `label:KEY=VALUE,KEY=VALUE`, where every key is a fetchloom setting."""
     label, _, pairs = value.partition(":")
@@ -202,7 +244,8 @@ def variant(value):
 
 class Curl(Tool):
     name = "curl"
-    scenarios = Tool.scenarios - {"s5"}
+    # with no cache, a second project costs curl the whole download again, as it costs aria2c
+    scenarios = Tool.scenarios - {*fixtures.SHARED, *fixtures.CHECKED}
 
     def command(self, scenario, workdir):
         return script(workdir / "command.sh", self.steps(scenario, workdir))
@@ -226,9 +269,9 @@ class Curl(Tool):
 class DurableCurl(Curl):
     """curl as above, then a flush of the filesystem it wrote, as fetchloom flushes the files it
     places, so the cost of making bytes survive a power cut is on both sides; only in the cases that
-    write data."""
+    write many files."""
     name = "curl+sync"
-    scenarios = Curl.scenarios - set(NOOP)
+    scenarios = {"s2r", "s3", "s4", "s5", "s8"}
 
     def version(self):
         return Curl("unused").version()
@@ -251,7 +294,8 @@ class Aria2c(Tool):
                                 for item in scenario["files"]))
         # -x splits only the large file, into BUDGET pieces
         argv = ["aria2c", "-j", str(BUDGET), "-x", str(BUDGET), "-i", urls, "-d", "data"]
-        if scenario["id"] in NOOP:
+        # its documented check of files already there: a file whose hash is wrong is fetched again
+        if scenario["id"] in NOOP or scenario["id"] in fixtures.NEXT:
             argv.append("--check-integrity=true")
         return script(workdir / "command.sh", [shell(["cd", workdir / "project"]), shell(argv),
                                                *self.unpack(scenario)])
@@ -261,6 +305,7 @@ class Pooch(Tool):
     """pooch as a notebook uses it: retrieve calls in an interpreter that has already imported it.
     the script times the calls itself, wall and cpu, and the import beside them."""
     name = "pooch"
+    scenarios = Tool.scenarios - set(fixtures.SHARED)
     clock = "call inside a warm interpreter"
     # what the timed calls report, from inside the process, and when they began
     CALLS = "calls.json"
@@ -335,44 +380,123 @@ class Pooch(Tool):
 
 class Dvc(Tool):
     name = "dvc"
-    # dvc and datalad track files, not archives
-    scenarios = Tool.scenarios - {"s4", "s8"}
+    # dvc and datalad track files, not archives, and dvc has no command that hashes every file again
+    scenarios = Tool.scenarios - {"s4", "s8", *fixtures.CHECKED}
 
     def populate(self, scenario, workdir):
         shutil.copytree(Path(scenario["prepared"]) / self.name, workdir / "project", dirs_exist_ok=True)
         subprocess.run(["dvc", "config", "cache.dir", str(self.cache(workdir))],
                        cwd=workdir / "project", env=self.env(workdir), check=True, capture_output=True)
+        if scenario.get("version"):
+            self.checkout(scenario["version"], workdir)
+
+    def next_version(self, scenario, workdir):
+        # a git pull brings the next version's data.dvc, and dvc pull fetches what it lacks
+        self.checkout("next", workdir)
+
+    def share(self, scenario, workdir):
+        # the shared folder as a local remote, in the project's config, which the team's repository keeps
+        subprocess.run(["dvc", "remote", "add", "shared", str(workdir / "shared")], cwd=workdir / "project",
+                       env=self.env(workdir), check=True, capture_output=True)
+
+    def push(self, scenario, workdir):
+        return ["dvc", "push", "-r", "shared"]
+
+    def join(self, scenario, workdir):
+        self.populate(scenario, workdir)
+        self.share(scenario, workdir)
+
+    def checkout(self, version, workdir):
+        subprocess.run(["git", "checkout", "-q", version], cwd=workdir / "project", env=self.env(workdir),
+                       check=True, capture_output=True)
 
     def command(self, scenario, workdir):
+        if scenario["id"] in fixtures.SHARED:
+            return ["dvc", "pull", "-r", "shared"]
         return ["dvc", "pull", "-j", str(BUDGET)]
 
 
 class Datalad(Tool):
     name = "datalad"
-    scenarios = Dvc.scenarios
+    scenarios = Tool.scenarios - {"s4", "s8"}
 
     def populate(self, scenario, workdir):
         # like DVC's project copy, cloning the prepared dataset is setup, not retrieval
+        self.setup(["datalad", "clone", Path(scenario["prepared"]) / self.name, workdir / "project"], workdir, workdir)
+        if scenario.get("version"):
+            self.setup(["git", "reset", "-q", "--hard", scenario["version"]], workdir)
+
+    def next_version(self, scenario, workdir):
+        # datalad's own update merges what the dataset's sibling has, and get fetches what it lacks
+        self.setup(["datalad", "update", "--how", "merge"], workdir)
+
+    def share(self, scenario, workdir):
+        self.setup(["datalad", "create-sibling", "-s", "shared", workdir / "shared"], workdir)
+
+    def push(self, scenario, workdir):
+        return ["datalad", "push", "--to", "shared"]
+
+    def join(self, scenario, workdir):
+        # the second teammate clones the shared sibling, which datalad get then reads from
+        self.setup(["datalad", "clone", workdir / "shared", workdir / "project"], workdir, workdir)
+
+    def setup(self, argv, workdir, cwd=None):
+        """runs an untimed step in the project, or in cwd, logging it beside the preparation."""
         with (workdir / "prepare.log").open("a") as log:
-            lab.run_group(["datalad", "clone", Path(scenario["prepared"]) / self.name, workdir / "project"],
-                          cwd=workdir, env=self.env(workdir), stdout=log, stderr=subprocess.STDOUT,
+            lab.run_group(argv, cwd=cwd or workdir / "project", env=self.env(workdir), stdout=log, stderr=subprocess.STDOUT,
                           timeout=lab.PREPARE_TIMEOUT)
 
     def second_project(self, scenario, workdir):
         # a second project is a clone of the first, made before the clock starts as DVC's copy is
         (workdir / "project").rename(workdir / "first-project")
-        with (workdir / "prepare.log").open("a") as log:
-            lab.run_group(["datalad", "clone", workdir / "first-project", workdir / "project"],
-                          cwd=workdir, env=self.env(workdir), stdout=log, stderr=subprocess.STDOUT,
-                          timeout=lab.PREPARE_TIMEOUT)
+        self.setup(["datalad", "clone", workdir / "first-project", workdir / "project"], workdir, workdir)
 
     def command(self, scenario, workdir):
+        if scenario["id"] in fixtures.CHECKED:
+            # git-annex's documented check of every annexed file's content against its key
+            return script(workdir / "command.sh", [shell(["cd", workdir / "project"]), "git annex fsck data"])
         lines = [shell(["cd", workdir / "project"]),
                  f"git config annex.security.allowed-ip-addresses {lab.SERVER_ADDRESS}", f"datalad get -J {BUDGET} data"]
         return script(workdir / "command.sh", lines)
 
 
-CLASSES = (Fetchloom, Curl, DurableCurl, Aria2c, Pooch, Dvc, Datalad)
+class Sha256sum(Curl):
+    """`sha256sum -c` over the files curl downloaded, the plain check of a folder against its sums."""
+    name = "sha256sum"
+    scenarios = set(fixtures.CHECKED)
+
+    def command(self, scenario, workdir):
+        if scenario["id"] in fixtures.CHECKED:
+            return script(workdir / "command.sh", [shell(["cd", workdir / "project"]), self.checks(scenario, workdir)])
+        return super().command(scenario, workdir)
+
+
+class Rsync(Tool):
+    """a plain copy into and out of the team's shared folder; rsync checks each file it sends by a
+    whole-file checksum."""
+    name = "rsync"
+    scenarios = set(fixtures.SHARED)
+
+    def populate(self, scenario, workdir):
+        data = workdir / "project" / "data"
+        data.mkdir(exist_ok=True)
+        for item in scenario["files"]:
+            shutil.copyfile(fixtures.served_file(scenario, item), data / item["name"])
+
+    def untimed(self, scenario, workdir):
+        """nothing: the first teammate's files are copied in place."""
+
+    def push(self, scenario, workdir):
+        return ["rsync", "-a", "data/", f"{workdir / 'shared'}/"]
+
+    def join(self, scenario, workdir):
+        (workdir / "project" / "data").mkdir(parents=True)
+
+    def command(self, scenario, workdir):
+        return ["rsync", "-a", f"{workdir / 'shared'}/", "data/"]
+
+
+CLASSES = (Fetchloom, Curl, DurableCurl, Aria2c, Pooch, Dvc, Datalad, Rsync, Sha256sum)
 
 
 def available(fetchloom, variants=(), only=None):

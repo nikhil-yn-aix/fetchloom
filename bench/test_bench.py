@@ -77,22 +77,30 @@ class FixtureTests(unittest.TestCase):
     def test_each_scenario_runs_on_the_links_of_the_design(self):
         cases = fixtures.case_specs(list(lab.PROFILES), fixtures.ALL_SCENARIOS, False)
         self.assertEqual(sorted((c["id"], c["profile"]) for c in cases),
-                         sorted([("s1", "home"), ("s1", "poor"), ("s2r", "home"), ("s2r", "poor"), ("s3", "home"),
-                                 ("s3", "lan"), ("s4", "home"), ("s5", "lan"), ("s6", "lan"), ("s7", "home"),
-                                 ("s7", "poor"), ("s8", "home"), ("s9", "lan"), ("s10", "home")]))
+                         sorted([("s1", "home"), ("s1", "poor"), ("s2r", "home"), ("s2r", "poor"), ("s3", "lan"),
+                                 ("s4", "home"), ("s5", "lan"), ("s6", "lan"), ("s7", "home"), ("s8", "home"),
+                                 ("s9", "lan"), ("s10", "home"), ("s11", "lan"), ("s12", "home"), ("s13", "local")]))
         sized = {(c["id"], c["profile"]): (c["count"], c["size"]) for c in cases}
         self.assertEqual(sized["s1", "home"], (1, 256 * 1024 * 1024))
-        self.assertEqual(sized["s1", "poor"], (1, 64 * 1024 * 1024))
-        self.assertEqual(sized["s7", "poor"], sized["s1", "poor"])
+        # the poor link's sizes come from the runs measured on its loss
+        self.assertEqual(sized["s1", "poor"], (1, 4 * 1024 * 1024))
+        self.assertEqual(sized["s7", "home"], sized["s1", "home"])
         self.assertEqual(sized["s10", "home"], sized["s1", "home"])
         self.assertEqual(sized["s2r", "home"], (1000, 102400))
-        self.assertEqual(sized["s2r", "poor"], (200, 102400))
-        self.assertEqual(sized["s3", "home"], (10000, 4096))
-        # the resume keeps its whole file in a smoke run, on every link it runs on
+        self.assertEqual(sized["s2r", "poor"], (50, 102400))
+        self.assertEqual(sized["s3", "lan"], (10000, 4096))
+        self.assertEqual(sized["s12", "home"], (1000, 102400))
+        self.assertEqual(sized["s11", "lan"], (1000, 102400))
+        # 2 GiB in 1,000 files
+        self.assertEqual(sized["s13", "local"], (1000, 2 * 1024 * 1024))
+        # a pilot over its hours shrinks the poor link alone, the same for every tool
+        shrunk = {(c["id"], c["profile"]): (c["count"], c["size"]) for c in fixtures.case_specs(["poor", "home"], ["s1", "s2r"], False, .5)}
+        self.assertEqual(shrunk, {("s1", "poor"): (1, 2 * 1024 * 1024), ("s2r", "poor"): (25, 102400),
+                                  ("s1", "home"): sized["s1", "home"], ("s2r", "home"): sized["s2r", "home"]})
+        # the resume keeps its whole file in a smoke run
         quick = {(c["id"], c["profile"]): c["size"] for c in fixtures.case_specs(list(lab.PROFILES), ["s1", "s7", "s10"], True)}
         self.assertEqual(quick, {("s1", "home"): 2 * 1024 * 1024, ("s1", "poor"): 2 * 1024 * 1024,
-                                 ("s7", "home"): 256 * 1024 * 1024, ("s7", "poor"): 64 * 1024 * 1024,
-                                 ("s10", "home"): 256 * 1024 * 1024})
+                                 ("s7", "home"): 256 * 1024 * 1024, ("s10", "home"): 256 * 1024 * 1024})
 
     def test_the_compressed_archive_runs_at_home_and_the_large_no_op_on_lan(self):
         cases = fixtures.case_specs(["lan", "home"], ["s8", "s9"], False)
@@ -115,7 +123,9 @@ class FixtureTests(unittest.TestCase):
         recorded = lab.network_profiles()
         self.assertEqual(recorded["home"], dict(delay_ms=20, loss_percent=0, rate_mbit=100, queue_ms=500, limit_packets=4250))
         self.assertEqual(recorded["lan"]["limit_packets"], None)
-        self.assertEqual(sorted(recorded), ["home", "lan", "poor"])
+        self.assertEqual(sorted(recorded), ["home", "lan", "local", "poor"])
+        # this machine's own disk has no shaping at all
+        self.assertEqual(lab.shaping("local"), (["netem", "delay", "0ms", "loss", "0%"], ["netem", "delay", "0ms", "loss", "0%"]))
 
     def test_a_dropped_link_loses_every_new_packet_both_ways_and_gets_its_own_loss_back(self):
         server = ["ip", "netns", "exec", lab.NS]
@@ -181,13 +191,37 @@ class FixtureTests(unittest.TestCase):
             events.append((profile, on))
 
         drop = lab.LinkDrop("home", after=0, length=0)
-        with mock.patch.object(lab, "blackhole", side_effect=hole):
+        with mock.patch.object(lab, "blackhole", side_effect=hole), mock.patch.object(lab.LinkDrop, "received", return_value=None):
             drop.begin(start, anchor)
             drop.thread.join(30)
             drop.end()
         # it looked until the command's own work began, and only then dropped the link
         self.assertEqual(events, [("looked", False), ("looked", False), ("looked", True), ("home", True), ("home", False)])
         self.assertEqual(drop.record["anchor_at"], 0)
+
+    def test_a_tool_is_idle_from_the_links_return_until_it_receives_again(self):
+        # the client's counter when the link came back, then a packet or two, then the download moving
+        for counts, resumed in (([500, 500, 2000, 500 + 64 * 1024], True), ([500, 600], False), ([None], False)):
+            readings = iter(counts)
+            drop = lab.LinkDrop("home", after=0, length=0)
+
+            def reading():
+                value = next(readings, "ended")
+                if value == "ended":
+                    # the run ends before the download moves again
+                    drop.stopped.set()
+                    return None
+                return value
+
+            with mock.patch.object(lab, "blackhole"), mock.patch.object(lab.LinkDrop, "POLL", 0), \
+                 mock.patch.object(lab.LinkDrop, "received", side_effect=reading):
+                drop.begin(time.monotonic())
+                drop.thread.join(30)
+                drop.end()
+            self.assertEqual(drop.record["resumed_at"] is not None, resumed, counts)
+            if resumed:
+                self.assertGreaterEqual(drop.record["resumed_at"], drop.record["restored_at"])
+            self.assertIsNone(drop.record["error"])
 
     def test_forgetting_connections_resets_only_the_lab(self):
         from unittest import mock
@@ -300,6 +334,65 @@ class MeasurementTests(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in root.iterdir()), ["log"])
         finally:
             shutil.rmtree(root)
+
+    def test_a_cgroup_gives_its_cpu_its_memory_peak_and_what_it_wrote_to_one_disk(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            tree = lab.Tree("run", root)
+            (tree.path / "cpu.stat").write_text("usage_usec 3500000\nuser_usec 2500000\nsystem_usec 1000000\n")
+            (tree.path / "io.stat").write_text("8:16 rbytes=0 wbytes=12288 rios=0 wios=2 dbytes=0 dios=0\n"
+                                               "7:2 rbytes=8192 wbytes=67108864 rios=2 wios=56 dbytes=0 dios=0\n")
+            self.assertEqual(tree.cpu(), (2.5, 1.0))
+            self.assertEqual([tree.written(os.makedev(*device)) for device in ((7, 2), (8, 16), (7, 3))], [67108864, 12288, 0])
+            # each reading keeps the most anonymous memory seen, whatever came after
+            for anon in (5 << 20, 3 << 20, 9 << 20, 1 << 20):
+                (tree.path / "memory.stat").write_text(f"anon {anon}\nfile 409600\n")
+                tree.stopped.set()
+                tree.sample()
+            self.assertEqual((tree.peak, tree.samples), (9 << 20, 4))
+
+    @unittest.skipUnless(os.environ.get("FL_BENCH_LAB_CHECKS") == "1" and os.geteuid() == 0, "needs root and cgroup v2")
+    def test_a_run_counts_every_process_it_starts_even_one_it_left_behind(self):
+        import run
+        hold = "import time; b = bytearray(64 << 20); b[::4096] = b'x' * len(b[::4096]); time.sleep(.5)"
+        spin = "import time\nend = time.process_time() + .4\nwhile time.process_time() < end: pass"
+        script = f'python3 -c "{hold}" & python3 -c "{hold}" & wait; (python3 -c "{spin}" &); sleep 1.5'
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            tree = lab.Tree(f"test-{os.getpid()}", lab.trees())
+            try:
+                result = run.measure(["sh", "-c", script], root, os.environ, root / "log", 30, tree=tree)
+            finally:
+                tree.close()
+        self.assertEqual(result["exit_code"], 0)
+        # two processes held 64 MiB each at once, while the largest alone held one
+        self.assertGreater(result["memory_bytes"], 120 << 20)
+        self.assertLess(result["maxrss_bytes"], 100 << 20)
+        # the helper left running was never waited for, so only the cgroup saw its cpu
+        cgroup = result["user_seconds"] + result["sys_seconds"]
+        waited = result["rusage"]["user_seconds"] + result["rusage"]["sys_seconds"]
+        self.assertGreater(cgroup - waited, .3)
+        self.assertFalse(tree.path.exists())
+
+    @unittest.skipUnless(os.environ.get("FL_BENCH_LAB_CHECKS") == "1" and os.geteuid() == 0, "needs root and cgroup v2")
+    def test_a_run_cgroup_counts_memory_but_never_limits_it(self):
+        import run
+        # each cgroup on the way to the run's own, as fetchloom reads them to find a container's limit
+        probe = ('cg=$(sed -n "s/^0:://p" /proc/self/cgroup); echo "$cg"; d=/sys/fs/cgroup; '
+                 'for part in $(echo "$cg" | tr / " "); do d=$d/$part; echo "$(cat $d/memory.max) $(cat $d/memory.high)"; done; '
+                 'grep THP_enabled /proc/self/status')
+        name = f"test-{os.getpid()}"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            tree = lab.Tree(name, lab.trees())
+            try:
+                result = run.measure(["sh", "-c", probe], root, os.environ, root / "log", 30, tree=tree)
+            finally:
+                tree.close()
+            seen = (root / "log").read_text().splitlines()
+        self.assertEqual(result["exit_code"], 0)
+        # no memory.max or memory.high anywhere above the command, and huge pages as the system sets them
+        self.assertEqual(seen, [f"/{lab.TREES.name}/{name}", "max max", "max max", "THP_enabled:\t1"])
 
     def test_peak_memory_excludes_the_harness(self):
         import run
@@ -534,7 +627,7 @@ class ScenarioTests(unittest.TestCase):
             tools.Pooch("unused").command(case, work)
             self.assertIn("processor=pooch.Untar(extract_dir='unpacked')", (work / "retrieve.py").read_text())
         self.assertEqual([adapter.name for adapter in tools.CLASSES if not adapter("unused").supports(case)],
-                         ["dvc", "datalad"])
+                         ["dvc", "datalad", "rsync", "sha256sum"])
 
     def test_the_large_no_op_skips_work_as_the_small_one_does(self):
         from pathlib import Path
@@ -669,6 +762,108 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(tools.Curl("unused").outputs(plain, self.work),
                          [(self.work / "project/data" / item["name"], item["sha256"]) for item in self.FILES])
 
+    def test_each_tool_fetches_the_version_before_untimed_then_learns_of_the_next_its_own_way(self):
+        previous = [dict(item, url=item["url"].replace("/key/", "/key/previous/")) for item in self.FILES]
+        files = [dict(item, url=item["url"].replace("/key/", "/key/next/"), sha256="1" * 64) for item in self.FILES]
+        prepared = self.work / "prepared"
+        for folder, items in ((prepared / "fetchloom", files), (prepared / "fetchloom/previous", previous)):
+            folder.mkdir(parents=True)
+            (folder / "data.toml").write_text(items[0]["url"])
+            (folder / "data.lock").write_text("lock")
+        case = dict(id="s12", base="s12", files=files, previous=previous, members=[], prepared=str(prepared))
+        steps = []
+
+        def untimed(tool, scenario, workdir):
+            told = (workdir / "project/data.toml").read_text() if tool.name == "fetchloom" else None
+            steps.append(("untimed", scenario["files"][0]["url"], told))
+
+        work = self.work / "work"
+        with mock.patch.object(tools.Tool, "untimed", untimed), \
+             mock.patch.object(tools.subprocess, "run", side_effect=lambda argv, **kwargs: steps.append(argv[:4])), \
+             mock.patch.object(tools.shutil, "copytree"), \
+             mock.patch.object(lab, "run_group", side_effect=lambda argv, **kwargs: steps.append([str(x) for x in argv[:4]])):
+            for adapter in (tools.Fetchloom, tools.Dvc, tools.Datalad, tools.Pooch, tools.Aria2c, tools.Curl):
+                steps.append(adapter.name)
+                tools.reset(work)
+                adapter("unused").prepare(case, work)
+                if adapter is tools.Fetchloom:
+                    steps.append(("told", (work / "project/data.toml").read_text()))
+        before, after = previous[0]["url"], files[0]["url"]
+        self.assertEqual(steps, [
+            "fetchloom", ("untimed", before, before), ("told", after),
+            "dvc", ["dvc", "config", "cache.dir", str(work / "cache/tool")], ["git", "checkout", "-q", "previous"],
+            ("untimed", before, None), ["git", "checkout", "-q", "next"],
+            "datalad", ["datalad", "clone", str(prepared / "datalad"), str(work / "project")], ["git", "reset", "-q", "--hard"],
+            ("untimed", before, None), ["datalad", "update", "--how", "merge"],
+            "pooch", ("untimed", before, None), "aria2c", ("untimed", before, None), "curl", ("untimed", before, None)])
+        # aria2c checks each file it has and fetches again the ones whose hash changed; curl fetches all
+        self.assertIn("--check-integrity=true", self.lines(tools.Aria2c, "s12", files)[2].split())
+        self.assertEqual([word for word in self.lines(tools.Curl, "s12", files)[2].split() if word.startswith("https://")],
+                         [item["url"] for item in files])
+        self.assertFalse(tools.DurableCurl("unused").supports(case))
+
+    def test_one_teammate_pushes_to_the_shared_folder_and_another_gets_from_it_with_empty_caches(self):
+        prepared = self.work / "prepared"
+        (prepared / "fetchloom").mkdir(parents=True)
+        for name in ("data.toml", "data.lock"):
+            (prepared / "fetchloom" / name).write_text(name)
+        case = dict(id="s11", base="s11", files=self.FILES, members=[], prepared=str(prepared))
+        work, shared = self.work / "work", str(self.work / "work/shared")
+        steps = []
+        with mock.patch.object(tools.Tool, "untimed", lambda tool, scenario, workdir: steps.append(("untimed", scenario["id"]))), \
+             mock.patch.object(tools.subprocess, "run", side_effect=lambda argv, **kwargs: steps.append([str(x) for x in argv])), \
+             mock.patch.object(tools.shutil, "copytree", side_effect=lambda source, target, **kwargs: Path(target).mkdir(exist_ok=True)), \
+             mock.patch.object(tools.shutil, "copyfile"), \
+             mock.patch.object(lab, "run_group", side_effect=lambda argv, **kwargs: steps.append([str(x) for x in argv])):
+            for adapter in (tools.Fetchloom, tools.Dvc, tools.Datalad, tools.Rsync):
+                tool = adapter("unused")
+                steps.append(adapter.name)
+                tools.reset(work)
+                tool.prepare(case, work)
+                (work / "cache/tool").mkdir(parents=True, exist_ok=True)
+                (work / "home/mark").write_text("the first teammate's")
+                steps.append(("push", tool.push(case, work)))
+                tool.receive(case, work)
+                # the second teammate starts with an empty home and cache, the first's set aside
+                self.assertEqual((list((work / "home").iterdir()), list((work / "cache").iterdir())), ([], []))
+                self.assertTrue((work / "teammate-home/mark").exists())
+                steps.append(("get", tool.command(case, work)))
+        self.assertEqual([step for step in steps if isinstance(step, str) or step[0] in ("push", "get")], [
+            "fetchloom", ("push", ["unused", "-q", "--yes", "push", "--to", shared]),
+            ("get", ["unused", "-q", "--yes", "sync", "--locked", "--mirror", shared]),
+            "dvc", ("push", ["dvc", "push", "-r", "shared"]), ("get", ["dvc", "pull", "-r", "shared"]),
+            "datalad", ("push", ["datalad", "push", "--to", "shared"]), ("get", ["bash", str(work / "command.sh")]),
+            "rsync", ("push", ["rsync", "-a", "data/", shared + "/"]), ("get", ["rsync", "-a", shared + "/", "data/"])])
+        # the first teammate fetched the data from the lab server, untimed, and each shared folder was set up its tool's way
+        self.assertEqual(steps.count(("untimed", "s2r")), 3)
+        self.assertEqual(steps.count(["dvc", "remote", "add", "shared", shared]), 2)
+        self.assertIn(["datalad", "create-sibling", "-s", "shared", shared], steps)
+        self.assertIn(["datalad", "clone", shared, str(work / "project")], steps)
+        self.assertEqual([tool.name for tool in tools.available("unused").values() if tool.supports(case)],
+                         ["fetchloom", "dvc", "datalad", "rsync"])
+
+    def test_each_tool_checks_every_file_it_has_its_documented_way_after_an_untimed_download(self):
+        case = dict(id="s13", base="s13", files=self.FILES, members=[], prepared=str(self.work / "prepared"))
+        (self.work / "prepared/fetchloom").mkdir(parents=True)
+        for name in ("data.toml", "data.lock"):
+            (self.work / "prepared/fetchloom" / name).write_text(name)
+        fetched = []
+        with mock.patch.object(tools.Tool, "untimed", lambda tool, scenario, workdir: fetched.append((tool.name, scenario["id"]))), \
+             mock.patch.object(lab, "run_group"):
+            for adapter in (tools.Fetchloom, tools.Sha256sum, tools.Pooch, tools.Datalad):
+                tools.reset(self.work / "work")
+                adapter("unused").prepare(case, self.work / "work")
+        # each fetched its own copy with its plain download first, outside the clock
+        self.assertEqual(fetched, [(name, "s1") for name in ("fetchloom", "sha256sum", "pooch", "datalad")])
+        self.assertEqual(tools.Fetchloom("fl").command(case, self.work), ["fl", "status", "--verify"])
+        self.assertEqual(self.lines(tools.Sha256sum, "s13", self.FILES)[2], f"sha256sum -c {self.work / 'SHA256SUMS'}")
+        self.assertEqual(self.lines(tools.Datalad, "s13", self.FILES)[2], "git annex fsck data")
+        self.assertIn("pooch.retrieve(", (Path(tools.Pooch("unused").command(case, self.work)[1])).read_text())
+        # the plain download is curl's own, its check sha256sum's
+        self.assertEqual(self.lines(tools.Sha256sum, "s1", self.FILES)[2].split()[:2], ["curl", "-q"])
+        self.assertEqual([tool.name for tool in tools.available("unused").values() if tool.supports(case)],
+                         ["fetchloom", "pooch", "datalad", "sha256sum"])
+
     def test_curl_follows_each_redirect_and_every_tool_fetches_the_redirected_links(self):
         redirected = [dict(item, url=fixtures.link("key", item["name"], True)) for item in self.FILES]
         curl = self.lines(tools.Curl, "s2r", redirected)[2].split()
@@ -736,12 +931,19 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(tool.timed(dict(wall_seconds=9.0), self.work), dict(wall_seconds=9.0, clock="process start to exit"))
         self.assertEqual(tools.Curl("unused").timed(dict(wall_seconds=9.0), self.work), dict(wall_seconds=9.0, clock="process start to exit"))
 
-    def test_the_compared_tools_have_no_wget_and_the_flush_only_where_data_is_written(self):
-        self.assertEqual([cls.name for cls in tools.CLASSES], ["fetchloom", "curl", "curl+sync", "aria2c", "pooch", "dvc", "datalad"])
-        flushed, plain = tools.DurableCurl("unused"), tools.Curl("unused")
-        self.assertEqual([s for s in fixtures.ALL_SCENARIOS if flushed.supports(dict(id=s))], ["s1", "s2r", "s3", "s4", "s7", "s8", "s10"])
-        # curl itself still asks the server in the no-op cases
-        self.assertTrue(all(plain.supports(dict(id=s)) for s in ("s6", "s9")))
+    def test_each_case_runs_the_tools_of_the_design(self):
+        self.assertEqual([cls.name for cls in tools.CLASSES],
+                         ["fetchloom", "curl", "curl+sync", "aria2c", "pooch", "dvc", "datalad", "rsync", "sha256sum"])
+        six = {"fetchloom", "curl", "aria2c", "pooch", "dvc", "datalad"}
+        # the flush shows its cost only where many files are written, and a tool with no cache downloads again for
+        # a second project; dvc and datalad track files, not archives
+        expected = {"s1": six, "s2r": six | {"curl+sync"}, "s3": six | {"curl+sync"}, "s5": six | {"curl+sync"}, "s6": six,
+                    "s7": six, "s9": six, "s10": six, "s12": six, "s4": {"fetchloom", "curl", "curl+sync", "aria2c", "pooch"},
+                    "s8": {"fetchloom", "curl", "curl+sync", "aria2c", "pooch"}, "s11": {"fetchloom", "dvc", "datalad", "rsync"},
+                    "s13": {"fetchloom", "sha256sum", "pooch", "datalad"}}
+        adapters = tools.available("unused")
+        self.assertEqual({scenario: {name for name, tool in adapters.items() if tool.supports(dict(id=scenario))}
+                          for scenario in fixtures.ALL_SCENARIOS}, expected)
 
     def test_a_second_project_is_set_up_after_the_untimed_first(self):
         populated = []
@@ -778,6 +980,48 @@ class ToolTests(unittest.TestCase):
         self.assertEqual((configured.call_args.kwargs["cwd"], configured.call_args.kwargs["check"]), (workdir / "project", True))
         self.assertEqual(dvc.cwd(workdir), workdir / "project")
         self.assertEqual(dvc.command(dict(id="s1"), workdir), ["dvc", "pull", "-j", "4"])
+
+
+class DiskTests(unittest.TestCase):
+    LSBLK = json.dumps({"blockdevices": [
+        {"name": "loop2", "maj:min": "7:2", "model": None, "rota": True, "tran": None, "type": "loop", "pkname": None},
+        {"name": "sdb", "maj:min": "8:16", "model": "Virtual Disk", "rota": True, "tran": None, "type": "disk", "pkname": None,
+         "children": [{"name": "sdb1", "maj:min": "8:17", "model": None, "rota": True, "tran": None, "type": "part", "pkname": "sdb"}]},
+        {"name": "nvme0n1", "maj:min": "259:1", "model": "Microsoft NVMe Direct Disk", "rota": False, "tran": "nvme", "type": "disk",
+         "pkname": None, "children": [{"name": "nvme0n1p1", "maj:min": "259:2", "model": None, "rota": "0", "tran": "nvme",
+                                       "type": "part", "pkname": "nvme0n1"}]}]})
+
+    def disks(self, lsblk, devices):
+        with tempfile.TemporaryDirectory() as folder:
+            loop = Path(folder) / "loop2" / "loop"
+            loop.mkdir(parents=True)
+            (loop / "backing_file").write_text("/lab/images/ext4.img\n")
+            (loop / "dio").write_text("0\n")
+            with mock.patch.object(lab, "ROOT", Path("/lab")), mock.patch.object(lab, "SYS_BLOCK", Path(folder)), \
+                 mock.patch.object(lab.subprocess, "check_output", side_effect=lsblk), \
+                 mock.patch.object(lab.os.path, "ismount", side_effect=lambda path: str(path) in devices), \
+                 mock.patch.object(lab.os, "stat", side_effect=lambda path: mock.Mock(st_dev=os.makedev(*devices[str(path)]))):
+                return lab.disks(["ext4", "xfs"])
+
+    def test_a_run_names_the_disk_under_the_lab_and_under_each_image(self):
+        nvme = dict(disk="nvme0n1", model="Microsoft NVMe Direct Disk", rotational=False, transport="nvme")
+        found = self.disks(lambda *args, **kwargs: self.LSBLK,
+                           {"/lab": (259, 2), "/lab/fs/ext4": (7, 2), "/lab/images/ext4.img": (259, 2)})
+        self.assertEqual(found, dict(
+            root=dict(path="/lab", device="/dev/nvme0n1p1", **nvme),
+            ext4=dict(path="/lab/fs/ext4", device="/dev/loop2", disk="loop2", model=None, rotational=True, transport=None,
+                      backing_file="/lab/images/ext4.img", direct_io=False,
+                      backing=dict(path="/lab/images/ext4.img", device="/dev/nvme0n1p1", **nvme))))
+        # a partition of a network-attached disk is named with its disk's model too
+        found = self.disks(lambda *args, **kwargs: self.LSBLK, {"/lab": (8, 17)})
+        self.assertEqual(found["root"], dict(path="/lab", device="/dev/sdb1", disk="sdb", model="Virtual Disk",
+                                             rotational=True, transport=None))
+
+    def test_a_disk_lsblk_cannot_name_is_kept_by_its_numbers(self):
+        def missing(*args, **kwargs):
+            raise FileNotFoundError("lsblk")
+        found = self.disks(missing, {"/lab": (259, 2)})
+        self.assertEqual(found["root"], dict(path="/lab", device="259:2"))
 
 
 class LabHelperTests(unittest.TestCase):
@@ -825,10 +1069,10 @@ class LabHelperTests(unittest.TestCase):
         with mock.patch.object(lab.os, "geteuid", return_value=0):
             self.assertIsNone(lab.require_root())
 
-    def test_the_lab_writes_out_its_root_and_the_test_filesystems_mounted_under_it(self):
+    def test_the_lab_writes_out_the_test_filesystems_mounted_under_it_and_then_their_images(self):
         root = Path("/srv/fl-bench")
         with mock.patch.object(lab, "ROOT", root), mock.patch.object(lab.os.path, "ismount", side_effect=lambda path: path.name == "xfs"):
-            self.assertEqual(lab.filesystems(), [root, root / "fs" / "xfs"])
+            self.assertEqual(lab.filesystems(), [root / "fs" / "xfs", root / "images"])
         # syncfs of no file fails as the kernel says, and touches no filesystem
         with self.assertRaises(OSError) as raised:
             lab._syncfs(-1)
@@ -908,7 +1152,7 @@ class LabLifecycleTests(unittest.TestCase):
              mock.patch.object(lab, "call", side_effect=subprocess.CalledProcessError(1, "openssl")) as call, \
              self.assertRaises(subprocess.CalledProcessError):
             lab.setup(image_gib=3)
-        # the old lab first, then the new one, whose marker lets teardown know it is the lab's
+        # the lab already there first, then the one set up again, whose marker lets teardown know it is the lab's
         self.assertEqual(seen, [{}, {"image_gib": 3}])
         self.assertEqual(call.call_args.args[0][:2], ["openssl", "req"])
         self.assertEqual(self.hosts.read_text(), "127.0.0.1 localhost\n")

@@ -9,6 +9,7 @@ from pathlib import Path
 import random
 import shutil
 import subprocess
+import time
 from urllib.parse import quote
 import urllib.request
 
@@ -18,7 +19,9 @@ import run
 import tools
 
 SERVICES = ("zenodo", "huggingface", "kaggle", "figshare", "dataverse")
-# rounds of a full campaign; quick runs one
+# the services the real run measures, as the design names them; figshare stays available to --services
+RUN = ("zenodo", "huggingface", "kaggle", "dataverse")
+# rounds of a full run; quick runs one
 ROUNDS = 10
 PYTHON = str(lab.VENV / "bin" / "python")
 
@@ -243,6 +246,7 @@ def one_run(name, dataset, work, out, number, fetchloom, meta, timeout, *, cpus=
     returns it."""
     expected = dataset["expected_sha256"]
     service = dataset["service"]
+    begun = time.monotonic()
     row = dict(kind="live", service=service, scenario=service, tool=name, round=number, warmup=False,
                quick=dataset["quick"], filesystem="ext4", profile="live", status="failed",
                count=len(expected), file_size=dataset["bytes"])
@@ -288,6 +292,7 @@ def one_run(name, dataset, work, out, number, fetchloom, meta, timeout, *, cpus=
             row.update(status="skipped", reason="kagglehub refused anonymous access; see command log")
     except Exception as error:
         row["error"] = f"{type(error).__name__}: {error}"
+    row["run_seconds"] = time.monotonic() - begun
     run.append(out / "runs.jsonl", row)
     return row
 
@@ -296,12 +301,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fetchloom", required=True, type=Path)
     parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--rounds", type=int, help=f"rounds per service, instead of a full run's {ROUNDS}")
     parser.add_argument("--services", type=lambda x: run.csv_choices(x, SERVICES), default=list(SERVICES))
     parser.add_argument("--seed", type=int, default=1729)
     parser.add_argument("--out", type=Path, default=lab.ROOT / "results" / "live")
     parser.add_argument("--timeout", type=run.seconds_choice, default=1200)
     parser.add_argument("--cpus", type=lab.cpu_choice, default=os.environ.get("FL_BENCH_CPUS", ""))
     args = parser.parse_args()
+    if args.rounds is not None and args.rounds < 1:
+        parser.error("rounds must be positive")
     lab.require_root()
     if not args.out.resolve().is_relative_to(lab.ROOT):
         parser.error(f"write results under {lab.ROOT}")
@@ -317,7 +325,7 @@ def main():
         server_cpus = lab.pin_server(args.cpus)
         meta = run.metadata(args, {"fetchloom": tools.Fetchloom(args.fetchloom)})
         meta.update(cpu_affinity=list(args.cpus), nginx_cpu_affinity=server_cpus)
-        meta.update(kind="live", datasets=[], rounds=1 if args.quick else ROUNDS)
+        meta.update(kind="live", datasets=[], rounds=1 if args.quick else args.rounds or ROUNDS)
         meta["tool_versions"].update(versions(args.services))
         run.write_metadata(args.out / "meta.json", meta)
         rng = random.Random(args.seed)
@@ -325,9 +333,10 @@ def main():
         for service in args.services:
             reference_root = args.out / "references" / service
             try:
+                begun = time.monotonic()
                 dataset = catalog(service, args.quick)
                 expected = reference(dataset, reference_root)
-                dataset["expected_sha256"] = expected
+                dataset.update(expected_sha256=expected, reference_seconds=time.monotonic() - begun)
                 meta["datasets"].append(dataset)
             except Exception as error:
                 reason = f"public metadata or reference unavailable: {type(error).__name__}: {error}"

@@ -181,7 +181,7 @@ class RoundTests(unittest.TestCase):
         self.assertEqual((self.root / "bench/www/large/file-00000.bin").stat().st_size, 1 << 20)
         table = (self.root / "bench/results/native.md").read_text()
         self.assertEqual(shown.getvalue(), table)
-        self.assertEqual(table.splitlines()[:2], ["scenario | phase | baseline s | candidate s | candidate/baseline | 95% interval | verdict",
+        self.assertEqual(table.splitlines()[:2], ["scenario | step | baseline s | candidate s | candidate/baseline | 95% interval | verdict",
                                                   "--- | --- | ---: | ---: | ---: | --- | ---"])
 
     def test_the_command_refuses_unknown_scenarios_and_sizes_that_are_not_positive(self):
@@ -192,7 +192,7 @@ class RoundTests(unittest.TestCase):
 
 
 class TableTests(unittest.TestCase):
-    def test_a_phase_without_pairs_shows_dashes(self):
+    def test_a_step_without_pairs_shows_dashes(self):
         summary = {"small/cold": dict(baseline_median=2, candidate_median=1, ratio=.5, interval=[.4, .6], verdict="candidate faster"),
                    "zip/path": dict(baseline_median=1, candidate_median=1, ratio=None, interval=None, verdict="too few rounds")}
         self.assertEqual(native.table(summary).splitlines()[2:],
@@ -205,12 +205,11 @@ if __name__ == "__main__":
 
 
 class RootTests(unittest.TestCase):
-    """native.py and recheck.py delete the src, www and work folders of their root, so they take
-    only a root that is new, empty or made by the same tool."""
+    """native.py deletes the src, www and work folders of its root, so it takes only a root that is
+    new, empty or made by the same tool."""
 
     def test_a_folder_the_tool_did_not_make_is_refused_untouched(self):
-        import recheck
-        for tool, main in [("native.py", native.main), ("recheck.py", recheck.main)]:
+        for tool, main in [("native.py", native.main)]:
             with self.subTest(tool=tool), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
                 for name in ["src", "www", "work"]:
@@ -238,4 +237,4 @@ class RootTests(unittest.TestCase):
             (root / "www").mkdir()
             native.claim(root, "native.py")
             with self.assertRaises(SystemExit):
-                native.claim(root, "recheck.py")
+                native.claim(root, "another.py")

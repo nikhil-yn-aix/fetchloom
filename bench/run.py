@@ -20,13 +20,17 @@ import fixtures
 import lab
 import tools
 
-# measured rounds per profile, after one warmup; a verdict needs at least 10 pairs
-ROUNDS = {"lan": 10, "home": 10, "poor": 10}
+# measured rounds after one warmup: every arm runs ROUNDS, and in a headline case fetchloom, its
+# control and the frozen rival run on to HEADLINE_ROUNDS, so each verdict rests on 10 pairs
+ROUNDS = 5
+HEADLINE_ROUNDS = 10
 # s10's link drops this many seconds into the download, for this many seconds
 LINK_DROP = (10, 10)
 TIME = "/usr/bin/time"
 # how often an interruption counted from a command's own anchor looks for it
 POLL = .01
+# a command measured in a cgroup waits here until it is in it, so everything it starts is there too
+GATE = 'read -r _ <&3 && exec "$0" "$@" 3<&-'
 
 
 def verify(outputs):
@@ -63,12 +67,15 @@ def seconds_choice(value):
         raise argparse.ArgumentTypeError(str(error)) from None
 
 
-def measure(argv, cwd, env, logfile, timeout=1200, interrupt_after=None, *, cpus=None, during=None, anchor=None):
+def measure(argv, cwd, env, logfile, timeout=1200, interrupt_after=None, *, cpus=None, during=None, anchor=None,
+            tree=None):
     """wall, cpu, peak memory and exit code of argv under GNU time in its own process group, SIGINT
     at the deadline then SIGKILL, and whether it timed out or was interrupted. `during`, such as a
     lab.LinkDrop, begins as the command starts and ends before this returns, whatever happened.
     `anchor`, a callable giving the time.monotonic() reading a command's own work began at, or None
-    until it has, moves the interruption and `during` from the command's start to that moment."""
+    until it has, moves the interruption and `during` from the command's start to that moment.
+    `tree`, a lab.Tree, holds the command from before it runs: then cpu is every process's in it and
+    memory_bytes the most anonymous memory they held at once, with GNU time's figures beside them."""
     timeout = positive_seconds(timeout)
     if interrupt_after is not None:
         interrupt_after = positive_seconds(interrupt_after)
@@ -85,6 +92,7 @@ def measure(argv, cwd, env, logfile, timeout=1200, interrupt_after=None, *, cpus
     stage = 0
     pid = None
     waited = False
+    gate = None
     handler_set = False
     previous_handler = signal.getsignal(signal.SIGALRM)
     # an interruption counted from an anchor looks for it every POLL seconds until it is there
@@ -141,15 +149,31 @@ def measure(argv, cwd, env, logfile, timeout=1200, interrupt_after=None, *, cpus
             os.chdir(cwd)
             # affinity is inherited before the client can execute or create workers
             with lab.affinity(cpus):
-                start = time.monotonic()
                 # posix_spawn avoids giving GNU time a forked copy of the harness's peak memory
-                pid = os.posix_spawn(TIME, launcher, dict(env), setsid=True,
-                                     file_actions=[(os.POSIX_SPAWN_DUP2, log, 1), (os.POSIX_SPAWN_DUP2, log, 2)])
+                actions = [(os.POSIX_SPAWN_DUP2, log, 1), (os.POSIX_SPAWN_DUP2, log, 2)]
+                if tree is None:
+                    start = time.monotonic()
+                    pid = os.posix_spawn(TIME, launcher, dict(env), setsid=True, file_actions=actions)
+                else:
+                    held, gate = os.pipe()
+                    try:
+                        pid = os.posix_spawn("/bin/sh", ["sh", "-c", GATE, *launcher], dict(env), setsid=True,
+                                             file_actions=[*actions, (os.POSIX_SPAWN_DUP2, held, 3)])
+                    finally:
+                        os.close(held)
         finally:
             try:
                 os.chdir(home)
             finally:
                 os.close(log)
+        if tree is not None:
+            tree.adopt(pid)
+            before = tree.cpu()
+            start = time.monotonic()
+            os.write(gate, b"\n")
+            os.close(gate)
+            gate = None
+            tree.begin()
         if during is not None:
             during.begin(start, anchor)
         signal.signal(signal.SIGALRM, alarm)
@@ -160,6 +184,10 @@ def measure(argv, cwd, env, logfile, timeout=1200, interrupt_after=None, *, cpus
         waited = True
         now = time.monotonic()
     except BaseException:
+        if gate is not None:
+            # a command still at its gate sees it close and never runs
+            os.close(gate)
+            gate = None
         if pid is not None:
             try:
                 os.killpg(pid, signal.SIGKILL)
@@ -181,8 +209,12 @@ def measure(argv, cwd, env, logfile, timeout=1200, interrupt_after=None, *, cpus
                 finally:
                     signal.signal(signal.SIGALRM, previous_handler)
         finally:
-            if during is not None:
-                during.end()
+            try:
+                if during is not None:
+                    during.end()
+            finally:
+                if tree is not None:
+                    tree.end()
     # a shell may exit before a child handles SIGINT; keep the next run isolated
     if signalled is not None:
         lab.end_group(pid, signalled + 5 - time.monotonic())
@@ -190,6 +222,12 @@ def measure(argv, cwd, env, logfile, timeout=1200, interrupt_after=None, *, cpus
                   maxrss_bytes=None, exit_code=os.waitstatus_to_exitcode(status), timeout=timed_out,
                   interruption_sent=interrupted, cpu_affinity=effective_cpus,
                   timeout_seconds=timeout, interrupt_after_seconds=interrupt_after, anchor_seconds=anchored)
+    if tree is not None:
+        user, system = tree.cpu()
+        # what GNU time's wait saw: the command and the children it waited for, not a helper it left
+        result.update(rusage=dict(user_seconds=usage.ru_utime, sys_seconds=usage.ru_stime),
+                      user_seconds=user - before[0], sys_seconds=system - before[1],
+                      memory_bytes=tree.peak, memory_samples=tree.samples)
     try:
         report = usage_file.read_text().splitlines()
         usage_file.unlink()
@@ -288,8 +326,9 @@ def free_bytes(path):
 
 
 def settled_free_bytes(path, attempts=50):
-    """free space once the filesystem has finished freeing what the last run removed."""
-    lab.flush(path)
+    """free space once the filesystem has finished freeing what the last run removed, with it and
+    then the disk under its image written out, so no fsync a run times waits on either."""
+    lab.flush(path, *lab.filesystems())
     last = free_bytes(path)
     for _ in range(attempts):
         time.sleep(0.05)
@@ -317,7 +356,7 @@ def repo_head():
 
 
 def native_versions(packages=("nginx", "aria2", "curl", "git-annex", "git", "iproute2",
-                              "python3", "xfsprogs", "e2fsprogs", "unzip", "openssl", "time")):
+                              "python3", "xfsprogs", "e2fsprogs", "unzip", "openssl", "time", "rsync", "coreutils")):
     """each package with its installed debian version or not installed; a note when dpkg cannot
     answer."""
     try:
@@ -362,7 +401,7 @@ def binary_identity(path):
 
 
 def metadata(args, adapters):
-    """the campaign record: machine, kernel, filesystems, versions of every tool and package, the
+    """the whole run's record: machine, kernel, filesystems, versions of every tool and package, the
     fetchloom build and the run settings."""
     cpu = next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                 if line.startswith("model name")), platform.machine())
@@ -375,6 +414,7 @@ def metadata(args, adapters):
                                                             "-o", "FSTYPE,SOURCE,OPTIONS"], text=True).strip(),
                 filesystems={fs: subprocess.check_output(["findmnt", "-n", "-o", "FSTYPE,OPTIONS", str(lab.ROOT / "fs" / fs)], text=True).strip()
                              for fs in args.fs},
+                disks=lab.disks(args.fs),
                 tool_versions={name: tool.version() for name, tool in adapters.items()},
                 repo_head=repo_head(),
                 fetchloom_binary=binary_identity(args.fetchloom) if any(
@@ -388,7 +428,7 @@ def metadata(args, adapters):
 
 
 def write_metadata(path, value):
-    """replaces the file whole, syncing it and its folder, so a crash leaves the old or the new."""
+    """replaces the file whole, syncing it and its folder, so a crash leaves one whole file or the other."""
     pending = path.with_suffix(path.suffix + ".new")
     try:
         with pending.open("w") as output:
@@ -429,10 +469,12 @@ def one_run(tool, case, workdir, out, number, warmup, timeout, *, cpus=None, run
     the row to runs.jsonl and returns it. its log is named by a run id of one length for every arm,
     as every path a run touches is, so no arm's names cost more lookups."""
     run_id = run_id or uuid.uuid4().hex[:6]
+    begun = time.monotonic()
     row = dict(kind="lab", tool=tool.name, scenario=case["id"], profile=case["profile"],
                filesystem=workdir.parent.name, round=number, warmup=warmup, quick=case["quick"],
                count=case["count"], file_size=case["size"], status="failed", run_id=run_id, log=f"{run_id}.log")
     log = out / row["log"]
+    tree = None
     try:
         tools.reset(workdir)
         cold = case["id"] not in fixtures.WARM
@@ -444,7 +486,10 @@ def one_run(tool, case, workdir, out, number, warmup, timeout, *, cpus=None, run
                               if key.startswith("FETCHLOOM_") or key in (
                                   "HOME", "XDG_CACHE_HOME", "POOCH_CACHE", "TMPDIR", "REQUESTS_CA_BUNDLE",
                                   "SSL_CERT_FILE", "DVC_NO_ANALYTICS", "DVC_SITE_CACHE_DIR", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL")}
-        if cold:
+        if cold and case["id"] in fixtures.CHECKED:
+            # a check reads this machine's disk alone, so no server file is read back in
+            lab.drop_caches(())
+        elif cold:
             server_files = list(Path(case["server_dir"]).rglob("*"))
             server_files += list((lab.ROOT / "www" / "dvc" / case["key"]).rglob("*"))
             lab.drop_caches(path for path in server_files if path.is_file())
@@ -456,28 +501,37 @@ def one_run(tool, case, workdir, out, number, warmup, timeout, *, cpus=None, run
         access.write_text("")
         before = settled_free_bytes(workdir)
         row["free_before_bytes"] = before
+        if case["id"] in fixtures.SHARED:
+            row["push"] = push(tool, case, workdir, log, timeout, cpus, before)
+            before = settled_free_bytes(workdir)
+            row["free_before_get_bytes"] = before
+        # one cgroup holds the run's every process, both attempts of a resume included
+        tree = lab.Tree(uuid.uuid4().hex)
         if case["id"] == "s7":
             first = tool.timed(measure(argv, tool.cwd(workdir), tool.env(workdir), log, timeout, interrupt_after=10,
-                                       cpus=cpus, anchor=tool.anchor(workdir)), workdir)
+                                       cpus=cpus, anchor=tool.anchor(workdir), tree=tree), workdir)
             row["first_attempt"] = first
             argv = tool.command(case, workdir)
             row["resume_command"] = exact_command(argv, workdir)
             row["resume_command"]["cwd"] = str(tool.cwd(workdir))
         drop = lab.LinkDrop(case["profile"], *LINK_DROP) if case["id"] == "s10" else None
         row.update(tool.timed(measure(argv, tool.cwd(workdir), tool.env(workdir), log, timeout, cpus=cpus, during=drop,
-                                      anchor=tool.anchor(workdir) if drop is not None else None), workdir))
+                                      anchor=tool.anchor(workdir) if drop is not None else None, tree=tree), workdir))
         if drop is not None:
             row["link_drop"] = drop.record
         if case["id"] == "s7":
             row["user_seconds"] += first["user_seconds"]
             row["sys_seconds"] += first["sys_seconds"]
-            peaks = (row["maxrss_bytes"], first["maxrss_bytes"])
-            row["maxrss_bytes"] = None if None in peaks else max(peaks)
+            for peak in ("maxrss_bytes", "memory_bytes"):
+                peaks = (row.get(peak), first.get(peak))
+                row[peak] = None if None in peaks else max(peaks)
         lab.flush(workdir)
+        # written back by the flush, the run's dirty pages are still its cgroup's
+        row["written_bytes"] = tree.written(os.stat(workdir).st_dev)
         row["free_after_bytes"] = free_bytes(workdir)
         row["disk_bytes"] = before - row["free_after_bytes"]
         time.sleep(0.05)
-        paths = {fixtures.served(item["url"]) for item in case["files"]}
+        paths = {fixtures.served(item["url"]) for item in case["files"] + case.get("previous", [])}
         if tool.name == "dvc":
             # DVC addresses file bodies by MD5, not by the input filename
             for path in (lab.ROOT / "www" / "dvc" / case["key"]).rglob("*"):
@@ -491,12 +545,19 @@ def one_run(tool, case, workdir, out, number, warmup, timeout, *, cpus=None, run
             unseen = [host for host in (lab.HOST, lab.STORE) if not row["hosts"].get(host)]
             if unseen:
                 row["checks"].append(f"the server log shows no request to {' or '.join(unseen)}")
-        if case["id"] in fixtures.BROKEN:
+        if case["id"] in fixtures.REFETCHED:
             # what the application asked for again, not the wire: nginx never sees a retransmitted packet
             row["dataset_bytes"] = sum(item["size"] for item in case["files"])
             row["body_bytes_ratio"] = row["file_bytes_served"] / row["dataset_bytes"]
         if case["id"] == "s7" and not first["interruption_sent"]:
             row["checks"].append("first attempt ended before the prescribed interruption")
+        if case["id"] in fixtures.SHARED:
+            if row["push"]["exit_code"] != 0 or row["push"]["timeout"]:
+                row["checks"].append(f"the push failed with exit {row['push']['exit_code']}")
+            if row["requests"]:
+                row["checks"].append(f"the push and the get asked the lab server {row['requests']} times, not the shared folder")
+        if case["id"] in fixtures.CHECKED and row["requests"]:
+            row["checks"].append(f"the check asked the lab server {row['requests']} times, not this machine's disk")
         if drop is not None:
             row["checks"] += dropped(drop.record, row.get("process", row)["wall_seconds"])
         if row["exit_code"] == 0 and not row["timeout"] and not row["checks"]:
@@ -504,10 +565,33 @@ def one_run(tool, case, workdir, out, number, warmup, timeout, *, cpus=None, run
     except Exception as error:
         row["error"] = f"{type(error).__name__}: {error}"
     finally:
+        if tree is not None:
+            tree.close()
         if (workdir / "prepare.log").exists():
             shutil.copyfile(workdir / "prepare.log", out / f"{run_id}-prepare.log")
+    # what the run cost the whole run, its untimed work included, for projecting the whole run's hours
+    row["run_seconds"] = time.monotonic() - begun
     append(out / "runs.jsonl", row)
     return row
+
+
+def push(tool, case, workdir, log, timeout, cpus, before):
+    """the first teammate's timed push to the shared folder, in a cgroup of its own, with what it wrote
+    and the disk it took; then, outside the clock, the second teammate's project and empty caches,
+    and a cold page cache for their get."""
+    argv = tool.push(case, workdir)
+    command = dict(exact_command(argv, workdir), cwd=str(tool.cwd(workdir)))
+    tree = lab.Tree(uuid.uuid4().hex)
+    try:
+        result = tool.timed(measure(argv, tool.cwd(workdir), tool.env(workdir), log, timeout, cpus=cpus, tree=tree), workdir)
+        lab.flush(workdir)
+        result["written_bytes"] = tree.written(os.stat(workdir).st_dev)
+    finally:
+        tree.close()
+    result.update(disk_bytes=before - free_bytes(workdir), command=command)
+    tool.receive(case, workdir)
+    lab.drop_caches(())
+    return result
 
 
 def dropped(record, ended):
@@ -536,19 +620,34 @@ def case_rng(seed, fs, case):
 
 
 def comparators_choice(value):
-    """a json file of the comparator each headline case froze from its pilot, `render.py
-    --comparators` output, as fs/profile/scenario to the name of a tool other than fetchloom."""
+    """a json file of the comparators each headline case froze from its pilot, `render.py
+    --comparators` output, as fs/profile/scenario to a list of distinct tools other than fetchloom, or
+    to one such tool's name; returned with every value a list."""
     try:
         chosen = json.loads(Path(value).read_text())
     except (OSError, ValueError) as error:
         raise argparse.ArgumentTypeError(f"cannot read the frozen comparators: {error}") from None
     names = {cls.name for cls in tools.CLASSES} - {tools.Fetchloom.name}
+    if isinstance(chosen, dict):
+        chosen = {case: [tools_] if isinstance(tools_, str) else tools_ for case, tools_ in chosen.items()}
     if not isinstance(chosen, dict) or not all(
-            isinstance(case, str) and isinstance(tool, str) and len(case.split("/")) == 3 and tool in names
+            isinstance(case, str) and isinstance(frozen, list) and frozen and len(set(frozen)) == len(frozen)
+            and all(isinstance(tool, str) and tool in names for tool in frozen) and len(case.split("/")) == 3
             and case.split("/")[0] in ("ext4", "xfs") and case.split("/")[1] in lab.PROFILES
-            and case.split("/")[2] in fixtures.ALL_SCENARIOS for case, tool in chosen.items()):
-        raise argparse.ArgumentTypeError("frozen comparators map fs/profile/scenario to another tool's name")
+            and case.split("/")[2] in fixtures.ALL_SCENARIOS for case, frozen in chosen.items()):
+        raise argparse.ArgumentTypeError("frozen comparators map fs/profile/scenario to other tools' names")
     return chosen
+
+
+def scale_choice(value):
+    """a factor that shrinks sizes: a finite number above 0 and at most 1."""
+    try:
+        scale = float(value)
+    except ValueError:
+        scale = math.nan
+    if not 0 < scale <= 1:
+        raise argparse.ArgumentTypeError("a scale is a number above 0 and at most 1")
+    return scale
 
 
 def variant_choice(value):
@@ -559,7 +658,7 @@ def variant_choice(value):
 
 
 def arguments():
-    """the command line of a lab campaign."""
+    """the command line of a lab run."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fetchloom", required=True, type=Path)
     parser.add_argument("--profiles", type=lambda x: csv_choices(x, lab.PROFILES), default=list(lab.PROFILES))
@@ -567,6 +666,10 @@ def arguments():
     parser.add_argument("--fs", type=lambda x: csv_choices(x, ("ext4", "xfs")), default=["ext4", "xfs"])
     parser.add_argument("--rounds", type=int)
     parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--poor-scale", type=scale_choice, default=1,
+                        help="shrink the poor link's sizes by this factor, as project.py decides from the pilot")
+    parser.add_argument("--no-warmup", action="store_true",
+                        help="skip the warmup round, as the pilot's one round of every case and tool does")
     parser.add_argument("--seed", type=int, default=1729)
     parser.add_argument("--out", type=Path, default=lab.ROOT / "results" / "lab")
     parser.add_argument("--only-tools", type=lambda x: csv_choices(x, tuple(t.name for t in tools.CLASSES)))
@@ -575,82 +678,114 @@ def arguments():
                              "shuffled into the same rounds; repeatable")
     parser.add_argument("--timeout", type=seconds_choice, default=1200)
     parser.add_argument("--cpus", type=lab.cpu_choice, default=os.environ.get("FL_BENCH_CPUS", ""),
-                        help="CPU list inherited by measured commands and nginx; defaults to available CPUs")
+                        help="CPU list inherited by measured commands, and nginx without --server-cpus; defaults to available CPUs")
+    parser.add_argument("--server-cpus", type=lab.cpu_choice,
+                        help="CPU list for the lab server's nginx, apart from the measured commands' --cpus")
     parser.add_argument("--comparators", type=comparators_choice, default={},
-                        help="the comparator each headline case froze from the pilot, from render.py --comparators")
+                        help="the comparators each headline case froze from the pilot, from render.py --comparators")
+    parser.add_argument("--control", action="store_true",
+                        help="run fetchloom again in each headline case, as the control arm that measures this machine's noise")
     return parser
 
 
-def campaign(parser, args):
-    """the lab lock, the tool adapters and the cases a campaign measures; exits through the parser,
-    before the server is pinned, when the campaign cannot be measured as asked."""
+def whole_run(parser, args):
+    """the lab lock, the tool adapters and the cases a whole run measures; exits through the parser,
+    before the server is pinned, when the run cannot be measured as asked."""
     if (args.rounds is not None and args.rounds < 1) or args.timeout <= 0:
         parser.error("rounds and timeout must be positive")
     if not args.out.resolve().is_relative_to(lab.ROOT):
         parser.error(f"write results under {lab.ROOT}; copy them out after measurement")
     if not (lab.ROOT / "owned.json").exists():
         parser.error("run lab.py setup first")
-    if len({label for label, _ in args.variant}) != len(args.variant):
-        parser.error("each variant needs its own label")
+    variants = args.variant + ([tools.CONTROL] if args.control else [])
+    if len({label for label, _ in variants}) != len(variants):
+        parser.error("each variant needs its own label, and control is the control arm's")
     lock = lab.exclusive()
     args.fetchloom = args.fetchloom.resolve()
-    adapters = tools.available(args.fetchloom, args.variant, args.only_tools)
-    cases = [case for case in fixtures.case_specs(args.profiles, args.scenarios, args.quick)
+    adapters = tools.available(args.fetchloom, variants, args.only_tools)
+    cases = [case for case in fixtures.case_specs(args.profiles, args.scenarios, args.quick, args.poor_scale)
              if any(tool.supports(case) for tool in adapters.values())]
     if not cases:
         parser.error("no cases match these scenario/profile combinations")
     for fs in args.fs:
         for case in cases:
-            tool = args.comparators.get(f"{fs}/{case['profile']}/{case['id']}")
-            if tool is not None and (tool not in adapters or not adapters[tool].supports(case)):
-                parser.error(f"{tool}, the comparator frozen for {fs}/{case['profile']}/{case['id']}, is not measured in it")
+            for tool in args.comparators.get(f"{fs}/{case['profile']}/{case['id']}", []):
+                if tool not in adapters or not adapters[tool].supports(case):
+                    parser.error(f"{tool}, a comparator frozen for {fs}/{case['profile']}/{case['id']}, is not measured in it")
     if (args.out / "runs.jsonl").exists():
         parser.error("output already contains runs; use a new directory")
     args.out.mkdir(parents=True, exist_ok=True)
     for fs in args.fs:
         if not os.path.ismount(lab.ROOT / "fs" / fs):
             parser.error(f"{fs} is not mounted")
+    if args.server_cpus and set(args.server_cpus) & set(args.cpus):
+        parser.error("the server's CPUs must be apart from the measured commands' --cpus")
+    try:
+        lab.trees()
+    except RuntimeError as error:
+        parser.error(str(error))
     return lock, adapters, cases
 
 
-def rounds_of(args, profile):
-    """the measured rounds of a case on this profile, warmup aside."""
-    return 1 if args.quick else args.rounds or ROUNDS[profile]
+CONTROL = f"{tools.Fetchloom.name}+{tools.CONTROL[0]}"
+
+
+def eligible(adapters, fs, case):
+    """the adapters that measure a case: each tool that supports it, the control arm in a headline
+    case alone."""
+    headline = (fs, case["profile"], case["id"]) in fixtures.HEADLINE
+    return {name: tool for name, tool in adapters.items() if tool.supports(case) and (headline or name != CONTROL)}
+
+
+def rounds_of(args, fs, case, names):
+    """each arm's measured rounds in a case, warmup aside: one in a smoke run, --rounds for every arm
+    when it is given, and otherwise ROUNDS, with fetchloom, its control and the comparator frozen
+    for a headline case running on to HEADLINE_ROUNDS."""
+    if args.quick or args.rounds:
+        return {name: 1 if args.quick else args.rounds for name in names}
+    key = f"{fs}/{case['profile']}/{case['id']}"
+    longer = (tools.Fetchloom.name, CONTROL, *args.comparators.get(key, [])) if tuple(key.split("/")) in fixtures.HEADLINE else ()
+    return {name: HEADLINE_ROUNDS if name in longer else ROUNDS for name in names}
 
 
 def estimate(args, adapters, cases):
     """seconds of timed work plus warmups, for planning: a minute a run, 30 s an interrupted one and
     3 s a smoke run."""
     total = 0
-    for case in cases:
-        runs = (rounds_of(args, case["profile"]) + 1) * sum(tool.supports(case) for tool in adapters.values())
-        total += runs * (30 if case["id"] == "s7" else 3 if args.quick else 60)
-    return total * len(args.fs)
+    for fs in args.fs:
+        for case in cases:
+            runs = sum(rounds + (not args.no_warmup) for rounds in rounds_of(args, fs, case, eligible(adapters, fs, case)).values())
+            total += runs * (30 if case["id"] == "s7" else 3 if args.quick else 60)
+    return total
 
 
 def measure_case(args, fs, specification, adapters, meta):
     """builds and prepares one case outside the clock, then runs each tool that supports it once a
     round, warmup first, in a seeded shuffled order; returns how many runs failed."""
     meta_path = args.out / "meta.json"
+    begun = time.monotonic()
     lab.profile("lan")
     case = fixtures.build(specification, args.seed)
-    eligible = {name: tool for name, tool in adapters.items() if tool.supports(case)}
+    measured = eligible(adapters, fs, case)
     print(f"preparing {fs}/{case['profile']}/{case['id']}", flush=True)
     preparation_errors = {}
-    for name in eligible:
+    for name in measured:
         try:
-            case = fixtures.prepare_native(case, args.fetchloom, [eligible[name].prepared_as])
+            case = fixtures.prepare_native(case, args.fetchloom, [measured[name].prepared_as])
         except Exception as error:
             preparation_errors[name] = f"native preparation failed: {error}"
-    rounds = rounds_of(args, case["profile"])
-    meta["cases"].append(dict(filesystem=fs, **case, rounds=rounds))
+    # the plan is on record before the first run, so a run cut short shows it
+    arms = rounds_of(args, fs, case, measured)
+    rounds = arms.get(tools.Fetchloom.name, max(arms.values(), default=0))
+    meta["cases"].append(dict(filesystem=fs, **case, rounds=rounds, arm_rounds=arms, warmup=not args.no_warmup,
+                              prepared_seconds=time.monotonic() - begun))
     lab.profile(case["profile"])
-    # each case draws its own orders, so a campaign split into chunks shuffles as one run
+    # each case draws its own orders, so a whole run split into chunks shuffles as one would
     # would, rather than every chunk replaying the same sequence
     rng = case_rng(args.seed, fs, case)
     failures = 0
-    for number in range(rounds + 1):
-        order = list(eligible)
+    for number in range(1 if args.no_warmup else 0, max(arms.values(), default=0) + 1):
+        order = [name for name in measured if number <= arms[name]]
         rng.shuffle(order)
         meta["orders"].append(dict(filesystem=fs, profile=case["profile"], scenario=case["id"], round=number, tools=order))
         write_metadata(meta_path, meta)
@@ -664,12 +799,12 @@ def measure_case(args, fs, specification, adapters, meta):
                 append(args.out / "runs.jsonl", row)
             else:
                 meta["runs"] = meta.get("runs", 0) + 1
-                row = one_run(eligible[name], case, workdir, args.out, number, number == 0, args.timeout, cpus=args.cpus,
+                row = one_run(measured[name], case, workdir, args.out, number, number == 0, args.timeout, cpus=args.cpus,
                               run_id=f"{meta['runs']:06}")
             meta["commands"][f"{fs}/{case['profile']}/{case['id']}/{name}"] = row.get("command")
             failures += row["status"] != "passed"
             wall = f"{row['wall_seconds']:.3f}s" if "wall_seconds" in row else row.get("error", "no timing")
-            print(f"{fs}/{case['profile']}/{case['id']} round {number}/{rounds} {name}: {row['status']} {wall}", flush=True)
+            print(f"{fs}/{case['profile']}/{case['id']} round {number}/{arms[name]} {name}: {row['status']} {wall}", flush=True)
             if workdir.exists():
                 shutil.rmtree(workdir)
     return failures
@@ -679,8 +814,8 @@ def main():
     parser = arguments()
     args = parser.parse_args()
     lab.require_root()
-    lock, adapters, cases = campaign(parser, args)
-    server_cpus = lab.pin_server(args.cpus)
+    lock, adapters, cases = whole_run(parser, args)
+    server_cpus = lab.pin_server(args.server_cpus or args.cpus)
     meta = metadata(args, adapters)
     meta.update(cpu_affinity=list(args.cpus), nginx_cpu_affinity=server_cpus)
     meta["estimated_seconds"] = estimate(args, adapters, cases)

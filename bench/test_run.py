@@ -20,6 +20,20 @@ import tools
 USAGE = SimpleNamespace(ru_utime=1, ru_stime=2)
 
 
+class Tree:
+    """a run's cgroup as one_run uses it, without the kernel: made, read for what the run wrote, closed."""
+
+    def __init__(self, name, root=None):
+        self.name, self.closed, self.read = name, False, []
+
+    def written(self, device):
+        self.read.append(device)
+        return 8192
+
+    def close(self):
+        self.closed = True
+
+
 class TimerTests(unittest.TestCase):
     def test_invalid_deadlines_never_spawn(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -94,6 +108,44 @@ class TimerTests(unittest.TestCase):
                  mock.patch.object(lab, "end_group"), self.assertRaisesRegex(OSError, "wait failed"):
                 run.measure(["true"], root, {"PATH": "/usr/bin:/bin"}, root / "log", during=beside)
             self.assertEqual(beside.steps, [("begin", True), ("end",)])
+
+    def test_a_command_in_a_cgroup_waits_at_a_gate_until_it_is_in_it(self):
+        steps = []
+
+        class Held:
+            peak, samples = 96 << 20, 7
+
+            def adopt(self, pid):
+                steps.append(("adopt", pid))
+
+            def cpu(self):
+                steps.append(("cpu",))
+                return (0.5, 0.25) if len(steps) < 3 else (2.5, 1.25)
+
+            def begin(self):
+                steps.append(("begin",))
+
+            def end(self):
+                steps.append(("end",))
+
+        def wait(*args):
+            steps.append(("wait",))
+            return 987654, 0, USAGE
+
+        with tempfile.TemporaryDirectory() as folder, \
+             mock.patch.object(run.os, "posix_spawn", return_value=987654) as spawn, \
+             mock.patch.object(run.os, "write", side_effect=lambda fd, data: steps.append(("open", data))), \
+             mock.patch.object(run.os, "wait4", side_effect=wait), mock.patch.object(run.signal, "setitimer"):
+            root = Path(folder)
+            result = run.measure(["fetchloom", "sync"], root, {"PATH": "/usr/bin:/bin"}, root / "log", tree=Held())
+        path, argv, _ = spawn.call_args.args
+        self.assertEqual((path, argv[:4], argv[-2:]), ("/bin/sh", ["sh", "-c", run.GATE, run.TIME], ["fetchloom", "sync"]))
+        # the gate is the read end of a pipe, at the descriptor the shell reads before it runs anything
+        self.assertEqual(spawn.call_args.kwargs["file_actions"][-1][::2], (os.POSIX_SPAWN_DUP2, 3))
+        self.assertEqual(steps, [("adopt", 987654), ("cpu",), ("open", b"\n"), ("begin",), ("wait",), ("end",), ("cpu",)])
+        self.assertEqual((result["user_seconds"], result["sys_seconds"], result["memory_bytes"], result["memory_samples"]),
+                         (2.0, 1.0, 96 << 20, 7))
+        self.assertEqual(result["rusage"], dict(user_seconds=1, sys_seconds=2))
 
     def test_spawn_failure_restores_cwd_and_leaves_no_usage_file(self):
         before = os.getcwd()
@@ -256,6 +308,7 @@ class WarmTests(unittest.TestCase):
                 case = dict(id=scenario, profile="lan", quick=True, count=1, size=1, files=[], members=[],
                             key="key", server_dir=str(root / "www"))
                 with mock.patch.object(lab, "ROOT", root), mock.patch.object(lab, "forget_connections"), \
+                     mock.patch.object(lab, "Tree", Tree), \
                      mock.patch.object(lab, "drop_caches") as drop, mock.patch.object(lab, "flush"), \
                      mock.patch.object(run, "measure", return_value=measured), \
                      mock.patch.object(run, "settled_free_bytes", return_value=1), \
@@ -295,9 +348,9 @@ class ManyVariantTests(unittest.TestCase):
                 for n in range(12):
                     argv += ["--variant", f"v{n}:FETCHLOOM_EXP_V{n}={n}"]
                 with mock.patch.object(sys, "argv", argv), mock.patch.object(lab, "ROOT", root), \
-                     mock.patch.object(lab, "require_root"), mock.patch.object(lab, "profile"), \
+                     mock.patch.multiple(lab, require_root=mock.DEFAULT, profile=mock.DEFAULT, trees=mock.DEFAULT, Tree=Tree,
+                                         drop_caches=mock.DEFAULT, forget_connections=mock.DEFAULT, flush=mock.DEFAULT), \
                      mock.patch.object(lab, "pin_server", create=True, return_value={}), \
-                     mock.patch.object(lab, "drop_caches"), mock.patch.object(lab, "forget_connections"), \
                      mock.patch.object(run, "metadata", side_effect=metadata), \
                      mock.patch.object(run.os.path, "ismount", return_value=True), \
                      mock.patch.object(run.fixtures, "case_specs", return_value=[case]), \
@@ -305,8 +358,7 @@ class ManyVariantTests(unittest.TestCase):
                      mock.patch.object(run.fixtures, "prepare_native", return_value=case), \
                      mock.patch.object(run, "measure", side_effect=measured), \
                      mock.patch.object(run, "settled_free_bytes", return_value=100), \
-                     mock.patch.object(run, "free_bytes", return_value=97), \
-                     mock.patch.object(run.lab, "flush"), mock.patch.object(run.time, "sleep"), \
+                     mock.patch.object(run, "free_bytes", return_value=97), mock.patch.object(run.time, "sleep"), \
                      contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(run.main(), 0)
                 meta = json.loads((out / "meta.json").read_text())
@@ -324,6 +376,121 @@ class ManyVariantTests(unittest.TestCase):
                     self.assertEqual(len(set(order["tools"])), 13)
                 snapshots.append(meta["orders"])
             self.assertEqual(*snapshots)
+
+
+class WholeRunTests(unittest.TestCase):
+    """whole runs through run.main, with the lab and every client stood in for."""
+
+    def whole_run(self, cases, *arguments, comparators=None, pinned=None):
+        """the meta.json and rows of a whole run over these cases, fetchloom's alone unless --only-tools
+        says otherwise, every run passing."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        (root / "owned.json").write_text("{}")
+        if comparators:
+            (root / "comparators.json").write_text(json.dumps(comparators))
+            arguments += ("--comparators", str(root / "comparators.json"))
+        (root / "www").mkdir()
+        prepared = root / "prepared" / "fetchloom"
+        prepared.mkdir(parents=True)
+        for name in ("data.toml", "data.lock"):
+            (prepared / name).write_text(name)
+        payload = dict(name="payload.bin", size=3, url="https://lab.flb/payload.bin",
+                       sha256="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        cases = [dict(dict(base=case["id"], quick=False, count=1, size=3, key=f"{case['profile']}-{case['id']}",
+                           server_dir=str(root / "www"), prepared=str(prepared.parent), members=[], files=[payload]), **case)
+                 for case in cases]
+
+        def measured(argv, cwd, env, logfile, *args, **kwargs):
+            # where fetchloom places the file, and where a downloader writes it
+            for folder in (Path(cwd) / "data" / "f00000", Path(cwd).parent / "project" / "data"):
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / "payload.bin").write_bytes(b"abc")
+            return dict(wall_seconds=1, user_seconds=1, sys_seconds=1, maxrss_bytes=1, exit_code=0, timeout=False)
+
+        argv = ["run.py", "--fetchloom", "/not-executed", "--fs", "ext4", "--out", str(root / "results"), *arguments]
+        self.specs = mock.Mock(return_value=cases)
+        if "--only-tools" not in arguments:
+            argv += ["--only-tools", "fetchloom"]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(lab, "ROOT", root), \
+             mock.patch.object(lab, "require_root"), mock.patch.object(lab, "profile"), \
+             mock.patch.multiple(lab, trees=mock.DEFAULT, Tree=Tree), \
+             mock.patch.object(lab, "pin_server", pinned or mock.Mock(return_value={})), \
+             mock.patch.object(lab, "drop_caches"), mock.patch.object(lab, "forget_connections"), \
+             mock.patch.object(run, "metadata", side_effect=lambda *args: dict(commands={}, orders=[], cases=[])), \
+             mock.patch.object(run.os.path, "ismount", return_value=True), \
+             mock.patch.object(run.fixtures, "case_specs", self.specs), \
+             mock.patch.object(run.fixtures, "build", side_effect=lambda case, seed: case), \
+             mock.patch.object(run.fixtures, "prepare_native", side_effect=lambda case, *args: case), \
+             mock.patch.object(run, "measure", side_effect=measured), \
+             mock.patch.object(run, "settled_free_bytes", return_value=100), \
+             mock.patch.object(run, "free_bytes", return_value=97), \
+             mock.patch.object(run.lab, "flush"), mock.patch.object(run.time, "sleep"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run.main(), 0)
+        meta = json.loads((root / "results" / "meta.json").read_text())
+        rows = [json.loads(line) for line in (root / "results" / "runs.jsonl").read_text().splitlines()]
+        return meta, rows
+
+    def test_the_control_arm_runs_in_the_headline_cases_alone(self):
+        meta, rows = self.whole_run([dict(id="s1", profile="home"), dict(id="s4", profile="home")], "--control", "--rounds", "2")
+        ran = {(row["scenario"], row["tool"]) for row in rows}
+        self.assertEqual(ran, {("s1", "fetchloom"), ("s1", "fetchloom+control"), ("s4", "fetchloom")})
+        control = [row for row in rows if row["tool"] == "fetchloom+control"]
+        self.assertEqual([row["round"] for row in control], [0, 1, 2])
+        self.assertEqual({row["environment"]["FETCHLOOM_EXP_NONE"] for row in control}, {"1"})
+        self.assertEqual({tuple(sorted(order["tools"])) for order in meta["orders"] if order["scenario"] == "s4"}, {("fetchloom",)})
+
+    def test_a_whole_run_records_what_each_run_and_each_case_cost_and_shrinks_the_poor_link_as_asked(self):
+        with mock.patch.object(run.time, "monotonic", side_effect=(float(n) for n in range(10_000))):
+            meta, rows = self.whole_run([dict(id="s1", profile="poor")], "--rounds", "1", "--no-warmup")
+        self.assertTrue(all(row["run_seconds"] > 0 for row in rows))
+        self.assertGreater(meta["cases"][0]["prepared_seconds"], 0)
+        self.whole_run([dict(id="s1", profile="poor")], "--rounds", "1", "--poor-scale", ".5")
+        self.assertEqual(self.specs.call_args.args[3], .5)
+        for bad in ("0", "1.5", "nan", "half"):
+            with self.subTest(bad=bad), self.assertRaises(argparse.ArgumentTypeError):
+                run.scale_choice(bad)
+
+    def test_a_pilot_runs_one_round_of_every_case_and_tool_with_no_warmup(self):
+        meta, rows = self.whole_run([dict(id="s1", profile="home"), dict(id="s4", profile="home")], "--control",
+                                   "--only-tools", "fetchloom,curl", "--rounds", "1", "--no-warmup")
+        self.assertEqual(sorted((row["scenario"], row["tool"], row["round"], row["warmup"]) for row in rows),
+                         [("s1", "curl", 1, False), ("s1", "fetchloom", 1, False), ("s1", "fetchloom+control", 1, False),
+                          ("s4", "curl", 1, False), ("s4", "fetchloom", 1, False)])
+        self.assertEqual({(case["id"], case["rounds"], case["warmup"]) for case in meta["cases"]}, {("s1", 1, False), ("s4", 1, False)})
+
+    def test_the_lab_server_runs_on_cpus_apart_from_the_measured_commands(self):
+        pinned = mock.Mock(return_value={"41": [0]})
+        meta, rows = self.whole_run([dict(id="s4", profile="home")], "--rounds", "1", "--cpus", "1", "--server-cpus", "0", pinned=pinned)
+        pinned.assert_called_once_with((0,))
+        self.assertEqual({tuple(row["cpu_affinity"]) for row in rows if "cpu_affinity" in row} | {tuple(meta["cpu_affinity"])}, {(1,)})
+        self.assertEqual(meta["nginx_cpu_affinity"], {"41": [0]})
+
+    def test_every_arm_runs_five_rounds_and_a_headline_verdicts_arms_ten(self):
+        meta, rows = self.whole_run([dict(id="s1", profile="home"), dict(id="s4", profile="home")], "--control",
+                                   "--only-tools", "fetchloom,curl,aria2c", comparators={"ext4/home/s1": "curl"})
+        ran = {}
+        for row in rows:
+            ran.setdefault((row["scenario"], row["tool"]), []).append(row["round"])
+        self.assertEqual(ran, {("s1", "fetchloom"): list(range(11)), ("s1", "fetchloom+control"): list(range(11)),
+                               ("s1", "curl"): list(range(11)), ("s1", "aria2c"): list(range(6)),
+                               ("s4", "fetchloom"): list(range(6)), ("s4", "curl"): list(range(6)), ("s4", "aria2c"): list(range(6))})
+        plans = {case["id"]: (case["rounds"], case["arm_rounds"]) for case in meta["cases"]}
+        self.assertEqual(plans, {"s1": (10, {"fetchloom": 10, "curl": 10, "aria2c": 5, "fetchloom+control": 10}),
+                                 "s4": (5, {"fetchloom": 5, "curl": 5, "aria2c": 5})})
+        # a later round shuffles only the arms that run on
+        self.assertEqual({tuple(sorted(order["tools"])) for order in meta["orders"] if order["scenario"] == "s1" and order["round"] > 5},
+                         {("curl", "fetchloom", "fetchloom+control")})
+        # two comparators frozen within 5% of each other both run on
+        meta, rows = self.whole_run([dict(id="s1", profile="home")], "--control", "--only-tools", "fetchloom,curl,aria2c",
+                                   comparators={"ext4/home/s1": ["aria2c", "curl"]})
+        self.assertEqual(meta["cases"][0]["arm_rounds"], {"fetchloom": 10, "curl": 10, "aria2c": 10, "fetchloom+control": 10})
+        # --rounds sets every arm's count alike
+        meta, rows = self.whole_run([dict(id="s1", profile="home")], "--control", "--rounds", "3")
+        self.assertEqual(sorted({(row["tool"], max(r["round"] for r in rows if r["tool"] == row["tool"])) for row in rows}),
+                         [("fetchloom", 3), ("fetchloom+control", 3)])
 
 
 class HelperTests(unittest.TestCase):
@@ -395,9 +562,10 @@ class HelperTests(unittest.TestCase):
 
     def test_free_space_still_moving_after_every_try_is_its_last_reading(self):
         with mock.patch.object(lab, "flush") as flush, mock.patch.object(run, "free_bytes", side_effect=range(100)), \
+             mock.patch.object(lab, "filesystems", return_value=["/lab/fs/xfs", "/lab/images"]), \
              mock.patch.object(run.time, "sleep"):
-            self.assertEqual(run.settled_free_bytes("/lab", attempts=3), 3)
-        flush.assert_called_once_with("/lab")
+            self.assertEqual(run.settled_free_bytes("/lab/fs/ext4/work", attempts=3), 3)
+        flush.assert_called_once_with("/lab/fs/ext4/work", "/lab/fs/xfs", "/lab/images")
 
     def test_the_repository_head_falls_back_to_windows_git_and_then_to_unavailable(self):
         commands = []
@@ -523,9 +691,10 @@ class OneRunTests(unittest.TestCase):
         self.case = dict(id="s1", profile="lan", quick=True, count=1, size=4, key="key", server_dir=str(self.root / "www"),
                          members=[], files=[dict(name="a.bin", size=4, url="https://lab.flb/key/a.bin", sha256="0" * 64)])
 
-    def one_run(self, tool, measured, case=None):
+    def one_run(self, tool, measured, case=None, tree=Tree, drop=None):
         with mock.patch.object(lab, "ROOT", self.root), mock.patch.object(lab, "forget_connections"), \
-             mock.patch.object(lab, "drop_caches"), mock.patch.object(lab, "flush"), \
+             mock.patch.object(lab, "Tree", tree), \
+             mock.patch.object(lab, "drop_caches", side_effect=drop), mock.patch.object(lab, "flush"), \
              mock.patch.object(run, "measure", side_effect=measured), \
              mock.patch.object(run, "settled_free_bytes", return_value=10), \
              mock.patch.object(run, "free_bytes", return_value=4), mock.patch.object(run.time, "sleep"):
@@ -546,7 +715,7 @@ class OneRunTests(unittest.TestCase):
                          dict(wall_seconds=3, user_seconds=4, sys_seconds=8, maxrss_bytes=5, exit_code=0, timeout=False,
                               interruption_sent=False)])
 
-        def measured(argv, cwd, env, log, timeout, interrupt_after=None, cpus=None, during=None, anchor=None):
+        def measured(argv, cwd, env, log, timeout, interrupt_after=None, cpus=None, during=None, anchor=None, tree=None):
             # a listing of the folder costs bytes too, but is no part of the file
             access = self.root / "access.jsonl"
             access.write_text(access.read_text() + '{"request": "GET /key/a.bin HTTP/1.1", "status": 206, "bytes": 3}\n'
@@ -566,6 +735,145 @@ class OneRunTests(unittest.TestCase):
                               interruption_sent=False)])
         row = self.one_run(Downloader("unused"), measured, dict(self.case, id="s7", profile="home"))
         self.assertEqual(row["checks"], ["no expected outputs"])
+
+    def test_a_run_has_a_cgroup_of_its_own_read_for_what_it_wrote_once_flushed(self):
+        made, flushed = [], []
+
+        class Counted(Tree):
+            def __init__(self, name, root=None):
+                super().__init__(name, root)
+                made.append(self)
+
+            def written(self, device):
+                self.read.append((device, list(flushed)))
+                return 8192
+
+        class Downloader(tools.Tool):
+            name = "downloader"
+
+            def command(self, scenario, workdir):
+                return ["true"]
+
+        attempts = iter([dict(wall_seconds=10, user_seconds=1, sys_seconds=2, maxrss_bytes=7, memory_bytes=40, exit_code=130,
+                              timeout=False, interruption_sent=True),
+                         dict(wall_seconds=3, user_seconds=4, sys_seconds=8, maxrss_bytes=5, memory_bytes=90, exit_code=0,
+                              timeout=False, interruption_sent=False)])
+        trees = []
+
+        def measured(*args, tree=None, **kwargs):
+            trees.append(tree)
+            return next(attempts)
+
+        with mock.patch.object(lab, "Tree", Counted), mock.patch.object(lab, "flush", side_effect=flushed.append), \
+             mock.patch.object(lab, "ROOT", self.root), mock.patch.object(lab, "forget_connections"), \
+             mock.patch.object(lab, "drop_caches"), mock.patch.object(run, "measure", side_effect=measured), \
+             mock.patch.object(run, "settled_free_bytes", return_value=10), \
+             mock.patch.object(run, "free_bytes", return_value=4), mock.patch.object(run.time, "sleep"):
+            row = run.one_run(Downloader("unused"), dict(self.case, id="s7", profile="home"), self.work, self.root, 1, False, 30)
+        # both attempts of a resume run in one cgroup, read after the flush and removed with the run
+        [tree] = made
+        self.assertEqual(trees, [tree, tree])
+        self.assertEqual(tree.read, [(os.stat(self.work).st_dev, [self.work])])
+        self.assertTrue(tree.closed)
+        self.assertEqual((row["written_bytes"], row["memory_bytes"], row["maxrss_bytes"]), (8192, 90, 7))
+
+    def test_the_next_version_counts_what_was_fetched_of_either_version_over_the_new_ones_size(self):
+        class Updater(tools.Tool):
+            name = "updater"
+
+            def prepare(self, scenario, workdir):
+                workdir.mkdir(parents=True, exist_ok=True)
+
+            def command(self, scenario, workdir):
+                return ["true"]
+
+        previous = [dict(name="a.bin", size=4, url="https://lab.flb/key/previous/a.bin", sha256="0" * 64),
+                    dict(name="b.bin", size=4, url="https://lab.flb/key/previous/b.bin", sha256="1" * 64)]
+        files = [dict(previous[0], url="https://lab.flb/key/next/a.bin"), dict(previous[1], url="https://lab.flb/key/next/b.bin", sha256="2" * 64)]
+
+        def measured(*args, **kwargs):
+            # the changed file, and one of the version before fetched again for nothing
+            (self.root / "access.jsonl").write_text('{"request": "GET /key/next/b.bin HTTP/1.1", "status": 200, "bytes": 4}\n'
+                                                     '{"request": "GET /key/previous/a.bin HTTP/1.1", "status": 200, "bytes": 4}\n')
+            return dict(wall_seconds=1, user_seconds=0, sys_seconds=0, maxrss_bytes=1, exit_code=0, timeout=False)
+
+        row = self.one_run(Updater("unused"), measured, dict(self.case, id="s12", base="s12", profile="home", files=files, previous=previous))
+        self.assertEqual((row["file_bytes_served"], row["dataset_bytes"], row["body_bytes_ratio"]), (8, 8, 1.0))
+
+    def test_a_push_and_a_get_are_timed_apart_each_in_its_own_cgroup_and_cold(self):
+        steps = []
+
+        class Teammate(tools.Tool):
+            name = "teammate"
+
+            def prepare(self, scenario, workdir):
+                workdir.mkdir(parents=True, exist_ok=True)
+
+            def push(self, scenario, workdir):
+                return ["push"]
+
+            def receive(self, scenario, workdir):
+                steps.append("receive")
+
+            def command(self, scenario, workdir):
+                return ["get"]
+
+            def outputs(self, scenario, workdir):
+                return []
+
+        made = []
+
+        class Counted(Tree):
+            def __init__(self, name, root=None):
+                super().__init__(name, root)
+                made.append(self)
+
+        for asked, push_exit, said in ((0, 0, ["no expected outputs"]),
+                                       (2, 0, ["no expected outputs", "the push and the get asked the lab server 2 times, not the shared folder"]),
+                                       (0, 1, ["no expected outputs", "the push failed with exit 1"])):
+            steps.clear()
+            made.clear()
+
+            def measured(argv, *args, tree=None, **kwargs):
+                steps.append((argv[0], made.index(tree)))
+                if argv == ["get"] and asked:
+                    (self.root / "access.jsonl").write_text('{"request": "GET /key/a.bin HTTP/1.1", "status": 200, "bytes": 4}\n' * asked)
+                return dict(wall_seconds=2 if argv == ["push"] else 3, user_seconds=0, sys_seconds=0, maxrss_bytes=1,
+                            exit_code=push_exit if argv == ["push"] else 0, timeout=False)
+
+            row = self.one_run(Teammate("unused"), measured, dict(self.case, id="s11", base="s11"), tree=Counted,
+                               drop=lambda files: steps.append("cold"))
+            self.assertEqual(steps, ["cold", ("push", 0), "receive", "cold", ("get", 1)])
+            self.assertTrue(all(tree.closed for tree in made))
+            self.assertEqual((row["push"]["wall_seconds"], row["push"]["written_bytes"], row["wall_seconds"]), (2, 8192, 3))
+            self.assertEqual(row["checks"], said)
+
+    def test_a_check_starts_from_a_cold_disk_cache_and_may_not_ask_the_server(self):
+        class Checker(tools.Tool):
+            name = "checker"
+
+            def prepare(self, scenario, workdir):
+                workdir.mkdir(parents=True, exist_ok=True)
+
+            def command(self, scenario, workdir):
+                return ["true"]
+
+            def outputs(self, scenario, workdir):
+                return []
+
+        (self.root / "www" / "a.bin").write_bytes(b"abcd")
+        for asked, said in ((0, ["no expected outputs"]), (1, ["no expected outputs", "the check asked the lab server 1 times, not this machine's disk"])):
+            dropped = []
+
+            def measured(*args, **kwargs):
+                (self.root / "access.jsonl").write_text('{"request": "GET /key/a.bin HTTP/1.1", "status": 200, "bytes": 4}\n' * asked)
+                return dict(wall_seconds=1, user_seconds=0, sys_seconds=0, maxrss_bytes=1, exit_code=0, timeout=False)
+
+            row = self.one_run(Checker("unused"), measured, dict(self.case, id="s13", base="s13", profile="local"),
+                               drop=lambda files: dropped.append(list(files)))
+            # the page cache goes, and no server file is read back, since a check reads this machine's disk alone
+            self.assertEqual(dropped, [[]])
+            self.assertEqual(row["checks"], said)
 
     def test_a_run_with_more_requests_in_flight_than_the_budget_is_flagged(self):
         class Fast(tools.Tool):
@@ -763,6 +1071,7 @@ class MainPreparationTests(unittest.TestCase):
                     "--scenarios", "s2r", "--quick", "--out", str(root / "results")]
             with mock.patch.object(sys, "argv", argv), mock.patch.object(lab, "ROOT", root), \
                  mock.patch.object(lab, "require_root"), mock.patch.object(lab, "profile"), \
+                 mock.patch.object(lab, "trees"), \
                  mock.patch.object(lab, "pin_server", return_value={}), \
                  mock.patch.object(run, "metadata", return_value=dict(commands={}, orders=[], cases=[])), \
                  mock.patch.object(run.os.path, "ismount", return_value=True), \
@@ -782,17 +1091,18 @@ class ComparatorTests(unittest.TestCase):
     def test_frozen_comparators_name_a_headline_case_and_another_tool(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "comparators.json"
-            path.write_text(json.dumps({"ext4/home/s1": "aria2c", "ext4/lan/s5": "dvc"}))
-            self.assertEqual(run.comparators_choice(str(path)), {"ext4/home/s1": "aria2c", "ext4/lan/s5": "dvc"})
+            path.write_text(json.dumps({"ext4/home/s1": ["aria2c", "curl"], "ext4/lan/s5": "dvc"}))
+            self.assertEqual(run.comparators_choice(str(path)), {"ext4/home/s1": ["aria2c", "curl"], "ext4/lan/s5": ["dvc"]})
             for bad in ([], {"ext4/home/s1": "fetchloom"}, {"ext4/home/s1": "wget"}, {"home/s1": "curl"},
-                        {"ntfs/home/s1": "curl"}, {"ext4/far/s1": "curl"}, {"ext4/home/s2": "curl"}):
+                        {"ntfs/home/s1": "curl"}, {"ext4/far/s1": "curl"}, {"ext4/home/s2": "curl"},
+                        {"ext4/home/s1": []}, {"ext4/home/s1": ["curl", "curl"]}, {"ext4/home/s1": ["curl", "fetchloom"]}):
                 path.write_text(json.dumps(bad))
                 with self.subTest(bad=bad), self.assertRaisesRegex(argparse.ArgumentTypeError, "frozen comparators map"):
                     run.comparators_choice(str(path))
             with self.assertRaisesRegex(argparse.ArgumentTypeError, "cannot read the frozen comparators"):
                 run.comparators_choice(str(Path(folder) / "absent.json"))
 
-    def test_the_frozen_comparators_are_in_the_campaign_record(self):
+    def test_the_frozen_comparators_are_in_the_run_record(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "owned.json").write_text("{}")
@@ -822,21 +1132,27 @@ class MainRefusalTests(unittest.TestCase):
         self.assertEqual(stopped.exception.code, 2)
         return said.getvalue().splitlines()[-1]
 
-    def test_a_campaign_that_cannot_be_measured_as_asked_never_starts(self):
+    def test_a_run_that_cannot_be_measured_as_asked_never_starts(self):
         self.assertEqual(self.refused("--rounds", "0"), "run.py: error: rounds and timeout must be positive")
         self.assertEqual(self.refused("--out", "/elsewhere"), f"run.py: error: write results under {self.root}; copy them out after measurement")
-        self.assertEqual(self.refused("--variant", "a:FETCHLOOM_EXP_A=1", "--variant", "a:FETCHLOOM_EXP_B=1"),
-                         "run.py: error: each variant needs its own label")
+        for twice in (["--variant", "a:FETCHLOOM_EXP_A=1", "--variant", "a:FETCHLOOM_EXP_B=1"],
+                      ["--control", "--variant", "control:FETCHLOOM_EXP_A=1"]):
+            self.assertEqual(self.refused(*twice), "run.py: error: each variant needs its own label, and control is the control arm's")
         self.assertEqual(self.refused("--scenarios", "s3", "--profiles", "poor"),
                          "run.py: error: no cases match these scenario/profile combinations")
         self.assertEqual(self.refused(mounted=False), "run.py: error: ext4 is not mounted")
         frozen = self.root / "comparators.json"
         frozen.write_text(json.dumps({"ext4/home/s2r": "curl"}))
         self.assertEqual(self.refused("--comparators", str(frozen)),
-                         "run.py: error: curl, the comparator frozen for ext4/home/s2r, is not measured in it")
+                         "run.py: error: curl, a comparator frozen for ext4/home/s2r, is not measured in it")
         (self.root / "results").mkdir(exist_ok=True)
         (self.root / "results/runs.jsonl").write_text("")
         self.assertEqual(self.refused(), "run.py: error: output already contains runs; use a new directory")
+        (self.root / "results/runs.jsonl").unlink()
+        self.assertEqual(self.refused("--cpus", "0-1", "--server-cpus", "1"),
+                         "run.py: error: the server's CPUs must be apart from the measured commands' --cpus")
+        with mock.patch.object(lab, "trees", side_effect=RuntimeError("cannot make the cgroup v2 each run is measured in")):
+            self.assertEqual(self.refused(), "run.py: error: cannot make the cgroup v2 each run is measured in")
         (self.root / "owned.json").unlink()
         self.assertEqual(self.refused(), "run.py: error: run lab.py setup first")
 

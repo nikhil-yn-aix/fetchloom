@@ -37,9 +37,10 @@ ACCESS_FORMAT = ('{"request":"$request","status":$status,"bytes":$body_bytes_sen
 INHERITED = re.compile(r"(FETCHLOOM|HF|HUGGING_FACE|KAGGLE|KAGGLEHUB|ZENODO|FIGSHARE|OSF|DATAVERSE|AWS|GOOGLE|AZURE|GIT|CURL|DVC|DATALAD|POOCH)_"
                        r"|(NETRC|XDG_CONFIG_HOME|XDG_DATA_HOME|DBUS_SESSION_BUS_ADDRESS|PYTHONPATH|PYTHONHOME|PYTHONSTARTUP|PYTHONUSERBASE|PYTHONPYCACHEPREFIX)$")
 # each link's round trip, loss each way, the server's rate and how long a full queue at that rate
-# holds; lan has no rate, so netem never queues there
+# holds; lan has no rate, so netem never queues there. local is this machine's own work, as lan
 PROFILES = {
     "lan": dict(delay_ms=0, loss_percent=0, rate_mbit=None, queue_ms=None),
+    "local": dict(delay_ms=0, loss_percent=0, rate_mbit=None, queue_ms=None),
     "home": dict(delay_ms=20, loss_percent=0, rate_mbit=100, queue_ms=500),
     "poor": dict(delay_ms=300, loss_percent=3, rate_mbit=10, queue_ms=1000),
 }
@@ -79,7 +80,7 @@ def cpu_choice(value):
 
 @contextmanager
 def affinity(cpus):
-    """runs the block on these cpus, then restores the old set; None leaves affinity alone."""
+    """runs the block on these cpus, then restores the set it had; None leaves affinity alone."""
     if cpus is None:
         yield
         return
@@ -260,14 +261,17 @@ def blackhole(name, on):
 
 class LinkDrop:
     """a link that drops for `length` seconds from `after` seconds into a run, with nothing stopped;
-    `record` says when it dropped and came back, in seconds from the run's start, and when the
-    command's own work began when the drop counts from that."""
+    `record` says when it dropped and came back, and when the client was receiving again, in seconds
+    from the run's start, and when the command's own work began when the drop counts from that."""
     POLL = .01
+    # what the client must receive once the link is back for its download to count as moving again
+    MOVING = 64 * 1024
+    COUNTER = Path(f"/sys/class/net/{CLIENT}/statistics/rx_bytes")
 
     def __init__(self, profile, after=10, length=10):
         self.profile, self.after, self.length = profile, after, length
         self.record = dict(after_seconds=after, length_seconds=length, anchor_at=None, dropped_at=None, restored_at=None,
-                           error=None)
+                           resumed_at=None, error=None)
         self.stopped = threading.Event()
         self.thread = None
 
@@ -293,8 +297,28 @@ class LinkDrop:
             self.stopped.wait(max(0, base + self.after + self.length - time.monotonic()))
             blackhole(self.profile, False)
             self.record["restored_at"] = time.monotonic() - start
+            self.watch(start)
         except Exception as error:
             self.record["error"] = f"{type(error).__name__}: {error}"
+
+    def received(self):
+        """bytes the client's end of the link has received so far, or None where it cannot be read."""
+        try:
+            return int(self.COUNTER.read_text())
+        except (OSError, ValueError):
+            return None
+
+    def watch(self, start):
+        """notes when the client has received MOVING bytes more than when the link came back, unless
+        the run ends first: until then the tool sat idle."""
+        base = self.received()
+        if base is None:
+            return
+        while not self.stopped.wait(self.POLL):
+            now = self.received()
+            if now is not None and now - base >= self.MOVING:
+                self.record["resumed_at"] = time.monotonic() - start
+                return
 
     def end(self):
         """waits until the link is back, cutting a drop short when the run ended first."""
@@ -311,6 +335,151 @@ def forget_connections():
     shown = subprocess.check_output(["ip", "tcp_metrics", "show"], text=True)
     if any(line.split()[:1] == [SERVER_ADDRESS] for line in shown.splitlines()):
         call(["ip", "tcp_metrics", "flush", SERVER_ADDRESS])
+
+
+# every measured run's cgroup sits under this one, which hands each the cpu, memory and io controllers
+TREES = Path("/sys/fs/cgroup/fl-bench")
+# how often a run's anonymous memory is read
+SAMPLE = .02
+
+
+def trees(root=None):
+    """the cgroup every measured run's own goes under, with the controllers they need; RuntimeError
+    when this machine cannot make it, since a run's helpers would then go uncounted."""
+    root = root or TREES
+    try:
+        root.mkdir(exist_ok=True)
+        (root / "cgroup.subtree_control").write_text("+cpu +memory +io\n")
+    except OSError as error:
+        raise RuntimeError(f"cannot make the cgroup v2 each run is measured in at {root}: {error}") from None
+    return root
+
+
+def flat(path):
+    """a cgroup file of `key value` lines as a dict of ints."""
+    return {key: int(value) for key, value in (line.split() for line in Path(path).read_text().splitlines())}
+
+
+class Tree:
+    """a cgroup v2 that a measured command and every process it starts run in, so helpers and workers
+    count: cpu time from cpu.stat, the most anonymous memory held at once, read from memory.stat every
+    SAMPLE seconds, and the bytes written to a disk from io.stat."""
+
+    def __init__(self, name, root=None):
+        self.path = (root or TREES) / name
+        self.path.mkdir()
+        self.peak = self.samples = 0
+        self.stopped = threading.Event()
+        self.thread = None
+
+    def adopt(self, pid):
+        """moves a process in; one moved before it runs anything starts all its work here."""
+        (self.path / "cgroup.procs").write_text(f"{pid}\n")
+
+    def anon(self):
+        return flat(self.path / "memory.stat")["anon"]
+
+    def cpu(self):
+        """user and system seconds of every process that ran here so far."""
+        stat = flat(self.path / "cpu.stat")
+        return stat["user_usec"] / 1e6, stat["system_usec"] / 1e6
+
+    def written(self, device):
+        """bytes written so far to the disk with this device number, as os.stat gives it."""
+        wanted = f"{os.major(device)}:{os.minor(device)}"
+        for line in (self.path / "io.stat").read_text().splitlines():
+            name, *fields = line.split()
+            if name == wanted:
+                return int(dict(field.split("=", 1) for field in fields).get("wbytes", 0))
+        return 0
+
+    def begin(self):
+        """starts reading the anonymous memory, its peak counted afresh."""
+        self.peak = self.samples = 0
+        self.stopped.clear()
+        self.thread = threading.Thread(target=self.sample, daemon=True)
+        self.thread.start()
+
+    def sample(self):
+        while True:
+            try:
+                self.peak = max(self.peak, self.anon())
+                self.samples += 1
+            except (OSError, KeyError, ValueError):
+                pass
+            if self.stopped.wait(SAMPLE):
+                return
+
+    def end(self):
+        """stops reading; returns the peak and how many readings it rests on."""
+        self.stopped.set()
+        if self.thread is not None:
+            self.thread.join()
+            self.thread = None
+        return self.peak, self.samples
+
+    def close(self):
+        """kills whatever is still in it, such as a helper the command left behind, and removes it."""
+        self.end()
+        try:
+            (self.path / "cgroup.kill").write_text("1\n")
+            deadline = time.monotonic() + 5
+            while "populated 1" in (self.path / "cgroup.events").read_text() and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.path.rmdir()
+        except FileNotFoundError:
+            pass
+
+
+# where the kernel tells a loop device's backing file and whether it reads it with direct I/O
+SYS_BLOCK = Path("/sys/block")
+
+
+def block_devices():
+    """every block device lsblk lists, by major:minor, each partition beside its disk; none when
+    lsblk cannot say, which leaves a disk named by its numbers alone."""
+    try:
+        listed = json.loads(subprocess.check_output(
+            ["lsblk", "-J", "-o", "NAME,MAJ:MIN,MODEL,ROTA,TRAN,TYPE,PKNAME"], text=True))["blockdevices"]
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError):
+        return {}
+    found = {}
+
+    def walk(devices):
+        for device in devices:
+            found[str(device.get("maj:min", "")).strip()] = device
+            walk(device.get("children") or [])
+    walk(listed)
+    return found
+
+
+def disk(path, devices):
+    """the block device under the filesystem holding path: its name, the disk it is part of with
+    that disk's model and transport, and whether it is rotational. a loop device also names its
+    backing file, whether it reads it with direct I/O, and the disk under that file."""
+    number = os.stat(path).st_dev
+    key = f"{os.major(number)}:{os.minor(number)}"
+    device = devices.get(key)
+    if device is None:
+        return dict(path=str(path), device=key)
+    names = {entry.get("name"): entry for entry in devices.values()}
+    whole = names.get(device.get("pkname")) or device
+    found = dict(path=str(path), device=f"/dev/{device['name']}", disk=whole.get("name"), model=whole.get("model"),
+                 rotational=device.get("rota") in (True, 1, "1"), transport=whole.get("tran"))
+    if device.get("type") == "loop":
+        loop = SYS_BLOCK / device["name"] / "loop"
+        backing = (loop / "backing_file").read_text().strip()
+        found.update(backing_file=backing, direct_io=(loop / "dio").read_text().strip() == "1",
+                     backing=disk(backing, devices))
+    return found
+
+
+def disks(fs):
+    """the disk under the lab's root and under each mounted test filesystem among fs, so a result
+    names what it was measured on."""
+    devices = block_devices()
+    mounted = [name for name in fs if os.path.ismount(ROOT / "fs" / name)]
+    return dict(root=disk(ROOT, devices), **{name: disk(ROOT / "fs" / name, devices) for name in mounted})
 
 
 DROP = Path("/proc/sys/vm/drop_caches")
@@ -341,9 +510,10 @@ def flush(*paths):
 
 
 def filesystems():
-    """the lab's root and the test filesystems mounted under it."""
+    """the test filesystems mounted under the lab's root, then the filesystem holding their images,
+    last, since writing out a test filesystem leaves its image's pages unwritten there."""
     mounted = [ROOT / "fs" / fs for fs in ("ext4", "xfs")]
-    return [ROOT, *(target for target in mounted if os.path.ismount(target))]
+    return [*(target for target in mounted if os.path.ismount(target)), ROOT / "images"]
 
 
 def drop_caches(files):
