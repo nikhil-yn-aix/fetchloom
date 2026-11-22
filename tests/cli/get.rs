@@ -3920,6 +3920,9 @@ fn get_never_writes_over_a_projects_own_files() -> Result {
         (&below, "../data.lock"),
         (&work, "new/../data.lock"),
         (&work, "new/deeper/../../data.toml"),
+        // a kelvin sign, which a disk folding unicode case takes for k
+        (&work, "data.loc\u{212a}"),
+        (&work, "data.loc\u{212a}.d/hello.txt"),
     ] {
         let output = sandbox
             .command_in(folder, &["--json", "get", &link, "-o", target, "--force"])
@@ -3935,8 +3938,91 @@ fn get_never_writes_over_a_projects_own_files() -> Result {
     assert_eq!(std::fs::read(work.join("data.toml"))?, manifest);
     assert_eq!(std::fs::read(work.join("data.lock"))?, lock);
     assert!(!work.join("data.lock.d").exists());
+    // a disk that takes the kelvin sign for k finds data.lock itself there, unchanged above
+    let kelvin = work.join("data.loc\u{212a}");
+    assert!(!kelvin.exists() || same_file::is_same_file(&kelvin, work.join("data.lock"))?);
+    assert!(!work.join("data.loc\u{212a}.d").exists());
     assert!(!work.join("new").exists());
     Ok(())
+}
+
+/// windows answers a file by its 8.3 short name and drops a name's trailing dots and spaces, so
+/// `get -o` and `export -o` refuse those spellings of a project's pins and placed files too.
+#[cfg(windows)]
+#[test]
+fn o_never_writes_a_projects_files_by_a_short_name_or_a_trailing_dot() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = crate::support::Routes::start(vec![
+        (
+            "/measurements-long-name.csv".to_owned(),
+            file(b"a,b\n1,2\n", "\"m1\""),
+        ),
+        ("/hello.txt".to_owned(), file(b"hello\n", "\"h1\"")),
+    ])?;
+    sandbox.allow(&server.url);
+    let source = format!("{}/measurements-long-name.csv", server.url);
+    let added = sandbox.run(&["add", &source, "--as", "m"])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let work = sandbox.work();
+    let guarded = [
+        "data.lock",
+        "data.toml",
+        "data/m/measurements-long-name.csv",
+    ];
+    let kept = guarded.map(|path| std::fs::read(work.join(path)));
+    let mut spellings = vec![
+        "data.lock.".to_owned(),
+        "data.lock ".to_owned(),
+        "data.toml.".to_owned(),
+        "data/m/measurements-long-name.csv.".to_owned(),
+    ];
+    for path in guarded {
+        spellings.extend(short_name(&work, path)?);
+    }
+    let link = format!("{}/hello.txt", server.url);
+    let asked = server.requests().len();
+    for spelled in &spellings {
+        for args in [
+            vec!["--json", "get", &link, "-o", spelled, "--force"],
+            vec!["--json", "export", "-o", spelled, "--force"],
+        ] {
+            let output = sandbox.command(&args).output()?;
+            let document = json(&output)?;
+            assert_eq!(output.status.code(), Some(2), "{args:?}: {document}");
+            assert_eq!(
+                document["errors"][0]["kind"], "usage",
+                "{args:?}: {document}"
+            );
+        }
+    }
+    assert_eq!(server.requests().len(), asked, "nothing was asked for");
+    for (path, before) in guarded.iter().zip(kept) {
+        assert_eq!(std::fs::read(work.join(path))?, before?, "{path}");
+    }
+    Ok(())
+}
+
+/// `relative`, a file in `work`, with its last name as its 8.3 short name, as cmd's `%~snx` gives
+/// it, or none where the volume keeps no short names.
+#[cfg(windows)]
+fn short_name(work: &std::path::Path, relative: &str) -> Result<Option<String>> {
+    use std::os::windows::process::CommandExt as _;
+    let path = work.join(relative);
+    let output = std::process::Command::new("cmd")
+        .raw_arg(format!(
+            "/d /c for %I in (\"{}\") do @echo %~snxI",
+            path.display()
+        ))
+        .output()?;
+    let short = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let long = relative.rsplit('/').next().unwrap_or(relative);
+    if short.is_empty() || short.eq_ignore_ascii_case(long) {
+        return Ok(None);
+    }
+    Ok(Some(match relative.rsplit_once('/') {
+        Some((folder, _)) => format!("{folder}/{short}"),
+        None => short,
+    }))
 }
 
 /// `get -o` and `export -o` never write into a `.git` or `.fetchloom` folder, nor over a file a
@@ -4000,6 +4086,32 @@ fn o_never_writes_into_git_fetchloom_or_what_sync_placed() -> Result {
     }
     assert!(!work.join(".fetchloom/x").exists());
     assert!(!elsewhere.join(".git").exists());
+    // it is -o that never writes there; fetchloom keeps its own files there
+    for (target, said) in [
+        (
+            ".fetchloom/x",
+            "which fetchloom keeps for itself, so -o never writes there",
+        ),
+        (
+            "data/iris/iris.csv",
+            "and -o never writes over a file sync placed",
+        ),
+        (
+            "data/iris/.gitignore",
+            "keeps the dataset's files in data/iris out of git",
+        ),
+    ] {
+        let output = sandbox
+            .command(&["--json", "get", &link, "-o", target, "--force"])
+            .output()?;
+        let document = json(&output)?;
+        assert!(
+            document["errors"][0]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(said)),
+            "{target}: {document}"
+        );
+    }
     // a data.toml in the dataset's folder hides no record of the project that placed its files
     let guarded = ["data/iris/.gitignore", "data/iris/iris.csv"];
     let held = guarded.map(|path| std::fs::read(work.join(path)));

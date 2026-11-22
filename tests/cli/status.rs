@@ -597,6 +597,56 @@ fn a_read_only_copy_nothing_recorded_is_outdated() -> Result {
     Ok(())
 }
 
+/// a file placed as the cache's copy is outdated once `copy = true` asks for a writable copy,
+/// and its row says that is all it needs.
+#[test]
+fn a_file_copy_true_asks_to_copy_says_so() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = Routes::start(vec![("/iris.csv".to_owned(), file(IRIS, "\"1\""))])?;
+    sandbox.allow(&routes.url);
+    ok(&sandbox.run(&["add", &format!("{}/iris.csv", routes.url)])?)?;
+    if !sandbox.links()?.hardlink && !sandbox.links()?.reflink {
+        return crate::support::skipped("links", "this disk places copies already");
+    }
+    let manifest = sandbox.work().join("data.toml");
+    let text_of = fs::read_to_string(&manifest)?;
+    fs::write(&manifest, format!("{text_of}copy = true\n"))?;
+    let output = sandbox.run(&["status"])?;
+    let stdout = text(&output.stdout)?;
+    assert_eq!(
+        stdout,
+        "   Outdated data/iris/iris.csv · needs a writable copy, as copy = true asks\n",
+        "{}",
+        text(&output.stderr)?
+    );
+    Ok(())
+}
+
+/// `status --check` says once how to make an edited file ready, in the error's line for it, and
+/// not again in a hint above it.
+#[test]
+fn check_says_how_to_make_an_edit_ready_once() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = Routes::start(vec![("/iris.csv".to_owned(), file(IRIS, "\"1\""))])?;
+    sandbox.allow(&routes.url);
+    fs::write(
+        sandbox.work().join("data.toml"),
+        format!(
+            "[datasets.iris]\nref = \"{}/iris.csv\"\ncopy = true\n",
+            routes.url
+        ),
+    )?;
+    ok(&sandbox.run(&["sync"])?)?;
+    fs::write(sandbox.work().join("data/iris/iris.csv"), b"edited\n")?;
+    let output = sandbox.run(&["status", "--check"])?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(stderr.matches("sync --force").count(), 1, "{stderr}");
+    let plain = text(&sandbox.run(&["status"])?.stderr)?;
+    assert!(plain.contains("sync --force"), "{plain}");
+    Ok(())
+}
+
 /// a file at a pinned path that this account cannot read may hold any bytes, the pinned ones
 /// too: status says it cannot be read, never that it holds other bytes, and offers no
 /// `sync --force`, which cannot read it either. once it can be read, a sync takes it in.
@@ -677,6 +727,33 @@ fn an_offline_status_says_its_sync_needs_the_network() -> Result {
         assert!(stderr.contains("Found 1 difference"), "{args:?}: {stderr}");
         assert_eq!(stderr.contains(online), said, "{args:?}: {stderr}");
     }
+    Ok(())
+}
+
+/// `Extra` rows come in the order a person counts, as note2 before note10.
+#[test]
+fn extra_rows_count_their_numbers_in_order() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = Routes::start(vec![("/iris.csv".to_owned(), file(IRIS, "\"1\""))])?;
+    sandbox.allow(&routes.url);
+    ok(&sandbox.run(&["add", &format!("{}/iris.csv", routes.url)])?)?;
+    for n in [1, 2, 10, 11] {
+        fs::write(
+            sandbox.work().join(format!("data/iris/note{n}.txt")),
+            b"mine",
+        )?;
+    }
+    let output = sandbox.run(&["status"])?;
+    let stdout = text(&output.stdout)?;
+    let notes: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("Extra data/iris/"))
+        .collect();
+    assert_eq!(
+        notes,
+        ["note1.txt", "note2.txt", "note10.txt", "note11.txt"],
+        "{stdout}"
+    );
     Ok(())
 }
 

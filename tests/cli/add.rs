@@ -1693,7 +1693,7 @@ fn a_private_link_is_told_before_the_closing_line() -> Result {
         "warning: a later run downloads from {origin}, a private address"
     ));
     let next = screen.find(&format!(
-        "next: commit data.toml and data.lock; anyone who clones runs `fetchloom settings set allowed_origins {origin}`, with any origins they list already, then `fetchloom sync`\n"
+        "next: commit data.toml and data.lock; anyone who clones runs `fetchloom settings set allowed_origins {origin}`, plus any origins they already allow, then `fetchloom sync`\n"
     ));
     assert!(
         warned.zip(next).is_some_and(|(warned, next)| warned < next),
@@ -1981,6 +1981,55 @@ fn a_typo_in_an_id_gets_the_command_meant() -> Result {
     );
     assert!(error["fix"].is_null(), "{error}");
     assert_eq!(hub.requests().len(), 6);
+    Ok(())
+}
+
+/// `get` with a typo in an id gets the command meant, as `add` does, in place of a sign-in.
+#[cfg(debug_assertions)]
+#[test]
+fn get_with_a_typo_in_an_id_gets_the_command_meant_too() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (hub, kaggle) = typo_sources("401 Unauthorized")?;
+    for (args, meant) in [
+        (
+            ["get", "hf:datasets/scikit-learn/irsi", "--dry-run"].as_slice(),
+            "fetchloom get hf:datasets/scikit-learn/iris --dry-run",
+        ),
+        (
+            &["get", "hf:datasets/scikit-learn/irsi"],
+            "fetchloom get hf:datasets/scikit-learn/iris",
+        ),
+    ] {
+        let output = sandbox
+            .command(args)
+            .env("FETCHLOOM_TEST_HF_API", &hub.url)
+            .env("FETCHLOOM_TEST_KAGGLE_API", &kaggle.url)
+            .output()?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(10), "{stderr}");
+        assert!(
+            stderr.contains(&format!("help: did you mean `{meant}`?\n")),
+            "{stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// a dry run that fails first, as on a typo, says nothing of a project it would have started.
+#[cfg(debug_assertions)]
+#[test]
+fn a_dry_run_that_fails_first_never_says_it_would_start_a_project() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (hub, kaggle) = typo_sources("401 Unauthorized")?;
+    let output = sandbox
+        .command(&["add", "hf:datasets/scikit-learn/irsi", "--dry-run"])
+        .env("FETCHLOOM_TEST_HF_API", &hub.url)
+        .env("FETCHLOOM_TEST_KAGGLE_API", &kaggle.url)
+        .output()?;
+    let stderr = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(10), "{stderr}");
+    assert!(stderr.contains("did you mean"), "{stderr}");
+    assert!(!stderr.contains("Would start"), "{stderr}");
     Ok(())
 }
 

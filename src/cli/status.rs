@@ -154,6 +154,10 @@ pub(super) struct Status {
     /// outdated files that are links to the cache's copy someone made writable.
     #[serde(skip)]
     unsealed: HashSet<String>,
+    /// outdated files whose bytes are the pinned ones, placed as the cache's copy where `copy =
+    /// true` now asks for a writable copy of their own.
+    #[serde(skip)]
+    to_copy: HashSet<String>,
     /// the datasets among `unlocked` that data.lock pins under another name data.toml does not
     /// have, which a sync carries over, each with that name.
     #[serde(skip)]
@@ -258,7 +262,7 @@ pub(super) fn run(context: &Context, verify: bool, strict: bool) -> Result<Statu
             ));
         }
         tell_imported_elsewhere(output, &status, &manifest);
-        tell_repairs(output, &status);
+        tell_repairs(output, &status, strict);
         tell_hidden(output, &status);
     }
     if status.unfinished > 0 {
@@ -316,8 +320,9 @@ pub(super) fn shared_hint(projects: &[PathBuf]) -> String {
 }
 
 /// how a sync with more than its plain run sets right what `status` found: hashing every file,
-/// replacing a person's file, or reading one this account could not.
-fn tell_repairs(output: &Output, status: &Status) {
+/// replacing a person's file, or reading one this account could not. a `strict` status, as
+/// `--check` asks, fails with a line for each such file that says it, so no hint says it again.
+fn tell_repairs(output: &Output, status: &Status, strict: bool) {
     let first = if status.sync_refused { FIRST } else { "" };
     if !status.shared_with.is_empty() {
         output.hint(&shared_hint(&status.shared_with));
@@ -333,19 +338,20 @@ fn tell_repairs(output: &Output, status: &Status) {
         output.hint(&changed.said());
     }
     let blocked = status.blocked.iter().map(|blocker| &blocker.path);
-    if status
-        .edited
-        .iter()
-        .chain(&status.untracked)
-        .chain(blocked)
-        .any(|path| !status.left_whole(path))
+    if !strict
+        && status
+            .edited
+            .iter()
+            .chain(&status.untracked)
+            .chain(blocked)
+            .any(|path| !status.left_whole(path))
     {
         output.hint(&format!(
             "{first}save any changes you need, then use `{}` to replace edited or conflicting files at paths in data.lock",
             super::project::command("sync --force")
         ));
     }
-    if !status.unreadable.is_empty() {
+    if !strict && !status.unreadable.is_empty() {
         let (files, its) = match status.unreadable.len() {
             1 => ("1 file at a path data.lock places".to_owned(), "its"),
             count => (
@@ -1131,6 +1137,25 @@ fn gone(
         .collect()
 }
 
+/// notes why `target`, an outdated file placed as `record` says, needs a sync when its bytes are
+/// the pinned ones: a link to the cache's copy someone made writable, or the cache's copy where
+/// `copy = true` now asks for a writable copy of its own.
+fn why_outdated(
+    status: &mut Status,
+    target: &plan::Target<'_>,
+    record: Option<&crate::project::state::Placed>,
+) {
+    let Some(record) = record.filter(|record| record.sha256 == target.sha256) else {
+        return;
+    };
+    if !target.copy && record.method == crate::place::Method::Hardlink {
+        status.unsealed.insert(target.path.clone());
+    }
+    if target.copy && record.method != crate::place::Method::Copy {
+        status.to_copy.insert(target.path.clone());
+    }
+}
+
 /// files each target of `planned` into the list of what differs, by how `survey` saw it, and
 /// lists as extra every other file in the data folder. it hands back what a sync would do with
 /// each target.
@@ -1192,14 +1217,7 @@ fn compare(
                 Some(&mut status.damaged)
             }
             Action::Replace(Stale::Outdated) => {
-                // a link to the cache's copy, unless someone made it writable
-                if record().is_some_and(|record| {
-                    !target.copy
-                        && record.method == crate::place::Method::Hardlink
-                        && record.sha256 == target.sha256
-                }) {
-                    status.unsealed.insert(target.path.clone());
-                }
+                why_outdated(status, target, record());
                 Some(&mut status.outdated)
             }
             Action::Leave(Reason::Foreign) | Action::Overwrite(Reason::Foreign) => {
@@ -1452,7 +1470,7 @@ fn extra(survey: &Survey, wanted: &HashSet<&str>, manifest: &Manifest) -> Vec<St
         .filter(|path| !place::passed_over(manifest, survey, path))
         .cloned()
         .collect();
-    extra.sort();
+    extra.sort_by(|a, b| units::natural(a, b));
     extra
 }
 
@@ -1843,6 +1861,11 @@ fn list(output: &Output, status: &Status) {
                     format!(
                         "{path} · a link to the cache's copy made writable, so an edit would change it for every project"
                     ),
+                    1,
+                ));
+            } else if status.to_copy.contains(path) {
+                rows.push((
+                    format!("{path} · needs a writable copy, as copy = true asks"),
                     1,
                 ));
             } else {

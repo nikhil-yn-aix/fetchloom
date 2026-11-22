@@ -526,7 +526,7 @@ fn a_kept_edit_a_coarse_clock_hides_still_yields_to_force() -> Result {
 
     let kept = text(&sandbox.run(&["sync"])?.stderr)?;
     assert!(
-        kept.contains("data/iris/iris.csv has changed, so it stays"),
+        kept.contains("Kept data/iris/iris.csv \u{b7} edited here"),
         "{kept}"
     );
     let status = text(&sandbox.run(&["status"])?.stdout)?;
@@ -4105,6 +4105,43 @@ fn a_sync_stopped_while_placing_says_what_is_in_place() -> Result {
     Ok(())
 }
 
+/// a dataset folder that takes no new files is what a sync names when it cannot place a file
+/// there, with how to make it writable, never the cache's copy it would have placed.
+#[cfg(unix)]
+#[test]
+fn a_read_only_dataset_folder_is_named_with_its_fix() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new()?;
+    if !folders_refuse_files(&sandbox)? {
+        return skipped(
+            "permissions",
+            "this disk lets anyone write a read-only folder",
+        );
+    }
+    let server = Server::start("/files/numbers.txt", vec![file(V1, "\"v1\"")])?;
+    sandbox.allow(&server.url);
+    let added = sandbox.run(&["add", &server.url, "--as", "nums"])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    let folder = sandbox.work().join("data").join("nums");
+    fs::remove_file(folder.join("numbers.txt"))?;
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555))?;
+    let output = sandbox.run(&["--json", "sync"])?;
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
+
+    let document = json(&output)?;
+    let error = &document["errors"][0];
+    assert_eq!(
+        error["message"], "data/nums is read-only, so numbers.txt could not be placed there",
+        "{document}"
+    );
+    assert_eq!(
+        error["help"],
+        "make data/nums writable for you, as `chmod u+w data/nums` does, then run `fetchloom --json sync` again",
+        "{document}"
+    );
+    Ok(())
+}
+
 /// a fresh clone's `sync --locked --verify` checks the cached bytes it places: an object changed
 /// under its size and time, as a cache restored from elsewhere can hold, is fetched again, never
 /// placed.
@@ -4207,7 +4244,7 @@ fn verify_keeps_an_edit_that_shows() -> Result {
     let stderr = text(&kept.stderr)?;
     assert_eq!(kept.status.code(), Some(0), "{stderr}");
     assert!(
-        stderr.contains("data/iris/iris.csv has changed, so it stays"),
+        stderr.contains("Kept data/iris/iris.csv \u{b7} edited here"),
         "{stderr}"
     );
     assert_eq!(fs::read(&placed)?, grown);
@@ -4507,10 +4544,10 @@ fn only_a_placing_sync_says_what_it_places_as_it_starts() -> Result {
     Ok(())
 }
 
-/// an edit of a file copy = true placed is what copy = true is for, so the warning that sync keeps
-/// it never says to set copy = true again.
+/// an edit of a file copy = true placed is what copy = true is for, so sync keeps it with one
+/// line, without a warning, and its closing line points at no warning either.
 #[test]
-fn an_edit_of_a_copy_is_never_told_to_set_copy() -> Result {
+fn an_edit_of_a_copy_is_kept_without_a_warning() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start("/iris.csv", vec![file(V1, "\"v1\"")])?;
     copy_iris(&sandbox, &server)?;
@@ -4519,13 +4556,11 @@ fn an_edit_of_a_copy_is_never_told_to_set_copy() -> Result {
     let stderr = text(&output.stderr)?;
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert!(
-        stderr.contains("warning: data/iris/iris.csv has changed, so it stays\n"),
+        stderr.contains("       Kept data/iris/iris.csv \u{b7} edited here\n"),
         "{stderr}"
     );
-    assert!(!stderr.contains("set copy = true"), "{stderr}");
-    assert!(
-        stderr.contains("copy = true lets you edit it here"),
-        "{stderr}"
-    );
+    assert!(!stderr.contains("warning:"), "{stderr}");
+    assert!(!stderr.contains("see the warnings above"), "{stderr}");
+    assert_eq!(fs::read(sandbox.work().join("data/iris/iris.csv"))?, V2);
     Ok(())
 }
