@@ -54,10 +54,11 @@ def block_problems(probe=subprocess.run):
     loopback alone, a public name must fail at the resolver, and the lab server, found by the hosts file, must fail at
     the connection, while curl does reach it outside the namespace."""
     def run(argv, offline=True):
-        return probe(lab.without_network(argv) if offline else argv, capture_output=True, text=True)
+        # the lab's environment, so curl trusts the lab's CA on a machine whose shell knows nothing of it
+        return probe(lab.without_network(argv) if offline else argv, capture_output=True, text=True, env=lab.environment())
 
     def curl(url, offline=True):
-        return run(["curl", "-sS", "-m", "5", "-o", os.devnull, url], offline).returncode
+        return run(["curl", "-q", "-sS", "-m", "5", "-o", os.devnull, url], offline).returncode
 
     problems = []
     entered = run(["ip", "-o", "link", "show"])
@@ -167,7 +168,7 @@ def main():
         parser.error(f"write results under {lab.ROOT}")
     if not (lab.ROOT / "owned.json").exists():
         parser.error("run lab.py setup first")
-    with lab.guarded([lab.ROOT / "fs" / "ext4" / "work"]), lab.exclusive():
+    with lab.exclusive(), lab.guarded([lab.ROOT / "fs" / "ext4" / "work"]):
         if (args.out / "runs.jsonl").exists():
             parser.error("output already contains runs")
         args.fetchloom = args.fetchloom.resolve()

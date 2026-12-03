@@ -160,9 +160,9 @@ windows_word <- function(word) {
   paste0("\"", quoted, strrep("\\", 2L * backslashes), "\"")
 }
 
-# fetchloom's text as a person reads it at a terminal: the commands it suggests without the flags
-# this package adds, and control and bidi characters written as escapes, as the cli writes them,
-# so a name from a cloned project or a server cannot recolor the console or reorder its words
+# fetchloom's text as a person reads it at a terminal. the commands it suggests lose the flags this
+# package adds, and control and bidi characters become escapes, as the cli writes them. a name from
+# a cloned project or a server then cannot recolor the console or reorder its words.
 shown <- function(text) {
   escaped(gsub("`fetchloom --json --progress ", "`fetchloom ", as.character(text), fixed = TRUE))
 }
@@ -179,6 +179,8 @@ escaped_one <- function(text) {
   if (anyNA(points)) {
     return(text)
   }
+  # the c0 and c1 controls, the arabic letter mark, the left-to-right and right-to-left marks, and
+  # the bidi embeddings, overrides and isolates
   control <- points < 32L | (points >= 127L & points <= 159L) |
     points %in% c(0x61cL, 0x200eL, 0x200fL) |
     (points >= 0x202aL & points <= 0x202eL) | (points >= 0x2066L & points <= 0x2069L)

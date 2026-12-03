@@ -539,8 +539,9 @@ class ClientTests(unittest.TestCase):
     def test_each_python_client_reports_its_version_once_or_why_it_has_none(self):
         asked = []
 
-        def version(argv, **_):
+        def version(argv, **kwargs):
             asked.append(argv)
+            self.assertEqual(kwargs["env"]["PYTHONDONTWRITEBYTECODE"], "1")
             if "hf_xet" in argv[-1]:
                 raise subprocess.CalledProcessError(1, argv)
             return "1.0\n"
@@ -599,6 +600,8 @@ class ClientTests(unittest.TestCase):
         # a key of this machine's never reaches it, and the cli does not ask the machine's metadata service for one
         self.assertEqual((env.get("AWS_ACCESS_KEY_ID"), env.get("AWS_PROFILE"), env["AWS_EC2_METADATA_DISABLED"]), (None, None, "true"))
         self.assertEqual(row["environment"]["AWS_CONFIG_FILE"], env["AWS_CONFIG_FILE"])
+        # live clients run as root too, and write no bytecode into the shared venv
+        self.assertEqual((env["PYTHONDONTWRITEBYTECODE"], row["environment"]["PYTHONDONTWRITEBYTECODE"]), ("1", "1"))
 
 
 if __name__ == "__main__":

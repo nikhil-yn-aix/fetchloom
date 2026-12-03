@@ -23,6 +23,8 @@ class EnvironmentTests(unittest.TestCase):
             self.assertNotIn(name, env)
         # every tool reads its roots from the lab's own file, in place of whatever the shell named
         self.assertEqual({env[name] for name in lab.TRUST_SETTINGS}, {str(lab.bundle())})
+        # a client run as root writes no bytecode into the shared venv
+        self.assertEqual(env["PYTHONDONTWRITEBYTECODE"], "1")
         self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
         self.assertEqual(env["GIT_CONFIG_GLOBAL"], "/dev/null")
 

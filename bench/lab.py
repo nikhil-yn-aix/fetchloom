@@ -169,7 +169,7 @@ def run_group(argv, input=None, timeout=None, **kwargs):
 # the sockets a resolver library may reach (systemd-resolved, nscd, avahi) are hidden, and the command runs
 OFFLINE_SCRIPT = """mount --make-rprivate / || exit 1
 ip link set lo up || exit 1
-mount --bind /dev/null /etc/resolv.conf 2>/dev/null
+if [ -e /etc/resolv.conf ]; then mount --bind /dev/null /etc/resolv.conf || exit 1; fi
 for folder in /run/systemd/resolve /run/nscd /var/run/nscd /run/avahi-daemon; do
     if [ -d "$folder" ]; then mount -t tmpfs tmpfs "$folder" || exit 1; fi
 done
@@ -207,7 +207,8 @@ def environment():
     """the environment of every lab command: the shell's, less keys, accounts and tool settings,
     plus the lab's ca bundle, home, caches, venv, proxy bypass and the origins fetchloom may reach."""
     env = {key: value for key, value in os.environ.items() if not INHERITED.match(key)}
-    env.update(dict.fromkeys(TRUST_SETTINGS, str(bundle())),
+    # root runs the clients, and a bytecode file they wrote into the shared venv would outlive the run
+    env.update(dict.fromkeys(TRUST_SETTINGS, str(bundle())), PYTHONDONTWRITEBYTECODE="1",
                TMPDIR=str(ROOT / "scratch"), HOME=str(ROOT / "home"),
                XDG_CACHE_HOME=str(ROOT / "cache"), DVC_NO_ANALYTICS="true",
                GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",

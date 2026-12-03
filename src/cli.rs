@@ -811,6 +811,8 @@ fn tell_untagged(root: &std::path::Path, put_back: bool) {
 /// answers it, because a lab makes its shared cache folder before anyone syncs.
 fn absent_cache(nothing: &str) -> Result<Option<std::path::PathBuf>, Error> {
     let root = cache_root()?;
+    // windows says a path through a file is missing, so the file is looked for first
+    blocked(&root)?;
     if !crate::cache::absent(&root) {
         return Ok(None);
     }

@@ -545,6 +545,88 @@ class WholeRunTests(unittest.TestCase):
                          [("fetchloom", 3), ("fetchloom+control", 3)])
 
 
+class CleanupLockTests(unittest.TestCase):
+    """a runner cleans up only while it holds the lab lock, so one that was refused never touches the other's link or work."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        (self.root / "owned.json").write_text("{}")
+        self.events = []
+
+    def held_lock(self):
+        events = self.events
+
+        class Lock:
+            def __enter__(self):
+                events.append("lock taken")
+                return self
+
+            def __exit__(self, *_):
+                self.close()
+
+            def close(self):
+                events.append("lock released")
+        return Lock()
+
+    def spy_guard(self):
+        events = self.events
+
+        @contextlib.contextmanager
+        def guarded(folders):
+            events.append("guard entered")
+            try:
+                yield
+            finally:
+                events.append("cleanup")
+        return mock.patch.object(lab, "guarded", side_effect=guarded)
+
+    def run_main(self, module, argv, **patches):
+        stood = [mock.patch.object(sys, "argv", [module.__name__, "--fetchloom", "/unused", "--out", str(self.root / f"results-{module.__name__}"), *argv]),
+                 mock.patch.object(lab, "ROOT", self.root), mock.patch.object(lab, "require_root"),
+                 mock.patch.object(lab, "private_hosts"), mock.patch.object(lab, "profile"), self.spy_guard(),
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())]
+        with contextlib.ExitStack() as stack:
+            for patch in [*stood, *patches.values()]:
+                stack.enter_context(patch)
+            return module.main()
+
+    def test_a_runner_the_lock_refuses_cleans_nothing_and_one_that_has_it_cleans_before_letting_go(self):
+        import live
+        import offline
+        locks = {"run": mock.patch.object(run, "whole_run", side_effect=RuntimeError("another benchmark is using the lab")),
+                 "live": mock.patch.object(lab, "exclusive", side_effect=RuntimeError("another benchmark is using the lab")),
+                 "offline": mock.patch.object(lab, "exclusive", side_effect=RuntimeError("another benchmark is using the lab"))}
+        for name, module in (("run", run), ("live", live), ("offline", offline)):
+            self.events.clear()
+            with self.subTest(name, refused=True), self.assertRaisesRegex(RuntimeError, "another benchmark"):
+                self.run_main(module, [], lock=locks[name])
+            # no guard, so no link reset and no work folder removed
+            self.assertEqual(self.events, [], name)
+        held = self.held_lock()
+        runs = dict(whole_run=mock.patch.object(run, "whole_run", return_value=(held, {}, [])),
+                    pin=mock.patch.object(lab, "pin_server", return_value={}), metadata=mock.patch.object(run, "metadata", return_value={}),
+                    estimate=mock.patch.object(run, "estimate", return_value=0), write=mock.patch.object(run, "write_metadata"))
+        self.events.clear()
+        self.run_main(run, [], **runs)
+        self.assertEqual(self.events, ["lock taken", "guard entered", "cleanup", "lock released"])
+        for name, module, extra in (("live", live, dict(pin=mock.patch.object(lab, "pin_server", return_value={}),
+                                                         metadata=mock.patch.object(run, "metadata", return_value=dict(tool_versions={})),
+                                                         versions=mock.patch.object(live, "versions", return_value={}),
+                                                         write=mock.patch.object(run, "write_metadata"), catalog=mock.patch.object(live, "catalog", side_effect=ValueError("none")))),
+                                    ("offline", offline, dict(problems=mock.patch.object(offline, "block_problems", return_value=[]),
+                                                              metadata=mock.patch.object(run, "metadata", return_value={}),
+                                                              checks=mock.patch.object(offline, "measure_checks", return_value=0),
+                                                              write=mock.patch.object(run, "write_metadata")))):
+            self.events.clear()
+            with self.subTest(name, refused=False):
+                self.run_main(module, ["--services", "zenodo"] if name == "live" else [],
+                              lock=mock.patch.object(lab, "exclusive", return_value=self.held_lock()), **extra)
+                # the lock is taken first and let go last, with the cleanup between
+                self.assertEqual(self.events, ["lock taken", "guard entered", "cleanup", "lock released"], name)
+
+
 class DefaultMatrixTests(unittest.TestCase):
     def test_a_bare_run_is_the_documented_matrix_and_naming_scenarios_overrides_it(self):
         cases = fixtures.case_specs(["lan"], ["s3", "s5", "s6"], False)

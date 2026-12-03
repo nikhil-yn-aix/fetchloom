@@ -4405,9 +4405,13 @@ fn o_never_writes_a_projects_file_spelled_with_a_trailing_dot_or_space() -> Resu
             document["errors"][0]["kind"], "usage",
             "{name:?}: {document}"
         );
-        assert!(!work.join(name).exists(), "{name:?}");
     }
-    assert!(!work.join("data.lock").exists());
+    // windows reads `DATA.TOML.` as data.toml, so the folder's own listing is what tells
+    let mut names: Vec<String> = std::fs::read_dir(&work)?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_>>()?;
+    names.sort();
+    assert_eq!(names, ["data.toml"]);
     assert_eq!(std::fs::read(work.join("data.toml"))?, b"");
     assert!(server.requests().is_empty(), "nothing was asked for");
     Ok(())

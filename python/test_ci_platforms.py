@@ -26,18 +26,6 @@ def count(key):
     state_path.write_text(json.dumps(state))
     return state[key]
 if name == 'sudo':
-    if args[0] == 'tee':
-        assert args[1:] == ['/etc/resolv.conf']
-        (root / 'resolver.txt').write_text(sys.stdin.read())
-        sys.exit(0)
-    if args[0] == 'sed':
-        # gnu sed's delete in place, as the runner has it and macos's sed spells otherwise
-        assert args[1] == '-i' and args[3] == os.environ['CI_APT_MIRRORS'], args
-        assert args[2].startswith('/') and args[2].endswith('/d'), args
-        listed = Path(args[3])
-        lines = listed.read_text().splitlines(keepends=True)
-        listed.write_text(''.join(line for line in lines if not re.search(args[2][1:-2], line)))
-        sys.exit(0)
     assert args[0] in ('apt-get', 'timeout', 'mdutil')
     os.execv(str(root / 'bin' / args[0]), args)
 elif name == 'timeout':
@@ -74,9 +62,6 @@ elif name == 'gh':
     jq = subprocess.run(['jq', '-r', args[args.index('--jq') + 1]], input=answer, capture_output=True, text=True)
     sys.stdout.write(jq.stdout)
     sys.exit(jq.returncode)
-elif name == 'lslocks':
-    if count('lslocks') <= settings.get('locked', 0):
-        print('42 dpkg /var/lib/dpkg/lock-frontend')
 elif name == 'hdiutil':
     mount = root / 'runner' / settings.get('volume', 'hfs')
     if args[0] == 'attach':
@@ -117,7 +102,7 @@ class PlatformScripts(unittest.TestCase):
         (root / 'runner').mkdir()
         settings.update(bash=shutil.which('bash'), python=sys.executable, real_timeout=shutil.which('timeout'))
         (root / 'settings.json').write_text(json.dumps(settings), encoding='utf-8')
-        for name in ['sudo', 'apt-get', 'timeout', 'lslocks', 'gh', 'hdiutil', 'diskutil', 'mdutil', 'sleep',
+        for name in ['sudo', 'apt-get', 'timeout', 'gh', 'hdiutil', 'diskutil', 'mdutil', 'sleep',
                      'python3']:
             path = root / 'bin' / name
             path.write_text(f'#!{sys.executable}\n' + FAKE_COMMAND, encoding='utf-8')
@@ -126,7 +111,7 @@ class PlatformScripts(unittest.TestCase):
             (root / 'apt-mirrors.txt').write_text(settings['mirrors'], encoding='utf-8')
         env = dict(os.environ, PATH=str(root / 'bin') + os.pathsep + os.environ['PATH'],
                    CI_TEST_ROOT=str(root), RUNNER_TEMP=str(root / 'runner'), CI_APT_ATTEMPT_TIMEOUT=attempt,
-                   CI_APT_MIRRORS=str(root / 'apt-mirrors.txt'), GITHUB_OUTPUT=str(root / 'github-output'))
+                   GITHUB_OUTPUT=str(root / 'github-output'))
         process = subprocess.Popen(['bash', str(ROOT / '.github/scripts' / script), *arguments],
                                    cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    text=True, start_new_session=True)
@@ -142,49 +127,43 @@ class PlatformScripts(unittest.TestCase):
 
     def test_apt_attempts_are_bounded_and_failures_stay_red(self):
         for mode, attempts, code in [('success', 1, 0), ('timeout_once', 2, 0),
-                                     ('failure_once', 2, 0), ('always_fail', 2, 100)]:
+                                     ('failure_once', 2, 0), ('always_fail', 3, 100)]:
             with self.subTest(mode=mode):
                 actual, output, calls, root = self.run_script('apt-install.sh', apt=mode)
                 self.assertEqual(actual, code, output)
                 bounded = [call for call in calls if call[0] == 'timeout']
                 self.assertEqual(len(bounded), attempts)
                 self.assertTrue(all('1s' in call and '--kill-after=10s' in call for call in bounded))
-                self.assertEqual((root / 'resolver.txt').exists(), attempts == 2)
-                self.assertIn('apt (', output)
+                self.assertIn('apt: attempt', output)
                 if mode == 'timeout_once':
                     self.assertIn('timed out', output)
+                if mode == 'always_fail':
+                    self.assertIn('::error::apt could not install fixture-package in 3 attempts', output)
 
     @unittest.skipUnless(sys.platform.startswith('linux') and shutil.which('timeout'), 'GNU timeout')
-    def test_a_real_hung_update_reaches_the_resolver_fallback(self):
+    def test_a_real_hung_update_is_cut_off_and_tried_again(self):
         # the hung attempt ends at the limit; the retry that follows must finish inside it, so the
-        # limit leaves room for a busy machine to start its four programs
-        code, output, calls, root = self.run_script('apt-install.sh', attempt='5s', guard=30, apt='hang_once')
+        # limit leaves room for a busy machine to start its programs
+        code, output, calls, _ = self.run_script('apt-install.sh', attempt='5s', guard=30, apt='hang_once')
         self.assertEqual(code, 0, output)
         self.assertIn('timed out', output)
-        self.assertEqual((root / 'resolver.txt').read_text(), 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n')
         self.assertEqual(len([call for call in calls if call[0] == 'timeout']), 2)
 
-    def test_a_held_lock_is_waited_for_within_the_attempt_and_told(self):
-        # the dpkg an attempt cut short leaves running holds dpkg's lock, which apt-get fails on at once
-        code, output, calls, _ = self.run_script('apt-install.sh', attempt='5s', apt='success', locked=3)
+    def test_apt_waits_for_a_lock_within_the_attempt_limit(self):
+        code, output, calls, _ = self.run_script('apt-install.sh', attempt='5s', apt='success')
         self.assertEqual(code, 0, output)
-        self.assertIn('apt (runner): waiting up to 5s for /var/lib/dpkg/lock-frontend, held by dpkg (pid 42)\n',
-                      output)
-        self.assertIn('::notice::apt (runner) waited 2s for /var/lib/dpkg/lock-frontend, held by dpkg (pid 42)\n',
-                      output)
         update, install = [call for call in calls if call[0] == 'apt-get']
         self.assertIn('DPkg::Lock::Timeout=5', update)
-        self.assertIn('DPkg::Lock::Timeout=3', install)
+        self.assertIn('DPkg::Lock::Timeout=5', install)
         self.assertEqual([call[4] for call in calls if call[0] == 'timeout'], ['5s'])
 
-    def test_the_retry_takes_the_mirrors_after_azures(self):
-        # azure's mirror can crawl for minutes, which no apt setting fails over
-        mirrors = 'http://azure.archive.ubuntu.com/ubuntu/\tpriority:1\nhttps://archive.ubuntu.com/ubuntu/\tpriority:2\n'
-        for mode, kept in [('success', mirrors), ('failure_once', 'https://archive.ubuntu.com/ubuntu/\tpriority:2\n')]:
-            with self.subTest(mode=mode):
-                code, output, _, root = self.run_script('apt-install.sh', apt=mode, mirrors=mirrors)
-                self.assertEqual(code, 0, output)
-                self.assertEqual((root / 'apt-mirrors.txt').read_text(encoding='utf-8'), kept)
+    def test_a_failed_install_leaves_the_runner_network_alone(self):
+        mirrors = 'http://azure.archive.ubuntu.com/ubuntu/\tpriority:1\n'
+        code, output, calls, root = self.run_script('apt-install.sh', apt='always_fail', mirrors=mirrors)
+        self.assertEqual(code, 100, output)
+        self.assertEqual([call[1] for call in calls if call[0] == 'sudo'], ['timeout'] * 3)
+        self.assertEqual((root / 'apt-mirrors.txt').read_text(encoding='utf-8'), mirrors)
+        self.assertFalse((root / 'resolver.txt').exists())
 
     @unittest.skipUnless(shutil.which('jq'), 'jq, which answers for the fake api')
     def test_a_pull_request_run_that_passed_is_found_while_main_runs_on_the_commit(self):

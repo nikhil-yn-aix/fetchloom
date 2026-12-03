@@ -528,7 +528,7 @@ def one_run(tool, case, workdir, out, number, warmup, timeout, *, cpus=None, run
         row["command"]["cwd"] = str(tool.cwd(workdir))
         row["environment"] = {key: value for key, value in tool.env(workdir).items()
                               if key.startswith("FETCHLOOM_") or key in (
-                                  "HOME", "XDG_CACHE_HOME", "POOCH_CACHE", "TMPDIR", *lab.TRUST_SETTINGS, "DVC_NO_ANALYTICS", "DVC_SITE_CACHE_DIR", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL")}
+                                  "HOME", "XDG_CACHE_HOME", "POOCH_CACHE", "TMPDIR", *lab.TRUST_SETTINGS, "PYTHONDONTWRITEBYTECODE", "DVC_NO_ANALYTICS", "DVC_SITE_CACHE_DIR", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL")}
         if cold and case["id"] in fixtures.CHECKED:
             # a check reads this machine's disk alone, so no server file is read back in
             lab.drop_caches(())
@@ -922,8 +922,9 @@ def main():
     parser = arguments()
     args = parser.parse_args()
     lab.require_root()
-    with lab.guarded([lab.ROOT / "fs" / filesystem / "work" for filesystem in args.fs]):
-        lock, adapters, cases = whole_run(parser, args)
+    # the lock comes first and goes last, so a runner the lock refuses never cleans up the other's link or work
+    lock, adapters, cases = whole_run(parser, args)
+    with lock, lab.guarded([lab.ROOT / "fs" / filesystem / "work" for filesystem in args.fs]):
         lab.private_hosts()
         server_cpus = lab.pin_server(args.server_cpus or args.cpus)
         meta = metadata(args, adapters)
@@ -934,7 +935,6 @@ def main():
                        for specification in cases_on(args, filesystem, cases))
         write_metadata(args.out / "meta.json", meta)
         print(f"recorded {failures} failed runs (including warmups); results: {args.out}")
-        lock.close()
     return 1 if failures else 0
 
 

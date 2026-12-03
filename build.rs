@@ -1,8 +1,11 @@
-//! stamps the commit fetchloom is built from into `FETCHLOOM_COMMIT`, which `--version -v` and
-//! its json name for a bug report: the one `FETCHLOOM_COMMIT` already names, as a release build
-//! sets it, else the one cargo recorded in a crate it packaged from git, else the one checked out
-//! where fetchloom's own repository is. a build outside git gets none, and says so. only the
-//! commit's hex goes in, never a path or a name from the machine that built it.
+//! stamps `FETCHLOOM_COMMIT` with the commit fetchloom is built from, which `--version -v` and its
+//! json print for a bug report. the commit comes from the first of these that has one:
+//! - `FETCHLOOM_COMMIT`, when already set, as a release build sets it;
+//! - `.cargo_vcs_info.json`, which cargo writes into a crate it packages from git;
+//! - the checkout, when the build runs at the top of fetchloom's own repository.
+//!
+//! a build outside git gets none, and says so. only the commit's hex goes in, never a path or a
+//! name from the machine that built it.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -40,9 +43,9 @@ fn packaged(root: &Path) -> Option<String> {
     is_commit(commit).then(|| commit.to_owned())
 }
 
-/// the commit checked out at `root`, when `root` is the top of a git checkout, as fetchloom's
-/// repository is: a crate unpacked inside another repository, such as a home folder kept in git,
-/// is not that repository's. cargo runs this again once the checkout moves to another commit.
+/// the commit checked out at `root`, when `root` is the top of a git checkout. a crate unpacked
+/// inside some other repository, such as a home folder kept in git, is not part of it and gets
+/// none. cargo runs this again once the checkout moves to another commit.
 fn checked_out(root: &Path) -> Option<String> {
     let git = |args: &[&str]| -> Option<Vec<String>> {
         let output = Command::new("git")

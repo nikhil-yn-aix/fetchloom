@@ -45,11 +45,13 @@ class NetworkTests(Folder):
         self.assertEqual(shown.stdout, "-o|/x y|")
         calls = (self.root / "calls").read_text().splitlines()
         # mounts stay private first, loopback comes up, the resolver's file and every socket folder there is are hidden
-        self.assertEqual(calls[:3], ["mount --make-rprivate /", "ip link set lo up", "mount --bind /dev/null /etc/resolv.conf"])
-        hidden = {call.split()[-1] for call in calls[3:]}
+        file_hidden = ["mount --bind /dev/null /etc/resolv.conf"] if Path("/etc/resolv.conf").exists() else []
+        self.assertEqual(calls[:2 + len(file_hidden)], ["mount --make-rprivate /", "ip link set lo up", *file_hidden])
+        calls = calls[2 + len(file_hidden):]
+        hidden = {call.split()[-1] for call in calls}
         sockets = ("/run/systemd/resolve", "/run/nscd", "/var/run/nscd", "/run/avahi-daemon")
         self.assertEqual(hidden, {folder for folder in sockets if Path(folder).is_dir()})
-        self.assertTrue(all(call.startswith("mount -t tmpfs tmpfs ") for call in calls[3:]))
+        self.assertTrue(all(call.startswith("mount -t tmpfs tmpfs ") for call in calls))
 
     def test_a_command_never_runs_when_the_namespace_cannot_be_made_private_or_loopback_cannot_come_up(self):
         for broken in ("mount", "ip"):
@@ -60,15 +62,27 @@ class NetworkTests(Folder):
                 self.assertNotIn("show", (self.root / "calls").read_text())
                 (self.root / "calls").unlink()
 
+    @unittest.skipUnless(Path("/etc/resolv.conf").exists(), "needs a resolver file to hide")
+    def test_a_command_never_runs_when_the_resolver_file_cannot_be_hidden(self):
+        env = self.stubs(ip=0, show=0)
+        # a mount that takes everything but the bind of the resolver file
+        (self.root / "bin" / "mount").write_text(f'#!/bin/sh\necho "mount $*" >> "{self.root}/calls"\ncase "$*" in *--bind*) exit 32;; esac\n')
+        (self.root / "bin" / "mount").chmod(0o755)
+        ran = subprocess.run(["sh", *lab.without_network(["show"])[4:]], capture_output=True, env=env)
+        self.assertEqual(ran.returncode, 1)
+        self.assertNotIn("show", (self.root / "calls").read_text())
+
     def answers(self, entered=("lo",), getent=offline.GETENT_NOT_FOUND, public=offline.CURL_NO_RESOLVER,
                 lab_inside=offline.CURL_NO_CONNECTION, lab_outside=0, unshare_error=""):
         """a stand-in for subprocess.run that answers each probe as the namespaces would, with what it was asked."""
-        asked = []
+        asked, seen, commands = [], [], []
 
-        def probe(argv, **_):
+        def probe(argv, **kwargs):
+            seen.append(kwargs)
             inside = argv[0] == "unshare"
             command = argv[argv.index(lab.OFFLINE_SCRIPT) + 1:] if inside else argv
             asked.append((inside, command[0], command[-1]))
+            commands.append(command)
             if command[0] == "ip":
                 listing = "".join(f"{number}: {name}: <UP> mtu 1500\n" for number, name in enumerate(entered, 1))
                 return subprocess.CompletedProcess(argv, 1 if unshare_error else 0, listing, unshare_error)
@@ -77,7 +91,19 @@ class NetworkTests(Folder):
             code = {(True, offline.PUBLIC_URL): public, (True, offline.LAB_URL): lab_inside,
                     (False, offline.LAB_URL): lab_outside}[inside, command[-1]]
             return subprocess.CompletedProcess(argv, code, "", "")
+        probe.seen, probe.commands = seen, commands
         return probe, asked
+
+    def test_every_probe_runs_in_the_labs_environment_and_curl_ignores_its_config_file(self):
+        probe, asked = self.answers()
+        with mock.patch.object(lab, "environment", return_value={"CURL_CA_BUNDLE": "/lab/bundle.crt"}):
+            offline.block_problems(probe)
+        # a clean machine's shell trusts nothing of the lab's, so the positive probe is told the bundle too
+        self.assertEqual([kwargs["env"] for kwargs in probe.seen], [{"CURL_CA_BUNDLE": "/lab/bundle.crt"}] * len(asked))
+        curls = [command for command in probe.commands if command[0] == "curl"]
+        self.assertEqual(len(curls), 3)
+        for command in curls:
+            self.assertEqual(command[:2], ["curl", "-q"])
 
     def test_the_block_is_proved_in_parts_the_namespace_then_the_resolver_then_the_connection(self):
         probe, asked = self.answers()

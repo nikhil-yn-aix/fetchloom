@@ -46,8 +46,8 @@ env:
   RUST_TEST_THREADS: 4
   INSTA_UPDATE: 'no'
   INSTA_FORCE_PASS: '0'
-  # each tool's version, here once; python/test_workflows.py holds those ci.yml also pins to
-  # ci.yml's
+  # each tool's version, here once; python/test_workflows.py holds the ones ci.yml also pins to
+  # the same version
   PIN_NEXTEST: cargo-nextest@0.9.151
   PIN_LLVM_COV: cargo-llvm-cov@0.9.1
   PIN_BOLERO: cargo-bolero@0.13.5

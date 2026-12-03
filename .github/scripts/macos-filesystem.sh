@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # runs tests on a disk image of the filesystem $1 names: hfs, every test that touches a disk, or
-# exfat, which macos gives neither links nor a rename that refuses a taken name, the placing ones
+# exfat, which macos gives neither links nor a rename that refuses a taken name, the placing ones.
+# $2, when given, is a nextest archive to run them from instead of a build in the checkout.
 set -euo pipefail
 : "${RUNNER_TEMP:?RUNNER_TEMP must name the runner scratch folder}"
 
 name=${1:?name hfs or exfat}
+archive_file=${2:-}
 # hfs+ keeps no sparse file, so a test that needs one takes the build's folder, never a skip
 case "$name" in
   hfs) format=HFS+ size=4g volume=fetchloom scope=--disk require=sparse-files ;;
@@ -61,4 +63,8 @@ PY
 sudo mdutil -i off "$mount"
 echo "$name: mounted $device at $mount with indexing disabled"
 diskutil info "$mount"
-TMPDIR="$mount" FETCHLOOM_TEST_REQUIRE="$require" python3 python/ci_tests.py run "$name" "$scope"
+test_args=(run "$name" "$scope")
+if [[ -n $archive_file ]]; then
+  test_args+=(--archive "$archive_file")
+fi
+TMPDIR="$mount" FETCHLOOM_TEST_REQUIRE="$require" python3 python/ci_tests.py "${test_args[@]}"

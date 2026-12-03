@@ -193,8 +193,8 @@ class WorkflowTests(unittest.TestCase):
         a failure, or a skip the run did not ask for, fails it."""
         script = re.search(r"python3 - <<'PY'\n(.*?)\n *PY\n", jobs("ci.yml")["ci"], re.DOTALL)[1]
         script = "\n".join(line[10:] for line in script.splitlines())
-        others = ["quality", "docs", "test", "windows", "windows-build", "windows-fs", "snapshots",
-                  "artifacts", "action", "r"]
+        others = ["quality", "docs", "clippy", "test", "macos-build", "macos-fs", "windows", "windows-build",
+                  "windows-fs", "snapshots", "artifacts", "action", "r"]
         found = {"result": "success", "outputs": {"found": "true", "run": "https://example.org/runs/1"}}
         searched = {"result": "success", "outputs": {"found": "false"}}
         skipped = {"result": "skipped", "outputs": {}}

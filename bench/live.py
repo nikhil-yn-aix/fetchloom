@@ -302,7 +302,7 @@ def versions(services):
         try:
             result[name] = subprocess.check_output(
                 [PYTHON, "-c", f"import importlib.metadata; print(importlib.metadata.version({name!r}))"],
-                text=True).strip()
+                env=lab.environment(), text=True).strip()
         except FileNotFoundError:
             result[name] = "no python env"
         except (OSError, subprocess.CalledProcessError) as error:
@@ -357,7 +357,7 @@ def one_run(name, dataset, work, out, number, fetchloom, meta, timeout, *, cpus=
                               if key in ("HOME", "XDG_CACHE_HOME", "FETCHLOOM_CACHE", "TMPDIR",
                                          "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_XET_CACHE",
                                          "KAGGLEHUB_CACHE", "HF_TOKEN_PATH", "HF_HUB_DISABLE_IMPLICIT_TOKEN",
-                                         *lab.TRUST_SETTINGS, "HF_HUB_DISABLE_TELEMETRY",
+                                         *lab.TRUST_SETTINGS, "PYTHONDONTWRITEBYTECODE", "HF_HUB_DISABLE_TELEMETRY",
                                          "AWS_CONFIG_FILE", "AWS_DEFAULT_REGION", "AWS_EC2_METADATA_DISABLED",
                                          "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL")}
         run.write_metadata(out / "meta.json", meta)
@@ -410,7 +410,7 @@ def main():
         parser.error(f"write results under {lab.ROOT}")
     if not (lab.ROOT / "owned.json").exists():
         parser.error("run lab.py setup first")
-    with lab.guarded([lab.ROOT / "fs" / "ext4" / "live-work"]), lab.exclusive():
+    with lab.exclusive(), lab.guarded([lab.ROOT / "fs" / "ext4" / "live-work"]):
         if (args.out / "runs.jsonl").exists():
             parser.error("output already contains runs")
         args.fs = ["ext4"]
