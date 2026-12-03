@@ -2459,7 +2459,7 @@ mod tests {
     /// an owner record this system wrote for another folder, as a clone or a copy of a project
     /// carries, holds nobody out, and neither does one that names no folder, whatever system it
     /// names, as every record this build writes names one; one another system wrote for this
-    /// folder holds it. `another_systems_owner_record_is_this_folders_by_its_creation_time` tells
+    /// folder holds it. `another_systems_owner_record_is_this_folders_by_its_path` tells
     /// another system's records apart.
     #[test]
     fn an_owner_record_written_for_another_folder_is_stale() {

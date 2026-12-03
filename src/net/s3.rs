@@ -4,7 +4,6 @@
 //! without them.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
@@ -15,6 +14,7 @@ use url::Url;
 use super::sign::UNRESERVED;
 use crate::auth::aws::{self, Identity, Keys};
 use crate::error::{Error, Kind};
+use crate::machine::Environment;
 use crate::net::sign::{self, Request, Scope};
 use crate::shown::Shown;
 use crate::stop::Stop;
@@ -22,9 +22,6 @@ use crate::stop::Stop;
 /// the region a signature names when nothing says where a bucket is: the one S3's global
 /// endpoint serves, and the one most other services take.
 const DEFAULT_REGION: &str = "us-east-1";
-
-/// reads the environment for the AWS settings, as [`crate::machine::env`] does.
-pub(crate) type Environment = Arc<dyn Fn(&str) -> Option<OsString> + Send + Sync>;
 
 /// how a request for an S3 bucket went out, kept on its answer so a refusal can say why.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -697,6 +694,7 @@ pub(crate) fn is_region(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;

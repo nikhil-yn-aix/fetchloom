@@ -180,14 +180,7 @@ fn probed(_: &Path) -> Filesystem {
 /// system does not say.
 pub(crate) fn free(path: &Path) -> Option<u64> {
     // a disk of a chosen size, for CLI tests; release builds never read it
-    #[cfg(debug_assertions)]
-    if let Some(bytes) = std::env::var("FETCHLOOM_TEST_FREE")
-        .ok()
-        .and_then(|text| text.parse().ok())
-    {
-        return Some(bytes);
-    }
-    measured(path)
+    crate::machine::pretended("FETCHLOOM_TEST_FREE").or_else(|| measured(path))
 }
 
 #[cfg(unix)]

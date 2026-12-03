@@ -325,7 +325,7 @@ impl Folder {
         let file = File::from(rustix::fs::openat(&self.handle, name, open, mode).map_err(
             |err| {
                 if err == rustix::io::Errno::LOOP {
-                    refused(&self.join(name))
+                    crate::volume::not_plain(&self.join(name))
                 } else {
                     err.into()
                 }
@@ -333,7 +333,7 @@ impl Folder {
         )?);
         let found = file.metadata()?;
         if !found.is_file() {
-            return Err(refused(&self.join(name)));
+            return Err(crate::volume::not_plain(&self.join(name)));
         }
         // where anyone may link any file, a co-user's hardlink would take the writes elsewhere
         if flags.contains(OFlags::RDWR) && found.nlink() > 1 {
@@ -381,17 +381,6 @@ fn open_or_make(
             answer => return answer,
         }
     }
-}
-
-#[cfg(unix)]
-fn refused(path: &Path) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!(
-            "{} is a link or a special file, which fetchloom never reads or writes",
-            path.display()
-        ),
-    )
 }
 
 /// the folder `below` `root`, opened folder by folder without following a link. with `make`,

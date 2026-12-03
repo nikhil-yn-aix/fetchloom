@@ -949,14 +949,8 @@ impl From<Error> for Fault {
 /// the multipart threshold and least part: S3's, or in debug builds the size
 /// `FETCHLOOM_TEST_MULTIPART` sets for both, so a test pushes a small file in parts.
 fn part_limits() -> (u64, u64) {
-    #[cfg(debug_assertions)]
-    if let Some(size) = std::env::var("FETCHLOOM_TEST_MULTIPART")
-        .ok()
-        .and_then(|size| size.parse().ok())
-    {
-        return (size, size);
-    }
-    (LARGEST_PUT, LEAST_PART)
+    crate::machine::pretended("FETCHLOOM_TEST_MULTIPART")
+        .map_or((LARGEST_PUT, LEAST_PART), |size| (size, size))
 }
 
 /// the size of each part but the last of a file of `size` bytes: `least`, or past it the least

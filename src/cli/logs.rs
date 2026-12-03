@@ -1,7 +1,6 @@
 //! debug logs and timelines. `-vv` or `FETCHLOOM_LOG` print logs on stderr, and
 //! `FETCHLOOM_TRACE=run.json` writes a timeline of the run that perfetto opens.
 
-use std::ffi::OsString;
 use std::path::PathBuf;
 
 use tracing_chrome::{ChromeLayerBuilder, FlushGuard};
@@ -10,6 +9,7 @@ use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
+use crate::machine::Var;
 use crate::output::Level;
 
 /// keeps the timeline open until the run ends.
@@ -27,7 +27,7 @@ impl Logs {
     }
 }
 
-pub(super) fn start(level: Level, color: bool, var: &dyn Fn(&str) -> Option<OsString>) -> Logs {
+pub(super) fn start(level: Level, color: bool, var: Var<'_>) -> Logs {
     let filter = filter(level, var);
     let timeline = var("FETCHLOOM_TRACE")
         .filter(|value| !value.is_empty())
@@ -92,7 +92,7 @@ pub(super) fn start(level: Level, color: bool, var: &dyn Fn(&str) -> Option<OsSt
 
 /// what stderr logs: `FETCHLOOM_LOG` read as a filter, else debug events at `-vv`, or none. other
 /// crates log warnings and errors alone, as below that `cookie_store` logs each cookie set.
-fn filter(level: Level, var: &dyn Fn(&str) -> Option<OsString>) -> Option<Targets> {
+fn filter(level: Level, var: Var<'_>) -> Option<Targets> {
     let asked = var("FETCHLOOM_LOG")
         .and_then(|value| value.to_str()?.parse::<Targets>().ok())
         .or_else(|| {
@@ -129,7 +129,7 @@ fn filter(level: Level, var: &dyn Fn(&str) -> Option<OsString>) -> Option<Target
 
 /// in a debug build, the file `FETCHLOOM_TEST_LOG` names, which gets the debug log as it happens,
 /// an event a write, so a test that ends a stuck run can show where it waited.
-fn kept(var: &dyn Fn(&str) -> Option<OsString>) -> Option<std::fs::File> {
+fn kept(var: Var<'_>) -> Option<std::fs::File> {
     if !cfg!(debug_assertions) {
         return None;
     }
@@ -143,6 +143,8 @@ fn kept(var: &dyn Fn(&str) -> Option<OsString>) -> Option<std::fs::File> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+
     use super::*;
 
     #[test]

@@ -12,7 +12,7 @@ use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use url::Url;
 
-use super::git::{Entry, Held, Listed};
+use super::git::{Entry, Held, Listed, tag_name};
 use super::{Access, Listing, Reference, Remote, Unavailable, invalid, malformed};
 use crate::account::Account;
 use crate::auth::Origin;
@@ -685,14 +685,6 @@ async fn get(
         return Err(limited(signed_in));
     }
     Ok(response)
-}
-
-/// a tag as git allows one, never empty and without whitespace or control characters.
-fn tag_name(text: &str) -> Option<String> {
-    let valid = !text.is_empty()
-        && text.len() <= 255
-        && !text.chars().any(|c| c.is_whitespace() || c.is_control());
-    valid.then(|| text.to_owned())
 }
 
 /// whether github's answer is its rate limit, a 403 or 429 whose message says so.

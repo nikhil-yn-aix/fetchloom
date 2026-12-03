@@ -3,7 +3,7 @@
 the pilot runs one round of every case and tool, with no warmup, and one live round. each row's
 run_seconds is what the run cost the whole run, its untimed work included. the real run gives every arm
 5 rounds and a warmup, and fetchloom, its control and each comparator the pilot freezes 5 rounds more
-in a headline case; a live service costs its reference download once and 10 rounds of both tools. a
+in a headline case, or 10 more when the projection with them still fits the main block, decided here once; a live service costs its reference download once and 10 rounds of both tools. a
 poor run's timed part is taken as proportional to the size that shrinks in it, its untimed work as
 fixed.
 """
@@ -39,9 +39,10 @@ def shrink(scenario, scale):
     return small / large if scenario in ("s1", *fixtures.BROKEN) else few / many
 
 
-def hours(rows, metas, comparators, scale=1):
+def hours(rows, metas, comparators, scale=1, headline=run.HEADLINE_ROUNDS):
     """the projected hours of each part of the real run, from what each pilot run cost and how many
-    runs the real run gives its arm, the poor link's at the sizes `scale` gives."""
+    runs the real run gives its arm, `headline` for a headline case's longer arms, the poor link's at
+    the sizes `scale` gives."""
     seconds = defaultdict(float)
     references = {dataset["service"]: dataset.get("reference_seconds") or 0 for meta in metas
                   for dataset in meta.get("datasets") or []}
@@ -60,7 +61,7 @@ def hours(rows, metas, comparators, scale=1):
         cost = row["run_seconds"]
         if row["profile"] == "poor":
             cost += min(row.get("wall_seconds") or 0, cost) * (shrink(row["scenario"], scale) - 1)
-        seconds[part(row["profile"])] += cost * (1 + (run.HEADLINE_ROUNDS if row["tool"] in longer else run.ROUNDS))
+        seconds[part(row["profile"])] += cost * (1 + (headline if row["tool"] in longer else run.ROUNDS))
     if services:
         seconds["live"] += sum(references.get(service, 0) for service in services)
     return {name: value / 3600 for name, value in seconds.items()}
@@ -220,8 +221,15 @@ def rules(rows, metas):
     apart = deferred and total > DEFER_ABOVE
     if apart:
         total -= block
+    # the rounds are decided once, here, from the pilot: the longer ones if the main block, with the same
+    # sizes and deferrals, still fits, and never again once a result exists
+    longer = hours(rows, metas, comparators, scale, run.LONGER_ROUNDS)
+    main = sum(longer.values()) - (longer.get("live", 0) if deferred else 0) - (
+        sum(hours([row for row in rows if row.get("scenario") in APART], metas, comparators, scale, run.LONGER_ROUNDS).values())
+        if apart else 0)
     large, many = fixtures.scaled("poor", scale)
     return dict(comparators=comparators, hours=before, scale=scale, poor_sizes=dict(large_bytes=large, files=many),
+                headline_rounds=run.LONGER_ROUNDS if main <= DEFER_ABOVE else run.HEADLINE_ROUNDS, hours_at_longer_rounds=main,
                 hours_after=after, live="daytime" if deferred else "with the run",
                 live_reason=f"the projection is over {DEFER_ABOVE} hours once the poor sizes shrink" if deferred else None,
                 apart=list(APART) if apart else [], apart_hours=block, total_hours=total)

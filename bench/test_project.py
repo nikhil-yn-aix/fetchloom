@@ -28,6 +28,26 @@ class ProjectionTests(unittest.TestCase):
         self.assertEqual(project.hours([dict(lab("s3", "lan", "curl", 36), warmup=True), dict(lab("s3", "lan", "dvc", 36), run_seconds=None)],
                                        [], {}), {})
 
+    def test_the_headline_rounds_are_15_only_when_the_projection_with_them_fits_the_main_block(self):
+        def rows(filler):
+            # three arms of one headline case at 360 s: 3.3 hours at 10 rounds, 4.8 at 15, and a filler of 6 runs
+            return [lab("s2r", "home", tool, 360) for tool in ("fetchloom", "fetchloom+control", "curl")] + [lab("s3", "lan", "aria2c", filler)]
+
+        fits = project.rules(rows(2220), [])
+        self.assertEqual((fits["headline_rounds"], fits["live"]), (15, "with the run"))
+        self.assertAlmostEqual(fits["hours_at_longer_rounds"], (3 * 360 * 16 + 2220 * 6) / 3600)
+        self.assertLessEqual(fits["hours_at_longer_rounds"], project.DEFER_ABOVE)
+        # the same pilot a little dearer: 10 rounds fit the 8-hour line, 15 would pass 9, so it stays at 10
+        over = project.rules(rows(2820), [])
+        self.assertEqual(over["headline_rounds"], 10)
+        self.assertGreater(over["hours_at_longer_rounds"], project.DEFER_ABOVE)
+        self.assertLessEqual(sum(over["hours_after"].values()), project.SHRINK_ABOVE)
+        # a deferred live part and a block of its own are left out of the main block it is judged by
+        live_row = dict(kind="live", service="kaggle", tool="kagglehub", round=1, status="passed", run_seconds=3600)
+        deferred = project.rules(rows(2820) + [live_row], [])
+        self.assertEqual(deferred["live"], "daytime")
+        self.assertAlmostEqual(deferred["hours_at_longer_rounds"], over["hours_at_longer_rounds"])
+
     def test_a_poor_run_shrinks_its_timed_part_with_the_size_that_shrinks_in_it(self):
         rows = [lab("s1", "poor", "curl", 360), lab("s2r", "poor", "curl", 360)]
         full = project.hours(rows, [], {})["poor"]

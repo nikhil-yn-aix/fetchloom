@@ -70,13 +70,20 @@ def sign_interval(values, level=.95):
     reach the level, never a narrower interval."""
     ordered = sorted(values)
     n = len(ordered)
+    rank = sign_rank(n, level)
+    return [ordered[rank - 1], ordered[n - rank]] if rank else None
+
+
+def sign_rank(n, level=.95):
+    """the largest k whose lower tail, P(Binomial(n, 1/2) <= k - 1), is at most (1 - level) / 2, or 0
+    when no rank is: n is too small to reach the level."""
     rank, below = 0, 0
     for position in range((n + 1) // 2):
         below += math.comb(n, position)
         if below / 2 ** n > (1 - level) / 2:
             break
         rank = position + 1
-    return [ordered[rank - 1], ordered[n - rank]] if rank else None
+    return rank
 
 
 def paired(base, other, key="wall_seconds", *, level=.95, seed, resamples=RESAMPLES):

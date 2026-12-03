@@ -16,13 +16,13 @@ use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
 use url::Url;
 
 use super::failure::Failure;
-use super::google::Environment;
 use super::{Authorized, Net, host};
 use crate::auth::azure::{
     AccountKey, AzureContainer, Sas, SignIn, Storage, account_of, is_container,
 };
 use crate::auth::lease::Lease;
 use crate::error::{Error, Kind};
+use crate::machine::Environment;
 use crate::shown::Shown;
 
 /// the version of azure's API every request to a blob host asks for. without one, a request gets

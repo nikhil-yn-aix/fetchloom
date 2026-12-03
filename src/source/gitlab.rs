@@ -10,7 +10,7 @@ use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use url::Url;
 
-use super::git::{Entry, Held, Listed};
+use super::git::{Entry, Held, Listed, tag_name};
 use super::{Access, Listing, Reference, Remote, Unavailable, invalid, malformed};
 use crate::account::Account;
 use crate::auth::Origin;
@@ -695,14 +695,6 @@ fn address(link: &str) -> Result<Url, &'static str> {
         return Err("its address holds a secret, which fetchloom does not keep");
     }
     Ok(url)
-}
-
-/// a tag as git allows one, never empty and without whitespace or control characters.
-fn tag_name(text: &str) -> Option<String> {
-    let valid = !text.is_empty()
-        && text.len() <= 255
-        && !text.chars().any(|c| c.is_whitespace() || c.is_control());
-    valid.then(|| text.to_owned())
 }
 
 /// a commit as gitlab's api gives it.

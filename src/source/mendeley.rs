@@ -12,11 +12,8 @@ use url::Url;
 use super::{Access, Listing, Reference, Remote, Unavailable, invalid, malformed};
 use crate::digest::Sha256;
 use crate::error::{Error, Kind};
+use crate::name::LONGEST_PATH;
 use crate::net::{Api, Response};
-
-/// the longest path a folder may have, in bytes, as for an archive's entries: linux takes no
-/// longer one.
-const LONGEST_PATH: usize = 4096;
 
 const SITE: &str = "https://data.mendeley.com";
 

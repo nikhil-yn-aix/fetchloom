@@ -19,7 +19,6 @@ mod urls;
 #[cfg(test)]
 mod link_tests;
 
-use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -48,6 +47,7 @@ pub(crate) use upkeep::Object;
 pub(crate) use upkeep::{Checked, Freed, GRACE, Needed, Scan, Unfinished};
 
 use crate::digest::{self, Block, Md5, Sha256};
+use crate::machine::{Var, folder_var};
 use crate::place::{FolderUse, found_folder, real_folder};
 use crate::volume::{
     Volume, is_plain, name_count, open_unfollowed, read_unfollowed, refuses_links,
@@ -902,31 +902,24 @@ fn recorded_url_matches(recorded: &str, url: &str) -> bool {
 impl Cache {
     /// the cache folder: `FETCHLOOM_CACHE` when set, else `configured`, the folder the settings
     /// file names, else the platform's cache folder.
-    pub(crate) fn locate(
-        var: &dyn Fn(&str) -> Option<OsString>,
-        configured: Option<&Path>,
-    ) -> Option<PathBuf> {
-        let set = |name: &str| {
-            var(name)
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        };
-        if let Some(path) = set("FETCHLOOM_CACHE") {
+    pub(crate) fn locate(var: Var<'_>, configured: Option<&Path>) -> Option<PathBuf> {
+        if let Some(path) = folder_var(var, "FETCHLOOM_CACHE") {
             return Some(path);
         }
         if let Some(path) = configured {
             return Some(path.to_path_buf());
         }
         if cfg!(windows) {
-            set("LOCALAPPDATA").map(|path| path.join("fetchloom"))
+            folder_var(var, "LOCALAPPDATA").map(|path| path.join("fetchloom"))
         } else if cfg!(target_os = "macos") {
             // where macos keeps caches, which time machine skips
-            set("HOME").map(|home| home.join("Library").join("Caches").join("fetchloom"))
+            folder_var(var, "HOME")
+                .map(|home| home.join("Library").join("Caches").join("fetchloom"))
         } else {
             // the XDG spec has a relative value ignored, which would put a cache in every folder
-            set("XDG_CACHE_HOME")
+            folder_var(var, "XDG_CACHE_HOME")
                 .filter(|path| path.is_absolute())
-                .or_else(|| set("HOME").map(|home| home.join(".cache")))
+                .or_else(|| folder_var(var, "HOME").map(|home| home.join(".cache")))
                 .map(|path| path.join("fetchloom"))
         }
     }
@@ -1857,6 +1850,8 @@ fn sync_publication(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::ffi::OsString;
+
     use super::*;
 
     pub(crate) fn cache() -> (tempfile::TempDir, Cache) {

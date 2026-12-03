@@ -2,11 +2,10 @@
 //! every request for huggingface.co to the mirror it names, while data.lock keeps huggingface.co
 //! links, so a teammate without the variable gets the same files from huggingface.co.
 
-use std::ffi::OsString;
-
 use url::Url;
 
 use crate::error::{Error, Kind};
+use crate::machine::Var;
 
 /// where hugging face's own links point.
 const HUB: &str = "https://huggingface.co";
@@ -26,7 +25,7 @@ impl Endpoint {
     ///
     /// a value that is no http or https address of a host, or one holding a login, a query or a
     /// fragment, which no mirror's address needs.
-    pub(crate) fn read(var: &dyn Fn(&str) -> Option<OsString>) -> Result<Option<Endpoint>, Error> {
+    pub(crate) fn read(var: Var<'_>) -> Result<Option<Endpoint>, Error> {
         let Some(value) = var("HF_ENDPOINT").filter(|value| !value.is_empty()) else {
             return Ok(None);
         };

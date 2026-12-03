@@ -323,7 +323,6 @@ fn a_unix_sum_line_is_refused_as_a_sum_fetchloom_cannot_check() {
 /// a list gives no path or link longer than data.lock keeps.
 #[test]
 fn a_list_bounds_its_paths_and_links_as_data_lock_does() {
-    assert_eq!(LONGEST_PATH, crate::project::lock::lists::LONGEST_PATH);
     assert_eq!(LONGEST_LINK, crate::project::lock::lists::LONGEST_URL);
 }
 

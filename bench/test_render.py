@@ -341,6 +341,9 @@ class PageTests(Quiet):
         page = self.render(rows, dict(kind="live", quick=False, datasets=datasets))
         self.assertIn("## live services, on this machine's datacenter link\n", page)
         self.assertIn("in alternating order (ABBA)", page)
+        self.assertIn("\ndataverse's full dataset is not in the real run: it holds a tabular file that dataverse ingested, which "
+                      "fetchloom takes as the original TSV and datahugger as the ingested TAB, so no pair of runs could pass the shared "
+                      "check.\n", page)
         self.assertNotIn("without ratios", page)
         self.assertIn("| tool | median | min to max | time over fetchloom's, 95% interval | paired rounds | CPU |", page)
         self.assertIn("| zenodo_get | 2.00 s | 2.00 s to 6.00 s | 2.00 [2.00, 2.00] | 10 |", page)
@@ -596,6 +599,26 @@ class PageTests(Quiet):
         texts = [element.text for element in ET.parse(cards / "hero-s1-home-ext4.svg").iter("{http://www.w3.org/2000/svg}text")]
         self.assertEqual(texts[2], "pooch flushes nothing; its time is its calls in a warm interpreter, import left out")
         self.assertIn("verdict (headline, 99.375% interval)", page)
+
+    def test_headline_arms_of_15_rounds_say_so_and_one_wrong_round_of_fifteen_does_not_stop_a_verdict(self):
+        rows = headline_rows(rounds=15, curl=2)
+        page = self.render(rows, lab_meta(rows, rounds=15, headline_rounds=15, comparators={"ext4/home/s1": "curl"}))
+        self.assertIn("run 10 rounds more, so each verdict rests on 15 pairs, a number the pilot's projection decided once, before "
+                      "any main-run result, and no round is added after one.", page)
+        self.assertIn("with 15 pairs it runs from the 2nd smallest ratio to the 2nd largest, so a verdict tolerates 1 round on the "
+                      "wrong side. the control arm's interval is 95%, from its 15 pairs", page)
+        self.assertIn("run 5 rounds more, so each verdict rests on 10 pairs", render.method({}))
+        self.assertIn("runs from the smallest of the ratios to the largest, so a verdict needs every round to agree", render.method({}))
+        with self.assertRaisesRegex(ValueError, "different headline rounds"):
+            render.headline_rounds([dict(headline_rounds=15), dict(headline_rounds=10)])
+        # one round of fifteen in the rival's favour leaves the second smallest ratio above 1.05; at ten it would not
+        def odd(rounds):
+            return headline_rows(rounds=rounds) + [lab_row(scenario="s1", profile="home", quick=False, round=n, tool="curl",
+                                                           wall_seconds=.9 if n == 1 else 2) for n in range(1, rounds + 1)]
+        won = VerdictTests.judged(self, odd(15), comparator="curl", planned=15)["comparisons"]["curl"]
+        self.assertEqual((won["word"], [round(bound, 9) for bound in won["interval"]]), ("fetchloom faster", [2, 2]))
+        stopped = VerdictTests.judged(self, odd(10), comparator="curl")["comparisons"]["curl"]
+        self.assertEqual((stopped["word"], round(stopped["interval"][0], 9)), ("inconclusive", .9))
 
     def test_a_no_op_says_what_each_tool_checks(self):
         page = self.render([lab_row(scenario="s6"), lab_row(scenario="s6", tool="pooch", wall_seconds=3)], dict(kind="lab", quick=True))

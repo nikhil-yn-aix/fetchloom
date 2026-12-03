@@ -84,10 +84,8 @@ impl Watch {
     /// the watch windows needs. in a debug build `FETCHLOOM_TEST_STALL` sets its limit in looks,
     /// on any system, and makes every call hang, for CLI tests.
     fn chosen() -> Option<Watch> {
-        #[cfg(debug_assertions)]
-        if let Some(looks) = std::env::var("FETCHLOOM_TEST_STALL")
-            .ok()
-            .and_then(|text| text.parse().ok())
+        if let Some(looks) = crate::machine::pretended("FETCHLOOM_TEST_STALL")
+            .and_then(|looks| u32::try_from(looks).ok())
         {
             return Some(Watch::new(looks, true));
         }

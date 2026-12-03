@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use super::{Outcome, Report, State, agree, answered_no};
 use crate::account::Account;
 use crate::auth::cookies::{self, Picked, Why};
-use crate::auth::site::{self, Saved, Taken};
+use crate::auth::site::{self, Saved, Taken, moment};
 use crate::auth::{self, Origin, store};
 use crate::cli::Context;
 use crate::cli::args::{Login, Logout};
@@ -859,8 +859,6 @@ fn described(saved: &Saved) -> String {
         ),
     }
 }
-
-use crate::auth::site::moment;
 
 /// when `seconds` after 1970 is, next to `now`: its date, as `2026-12-01`, or on the same day
 /// its time, as `today at 14:30 UTC`.

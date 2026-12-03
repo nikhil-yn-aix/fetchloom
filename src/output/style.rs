@@ -1,10 +1,11 @@
 //! what the terminal can show, decided once when the program starts.
 
-use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::sync::OnceLock;
 
 use anstyle::{Ansi256Color, AnsiColor, Color, RgbColor};
+
+use crate::machine::Var;
 
 /// what a color means, the same wherever it appears.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,7 +75,7 @@ impl Theme {
 
     /// the theme a terminal suits: the dark one where it draws any color and its background is
     /// known or assumed dark, the light one on a light background, and its own colors elsewhere.
-    fn detect(var: &dyn Fn(&str) -> Option<OsString>) -> Theme {
+    fn detect(var: Var<'_>) -> Theme {
         if !full_color(var) {
             return Theme::Ansi;
         }
@@ -88,7 +89,7 @@ impl Theme {
 }
 
 /// terminals that draw any of sixteen million colors rather than a fixed sixteen.
-fn full_color(var: &dyn Fn(&str) -> Option<OsString>) -> bool {
+fn full_color(var: Var<'_>) -> bool {
     let program = var("TERM_PROGRAM").unwrap_or_default();
     var("COLORTERM").is_some_and(|value| value == "truecolor" || value == "24bit")
         || var("WT_SESSION").is_some()
@@ -291,13 +292,13 @@ impl Style {
     }
 }
 
-fn is_interactive(terminal: bool, var: &dyn Fn(&str) -> Option<OsString>) -> bool {
+fn is_interactive(terminal: bool, var: Var<'_>) -> bool {
     terminal && !marks("CI", var) && var("TERM").is_none_or(|v| v != "dumb") && !by_agent(var)
 }
 
 /// whether `FETCHLOOM_ACCESSIBLE` is on at a terminal, `TERM=dumb` included, outside CI and
 /// coding agents, which a question would leave waiting.
-fn is_accessible(terminal: bool, var: &dyn Fn(&str) -> Option<OsString>) -> bool {
+fn is_accessible(terminal: bool, var: Var<'_>) -> bool {
     terminal
         && crate::machine::is_on(var, "FETCHLOOM_ACCESSIBLE")
         && !marks("CI", var)
@@ -306,7 +307,7 @@ fn is_accessible(terminal: bool, var: &dyn Fn(&str) -> Option<OsString>) -> bool
 
 /// whether `name`, a variable a CI service or a coding agent sets, marks this run: any value but
 /// empty, false or 0, so a service's own word counts too, as drone's `CI=drone` does.
-fn marks(name: &str, var: &dyn Fn(&str) -> Option<OsString>) -> bool {
+fn marks(name: &str, var: Var<'_>) -> bool {
     !matches!(
         crate::machine::switched(name, var(name).as_deref()),
         Ok(None | Some(false))
@@ -329,15 +330,11 @@ const AGENT_VARIABLES: [&str; 10] = [
 ];
 
 /// whether a coding agent runs this command, which then gets no questions, colors or animation.
-pub(crate) fn by_agent(var: &dyn Fn(&str) -> Option<OsString>) -> bool {
+pub(crate) fn by_agent(var: Var<'_>) -> bool {
     AGENT_VARIABLES.iter().any(|name| marks(name, var))
 }
 
-fn wants_color(
-    choice: ColorChoice,
-    terminal: bool,
-    var: &dyn Fn(&str) -> Option<OsString>,
-) -> bool {
+fn wants_color(choice: ColorChoice, terminal: bool, var: Var<'_>) -> bool {
     match choice {
         ColorChoice::Always => return true,
         ColorChoice::Never => return false,
@@ -363,7 +360,7 @@ fn wants_color(
 
 /// terminals known to draw OSC 8 links. there is no way to ask a terminal, so anything else,
 /// including a multiplexer that may drop the sequence, gets the plain address.
-fn makes_links(var: &dyn Fn(&str) -> Option<OsString>) -> bool {
+fn makes_links(var: Var<'_>) -> bool {
     if var("TMUX").is_some() || var("STY").is_some() {
         return false;
     }
@@ -380,7 +377,7 @@ fn makes_links(var: &dyn Fn(&str) -> Option<OsString>) -> bool {
         || var("TERM").is_some_and(|term| term == "xterm-kitty")
 }
 
-fn wants_unicode(terminal: bool, var: &dyn Fn(&str) -> Option<OsString>) -> bool {
+fn wants_unicode(terminal: bool, var: Var<'_>) -> bool {
     if var("TERM").is_some_and(|v| v == "dumb") {
         return false;
     }
@@ -404,6 +401,8 @@ fn wants_unicode(terminal: bool, var: &dyn Fn(&str) -> Option<OsString>) -> bool
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+
     use super::*;
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {

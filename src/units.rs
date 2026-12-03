@@ -43,6 +43,16 @@ pub(crate) fn size(bytes: u64) -> String {
     }
 }
 
+/// `bytes` in words, exact to the byte when `other` would read the same once rounded, so a need
+/// just past the room never reads as the room itself.
+pub(crate) fn size_beside(bytes: u64, other: u64) -> String {
+    if size(bytes) == size(other) {
+        count(bytes, "byte", "bytes")
+    } else {
+        size(bytes)
+    }
+}
+
 /// a rate in binary units per second: `84.0 MiB/s`, or `<1 B/s` for bytes that came slower than
 /// one a second, which is not no rate at all.
 pub(crate) fn rate(bytes: u64, elapsed: Duration) -> String {
@@ -434,6 +444,14 @@ pub(crate) fn nanos(time: SystemTime) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a changed size reads exact to the byte when both sizes round alike.
+    #[test]
+    fn a_changed_size_reads_exact_when_rounding_hides_it() {
+        assert_eq!(size_beside(1_048_577, 1_048_576), "1,048,577 bytes");
+        assert_eq!(size_beside(12, 10), "12 B");
+        assert_eq!(size_beside(2 << 20, 1 << 20), "2.0 MiB");
+    }
 
     /// runs of digits count by their value, so a tenth note follows the second, and names that
     /// differ elsewhere keep their byte order.

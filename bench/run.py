@@ -22,9 +22,11 @@ import lab
 import tools
 
 # measured rounds after one warmup: every arm runs ROUNDS, and in a headline case fetchloom, its
-# control and the frozen rival run on to HEADLINE_ROUNDS, so each verdict rests on 10 pairs
+# control and the frozen rival run on to HEADLINE_ROUNDS, so each verdict rests on that many pairs: 10, or
+# LONGER_ROUNDS when the pilot's projection fits the main block with them, decided once by project.py
 ROUNDS = 5
 HEADLINE_ROUNDS = 10
+LONGER_ROUNDS = 15
 # s10's link drops this many seconds into the download, for this many seconds
 LINK_DROP = (10, 10)
 TIME = "/usr/bin/time"
@@ -681,6 +683,9 @@ def arguments():
     parser.add_argument("--scenarios", type=lambda x: csv_choices(x, fixtures.ALL_SCENARIOS), default=list(fixtures.ALL_SCENARIOS))
     parser.add_argument("--fs", type=lambda x: csv_choices(x, ("ext4", "xfs")), default=["ext4", "xfs"])
     parser.add_argument("--rounds", type=int)
+    parser.add_argument("--headline-rounds", type=int, choices=(HEADLINE_ROUNDS, LONGER_ROUNDS), default=HEADLINE_ROUNDS,
+                        help="the rounds fetchloom, its control and each frozen comparator run in a headline case, "
+                             "as project.py decided once from the pilot; never changed after a result exists")
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--poor-scale", type=scale_choice, default=1,
                         help="shrink the poor link's sizes by this factor, as project.py decides from the pilot")
@@ -768,7 +773,7 @@ def rounds_of(args, fs, case, names):
         return {name: 1 if args.quick else args.rounds for name in names}
     key = f"{fs}/{case['profile']}/{case['id']}"
     longer = (tools.Fetchloom.name, CONTROL, *args.comparators.get(key, [])) if tuple(key.split("/")) in fixtures.HEADLINE else ()
-    return {name: HEADLINE_ROUNDS if name in longer else ROUNDS for name in names}
+    return {name: getattr(args, "headline_rounds", HEADLINE_ROUNDS) if name in longer else ROUNDS for name in names}
 
 
 def estimate(args, adapters, cases):
@@ -840,7 +845,7 @@ def main():
     lock, adapters, cases = whole_run(parser, args)
     server_cpus = lab.pin_server(args.server_cpus or args.cpus)
     meta = metadata(args, adapters)
-    meta.update(cpu_affinity=list(args.cpus), nginx_cpu_affinity=server_cpus)
+    meta.update(cpu_affinity=list(args.cpus), nginx_cpu_affinity=server_cpus, headline_rounds=args.headline_rounds)
     meta["estimated_seconds"] = estimate(args, adapters, cases)
     print(f"estimated timed work plus warmups: {meta['estimated_seconds'] / 3600:.1f} hours; preparation is additional", flush=True)
     failures = sum(measure_case(args, fs, specification, adapters, meta) for fs in args.fs for specification in cases)

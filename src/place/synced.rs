@@ -2,10 +2,11 @@
 //! break hardlinks or upload each link as a whole file, so files placed there are copied.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
+
+use crate::machine::Var;
 
 /// each folder's sync client as this run first found it, once [`remember`] was called.
 static CLIENTS: OnceLock<Clients> = OnceLock::new();
@@ -55,7 +56,7 @@ fn remembered(
 /// table of mounted filesystems, in the form of linux's /proc/self/mounts.
 pub(super) fn client(
     folder: &Path,
-    var: &dyn Fn(&str) -> Option<OsString>,
+    var: Var<'_>,
     mounts: &dyn Fn() -> Option<String>,
 ) -> Option<&'static str> {
     let folder = resolved(folder);
@@ -140,7 +141,7 @@ fn resolved(path: &Path) -> PathBuf {
 }
 
 /// the folders each sync client owns on this machine, as far as can be told without asking it.
-fn roots(var: &dyn Fn(&str) -> Option<OsString>) -> Vec<(PathBuf, &'static str)> {
+fn roots(var: Var<'_>) -> Vec<(PathBuf, &'static str)> {
     let path = |name: &str| {
         var(name)
             .filter(|value| !value.is_empty())
@@ -239,6 +240,8 @@ fn same(a: Component<'_>, b: Component<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+
     use super::*;
 
     /// a mount table that says nothing, as on a system without one.

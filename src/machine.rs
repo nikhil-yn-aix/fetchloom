@@ -6,7 +6,7 @@ use std::ffi::{OsStr, OsString};
 #[cfg(any(target_os = "linux", test))]
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::error::{Error, Kind};
 
@@ -396,6 +396,10 @@ fn runnable(program: &Path) -> bool {
 /// reads the environment, so tests can give each run its own.
 pub(crate) type Var<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
+/// an environment kept by a client that outlives the call that made it, which may be read from any
+/// thread.
+pub(crate) type Environment = Arc<dyn Fn(&str) -> Option<OsString> + Send + Sync>;
+
 /// the environment of this process, the one `Var` most callers want.
 pub(crate) fn env(name: &str) -> Option<OsString> {
     std::env::var_os(name)
@@ -409,35 +413,32 @@ pub(crate) fn set(var: Var<'_>, name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// a variable as a folder, when it is set and not empty.
+pub(crate) fn folder_var(var: Var<'_>, name: &str) -> Option<PathBuf> {
+    var(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 /// the home folder `var` names: `USERPROFILE`, else `HOME`, on windows; `HOME` elsewhere.
 pub(crate) fn home(var: Var<'_>) -> Option<PathBuf> {
-    let set = |name: &str| {
-        var(name)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
     if cfg!(windows) {
-        set("USERPROFILE").or_else(|| set("HOME"))
+        folder_var(var, "USERPROFILE").or_else(|| folder_var(var, "HOME"))
     } else {
-        set("HOME")
+        folder_var(var, "HOME")
     }
 }
 
 /// fetchloom's folder for settings, where each system keeps a program's settings.
 pub(crate) fn settings_folder(var: Var<'_>) -> Option<PathBuf> {
-    let set = |name: &str| {
-        var(name)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
     if cfg!(windows) {
-        return set("APPDATA").map(|appdata| appdata.join("fetchloom"));
+        return folder_var(var, "APPDATA").map(|appdata| appdata.join("fetchloom"));
     }
     if cfg!(target_os = "macos") {
         return home(var).map(|home| home.join("Library/Application Support/fetchloom"));
     }
     // the XDG spec has a relative value ignored, which would move the file with the working folder
-    set("XDG_CONFIG_HOME")
+    folder_var(var, "XDG_CONFIG_HOME")
         .filter(|path| path.is_absolute())
         .or_else(|| home(var).map(|home| home.join(".config")))
         .map(|config| config.join("fetchloom"))
@@ -449,21 +450,16 @@ pub(crate) fn settings_folder(var: Var<'_>) -> Option<PathBuf> {
 /// without a home. it lives apart from a cache a person names, which a lab may share between
 /// machines of different speeds.
 pub(crate) fn state_folder(var: Var<'_>) -> Option<PathBuf> {
-    let set = |name: &str| {
-        var(name)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
     if cfg!(windows) {
-        return set("LOCALAPPDATA").map(|local| local.join("fetchloom").join(STATE));
+        return folder_var(var, "LOCALAPPDATA").map(|local| local.join("fetchloom").join(STATE));
     }
     if cfg!(target_os = "macos") {
-        return set("HOME").map(|home| home.join("Library/Application Support/fetchloom"));
+        return home(var).map(|home| home.join("Library/Application Support/fetchloom"));
     }
     // the XDG spec has a relative value ignored, which would move the file with the working folder
-    set("XDG_STATE_HOME")
+    folder_var(var, "XDG_STATE_HOME")
         .filter(|path| path.is_absolute())
-        .or_else(|| set("HOME").map(|home| home.join(".local").join("state")))
+        .or_else(|| home(var).map(|home| home.join(".local").join("state")))
         .map(|state| state.join("fetchloom"))
 }
 

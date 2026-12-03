@@ -2,6 +2,9 @@
 //! behind hardlinks someone edited. every path here is a path in the project, with `/` between
 //! names, unless a doc says otherwise.
 
+#[cfg(target_os = "linux")]
+mod at;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -1863,9 +1866,6 @@ pub(crate) fn audit(project: &Project, survey: &Survey, cache: &Cache) -> Result
     }
     Ok(())
 }
-
-#[cfg(target_os = "linux")]
-mod at;
 
 #[cfg(test)]
 mod tests;

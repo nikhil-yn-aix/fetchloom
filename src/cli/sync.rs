@@ -41,6 +41,10 @@ use crate::source::list::Checksum;
 use crate::source::{self, Listing, Parsed, Reference, Remote, local};
 use crate::units;
 
+pub(super) use draft::{
+    filter, tell_unmatched_excludes, unmatched_exclude, unmatched_said, without_files,
+};
+
 /// the most of a title the `Resolved` line shows.
 const TITLE: usize = 50;
 
@@ -2810,10 +2814,6 @@ fn first_pin(
         facts.join(" · ")
     )
 }
-
-pub(super) use draft::{
-    filter, tell_unmatched_excludes, unmatched_exclude, unmatched_said, without_files,
-};
 
 /// resolves a reference, with progress or plain lines while its source takes its time, listing
 /// only the folders that may hold a file the `select` patterns match where the source can, and

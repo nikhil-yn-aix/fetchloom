@@ -1,12 +1,12 @@
 //! the optional ceiling on local worker groups.
 
-use std::ffi::OsString;
 use std::io;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, ScopedJoinHandle};
 
 use crate::error::{Error, Kind};
+use crate::machine::Var;
 
 /// the processor count as the run read it once, after [`remember_processors`]; none where the
 /// system could not say.
@@ -37,7 +37,7 @@ pub(crate) fn available_parallelism() -> io::Result<NonZeroUsize> {
 pub(crate) struct Threads(Option<NonZeroUsize>);
 
 impl Threads {
-    pub(crate) fn read(var: &dyn Fn(&str) -> Option<OsString>) -> Result<Threads, Error> {
+    pub(crate) fn read(var: Var<'_>) -> Result<Threads, Error> {
         let Some(value) = var("FETCHLOOM_THREADS").filter(|value| !value.is_empty()) else {
             return Ok(Self::default());
         };

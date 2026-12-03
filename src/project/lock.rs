@@ -223,7 +223,10 @@ impl Budget {
         }
         // what is not read yet would take more still
         let (need, room) = (with_manifest(self.need), with_manifest(self.room));
-        let (need, room) = (sized(need, room), sized(room, need));
+        let (need, room) = (
+            crate::units::size_beside(need, room),
+            crate::units::size_beside(room, need),
+        );
         let error = Error::new(
             Kind::LocalIo,
             format!(
@@ -345,8 +348,8 @@ fn too_big(what: &str, need: u64, room: u64) -> Error {
         Kind::LocalIo,
         format!(
             "reading {what} takes about {} of memory, more than the {} this container leaves fetchloom",
-            sized(need, room),
-            sized(room, need)
+            crate::units::size_beside(need, room),
+            crate::units::size_beside(room, need)
         ),
     ))
 }
@@ -355,16 +358,6 @@ fn too_big(what: &str, need: u64, room: u64) -> Error {
 /// it again: a message names what the container leaves, and the manifest's part as a detail.
 fn with_manifest(bytes: u64) -> u64 {
     bytes.saturating_add(HELD.load(Ordering::Relaxed))
-}
-
-/// `size` in words, exact to the byte when `other` would read the same once rounded, so a need
-/// just past the room never reads as the room itself.
-fn sized(size: u64, other: u64) -> String {
-    if crate::units::size(size) == crate::units::size(other) {
-        crate::units::count(size, "byte", "bytes")
-    } else {
-        crate::units::size(size)
-    }
 }
 
 /// what to do about a data.lock holding a field or a value this fetchloom does not know.

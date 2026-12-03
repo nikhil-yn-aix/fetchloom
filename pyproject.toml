@@ -11,7 +11,7 @@ license = "Apache-2.0"
 # release builds write THIRD-PARTY-LICENSES first; maturin leaves it out where it is absent
 license-files = ["LICENSE", "THIRD-PARTY-LICENSES"]
 authors = [{ name = "Nikhil Y N" }]
-keywords = ["data", "datasets", "reproducibility", "research"]
+keywords = ["dataset", "research", "reproducibility", "download", "lockfile"]
 classifiers = [
     "Environment :: Console",
     "Operating System :: MacOS",

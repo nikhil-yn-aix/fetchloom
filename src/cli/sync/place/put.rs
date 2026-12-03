@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::ops::AddAssign;
 use std::path::Path;
 
 use super::placed;
@@ -23,6 +24,16 @@ pub(super) struct Tally {
     pub(super) copied: u64,
     /// copies of files that could have been links, unlike those `copy = true` asks for.
     pub(super) unlinked: u64,
+}
+
+impl AddAssign for Tally {
+    fn add_assign(&mut self, other: Tally) {
+        self.files += other.files;
+        self.clones += other.clones;
+        self.links += other.links;
+        self.copied += other.copied;
+        self.unlinked += other.unlinked;
+    }
 }
 
 /// places every file in `todo` and records each in `state`, counting in `work` each method and the
@@ -47,12 +58,7 @@ pub(super) fn put_all<'t>(
         let (counted, first_failure) =
             put_batch(project, placer, cache, &batch, state, checked, work);
         for (dataset, tally) in counted {
-            let sum = tallies.entry(dataset).or_default();
-            sum.files += tally.files;
-            sum.clones += tally.clones;
-            sum.links += tally.links;
-            sum.copied += tally.copied;
-            sum.unlinked += tally.unlinked;
+            *tallies.entry(dataset).or_default() += tally;
         }
         failure = failure.or(first_failure);
     }

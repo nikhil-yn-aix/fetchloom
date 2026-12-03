@@ -275,8 +275,8 @@ impl Lack {
                 Kind::IntegrityMismatch,
                 format!(
                     "{host} serves {} where data.lock pins {}",
-                    sized(size, pinned),
-                    sized(pinned, size)
+                    crate::units::size_beside(size, pinned),
+                    crate::units::size_beside(pinned, size)
                 ),
             ),
             Lack::Restated { checksum, host, .. } => Error::new(
@@ -292,15 +292,6 @@ impl Lack {
                 "it was imported from files, and no mirror holds it",
             ),
         }
-    }
-}
-
-/// `size` in words, exact to the byte when `other` would read the same once rounded.
-fn sized(size: u64, other: u64) -> String {
-    if crate::units::size(size) == crate::units::size(other) {
-        crate::units::count(size, "byte", "bytes")
-    } else {
-        crate::units::size(size)
     }
 }
 

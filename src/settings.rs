@@ -691,7 +691,7 @@ impl Settings {
             data_links: data_links(&given)?,
             web_archives: boolean(&given, "web_archives", true)?,
             push_to: push_target(&given, "push_to")?,
-            cache_budget: optional_size(&given, "cache_budget", "for no budget")?,
+            cache_budget: optional_size(&given, "cache_budget", "for no budget", SIZE)?,
             rate: rate(&given)?,
             memory,
             steady_memory: steady.value,
@@ -1100,9 +1100,18 @@ fn size(given: &Given<'_>, key: &str, default: Set<u64>) -> Result<Set<u64>, Err
         })
 }
 
+/// what a size is for most settings.
+const SIZE: &str = "a size such as 512M or 4G";
+
 /// the byte size `key` holds, such as `20G`, or none when it is unset or empty, which `unset`
-/// says the meaning of, as `for no budget`.
-fn optional_size(given: &Given<'_>, key: &str, unset: &str) -> Result<Set<Option<u64>>, Error> {
+/// says the meaning of, as `for no budget`. `how` says what a size is for `key`, as `a size such
+/// as 512M or 4G`.
+fn optional_size(
+    given: &Given<'_>,
+    key: &str,
+    unset: &str,
+    how: &str,
+) -> Result<Set<Option<u64>>, Error> {
     let Some((text, origin, named)) = given.get(key) else {
         return Ok(Set::default(None));
     };
@@ -1112,211 +1121,154 @@ fn optional_size(given: &Given<'_>, key: &str, unset: &str) -> Result<Set<Option
             origin,
         })
         .map_err(|message| {
-            Error::new(Kind::Usage, message).help(format!(
-                "{} {unset}, or set it to a size such as 512M or 4G",
-                undo(origin, key)
-            ))
+            Error::new(Kind::Usage, message)
+                .help(format!("{} {unset}, or set it to {how}", undo(origin, key)))
         })
 }
 
 /// the bytes a second `rate` holds, such as `500K`, or none for no cap.
 fn rate(given: &Given<'_>) -> Result<Set<Option<u64>>, Error> {
-    let Some((text, origin, named)) = given.get("rate") else {
-        return Ok(Set::default(None));
+    let how = "bytes a second such as 500K or 2.5M";
+    optional_size(given, "rate", "for no cap", how)
+}
+
+/// what a list setting says when one of its entries is no good.
+struct Entries<'a> {
+    /// what an entry should be, as `an origin such as http://lab.local:8080`.
+    wanted: &'a str,
+    /// what clearing the setting does, as `to allow none`.
+    none: &'a str,
+    /// how to write the entries, after `list`.
+    how: &'a str,
+    /// an entry as a message may repeat it, with any login in it masked.
+    shown: fn(&str) -> String,
+}
+
+/// the entries `key` lists, separated by commas, each read by `parse`, and a later one that is
+/// `same` as an earlier one left out. none when it is unset or empty.
+fn listed<T>(
+    given: &Given<'_>,
+    key: &str,
+    entries: &Entries<'_>,
+    parse: impl Fn(&str) -> Option<T>,
+    same: impl Fn(&T, &T) -> bool,
+) -> Result<Set<Vec<T>>, Error> {
+    let Some((given_entries, origin, named)) = given.list(key) else {
+        return Ok(Set::default(Vec::new()));
     };
-    sized(&named, &text)
-        .map(|value| Set {
-            value: Some(value),
-            origin,
-        })
-        .map_err(|message| {
-            Error::new(Kind::Usage, message).help(format!(
-                "{} for no cap, or set it to bytes a second such as 500K or 2.5M",
-                undo(origin, "rate")
-            ))
-        })
+    let mut kept: Vec<T> = Vec::new();
+    for entry in given_entries
+        .iter()
+        .map(|entry| entry.trim())
+        .filter(|entry| !entry.is_empty())
+    {
+        let Some(item) = parse(entry) else {
+            return Err(Error::new(
+                Kind::Usage,
+                format!(
+                    "{named} holds \"{}\", which is not {}",
+                    (entries.shown)(entry),
+                    entries.wanted
+                ),
+            )
+            .help(format!(
+                "{} {}, or list {}, separated by commas",
+                undo(origin, key),
+                entries.none,
+                entries.how
+            )));
+        };
+        if !kept.iter().any(|listed| same(listed, &item)) {
+            kept.push(item);
+        }
+    }
+    Ok(Set {
+        value: kept,
+        origin,
+    })
 }
 
 /// the origins `key` lists, separated by commas: each a scheme, a host and a port when it is not
 /// the usual one, without a path. none when it is unset or empty.
 fn origins(given: &Given<'_>, key: &str) -> Result<Set<Vec<url::Origin>>, Error> {
-    let Some((entries, origin, named)) = given.list(key) else {
-        return Ok(Set::default(Vec::new()));
+    let entries = Entries {
+        wanted: "an origin such as http://lab.local:8080",
+        none: "to allow none",
+        how: "origins as a scheme, a host and a port when it is not the usual one, such as http://lab.local:8080",
+        shown: crate::shown::mask_typed,
     };
-    let mut origins = Vec::new();
-    for entry in entries
-        .iter()
-        .map(|entry| entry.trim())
-        .filter(|entry| !entry.is_empty())
-    {
-        let url = url::Url::parse(entry).ok().filter(|url| {
-            matches!(url.scheme(), "http" | "https")
-                && url.host_str().is_some_and(|host| !host.is_empty())
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.path() == "/"
-                && url.query().is_none()
-                && url.fragment().is_none()
-        });
-        let Some(url) = url else {
-            return Err(Error::new(
-                Kind::Usage,
-                format!(
-                    "{named} holds \"{}\", which is not an origin such as http://lab.local:8080",
-                    crate::shown::mask_typed(entry)
-                ),
-            )
-            .help(format!(
-                "{} to allow none, or list origins as a scheme, a host and a port when it is not the usual one, such as http://lab.local:8080, separated by commas",
-                undo(origin, key)
-            )));
-        };
-        origins.push(url.origin());
-    }
-    Ok(Set {
-        value: origins,
-        origin,
-    })
+    let parse = |entry: &str| {
+        url::Url::parse(entry)
+            .ok()
+            .filter(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.host_str().is_some_and(|host| !host.is_empty())
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.path() == "/"
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            })
+            .map(|url| url.origin())
+    };
+    // a repeated origin is kept, as it always was
+    listed(given, key, &entries, parse, |_, _| false)
 }
 
 /// the buckets `key` lists, separated by commas: an AWS bucket as `s3://name`, or a bare name,
 /// and one at another S3 service as `s3:https://host:port/name`. none when it is unset or empty.
 fn buckets(given: &Given<'_>, key: &str) -> Result<Set<Vec<Bucket>>, Error> {
-    let Some((entries, origin, named)) = given.list(key) else {
-        return Ok(Set::default(Vec::new()));
+    let entries = Entries {
+        wanted: "a bucket such as s3://lab-data or s3:https://minio.lab:9000/scans",
+        none: "to sign for none",
+        how: "buckets as s3://name, or as s3:https://host:port/name at another S3 service",
+        shown: Bucket::shown,
     };
-    let mut buckets = Vec::new();
-    for entry in entries
-        .iter()
-        .map(|entry| entry.trim())
-        .filter(|entry| !entry.is_empty())
-    {
-        let Some(bucket) = Bucket::parse(entry) else {
-            return Err(Error::new(
-                Kind::Usage,
-                format!(
-                    "{named} holds \"{}\", which is not a bucket such as s3://lab-data or s3:https://minio.lab:9000/scans",
-                    Bucket::shown(entry)
-                ),
-            )
-            .help(format!(
-                "{} to sign for none, or list buckets as s3://name, or as s3:https://host:port/name at another S3 service, separated by commas",
-                undo(origin, key)
-            )));
-        };
-        if !buckets.contains(&bucket) {
-            buckets.push(bucket);
-        }
-    }
-    Ok(Set {
-        value: buckets,
-        origin,
-    })
+    listed(given, key, &entries, Bucket::parse, |a, b| a == b)
 }
 
 /// the cloud storage buckets `key` lists, separated by commas: `gs://name`, or a bare name. none
 /// when it is unset or empty.
 fn gcs_buckets(given: &Given<'_>, key: &str) -> Result<Set<Vec<GcsBucket>>, Error> {
-    let Some((entries, origin, named)) = given.list(key) else {
-        return Ok(Set::default(Vec::new()));
+    let entries = Entries {
+        wanted: "a bucket such as gs://lab-data",
+        none: "to send google credentials to none",
+        how: "buckets as gs://name",
+        shown: crate::shown::mask_typed,
     };
-    let mut buckets = Vec::new();
-    for entry in entries
-        .iter()
-        .map(|entry| entry.trim())
-        .filter(|entry| !entry.is_empty())
-    {
-        let Some(bucket) = GcsBucket::parse(entry) else {
-            return Err(Error::new(
-                Kind::Usage,
-                format!(
-                    "{named} holds \"{}\", which is not a bucket such as gs://lab-data",
-                    crate::shown::mask_typed(entry)
-                ),
-            )
-            .help(format!(
-                "{} to send google credentials to none, or list buckets as gs://name, separated by commas",
-                undo(origin, key)
-            )));
-        };
-        if !buckets.contains(&bucket) {
-            buckets.push(bucket);
-        }
-    }
-    Ok(Set {
-        value: buckets,
-        origin,
-    })
+    listed(given, key, &entries, GcsBucket::parse, |a, b| a == b)
 }
 
 /// the azure containers `key` lists, separated by commas: `azure:account/container`, or a link to
 /// the container, which may carry its SAS as the portal gives one. none when unset or empty.
 fn azure_containers(given: &Given<'_>, key: &str) -> Result<Set<Vec<AzureContainer>>, Error> {
-    let Some((entries, origin, named)) = given.list(key) else {
-        return Ok(Set::default(Vec::new()));
+    let entries = Entries {
+        wanted: "a container such as azure:lab/raw or its link",
+        none: "to send a SAS to none",
+        how: "containers as azure:account/container, or as the container's link with its SAS",
+        shown: crate::shown::mask_typed,
     };
-    let mut containers: Vec<AzureContainer> = Vec::new();
-    for entry in entries
-        .iter()
-        .map(|entry| entry.trim())
-        .filter(|entry| !entry.is_empty())
-    {
-        let Some(container) = AzureContainer::parse(entry) else {
-            return Err(Error::new(
-                Kind::Usage,
-                format!(
-                    "{named} holds \"{}\", which is not a container such as azure:lab/raw or its link",
-                    crate::shown::mask_typed(entry)
-                ),
-            )
-            .help(format!(
-                "{} to send a SAS to none, or list containers as azure:account/container, or as the container's link with its SAS, separated by commas",
-                undo(origin, key)
-            )));
-        };
-        let known = |listed: &AzureContainer| {
-            listed.account() == container.account() && listed.name() == container.name()
-        };
-        if !containers.iter().any(known) {
-            containers.push(container);
-        }
-    }
-    Ok(Set {
-        value: containers,
-        origin,
+    listed(given, key, &entries, AzureContainer::parse, |a, b| {
+        a.account() == b.account() && a.name() == b.name()
     })
 }
 
 /// the google drive folders and files `key` lists, separated by commas: ids, or the links drive
 /// gives when they are shared. none when it is unset or empty.
 fn drive_folders(given: &Given<'_>, key: &str) -> Result<Set<Vec<DriveId>>, Error> {
-    let Some((entries, origin, named)) = given.list(key) else {
-        return Ok(Set::default(Vec::new()));
+    let entries = Entries {
+        wanted: "a google drive folder or file: its id or the link drive gives when you share it",
+        none: "to send google credentials to drive for nothing",
+        how: "ids or sharing links",
+        shown: crate::shown::mask_typed,
     };
-    let mut ids = Vec::new();
-    for entry in entries
-        .iter()
-        .map(|entry| entry.trim())
-        .filter(|entry| !entry.is_empty())
-    {
-        let Some(id) = crate::source::drive::listed(entry) else {
-            return Err(Error::new(
-                Kind::Usage,
-                format!(
-                    "{named} holds \"{}\", which is not a google drive folder or file: its id or the link drive gives when you share it",
-                    crate::shown::mask_typed(entry)
-                ),
-            )
-            .help(format!(
-                "{} to send google credentials to drive for nothing, or list ids or sharing links, separated by commas",
-                undo(origin, key)
-            )));
-        };
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
-    Ok(Set { value: ids, origin })
+    listed(
+        given,
+        key,
+        &entries,
+        crate::source::drive::listed,
+        |a, b| a == b,
+    )
 }
 
 /// the mirrors `key` lists, in order: folders, http or https addresses and S3 buckets. a relative

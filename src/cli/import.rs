@@ -20,6 +20,7 @@ use crate::cache::{Cache, Sealed};
 use crate::digest::Sha256;
 use crate::error::{Error, Kind};
 use crate::glob::Glob;
+use crate::name::LONGEST_PATH;
 use crate::output::{Output, Warning};
 use crate::plan;
 use crate::project::Project;
@@ -738,9 +739,6 @@ pub(super) fn tell_left_out(output: &Output, shown: &str, walked: &Walked, from_
         output.step("Skipped", &said);
     }
 }
-
-/// the longest path a file may have below the folder, in bytes, as an archive's members may.
-const LONGEST_PATH: usize = 4096;
 
 /// the path `typed` names, as [`local::is_path`] reads it: from `here`, from `home` for a leading
 /// `~`, or as a `file:` link gives it, with links followed, since the person named it.

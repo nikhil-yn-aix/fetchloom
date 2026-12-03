@@ -2,9 +2,10 @@
 //! `allowed_origins` may reach private addresses, so a cloned project, a hostile server or a
 //! tampered lock cannot reach into a local network.
 
+mod reach;
+
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -13,7 +14,12 @@ use hyper_util::client::proxy::matcher::Matcher;
 use url::{Host, Url};
 
 use crate::error::Error;
+use crate::machine::Var;
 use crate::shown::Shown;
+
+pub(crate) use reach::Carrier;
+#[cfg(test)]
+use reach::Probe;
 
 /// the origins a person typed, named or allowed, and the proxies this machine sends requests
 /// through.
@@ -453,7 +459,7 @@ const VARIABLES: [[&str; 2]; 3] = [
 /// # Errors
 ///
 /// `usage`, naming the first variable whose value is no proxy address.
-fn named(var: &dyn Fn(&str) -> Option<OsString>) -> Result<Vec<(&'static str, http::Uri)>, Error> {
+fn named(var: Var<'_>) -> Result<Vec<(&'static str, http::Uri)>, Error> {
     let mut named = Vec::new();
     for pair in VARIABLES {
         let Some((name, value)) = pair
@@ -475,7 +481,7 @@ fn named(var: &dyn Fn(&str) -> Option<OsString>) -> Result<Vec<(&'static str, ht
 
 /// whether `NO_PROXY`, or `no_proxy` when it is unset, lists `*`, which reaches every host
 /// without a proxy, as curl reads it.
-fn reaches_all(var: &dyn Fn(&str) -> Option<OsString>) -> bool {
+fn reaches_all(var: Var<'_>) -> bool {
     ["NO_PROXY", "no_proxy"]
         .into_iter()
         .find_map(var)
@@ -551,14 +557,6 @@ fn shown(proxy: &http::Uri) -> Option<String> {
     })
 }
 
-#[cfg(test)]
-mod proxy_tests;
-mod reach;
-
-pub(crate) use reach::Carrier;
-#[cfg(test)]
-use reach::Probe;
-
 impl Proxies {
     /// the proxies in the environment `var` reads and, where reqwest reads them, the system
     /// settings.
@@ -566,7 +564,7 @@ impl Proxies {
     /// # Errors
     ///
     /// `usage` for a proxy variable whose value is no proxy address.
-    pub(crate) fn read(var: &dyn Fn(&str) -> Option<OsString>) -> Result<Proxies, Error> {
+    pub(crate) fn read(var: Var<'_>) -> Result<Proxies, Error> {
         // the matcher takes `*` for every name but no address, as `127.0.0.1`
         let direct = reaches_all(var);
         let matcher = if direct {
@@ -1383,3 +1381,5 @@ mod tests {
 
 #[cfg(test)]
 mod classification;
+#[cfg(test)]
+mod proxy_tests;

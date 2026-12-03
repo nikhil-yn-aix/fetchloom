@@ -618,6 +618,14 @@ pub(super) fn commit_id(text: &str) -> Option<String> {
     valid.then(|| text.to_ascii_lowercase())
 }
 
+/// a tag as git allows one, never empty and without whitespace or control characters.
+pub(super) fn tag_name(text: &str) -> Option<String> {
+    let valid = !text.is_empty()
+        && text.len() <= 255
+        && !text.chars().any(|c| c.is_whitespace() || c.is_control());
+    valid.then(|| text.to_owned())
+}
+
 /// whether `path`, in a repository, lies in `folder`: it is the folder, or it is below it. every
 /// path lies in the top folder, written empty.
 pub(super) fn holds(folder: &str, path: &str) -> bool {

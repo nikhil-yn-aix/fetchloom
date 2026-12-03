@@ -487,6 +487,17 @@ class WholeRunTests(unittest.TestCase):
         meta, rows = self.whole_run([dict(id="s1", profile="home")], "--control", "--only-tools", "fetchloom,curl,aria2c",
                                    comparators={"ext4/home/s1": ["aria2c", "curl"]})
         self.assertEqual(meta["cases"][0]["arm_rounds"], {"fetchloom": 10, "curl": 10, "aria2c": 10, "fetchloom+control": 10})
+        # the pilot's rule can give the headline arms 15, which the run records and plans for those arms alone
+        meta, rows = self.whole_run([dict(id="s1", profile="home"), dict(id="s4", profile="home")], "--control", "--headline-rounds", "15",
+                                   "--only-tools", "fetchloom,curl,aria2c", comparators={"ext4/home/s1": "curl"})
+        self.assertEqual(meta["headline_rounds"], 15)
+        plans = {case["id"]: (case["rounds"], case["arm_rounds"]) for case in meta["cases"]}
+        self.assertEqual(plans, {"s1": (15, {"fetchloom": 15, "curl": 15, "aria2c": 5, "fetchloom+control": 15}),
+                                 "s4": (5, {"fetchloom": 5, "curl": 5, "aria2c": 5})})
+        self.assertEqual(self.whole_run([dict(id="s1", profile="home")], "--only-tools", "fetchloom")[0]["headline_rounds"], 10)
+        # only the two the rule can give are accepted
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            run.arguments().parse_args(["--fetchloom", "x", "--headline-rounds", "12"])
         # --rounds sets every arm's count alike
         meta, rows = self.whole_run([dict(id="s1", profile="home")], "--control", "--rounds", "3")
         self.assertEqual(sorted({(row["tool"], max(r["round"] for r in rows if r["tool"] == row["tool"])) for row in rows}),

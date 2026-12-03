@@ -100,6 +100,17 @@ class PairedTests(unittest.TestCase):
         self.assertEqual([round(math.exp(bound), 9) for bound in ab.sign_interval(odd, family)], [.9, 1.1])
         self.assertEqual(ab.bootstrap(odd, 1729, 2000, family), [math.log(.9)] * 2)
 
+    def test_fifteen_pairs_at_the_family_level_span_the_second_smallest_to_the_second_largest(self):
+        values = [float(n) for n in range(1, 16)]
+        family = 1 - .05 / 8
+        # P(X <= 1) = 16/32768 <= .003125 < P(X <= 2) = 121/32768, so k = 2; at 95% k = 4, P(X <= 3) = 576/32768 <= .025
+        self.assertEqual(ab.sign_interval(values, family), [2, 14])
+        self.assertEqual(ab.sign_interval(values), [4, 12])
+        self.assertEqual((ab.sign_rank(15, family), ab.sign_rank(10, family), ab.sign_rank(8, family)), (2, 1, 0))
+        # one round of fifteen on the wrong side no longer keeps a verdict out
+        bad = [math.log(1.5)] * 14 + [math.log(.9)]
+        self.assertGreater(math.exp(ab.sign_interval(bad, family)[0]), 1.05)
+
     def test_the_interval_covers_the_true_median_at_least_at_its_level(self):
         rng = random.Random(7)
         for level, pairs in ((.95, 10), (.95, 6), (1 - .05 / 8, 10)):

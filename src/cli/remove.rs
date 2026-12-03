@@ -338,19 +338,14 @@ fn exclusion(manifest: &Manifest, typed: &str) -> Option<String> {
 
 /// a debug build's tests ask `stop` before the name at the index `FETCHLOOM_TEST_STOP_AFTER`
 /// gives, as a ctrl-c then would.
-#[cfg(debug_assertions)]
 fn stop_for_tests(stop: &Stop, at: usize) {
-    if std::env::var("FETCHLOOM_TEST_STOP_AFTER")
-        .ok()
-        .and_then(|after| after.parse::<usize>().ok())
+    if crate::machine::pretended("FETCHLOOM_TEST_STOP_AFTER")
+        .and_then(|after| usize::try_from(after).ok())
         == Some(at)
     {
         stop.ask();
     }
 }
-
-#[cfg(not(debug_assertions))]
-fn stop_for_tests(_: &Stop, _: usize) {}
 
 /// what a removal of `names` asks first: the imports among them, whose files no source can give
 /// back once gc frees them from the cache. an output's files stay in its folder, so removing one

@@ -290,13 +290,10 @@ fn waits(
 /// which a debug build's test lowers with `FETCHLOOM_TEST_UNPACKED_EARLY`, so a small sync stands
 /// in for one of many downloads.
 fn most_unpacked_early() -> usize {
-    #[cfg(debug_assertions)]
-    let asked = std::env::var("FETCHLOOM_TEST_UNPACKED_EARLY")
-        .ok()
-        .and_then(|text| text.parse().ok());
-    #[cfg(not(debug_assertions))]
-    let asked = None;
-    lowered(asked)
+    lowered(
+        crate::machine::pretended("FETCHLOOM_TEST_UNPACKED_EARLY")
+            .and_then(|most| usize::try_from(most).ok()),
+    )
 }
 
 /// [`crate::volume::MOST_FLUSHED_ALONE`], or `asked` below it: a test may lower the bound on

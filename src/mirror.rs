@@ -34,14 +34,7 @@ const LARGEST_TREE: u64 = 64 * 1024 * 1024;
 /// [`LARGEST_TREE`], which a debug build's test lowers with `FETCHLOOM_TEST_LARGEST_TREE`, so a
 /// small archive stands in for one of 600,000 files.
 pub(crate) fn largest_tree() -> u64 {
-    #[cfg(debug_assertions)]
-    if let Some(most) = std::env::var("FETCHLOOM_TEST_LARGEST_TREE")
-        .ok()
-        .and_then(|text| text.parse().ok())
-    {
-        return most;
-    }
-    LARGEST_TREE
+    crate::machine::pretended("FETCHLOOM_TEST_LARGEST_TREE").unwrap_or(LARGEST_TREE)
 }
 pub(crate) const OBJECTS: &str = "objects";
 pub(crate) const TREES: &str = "trees";

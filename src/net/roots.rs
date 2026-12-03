@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use rustls::RootCertStore;
 
 use crate::error::{Error, Kind};
+use crate::machine::Var;
 
 /// where a client's trusted roots come from.
 #[derive(Debug, PartialEq, Eq)]
@@ -25,7 +26,7 @@ enum Roots {
 
 /// what to trust, given how many roots could be read. a variable someone set is never overruled:
 /// certificates it names that cannot be read are an error, not a reason to trust other roots.
-fn choose(found: usize, var: &dyn Fn(&str) -> Option<OsString>) -> Roots {
+fn choose(found: usize, var: Var<'_>) -> Roots {
     if found > 0 {
         return Roots::System;
     }

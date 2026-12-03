@@ -700,7 +700,7 @@ fn raw_plain(path: &Path, write: bool, create: bool) -> io::Result<File> {
 }
 
 /// the refusal to read or write `path`, a link or a special file.
-fn not_plain(path: &Path) -> io::Error {
+pub(crate) fn not_plain(path: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(

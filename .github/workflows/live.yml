@@ -48,7 +48,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p target/live
-          cargo test --locked -- --ignored --nocapture 2>&1 | tee target/live/rust.log
+          cargo test --locked -- --ignored --nocapture live_ 2>&1 | tee target/live/rust.log
       # the debug executable the tests above built: the services behave the same for it, and
       # every push checks the release executables with the artifact journeys
       - name: mac public source and search journey

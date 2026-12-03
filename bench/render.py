@@ -695,9 +695,28 @@ LOCAL = {"fetchloom": "from its cache", "dvc": "from its cache",
                "and which it does not hash again"}
 # the clock of a library timed around its calls, as tools.py names it
 WARM_CALL = "call inside a warm interpreter"
-def method(comparators):
-    """how the page measures and judges, with the headline family the frozen comparators make."""
+def headline_rounds(lab_metas):
+    """the rounds a headline case's longer arms ran, as the pilot decided once and each run recorded: 10 for a
+    run that records none; ValueError when runs recorded different ones."""
+    chosen = {meta.get("headline_rounds", 10) for meta in lab_metas}
+    if len(chosen) > 1:
+        raise ValueError("lab runs recorded different headline rounds; the pilot decides them once, so render them separately")
+    return chosen.pop() if chosen else 10
+
+
+def ranked(rank):
+    """what a sign-test rank is called on the page: the smallest, the second smallest, and so on."""
+    return "smallest" if rank == 1 else f"{ {2: '2nd', 3: '3rd'}.get(rank, f'{rank}th') } smallest"
+
+
+def method(comparators, rounds=10):
+    """how the page measures and judges, with the headline family the frozen comparators make and the
+    rounds its headline cases ran."""
     count = headline_comparisons(comparators)
+    rank = ab.sign_rank(rounds, family(comparators))
+    reach = ("from the smallest of the ratios to the largest, so a verdict needs every round to agree" if rank == 1
+             else f"from the {ranked(rank)} ratio to the {ranked(rank).replace('smallest', 'largest')}, so a verdict "
+                  f"tolerates {rank - 1} round{'s' * (rank > 2)} on the wrong side")
     return ("a command-line tool's clock runs from its start to its exit, including interpreter startup, resolution and "
             "verification. pooch, a library, is timed around its calls inside an interpreter that has already imported it, with "
             "the import beside it. warmups are excluded. the server's log gives each run's connections and the most requests it "
@@ -719,14 +738,15 @@ def method(comparators):
             "fits, so it shows a paired percentile bootstrap spread of its ratios, 20,000 resamples from seed 1729, marked "
             "spread: it shows the rounds' scatter and claims no coverage. "
             f"in the {len(HEADLINE)} headline cases, s1 and s2r at home and on the poor link, s5 on the local network, and s7, "
-            "s10 and s12 at home, fetchloom, its control and each comparator frozen from the pilot run 5 rounds more, so each "
-            "verdict rests on 10 pairs. a case freezes the pilot's fastest other tool that passed every run within the budget, "
-            "and the next fastest too when its time was within 5% of it; curl and aria2c in s5, which download every file "
-            "again, are never frozen. "
+            f"s10 and s12 at home, fetchloom, its control and each comparator frozen from the pilot run {rounds - 5} rounds more, "
+            f"so each verdict rests on {rounds} pairs, a number the pilot's projection decided once, before any main-run result, "
+            "and no round is added after one. a case freezes the pilot's fastest other tool that passed every run within the budget, "
+            "and the next fastest too when its time was within 5% of it; curl, curl+sync and aria2c in s5, which download every "
+            "file again, and pooch there, which fills no project, are never frozen. "
             f"a frozen comparator's interval in a headline case is {percent(family(comparators))}, marked in its row: the "
             f"{count} comparisons split a 5% error by bonferroni, so when the rounds are independent the chance that any of these "
-            "intervals misses its true median is at most 5%. with 10 pairs it runs from the smallest of the ratios to the "
-            "largest, so a verdict needs every round to agree. the control arm's interval is 95%, from its 10 pairs, and the "
+            f"intervals misses its true median is at most 5%. with {rounds} pairs it runs {reach}. "
+            f"the control arm's interval is 95%, from its {rounds} pairs, and the "
             "other tools in a headline case run 5 rounds and describe. only a frozen comparator's row in a headline case gets a verdict: fetchloom "
             "faster when the interval's lower end is above 1.05, the other tool faster when its upper end is below 0.95, even "
             "when the whole interval sits inside 0.95 to 1.05, and inconclusive otherwise. every other row describes and claims "
@@ -744,7 +764,8 @@ def page(rows, metas, cases, services):
         lines.append("these are smoke-test sizes and rounds, not full benchmark results.\n")
     lines += machines(metas)
     lines += networks(metas)
-    lines.append(method(frozen([meta for meta in metas if meta.get("kind") == "lab"])))
+    lab_metas = [meta for meta in metas if meta.get("kind") == "lab"]
+    lines.append(method(frozen(lab_metas), headline_rounds(lab_metas)))
     warmup_failures = sum(bool(row.get("warmup")) and row.get("status") == "failed" for row in rows)
     if warmup_failures:
         lines.append(f"{warmup_failures} warmup commands failed; their records remain in runs.jsonl.\n")
@@ -755,7 +776,10 @@ def page(rows, metas, cases, services):
                   "each service's own tool runs beside fetchloom in every round, in alternating order (ABBA), so a service's "
                   "slow minute meets both alike, and its time over fetchloom's pairs the rounds. the ratios hold for that "
                   "run alone, so they get no verdict and confirm none of the lab's. file comparisons retain layout and "
-                  "content differences, and a content difference fails the run.\n"]
+                  "content differences, and a content difference fails the run.\n",
+                  "dataverse's full dataset is not in the real run: it holds a tabular file that dataverse ingested, which "
+                  "fetchloom takes as the original TSV and datahugger as the ingested TAB, so no pair of runs could pass the shared "
+                  "check.\n"]
     for service, measured in services.items():
         lines += live_section(service, measured)
     lines += notes(rows)

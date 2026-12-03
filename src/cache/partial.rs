@@ -539,9 +539,7 @@ impl Partial {
                 keyed: recorded.as_ref().is_some_and(|record| record.keyed),
             },
             #[cfg(debug_assertions)]
-            full_at: std::env::var("FETCHLOOM_TEST_FULL_AT")
-                .ok()
-                .and_then(|text| text.parse().ok()),
+            full_at: crate::machine::pretended("FETCHLOOM_TEST_FULL_AT"),
         };
         if keep && let Some(record) = recorded {
             writer.keep(record.ranges, length)?;

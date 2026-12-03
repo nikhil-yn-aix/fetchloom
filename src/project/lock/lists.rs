@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use super::LockedFile;
 use crate::digest::{Hasher, Md5, Sha256};
 use crate::error::{Error, Kind};
+use crate::name::LONGEST_PATH;
 
 /// the folder beside data.lock that holds the lists.
 pub(crate) const FOLDER: &str = "data.lock.d";
@@ -16,14 +17,9 @@ pub(crate) const FOLDER: &str = "data.lock.d";
 pub(crate) const INLINE: usize = 50_000;
 /// [`INLINE`], or fewer when a debug build's CLI test asks.
 pub(crate) fn inline() -> usize {
-    #[cfg(debug_assertions)]
-    if let Some(inline) = std::env::var("FETCHLOOM_TEST_INLINE")
-        .ok()
-        .and_then(|text| text.parse().ok())
-    {
-        return inline;
-    }
-    INLINE
+    crate::machine::pretended("FETCHLOOM_TEST_INLINE")
+        .and_then(|inline| usize::try_from(inline).ok())
+        .unwrap_or(INLINE)
 }
 
 /// the most files one part holds, which keeps a part to a few tens of megabytes. tests split
@@ -35,8 +31,6 @@ const LEVEL: i32 = 9;
 const WINDOW_LOG: u32 = 27;
 /// the longest line a part may hold, so one damaged line cannot fill memory.
 const LONGEST: u64 = 1 << 20;
-/// the longest path a row may hold, in bytes, as an archive's member or an imported file may.
-pub(crate) const LONGEST_PATH: usize = 4096;
 /// the longest link a row may hold, in bytes, far past what servers take in a request. with
 /// [`LONGEST_PATH`] it keeps a cloned part of long rows, a few bytes each once compressed, from
 /// asking for gigabytes.

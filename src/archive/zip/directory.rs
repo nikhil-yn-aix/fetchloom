@@ -3,10 +3,10 @@
 use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::archive::guard::Guard;
-use crate::archive::names::LONGEST_PATH;
 use crate::archive::tar::unreadable_stream;
 use crate::archive::{Unpacking, cut_short, refused};
 use crate::error::Error;
+use crate::name::LONGEST_PATH;
 
 const METADATA: u64 = 256 << 20;
 const TAIL: usize = 65_558;

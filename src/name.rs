@@ -10,6 +10,10 @@ use url::Url;
 /// the longest name kept, in bytes. most filesystems stop at 255.
 const LONGEST: usize = 200;
 
+/// the longest path a file may have, in bytes, as an archive's member, a listed file, an imported
+/// file or a folder's entry: linux takes no longer one. data.lock keeps no more either.
+pub(crate) const LONGEST_PATH: usize = 4096;
+
 /// the most characters a dataset name has.
 pub(crate) const DATASET_NAME_MOST: usize = 64;
 

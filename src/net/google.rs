@@ -7,7 +7,6 @@ mod drive;
 mod machine;
 
 use std::collections::HashSet;
-use std::ffi::OsString;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -22,6 +21,7 @@ use super::{Lane, Net, host};
 use crate::auth::google::{self, Credentials, DRIVE_READ, STORAGE_READ, TOKEN_ENDPOINT};
 use crate::auth::lease::Lease;
 use crate::error::{Error, Kind};
+use crate::machine::Environment;
 use crate::shown::Shown;
 
 use crate::work::Work;
@@ -33,9 +33,6 @@ const STORAGE: &str = "storage.googleapis.com";
 const SCOPE_HELP: &str = "a login needs the cloud-platform scope: sign in again with `gcloud auth application-default login`, with no --scopes, or with https://www.googleapis.com/auth/cloud-platform among them";
 /// the largest answer the token endpoint may send.
 const LARGEST_ANSWER: usize = 64 * 1024;
-
-/// reads the environment for the google settings, as [`crate::machine::env`] does.
-pub(crate) type Environment = Arc<dyn Fn(&str) -> Option<OsString> + Send + Sync>;
 
 /// a cloud storage bucket as the `gcs_buckets` setting names it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

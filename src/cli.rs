@@ -657,6 +657,11 @@ fn hold_cache(
 /// [`Context`].
 static SETTINGS_FILE: std::sync::OnceLock<File> = std::sync::OnceLock::new();
 
+/// whether `FETCHLOOM_CACHE` names the cache, so the cache setting does not.
+fn cache_named_by_variable() -> bool {
+    crate::machine::folder_var(&crate::machine::env, "FETCHLOOM_CACHE").is_some()
+}
+
 /// the help for the cache folder `root` that could not be used. the folder fetchloom chose may be
 /// one the user does not own, as in a container whose user has a home of `/`, so it names the
 /// variable too; a folder of other files gets an empty or a new folder, as one inside it.
@@ -665,7 +670,7 @@ fn moved_by_variable(error: Error, err: &std::io::Error, root: &std::path::Path)
     if err.kind() == std::io::ErrorKind::IsADirectory {
         return error;
     }
-    let chosen = std::env::var_os("FETCHLOOM_CACHE").is_some_and(|value| !value.is_empty());
+    let chosen = cache_named_by_variable();
     let filed = SETTINGS_FILE
         .get()
         .filter(|file| !chosen && file.cache().is_some())
@@ -802,7 +807,7 @@ fn absent_cache(nothing: &str) -> Result<Option<std::path::PathBuf>, Error> {
     if root.is_dir() {
         return Ok(Some(root));
     }
-    let chosen = std::env::var_os("FETCHLOOM_CACHE").is_some_and(|value| !value.is_empty());
+    let chosen = cache_named_by_variable();
     let help = if chosen {
         "FETCHLOOM_CACHE names that folder: check it for a typo"
     } else if SETTINGS_FILE.get().and_then(File::cache).is_some() {

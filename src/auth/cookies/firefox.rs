@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use super::sqlite::{Database, Value};
 use super::{Left, Read, Why};
 use crate::auth::site::Cookie;
-use crate::machine::Var;
+use crate::machine::{Var, folder_var};
 
 /// the schema version from which firefox keeps an expiry in milliseconds, not seconds.
 const MILLISECONDS: u32 = 16;
@@ -14,18 +14,13 @@ const MILLISECONDS: u32 = 16;
 /// the folders firefox keeps its profiles in on this system, where it may have them: its own
 /// on linux, the XDG one firefox 147 moved new installs to, and those of flatpak and snap.
 pub(super) fn roots(var: Var<'_>) -> Vec<PathBuf> {
-    let set = |name: &str| {
-        var(name)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
     let home = crate::machine::home(var);
     if cfg!(windows) {
-        let mut roots: Vec<PathBuf> = set("APPDATA")
+        let mut roots: Vec<PathBuf> = folder_var(var, "APPDATA")
             .map(|appdata| appdata.join("Mozilla").join("Firefox"))
             .into_iter()
             .collect();
-        roots.extend(set("LOCALAPPDATA").map(|local| {
+        roots.extend(folder_var(var, "LOCALAPPDATA").map(|local| {
             local.join(r"Packages\Mozilla.Firefox_n80bbvh6b1yt2\LocalCache\Roaming\Mozilla\Firefox")
         }));
         return roots;
@@ -36,7 +31,7 @@ pub(super) fn roots(var: Var<'_>) -> Vec<PathBuf> {
     if cfg!(target_os = "macos") {
         return vec![home.join("Library/Application Support/Firefox")];
     }
-    let config = set("XDG_CONFIG_HOME")
+    let config = folder_var(var, "XDG_CONFIG_HOME")
         .filter(|path| path.is_absolute())
         .unwrap_or_else(|| home.join(".config"));
     vec![

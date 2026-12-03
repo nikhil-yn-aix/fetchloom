@@ -16,6 +16,7 @@ use url::Url;
 use super::{Access, Listing, Reference, Remote};
 use crate::digest::{Md5, Sha256};
 use crate::error::{Error, Kind};
+use crate::name::LONGEST_PATH;
 use crate::net::{Api, Through};
 
 /// what a line holds, for messages about one that cannot be read.
@@ -24,8 +25,7 @@ pub(crate) const FORM: &str = "a line is a file's link, then its MD5 or SHA-256 
 /// how data.toml marks a list: this, then its link or its path in the project.
 const MARK: &str = "list:";
 
-/// the longest path and link, in bytes, a list may give a file: the most data.lock keeps.
-const LONGEST_PATH: usize = 4096;
+/// the longest link, in bytes, a list may give a file: the most data.lock keeps.
 const LONGEST_LINK: usize = 64 << 10;
 
 /// the longest line of a list: a path and a link as long as data.lock keeps, a hash, and room for
