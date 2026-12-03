@@ -39,10 +39,10 @@ pub(super) fn refused_several() -> Error {
     ))
 }
 
-/// `add --no-sync` of `present`, which data.toml has already: other settings need the person's
+/// `add --no-sync` of `present`, which data.toml has already. other settings need the person's
 /// choice, as for any add. while data.lock pins it as data.toml asks there is nothing to do, a
-/// pin under a name data.toml renamed included, which a sync carries without asking the source;
-/// else it is pinned as a first add pins it, and data.toml stays as it is.
+/// pin under a name data.toml renamed included, which a sync carries without asking the source.
+/// otherwise it is pinned as a first add pins it, and data.toml stays as it is.
 pub(super) fn again(
     work: &Loop<'_>,
     adding: &AddProject,
@@ -254,7 +254,7 @@ fn facts(work: &Loop<'_>, stated: &Stated) -> String {
 }
 
 /// writes data.lock with `lock`, then data.toml as `updated` when the add changes it, once
-/// neither changed since the add read them. data.lock goes first, as any add writes it: a stop
+/// neither changed since the add read them. data.lock goes first, as any add writes it. a stop
 /// between leaves a pin data.toml does not name yet, never a dataset in data.toml without its
 /// pin. a failure puts back what the add wrote.
 fn commit(

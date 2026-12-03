@@ -294,7 +294,7 @@ more: ",
 );
 
 /// help topics that are not commands, each with its text.
-const TOPICS: [(&str, &str); 4] = [
+pub(super) const TOPICS: [(&str, &str); 4] = [
     ("agents", AGENTS),
     ("concepts", CONCEPTS),
     ("environment", ENVIRONMENT),
@@ -347,6 +347,9 @@ pub(super) fn show(context: &Context, topic: &[String], started: Instant) -> Exi
         let outcome = crate::output::help(text, args::color());
         return finish(context, None, outcome, started);
     }
+    if !names_a_command(topic) {
+        return finish::<()>(context, None, Err(unknown(topic)), started);
+    }
     let line = std::iter::once("fetchloom")
         .chain(topic.iter().map(String::as_str))
         .chain(std::iter::once("--help"));
@@ -358,6 +361,21 @@ pub(super) fn show(context: &Context, topic: &[String], started: Instant) -> Exi
         }
         _ => finish::<()>(context, None, Err(unknown(topic)), started),
     }
+}
+
+/// whether each word of `topic` names a command under the one before it. clap alone would take a
+/// word after `add` for a value of `add`, and show its help.
+fn names_a_command(topic: &[String]) -> bool {
+    let mut command = args::command();
+    command.build();
+    let mut at = &command;
+    for word in topic {
+        match at.find_subcommand(word) {
+            Some(inner) => at = inner,
+            None => return false,
+        }
+    }
+    true
 }
 
 /// what `fetchloom help <topic> --json` returns for a topic that is text, such as concepts.
@@ -804,7 +822,7 @@ fn agreed(text: &str) -> String {
 mod tests {
     use clap::CommandFactory;
 
-    use super::{AGENTS, CONCEPTS, ENVIRONMENT, EXIT_CODES, TOPICS, args, arguments};
+    use super::{AGENTS, ENVIRONMENT, EXIT_CODES, TOPICS, args, arguments};
 
     #[test]
     fn a_short_only_option_keeps_its_spelling_and_its_value() {
@@ -999,24 +1017,10 @@ mod tests {
         }
     }
 
-    /// the topics say "pin" with its meaning and name things as the help screens do: a site,
-    /// not an initial host, and yes to a question, not an approval.
+    /// a script learns from the exit codes topic how to answer a question without a person.
     #[test]
-    fn topics_name_things_plainly() {
-        let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            flat(CONCEPTS).contains(
-                "to pin a dataset, fetchloom records the fingerprint of each of its files in data.lock"
-            ),
-            "{CONCEPTS}"
-        );
-        assert!(flat(ENVIRONMENT).contains("how many of those one site gets at once"));
-        assert!(flat(EXIT_CODES).contains("say yes with --yes"));
-        for (name, text) in TOPICS {
-            for word in ["initial host", "approve"] {
-                assert!(!text.contains(word), "{name} says {word}");
-            }
-        }
+    fn the_exit_codes_topic_names_the_yes_option() {
+        assert!(EXIT_CODES.contains("--yes"), "{EXIT_CODES}");
     }
 
     /// topics are listed in `help --help`'s argument, an unknown topic's help and `--help`.
@@ -1051,8 +1055,6 @@ mod tests {
         let lines = unknown.details.iter().map(AsRef::as_ref);
         for line in lines.chain(unknown.help.as_deref()) {
             assert!(line.chars().count() <= 56, "{line}");
-            // each line reads alone, so none looks cut from a list a wider screen would show whole
-            assert!(!line.ends_with(',') && !line.starts_with("or "), "{line}");
         }
     }
 

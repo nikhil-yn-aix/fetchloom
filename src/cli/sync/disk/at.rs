@@ -104,9 +104,9 @@ fn named(names: &[u8], start: usize) -> &CStr {
 }
 
 /// `place` opened and listed through `listing` into `buffers`, with its first [`RUN`] files
-/// looked at: each entry with its kind, `.` and `..` left out, as `fs::read_dir` lists, an entry
-/// whose kind cannot be told left out. none when it will not open, as a folder replaced by a link
-/// or a file since its parent was listed.
+/// looked at. each entry comes with its kind. `.` and `..` are left out, as `fs::read_dir` lists,
+/// and so is an entry whose kind cannot be told. it is none when the folder will not open, as a
+/// folder replaced by a link or a file since its parent was listed.
 fn list_into(
     place: Place,
     listing: &mut [MaybeUninit<u8>],
@@ -179,11 +179,11 @@ type Shared = (
     std::sync::Condvar,
 );
 
-/// what the walk from `starts` finds, into `scanned` and `others`, as `walk_by_paths` gathers
-/// it, on the run's threads once it is large: helpers for the whole walk list the folders the
-/// walk reaches next and look at the files of each folder in runs, into buffers this thread makes
-/// and takes back, while this thread keeps the walk's order, makes every path and records every
-/// look, and does jobs itself while it waits. false when `stopped` ended it.
+/// what the walk from `starts` finds, into `scanned` and `others`, as `walk_by_paths` gathers it.
+/// once the walk is large it runs on the run's threads. helpers for the whole walk list the
+/// folders the walk reaches next and look at the files of each folder in runs, into buffers this
+/// thread makes and takes back. this thread keeps the walk's order, makes every path, records
+/// every look, and does jobs itself while it waits. it is false when `stopped` ended it.
 pub(super) fn walk(
     starts: Vec<(PathBuf, String)>,
     others: &mut HashMap<String, Entry>,

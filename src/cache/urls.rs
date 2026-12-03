@@ -12,6 +12,7 @@ use std::fs::File;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::folder::Folder;
@@ -53,9 +54,8 @@ struct Index {
     bits: u32,
     /// the start of each key's latest line written or read since the first read.
     recent: HashMap<u64, u32>,
-    /// the shard's lines, then its index, as this run opened them.
+    /// the shard's lines, as this run opened them, while [`Shards::most`] lets them stay open.
     log: Option<Arc<File>>,
-    file: Option<File>,
 }
 
 impl Index {
@@ -76,15 +76,10 @@ impl Index {
     /// reads the entries past those read before: a first read grouped, a later one as recent.
     /// `folder` opens the shard's folder.
     fn read_on(&mut self, folder: &dyn Fn() -> io::Result<Folder>, shard: usize) -> io::Result<()> {
-        if self.file.is_none() {
-            match folder().and_then(|urls| urls.read_file(&names(shard).1)) {
-                Ok(file) => self.file = Some(file),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(err) => return Err(err),
-            }
-        }
-        let Some(mut file) = self.file.as_ref() else {
-            return Ok(());
+        let mut file = match folder().and_then(|urls| urls.read_file(&names(shard).1)) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
         };
         let whole = file.metadata()?.len() / ENTRY as u64 * ENTRY as u64;
         if whole <= self.read {
@@ -143,6 +138,32 @@ pub(crate) struct Shards {
     /// for the shards of one user's own, that user, whose folder no one else may enter.
     #[cfg(unix)]
     user: Option<u32>,
+    /// how many shards' lines may stay open at once, and how many do.
+    most: usize,
+    open: AtomicUsize,
+}
+
+/// the divisor of the process's open-file limit that gives how many shards' lines stay open: the
+/// cache's two sets of shards share a small part of what downloads and placing also need.
+const OPEN_SHARE: u64 = 32;
+
+/// how many shards' lines may stay open under a limit of `open_files`: all where the limit is
+/// high or unknown, and none where it is so low that each lookup opens its own.
+fn retained(open_files: Option<u64>) -> usize {
+    open_files.map_or(SHARDS, |open| {
+        usize::try_from(open / OPEN_SHARE).map_or(SHARDS, |most| most.min(SHARDS))
+    })
+}
+
+/// the open-file limit this process has now, which `Machine::read` raised at the start.
+#[cfg(unix)]
+fn open_limit() -> Option<u64> {
+    rustix::process::getrlimit(rustix::process::Resource::Nofile).current
+}
+
+#[cfg(not(unix))]
+fn open_limit() -> Option<u64> {
+    None
 }
 
 impl Default for Shards {
@@ -166,6 +187,8 @@ impl Shards {
             below: PathBuf::from("urls"),
             #[cfg(unix)]
             user: None,
+            most: retained(open_limit()),
+            open: AtomicUsize::new(0),
         }
     }
 
@@ -213,11 +236,16 @@ impl Shards {
                 index.read_on(&|| self.folder(root, false), shard).ok()?;
                 index.latest(key)?
             };
-            if index.log.is_none() {
+            if let Some(log) = &index.log {
+                (Arc::clone(log), start)
+            } else {
                 let urls = self.folder(root, false).ok()?;
-                index.log = Some(Arc::new(urls.read_file(&names(shard).0).ok()?));
+                let log = Arc::new(urls.read_file(&names(shard).0).ok()?);
+                if self.keep() {
+                    index.log = Some(Arc::clone(&log));
+                }
+                (log, start)
             }
-            (Arc::clone(index.log.as_ref()?), start)
         };
         let line = line_at(&log, u64::from(start))?;
         let mut record: UrlRecord = serde_json::from_slice(checked(&line)?).ok()?;
@@ -226,6 +254,15 @@ impl Shards {
         }
         url.clone_into(&mut record.url);
         Some(record)
+    }
+
+    /// whether one more shard's lines may stay open, counting it when so.
+    fn keep(&self) -> bool {
+        self.open
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |open| {
+                (open < self.most).then_some(open + 1)
+            })
+            .is_ok()
     }
 
     /// appends `record` to its shard, then its entry to the shard's index, holding the shard's
@@ -297,9 +334,14 @@ impl Shards {
         let Some(kept) = self.kept(root, shard, keep)? else {
             return Ok(());
         };
-        *self.indexes[shard]
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Index::default();
+        let old = std::mem::take(
+            &mut *self.indexes[shard]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if old.log.is_some() {
+            self.open.fetch_sub(1, Ordering::Relaxed);
+        }
         let urls = self.folder(root, false)?;
         if kept.lines.is_empty() {
             for name in [records, entries] {
@@ -675,6 +717,53 @@ mod tests {
         // what another run appends later is found on a miss
         shards.save(root, &record(c, 4)).unwrap();
         assert_eq!(next.find(root, c), Some(record(c, 4)));
+    }
+
+    /// the shards keep their lines open only as far as the open-file limit leaves room, and every
+    /// lookup past that opens the lines it needs and lets them go, so a low limit only slows them.
+    #[test]
+    fn lookups_keep_open_only_the_lines_the_limit_leaves_room_for() {
+        let urls: Vec<String> = (0..64)
+            .map(|n| format!("https://example.org/{n}"))
+            .collect();
+        let touched: std::collections::HashSet<usize> =
+            urls.iter().map(|url| place(url).0).collect();
+        assert!(touched.len() > 3, "{touched:?}");
+        for most in [0, 1, 3] {
+            let folder = store();
+            let root = folder.path();
+            let writer = Shards::default();
+            for (version, url) in urls.iter().enumerate() {
+                writer.save(root, &record(url, version as u64)).unwrap();
+            }
+            let shards = Shards {
+                most,
+                ..Shards::default()
+            };
+            for _ in 0..2 {
+                for (version, url) in urls.iter().enumerate() {
+                    let found = shards.find(root, url);
+                    assert_eq!(found, Some(record(url, version as u64)), "{url}");
+                }
+            }
+            assert_eq!(shards.open.load(Ordering::Relaxed), most);
+            rewrite(&shards, root, &|_| false);
+            assert_eq!(shards.open.load(Ordering::Relaxed), 0, "after a rewrite");
+        }
+    }
+
+    /// the cache's two sets of shards keep no more than a sixteenth of the open files, whatever
+    /// the limit, and none where it is low.
+    #[test]
+    fn the_shards_keep_a_small_part_of_the_open_files() {
+        assert_eq!(retained(None), SHARDS);
+        assert_eq!(retained(Some(1 << 20)), SHARDS);
+        assert_eq!(retained(Some(1024)), SHARDS);
+        assert_eq!(retained(Some(64)), 2);
+        assert_eq!(retained(Some(31)), 0);
+        for open in 0..4096 {
+            assert!(2 * retained(Some(open)) as u64 <= open / 16, "{open}");
+        }
     }
 
     /// among many links of one shard, each first read finds every link's latest record, and a

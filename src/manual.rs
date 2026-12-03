@@ -10,6 +10,10 @@ use crate::error::SITE;
 /// then each command. it names no version, so only a change to the help changes it.
 fn rendered() -> String {
     let definition = crate::cli::definition();
+    let examples = definition
+        .get_after_help()
+        .map(ToString::to_string)
+        .unwrap_or_default();
     let commands: Vec<(String, String)> = definition
         .get_subcommands()
         .filter(|command| !command.is_hide_set())
@@ -48,7 +52,79 @@ fn rendered() -> String {
         roman(" explains concepts, the environment and exit codes. the guide is at "),
         roman(SITE),
     ]);
-    String::from_utf8(page).unwrap() + &rest.to_roff()
+    let page = String::from_utf8(page).unwrap();
+    // clap_mangen fills both sections as paragraphs; the description is the text of the welcome
+    // and the examples a block of commands, which only read as written
+    let page = replaced(&page, "DESCRIPTION", &written(&crate::cli::description()));
+    let examples = examples.strip_prefix("examples:\n").unwrap_or(&examples);
+    let page =
+        replaced(&page, "EXTRA", &written(examples)).replace(".SH EXTRA\n", ".SH EXAMPLES\n");
+    page + &rest.to_roff()
+}
+
+/// `text` as roff that renders as written: no fill, so each line stays a line and a blank line
+/// stays one.
+fn written(text: &str) -> String {
+    let mut block = Roff::new();
+    block.control("nf", []);
+    for line in text.lines() {
+        block.text([roman(line)]);
+    }
+    block.control("fi", []);
+    block.to_roff()
+}
+
+/// `page` with the body of its section `heading` replaced by `body`, which ends at the next
+/// section.
+fn replaced(page: &str, heading: &str, body: &str) -> String {
+    let start = format!("\n.SH {heading}\n");
+    let from = page.find(&start).unwrap() + start.len();
+    let to = page[from..]
+        .find("\n.SH ")
+        .map_or(page.len(), |at| from + at + 1);
+    format!("{}{body}{}", &page[..from], &page[to..])
+}
+
+/// the description and the examples render as written: a roff paragraph is filled and justified,
+/// which fused the `more:` and `docs:` lines and ran each example's comment into its command.
+#[test]
+fn the_description_and_examples_keep_their_lines() {
+    let page = rendered();
+    let section = |heading: &str| -> &str {
+        let from = page.find(&format!("\n.SH {heading}\n")).unwrap_or_else(|| {
+            panic!("no {heading} section in\n{page}");
+        });
+        let body = &page[from + 1..];
+        let to = body[1..].find("\n.SH ").map_or(body.len(), |at| at + 1);
+        &body[..to]
+    };
+    assert!(!page.contains(".SH EXTRA"), "{page}");
+    for (heading, lines) in [
+        (
+            "DESCRIPTION",
+            vec![
+                "more: `fetchloom \\-\\-help` lists every command",
+                "docs: https://nikhil\\-yn\\-aix.github.io/fetchloom/",
+                "  fetchloom sync                  put the pinned files in data/",
+            ],
+        ),
+        (
+            "EXAMPLES",
+            vec!["  fetchloom add iris    # in a project folder, pick an iris dataset"],
+        ),
+    ] {
+        let body = section(heading);
+        assert!(
+            body.contains("\n.nf\n") && body.trim_end().ends_with("\n.fi"),
+            "{heading} is filled:\n{body}"
+        );
+        for line in lines {
+            assert!(
+                body.lines().any(|found| found == line),
+                "{heading} lacks {line:?}:\n{body}"
+            );
+        }
+    }
 }
 
 /// the checked-in manual page is what the help renders. setting `FETCHLOOM_TEST_WRITE_MANUAL`

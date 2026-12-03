@@ -216,10 +216,10 @@ fn no_such_path(word: &str, here: &std::path::Path, pins: bool) -> Error {
     Error::new(Kind::Usage, missing).help(help)
 }
 
-/// `word` as a link when it reads as one without its scheme, a host and a port if any, then a
-/// path: http for this machine's name or an address, as a server a person runs answers, as
-/// `localhost:8000/data.csv` does, and https for a host name of two or more parts, the last of
-/// letters alone, as `zenodo.org/records/1`.
+/// `word` as a link when it reads as one without its scheme: a host and a port if any, then a
+/// path. it gets http for this machine's name or an address, as a server a person runs answers,
+/// as `localhost:8000/data.csv` does. it gets https for a host name of two or more parts, the last
+/// of letters alone, as `zenodo.org/records/1`.
 pub(super) fn as_link(word: &str) -> Option<String> {
     let (host, _) = word.split_once('/')?;
     let name = match host.strip_prefix('[') {

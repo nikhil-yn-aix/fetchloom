@@ -19,6 +19,13 @@ const OPEN_FILES: u64 = 1 << 20;
 #[cfg(unix)]
 const OPEN_MAX: u64 = 10_240;
 
+/// the open files a run needs at the very least, with one download at a time: its own runtime,
+/// the cache's lock, a download's claim, its file and its connection, and a placer's folders came
+/// to 16 in the worst of a `get`, an `add` and a `sync` measured, and a proxy, a name lookup or a
+/// key store takes a few more. under it a run would fail somewhere past its start.
+#[cfg(unix)]
+pub(crate) const LEAST_OPEN_FILES: u64 = 20;
+
 /// the least memory a run budgets for its buffers, and what it budgets when the machine does not
 /// say how much it has.
 pub(crate) const LEAST_MEMORY: u64 = 256 << 20;
@@ -65,6 +72,31 @@ impl Machine {
     /// holds it.
     pub(crate) fn container_room(&self) -> Option<u64> {
         self.memory.filter(|_| self.memory_in_cgroup)
+    }
+
+    /// the refusal of a run whose open-file limit is below [`LEAST_OPEN_FILES`], which a shell
+    /// cannot raise once it is the hard limit.
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::unused_self,
+            reason = "only unix says how many files the process may open"
+        )
+    )]
+    pub(crate) fn too_few_open_files(&self) -> Option<Error> {
+        #[cfg(unix)]
+        if let Some(open) = self.open_files.filter(|&open| open < LEAST_OPEN_FILES) {
+            return Some(
+                Error::new(
+                    Kind::LocalIo,
+                    format!(
+                        "fetchloom needs {LEAST_OPEN_FILES} open files and this shell allows {open}"
+                    ),
+                )
+                .help(crate::error::MORE_HANDLES),
+            );
+        }
+        None
     }
 }
 
@@ -577,6 +609,29 @@ pub(crate) fn switched(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a limit below the least a run needs is refused at once with the open-file limit's own help.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_under_the_least_open_files_is_refused() {
+        let with = |open_files| Machine {
+            open_files,
+            ..Machine::default()
+        };
+        let error = with(Some(LEAST_OPEN_FILES - 1))
+            .too_few_open_files()
+            .unwrap();
+        assert_eq!(
+            error.message,
+            format!(
+                "fetchloom needs {LEAST_OPEN_FILES} open files and this shell allows {}",
+                LEAST_OPEN_FILES - 1
+            )
+        );
+        assert_eq!(error.help.as_deref(), Some(crate::error::MORE_HANDLES));
+        assert!(with(Some(LEAST_OPEN_FILES)).too_few_open_files().is_none());
+        assert!(with(None).too_few_open_files().is_none());
+    }
 
     #[test]
     fn the_state_folder_follows_each_system() {

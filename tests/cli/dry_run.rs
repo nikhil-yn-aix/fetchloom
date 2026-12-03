@@ -925,7 +925,7 @@ fn a_file_already_in_place_is_not_called_different_before_the_download() -> Resu
 
 /// a dry get, like a dry add, asks each link's server for the file's first byte, where the get
 /// downloads it, so it tells the size the server states and fails where the get would, as for a
-/// link with nothing behind it; an archive's files stay unknown, it makes no cache folder, and it
+/// link with nothing behind it. an archive's files stay unknown, it makes no cache folder, and it
 /// fails offline as the get would.
 #[test]
 fn get_dry_run_tells_what_it_would_fetch_and_changes_nothing() -> Result {
@@ -1065,7 +1065,7 @@ fn a_dry_run_times_its_downloads_once_a_host_is_known() -> Result {
 }
 
 /// `Downloading a/a.bin · 1.0 MiB · the time shows once it starts` once stayed on a terminal above
-/// the closing line, still to come once it was done: the line a download starts with goes to a
+/// the closing line, still to come once it was done. the line a download starts with goes to a
 /// pipe or a log, where no bar shows, and at a terminal, once the bar is gone, the closing line
 /// alone stays.
 #[cfg(target_os = "linux")]

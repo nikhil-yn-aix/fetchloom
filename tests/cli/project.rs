@@ -963,8 +963,8 @@ fn an_owner_record_no_fetchloom_writes_is_removed_with_a_warning() -> Result {
 }
 
 /// a record another system wrote, as a project copied from windows to a linux disk carries, for a
-/// folder this system cannot match with its own, holds the project for no process this machine
-/// runs or can check, so a command stops at once rather than wait for ever, says what to do, and
+/// folder this system cannot match with its own. it holds the project for no process this machine
+/// runs or can check. a command stops at once rather than wait for ever, says what to do, and
 /// leaves the record for a person to judge.
 #[test]
 fn another_systems_owner_record_for_an_unmatched_folder_stops_at_once() -> Result {
@@ -1009,7 +1009,7 @@ fn another_systems_owner_record_for_an_unmatched_folder_stops_at_once() -> Resul
 }
 
 /// a project begun outside git, by an add or by a sync of a hand-written data.toml, keeps each
-/// dataset's folder out of git from its start, so a `git init` and `git add -A` right after it
+/// dataset's folder out of git from its start. a `git init` and `git add -A` right after it
 /// commit no data file, and no .gitignore beside data.toml is written. the line that says so
 /// waits for `-v` outside git.
 #[test]
@@ -1084,8 +1084,8 @@ fn a_linked_gitignore_is_never_read_or_edited() -> Result {
 }
 
 /// data.toml or data.lock as a link, as a cloned repository may hold one to a file of keys that
-/// reads as TOML, is refused before a byte of what it names is read, by every command that reads
-/// the project and in `--json` too: a refused line of data.toml, which an error shows, never
+/// reads as TOML, is refused before a byte of what it names is read. every command that reads
+/// the project does so, and `--json` too. a refused line of data.toml, which an error shows, never
 /// shows that file's text. `lock`, which reads both files before it merges, stops at once.
 #[cfg(unix)]
 #[test]
@@ -1876,9 +1876,9 @@ fn a_linked_data_folder_is_refused_with_advice_that_works() -> Result {
     Ok(())
 }
 
-/// a state written for another folder, as a copy or a clone brings it along, is not used, so its
+/// a state written for another folder, as a copy or a clone brings it along, is not used. its
 /// records cannot make sync, remove or exclude delete a file of this folder's own with the bytes
-/// they name; in its own folder the same state still lets remove delete the files it placed.
+/// they name. in its own folder the same state still lets remove delete the files it placed.
 #[test]
 fn a_state_from_another_folder_cannot_make_a_command_delete_a_file() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2431,8 +2431,8 @@ fn an_add_of_one_link_is_held_to_the_cache_budget() -> Result {
     Ok(())
 }
 
-/// the budget holds the cache's files as the disk stores them, as `fetchloom cache` counts them,
-/// so a link whose size only its answer states finds no room under a budget the cache fills on
+/// the budget holds the cache's files as the disk stores them, as `fetchloom cache` counts them.
+/// a link whose size only its answer states finds no room under a budget the cache fills on
 /// disk, though its files' bytes alone would leave room.
 #[test]
 fn a_link_is_held_to_the_budget_as_the_disk_stores_the_cache() -> Result {
@@ -3058,7 +3058,7 @@ fn a_clone_missing_a_fetched_list_never_asks_its_source() -> Result {
 }
 
 /// a data.lock field this fetchloom does not know, as a newer fetchloom may write, stops each
-/// reader with words that ask for that fetchloom, never with advice to delete data.lock and pin
+/// reader with words that ask for that fetchloom. it never advises deleting data.lock and pinning
 /// anew, which would throw its pins away.
 #[test]
 fn a_lock_a_newer_fetchloom_wrote_asks_for_that_fetchloom() -> Result {
@@ -3260,7 +3260,7 @@ fn commands_of_other_datasets_go_on_while_a_list_is_missing() -> Result {
 }
 
 /// a waiting dataset whose table data.toml no longer has, deleted, renamed or changed, is no pin
-/// data.toml asks for: `lock` takes its entry out and says so, pins a new or changed table from
+/// data.toml asks for. `lock` takes its entry out and says so, pins a new or changed table from
 /// its source, and `lock --check` passes after it, rather than `lock` saying all is up to date
 /// while `--check` fails.
 #[test]
@@ -3358,7 +3358,7 @@ fn list_of_a_waiting_dataset_says_it_waits() -> Result {
 }
 
 /// `add <folder>` of the files of big, an import that waits for its list, supplies big as `add
-/// <folder> --as big` does: its own files pin it again to the same list, which comes back, and
+/// <folder> --as big` does. its own files pin it again to the same list, which comes back.
 /// other files are refused with the list it waits for, never told that big pins other files with
 /// help to remove it.
 #[test]
@@ -3512,8 +3512,8 @@ fn a_push_of_every_dataset_leaves_a_waiting_one_out() -> Result {
 }
 
 /// `add <ref> --as <name>`, with or without `--no-sync`, while that dataset waits for its list
-/// stops at that list before asking its source, here zenodo for zen, rather than resolving it and
-/// meeting the check every data.lock write makes; without --as the link is resolved first, to
+/// stops at that list before asking its source, here zenodo for zen. it does not resolve it and
+/// meet the check every data.lock write makes. without --as the link is resolved first, to
 /// find which dataset it is, and stops there too.
 #[test]
 fn adding_as_a_waiting_dataset_asks_no_source() -> Result {
@@ -3589,8 +3589,8 @@ fn adding_as_a_waiting_dataset_asks_no_source() -> Result {
     Ok(())
 }
 
-/// `lock --check`, which holds nothing, reading data.lock just before a writer replaces it and
-/// sweeps the list it named, looks for that list again under the new data.lock rather than
+/// `lock --check`, which holds nothing, may read data.lock just before a writer replaces it and
+/// sweeps the list it named. it then looks for that list again under the new data.lock rather than
 /// calling iris waiting for a list that was there a moment ago.
 #[cfg(debug_assertions)]
 #[test]
@@ -3639,7 +3639,7 @@ fn a_reader_racing_a_writer_never_sees_a_false_wait() -> Result {
 }
 
 /// the cache report, once only a clone where iris waits for its list could need iris's file,
-/// counts that file as unneeded, as gc does, and says why, naming iris and the clone, so
+/// counts that file as unneeded, as gc does. it says why, naming iris and the clone, so
 /// "unneeded" does not read as "no project will ask for it".
 #[test]
 fn the_cache_report_names_a_waiting_dataset_it_cannot_count() -> Result {

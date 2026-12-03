@@ -196,10 +196,10 @@ pub(super) fn change(
     })
 }
 
-/// what every run checks of its settings once each is read: that the cache folder the settings
-/// file names is one a run can open, which stops the runs that open the cache, and that
-/// `mirrors_only` has a mirror to ask, where no `--mirror` gives one, which stops every run. a
-/// change that `sets_it` is told to keep a mirror first.
+/// what every run checks of its settings once each is read. the cache folder that the settings
+/// file names must be one a run can open, which stops the runs that open the cache.
+/// `mirrors_only` must have a mirror to ask, where no `--mirror` gives one, which stops every run.
+/// a change that `sets_it` is told to keep a mirror first.
 fn usable(settings: &crate::settings::Settings, sets_it: bool) -> Vec<Stops> {
     let mut stops = Vec::new();
     if let Some(folder) = settings.file.cache()
@@ -240,8 +240,8 @@ fn usable(settings: &crate::settings::Settings, sets_it: bool) -> Vec<Stops> {
 }
 
 /// warns when `folder`, which the setting `key` names for every project on this machine, or a
-/// push wrote to for `key` "push", is in a git work tree that would take what fetchloom writes
-/// there, as a relative folder given inside a project lands.
+/// push wrote to for `key` "push", is in a git work tree. that tree would take what fetchloom
+/// writes there, as a relative folder given inside a project lands.
 pub(super) fn tell_in_git(output: &Output, key: &str, folder: &std::path::Path) {
     let Some(top) = crate::project::git::taking(folder) else {
         return;

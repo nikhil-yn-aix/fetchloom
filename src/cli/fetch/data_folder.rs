@@ -1,5 +1,5 @@
 //! pinned files the project's data folder holds, taken into the cache before any mirror or source
-//! is asked, so a project copied with its data needs no download. a file there is only read: the
+//! is asked, so a project copied with its data needs no download. a file there is only read. the
 //! cache gets a clone or copy that hashes to the pin, never a link a later edit would reach.
 
 use std::collections::{HashMap, HashSet};
@@ -40,7 +40,7 @@ pub(in crate::cli) struct DataFolder {
     /// by object, each path that may hold it, in the order of the plan.
     paths: HashMap<Sha256, Vec<Place>>,
     /// when the project's state was written, and whether this folder's clock is apart from the
-    /// state's: a file that still looks as recorded counts unread only once its time could not
+    /// state's. a file that still looks as recorded counts unread only once its time could not
     /// hide a later write, as sync trusts it.
     written: (u64, bool),
 }
@@ -202,8 +202,8 @@ impl DataFolder {
     }
 
     /// takes into the cache each of `wanted` a file here holds, from the first path that hashes to
-    /// the pin, and returns the rest; a file with other bytes, or unreadable, is left. fails at a
-    /// stop or when the cache cannot be written.
+    /// the pin, and returns the rest. a file with other bytes, or unreadable, is left. it fails at
+    /// a stop or when the cache cannot be written.
     pub(in crate::cli) fn take(
         &self,
         context: &Context,
@@ -523,9 +523,9 @@ mod tests {
         assert!(cache.find(&wanted().digest, None).is_none());
     }
 
-    /// a file of the dataset `weather`: whether it holds an edit of its pinned bytes, when it was
-    /// last written, what the state records of it, the pinned bytes or others and how much
-    /// earlier than the file's time, and whether a dry run counts it.
+    /// a file of the dataset `weather`. it says whether it holds an edit of its pinned bytes, when
+    /// it was last written, what the state records of it, whether that is the pinned bytes or
+    /// others and how much earlier than the file's time, and whether a dry run counts it.
     struct Case {
         name: &'static str,
         edited: bool,

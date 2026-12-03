@@ -1,5 +1,6 @@
 """links in the docs and the files around them reach their files and headings."""
 
+import inspect
 import re
 import tempfile
 import unittest
@@ -153,6 +154,24 @@ class Rendering(unittest.TestCase):
             with self.subTest(page=page.relative_to(ROOT).as_posix()):
                 self.assertEqual(list(nested_too_shallow(page)), [],
                                  "indent a nested list or block four spaces past its item's marker")
+
+
+class HelperPage(unittest.TestCase):
+    def test_each_function_is_listed_with_its_parameters_and_defaults(self):
+        import fetchloom
+
+        page = (ROOT / "docs/user/reference/python-helper.md").read_text(encoding="utf-8")
+        listed = dict(re.findall(r"^\| `fetchloom\.(\w+)\((.*?)\)` \|", page, re.M))
+        self.assertEqual(set(listed), {"sync", "path", "get"})
+        for name, written in listed.items():
+            parts, starred = [], False
+            for parameter in inspect.signature(getattr(fetchloom, name)).parameters.values():
+                if parameter.kind is parameter.KEYWORD_ONLY and not starred:
+                    parts.append("*")
+                    starred = True
+                default = "" if parameter.default is parameter.empty else f"={parameter.default!r}"
+                parts.append(parameter.name + default)
+            self.assertEqual(written.replace('"', "'"), ", ".join(parts), name)
 
 
 class DocumentationLinks(unittest.TestCase):

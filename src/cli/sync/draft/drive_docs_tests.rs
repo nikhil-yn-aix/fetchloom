@@ -105,7 +105,7 @@ fn an_unmatched_select_still_reports_an_example() {
 }
 
 /// the example paths leave out hidden files such as `.gitattributes`, which a host keeps beside
-/// the data, and show a few; a listing of only hidden files still shows one.
+/// the data, and show a few. a listing of only hidden files still shows one.
 #[test]
 fn an_unmatched_select_shows_a_few_paths_that_are_not_hidden() {
     let mut listing = mixed();

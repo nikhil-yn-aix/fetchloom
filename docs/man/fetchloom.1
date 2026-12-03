@@ -6,23 +6,25 @@ fetchloom \- put the exact data a project needs onto any machine with one comman
 .SH SYNOPSIS
 \fBfetchloom\fR [options] <command>
 .SH DESCRIPTION
+.nf
 fetchloom gives every copy of a project the exact research data it needs
-.PP
+
 start in a folder for your project:
   mkdir iris\-study && cd iris\-study
   fetchloom add iris              pick an iris dataset online and pin its files
-  fetchloom add ../measurements   copy this machine\*(Aqs files, no network needed
-.PP
+  fetchloom add ../measurements   copy this machine's files, no network needed
+
 in a project you cloned:
   fetchloom sync                  put the pinned files in data/
-.PP
+
 what fetchloom writes:
   data.toml   the datasets you asked for
-  data.lock   each file\*(Aqs size and SHA\-256, so every machine gets the same bytes
+  data.lock   each file's size and SHA\-256, so every machine gets the same bytes
   the cache   one copy of each file, shared by all your projects
-.PP
+
 more: `fetchloom \-\-help` lists every command
 docs: https://nikhil\-yn\-aix.github.io/fetchloom/
+.fi
 .SH "GLOBAL OPTIONS"
 .TP
 \fB\-q\fR, \fB\-\-quiet\fR
@@ -60,12 +62,13 @@ print help: \-h the common part, \-\-help all of it
 .TP
 \fB\-V\fR, \fB\-\-version\fR
 print the version
-.SH EXTRA
-examples:
+.SH EXAMPLES
+.nf
   fetchloom add iris    # in a project folder, pick an iris dataset
   fetchloom add geo:GSE60450    # a GEO series, by its accession
   fetchloom add ../measurements    # files on this machine, no network needed
-  fetchloom sync    # in a clone, put data.lock\*(Aqs files in data/
+  fetchloom sync    # in a clone, put data.lock's files in data/
+.fi
 .SH COMMANDS
 .TP
 \fBadd\fR

@@ -1,5 +1,6 @@
-//! archives in a run: unpacked a few at a time, checked against data.lock, and dropped from the
-//! cache once their files are in unless still needed, so a 50 GB zip costs 50 GB and not 100.
+//! archives in a run. they are unpacked a few at a time, checked against data.lock, and dropped
+//! from the cache once their files are in unless still needed, so a 50 GB zip costs 50 GB and
+//! not 100.
 
 use std::cell::Cell;
 use std::num::NonZero;
@@ -29,17 +30,19 @@ use crate::units;
 
 /// an archive the cache holds, or a single compressed file, to unpack on this machine.
 pub(in crate::cli) struct Unpack {
-    /// its record's key: its SHA-256, for a split archive [`parts_key`] of its parts, and for a
-    /// single compressed file [`decompressed_key`] of its SHA-256 and the name it decompresses to.
+    /// its record's key. for a whole archive it is its SHA-256, for a split archive it is
+    /// [`parts_key`] of its parts, and for a single compressed file it is [`decompressed_key`] of
+    /// its SHA-256 and the name it decompresses to.
     pub(in crate::cli) archive: Sha256,
-    /// a split archive's parts, each SHA-256 and size, in order; empty for one file.
+    /// a split archive's parts, each with its SHA-256 and size, in order. it is empty for an
+    /// archive in one file.
     pub(in crate::cli) parts: Vec<(Sha256, u64)>,
     pub(in crate::cli) size: u64,
     pub(in crate::cli) label: String,
-    /// the tree data.lock pins for it, the only one recorded once known.
+    /// the tree that data.lock pins for it. it is the only tree recorded once known.
     pub(in crate::cli) tree: Option<Sha256>,
-    /// a first part alone with no tree pinned yet, maybe the start of an archive whose other parts
-    /// are elsewhere, so bytes that do not unpack stay packed with a warning, not an error.
+    /// a first part alone, with no tree pinned yet. it may be the start of an archive whose other
+    /// parts are elsewhere, so bytes that do not unpack stay packed with a warning, not an error.
     pub(in crate::cli) lone: bool,
     /// for a single compressed file, its SHA-256 and the name it decompresses to.
     pub(in crate::cli) decompressed: Option<(Sha256, String)>,
@@ -127,9 +130,10 @@ impl Unpack {
     }
 }
 
-/// unpacks archives the cache holds and records what each holds, or none for bytes that are no
-/// archive after all; a few run at once, each with a bar on a terminal. one that fails leaves the
-/// others to unpack, and the error names every one that failed, as [`unpacks_failed`] joins them.
+/// unpacks archives that the cache holds and records what each holds. an archive's record is none
+/// for bytes that are no archive after all. a few run at once, each with a bar on a terminal. an
+/// archive that fails leaves the others to unpack, and the error names every one that failed, as
+/// [`unpacks_failed`] joins them.
 pub(in crate::cli) async fn unpack_all(
     context: &Context,
     cache: &Cache,
@@ -142,8 +146,8 @@ pub(in crate::cli) async fn unpack_all(
     }
 }
 
-/// [`unpack_all`], giving every unpacking that failed beside what the others unpacked to, rather
-/// than one error for them. it fails itself only when an unpacking's thread ended unexpectedly.
+/// [`unpack_all`], giving every unpacking that failed beside what the others unpacked to, instead
+/// of one error for them. it fails itself only when an unpacking's thread ended unexpectedly.
 async fn unpack_batch(
     context: &Context,
     cache: &Cache,
@@ -193,9 +197,10 @@ async fn unpack_batch(
     Ok((results, failed))
 }
 
-/// [`unpack_batch`] of the archives `arriving` sends as their files come into the cache, each
-/// with its place among `count`, a few at once, until the sender is gone and every one ended. one
-/// that never arrived has nothing; `what` and `sizes` name all `count` for the run's progress line.
+/// [`unpack_batch`] of the archives that `arriving` sends as their files come into the cache,
+/// each with its place among `count`, a few at once, until the sender is gone and every archive
+/// ended. an archive that never arrived has nothing. `what` and `sizes` name all `count` for the
+/// run's progress line.
 pub(in crate::cli) async fn unpack_arriving(
     context: &Context,
     cache: &Cache,
@@ -253,9 +258,10 @@ pub(in crate::cli) async fn unpack_arriving(
 /// what a batch's unpackings gave: what each unpacked to, by its place, and each that failed.
 type Noted = (Vec<Option<Unpacked>>, Vec<Failed>);
 
-/// for each of the jobs whose files' digests are `digests`, the places in `archives` of those that
-/// hold its file, and for each archive how many jobs it waits on: one index of every file the
-/// archives hold, so the work grows with their files and the jobs, not with the two multiplied.
+/// for each of the jobs whose files' digests are `digests`, the places in `archives` of the
+/// archives that hold its file, and for each archive how many jobs it waits on. one index of
+/// every file the archives hold serves both, so the work grows with their files and the jobs, not
+/// with the two multiplied.
 fn waits(
     archives: &[(String, Archive<'_>)],
     digests: impl Iterator<Item = Option<Sha256>>,
@@ -286,9 +292,9 @@ fn waits(
     (owners, left)
 }
 
-/// the most downloads whose archives unpack as they end, [`crate::volume::MOST_FLUSHED_ALONE`],
-/// which a debug build's test lowers with `FETCHLOOM_TEST_UNPACKED_EARLY`, so a small sync stands
-/// in for one of many downloads.
+/// the most downloads whose archives unpack as they end, which is
+/// [`crate::volume::MOST_FLUSHED_ALONE`]. a debug build's test can lower it with
+/// `FETCHLOOM_TEST_UNPACKED_EARLY`, so a small sync stands in for one of many downloads.
 fn most_unpacked_early() -> usize {
     lowered(
         crate::machine::pretended("FETCHLOOM_TEST_UNPACKED_EARLY")
@@ -296,16 +302,16 @@ fn most_unpacked_early() -> usize {
     )
 }
 
-/// [`crate::volume::MOST_FLUSHED_ALONE`], or `asked` below it: a test may lower the bound on
-/// unpacking early, never raise it.
+/// [`crate::volume::MOST_FLUSHED_ALONE`], or `asked` when that is lower. a test may lower the
+/// bound on unpacking early, never raise it.
 fn lowered(asked: Option<usize>) -> usize {
     let alone = crate::volume::MOST_FLUSHED_ALONE;
     asked.map_or(alone, |most| most.min(alone))
 }
 
-/// whether a sync's `downloads` unpack their archives as they end: from one to
-/// [`most_unpacked_early`]. a larger batch may name its downloads only as it ends, so its archives
-/// unpack once they all end, and it builds none of the waits.
+/// whether a sync's `downloads` unpack their archives as they end, which holds from one download
+/// up to [`most_unpacked_early`]. a larger batch may name its downloads only as it ends, so its
+/// archives unpack once they all end, and it builds none of the waits.
 fn unpacks_early(downloads: usize) -> bool {
     (1..=most_unpacked_early()).contains(&downloads)
 }
@@ -315,17 +321,17 @@ fn unpack_of((dataset, archive): &(String, Archive<'_>)) -> Unpack {
     Unpack::pinned(archive, format!("{dataset}/{}", archive.file.path))
 }
 
-/// what the ends of a batch's downloads leave for unpacking its archives early: the jobs each
-/// archive still waits on, which archives went to be unpacked, and the way to send one, gone once
-/// the downloads end.
+/// what the ends of a batch's downloads leave for unpacking its archives early. it holds the jobs
+/// that each archive still waits on, which archives went to be unpacked, and the way to send one.
+/// that sender is gone once the downloads end.
 type Arrivals = (
     Vec<usize>,
     Vec<bool>,
     Option<tokio::sync::mpsc::UnboundedSender<(usize, Unpack)>>,
 );
 
-/// what a batch of unpackings shares: how many run at once, the threads and limits each takes, and
-/// the run's progress line.
+/// what a batch of unpackings shares: how many run at once, the threads and limits each takes,
+/// and the run's progress line.
 struct Running {
     at_once: usize,
     writers: Option<usize>,
@@ -334,7 +340,7 @@ struct Running {
     ticker: Arc<Ticker>,
 }
 
-/// one unpacking's place, its archive, how long it took, and what it gave.
+/// one unpacking's place in its batch, its archive, how long it took, and what it gave.
 type Ended = (
     usize,
     Unpack,
@@ -343,7 +349,7 @@ type Ended = (
 );
 
 impl Running {
-    /// the share of the machine `archives` unpackings take, a few at once.
+    /// the share of the machine that `archives` unpackings take, a few at once.
     fn new(context: &Context, archives: usize, ticker: Arc<Ticker>) -> Running {
         // each archive keeps a core decompressing and a few threads writing files
         let processors = crate::threads::available_parallelism().map_or(1, NonZero::get);
@@ -357,7 +363,7 @@ impl Running {
             at_once,
             writers,
             limits,
-            // a debug build's tests stop every unpacking once it read a byte, as a ctrl-c then would
+            // a debug build's tests stop every unpacking once it has read a byte, as a ctrl-c would
             stops_for_tests: crate::machine::pretended("FETCHLOOM_TEST_STOP_UNPACKING").is_some(),
             ticker,
         }
@@ -389,8 +395,8 @@ impl Running {
     }
 }
 
-/// says what the unpacking `ended` did, and gives what it unpacked to by its place, or the failure
-/// its batch's error names.
+/// says what the unpacking `ended` did. it gives what it unpacked to, by its place, or else the
+/// failure that its batch's error names.
 fn settle(
     context: &Context,
     cache: &Cache,
@@ -430,12 +436,13 @@ fn settle(
     Ok((index, None))
 }
 
-/// an unpacking that failed: its place in its batch, its archive's label, and why.
+/// an unpacking that failed: its place in its batch, its archive's label, and why it failed.
 pub(in crate::cli) type Failed = (usize, String, Error);
 
-/// the one error for `failed`, the unpackings of a batch that failed, or none when none did: one
-/// alone as it failed, in its archive; several as one error, of the kind of the first in the
-/// batch's order, naming each. a stop among them is the error, as the run was stopped.
+/// the one error for `failed`, the unpackings of a batch that failed. it is none when none did.
+/// one failure alone is returned as it failed, in its archive. several become one error, of the
+/// kind of the first in the batch's order, that names each. a stop among them is the error, as the
+/// run was stopped.
 pub(in crate::cli) fn unpacks_failed(mut failed: Vec<Failed>) -> Option<Error> {
     failed.sort_by_key(|(index, ..)| *index);
     if let Some(at) = failed
@@ -477,8 +484,8 @@ pub(in crate::cli) fn unpacks_failed(mut failed: Vec<Failed>) -> Option<Error> {
     })))
 }
 
-/// unpacks `unpack` from the cache, as [`unpack_all`] runs each, with why a file decompress was
-/// asked of stays as it came.
+/// unpacks `unpack` from the cache, as [`unpack_all`] runs each one. it also says why a file that
+/// decompress was asked of stays as it came.
 fn unpack_one(
     cache: &Cache,
     unpack: &Unpack,
@@ -505,8 +512,8 @@ fn unpack_one(
     }
 }
 
-/// what an archive shows while it unpacks: the bytes read, then, while its files are still written,
-/// a finishing bar with no total, so it never stands full with no time left.
+/// what an archive shows while it unpacks: the bytes read, then, while its files are still being
+/// written, a finishing bar with no total, so it never stands full with no time left.
 struct Told {
     bar: Bar,
     ticker: Arc<Ticker>,
@@ -536,7 +543,7 @@ impl Told {
         if now < self.size {
             self.bar.advance(bytes);
         } else if before < self.size {
-            // each call redraws: the verb goes first and the count before the total, so no frame
+            // each call redraws. the verb goes first and the count before the total, so no frame
             // shows a full bar or a count against a total of nothing
             self.bar.message("Finishing", self.label.clone());
             self.bar.start(None, 0);
@@ -546,7 +553,7 @@ impl Told {
 }
 
 /// what `unpack` unpacked to when another run recorded it while this one waited, with every file
-/// in the cache, so it needs neither its own bytes nor a second unpacking.
+/// in the cache. it needs neither its own bytes nor a second unpacking.
 fn recorded(cache: &Cache, unpack: &Unpack) -> Option<Unpacked> {
     let (tree, members) = cache.unpacked_with_tree(&unpack.archive, unpack.tree.as_ref())?;
     members
@@ -561,15 +568,15 @@ fn recorded(cache: &Cache, unpack: &Unpack) -> Option<Unpacked> {
 }
 
 /// drops each archive's own bytes now that its files are in, unless a project here or `current`
-/// needs them; a project whose data.toml is gone needs none, and an unreadable one keeps them all.
+/// needs them. a project whose data.toml is gone needs none, and an unreadable one keeps them all.
 pub(in crate::cli) fn drop_archives(
     cache: &Cache,
     archives: &[Sha256],
     current: Option<&Lock>,
     threads: Threads,
 ) {
-    // an archive an earlier run dropped has nothing left to drop, and asking what needs it would
-    // read every registered project and look at each member of every archive
+    // an archive that an earlier run dropped has nothing left to drop, and asking what needs it
+    // would read every registered project and look at each member of every archive
     let held: Vec<Sha256> = archives
         .iter()
         .filter(|archive| std::fs::symlink_metadata(cache.object_path(archive)).is_ok())
@@ -590,7 +597,7 @@ pub(in crate::cli) fn drop_archives(
         .iter()
         .filter(|archive| !needed.objects.contains(archive))
     {
-        // a later run downloads the archive again if it is ever needed, so failing costs disk
+        // a later run downloads the archive again if it is ever needed, so a failure costs disk
         if let Err(err) = cache.drop_object(archive) {
             tracing::debug!(%err, "could not drop an unpacked archive");
         }
@@ -598,8 +605,8 @@ pub(in crate::cli) fn drop_archives(
 }
 
 impl Loop<'_> {
-    /// hints, before anything downloads, that `name` holds tar shards its `draft` would unpack;
-    /// `added` means `add`'s command line, where `--no-extract` keeps them packed too.
+    /// hints, before anything downloads, that `name` holds tar shards that its `draft` would
+    /// unpack. `added` means `add`'s command line, where `--no-extract` keeps them packed too.
     pub(super) fn hint_shards(&self, name: &str, draft: &Draft, added: bool) {
         if !self.context.output.shows_hints() {
             return;
@@ -645,8 +652,8 @@ impl Loop<'_> {
         Ok(())
     }
 
-    /// warns once for `locked`, a dataset this run pins, naming its files windows or a fat disk
-    /// cannot store. they stay as they are, since this machine stores them.
+    /// warns once for `locked`, a dataset this run pins, naming its files that windows or a fat
+    /// disk cannot store. they stay as they are, since this machine stores them.
     fn tell_unportable(&self, manifest: &Manifest, locked: &Locked) {
         const SHOWN: usize = 3;
         let members = |archive: &Archive<'_>| archive.recorded(&self.cache);
@@ -666,7 +673,7 @@ impl Loop<'_> {
                 units::grouped(count as u64)
             ),
         };
-        // windows refuses to unpack an archive holding one, which no members table changes
+        // windows refuses to unpack an archive holding one, and no members table changes that
         let unpacked = unportable.iter().any(|(_, unpacked)| *unpacked);
         let listed_too = unportable.iter().any(|(_, unpacked)| !*unpacked);
         let help = match (listed_too, unpacked) {
@@ -685,8 +692,9 @@ impl Loop<'_> {
             .warn_with(Warning::PlaceUnportable, &said, help);
     }
 
-    /// the archives `placing` puts in the data folder that stay packed, with dataset and why: kept
-    /// packed by name, or named as archives but of a format fetchloom does not unpack.
+    /// the archives that `placing` puts in the data folder and that stay packed, with their
+    /// dataset and why. they are kept packed by name, or named as archives but of a format that
+    /// fetchloom does not unpack.
     pub(super) fn packed_in<'l>(
         &self,
         manifest: &Manifest,
@@ -700,7 +708,7 @@ impl Loop<'_> {
             .filter(|locked| self.scope.includes(&locked.name))
         {
             let paths = locked.files.iter().map(|file| file.path.as_str());
-            // a file decompress left as it came was told so as it was decompressed
+            // a file that decompress left as it came was already reported when it was decompressed
             let archives = draft::archives(paths, locked.extract, false);
             for (at, why) in archives.packed {
                 found.push((locked.name.as_str(), &locked.files[at], Some(why)));
@@ -734,8 +742,8 @@ impl Loop<'_> {
             .collect()
     }
 
-    /// says the archive at `path`, a file of `dataset` that came inside its archive `outer`, stays
-    /// packed, with how a person unpacks it beside itself; a run tells each once.
+    /// says that the archive at `path`, a file of `dataset` that came inside its archive `outer`,
+    /// stays packed, and how a person unpacks it beside itself. a run says this once for each.
     pub(super) fn tell_nested(&self, manifest: &Manifest, dataset: &str, path: &str, outer: &str) {
         let folder = format!("{}/", plan::folder(manifest, dataset));
         let inside = path.strip_prefix(&folder).unwrap_or(path);
@@ -756,8 +764,8 @@ impl Loop<'_> {
         );
     }
 
-    /// says the archive at `path` in `dataset` stays packed and why, and how to unpack it beside
-    /// itself in the data folder, which git ignores; a run tells each once.
+    /// says that the archive at `path` in `dataset` stays packed and why, and how to unpack it
+    /// beside itself in the data folder, which git ignores. a run says this once for each.
     pub(super) fn tell_packed(&self, manifest: &Manifest, dataset: &str, path: &str, why: &Why) {
         if !self.context.output.once(&packed(dataset, path)) {
             return;
@@ -811,7 +819,8 @@ impl Loop<'_> {
     }
 
     /// learns from the cache what every archive of `pinned`, imports pinned whole, unpacks to, and
-    /// says which stay packed; one the cache lacks was imported elsewhere, as no link fetches it.
+    /// says which stay packed. an archive the cache lacks was imported elsewhere, since no link
+    /// fetches it.
     pub(super) async fn unpack_pinned(
         &self,
         manifest: &Manifest,
@@ -881,8 +890,8 @@ impl Loop<'_> {
         Ok(())
     }
 
-    /// unpacks archives the cache holds, remembers their bytes for [`Loop::drop_unpacked`], and
-    /// says each one's tree hash, or none for a file whose bytes are no archive after all.
+    /// unpacks archives that the cache holds, remembers their bytes for [`Loop::drop_unpacked`],
+    /// and says each one's tree hash, or none for a file whose bytes are no archive after all.
     async fn unpack(&self, archives: Vec<Unpack>) -> Result<Vec<Option<Sha256>>, Error> {
         let (trees, failed) = self.unpack_noting(archives).await?;
         match unpacks_failed(failed) {
@@ -891,7 +900,7 @@ impl Loop<'_> {
         }
     }
 
-    /// [`Loop::unpack`], giving every unpacking that failed beside the others' trees, rather than
+    /// [`Loop::unpack`], giving every unpacking that failed beside the others' trees, instead of
     /// one error for them.
     async fn unpack_noting(
         &self,
@@ -921,8 +930,9 @@ impl Loop<'_> {
     }
 
     /// unpacks the pinned archives whose files this machine lacks, downloading what the cache
-    /// lacks, and checks each against the lock. one that differs is hashed first, so changed bytes
-    /// download again; only an intact archive that unpacks to other files is an error.
+    /// lacks, and checks each against the lock. an archive that differs is hashed first, so
+    /// changed bytes download again. only an intact archive that unpacks to other files is an
+    /// error.
     pub(super) async fn unpack_locked(
         &self,
         manifest: &Manifest,
@@ -978,8 +988,8 @@ impl Loop<'_> {
         }
     }
 
-    /// downloads the archives' files the cache lacks and unpacks every archive, and returns
-    /// those that unpacked to other files than the lock says.
+    /// downloads the archives' files that the cache lacks, unpacks every archive, and returns the
+    /// archives that unpacked to other files than the lock says.
     async fn unpack_checked<'f>(
         &self,
         manifest: &Manifest,
@@ -997,7 +1007,7 @@ impl Loop<'_> {
                     .map(move |file| (dataset, file))
             })
         };
-        // before any link is read, so one that cannot be followed stops no mirror
+        // this comes before any link is read, so an archive that cannot be followed stops no mirror
         let folder = super::fetch::data_folder::DataFolder::default();
         super::fetch::mirrors::fill(self.context, &self.net, &self.cache, &folder, || {
             lacking()
@@ -1052,12 +1062,12 @@ impl Loop<'_> {
             .collect())
     }
 
-    /// [`Loop::unpack_checked`] after its downloads begin, `jobs`, the files `archives` lack, few
-    /// enough to unpack early: each archive unpacks as soon as all its files are in the cache, a
-    /// few at once on one share of the machine, while the rest download. as when they unpack after
-    /// the downloads, an archive that came unpacks though another failed to download or unpack,
-    /// what unpacked is remembered for dropping its bytes, and the error naming every unpacking
-    /// that failed goes before a download's.
+    /// [`Loop::unpack_checked`] after its downloads begin. `jobs` are the files that `archives`
+    /// lack, few enough to unpack early. each archive unpacks as soon as all its files are in the
+    /// cache, a few at once on one share of the machine, while the rest download. as when they
+    /// unpack after the downloads, an archive that came unpacks even if another failed to download
+    /// or unpack, what unpacked is remembered for dropping its bytes, and the error naming every
+    /// unpacking that failed goes before a download's.
     async fn unpacked_early<'f>(
         &self,
         archives: &[(String, Archive<'f>)],
@@ -1122,9 +1132,9 @@ impl Loop<'_> {
     }
 
     /// what [`Loop::unpacked_early`] makes of its ended downloads and early unpackings, `ended`,
-    /// with the archives that went to be unpacked, `sent`: those that came and never went unpack
-    /// now, the error naming every unpacking that failed goes first, then a download's, and the
-    /// archives that unpacked to other files than the lock says come back.
+    /// with the archives that went to be unpacked, `sent`. the archives that came and never went
+    /// unpack now. the error naming every unpacking that failed goes first, then a download's.
+    /// the archives that unpacked to other files than the lock says come back.
     async fn early_ended<'f>(
         &self,
         archives: &[(String, Archive<'f>)],
@@ -1175,8 +1185,8 @@ impl Loop<'_> {
             .all(|file| self.cache.find(&file.sha256, Some(file.size)).is_some())
     }
 
-    /// drops archives whose members are now cached, each part of a split one, records reused after
-    /// a failed run included, unless something here still needs their packed bytes.
+    /// drops archives whose members are now cached, including each part of a split one and
+    /// records reused after a failed run, unless something here still needs their packed bytes.
     pub(in crate::cli) fn drop_unpacked(&self, lock: &Lock) {
         let mut unpacked =
             std::mem::take(&mut *self.unpacked.lock().unwrap_or_else(PoisonError::into_inner));
@@ -1193,14 +1203,14 @@ impl Loop<'_> {
     }
 }
 
-/// the key a run says once, as [`Output::once`] keeps it, that the archive at `path` in `dataset`,
-/// its path in the dataset's folder, stays packed.
+/// the key that a run reports once, as [`Output::once`] keeps it, saying that the archive at
+/// `path` in `dataset`, its path in the dataset's folder, stays packed.
 fn packed(dataset: &str, path: &str) -> String {
     format!("packed {dataset}/{path}")
 }
 
-/// an intact archive that unpacks to other files than data.lock says, as one pinned by another
-/// version of fetchloom can.
+/// an intact archive that unpacks to other files than data.lock says, as an archive pinned by
+/// another version of fetchloom can.
 fn other_files(dataset: &str, file: &LockedFile) -> Error {
     Error::new(
         Kind::IntegrityMismatch,
@@ -1240,8 +1250,8 @@ fn tell_lone(output: &Output, label: &str) {
     );
 }
 
-/// says what `label` unpacked to, and what it held that a system writes by itself, which was
-/// left out as a folder import leaves it out.
+/// says what `label` unpacked to, and what it held that a system writes by itself. that part was
+/// left out, as a folder import leaves it out.
 fn tell_unpacked(output: &Output, label: &str, unpacked: &Unpacked, elapsed: Duration) {
     let bytes: u64 = unpacked.members.iter().map(|member| member.size).sum();
     output.step(
@@ -1330,9 +1340,9 @@ mod tests {
         }
     }
 
-    /// each job waits on the archives holding its file, found through one index: a file two
-    /// archives share holds both back, a split archive waits on each of its parts, and a job no
-    /// archive holds waits for none.
+    /// each job waits on the archives holding its file, found through one index. a file that two
+    /// archives share holds both back, a split archive waits on each of its parts, and a job that
+    /// no archive holds waits for none.
     #[test]
     fn each_job_waits_on_the_archives_holding_its_file() {
         let file = |path: &str, bytes: &[u8]| {
@@ -1364,8 +1374,9 @@ mod tests {
         assert_eq!(left, [1, 2, 1]);
     }
 
-    /// archives unpack as their downloads end in a sync of one to as many downloads as are flushed
-    /// alone; a larger one, whose batch may name its downloads only as it ends, builds no waits.
+    /// archives unpack as their downloads end in a sync of one up to as many downloads as are
+    /// flushed alone. a larger sync, whose batch may name its downloads only as it ends, builds no
+    /// waits.
     #[test]
     fn only_a_sync_of_a_few_downloads_unpacks_early() {
         let alone = crate::volume::MOST_FLUSHED_ALONE;
@@ -1389,9 +1400,9 @@ mod tests {
         assert_eq!(asked.map(lowered), [alone, 0, 1, alone, alone, alone]);
     }
 
-    /// a batch's one failed unpacking is its own error, in its archive; several are one error, of
-    /// the first's kind in the batch's order, naming each, whatever order they ended in; a stop
-    /// among them is the error.
+    /// a batch's one failed unpacking is its own error, in its archive. several failures are one
+    /// error, of the first's kind in the batch's order, that names each, whatever order they ended
+    /// in. a stop among them is the error.
     #[test]
     fn failed_unpackings_are_each_named_and_a_stop_is_the_error() {
         let failed = |index: usize, label: &str, kind: Kind, message: &str| {
@@ -1428,7 +1439,7 @@ mod tests {
     }
 
     /// once the readers are done the bar fills toward nothing, so it never stands full with no time
-    /// left, and stays so until the files are in the cache.
+    /// left, and it stays so until the files are in the cache.
     #[test]
     fn a_bar_read_to_its_end_is_finishing_until_the_files_are_in() {
         let dir = tempfile::tempdir().unwrap();
@@ -1525,7 +1536,7 @@ mod tests {
         );
     }
 
-    /// a first part alone may be only the start of an archive whose other parts are elsewhere;
+    /// a first part alone may be only the start of an archive whose other parts are elsewhere.
     /// parts together that do not unpack are a damaged archive, as one file would be.
     #[test]
     fn a_lone_first_part_that_does_not_unpack_stays_packed() {
@@ -1554,7 +1565,7 @@ mod tests {
         let stored = store(&cache, &tar(b"member"));
         let unpack = || Unpack::whole(stored.digest, stored.size, "set/set.tar".to_owned(), None);
         // another run unpacks the archive, then drops its bytes as a sync does once its files
-        // are in, while this run waited for the download
+        // are in, while this run waits for the download
         let theirs = block_on(unpack_all(&context(), &cache, vec![unpack()])).unwrap();
         let theirs = theirs[0].as_ref().unwrap();
         drop_archives(
@@ -1675,7 +1686,7 @@ mod tests {
             std::fs::read(cache.object_path(&archive.digest)).unwrap(),
             b"keep me until the lock can be read"
         );
-        // a data.toml that is there but cannot be read is no missing one
+        // a data.toml that is there but cannot be read is not a missing one
         std::fs::remove_file(root.join("data.lock")).unwrap();
         std::fs::remove_file(root.join("data.toml")).unwrap();
         std::fs::create_dir(root.join("data.toml")).unwrap();
@@ -1683,8 +1694,8 @@ mod tests {
         assert!(cache.find(&archive.digest, None).is_some());
     }
 
-    /// archives an earlier run dropped leave nothing to drop, so asking about them reads no
-    /// registered project; one the cache still holds is asked about once and dropped.
+    /// archives that an earlier run dropped leave nothing to drop, so asking about them reads no
+    /// registered project. an archive that the cache still holds is asked about once and dropped.
     #[test]
     fn dropping_archives_already_gone_reads_no_project() {
         let dir = tempfile::tempdir().unwrap();

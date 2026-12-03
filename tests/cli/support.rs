@@ -562,13 +562,13 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
-/// the MD5 of `bytes` in hex, as an S3 `ETag` or a repository's listing states it.
 /// the cached object holding `bytes`, in the cache at `cache`.
 pub(crate) fn object(cache: &Path, bytes: &[u8]) -> PathBuf {
     let hex = sha256_hex(bytes);
     cache.join("objects").join(&hex[..2]).join(&hex[2..])
 }
 
+/// the MD5 of `bytes` in hex, as an S3 `ETag` or a repository's listing states it.
 pub(crate) fn md5_hex(bytes: &[u8]) -> String {
     use md5::Digest as _;
     hex(&md5::Md5::digest(bytes))

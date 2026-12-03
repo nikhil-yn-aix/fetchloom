@@ -122,7 +122,7 @@ fn a_folder_that_is_not_there_or_a_data_toml_that_does_not_parse_says_what_to_do
 
 /// windows calls a folder name holding a character it refuses invalid, as it calls a path too
 /// long, so -C names the character, and the `"` a backslash before a closing quote leaves, with
-/// the words after it, gets the line meant; add reads the same slip in its path as one, exit 2.
+/// the words after it, gets the line meant. add reads the same slip in its path as one, exit 2.
 #[cfg(windows)]
 #[test]
 fn a_folder_name_windows_refuses_is_named_for_its_character() -> Result {

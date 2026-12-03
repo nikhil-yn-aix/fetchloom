@@ -305,8 +305,8 @@ fn is_accessible(terminal: bool, var: Var<'_>) -> bool {
         && !by_agent(var)
 }
 
-/// whether `name`, a variable a CI service or a coding agent sets, marks this run: any value but
-/// empty, false or 0, so a service's own word counts too, as drone's `CI=drone` does.
+/// whether `name`, a variable a CI service or a coding agent sets, marks this run. any value but
+/// empty, false or 0 counts, so a service's own word does too, as drone's `CI=drone`.
 fn marks(name: &str, var: Var<'_>) -> bool {
     !matches!(
         crate::machine::switched(name, var(name).as_deref()),

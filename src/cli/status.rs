@@ -59,9 +59,9 @@ pub(super) struct Status {
     /// writable copies, which `sync` replaces.
     outdated: Vec<String>,
     /// files no dataset places, not placed by fetchloom or changed since, which `sync` keeps and
-    /// nothing else would show: a changed copy sync kept, a file moved aside, one in an output's
-    /// folder, or a person's file in a dataset's folder whose .gitignore keeps it out of git. a
-    /// person's file git sees is none of these.
+    /// nothing else would show. they are a changed copy sync kept, a file moved aside, one in an
+    /// output's folder, or a person's file in a dataset's folder whose .gitignore keeps it out of
+    /// git. a person's file git sees is none of these.
     extra: Vec<String>,
     /// the folders of the files of `extra` a person put in a fetched dataset's own folder, where
     /// fetchloom's .gitignore hides them from git.
@@ -175,8 +175,8 @@ pub(super) struct Status {
     #[serde(skip)]
     moved: BTreeMap<String, (String, String)>,
     /// whether a plain sync is refused until an import is pinned, as one of `imports` is, or any
-    /// import of a project with no data.lock, so no row or hint names one, and `--check` names
-    /// the sync of each line's own dataset, which runs.
+    /// import of a project with no data.lock. when true, no row or hint names an import, and
+    /// `--check` names the sync of each line's own dataset, which runs.
     #[serde(skip)]
     sync_refused: bool,
     /// the dataset of each file and archive `--check` names while a plain sync is refused.
@@ -615,12 +615,11 @@ fn not_downloaded(
     (names, by)
 }
 
-/// the datasets of data.toml that wait for their file list, by name.
 /// the imports among `unlocked` that no sync pins, since no source lists their files, each with
-/// whether `lock` pins it, and whether a plain sync is refused for them, as it is for any import
-/// of a project with no data.lock, as `lockless` says. a dataset of `apart`, waiting for its
-/// file list or renamed, is told as such, and a sync pins one whose folder or unpacking alone
-/// changed, as the files it pins stay.
+/// whether `lock` pins it. it also says whether a plain sync is refused for them, as it is for any
+/// import of a project with no data.lock, which `lockless` says. a dataset of `apart`, waiting for
+/// its file list or renamed, is reported as such. a sync pins an import whose folder or unpacking
+/// alone changed, since the files it pins stay.
 fn imports(
     manifest: &Manifest,
     (lock, lockless): (&Lock, bool),
@@ -860,12 +859,12 @@ fn lists_once(text: &mut Option<String>, whole: bool) -> Option<Vec<String>> {
 /// what [`lock_first`] reads: data.lock, its text and a copy of data.toml for a whole read later.
 type LockFirst = (Option<Lock>, Option<String>, Option<Manifest>);
 
-/// data.lock and its text as status reads them first, and, when its lists were left unread, a
-/// copy of data.toml's `manifest` for the plan should they be wanted after all: when the state
-/// records a complete sync of `manifest`, by its SHA-256, and of this data.lock, in this
-/// fetchloom's format, every list it names whole, its datasets without the files of their lists,
-/// which a settled status needs none of; else, or when that read fails, the whole read of the same
-/// text.
+/// data.lock and its text as status reads them first. when its lists were left unread, it also
+/// holds a copy of data.toml's `manifest` for the plan, should they be wanted after all. the
+/// lists are left unread when the state records a complete sync of `manifest`, by its SHA-256, and
+/// of this data.lock, in this fetchloom's format, with every list it names whole. the datasets are
+/// then read without the files of their lists, which a settled status needs none of. otherwise, or
+/// when that read fails, the whole text is read.
 fn lock_first(
     project: &Project,
     (manifest, read): (&Manifest, digest::Sha256),
@@ -939,9 +938,9 @@ fn output_folders(project: &Project, manifest: &Manifest) -> BTreeMap<String, St
         .collect()
 }
 
-/// `manifest` as a plain sync places it, without the datasets dropped here, which `status` names:
-/// a dataset dropped here is no difference, since a plain sync leaves it out. they are left out
-/// of `manifest` itself, so status holds one manifest, not a copy beside it.
+/// `manifest` as a plain sync places it, without the datasets dropped here, which `status` names.
+/// a dataset dropped here is no difference, since a plain sync leaves it out. they are left out of
+/// `manifest` itself, so status holds one manifest, not a copy beside it.
 fn dropped_here(status: &mut Status, manifest: Manifest, survey: &Survey) -> Manifest {
     status.dropped = manifest
         .datasets
@@ -964,9 +963,9 @@ fn dropped_here(status: &mut Status, manifest: Manifest, survey: &Survey) -> Man
     super::drop::placed_owned(manifest, &Scope::All, &survey.state.dropped)
 }
 
-/// whether the file at `file` is the cache's `object` itself, a link to it, compared by identity,
-/// which unix reads without opening either, so a fifo put in the file's place since the survey
-/// never holds status.
+/// whether the file at `file` is the cache's `object` itself, or a link to it, compared by
+/// identity. unix reads that without opening either file, so a fifo put in the file's place since
+/// the survey never holds status.
 fn is_cache_copy(file: &std::path::Path, object: &std::path::Path) -> bool {
     match (Identity::of(file), Identity::of(object)) {
         (Ok(file), Ok(object)) => file == object,
@@ -1070,12 +1069,12 @@ fn downloads(
 }
 
 /// notes in `status` what nothing here can supply, as sync finds it among the writes `actions`
-/// decide for the targets `planned` lists from `lock`: those a plain sync makes, by import and
-/// output, and those `--force` makes in a changed output's folder, which mark the output out of
-/// reach. a mirror set, as `mirrored` says, may supply an output's, unless a sync here asked it for
-/// the files `lock` pins and found some lacking, as the state `survey` read records. sync records
-/// that for outputs alone, so an import's files count only where the cache holds them, and its
-/// line says what a mirror holding them would do.
+/// decide for the targets `planned` lists from `lock`. those are the writes a plain sync makes, by
+/// import and output, and those `--force` makes in a changed output's folder, which mark the
+/// output out of reach. a mirror set, as `mirrored` says, may supply an output's, unless a sync
+/// here asked it for the files `lock` pins and found some lacking, as the state `survey` read
+/// records. sync records that for outputs alone, so an import's files count only where the cache
+/// holds them, and its line says what a mirror holding them would do.
 fn note_unsupplied(
     status: &mut Status,
     (lock, planned, actions): (&Lock, &plan::Plan<'_>, &[Action]),
@@ -1243,9 +1242,9 @@ fn compare(
     wanted.extend(blocked.iter().map(String::as_str));
     let going = going_now();
     // what fetchloom placed of a dataset whose archive's list this machine lacks may be that
-    // archive's files, which only the list tells, and so may what it placed of a dataset waiting
-    // for its file list, so it is neither extra nor going, and nor is what it placed of a dataset
-    // data.lock does not pin, which a sync pins before it places
+    // archive's files, which only the list tells. the same goes for what it placed of a dataset
+    // waiting for its file list. so it is neither extra nor going. nor is what it placed of a
+    // dataset data.lock does not pin, which a sync pins before it places
     let mut unsure = arrange::unsure((&planned.unknown, &planned.waiting));
     unsure.extend(status.unlocked.iter().map(String::as_str));
     let unrecorded = unrecorded_folders(manifest, survey, &planned.unknown);
@@ -1350,12 +1349,12 @@ fn settled_extra(status: &mut Status, survey: &Survey, manifest: &Manifest) {
     sort_unplaced(status, survey, manifest, &recorded);
 }
 
-/// leaves in `extra` the files fetchloom did not place that count as differences: a changed copy
-/// sync kept and a file moved aside wherever they are, any file in an output's folder, and a
-/// person's file in a fetched dataset's own folder, whose .gitignore hides all it holds from git,
-/// noting in `hidden` each such folder `marked` says fetchloom's marker stands in. a person's
-/// file git sees, outside every dataset's folder or in one shared with the person, is none of
-/// fetchloom's business.
+/// leaves in `extra` the files fetchloom did not place that count as differences. these are a
+/// changed copy that sync kept and a file moved aside, wherever they are, any file in an output's
+/// folder, and a person's file in a fetched dataset's own folder, whose .gitignore hides all it
+/// holds from git. it notes in `hidden` each such folder that `marked` says fetchloom's marker
+/// stands in. a person's file that git sees, outside every dataset's folder or in one shared with
+/// the person, is none of fetchloom's business.
 fn sort_extra(status: &mut Status, owned: &plan::Owned, marked: &dyn Fn(&str) -> bool) {
     for path in std::mem::take(&mut status.extra) {
         if status.kept_copies.contains_key(&path) || status.set_aside.contains_key(&path) {
@@ -1449,10 +1448,10 @@ fn kept_copies(extra: &[String], wanted: &HashSet<&str>) -> HashMap<String, Stri
         .collect()
 }
 
-/// the files in the data folder that no dataset places, sorted, but for the staging leftovers of an
-/// interrupted placement, which the next sync deletes, the files an operating system made, the
-/// files an output's patterns leave out of its folder, and the markers of dataset folders that
-/// name this project though their record was lost, which are fetchloom's still.
+/// the files in the data folder that no dataset places, sorted. the list leaves out the staging
+/// leftovers of an interrupted placement, which the next sync deletes, the files an operating
+/// system made, the files an output's patterns leave out of its folder, and the markers of dataset
+/// folders that name this project though their record was lost, which are fetchloom's still.
 fn extra(survey: &Survey, wanted: &HashSet<&str>, manifest: &Manifest) -> Vec<String> {
     let leftovers: HashSet<&String> = survey.leftovers().collect();
     let lost: HashSet<String> = manifest
@@ -2002,7 +2001,7 @@ mod tests {
     use crate::output::{Level, Style};
 
     /// files of a person's own roll up to the highest folder only they fill, as a derivatives
-    /// folder in a dataset's, while one beside pinned files, or in a folder that also holds one,
+    /// folder in a dataset's does. a file beside pinned files, or in a folder that also holds one,
     /// keeps a row of its own.
     #[test]
     fn extra_files_roll_up_to_the_highest_folder_they_fill_alone() {
@@ -2130,10 +2129,10 @@ mod tests {
     }
 
     /// a file fetchloom did not place is a difference in a fetched dataset's own folder, the
-    /// innermost folder deciding, named as hidden from git where fetchloom's marker stands, and so
-    /// are a changed copy sync kept, a file moved aside and a file in an output's folder. a
-    /// person's file git sees, outside every dataset's folder or in one shared with the person, is
-    /// dropped.
+    /// innermost folder deciding, and is named as hidden from git where fetchloom's marker stands.
+    /// so are a changed copy that sync kept, a file moved aside and a file in an output's folder.
+    /// a person's file that git sees, outside every dataset's folder or in one shared with the
+    /// person, is dropped.
     #[test]
     fn only_owned_folders_judge_the_files_fetchloom_did_not_place() {
         let owned = plan::Owned::from_folders(&[

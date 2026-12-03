@@ -1,4 +1,4 @@
-//! the `cache_budget` setting: a run whose downloads would take the cache's files past it asks
+//! the `cache_budget` setting. a run whose downloads would take the cache's files past it asks
 //! first, as for a disk without room. nothing is deleted to keep within it.
 
 use crate::cache::{Cache, Scan};
@@ -22,9 +22,9 @@ pub(in crate::cli) struct Past {
     pub(super) budget: u64,
 }
 
-/// whether downloading `adding` bytes takes the cache past `budget`, reading what its files hold
-/// with `held` only when a budget is set and something downloads. a cache `held` cannot read is
-/// taken to fit, as a disk that does not tell its free space is.
+/// whether downloading `adding` bytes takes the cache past `budget`. it reads what the cache's
+/// files hold with `held`, and only when a budget is set and something downloads. a cache that
+/// `held` cannot read is taken to fit, as a disk that does not report its free space is.
 pub(in crate::cli) fn weigh(
     budget: Option<u64>,
     adding: u64,
@@ -40,7 +40,7 @@ pub(in crate::cli) fn weigh(
 }
 
 /// what the cache's files take on its disk, as `fetchloom cache` holds them against the budget,
-/// and the scan that read them; none when the cache cannot be read.
+/// and the scan that read them. it is none when the cache cannot be read.
 pub(in crate::cli) fn held(cache: &Cache, threads: Threads, stop: &Stop) -> Option<(u64, Scan)> {
     let found = cache.scan_objects(threads, stop).ok()?;
     let held = found
@@ -72,19 +72,20 @@ pub(super) fn largest(lock: &Lock, most: usize) -> Vec<(String, u64)> {
 pub(in crate::cli) struct Over<'a> {
     pub(in crate::cli) doing: &'a str,
     pub(in crate::cli) past: Past,
-    /// what `cache gc` would free now, and what only `cache gc --now` would, as a file a day old
-    /// at most; none when a project gc reads is out of reach.
+    /// what `cache gc` would free now, and what only `cache gc --now` would free, since gc keeps
+    /// a file at most a day old. it is none when a project that gc reads is out of reach.
     pub(in crate::cli) freeable: Option<(u64, u64)>,
     /// the project's largest datasets, with their bytes, largest first.
     pub(in crate::cli) largest: Vec<(String, u64)>,
     /// whether `FETCHLOOM_CACHE_BUDGET` sets the budget, which then wins over the settings file.
     pub(in crate::cli) by_variable: bool,
-    /// whether the run has no project, as `get`, whose datasets could be dropped or removed.
+    /// whether the run has no project, as `get` has none, so there are no datasets to drop or
+    /// remove.
     pub(in crate::cli) projectless: bool,
 }
 
-/// what a run stopped at the budget may do next: what [`freeing_help`] says, then run again, or
-/// go on with `--yes`.
+/// what a run that stopped at the budget may do next. [`freeing_help`] says how to free room,
+/// then the run can be run again, or go on with `--yes`.
 pub(in crate::cli) fn refused_help(by_variable: bool, projectless: bool) -> String {
     format!(
         "{}, then run the same command again. add --yes to go on anyway",
@@ -92,9 +93,10 @@ pub(in crate::cli) fn refused_help(by_variable: bool, projectless: bool) -> Stri
     )
 }
 
-/// what frees room in the cache, without a project's datasets for a run that has none, or
-/// raises the budget where it is set: `FETCHLOOM_CACHE_BUDGET` when that variable sets it, since
-/// it wins over the settings file. a run that went past it with `--yes` is told this alone.
+/// what frees room in the cache, or raises the budget where it is set. a run with no project has
+/// no datasets to free. `FETCHLOOM_CACHE_BUDGET` is named when that variable sets the budget,
+/// since it wins over the settings file. a run that went past the budget with `--yes` is told
+/// this alone.
 pub(in crate::cli) fn freeing_help(by_variable: bool, projectless: bool) -> String {
     let raising = if by_variable {
         "raise FETCHLOOM_CACHE_BUDGET"
@@ -146,9 +148,9 @@ impl Over<'_> {
         lines
     }
 
-    /// the commands that free a dataset's files: dropping it here, which keeps it pinned, or
-    /// removing it, then gc, which deletes only what no project needs, at once with `--now`, as
-    /// gc alone keeps a file a day. a run with no project, `projectless`, has gc alone.
+    /// the commands that free a dataset's files. dropping the dataset here keeps it pinned.
+    /// removing it, then running gc, deletes only what no project needs, at once with `--now`,
+    /// since gc alone keeps a file for a day. a run with no project, `projectless`, has gc alone.
     fn freeing(projectless: bool) -> String {
         if projectless {
             return "`fetchloom cache gc --now` frees what no project needs".to_owned();
@@ -161,8 +163,8 @@ impl Over<'_> {
     }
 }
 
-/// asks whether `over` may go on, as for a disk without room: a person at a terminal answers, a
-/// run no one can answer stops with what frees room, and `--yes` goes on with a warning.
+/// asks whether `over` may go on, as for a disk without room. a person at a terminal answers, a
+/// run that no one can answer stops with what frees room, and `--yes` goes on with a warning.
 pub(in crate::cli) fn ask(output: &Output, yes: bool, over: &Over<'_>) -> Result<(), Error> {
     let room = over.room();
     if yes {
@@ -206,7 +208,7 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
-    /// the cache is read only when a budget is set and something downloads, a run that lands
+    /// the cache is read only when a budget is set and something downloads. a run that lands
     /// exactly on the budget is within it, and a cache that cannot be read stops nothing.
     #[test]
     fn only_downloads_past_a_set_budget_count() {
@@ -345,7 +347,7 @@ mod tests {
                 "this project's largest dataset is iris (4.5 KiB)"
             ]
         );
-        // gc keeps a file downloaded today for a day, so only --now frees it now
+        // gc keeps a file downloaded today for a day, so only --now frees it at once
         assert_eq!(
             over(Some((GIB, 2 * GIB)), &[]).room(),
             ["`fetchloom cache gc --now` would free 3.0 GiB now"]
@@ -353,7 +355,8 @@ mod tests {
         assert_eq!(over(None, &[]).room(), Vec::<String>::new());
     }
 
-    /// `--yes` goes on and warns with what frees room; no one to ask stops with the same facts.
+    /// `--yes` goes on and warns with what frees room. a run with no one to ask stops with the same
+    /// facts.
     #[test]
     fn yes_goes_on_with_a_warning_and_no_answer_stops() {
         let over = Over {

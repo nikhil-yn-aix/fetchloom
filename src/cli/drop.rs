@@ -1,8 +1,9 @@
-//! `fetchloom drop`: frees this machine's copy of pinned datasets once each of their files is
-//! found elsewhere, on a folder mirror whose copy hashes to its pin, or with `--yes` at a web or
-//! bucket mirror or source serving it at its size. their unchanged files leave the data folder and
-//! the cache copies nothing else needs leave the cache. data.toml and data.lock keep them, and the
-//! state marks them dropped here until `sync <name>` or `path <name>` brings one back.
+//! `fetchloom drop` frees this machine's copy of pinned datasets once each of their files is
+//! found elsewhere. that means on a folder mirror whose copy hashes to its pin, or, with `--yes`,
+//! at a web or bucket mirror or source serving it at its size. their unchanged files leave the
+//! data folder, and the cache copies that nothing else needs leave the cache. data.toml and
+//! data.lock keep them, and the state marks them dropped here until `sync <name>` or `path <name>`
+//! brings one back.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -93,9 +94,9 @@ struct Lacks {
     lost: Vec<String>,
     /// those no clear answer came for, as lines, each with the error a download of it would meet.
     unchecked: Vec<(String, Error)>,
-    /// those a web or bucket mirror or source serves at their size alone, which does not show
-    /// their bytes, while their source states no checksum data.lock records for them, each by its
-    /// label with its pinned size.
+    /// those that a web or bucket mirror or source serves at their size alone. a size does not
+    /// show their bytes, and their source states no checksum that data.lock records for them.
+    /// each is given by its label with its pinned size.
     sized: Vec<(String, u64)>,
     /// those their source serves without saying their size, which shows still less of them.
     no_size: Vec<(String, u64)>,
@@ -633,9 +634,9 @@ fn unread(root: &Path, err: &std::io::Error) -> Error {
 }
 
 /// the copies on the folder mirror at `root` of every file of `dataset` that the archive whose
-/// tree is `tree` unpacks to, each with how it looked when it hashed to its pin and its name, as a
-/// push keeps an archive: none unless the mirror holds that tree and each file, none of them the
-/// cache's own. fails at a stop.
+/// tree is `tree` unpacks to. each comes with how it looked when it hashed to its pin, and its
+/// name, as a push keeps an archive. it is none unless the mirror holds that tree and each file,
+/// and none of them is the cache's own. it fails at a stop.
 fn unpacked_on(
     root: &Path,
     tree: &Sha256,
@@ -1004,9 +1005,9 @@ fn preview(
 }
 
 /// takes as placed the files of `freeing` that hold their pinned bytes at their places while the
-/// state records none there, as in a copy of the project, whose state is not used, so the drop
-/// frees them as status counts them in place. one with other bytes stays, and a warning says so,
-/// with `verb`.
+/// state records none there, as in a copy of the project, whose state is not used. the drop then
+/// frees them as status counts them in place. a file with other bytes stays, and a warning says
+/// so, with `verb`.
 fn in_place(
     context: &Context,
     project: &crate::project::Project,
@@ -1082,10 +1083,10 @@ fn done_freeing(
     project.write_state(&state)
 }
 
-/// drops `freeing`: reads what the cache must keep for everything else, then marks them dropped
-/// in the state, removes their unchanged files from the data folder, and frees the cache files
-/// nothing else needs, under the cache's own lock, as gc does. a file whose copy on a folder
-/// mirror changed since it hashed stays in the cache.
+/// drops `freeing`. it reads what the cache must keep for everything else, then marks them
+/// dropped in the state, removes their unchanged files from the data folder, and frees the cache
+/// files that nothing else needs, under the cache's own lock, as gc does. a file whose copy on a
+/// folder mirror changed since it hashed stays in the cache.
 fn free(
     context: &Context,
     project: &crate::project::Project,

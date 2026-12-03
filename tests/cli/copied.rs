@@ -382,8 +382,8 @@ fn a_copy_keeps_the_marker_of_a_folder_it_cannot_list() -> Result {
 }
 
 /// with no list of the zip's files, status calls neither the zip missing nor its files extra, and
-/// writes nothing; a file of the person's own beside them is extra, kept, and keeps them from
-/// proving the list data.lock pins, which status says a sync downloads. the list is missing for a
+/// writes nothing. a file of the person's own beside them is extra and kept, and it keeps them
+/// from proving the list data.lock pins, which status says a sync downloads. the list is missing for a
 /// second person sharing the folder, whose cache never held the zip. a copy would not do: the
 /// files its state names would prove the list, the person's file aside.
 #[test]
@@ -434,7 +434,7 @@ fn status_of_a_zip_the_cache_never_held_says_why_its_files_cannot_stand_for_it()
 
 /// in a copy no file has a record, so a file of the zip's whose bytes changed keeps its folder
 /// from proving the list data.lock pins, and with no list nothing tells the zip's files from the
-/// person's own beside them: status calls none of them extra, and says a sync downloads the zip.
+/// person's own beside them. status calls none of them extra, and says a sync downloads the zip.
 /// a file outside every dataset's folder is none of status's business.
 #[test]
 fn status_of_a_copy_whose_cache_never_held_the_zip_calls_none_of_its_files_extra() -> Result {

@@ -587,10 +587,10 @@ fn reached(target: PathBuf) -> PathBuf {
     }
 }
 
-/// the datasets a push of `names` pushes, every one when it names none: of every one, those
-/// waiting for their lists in `lock` and those not downloaded yet are left out with a warning, as
-/// a sync places the rest, while one named stops the push, as for every command that needs its
-/// files.
+/// the datasets a push of `names` pushes, or every dataset when it names none. when it names
+/// none, datasets waiting for their lists in `lock`, and those not downloaded yet, are left out
+/// with a warning, as a sync places the rest. a dataset that is named stops the push, as for every
+/// command that needs its files.
 fn pushed(
     context: &Context,
     manifest: &Manifest,
@@ -2041,9 +2041,9 @@ mod tests {
         );
     }
 
-    /// a dataset data.lock calls public is asked about when this machine keeps a key for where its
-    /// files come from, or the cache marks one of its files as one a key came with, since a clone's
-    /// data.lock cannot vouch for either.
+    /// a dataset that data.lock calls public is asked about when this machine keeps a key for
+    /// where its files come from. it is also asked about when the cache marks one of its files as
+    /// one a key came with. a clone's data.lock cannot vouch for either.
     #[test]
     fn a_key_for_a_files_host_asks_whatever_data_lock_says() {
         let mut raw = locked("raw", Access::Public);

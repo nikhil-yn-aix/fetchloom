@@ -1,7 +1,7 @@
-//! a question's hold on the terminal it reads keys from: raw, as console's read of one key sets
-//! it, from before the question shows until its answer is read. console puts back the mode it
-//! found after each key, so without the hold the terminal itself would echo a key typed before
-//! the first read or between two, and a hidden key would show.
+//! a question's hold on the terminal it reads keys from. the terminal is raw, as console's read of
+//! one key sets it, from before the question shows until its answer is read. console puts back
+//! the mode it found after each key. without the hold, the terminal itself would echo a key typed
+//! before the first read or between two, and a hidden key would show.
 
 #[cfg(unix)]
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
@@ -161,7 +161,7 @@ mod tests {
         assert_eq!(modes(&tcgetattr(terminal).unwrap()), modes(found));
     }
 
-    /// echo is off before the prompt goes out, so a key typed at once is never shown, and the mode
+    /// echo is off before the prompt goes out, so a key typed at once is never shown. the mode
     /// the terminal had comes back after the answer, an error, a panic or a release on the way
     /// out, as a second interrupt makes.
     #[test]

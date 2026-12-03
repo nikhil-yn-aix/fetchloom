@@ -386,6 +386,28 @@ fn output_writes_the_file_whole_and_replaces_one_only_with_force() -> Result {
     Ok(())
 }
 
+/// `-o` names folders that are not there yet, which export makes as `get -o` does, so the file is
+/// written; a file where one of the folders belongs is refused with the file named, and nothing is
+/// made.
+#[test]
+fn output_makes_the_folders_of_its_file() -> Result {
+    let sandbox = Sandbox::new()?;
+    let (routes, _) = server()?;
+    added(&sandbox, &routes, &["iris.csv"])?;
+    let expected = format!("{}  data/iris/iris.csv\n", sha256_hex(IRIS));
+    let written = sandbox.run(&["export", "-o", "notes/checks/sums.txt"])?;
+    assert_eq!(written.status.code(), Some(0), "{}", text(&written.stderr)?);
+    let file = sandbox.work().join("notes/checks/sums.txt");
+    assert_eq!(fs::read_to_string(&file)?, expected);
+    fs::write(sandbox.work().join("blocker"), "a file\n")?;
+    let blocked = sandbox.run(&["export", "-o", "blocker/sums.txt"])?;
+    assert_eq!(blocked.status.code(), Some(50));
+    let stderr = text(&blocked.stderr)?;
+    assert!(stderr.contains("blocker"), "{stderr}");
+    assert!(sandbox.work().join("blocker").is_file());
+    Ok(())
+}
+
 /// the mark comes once the inventory is checked, and the export ends with its closing line and
 /// exit 0, never saying it stops while it writes the file anyway.
 #[cfg(unix)]

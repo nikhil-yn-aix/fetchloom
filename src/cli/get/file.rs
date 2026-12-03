@@ -1,7 +1,8 @@
-//! `get -o <file>`: the one file a link resolves to, at exactly that path, writable and never
-//! unpacked from an archive, or with `--decompress` the file a single compressed file holds. it
-//! takes its name only once its bytes are checked, never over another file unless `--force`, and
-//! bytes this run downloaded or decompressed leave the cache unless a project needs them.
+//! `get -o <file>` writes the one file a link resolves to, at exactly that path, writable and
+//! never unpacked from an archive. with `--decompress` it writes the file a single compressed
+//! file holds. the file takes its name only once its bytes are checked, never over another file
+//! unless `--force`. bytes this run downloaded or decompressed leave the cache unless a project
+//! needs them.
 
 use std::fs;
 use std::io;
@@ -248,9 +249,9 @@ impl Destination {
         self.decompressing.as_ref().map(|(_, to)| to.as_str())
     }
 
-    /// the bytes the file at the path should hold for the link's bytes `digest`: those bytes, or
-    /// with `--decompress` what the cache's record says they decompressed to here before, none
-    /// when no record says.
+    /// the bytes the file at the path should hold for the link's bytes `digest`. they are those
+    /// bytes, or with `--decompress` what the cache's record says they decompressed to here
+    /// before. it is none when no record says.
     fn holding(&self, cache: &Cache, digest: Sha256) -> Option<Sha256> {
         match self.to() {
             None => Some(digest),
@@ -389,7 +390,11 @@ async fn put(
         // so a CLI test can hold a run just before it claims the link
         #[cfg(debug_assertions)]
         crate::stop::hold("FETCHLOOM_TEST_HOLD_CLAIMING");
-        after_claim(claimed(context, cache, remote).await?, decide)?
+        after_claim(
+            claimed(context, cache, remote).await?,
+            decide,
+            |error, destination| unproven(error, &destination.path),
+        )?
     };
     let mut packed = None;
     let done = match early {
@@ -504,10 +509,10 @@ async fn arrived(
 }
 
 /// the bytes the file at the path takes once the link's file, which came by the name `came`,
-/// decompressed as `to`: those the cache's record says they decompress to, when the cache or the
-/// file there already holds them, else decompressed now through the archive guard; the bytes as
-/// they came when they are no compressed stream to decompress. none when they left the cache
-/// before they decompressed.
+/// decompressed as `to`. these are the bytes the cache's record says they decompress to, when the
+/// cache or the file there already holds them. otherwise they are decompressed now through the
+/// archive guard. the bytes as they came are used when they are no compressed stream to
+/// decompress. it is none when they left the cache before they decompressed.
 async fn decompressed(
     context: &Context,
     cache: &Cache,
@@ -583,9 +588,9 @@ struct Known {
     held: Option<Sha256>,
 }
 
-/// what a known hash decides about a file at the path before downloading, with no request, or what
-/// the run learned for the download. `last`, what the link kept last time, decides offline; with no
-/// hash at all, what it served last time decides offline, and online its server is asked.
+/// what a known hash decides about a file at the path before downloading, with no request, or
+/// what the run learned for the download. `last`, what the link kept last time, decides offline.
+/// with no hash at all, what it served last time decides offline, and online its server is asked.
 fn decided_early(
     context: &Context,
     cache: &Cache,
@@ -651,9 +656,9 @@ fn decided_early(
     }
 }
 
-/// looks at a file already at the path before downloading a link no hash names: one of another
-/// size than stated is refused at once, and any other waits for the download, which is told
-/// first. `--force` replaces it either way.
+/// looks at a file already at the path before downloading a link that no hash names. a file of
+/// another size than stated is refused at once, and any other waits for the download, which is
+/// told first. `--force` replaces it either way.
 fn unhashed(
     context: &Context,
     remote: &Remote,
@@ -772,9 +777,9 @@ fn recorded(cache: &Cache, remote: &Remote) -> Option<UrlRecord> {
     cache.vouched_url_record(remote.url.as_str(), None)
 }
 
-/// what the run learned of the bytes the link served last time, `record`, which the server is
-/// asked about while the cache or the file at the path still holds them, or with `--decompress`
-/// what they decompressed to.
+/// what this run knows about the bytes `record` says the link served last time. the server is
+/// asked whether they changed only while the cache or the file at the path still holds them. with
+/// `--decompress`, it is what those bytes decompressed to.
 fn held(cache: &Cache, record: &UrlRecord, destination: &Destination) -> Result<Known, Error> {
     if cache.find(&record.sha256, Some(record.size)).is_some() {
         return Ok(Known {
@@ -850,28 +855,42 @@ async fn claimed(
     }
 }
 
-/// what a run does once it tried to claim its link, with `decide` its look at the path: it goes
-/// on holding the claim it got. when the cache would not give one, as a full or read-only cache
-/// does, it decides without, as an offline run does, and keeps a file that already holds the
-/// bytes; anything that needs the cache, a download first, ends with the claim's own error, so
-/// nothing is written after the claim was lost.
+/// what a run does once it tried to claim its link, with `decide` its look at the path. it goes
+/// on holding the claim it got. when the cache would not give a claim, as a full or read-only
+/// cache does, it decides without one, as an offline run does, and keeps a file that already holds
+/// the bytes. anything that needs the cache, a download first, ends with the claim's own error,
+/// worded by `refuse` for the destination, so nothing is written after the claim was lost.
 fn after_claim<T, D>(
     claim: Result<T, Error>,
     decide: impl FnOnce() -> Result<(D, Early), Error>,
+    refuse: impl FnOnce(Error, &D) -> Error,
 ) -> Result<(Option<T>, (D, Early)), Error> {
     match claim {
         Ok(held) => Ok((Some(held), decide()?)),
         Err(refused) => match decide()? {
             (destination, early @ Early::Kept(_)) => Ok((None, (destination, early))),
-            (_, Early::Download(_)) => Err(refused),
+            (destination, Early::Download(_)) => Err(refuse(refused, &destination)),
         },
     }
 }
 
+/// the claim's error `refused`, with a help that names the two proofs that keep a file already
+/// at `path` when the cache is read-only for this account: neither needs a write to the cache.
+fn unproven(refused: Error, path: &Path) -> Error {
+    if refused.help.as_deref() == Some(crate::cache::READ_ONLY)
+        && fs::symlink_metadata(path).is_ok()
+    {
+        return refused.help(
+            "the cache is read-only for you, so the link cannot download to compare the file there: give its hash with `--sha256 <hash>`, or add `--offline` to keep it when it holds what the link served last time. FETCHLOOM_CACHE can name a folder you may write to",
+        );
+    }
+    refused
+}
+
 /// downloads the one file into the cache, or finds it there, and says so. `to` is the name it
-/// decompresses to with `--decompress`, whose file the cache may hold in its place, `link` the
-/// link's claim the run holds, which the download goes by instead of claiming it, and `sha256` the
-/// hash `--sha256` gives.
+/// decompresses to with `--decompress`, whose file the cache may hold in its place. `link` is the
+/// link's claim that the run holds, which the download goes by instead of claiming it. `sha256`
+/// is the hash that `--sha256` gives.
 async fn download(
     context: &Context,
     net: &Arc<Net>,
@@ -974,7 +993,7 @@ fn settle(
         )));
     }
     // another run of the link may write the file between that look and this write, moving the
-    // bytes out of the cache to do so, and a file it wrote with them is kept as a rerun keeps it
+    // bytes out of the cache to do so. a file it wrote with them is kept, as a rerun keeps it
     let holds_them = || {
         matches!(
             existing(destination),
@@ -1267,7 +1286,7 @@ fn unwritten(shown: &str, err: &io::Error) -> Error {
 }
 
 /// gives `path` a writable file of its own holding `object`'s bytes, flushed under a hidden name
-/// and then named, failing rather than replace a file that appeared meanwhile. `replace` renames
+/// and then named. it fails rather than replace a file that appeared meanwhile. `replace` renames
 /// over the file there, or, on a drive that cannot, keeps the old one aside until the new is named.
 fn publish(
     object: &Path,
@@ -1336,9 +1355,10 @@ fn forget(cache: &Cache, digest: &Sha256) {
 }
 
 /// moves `object`, a download nothing else needs, from the cache to `path`, making missing folders
-/// first, so its bytes are not written twice, and says whether it did. never across disks, for an
-/// object with another name, as a project's hardlink, which an edit would reach, or on windows,
-/// which cannot count a file's names; the caller copies then. a failed name gives it back.
+/// first, so its bytes are not written twice. it says whether it moved the object. it never moves
+/// across disks, and never moves an object with another name, as a project's hardlink, which an
+/// edit would reach, or on windows, which cannot count a file's names. the caller copies then. a
+/// failed name gives the object back.
 #[cfg(unix)]
 fn take(object: &Path, path: &Path, replace: bool) -> io::Result<bool> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -1415,21 +1435,22 @@ mod tests {
             io::ErrorKind::StorageFull,
         ] {
             let refused = || crate::cache::unwritten(&io::Error::from(kind));
-            let (link, ((), early)) = after_claim::<u8, ()>(Err(refused()), kept).unwrap();
+            let (link, ((), early)) =
+                after_claim::<u8, ()>(Err(refused()), kept, |error, ()| error).unwrap();
             assert!(
                 link.is_none() && matches!(early, Early::Kept(_)),
                 "{kind:?}"
             );
-            let error = after_claim::<u8, ()>(Err(refused()), download)
+            let error = after_claim::<u8, ()>(Err(refused()), download, |error, ()| error)
                 .err()
                 .unwrap();
             assert_eq!(error.message, refused().message, "{kind:?}");
             assert_eq!(error.help, refused().help, "{kind:?}");
         }
-        let (link, ((), early)) = after_claim(Ok(7_u8), download).unwrap();
+        let (link, ((), early)) = after_claim(Ok(7_u8), download, |error, ()| error).unwrap();
         assert_eq!(link, Some(7));
         assert!(matches!(early, Early::Download(_)));
-        let (link, _) = after_claim(Ok(7_u8), kept).unwrap();
+        let (link, _) = after_claim(Ok(7_u8), kept, |error, ()| error).unwrap();
         assert_eq!(link, Some(7));
     }
 

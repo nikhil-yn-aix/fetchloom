@@ -930,9 +930,9 @@ pub(super) fn set_aside(output: &Output, manifest: &Manifest, aside: &BTreeMap<S
 }
 
 /// a warning for each folder no dataset uses now that still holds files fetchloom did not place,
-/// such as a person's work or a changed copy sync kept, which are the person's alone from then
-/// on: git sees them once the folder's .gitignore goes, but an output's old folder keeps its own
-/// while they stay, so status lists them. `-v` names each file.
+/// such as a person's work or a changed copy sync kept. those files are the person's alone from
+/// then on. git sees them once the folder's .gitignore goes, but an output's old folder keeps its
+/// own while they stay, so status lists them. `-v` names each file.
 fn warn_retired(output: &Output, placement: &Placement) {
     for retired in &placement.retired {
         let folder = &retired.folder;

@@ -322,7 +322,7 @@ fn a_key_without_a_home_of_its_own_needs_the_store_or_a_warning() -> Result {
 
 /// a key saved where a variable or another file still wins over it is kept all the same, and
 /// the sign-in says which key runs use and how to make the new one count, as `settings set`
-/// says of a setting a variable gives; the hint that other tools share the new key is left out.
+/// says of a setting a variable gives. the hint that other tools share the new key is left out.
 #[test]
 fn a_sign_in_says_when_another_key_still_wins() -> Result {
     let sandbox = Sandbox::new()?;

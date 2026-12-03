@@ -358,14 +358,22 @@ pub(crate) async fn search(
 }
 
 /// the error of a search that no site answered, from the errors of those that `failed` and a line
-/// `told` for each site. it is the one site's own error when only one was asked, else one naming
-/// every site, with their help when they share it and the first account a sign-in could lift one
-/// with.
+/// `told` for each site. it is the one site's own error when only one was asked, or when every
+/// site met the same down proxy. otherwise it is one error naming every site, with their help when
+/// they share it and the first account a sign-in could lift one with.
 fn everywhere(mut failed: Vec<Error>, told: Vec<Short>) -> Error {
     if told.len() == 1 {
         return failed.swap_remove(0);
     }
     let first = &failed[0];
+    // a proxy that is down ends every request alike, so it is said once
+    if failed.iter().all(|error| {
+        crate::net::is_proxy_down(error)
+            && error.message == first.message
+            && error.help == first.help
+    }) {
+        return failed.swap_remove(0);
+    }
     let mut error = Error::new(first.kind, "the search failed at every site");
     error.help = if failed.iter().all(|error| error.help == first.help) {
         first.help.clone()

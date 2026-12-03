@@ -263,6 +263,80 @@ fn fish_completes_color_values_and_setting_keys() -> Result {
     Ok(())
 }
 
+/// after `help`, bash, zsh and fish offer the topics and the commands, which fish's clap script
+/// leaves to file names. skipped, for each, where the shell is not installed.
+#[cfg(unix)]
+#[test]
+fn help_completes_its_topics_and_the_commands() -> Result {
+    let sandbox = Sandbox::new()?;
+    let folder = sandbox.folder("scripts")?;
+    let home = sandbox.folder("shell-home")?;
+    let want = ["agents", "concepts", "exit-codes", "add", "cache"];
+    let zsh = text(&sandbox.run(&["completions", "zsh"])?.stdout)?;
+    let topic = zsh
+        .lines()
+        .find(|line| line.starts_with("'*::topic"))
+        .ok_or("no help topic line in the zsh script")?;
+    assert!(
+        want.iter().all(|word| topic.contains(&format!(" {word}"))),
+        "{topic}"
+    );
+    let bash = folder.join("fetchloom.bash");
+    std::fs::write(&bash, sandbox.run(&["completions", "bash"])?.stdout)?;
+    let complete = r#". "$1" && COMP_WORDS=(fetchloom help "$2") COMP_CWORD=2 COMP_LINE="fetchloom help $2" COMP_POINT=${#COMP_LINE} &&
+        _fetchloom fetchloom "$2" help && printf '%s\n' "${COMPREPLY[@]}""#;
+    match std::process::Command::new("bash")
+        .args(["-c", complete, "bash"])
+        .arg(&bash)
+        .arg("co")
+        .output()
+    {
+        Ok(output) => {
+            assert!(output.status.success(), "{}", text(&output.stderr)?);
+            let offered: Vec<String> = text(&output.stdout)?.lines().map(str::to_owned).collect();
+            assert!(
+                offered.iter().any(|word| word == "concepts")
+                    && offered.iter().any(|word| word == "completions")
+                    && !offered.iter().any(|word| word == "add"),
+                "{offered:?}"
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    let fish = folder.join("fetchloom.fish");
+    std::fs::write(&fish, sandbox.run(&["completions", "fish"])?.stdout)?;
+    match std::process::Command::new("fish")
+        .args(["--no-config", "-c"])
+        .arg(format!(
+            "source '{}'; complete -C 'fetchloom help '",
+            fish.display()
+        ))
+        .current_dir(sandbox.work())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .output()
+    {
+        Ok(output) => {
+            assert!(output.status.success(), "{}", text(&output.stderr)?);
+            let offered: Vec<String> = text(&output.stdout)?
+                .lines()
+                .map(|line| line.split('\t').next().unwrap_or_default().to_owned())
+                .collect();
+            for word in want {
+                assert!(
+                    offered.iter().any(|offer| offer == word),
+                    "{word}: {offered:?}"
+                );
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
+}
+
 /// names come from data.toml alone, in the project or through -C, past a broken settings file;
 /// the rest completes as the static script does. skipped where bash is not installed.
 #[cfg(unix)]

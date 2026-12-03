@@ -306,6 +306,43 @@ fn a_proxy_that_cannot_be_reached_is_named_and_not_tried_again() -> Result {
     Ok(())
 }
 
+/// a proxy that is down ends every site's search alike, so a search and an `add` by name say it
+/// once rather than once for each site, with the same kind and exit code.
+#[test]
+fn a_down_proxy_is_told_once_by_a_search_and_an_add_by_name() -> Result {
+    let sandbox = Sandbox::new()?;
+    let refusing = Refusing::new()?;
+    let proxy = format!("http://{}", refusing.address);
+    let message = format!(
+        "could not reach the proxy at {proxy}, which HTTPS_PROXY names: it refused the connection"
+    );
+    for args in [["search", "iris"], ["add", "iris"]] {
+        let mut command = sandbox.command(&args);
+        command
+            .env("HTTPS_PROXY", &proxy)
+            .env("NO_PROXY", "")
+            .env("no_proxy", "")
+            .env("FETCHLOOM_RETRIES", "1");
+        let output = command.output()?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(20), "{args:?}: {stderr}");
+        assert_eq!(stderr.matches(&message).count(), 1, "{args:?}: {stderr}");
+        assert!(!stderr.contains("failed at every site"), "{stderr}");
+        let mut command = sandbox.command(&["--json", args[0], args[1]]);
+        command
+            .env("HTTPS_PROXY", &proxy)
+            .env("NO_PROXY", "")
+            .env("no_proxy", "")
+            .env("FETCHLOOM_RETRIES", "1");
+        let document = json(&command.output()?)?;
+        let error = &document["errors"][0];
+        assert_eq!(error["kind"], "network.unreachable", "{error}");
+        assert_eq!(error["message"], message.as_str(), "{error}");
+        assert_eq!(error["details"], serde_json::json!([]), "{error}");
+    }
+    Ok(())
+}
+
 /// `NO_PROXY=*` reaches every host without the proxy, an address as a name, however it is
 /// written among other entries, and so sends no proxy login either.
 #[test]

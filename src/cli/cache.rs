@@ -51,6 +51,8 @@ struct WaitingIn {
 }
 
 pub(super) fn info(context: &Context) -> Result<Info, Error> {
+    // a mistyped folder is refused, as gc and verify refuse it; one that is only empty is reported
+    super::absent_cache("to report")?;
     // a report makes no cache where there is none yet
     let cache = super::peek_cache()?;
     super::tell_exposed(&context.output, cache.root());
@@ -820,8 +822,8 @@ fn warn_failure(output: &Output, action: &str, failure: &Failure) {
     );
 }
 
-/// the help of an error about paths gc or verify could not read or remove, which a warning above
-/// names each of with what to do for it, so the error does not name them again.
+/// the help of an error about paths that gc or verify could not read or remove. a warning above
+/// names each of those paths with what to do for it, so the error does not name them again.
 const FAILED_ABOVE: &str = "address the filesystem errors above, then run the command again";
 
 const REMIND_EVERY: std::time::Duration = std::time::Duration::from_hours(24 * 7);
@@ -1213,10 +1215,10 @@ fn needed_focused(
 }
 
 /// the text of the data.toml of `project`, a registered one, or none when it is gone, as from a
-/// folder that moved: an error when it cannot be read, or when the project is out of reach. it is
-/// read as [`Project::read_own`] reads it: a commit pulled into a clone, or anyone sharing the
-/// cache in their own project, can make it a link, a fifo or a huge file, which every walk of the
-/// projects reads: gc, the cache report, and every unpack in any project.
+/// folder that moved. it is an error when it cannot be read, or when the project is out of reach.
+/// it is read as [`Project::read_own`] reads it. a commit pulled into a clone, or anyone sharing
+/// the cache in their own project, can make it a link, a fifo or a huge file, which every walk of
+/// the projects reads: gc, the cache report, and every unpack in any project.
 fn manifest_of(cache: &Cache, project: &Project) -> Result<Option<Vec<u8>>, Error> {
     let manifest = project.manifest_path();
     match project.read_own(crate::project::manifest::FILE) {
@@ -1886,9 +1888,9 @@ mod tests {
         assert_eq!(gone.stale_projects.len(), 2, "{:?}", gone.stale_projects);
     }
 
-    /// a registered project's data.toml that a clone or someone sharing the cache made a fifo, a
-    /// link or a huge file is refused at once by every walk of the projects, as gc's, never waited
-    /// on for a writer, read without end or followed to the file a link names.
+    /// a registered project's data.toml that a clone, or someone sharing the cache, made a fifo, a
+    /// link or a huge file is refused at once by every walk of the projects, as gc's is. no walk
+    /// waits on it for a writer, reads it without end or follows it to the file a link names.
     #[cfg(unix)]
     #[test]
     fn a_registered_data_toml_that_is_no_plain_file_is_refused_at_once() {

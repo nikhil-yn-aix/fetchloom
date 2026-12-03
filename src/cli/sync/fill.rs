@@ -1,8 +1,8 @@
-//! datasets `add --no-sync` pinned by what their sources state, as relocking meets them. a sync
-//! downloads each one it covers, checks every stated digest and size, and pins it whole as if its
-//! source listed it again; every other run carries it as it is, as an offline sync carries one
-//! whose files this machine lacks. one data.toml changed or no longer has, or an upgrade asks for,
-//! goes the way of any changed pin.
+//! datasets that `add --no-sync` pinned by what their sources state, as relocking meets them. a
+//! sync downloads each one it covers, checks every stated digest and size, and pins it whole as if
+//! its source listed it again. every other run carries it as it is, as an offline sync carries one
+//! whose files this machine lacks. an entry that data.toml changed or no longer has, or that an
+//! upgrade asks for, goes the way of any changed pin.
 
 use std::collections::HashSet;
 use std::sync::PoisonError;
@@ -26,18 +26,18 @@ use crate::source::{self, Listing, Reference, Remote};
 #[derive(Default)]
 pub(super) struct Carried {
     stated: Vec<Stated>,
-    /// the datasets waiting for their file lists, which relocking never resolves.
+    /// the datasets waiting for their file lists. relocking never resolves them.
     waiting: Vec<Waiting>,
-    /// those waiting whose pins data.toml no longer asks for, which go.
+    /// the waiting datasets whose pins data.toml no longer asks for. they go.
     gone: Vec<Waiting>,
-    /// when each dataset this run pins whole was pinned by its source's digests, by name: the data
-    /// stays the same, so its date does too.
+    /// the date of each dataset that this run pins whole and that was pinned by its source's
+    /// digests, by name. the data stays the same, so its date does too.
     dates: Vec<(String, String)>,
 }
 
 impl Carried {
-    /// puts the carried entries into `lock`, and each filled pin's date back, giving the entries
-    /// waiting for their lists that go.
+    /// puts the carried entries into `lock`, and each filled pin's date back. it returns the
+    /// entries waiting for their file lists that go.
     pub(super) fn back(self, lock: &mut Lock) -> Vec<Waiting> {
         for (name, date) in self.dates {
             if let Ok(index) = lock
@@ -54,11 +54,12 @@ impl Carried {
 }
 
 impl Loop<'_> {
-    /// readies `old` for relocking. a dataset its source's digests pin that this run fills becomes
-    /// a listing in `given`, its files first downloaded and checked when `download`, else as its
-    /// source states them, for a dry run; offline, only one whose files this machine has. one
-    /// data.toml changed or no longer has, or an upgrade asks for, is relocked as any changed pin
-    /// is. the rest are carried as they are.
+    /// readies `old` for relocking. a dataset that its source's digests pin and that this run
+    /// fills becomes a listing in `given`. with `download` its files are first downloaded and
+    /// checked. otherwise, for a dry run, they are taken as their source states them. offline,
+    /// only a dataset whose files this machine has is filled. an entry that data.toml changed or
+    /// no longer has, or that an upgrade asks for, is relocked as any changed pin is. the rest are
+    /// carried as they are.
     pub(super) async fn stated(
         &self,
         manifest: &Manifest,
@@ -72,8 +73,8 @@ impl Loop<'_> {
             return Ok((None, given, carried));
         };
         // a dataset waiting for its list keeps its entry while data.toml still asks for that pin,
-        // as one outside the run's scope does; otherwise the entry goes, as a changed pin goes,
-        // and its name is relocked as one data.lock does not pin
+        // as a dataset outside the run's scope does. otherwise the entry goes, as a changed pin
+        // goes, and its name is relocked as one that data.lock does not pin
         let (kept, gone): (Vec<Waiting>, Vec<Waiting>) = std::mem::take(&mut old.waiting)
             .into_iter()
             .partition(|waiting| {
@@ -122,8 +123,8 @@ impl Loop<'_> {
             self.refuse_unmirrored_dry(manifest, &filling, &listings)
                 .await?;
         }
-        // a pin with no files and a spec no entry has, so relocking replaces or drops it whole and
-        // tells its change as of any pin
+        // a pin with no files and a spec that no entry has, so relocking replaces or drops it
+        // whole and reports its change like any other pin's
         old.datasets
             .extend(relocked.iter().chain(&filling).map(|stated| Locked {
                 spec: String::new(),
@@ -164,10 +165,11 @@ impl Loop<'_> {
         Ok(())
     }
 
-    /// the pins of `filling`, with their `listings`, whose every file an offline run has: in the
-    /// cache, a reuse folder or a mirror it may read, which a run that may `download` takes them
-    /// from and a dry run only looks at. each other pin goes to `carried` as it is, and the files
-    /// it lacks wait for the refusal that names every file the run lacks, with placing's own.
+    /// the pins of `filling`, with their `listings`, whose every file an offline run has. the
+    /// files are in the cache, a reuse folder or a mirror it may read. a run that may `download`
+    /// takes them from there, and a dry run only looks. each other pin goes to `carried` as it
+    /// is, and the files it lacks wait for the refusal that names every file the run lacks, along
+    /// with placing's own.
     async fn held_offline(
         &self,
         manifest: &Manifest,
@@ -221,9 +223,9 @@ impl Loop<'_> {
         Ok(held)
     }
 
-    /// refuses, for a dry run that may ask the mirrors alone, the files of `filling`, with their
-    /// `listings`, that its run's download would refuse: those the cache lacks and no reuse folder
-    /// or mirror holds, looked at without taking anything.
+    /// refuses the files of `filling`, with their `listings`, that the real run's download would
+    /// refuse. this is for a dry run that may ask the mirrors alone. the files are those the cache
+    /// lacks and no reuse folder or mirror holds. it only looks, and takes nothing.
     async fn refuse_unmirrored_dry(
         &self,
         manifest: &Manifest,
@@ -243,8 +245,8 @@ impl Loop<'_> {
         )
     }
 
-    /// the labels of the files of `filling` the cache lacks that a reuse folder or a mirror holds
-    /// by the SHA-256 their source states, looked at without taking anything.
+    /// the labels of the files of `filling` that the cache lacks and that a reuse folder or a
+    /// mirror holds by the SHA-256 their source states. it only looks, and takes nothing.
     async fn stated_elsewhere(&self, filling: &[Stated]) -> Result<HashSet<String>, Error> {
         let label = |name: &str, file: &StatedFile| format!("{name}/{}", file.path);
         let files: Vec<(&str, &StatedFile, Sha256)> = filling
@@ -290,7 +292,8 @@ impl Loop<'_> {
     }
 }
 
-/// a file of a pin by what its source states that an offline run lacks, so the pin stays as it is.
+/// a file of a pin, set by what its source states, that an offline run lacks, so the pin stays as
+/// it is.
 pub(super) struct Unfilled {
     pub(super) dataset: String,
     /// the file as messages name it, `<dataset>/<path>`.
@@ -307,7 +310,7 @@ fn extracts(manifest: &Manifest, stated: &Stated) -> bool {
         .is_some_and(|entry| entry.source.extract)
 }
 
-/// what the source of `stated` listed, as data.lock keeps it: the version, its facts and each
+/// what the source of `stated` listed, as data.lock keeps it: the version, its facts, and each
 /// file with the size and digests it states.
 fn listing(stated: &Stated) -> Result<Listing, Error> {
     let name = stated.name();
@@ -346,8 +349,8 @@ fn listing(stated: &Stated) -> Result<Listing, Error> {
     })
 }
 
-/// the downloads of the files of `stated`, as `listing` gives them, each expected at the size and
-/// digests its source states; an archive that unpacks says so, as relocking's own downloads do.
+/// the downloads of the files of `stated`, as `listing` gives them. each is expected at the size
+/// and digests its source states. an archive that unpacks says so, as relocking's own downloads do.
 fn jobs(stated: &Stated, listing: &Listing, extract: bool) -> Vec<Job> {
     let name = stated.name();
     let found = draft::archives(
@@ -391,7 +394,8 @@ fn jobs(stated: &Stated, listing: &Listing, extract: bool) -> Vec<Job> {
         .collect()
 }
 
-/// the error for the pin of `name`, not downloaded yet, that data.lock gives so it cannot be used.
+/// the error for the pin of `name`, not yet downloaded, that data.lock gives in a form that
+/// cannot be used.
 fn broken(name: &str, why: &str) -> Error {
     Error::new(
         Kind::ProjectInvalid,
@@ -409,8 +413,8 @@ fn broken(name: &str, why: &str) -> Error {
 mod tests {
     use super::*;
 
-    /// the listing a sync fills a pin from carries its title as data.lock writes it, not the
-    /// escaped text a reader shows, so the whole pin keeps the bytes `add` would write.
+    /// the listing that a sync fills a pin from carries its title as data.lock writes it, not the
+    /// escaped text a reader shows, so the whole pin keeps the bytes that `add` would write.
     #[test]
     fn a_fill_lists_the_words_as_data_lock_writes_them() {
         let text = "version = 1\n\n[[dataset]]\nname = \"dv\"\nref = \"zenodo:1\"\nspec = \"sha256:22\"\nresolved = \"zenodo:1\"\ntitle = \"QA \\u001B]0;x\\u0007 set\"\nlocked = \"2026-11-15T07:00:00Z\"\ndownloaded = false\nfiles = [\n  { path = \"a.csv\", size = 1, md5 = \"0cc175b9c0f1b6a831c399e269772661\", url = \"https://zenodo.org/api/records/1/files/a.csv/content\" },\n]\n";

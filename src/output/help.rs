@@ -41,8 +41,8 @@ pub(super) fn write_answer(
     }
 }
 
-/// help as wide as `width`: a row wraps under its description, or below a name half as wide, prose
-/// flush; a command stays whole, but at a `terminal` goes on after a continuation mark.
+/// help as wide as `width`. a row wraps under its description, or below a name half as wide, and
+/// prose wraps flush. a command stays whole, but at a `terminal` goes on after a continuation mark.
 pub(crate) fn wrap_help(text: &str, width: usize, terminal: bool) -> String {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut out = Vec::new();
@@ -111,7 +111,7 @@ pub(crate) fn wrap_help(text: &str, width: usize, terminal: bool) -> String {
         };
         let mut current = head;
         let fresh = column;
-        for word in body.split(' ').filter(|word| !word.is_empty()) {
+        for word in super::fit::words(line, line.len() - body.len()) {
             let room = units::columns(&current) + 1 + units::columns(word);
             if units::columns(&current) > fresh && room > width {
                 out.push(current);
@@ -128,7 +128,7 @@ pub(crate) fn wrap_help(text: &str, width: usize, terminal: bool) -> String {
 }
 
 /// the welcome's first lines: the pin's head in the accent, the name in bold and the version, then
-/// `purpose` under the name and a blank line; none when a line needs `width` columns or more.
+/// `purpose` under the name and a blank line. none when a line needs `width` columns or more.
 pub(crate) fn pinned_title(
     version: &str,
     purpose: &str,

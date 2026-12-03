@@ -47,10 +47,10 @@ pub(super) use draft::{
     filter, tell_unmatched_excludes, unmatched_exclude, unmatched_said, without_files,
 };
 
-/// the most of a title the `Resolved` line shows.
+/// the most characters of a title that the `Resolved` line shows.
 const TITLE: usize = 50;
 
-/// the most files an error about missing files names; it counts the rest.
+/// the most files that an error about missing files names. it counts the rest.
 const NAMED: usize = 5;
 
 /// which datasets move to their newest version.
@@ -70,8 +70,9 @@ impl Upgrade {
     }
 }
 
-/// the datasets a run works on, every one or those a person named; a named run touches nothing of
-/// any other. JSON reports it as `selected`: the names, or null for every dataset.
+/// the datasets a run works on, either every one or those a person named. a named run touches
+/// nothing of any other dataset. JSON reports it as `selected`: the names, or null for every
+/// dataset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
     All,
@@ -96,12 +97,12 @@ impl serde::Serialize for Scope {
     }
 }
 
-/// a dataset a command has in hand already, so relocking need not resolve it.
+/// a dataset that a command already has in hand, so relocking need not resolve it.
 pub(super) enum Given {
     /// what a source listed for the dataset named first.
     Listing(String, Listing),
-    /// the whole pin of files imported from this machine, whose archives relocking unpacks to
-    /// learn what they hold.
+    /// the whole pin of files imported from this machine. relocking unpacks its archives to learn
+    /// what they hold.
     Locked(Locked),
 }
 
@@ -110,45 +111,49 @@ pub(super) struct Loop<'a> {
     pub(super) project: &'a Project,
     pub(super) net: Arc<Net>,
     pub(super) cache: Cache,
-    /// archives this run unpacked, whose own bytes the cache may drop once their files are in.
+    /// archives this run unpacked. the cache may drop their own bytes once their files are in.
     unpacked: Mutex<Vec<Sha256>>,
-    /// excludes of each dataset this run listed that matched no listed file, for placing's warning.
+    /// the excludes of each dataset that this run listed and that matched no listed file, for
+    /// placing's warning.
     unlisted: Mutex<plan::Unlisted>,
-    /// datasets the command's last lines tell about, whose lock and placement lines wait for `-v`.
+    /// the datasets that the command's last lines tell about. their lock and placement lines wait
+    /// for `-v`.
     told: BTreeSet<String>,
     pub(super) scope: Scope,
-    /// whether this run wrote data.lock, after which a cancel no longer leaves all as it was.
+    /// whether this run wrote data.lock. after that, a cancel no longer leaves everything as it
+    /// was.
     wrote_lock: AtomicBool,
-    /// whether a person said yes despite a short disk, which also covers every download's size.
+    /// whether a person said yes despite a short disk. that also covers every download's size.
     roomy: AtomicBool,
-    /// the run as its questions and warnings name it, as `this sync`.
+    /// the run as its questions and warnings name it, such as `this sync`.
     run: &'static str,
-    /// whether placing follows relocking, so the first downloads tell what placing adds.
+    /// whether placing follows relocking, so the first downloads report what placing adds.
     places: AtomicBool,
-    /// whether relocking downloads the datasets only their sources' digests pin, as a sync does.
+    /// whether relocking downloads the datasets that only their sources' digests pin, as a sync
+    /// does.
     fills: bool,
     /// whether placing hashes every cached file it takes first, as `sync --verify` asks.
     verifies: bool,
-    /// what relocking told ahead and fetched, which placing's downloads finish telling.
+    /// what relocking already reported and fetched. placing's downloads finish reporting it.
     ahead: Mutex<Option<Ahead>>,
-    /// the files of pins by what their sources state that relocking offline could not fill, which
-    /// the run's refusal names with every other file it lacks.
+    /// the files, pinned by what their sources state, that relocking offline could not fill. the
+    /// run's refusal names them with every other file it lacks.
     unfilled: Mutex<Vec<fill::Unfilled>>,
-    /// the outputs whose files no cache or mirror the run reaches holds, which placing leaves
-    /// out and the run names once.
+    /// the outputs whose files no cache or mirror that the run reaches holds. placing leaves them
+    /// out and the run names them once.
     made_elsewhere: Mutex<BTreeSet<String>>,
 }
 
-/// downloads a run told before its first batch: the hashes placing downloads later, and what
-/// the first batch fetched since it started, so the run ends with one line for all of them.
+/// the downloads that a run reported before its first batch: the hashes placing downloads later,
+/// and what the first batch fetched since it started. the run ends with one line for all of them.
 struct Ahead {
     digests: HashSet<Sha256>,
     fetched: Vec<Fetched>,
     started: Instant,
 }
 
-/// what a batch of downloads fetched, and when it told placing's ahead, their hashes and the
-/// moment it started.
+/// what a batch of downloads fetched. when it reported placing's downloads ahead, it also holds
+/// their hashes and the moment it started.
 #[derive(Default)]
 struct Batch {
     fetched: Vec<Fetched>,
@@ -183,32 +188,34 @@ impl<'a> Loop<'a> {
         }
     }
 
-    /// relocking downloads each dataset in scope only its source's digests pin, and pins it whole.
+    /// relocking downloads each dataset in scope that only its source's digests pin, and pins it
+    /// whole.
     pub(super) fn filling(mut self) -> Self {
         self.fills = true;
         self
     }
 
-    /// placing hashes every cached file it takes first, when `verify` says so, so a file changed
-    /// in the cache is fetched again rather than placed.
+    /// placing hashes every cached file it takes first when `verify` is true, so a file changed
+    /// in the cache is fetched again instead of placed.
     pub(super) fn verifying(mut self, verify: bool) -> Self {
         self.verifies = verify;
         self
     }
 
-    /// says placing follows the next relock, so downloads that learn hashes tell placing's too.
+    /// says that placing follows the next relock, so downloads that learn hashes report
+    /// placing's downloads too.
     pub(super) fn placing_next(&self) {
         self.places.store(true, Ordering::Relaxed);
     }
 
-    /// names the run `run` in its questions and warnings, as `this add`.
+    /// names the run `run` in its questions and warnings, such as `this add`.
     pub(super) fn running(mut self, run: &'static str) -> Self {
         self.run = run;
         self
     }
 
-    /// the run adds `name`, which the command's last lines tell about, and works on the datasets
-    /// it adds alone, since an add touches no other.
+    /// the run adds `name`, which the command's last lines tell about. the run works on the
+    /// datasets it adds alone, since an add touches no other.
     pub(super) fn adding(mut self, name: &str) -> Self {
         self.told.insert(name.to_owned());
         self.scope = match self.scope {
@@ -227,7 +234,8 @@ impl<'a> Loop<'a> {
         self
     }
 
-    /// the datasets the person named: the scope's, none for a run of every dataset.
+    /// the datasets the person named, which are the scope's. it is empty for a run of every
+    /// dataset.
     pub(super) fn named(&self) -> BTreeSet<String> {
         match &self.scope {
             Scope::Only(names) => names.clone(),
@@ -235,8 +243,8 @@ impl<'a> Loop<'a> {
         }
     }
 
-    /// makes the data folder match `lock` from `survey` of it, downloading only what placing lacks;
-    /// `synced` names data.toml and data.lock as this run leaves them.
+    /// makes the data folder match `lock`, starting from `survey` of the folder. it downloads only
+    /// what placing lacks. `synced` names data.toml and data.lock as this run leaves them.
     pub(super) async fn place(
         &self,
         manifest: &Manifest,
@@ -257,8 +265,8 @@ impl<'a> Loop<'a> {
                 self.warn_elsewhere(&placement.elsewhere);
                 Ok(placement)
             }
-            // a sync still places the datasets it has whole, of those named or of all, and names
-            // the rest
+            // a sync still places the datasets it has whole, whether named or all, and names the
+            // rest
             Err(error) if lacks_files(&error) => {
                 let placed = self.place_whole(manifest, lock, force, synced, changed);
                 match &placed {
@@ -281,8 +289,8 @@ impl<'a> Loop<'a> {
         }
     }
 
-    /// the outputs this run leaves out, as no cache or mirror it reaches holds their files, as
-    /// `lock` pins them.
+    /// the outputs this run leaves out, because no cache or mirror it reaches holds their files
+    /// as `lock` pins them.
     fn elsewhere(&self, manifest: &Manifest, lock: &Lock) -> Vec<Elsewhere> {
         self.made_elsewhere
             .lock()
@@ -292,24 +300,24 @@ impl<'a> Loop<'a> {
             .collect()
     }
 
-    /// leaves out of `placing` the outputs of `elsewhere`, whose files this machine lacks, and
-    /// notes for its changed outputs whether a `sync --force` here can write the pinned files
-    /// their folders lack or hold changed, as `lock` pins them, so their ways on offer none that
-    /// would write nothing.
+    /// leaves the outputs of `elsewhere`, whose files this machine lacks, out of `placing`. for
+    /// the changed outputs it also records whether a `sync --force` here could write the pinned
+    /// files that their folders lack or hold changed, as `lock` pins them. the advice then never
+    /// offers a way that would write nothing.
     fn leave_out(&self, placing: &mut Placing<'_>, elsewhere: Vec<Elsewhere>, lock: &Lock) {
         placing.leave_out(elsewhere);
         let mirrored = !self.context.mirrors.mirrors.list.is_empty();
         placing.note_reach(&self.cache, mirrored, lock);
     }
 
-    /// the folder of `name` as a command run here names it.
+    /// the folder of `name`, written as a command run from here names it.
     fn shown(&self, manifest: &Manifest, name: &str) -> String {
         super::folder_from_here(&self.project.root, &plan::folder(manifest, name))
     }
 
-    /// warns of each output of `elsewhere`, whose files no cache or mirror here holds, with both
-    /// ways to bring them here: once per output and pin, though in every json document, which a script
-    /// reads alone.
+    /// warns of each output of `elsewhere`, whose files no cache or mirror here holds, and gives
+    /// both ways to bring them here. it warns once per output and pin, but in every json
+    /// document, since a script reads each document alone.
     fn warn_elsewhere(&self, elsewhere: &[Elsewhere]) {
         let output = &self.context.output;
         for left in elsewhere.iter().filter(|left| output.json() || !left.told) {
@@ -322,9 +330,9 @@ impl<'a> Loop<'a> {
         }
     }
 
-    /// `missing` without the files of outputs, which no link fetches, so that what this run
-    /// could not fill it lacks for good: each such output is noted as out of reach, for placing
-    /// to leave out and the run to name once.
+    /// `missing` without the files of outputs. no link fetches an output's files, so what this
+    /// run could not fill it lacks for good. each such output is noted as out of reach, for
+    /// placing to leave out and for the run to name once.
     fn set_aside<'f>(
         &self,
         manifest: &Manifest,
@@ -340,8 +348,8 @@ impl<'a> Loop<'a> {
         rest
     }
 
-    /// `error` with the datasets the run placed whole and those that wait, in its details and,
-    /// for `--json`, in its result, shaped as a sync's.
+    /// `error` with the datasets that the run placed whole and those that wait, added to its
+    /// details and, for `--json`, to its result, shaped as a sync's result is.
     fn partly(&self, error: Error, partial: Partial) -> Error {
         let Partial {
             placed,
@@ -385,10 +393,11 @@ impl<'a> Loop<'a> {
         }))
     }
 
-    /// places the datasets of `lock` in the run's scope whose files the cache holds whole, once
-    /// the run could not get the rest: the names it placed, those that wait and what placing did,
-    /// or none when no dataset is whole. `changed` holds the files the run's survey found damaged
-    /// and those changed through a link elsewhere, which a look at the folder alone misses.
+    /// places the datasets of `lock` in the run's scope whose files the cache holds whole, after
+    /// the run could not get the rest. it returns the names it placed, those that wait and what
+    /// placing did, or none when no dataset is whole. `changed` holds the files that the run's
+    /// survey found damaged and those changed through a link elsewhere, which a look at the
+    /// folder alone misses.
     fn place_whole(
         &self,
         manifest: &Manifest,
@@ -409,8 +418,8 @@ impl<'a> Loop<'a> {
         survey.elsewhere.extend(elsewhere);
         let plan = plan::from_cache(manifest, lock, &self.cache)?;
         let placing = Placing::from_plan(self.project, manifest, plan, force, &self.scope, survey)?;
-        // a dataset whose bytes a download that failed was to bring waits with it, as one whose
-        // pin by what its source states this run could not fill does
+        // a dataset whose bytes a failed download was to bring waits with it. so does a dataset
+        // whose pin, set by what its source states, this run could not fill
         let unfilled = self.unfilled.lock().unwrap_or_else(PoisonError::into_inner);
         let waiting: BTreeSet<String> = placing
             .short(|digest, size| self.cache.find(digest, Some(size)).is_some())
@@ -419,7 +428,7 @@ impl<'a> Loop<'a> {
             .chain(unfilled.iter().map(|file| file.dataset.clone()))
             .collect();
         drop(unfilled);
-        // one waiting for its file list has nothing to place either, which the run warns of
+        // a dataset waiting for its file list has nothing to place either, and the run warns of it
         let whole: BTreeSet<String> = manifest
             .datasets
             .iter()
@@ -447,7 +456,7 @@ impl<'a> Loop<'a> {
         }))
     }
 
-    /// puts in the cache every byte placing `plan` needs, downloading and unpacking what it
+    /// puts in the cache every byte that placing `plan` needs, downloading and unpacking what it
     /// lacks, and returns the placing ready to apply. nothing in the project changes.
     pub(super) async fn prepare<'p>(
         &'p self,
@@ -476,7 +485,7 @@ impl<'a> Loop<'a> {
         if !self.room_by_bound(&placing)? {
             self.ask_room(lock, &placing)?;
         }
-        // the first failure that leaves files for a later run waits until the rest is in
+        // the first failure that leaves files for a later run is held back until the rest is in
         let mut failed = None;
         let mut unknown = archives::of(lock, placing.unknown());
         let unpacks = !unknown.is_empty();
@@ -504,7 +513,8 @@ impl<'a> Loop<'a> {
             let unpacked = self.unpack_locked(manifest, lock, &unknown).await;
             failed = first_left(failed, unpacked)?;
             placing = self.placed_again(manifest, lock, force, placing)?;
-            // the copies of what the archives unpacked to count only now that their files are known
+            // the copies of what the archives unpacked to are counted only now that their files
+            // are known
             self.refuse_too_large(&placing)?;
             self.ask_room(lock, &placing)?;
         }
@@ -520,7 +530,7 @@ impl<'a> Loop<'a> {
         });
         let mut available = Vec::with_capacity(files.len());
         for ((dataset, file), cached) in files.iter().zip(cached) {
-            // no download brings a SHA-256's bytes at another size than the cache holds them
+            // no download brings the bytes of a SHA-256 at a size other than the cache's copy
             if let arrange::Cached::Other(actual) = cached {
                 let label = format!("{dataset}/{}", file.path);
                 return Err(arrange::mispinned(&label, file.size, actual));
@@ -540,8 +550,8 @@ impl<'a> Loop<'a> {
         }
     }
 
-    /// the lists of files of the archives `placing` knows none of, as found where placing puts
-    /// their files and checked against the trees data.lock pins.
+    /// the file lists of the archives that `placing` knows none of. they are found where placing
+    /// puts the archives' files and checked against the trees that data.lock pins.
     fn placed_archives(
         &self,
         manifest: &Manifest,
@@ -561,8 +571,8 @@ impl<'a> Loop<'a> {
         )
     }
 
-    /// `placing` made again from what the cache now knows, as once an archive's list of files
-    /// came, so its files are placed too.
+    /// `placing` made again from what the cache now knows, for example after an archive's file
+    /// list arrived, so that its files are placed too.
     fn placed_again<'p>(
         &'p self,
         manifest: &'p Manifest,
@@ -584,9 +594,9 @@ impl<'a> Loop<'a> {
         Ok(placing)
     }
 
-    /// takes in from the data folder, the reuse folders and the mirrors what `placing` and the
-    /// archives `unknown`, whose lists of files no mirror gave, need, and returns what placing
-    /// still lacks: whole files, and archives whose files it lacks.
+    /// takes in from the data folder, the reuse folders and the mirrors whatever `placing` needs,
+    /// and what the archives in `unknown` need, since no mirror gave their file lists. it returns
+    /// what placing still lacks: whole files, and archives whose files it lacks.
     async fn missing_after_fill<'f>(
         &self,
         manifest: &Manifest,
@@ -614,10 +624,10 @@ impl<'a> Loop<'a> {
         Ok(self.set_aside(manifest, placing.missing(&self.cache)?))
     }
 
-    /// refuses at once every file that no download may fetch and the cache still lacks: of the
-    /// archives `unknown`, whose lists of files no mirror gave, and of `missing`, what placing
-    /// lacks. a run that may ask no source thus names them all, as its dry run does, not only
-    /// those of the first step that needs one.
+    /// refuses at once every file that no download may fetch and that the cache still lacks. these
+    /// are files of the archives in `unknown`, whose file lists no mirror gave, and of `missing`,
+    /// what placing lacks. a run that may ask no source thus names them all, as its dry run does,
+    /// not only those of the first step that needs one.
     fn refuse_lacking<'f>(
         &self,
         manifest: &Manifest,
@@ -663,6 +673,7 @@ impl<'a> Loop<'a> {
             .insert(name.to_owned(), draft::unlisted(source, listing));
     }
 
+    /// a copy of the unmatched excludes that [`Loop::note_unlisted`] recorded, for placing.
     fn unlisted(&self) -> plan::Unlisted {
         self.unlisted
             .lock()
@@ -670,9 +681,9 @@ impl<'a> Loop<'a> {
             .clone()
     }
 
-    /// says of each dataset `new` keeps at the version `before` pinned, though data.toml took that
-    /// version out of its ref, that it stays there and which command takes the newest. an upgrade
-    /// of it asked for the newest, so it says nothing.
+    /// for each dataset in `new` that stays at the version `before` pinned, though data.toml took
+    /// that version out of its ref, says that it stays there and which command takes the newest.
+    /// an upgrade of such a dataset asked for the newest, so it says nothing.
     pub(super) fn tell_versions_kept(
         &self,
         manifest: &Manifest,
@@ -704,9 +715,9 @@ impl<'a> Loop<'a> {
         }
     }
 
-    /// puts in the cache every file of the fetched datasets `names`, as a push needs: from the
-    /// data folder, else the mirrors, else their sources, unpacking an archive again for a missing
-    /// file. nothing in the project changes.
+    /// puts in the cache every file of the fetched datasets `names`, as a push needs. the files
+    /// come from the data folder, else the mirrors, else their sources, and an archive is unpacked
+    /// again for a missing file. nothing in the project changes.
     pub(super) async fn ready(
         &self,
         manifest: &Manifest,
@@ -797,8 +808,8 @@ impl<'a> Loop<'a> {
         self.unpack_locked(manifest, &sources, &unpacking).await
     }
 
-    /// puts in the cache each of `files`, files of fetched datasets downloaded whole, as a push
-    /// needs an archive it sends whole: from the mirrors, else their sources.
+    /// puts in the cache each of `files`, files of fetched datasets that are downloaded whole, as
+    /// a push needs for an archive it sends whole. they come from the mirrors, else their sources.
     pub(super) async fn ready_files(
         &self,
         manifest: &Manifest,
@@ -837,8 +848,9 @@ impl<'a> Loop<'a> {
             .map(drop)
     }
 
-    /// places what [`Loop::prepare`] readied and records `synced`, then says how to unpack each
-    /// archive it placed packed, as a clone's first sync places a rar, or that came inside another.
+    /// places what [`Loop::prepare`] readied and records `synced`. it then says how to unpack each
+    /// archive it placed still packed, such as a rar placed by a clone's first sync, or an archive
+    /// that came inside another.
     pub(super) fn apply(
         &self,
         manifest: &Manifest,
@@ -849,18 +861,18 @@ impl<'a> Loop<'a> {
         let packed = self.packed_in(manifest, lock, &placing);
         let nested = placing.nested();
         let output = &self.context.output;
-        // an add tells what it placed in lines of its own, so only other runs say it first
+        // an add prints what it placed in lines of its own, so only other runs say it first
         let to_place = (output.shows_steps() && self.told.is_empty())
             .then(|| placing.placing_now())
             .filter(|files| *files > 0);
-        // the live line names the files the line told at once does
+        // the live line names the files that the line printed at once covers
         let shown = to_place.unwrap_or_else(|| placing.files());
         let files = units::count(shown as u64, "file", "files");
         let lasting = output.lasting("Placing", files);
         if let Some(to_place) = to_place {
             placing.told_at_once(to_place, lasting.begun());
         }
-        // a pin only its source's digests make waits for a sync, so no run leaves the project
+        // a pin that only its source's digests make waits for a sync, so no run leaves the project
         // settled while data.lock holds one
         let synced = synced.filter(|_| lock.stated.is_empty());
         let placement = placing.apply(
@@ -880,8 +892,9 @@ impl<'a> Loop<'a> {
         Ok(placement)
     }
 
-    /// the lock data.toml asks for beside data.lock: changed entries in scope resolved again, files
-    /// no source hashes downloaded to learn it, the rest kept; `given` is what a command has.
+    /// the lock that data.toml asks for, beside data.lock. changed entries in scope are resolved
+    /// again, files that no source hashes are downloaded to learn their hash, and the rest is
+    /// kept. `given` is what a command already has.
     pub(super) async fn relock(
         &self,
         manifest: &Manifest,
@@ -912,7 +925,7 @@ impl<'a> Loop<'a> {
         }
         let mut ahead = Vec::new();
         if !jobs.is_empty() {
-            // a clash the listings already show stops the run before it downloads anything
+            // a clash that the listings already show stops the run before it downloads anything
             let foreseen: Vec<Locked> = drafts
                 .iter()
                 .map(|draft| draft.foreseen(&self.cache))
@@ -947,7 +960,7 @@ impl<'a> Loop<'a> {
                     .collect();
             }
         }
-        // the drafts whose split archives' parts were asked whether they changed
+        // the drafts with a split archive part that was asked whether it changed
         let asked: HashSet<usize> = slots
             .iter()
             .zip(&jobs)
@@ -963,8 +976,8 @@ impl<'a> Loop<'a> {
                 started,
             });
         }
-        // a part a server said is unchanged keeps its bytes out of the cache, which an archive
-        // needs after all when another of its parts changed and it unpacks again
+        // a part that a server said is unchanged keeps its bytes out of the cache. an archive
+        // needs them after all when another of its parts changed and it unpacks again
         let again: Vec<Job> = asked
             .into_iter()
             .flat_map(|draft| drafts[draft].jobs(&self.cache))
@@ -988,7 +1001,7 @@ impl<'a> Loop<'a> {
     }
 
     /// tells each draft what the download of its file in `slots` fetched, then records the blobs
-    /// of git repositories those downloads brought.
+    /// of git repositories that those downloads brought.
     fn learn_fetched(
         &self,
         drafts: &mut [Draft],
@@ -1012,8 +1025,9 @@ impl<'a> Loop<'a> {
         )
     }
 
-    /// the lock [`Loop::relock`] would make, found without downloading or unpacking, and that work;
-    /// a hash only the work learns has a stand-in, so the lock is only for planning.
+    /// the lock that [`Loop::relock`] would make, found without downloading or unpacking, plus the
+    /// downloads and unpacking it would do. a hash that only that work learns gets a stand-in, so
+    /// this lock is only good for planning.
     pub(super) async fn relock_dry(
         &self,
         manifest: &Manifest,
@@ -1035,7 +1049,7 @@ impl<'a> Loop<'a> {
         let mut jobs = Vec::new();
         let mut unpack = Vec::new();
         for draft in &mut drafts {
-            // archives this machine unpacked before are known from their records
+            // archives that this machine unpacked before are known from their records
             unpack.extend(
                 draft
                     .unknown_archives(&self.cache)
@@ -1075,8 +1089,8 @@ impl<'a> Loop<'a> {
         })
     }
 
-    /// data.lock's unchanged or out-of-scope entries as they are, renamed ones under their new
-    /// names, and drafts of the rest with every hash known without a download.
+    /// data.lock's unchanged or out-of-scope entries as they are, with renamed ones under their new
+    /// names, and drafts of the rest in which every hash that needs no download is known.
     async fn draft(
         &self,
         manifest: &Manifest,
@@ -1097,7 +1111,7 @@ impl<'a> Loop<'a> {
             mut others,
             mut drafts,
         } = self.sorted(manifest, old.datasets, upgrade, &mut whole)?;
-        // a dataset waiting for its list is never resolved: relocking puts its entry back
+        // a dataset waiting for its list is never resolved, and relocking puts its entry back
         let waiting: HashSet<&str> = old
             .waiting
             .iter()
@@ -1166,7 +1180,7 @@ impl<'a> Loop<'a> {
                 self.context.threads,
                 &self.context.stop,
             )?;
-            // an upgrade of an unchanged entry told its hint when it was new
+            // the hint for an upgrade of an unchanged entry was already shown when it was new
             if others
                 .get(&name)
                 .is_none_or(|locked| locked.drift(entry).is_some())
@@ -1185,8 +1199,9 @@ impl<'a> Loop<'a> {
         })
     }
 
-    /// sorts data.lock's `datasets` into kept, to replace or drop, and drafted again from their
-    /// files when only `extract` changed; one a command gave in `whole` is replaced by it.
+    /// sorts data.lock's `datasets` into those kept, those to replace or drop, and those drafted
+    /// again from their files because only `extract` changed. a dataset that a command gave in
+    /// `whole` is replaced by it.
     fn sorted(
         &self,
         manifest: &Manifest,
@@ -1198,7 +1213,8 @@ impl<'a> Loop<'a> {
         let mut others = Vec::new();
         let mut drafts = Vec::new();
         for locked in datasets {
-            // another dataset's entry stays as it is, even one data.toml changed or dropped
+            // an entry of a dataset outside the scope stays as it is, even if data.toml changed or
+            // dropped that dataset
             if !self.scope.includes(&locked.name) {
                 kept.push(locked);
                 continue;
@@ -1214,7 +1230,7 @@ impl<'a> Loop<'a> {
                     match locked.drift(entry) {
                         None => kept.push(locked),
                         // an import's files stand as data.lock pins them, so a switch only
-                        // learns what its archives unpack to, or where the output lives
+                        // learns what its archives unpack to, or where the output is
                         Some(Drift::Unpack { .. } | Drift::At)
                             if local::is_imported(&source.reference) =>
                         {
@@ -1244,7 +1260,7 @@ impl<'a> Loop<'a> {
         })
     }
 
-    /// finds damaged objects behind edited hardlinks without writing their change marks.
+    /// finds damaged objects behind edited hardlinks, without writing their change marks.
     pub(super) fn damaged_objects(&self, survey: &Survey) -> Result<HashSet<Sha256>, Error> {
         let mut checked = HashSet::new();
         let mut damaged = HashSet::new();
@@ -1277,8 +1293,8 @@ impl<'a> Loop<'a> {
         Ok(damaged)
     }
 
-    /// warns of each dataset whose `path` is likely not what was meant, as a sync and its dry run
-    /// both do before placing.
+    /// warns of each dataset whose `path` is probably not what was meant. a sync and its dry run
+    /// both do this before placing.
     fn warn_doubtful_paths(&self, manifest: &Manifest, plan: &plan::Plan<'_>) {
         for (said, help) in plan::doubtful_paths(manifest, plan) {
             self.context
@@ -1288,9 +1304,9 @@ impl<'a> Loop<'a> {
     }
 
     /// what [`Loop::place`] would do, without downloading, unpacking or writing, given the `jobs`
-    /// relocking would download first; it stops where an offline or mirror-only run would, with
-    /// the same refusal. files `guessed` by the dry relock that something stands at are told as
-    /// files to check.
+    /// that relocking would download first. it stops where an offline or mirror-only run would,
+    /// with the same refusal. files in `guessed` by the dry relock that something already stands
+    /// at are reported as files to check.
     #[expect(
         clippy::too_many_arguments,
         reason = "each is one finding of the dry run that the preview builds on"
@@ -1310,7 +1326,8 @@ impl<'a> Loop<'a> {
         let mut placing =
             Placing::from_plan(self.project, manifest, plan, force, &self.scope, survey)?;
         placing.listed(self.unlisted());
-        // the archives whose files sit in place are known as the sync would know them, unrecorded
+        // the archives whose files sit in place are known as the sync would know them, but not
+        // recorded
         let found = self.placed_archives(manifest, lock, &placing)?;
         found.tell_unproven(&self.context.output, self.net.offline().enabled());
         if !found.is_empty() {
@@ -1331,15 +1348,15 @@ impl<'a> Loop<'a> {
             .into_iter()
             .chain(placing.missing_as_is(&self.cache, damaged, &held)?)
             .collect();
-        // no link fetches an output: the run takes its files from the reuse folders or a mirror,
-        // else it leaves the output out
+        // no link fetches an output, so the run takes its files from the reuse folders or a
+        // mirror, or else leaves the output out
         let (made, wanted): (Vec<_>, Vec<_>) = wanted
             .into_iter()
             .partition(|(dataset, _)| manifest.datasets.get(dataset).is_some_and(Entry::is_output));
         let (mirrored, elsewhere) = self.made_where(manifest, lock, made).await?;
         self.leave_out(&mut placing, elsewhere, lock);
         let archives = archives::of(lock, wanted);
-        // an import's archive the cache holds needs no link, and has none to give
+        // the cache holds an import's archive, so it needs no link, and it has none to give
         let cached = |file: &LockedFile| {
             !damaged.contains(&file.sha256)
                 && self.cache.find(&file.sha256, Some(file.size)).is_some()
@@ -1357,18 +1374,19 @@ impl<'a> Loop<'a> {
         };
         let gettable = |job: &Job| available(job) || elsewhere.contains(&job.label);
         self.refuse_offline_with(&jobs, gettable)?;
-        // a pin relocking could not fill is refused though nothing else lacks, as placing does
+        // a pin that relocking could not fill is refused even when nothing else lacks, as placing
+        // does
         self.refuse_unreachable(manifest, &[])?;
         self.refuse_unmirrored(jobs.iter().filter(|job| !gettable(job)))?;
         self.refuse_unasked(jobs.iter().map(|job| &job.fetch.from))?;
         fetch::once_each(&mut jobs);
-        // the run itself would ask before downloads the cache's disk may lack room for
+        // a real run would ask before downloads that the cache's disk may lack room for
         if !self.net.offline().enabled() {
             let needed = jobs
                 .iter()
                 .filter_map(|job| job.fetch.expect.size)
                 .fold(0, u64::saturating_add);
-            // a dry run makes no cache, so its disk is the one the nearest folder is on
+            // a dry run makes no cache, so its disk is the one that the nearest folder is on
             let free = self.cache.root().ancestors().find_map(crate::space::free);
             if crate::space::short(needed, free).is_some() {
                 super::warn_short(
@@ -1398,9 +1416,9 @@ impl<'a> Loop<'a> {
         Ok(preview)
     }
 
-    /// of `made`, files of outputs the cache lacks, those a run takes from the reuse folders or a
-    /// mirror, as downloads, and the outputs it leaves out, since no such place holds all their
-    /// files.
+    /// sorts `made`, the files of outputs that the cache lacks. it returns those a run takes from
+    /// the reuse folders or a mirror, reported as downloads, and the outputs it leaves out because
+    /// no such place holds all their files.
     async fn made_where(
         &self,
         manifest: &Manifest,
@@ -1437,9 +1455,9 @@ impl<'a> Loop<'a> {
         Ok((mirrored, elsewhere))
     }
 
-    /// the labels of the files of `archives` a dry run would download that a run asking no source
-    /// still gets without one: from the reuse folders or a mirror, looked at without taking
-    /// anything. a split archive whose list of files a mirror holds has all its parts there.
+    /// the labels of the files of `archives` that a dry run would download but that a run asking
+    /// no source still gets without one, from the reuse folders or a mirror. it only looks, and
+    /// takes nothing. a split archive whose file list a mirror holds has all its parts there.
     async fn held_elsewhere(
         &self,
         archives: &[(String, Archive<'_>)],
@@ -1493,8 +1511,8 @@ impl<'a> Loop<'a> {
         Ok(held)
     }
 
-    /// refuses, in mirror-only mode, `jobs`, files no mirror gave, but those the mirror
-    /// `HF_ENDPOINT` names serves.
+    /// in mirror-only mode, refuses `jobs`, the files that no mirror gave, except those that the
+    /// mirror `HF_ENDPOINT` names serves.
     fn refuse_unmirrored<'j>(&self, jobs: impl IntoIterator<Item = &'j Job>) -> Result<(), Error> {
         if !self.context.mirrors.mirrors.only {
             return Ok(());
@@ -1507,8 +1525,8 @@ impl<'a> Loop<'a> {
         fetch::mirrors::sources_allowed(self.context, &lacking)
     }
 
-    /// writes data.lock when it changed from what it was `before`, and says which datasets it
-    /// pins anew or no longer. returns the text written, if any.
+    /// writes data.lock when it changed from what it was `before`, and says which datasets it pins
+    /// anew or no longer. it returns the text written, if any.
     pub(super) fn write_lock(&self, before: &Before, lock: &Lock) -> Result<Option<String>, Error> {
         if before.holds(lock) {
             return Ok(None);
@@ -1518,7 +1536,7 @@ impl<'a> Loop<'a> {
         Ok(Some(text))
     }
 
-    /// writes `text`, `lock` rendered, to data.lock, telling what changed since `before`.
+    /// writes `text`, which is `lock` rendered, to data.lock, and says what changed since `before`.
     pub(super) fn write_rendered(
         &self,
         before: &Before,
@@ -1526,7 +1544,7 @@ impl<'a> Loop<'a> {
         text: String,
     ) -> Result<String, Error> {
         let _span = tracing::debug_span!("write_lock").entered();
-        // the lists first, so data.lock never names a part that is not there yet
+        // the lists come first, so data.lock never names a part that is not there yet
         let written = self.project.write_lists(lock)?;
         self.context.wrote_lists(&self.project.root, written);
         self.project.write(lock::FILE, text.as_bytes())?;
@@ -1542,6 +1560,9 @@ impl<'a> Loop<'a> {
         Ok(text)
     }
 
+    /// resolves each of `asks`, a dataset name with its reference text, into a listing. the
+    /// `given` listings are used as they are, and a list inside the project is read without
+    /// the network.
     async fn resolve_all(
         &self,
         manifest: &Manifest,
@@ -1600,7 +1621,7 @@ impl<'a> Loop<'a> {
                     &format!("{name} needs a new entry in data.lock, which only its source gives"),
                 ));
             }
-            // the line itself may hold a secret, so only its place is shown
+            // the reference may hold a secret, so only its place in data.toml is shown
             parsed
                 .check_shareable()
                 .map_err(|err| cite_place(err, entry, "ref"))?;
@@ -1628,7 +1649,7 @@ impl<'a> Loop<'a> {
         while let Some(joined) = tasks.join_next().await {
             let (name, listing) = joined.map_err(|err| Error::task_ended("resolving", &err))?;
             let listing = listing.map_err(|error| fetch::page_in_entry(error, &name))?;
-            // the files the dataset keeps, counted as an add counts them
+            // the files that the dataset keeps, counted as an add counts them
             tell_listing(
                 &self.context.output,
                 &name,
@@ -1646,7 +1667,7 @@ impl<'a> Loop<'a> {
         Ok(self.download_with(jobs, Vec::new()).await?.fetched)
     }
 
-    /// [`Loop::download`], telling `came` each job's place among `jobs` as it ends well.
+    /// [`Loop::download`], calling `came` with each job's place among `jobs` as it ends well.
     pub(super) async fn download_telling(
         &self,
         jobs: Vec<Job>,
@@ -1658,8 +1679,9 @@ impl<'a> Loop<'a> {
             .fetched)
     }
 
-    /// [`Loop::download`], whose line before it also tells `ahead`, the downloads placing makes
-    /// later; their hashes come back with what it fetched, and the line after waits for placing's.
+    /// [`Loop::download`], whose line before it also reports `ahead`, the downloads that placing
+    /// makes later. their hashes come back with what it fetched, and the line after waits for
+    /// placing's downloads.
     fn download_with(
         &self,
         jobs: Vec<Job>,
@@ -1668,7 +1690,7 @@ impl<'a> Loop<'a> {
         self.download_with_telling(jobs, ahead, &|_| {})
     }
 
-    /// [`Loop::download_with`], telling `came` of each job that ended well, as
+    /// [`Loop::download_with`], calling `came` for each job that ended well, as
     /// [`fetch::all_telling`] does.
     async fn download_with_telling(
         &self,
@@ -1728,7 +1750,7 @@ impl<'a> Loop<'a> {
             told().map(|job| (fetch::host_of(job), fetch::size_of(job))),
         );
         let called = fetch::called(told().map(|job| job.label.as_str()), planned.files);
-        // the question covers the files the line after it tells, placing's later ones too
+        // the question covers the files that the line after it reports, placing's later ones too
         let what = units::count(planned.files, "file", "files");
         self.ask_budget(&format!("downloading {what}"), room, None)?;
         let roomy = super::confirm(
@@ -1771,8 +1793,8 @@ impl<'a> Loop<'a> {
         })
     }
 
-    /// `error`, saying what a stop before placing left: nothing changed, or once this run wrote
-    /// data.lock, the data folder as it was. a cancel says so through [`Loop::as_left`].
+    /// `error`, saying what a stop before placing left. nothing changed, or once this run wrote
+    /// data.lock, the data folder is as it was. a cancel says so through [`Loop::as_left`].
     pub(super) fn before_placing(&self, mut error: Error) -> Error {
         if error.kind == Kind::Interrupted && error.cancelled.is_none() {
             let left = if self.wrote_lock.load(Ordering::Relaxed) {
@@ -1785,7 +1807,7 @@ impl<'a> Loop<'a> {
         error
     }
 
-    /// downloads `files`, of which `available` says, when known, which the cache holds already.
+    /// downloads `files`. `available`, when known, says which of them the cache already holds.
     async fn download_prepared(
         &self,
         manifest: &Manifest,
@@ -1878,10 +1900,12 @@ impl<'a> Loop<'a> {
             Some(told) => self.tell_downloaded(told.fetched.iter().chain(&fetched), told.started),
             None => self.tell_downloaded(&fetched, started),
         }
-        // an import no link fetches waits with its own error until the other files are in
+        // an import has no link to fetch it from, so its own error waits until the other files
+        // are in
         self.unimported(manifest, &lacking).map_or(Ok(fetched), Err)
     }
 
+    /// reports the files that this run downloaded from the network, with their size and speed.
     fn tell_downloaded<'f>(
         &self,
         fetched: impl IntoIterator<Item = &'f Fetched>,
@@ -1909,9 +1933,10 @@ impl<'a> Loop<'a> {
     }
 }
 
-/// refuses `asks`, the datasets a relock would resolve again, when one is an import: it names no
-/// source to list it again, so the run stops before it asks anyone, and an output's folder is
-/// read again only by its add. `others` holds the old pins, and `root` is the project's folder.
+/// refuses `asks`, the datasets a relock would resolve again, when one of them is an import. an
+/// import names no source to list it again, so the run stops before it asks anyone. an output's
+/// folder is read again only by its add. `others` holds the old pins, and `root` is the project's
+/// folder.
 fn refuse_imports(
     manifest: &Manifest,
     asks: &[(String, String)],
@@ -1936,19 +1961,19 @@ fn refuse_imports(
     Err(cite_place(error, entry, "ref"))
 }
 
-/// what [`Loop::relock_dry`] found relocking would do.
+/// what [`Loop::relock_dry`] found that relocking would do.
 pub(super) struct DryRelock {
     /// the lock to plan with, never to write.
     pub(super) lock: Lock,
     pub(super) before: Before,
     /// the downloads relocking would make first.
     pub(super) jobs: Vec<Job>,
-    /// archives, as `<dataset>/<path>`, it would unpack to learn what they hold.
+    /// the archives, as `<dataset>/<path>`, that relocking would unpack to learn what they hold.
     pub(super) unpack: Vec<String>,
-    /// files, as `<dataset>/<path>`, whose hash in `lock` is a stand-in.
+    /// the files, as `<dataset>/<path>`, whose hash in `lock` is a stand-in.
     pub(super) guessed: HashSet<String>,
-    /// the hash the source of each of `guessed` states for it, where it states one with no
-    /// size, which tells whether its bytes changed before any download.
+    /// the hash that the source of each of `guessed` states for it, where the source states one
+    /// with no size. it tells whether the bytes changed before any download.
     pub(super) stated: HashMap<String, Checksum>,
 }
 
@@ -1958,24 +1983,25 @@ struct Sorted {
     kept: Vec<Locked>,
     /// entries to replace or drop.
     others: Vec<Locked>,
-    /// drafts of entries whose `extract` alone changed.
+    /// drafts of entries where only `extract` changed.
     drafts: Vec<(String, Draft)>,
 }
 
-/// datasets on their way into data.lock.
+/// the datasets on their way into data.lock.
 struct Drafted {
     /// entries whose data.toml entry did not change, moved from data.lock.
     kept: Vec<Locked>,
     drafts: Vec<Draft>,
-    /// whole pins of imports, given or with `extract` switched, whose archives may need unpacking.
+    /// the whole pins of imports, either given or with `extract` switched. their archives may need
+    /// unpacking.
     pinned: Vec<Locked>,
-    /// the entries of data.lock not kept: those to replace or drop.
+    /// the entries of data.lock that were not kept, to replace or drop.
     others: Lock,
     /// the entries carried over to the names data.toml gives them now.
     renamed: Vec<Rename>,
 }
 
-/// the lock of `kept` and `drafted` entries, by name, with whether each dataset was kept; a pin
+/// the lock of `kept` and `drafted` entries, by name, with whether each dataset was kept. a pin
 /// keeps its date while its data stays, so resolving it again changes nothing.
 fn settled(others: &Lock, kept: Vec<Locked>, drafted: Vec<Locked>) -> (Lock, Vec<bool>) {
     let mut datasets: Vec<(Locked, bool)> = kept.into_iter().map(|locked| (locked, true)).collect();
@@ -2000,12 +2026,12 @@ fn settled(others: &Lock, kept: Vec<Locked>, drafted: Vec<Locked>) -> (Lock, Vec
     )
 }
 
-/// data.lock as it was before relocking, beside the new lock. entries relocking kept as they
+/// data.lock as it was before relocking, beside the new lock. entries that relocking kept as they
 /// were are moved into the new lock instead of copied, so they are found there.
 pub(super) struct Before {
     existed: bool,
-    /// the old entries relocking did not keep: those it replaced or dropped, and the entries
-    /// waiting for their file lists whose pins data.toml no longer asks for.
+    /// the old entries that relocking did not keep. they were replaced or dropped, or they wait
+    /// for their file lists and data.toml no longer asks for their pins.
     others: Lock,
     /// for each dataset of the new lock, in its order, whether it was kept from the old one.
     kept: Vec<bool>,
@@ -2014,8 +2040,8 @@ pub(super) struct Before {
 }
 
 impl Before {
-    /// data.lock as relocking left it: `others`, the old entries it did not keep, with `gone`, the
-    /// entries waiting for their lists whose pins data.toml no longer asks for.
+    /// data.lock as relocking left it. `others` are the old entries it did not keep, and `gone`
+    /// are the entries waiting for their file lists whose pins data.toml no longer asks for.
     fn new(
         existed: bool,
         others: Lock,
@@ -2034,7 +2060,7 @@ impl Before {
         }
     }
 
-    /// data.lock, or its absence, as a lock of which nothing was kept.
+    /// data.lock, or its absence, as a lock in which nothing was kept.
     #[cfg(test)]
     pub(super) fn whole(old: Option<Lock>) -> Before {
         Before {
@@ -2068,7 +2094,7 @@ impl Before {
             && self.others.waiting.is_empty()
     }
 
-    /// the old datasets `lock` no longer has.
+    /// the old datasets that `lock` no longer has.
     fn dropped<'a>(&'a self, lock: &'a Lock) -> impl Iterator<Item = &'a Locked> {
         self.others
             .datasets
@@ -2087,14 +2113,14 @@ impl Before {
     }
 }
 
-/// the words lock changes are told with: as done, or as a dry run would do them.
+/// the words that lock changes are reported with, either as done or as a dry run would do them.
 #[derive(Clone, Copy)]
 pub(super) struct Verbs {
-    /// for datasets data.lock pinned before and pins anew.
+    /// for datasets that data.lock pinned before and pins anew.
     locked: &'static str,
-    /// for datasets data.lock pins for the first time.
+    /// for datasets that data.lock pins for the first time.
     pinned: &'static str,
-    /// for datasets data.lock no longer has.
+    /// for datasets that data.lock no longer has.
     dropped: &'static str,
     /// for entries carried over to the names data.toml gives them now.
     renamed: &'static str,
@@ -2115,8 +2141,8 @@ impl Verbs {
     };
 }
 
-/// the names of the datasets whose pins `lock` changes beside `before`: new, moved or gone, a
-/// rename counting its old name and its new one.
+/// the names of the datasets whose pins `lock` changes beside `before`, whether new, moved or
+/// gone. a rename counts both its old name and its new one.
 pub(super) fn repinned(before: &Before, lock: &Lock) -> Vec<String> {
     let mut names: Vec<String> = lock
         .datasets
@@ -2147,11 +2173,11 @@ pub(super) fn repinned(before: &Before, lock: &Lock) -> Vec<String> {
     names
 }
 
-/// the most datasets pinned for the first time that get a line each; the rest are counted.
+/// the most datasets pinned for the first time that get a line each. the rest are counted.
 const FIRST_PINS: usize = 20;
 
 /// the labels of the `jobs` whose size only their download can tell, each with what is known of
-/// it: about what a folder listing rounds it to, or nothing.
+/// that size. it is either about what a folder listing rounds it to, or nothing.
 pub(super) fn sizeless(jobs: &[Job]) -> HashMap<String, estimate::Size> {
     jobs.iter()
         .filter(|job| job.fetch.expect.size.is_none())
@@ -2159,9 +2185,9 @@ pub(super) fn sizeless(jobs: &[Job]) -> HashMap<String, estimate::Size> {
         .collect()
 }
 
-/// says which datasets `lock` pins anew or no longer, beside `before`, with `verbs`. a first pin
-/// gets its own line with what it pinned, so a typo that pins an unrelated record stands out;
-/// datasets `told` names wait for `-v`, as a later line tells each.
+/// says which datasets `lock` pins anew or no longer, beside `before`, using `verbs`. a first pin
+/// gets its own line with what it pinned, so a typo that pins an unrelated record stands out.
+/// datasets that `told` names wait for `-v`, which gives each a later line.
 pub(super) fn tell_lock(
     output: &Output,
     before: &Before,
@@ -2203,7 +2229,7 @@ fn lock_lines(
         .iter()
         .map(|dataset| (verbs.pinned, first_pin(output, dataset, sizeless)))
         .collect();
-    // the first pins past those told are counted as first pins, never as pinned again
+    // the first pins past those shown are counted as first pins, never as pinned again
     let more = &first[shown..];
     if !more.is_empty() {
         let files: usize = more.iter().map(|dataset| dataset.files.len()).sum();
@@ -2262,8 +2288,8 @@ fn lock_lines(
     lines
 }
 
-/// the line for a dataset data.lock pins for the first time; `sizeless` labels the files whose size
-/// only a download can tell, as in a dry run, with about what a listing rounds one to.
+/// the line for a dataset that data.lock pins for the first time. `sizeless` labels the files
+/// whose size only a download can tell, as in a dry run, with about what a listing rounds one to.
 fn first_pin(
     output: &Output,
     locked: &Locked,
@@ -2309,9 +2335,9 @@ fn first_pin(
     )
 }
 
-/// resolves a reference, with progress or plain lines while its source takes its time, listing
-/// only the folders that may hold a file the `select` patterns match where the source can, and
-/// no folder of a web server an `exclude` pattern leaves out whole.
+/// resolves a reference, showing progress or plain lines while its source takes its time. where
+/// the source can, it lists only the folders that may hold a file the `select` patterns match,
+/// and no folder of a web server that an `exclude` pattern leaves out whole.
 pub(super) async fn resolve(
     output: &Output,
     reference: &Reference,
@@ -2324,18 +2350,15 @@ pub(super) async fn resolve(
     reference.resolve_within(net, select, exclude).await
 }
 
-/// whether a reference resolves without asking anyone, as a plain link does. such a link may
-/// also carry a token, which no progress line should print.
+/// whether a reference resolves without asking anyone, as a plain link does. such a link may also
+/// carry a token, which no progress line should print.
 pub(super) fn resolves_locally(reference: &Reference) -> bool {
     matches!(reference, Reference::Url(_) | Reference::Dropbox(_))
 }
 
-/// what to resolve for a changed entry: a changed filter, or a version taken out of the ref,
-/// resolves the version already locked, so tidying data.toml never moves data, as uv keeps a
-/// locked version, while a new ref or an upgrade asks for the newest.
-/// tells `net` what data.lock pins of the dataset `entry` names, where its pin, `previous`, still
-/// answers the entry and pins every file its source lists, for a source that lists such a
-/// dataset in one query.
+/// tells `net` what data.lock pins of the dataset that `entry` names. it does so where the pin,
+/// `previous`, still answers the entry and pins every file its source lists, for a source that
+/// lists such a dataset in one query.
 fn know_pinned(net: &Net, entry: &Entry, previous: Option<&Locked>) {
     let source = &entry.source;
     if let Some(locked) = previous
@@ -2351,6 +2374,9 @@ fn know_pinned(net: &Net, entry: &Entry, previous: Option<&Locked>) {
     }
 }
 
+/// what to resolve for a changed entry. a changed filter, or a version taken out of the ref,
+/// resolves the version already locked, so tidying data.toml never moves data, as uv keeps a
+/// locked version. a new ref or an upgrade asks for the newest.
 fn pinned(source: &Source, previous: Option<&Locked>, upgrading: bool) -> String {
     match previous {
         Some(locked)
@@ -2363,15 +2389,15 @@ fn pinned(source: &Source, previous: Option<&Locked>, upgrading: bool) -> String
     }
 }
 
-/// whether `source`'s ref is the one `locked` was pinned for with its version taken out, and
-/// `locked` pins a version of that same dataset, which a lock then keeps until an upgrade.
+/// whether `source`'s ref is the one that `locked` was pinned for with its version taken out, and
+/// `locked` pins a version of that same dataset. a lock then keeps that version until an upgrade.
 fn keeps_version(locked: &Locked, source: &Source) -> bool {
     Reference::version_left_out(&locked.reference, &source.reference)
         && Reference::version_left_out(&locked.resolved, &source.reference)
 }
 
-/// the download of one locked file. when its recorded link is dead, the source is asked again
-/// at the version the lock pins.
+/// the download of one locked file. when its recorded link is dead, the source is asked again at
+/// the version that the lock pins.
 fn job(manifest: &Manifest, lock: &Lock, dataset: &str, file: &LockedFile) -> Result<Job, Error> {
     let url = source_link(manifest, dataset, file)?;
     Ok(make_job(
@@ -2391,8 +2417,8 @@ fn asks_page(manifest: &Manifest, dataset: &str) -> bool {
         .is_some_and(|entry| entry.source.web_page)
 }
 
-/// where to download `file` of `dataset` from: the link data.lock pins. an import pins none,
-/// since only the folder it was imported from held its bytes.
+/// where to download `file` of `dataset` from, which is the link data.lock pins. an import pins
+/// none, since only the folder it was imported from held its bytes.
 fn source_link(manifest: &Manifest, dataset: &str, file: &LockedFile) -> Result<Url, Error> {
     if file.url.is_empty() {
         return Err(local::imported_elsewhere(
@@ -2422,8 +2448,7 @@ fn make_job(lock: &Lock, dataset: &str, file: &LockedFile, url: &Url, page: bool
 }
 
 /// adds to relocking's `jobs` a dry run's job for each file of `archives` that is not `cached`
-/// and that relocking does not download already, then keeps the first job of each label, without
-/// copying the labels.
+/// and that relocking does not already download. it then keeps the first job of each label.
 fn dry_jobs(
     manifest: &Manifest,
     lock: &Lock,
@@ -2433,7 +2458,7 @@ fn dry_jobs(
     cached: impl Fn(&LockedFile) -> bool,
 ) -> Result<(), Error> {
     let more = {
-        // a file relocking downloads keeps relocking's job, the first its label names
+        // a file that relocking downloads keeps relocking's job, the first one its label names
         let relocked: HashSet<(&str, &str)> = jobs
             .iter()
             .filter_map(|job| job.label.split_once('/'))
@@ -2468,8 +2493,8 @@ fn dry_jobs(
     Ok(())
 }
 
-/// [`job`] for a dry run, which downloads nothing: the same fetch and label, without the dataset
-/// and the way to ask again that only a download reads.
+/// [`job`] for a dry run, which downloads nothing. it has the same fetch and label, but not the
+/// dataset or the way to ask again, which only a real download reads.
 fn dry_job(
     manifest: &Manifest,
     lock: &Lock,
@@ -2507,7 +2532,7 @@ fn in_cache(cache: &Cache, fetch: &Fetch) -> bool {
     in_cache_where(cache, fetch, |_| true)
 }
 
-/// the datasets a sync placed whole though it could not get every file, those that wait, and
+/// the datasets that a sync placed whole though it could not get every file, those that wait, and
 /// what placing did.
 struct Partial {
     placed: Vec<String>,
@@ -2515,8 +2540,9 @@ struct Partial {
     placement: Placement,
 }
 
-/// the labels of the files an offline run lacks, `unfilled`'s, then `others` with whether only a
-/// download learns each one's SHA-256: those it must learn, and those data.lock names by theirs.
+/// splits the labels of the files an offline run lacks, those in `unfilled` and then `others`,
+/// by whether only a download learns each one's SHA-256. the first list holds the files whose hash
+/// it must learn, and the second those that data.lock names by their hash.
 fn split_lacking<'l>(
     unfilled: &'l [fill::Unfilled],
     others: impl Iterator<Item = (&'l str, bool)>,
@@ -2535,16 +2561,17 @@ fn split_lacking<'l>(
     split
 }
 
-/// whether `error` stopped a run from getting files, which a later run may get: a source or the
-/// network failing, no network, a key needed or bytes other than the pins, never a person's no.
+/// whether `error` stopped a run from getting files that a later run may get. these are a source
+/// or the network failing, no network, a key needed, or bytes other than the pins. a person's no
+/// is never one.
 fn lacks_files(error: &Error) -> bool {
     matches!(error.kind.exit_code(), 10 | 20 | 30 | 40)
 }
 
-/// whether [`Loop::ask_room`] finds room for `downloads` bytes, weighed in its order: on the
-/// cache's disk, `free`, then, only once that holds them, for what `copies` gives of placing's
-/// copies: their bytes, whether they share the cache's disk, and the room on theirs. room for more
-/// bytes is room for fewer.
+/// whether [`Loop::ask_room`] finds room for `downloads` bytes. it checks in order: first the
+/// cache's disk, which has `free` bytes. only if that holds the downloads does it check what
+/// `copies` gives for placing's copies, which is their bytes, whether they share the cache's
+/// disk, and the room on theirs. room for more bytes is room for fewer.
 fn room_for(
     downloads: u64,
     free: Option<u64>,
@@ -2563,8 +2590,8 @@ fn room_for(
     }))
 }
 
-/// `failed`, else the failure of `result` when it [`lacks_files`], so the run goes on getting
-/// what it can; any other failure stops the run at once. the one kept is boxed, as it waits
+/// `failed`, or else the failure of `result` when it [`lacks_files`], so the run goes on getting
+/// what it can. any other failure stops the run at once. the kept one is boxed, because it waits
 /// across downloads in the run's future.
 fn first_left(
     failed: Option<Box<Error>>,
@@ -2577,8 +2604,8 @@ fn first_left(
     }
 }
 
-/// what placing downloads: the `files` `available` says the cache lacks, described by
-/// `descriptions`, but for those relocking `told` ahead.
+/// what placing downloads, which is the `files` that `available` says the cache lacks, described
+/// by `descriptions`, except those that relocking already reported ahead as `told`.
 fn untold<'d>(
     descriptions: &'d [fetch::Description],
     files: &[(String, &LockedFile)],
@@ -2596,8 +2623,8 @@ fn untold<'d>(
         .collect()
 }
 
-/// the room `jobs` of known size need on the cache's disk, twice the size of an archive whose
-/// files nobody listed: a lower bound, as it may unpack to much more.
+/// the room that `jobs` of known size need on the cache's disk. an archive whose files nobody
+/// listed counts twice its size, as a lower bound, since it may unpack to much more.
 fn budget<'j>(jobs: impl Iterator<Item = &'j Job>) -> u64 {
     jobs.filter_map(|job| Some((job.fetch.expect.size?, job.fetch.unpack)))
         .fold(0, |room, (size, unpacks)| {
@@ -2623,7 +2650,8 @@ fn in_cache_where(cache: &Cache, fetch: &Fetch, usable: impl Fn(&Sha256) -> bool
     }
 }
 
-/// what a license id forbids, for the licenses that forbid something people often assume.
+/// what a license id forbids, for the licenses that forbid something people often assume is
+/// allowed.
 fn restriction(license: &str) -> Option<&'static str> {
     let upper = license.to_ascii_uppercase();
     if upper.contains("-NC") {
@@ -2631,14 +2659,15 @@ fn restriction(license: &str) -> Option<&'static str> {
     } else if upper.contains("-ND") {
         Some("changed copies")
     } else if upper.contains("ARXIV.ORG/LICENSES/") {
-        // arXiv's own license lets arXiv alone share a paper, and nobody reuse it
+        // arXiv's own license lets arXiv alone share a paper, and nobody else reuse it
         Some("sharing copies")
     } else {
         None
     }
 }
 
-/// points an error at the data.toml line it comes from by its number alone, as `data.toml:7`.
+/// points an error at the data.toml line it comes from, by its line number alone, such as
+/// `data.toml:7`.
 fn cite_place(error: Error, entry: &Entry, key: &str) -> Error {
     match entry
         .lines
@@ -2663,11 +2692,12 @@ pub(super) fn tell_resolved(output: &Output, listing: &Listing) {
     tell_kept(output, listing, &listing.files);
 }
 
-/// prints what a reference resolved to as [`tell_resolved`] does, counting the files of it `kept`
-/// when they are fewer than it lists, as `1 of 4 files`, with their size alone.
+/// prints what a reference resolved to as [`tell_resolved`] does, but counts only the files in
+/// `kept` when they are fewer than the listing has, such as `1 of 4 files`, and shows their size
+/// alone.
 pub(super) fn tell_kept(output: &Output, listing: &Listing, kept: &[Remote]) {
     tell_facts(output, listing, kept);
-    // a hugging face repository's .gitattributes, which every one holds, goes unsaid
+    // every hugging face repository holds a .gitattributes, so it goes unmentioned
     if matches!(listing.resolved, Reference::GitFolder(_)) {
         let unselected: Vec<&str> = listing
             .files
@@ -2690,8 +2720,8 @@ pub(super) fn tell_kept(output: &Output, listing: &Listing, kept: &[Remote]) {
     }
 }
 
-/// tells what `listing` resolved to and the files `name`'s `entry` keeps of it, warning of each
-/// exclude pattern that matches none of them.
+/// prints what `listing` resolved to and the files that `name`'s `entry` keeps of it, and warns
+/// of each exclude pattern that matches none of them.
 fn tell_listing(output: &Output, name: &str, entry: &Entry, listing: &Listing) {
     let Ok(kept) = filter(name, entry, listing) else {
         tell_resolved(output, listing);
@@ -2707,8 +2737,9 @@ fn tell_listing(output: &Output, name: &str, entry: &Entry, listing: &Listing) {
     );
 }
 
+/// prints the `Resolved` line for `listing`, counting the files in `kept`.
 fn tell_facts(output: &Output, listing: &Listing, kept: &[Remote]) {
-    // a plain link has nothing to tell before its bytes arrive
+    // a plain link has nothing to report before its bytes arrive
     if matches!(listing.resolved, Reference::Url(_)) {
         return;
     }
@@ -2769,11 +2800,12 @@ fn tell_facts(output: &Output, listing: &Listing, kept: &[Remote]) {
     }
 }
 
-/// prints each dataset that moved to another version since `before`, and returns their names:
-/// `Upgraded` where its ref is the one it was pinned for, so its source moved on, and `Moved`
-/// where data.toml names another version, which may be older; `Would` ones for a `dry_run`. files
-/// `guessed` by a dry run count as changed only by the hash their source `stated`, its SHA-256, or
-/// its MD5 where data.lock pinned one, as only their download tells otherwise.
+/// prints each dataset that moved to another version since `before`, and returns their names.
+/// the verb is `Upgraded` where the dataset's ref is the one it was pinned for, so its source
+/// moved on, and `Moved` where data.toml names another version, which may be older. a `dry_run`
+/// prints `Would` forms. a file in `guessed` by a dry run counts as changed only by the hash its
+/// source `stated`, its SHA-256 or its MD5 where data.lock pinned one, since only a download
+/// tells otherwise.
 pub(super) fn tell_upgrades(
     output: &Output,
     before: &Before,
@@ -2798,7 +2830,7 @@ pub(super) fn tell_upgrades(
         };
         let (was, now) = (paths(before), paths(dataset));
         let label = |path: &str| format!("{}/{path}", dataset.name);
-        // an MD5 tells a change only beside the one data.lock pinned
+        // an MD5 shows a change only beside the MD5 that data.lock pinned
         let told = |path: &str| {
             stated.get(&label(path)).copied().filter(|checksum| {
                 !matches!(checksum, Checksum::Md5(_))
@@ -2867,8 +2899,8 @@ mod tests {
     use crate::test_support::block_on;
     use crate::test_support::store;
 
-    /// an archive to unpack needs room for itself and its files; a file kept as it came adds its
-    /// size alone, one of unknown size none, and the sum saturates rather than wrapping.
+    /// an archive to unpack needs room for itself and its files. a file kept as it came adds its
+    /// size alone, a file of unknown size adds none, and the sum saturates instead of wrapping.
     #[test]
     fn an_archive_to_unpack_needs_room_for_its_files_too() {
         const MB: u64 = 1_000_000;
@@ -2897,9 +2929,9 @@ mod tests {
         assert_eq!(budget(huge.iter()), u64::MAX);
     }
 
-    /// a dry run keeps relocking's job for a file relocking downloads, without asking the cache
-    /// about it or building another, builds the other files' jobs with the fetch and label a
-    /// download's has, and keeps the first job of each label.
+    /// a dry run keeps relocking's job for a file that relocking downloads, without asking the
+    /// cache about it or building another. it builds jobs for the other files with the fetch and
+    /// label a download has, and keeps the first job of each label.
     #[test]
     fn dry_jobs_are_the_jobs_a_download_keeps() {
         let manifest =
@@ -2953,9 +2985,9 @@ mod tests {
         assert_eq!(unpack, Vec::<String>::new());
     }
 
-    /// the room's checks pass for some downloads only where the cache's disk holds them and the
-    /// data folder's disk holds placing's copies, with the downloads too where it is the cache's;
-    /// a disk whose room is unknown is never short, and the copies are weighed only once the
+    /// the room checks pass for some downloads only where the cache's disk holds them and the
+    /// data folder's disk holds placing's copies, and the downloads too where that is the cache's
+    /// disk. a disk whose room is unknown is never short. the copies are weighed only once the
     /// cache's disk holds the downloads, as `ask_room` weighs them.
     #[test]
     fn room_for_downloads_is_room_on_both_disks() {
@@ -3039,9 +3071,9 @@ mod tests {
         assert!(!Upgrade::Nothing.includes("set"));
     }
 
-    /// a version taken out of a ref resolves the one data.lock pins until an upgrade; another
-    /// version, another dataset, an `@` in a link, which names other data, or a pin of something
-    /// else than that dataset asks anew.
+    /// a version taken out of a ref resolves the one that data.lock pins until an upgrade. another
+    /// version, another dataset, an `@` in a link (which names other data), or a pin of something
+    /// else than that dataset asks for the newest anew.
     #[test]
     fn a_version_taken_out_resolves_the_locked_one_unless_upgrading() {
         let manifest = Manifest::parse("[datasets.set]\nref = 'kaggle:uciml/iris'\n").unwrap();
@@ -3268,7 +3300,7 @@ mod tests {
         assert_eq!(context.work.counts().requests, 0);
     }
 
-    /// an offline refusal's help names one missing file "it" and many "them", as its count does.
+    /// an offline refusal's help calls one missing file "it" and many "them", as its count does.
     #[test]
     fn an_offline_refusal_names_one_file_it_and_many_them() {
         let dir = tempfile::tempdir().unwrap();
@@ -3295,7 +3327,7 @@ mod tests {
         );
     }
 
-    /// an offline refusal of files of both kinds counts each kind, and names first those whose
+    /// an offline refusal for files of both kinds counts each kind. it names first the files whose
     /// SHA-256 only a download learns, so they show though many others are missing too.
     #[test]
     fn an_offline_refusal_counts_each_kind_and_names_the_unlearned_first() {
@@ -3353,7 +3385,7 @@ mod tests {
         }
     }
 
-    /// a named run resolves only its datasets: the others stay as data.lock has them though
+    /// a named run resolves only its datasets. the others stay as data.lock has them even though
     /// data.toml changed, dropped and added some, and no source of theirs is asked anything.
     #[test]
     fn relock_in_scope_keeps_other_records() {
@@ -3542,7 +3574,7 @@ mod tests {
             "set-00, new in data.lock: zenodo:2 · 1 file · size unknown"
         );
         assert!(lines[..20].iter().all(|(verb, _)| *verb == "Would pin"));
-        // the rest are pinned for the first time too, never told as locked again
+        // the rest are pinned for the first time too, and never reported as locked again
         assert_eq!(
             lines[20],
             (
@@ -3604,7 +3636,8 @@ mod tests {
         );
     }
 
-    /// a license is told with its label, since a source's own may be a bare `unknown`.
+    /// the resolved line shows a license with its label, since a source's own may be a bare
+    /// `unknown`.
     #[test]
     fn the_resolved_line_labels_the_license() {
         let output = Output::new(
@@ -3639,7 +3672,7 @@ mod tests {
         );
     }
 
-    /// the files kept and those listed are counted alike, with their thousands apart.
+    /// the kept files and the listed files are counted alike, with their thousands apart.
     #[test]
     fn the_resolved_line_counts_kept_files_as_it_counts_listed_ones() {
         let output = Output::new(

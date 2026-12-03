@@ -15,16 +15,18 @@ use crate::project::lock::{Lock, LockedFile};
 use crate::units;
 
 impl Loop<'_> {
-    /// whether downloads go on without asking: `--yes`, or a yes to going on without room.
+    /// whether downloads go on without asking, because of `--yes` or a yes to going on without
+    /// room.
     pub(super) fn yes(&self) -> bool {
         self.context.yes || self.roomy.load(Ordering::Relaxed)
     }
 
-    /// whether the room's checks pass even if the run downloads every object `placing` needs, as the
-    /// sizes the plan holds show, so [`Loop::ask_room`] would ask and warn of nothing and its look at
-    /// what the cache lacks can be skipped: the look after the fill then finds what is missing. never
-    /// where those checks could weigh more than the room: offline, asked already, a cache budget, an
-    /// archive to unpack or one that stands for files, or a file too large for some disk.
+    /// whether the room checks pass even if the run downloads every object `placing` needs, judged
+    /// by the sizes in the plan. [`Loop::ask_room`] would then neither ask nor warn, so its look at
+    /// what the cache lacks can be skipped, and the look after the fill finds what is missing. it
+    /// is never true where those checks could weigh more than the room: offline, already asked, a
+    /// cache budget, an archive to unpack or one that stands for files, or a file too large for
+    /// some disk.
     pub(super) fn room_by_bound(&self, placing: &Placing<'_>) -> Result<bool, Error> {
         if self.roomy.load(Ordering::Relaxed)
             || self.net.offline().enabled()
@@ -47,10 +49,10 @@ impl Loop<'_> {
         })
     }
 
-    /// refuses, before anything downloads, a file the data folder's disk cannot take, as FAT32
-    /// takes none of 4 GiB, naming it: no answer makes the disk hold it, so a yes given before
-    /// waives nothing. a disk without such a limit costs one look, and one the cache's disk cannot
-    /// take either is refused for the cache, as before.
+    /// refuses, before anything downloads, a file that the data folder's disk cannot take, such as
+    /// a file of 4 GiB on FAT32, and names it. no answer makes the disk hold it, so an earlier yes
+    /// waives nothing. a disk without such a limit costs one look. a file that the cache's disk
+    /// cannot take either is refused for the cache, as before.
     pub(super) fn refuse_too_large(&self, placing: &Placing<'_>) -> Result<(), Error> {
         let folder = placing.data_folder();
         let Some(at) = folder.ancestors().find(|path| path.is_dir()) else {
@@ -71,8 +73,9 @@ impl Loop<'_> {
         ))
     }
 
-    /// asks once before anything downloads when the cache's disk may lack room for all placing
-    /// needs, which per-download questions miss, then likewise for the data folder's copies.
+    /// asks once before anything downloads when the cache's disk may lack room for everything
+    /// placing needs, which the per-download questions miss. it then does the same for the data
+    /// folder's copies.
     pub(super) fn ask_room(&self, lock: &Lock, placing: &Placing<'_>) -> Result<(), Error> {
         if self.roomy.load(Ordering::Relaxed) {
             return Ok(());
@@ -108,16 +111,17 @@ impl Loop<'_> {
         Ok(())
     }
 
-    /// asks once, as for a disk without room, when the `adding` bytes `doing` downloads would take
-    /// the cache past the `cache_budget` setting. only then are the cache's files read, and what
-    /// frees room told: gc's share and the largest datasets of `lock`, else of data.lock.
+    /// asks once, as for a disk without room, when the `adding` bytes that `doing` downloads would
+    /// take the cache past the `cache_budget` setting. only then are the cache's files read, and
+    /// what frees room reported: gc's share and the largest datasets of `lock`, or else of
+    /// data.lock.
     pub(super) fn ask_budget(
         &self,
         doing: &str,
         adding: u64,
         lock: Option<&Lock>,
     ) -> Result<(), Error> {
-        // a run that found its downloads take the cache past the budget asks once
+        // a run that finds its downloads take the cache past the budget asks once
         let output = &self.context.output;
         if output.said_once("cache budget") {
             return Ok(());
@@ -141,7 +145,7 @@ impl Loop<'_> {
             Some(_) => None,
             None => self.project.lock().ok().flatten(),
         };
-        // a dataset this add brings is no candidate for removal
+        // a dataset that this add brings is no candidate for removal
         let mut largest = lock
             .or(pinned.as_ref())
             .map(|lock| cache_budget::largest(lock, usize::MAX))
@@ -161,9 +165,9 @@ impl Loop<'_> {
             .map_err(|error| self.as_left(error))
     }
 
-    /// asks before placing downloads `untold`, the files relocking did not ask about and tell
-    /// ahead, when their size or the `room` all its downloads take needs it; then gives the line
-    /// that tells them, for the downloads to tell once one goes ahead.
+    /// asks before placing downloads `untold`, the files that relocking did not ask about or
+    /// report ahead, when their size or the `room` taken by all its downloads needs it. it then
+    /// gives the line that reports them, for the downloads to print once one goes ahead.
     pub(super) fn ask_then_tell(
         &self,
         untold: &[&fetch::Description],
@@ -196,8 +200,8 @@ impl Loop<'_> {
         Ok(fetch::planned_line(&self.context.output, &called, &planned))
     }
 
-    /// what downloading for placing takes on the cache's disk; an archive of unknown files counts
-    /// twice. a file the disk cannot hold, as FAT32 none of 4 GiB, is refused first.
+    /// what downloading for placing takes on the cache's disk. an archive of unknown files counts
+    /// twice. a file the disk cannot hold, such as 4 GiB on FAT32, is refused first.
     fn download_room(&self, lock: &Lock, placing: &Placing<'_>) -> Result<u64, Error> {
         let lacks = |file: &LockedFile| self.cache.find(&file.sha256, Some(file.size)).is_none();
         let none = HashSet::new();
@@ -271,7 +275,7 @@ impl Loop<'_> {
     }
 
     /// `error`, saying that a cancel left everything as it was, unless this run wrote data.lock
-    /// before it: a run downloads before it places, and places only once every file is in.
+    /// before it. a run downloads before it places, and places only once every file is in.
     pub(super) fn as_left(&self, error: Error) -> Error {
         if self.wrote_lock.load(Ordering::Relaxed) {
             error

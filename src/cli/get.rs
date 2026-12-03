@@ -1184,9 +1184,9 @@ fn some_failed(links: &[String], failed: &[(usize, Error)]) -> Error {
     }))
 }
 
-/// asks before the run's downloads when they are large, so a cancel changes nothing. one that may
-/// find its bytes unchanged asks only once its server sends them, so a rerun asks nothing. gives
-/// the line the downloads tell once one goes ahead.
+/// asks before the run's downloads when they are large, so a cancel changes nothing. a download
+/// that may find its bytes unchanged asks only once its server sends them, so a rerun asks
+/// nothing. it gives the line the downloads tell once one goes ahead.
 fn approve(
     context: &Context,
     cache: &Cache,
@@ -1271,9 +1271,9 @@ fn over_budget(context: &Context, cache: &Cache, doing: &str, adding: u64) -> Re
     cache_budget::ask(&context.output, context.yes, &over).map_err(Error::unchanged)
 }
 
-/// the bytes the downloads `missing` move, and the room they need on the cache's disk, where an
-/// archive that unpacks counts twice, its files landing beside it. the room is a lower bound: an
-/// archive may unpack to more, and an unstated size counts nothing.
+/// the bytes the downloads `missing` move, and the room they need on the cache's disk. an archive
+/// that unpacks counts twice, its files landing beside it. the room is a lower bound, since an
+/// archive may unpack to more and an unstated size counts nothing.
 fn needs(missing: &[&Job]) -> (u64, u64) {
     let sized = || {
         missing
@@ -1288,10 +1288,10 @@ fn needs(missing: &[&Job]) -> (u64, u64) {
     (moved, moved.saturating_add(unpacked))
 }
 
-/// the names the files will have, and their paths in the folder when the cache knows them: a file
+/// the names the files will have, and their paths in the folder when the cache knows them. a file
 /// the server names keeps last time's name, an archive unpacked here before stands for its files,
-/// and a file that decompresses for the one it decompresses to. no paths while an archive among
-/// them was never unpacked here.
+/// and a file that decompresses stands for the one it decompresses to. there are no paths while
+/// an archive among them was never unpacked here.
 fn foresee(
     cache: &Cache,
     files: &[Remote],
@@ -1701,9 +1701,9 @@ fn unwrapped(files: &[Remote], names: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// where the files go: the folder asked for, else one named after the file when the link names one
-/// file or the dataset holds only it, else after the dataset, inside the folder asked for when
-/// there are several links.
+/// where the files go. it is the folder asked for. otherwise it is a folder named after the file,
+/// when the link names one file or the dataset holds only that file. otherwise it is named after
+/// the dataset, inside the folder asked for when there are several links.
 fn folder_for(
     chosen: Option<&Path>,
     parent: Option<&Path>,

@@ -54,16 +54,16 @@ pub(crate) struct Survey {
     /// copy every project shares open to an edit.
     pub(crate) writable: HashSet<String>,
     /// files read-only with no other name, as a copy of the data folder that kept no links leaves
-    /// a hardlink fetchloom placed, each path ended by a nul, which no path holds: the scan's on
-    /// unix, those of the hardlinks `look_through_links` opens on windows. one buffer for all
-    /// costs a scan of thousands of clones or copies no allocation for each.
+    /// a hardlink fetchloom placed. each path is ended by a nul, which no path holds. they are the
+    /// scan's on unix and those of the hardlinks `look_through_links` opens on windows. one buffer
+    /// for all costs a scan of thousands of clones or copies no allocation for each.
     alone: String,
     /// `alone` as a set, gathered the first time a hardlink's record asks, and dropped when a path
     /// takes another spelling.
     alone_index: OnceLock<HashSet<String>>,
     /// whether hashing found files as new as the state unchanged, so a state written now settles
-    /// them for later runs, or a record moved to another spelling of its path, or a data folder
-    /// link was first followed, which the state is to record.
+    /// them for later runs. it is also set when a record moved to another spelling of its path, or
+    /// a data folder link was first followed, which the state is to record.
     pub(crate) needs_writing: bool,
     /// whether the state named no project, as a copy's, a moved root's or a new one, so the id
     /// it names now is this run's: a writing run saves it before any marker names it.
@@ -78,9 +78,9 @@ pub(crate) struct Survey {
     /// every folder the listing found something in, gathered the first time a blocker asks and
     /// dropped when a path takes another spelling.
     holding: OnceLock<HashSet<String>>,
-    /// each listed file by its path folded as [`name::fold`] folds it, gathered the first time a
-    /// blocker asks about a folder the listing lacks, which a disk that ignores case may take
-    /// for a file of another spelling.
+    /// each listed file by its path folded as [`name::fold`] folds it. it is gathered the first
+    /// time a blocker asks about a folder the listing lacks, which a disk that ignores case may
+    /// take for a file of another spelling.
     folded: OnceLock<HashMap<String, String>>,
     /// the project's folder, which paths in it are below.
     root: std::path::PathBuf,
@@ -633,11 +633,11 @@ impl Survey {
     }
 
     /// windows listings keep a hardlink's size, time and read-only flag as this name last saw
-    /// them, hiding an edit through another link, so each file placed as a hardlink is opened,
-    /// once, and asked with one information call, which gives its look, its read-only flag and
+    /// them, hiding an edit through another link. so each file placed as a hardlink is opened,
+    /// once, and asked with one information call. that call gives its look, its read-only flag and
     /// whether it still has another name at once. a reparse point, and a file where that call
     /// fails, take the look and the flag from std's `metadata`, which asks a reparse point for its
-    /// tag too, and keep the listing's where that fails; a file whose call failed counts as having
+    /// tag too, and keep the listing's where that fails. a file whose call failed counts as having
     /// another name.
     #[cfg(windows)]
     fn look_through_links(&mut self, root: &Path) {
@@ -996,9 +996,10 @@ impl Survey {
     }
 
     /// whether the listed .gitignore at `folder`'s marker path is this project's marker though no
-    /// record names it, as after the state was lost: in a data folder no link leads to, any in the
-    /// form fetchloom writes, which a sync writes again naming this project; behind a link, only one
-    /// naming this project's id, as a foreign id there may be another project's.
+    /// record names it, as after the state was lost. in a data folder no link leads to, any marker
+    /// in the form fetchloom writes counts, and a sync writes it again naming this project. behind
+    /// a link, only one naming this project's id counts, since a foreign id there may be another
+    /// project's.
     pub(crate) fn unrecorded_marker(&self, folder: &str) -> bool {
         let path = marker(folder);
         if !self.disk.contains_key(&path) {
@@ -1326,7 +1327,7 @@ pub(crate) fn hash_plain(path: &Path, block: Block) -> std::io::Result<Sha256> {
 /// whether a file whose time is `modified` may have been written again at `moment` or later and
 /// kept that time, so only its bytes tell. a file system that dated `moment` itself shows a later
 /// write no earlier. against a clock `apart`, the time may stand for a write up to one step of the
-/// file's clock later, plus the twenty milliseconds by which one system clock may trail another:
+/// file's clock later, plus the twenty milliseconds by which one system clock may trail another.
 /// fat, exfat and hfs+ keep times on whole hundredths of a second, in steps of up to two seconds,
 /// and a finer time's step is too small to count.
 pub(crate) fn may_hide_a_write(modified: u64, moment: u64, apart: bool) -> bool {

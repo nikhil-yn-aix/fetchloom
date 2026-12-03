@@ -62,11 +62,24 @@ impl Fetchloom {
     /// process, whose umask every test running in it shares, keeps its own.
     #[cfg(unix)]
     pub(crate) fn with_umask(&self, umask: &str) -> Fetchloom {
+        self.after_in_shell(&format!("umask {umask}"))
+    }
+
+    /// this command, started by a shell that lowers the limit on open files, soft and hard, to
+    /// `limit` first, so the test's own process keeps its own.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_open_files(&self, limit: u64) -> Fetchloom {
+        self.after_in_shell(&format!("ulimit -n {limit}"))
+    }
+
+    /// this command, started by a shell that runs `setup` first.
+    #[cfg(unix)]
+    fn after_in_shell(&self, setup: &str) -> Fetchloom {
         self.through(|inner| {
             let mut shell = Command::new("sh");
             shell
                 .arg("-c")
-                .arg(format!("umask {umask} && exec \"$0\" \"$@\""))
+                .arg(format!("{setup} && exec \"$0\" \"$@\""))
                 .arg(inner.get_program())
                 .args(inner.get_args());
             if let Some(folder) = inner.get_current_dir() {

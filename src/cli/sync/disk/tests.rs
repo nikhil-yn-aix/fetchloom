@@ -108,8 +108,8 @@ fn scan_thread_limits_preserve_files_and_staging_names() {
     }
 }
 
-/// a data folder of every kind of entry a walk meets: files in batches past 512 and 4,096 and
-/// across more than 8 folders, links to a folder and to a file, a fifo, staged copies at three
+/// a data folder of every kind of entry a walk meets. it has files in batches past 512 and 4,096
+/// and across more than 8 folders, links to a folder and to a file, a fifo, staged copies at three
 /// depths, two names beyond utf-8 that show as one path, a read-only file with another name and
 /// one alone, empty and unreadable folders, outputs beside the data folder, and a data folder
 /// that is a link.
@@ -198,9 +198,9 @@ fn helpers_join_a_walk_at_its_first_large_folder() {
 }
 
 /// a walk of each folder in its parent finds what a walk by whole paths finds, in the same order,
-/// over [`every_kind_of_entry`]: of the data folder, with outputs beside it, through a link, of
-/// one that is absent and within folders, on one thread or more, with helpers the system refuses,
-/// and a stop ends either walk.
+/// over [`every_kind_of_entry`]. this holds for the data folder with outputs beside it, through a
+/// link, for one that is absent and within folders, on one thread or more, and with helpers the
+/// system refuses. a stop ends either walk.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_walk_in_each_open_folder_finds_what_a_walk_by_paths_finds() {
@@ -1325,8 +1325,8 @@ fn the_look_with_one_call_takes_metadata_where_its_call_fails() {
 }
 
 /// a reparse point's look and read-only flag come from std's `metadata`, as the look with two
-/// calls takes them, whatever the one call says, and its name count from that call: told a size,
-/// a time and a flag that are all wrong, the look keeps none of them.
+/// calls takes them, whatever the one call says. its name count comes from that call. told a
+/// size, a time and a flag that are all wrong, the look keeps none of them.
 #[cfg(windows)]
 #[test]
 fn the_look_with_one_call_asks_std_of_a_reparse_point() {

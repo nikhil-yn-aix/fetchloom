@@ -31,7 +31,7 @@ pub(super) fn key(
 }
 
 /// a line typed at a prompt, read one key at a time from `key` until enter, each change told to
-/// `edited`. ctrl-c arrives as a key and cancels it everywhere; read as whole lines, it would be a
+/// `edited`. ctrl-c arrives as a key and cancels it everywhere. read as whole lines, it would be a
 /// signal that leaves the read waiting, and echo off on unix after a second ctrl-c.
 pub(super) fn typed_line(
     mut key: impl FnMut() -> std::io::Result<console::Key>,
@@ -57,7 +57,7 @@ pub(super) fn typed_line(
 }
 
 /// one answer to a yes or no question, typed with `key`: y or yes, n or no, or enter for `default`.
-/// any other line, as q typed to quit, is none and asked again; a closed terminal answers no.
+/// any other line, as q typed to quit, is none and asked again. a closed terminal answers no.
 pub(super) fn answer(
     key: impl FnMut() -> std::io::Result<console::Key>,
     edited: impl FnMut(Edit),
@@ -98,8 +98,8 @@ pub(super) fn echo(terminal: &console::Term, edit: Edit, escapes: bool) {
     };
 }
 
-/// a pasted secret shown without giving it away: a long key keeps 4 characters at each end so a
-/// person can tell which one arrived, anything shorter shows only as stars.
+/// a pasted secret shown without giving it away. a long key keeps 4 characters at each end, so a
+/// person can tell which one arrived. anything shorter shows only as stars.
 pub(super) fn masked(secret: &str) -> String {
     let chars: Vec<char> = secret.chars().collect();
     let count = chars.len();
@@ -177,9 +177,9 @@ impl Output {
         self.asking(ask)
     }
 
-    /// a line typed at the terminal stdin is, shown as nothing: a key `--with-token` reads where
-    /// no pipe brings it. a person sees `prompt`, then the masked key once enter ends it; `--json`
-    /// writes nothing on stderr.
+    /// a line typed at the terminal stdin is, shown as nothing, such as a key `--with-token` reads
+    /// where no pipe brings it. a person sees `prompt`, then the masked key once enter ends it.
+    /// `--json` writes nothing on stderr.
     pub(crate) fn read_hidden(&self, prompt: &str) -> Result<String, Error> {
         self.asking(|| self.hidden(prompt))
     }
@@ -214,7 +214,7 @@ impl Output {
     }
 
     /// asks for a line of text, such as a username, or none when nobody can answer. `hidden` shows
-    /// nothing until enter, then a masked echo; a blank answer is asked again, twice at most.
+    /// nothing until enter, then a masked echo. a blank answer is asked again, twice at most.
     pub(crate) fn ask_text(&self, prompt: &str, hidden: bool) -> Result<Option<String>, Error> {
         if !self.can_ask() {
             return Ok(None);

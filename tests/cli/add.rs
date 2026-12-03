@@ -1703,7 +1703,7 @@ fn a_private_link_is_told_before_the_closing_line() -> Result {
 }
 
 /// a link-local or cloud metadata address, where a cloud machine gives out its own keys, gets the
-/// warning with no command to paste, in text and in json, and the closing line asks anyone who
+/// warning with no command to paste, in text and in json. the closing line asks anyone who
 /// clones for nothing that lets it in, since a cloned project may ask for such an address to read
 /// those keys.
 #[test]
@@ -1755,7 +1755,7 @@ fn a_metadata_address_gets_no_command_that_lets_it_in() -> Result {
 }
 
 /// a person meets the read-only files of a project's first add as an editor's permission denied
-/// or `rm -r` asking about each one, so that add says why and how to edit or delete them, once:
+/// or `rm -r` asking about each one, so that add says why and how to edit or delete them, once.
 /// the next add says nothing of it, and neither does a pipe, where no person reads it.
 #[cfg(target_os = "linux")]
 #[test]

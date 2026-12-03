@@ -1,7 +1,7 @@
-//! `fetchloom audit`: whether a mirror or its source still serves each file data.lock pins, asked
-//! without downloading any; whether its source lists a newer version, as `lock --upgrade` would pin
-//! it; and whether its title, license or access changed. told a line a dataset, and the check
-//! `audit --check` makes for ci.
+//! `fetchloom audit` says whether a mirror or its source still serves each file data.lock pins,
+//! asked without downloading any. it also says whether its source lists a newer version, as
+//! `lock --upgrade` would pin it, and whether its title, license or access changed. it prints a
+//! line for each dataset, and makes the check that `audit --check` runs for ci.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -948,10 +948,10 @@ fn all_served(report: &Report) -> String {
     }
 }
 
-/// a step on stderr for `dataset` when its sources serve every file, else a row on stdout for its
-/// files not served, one for those not checked and one for those only a mirror serves, each with a
-/// row under it for each file, at most `shown` but for `-v`; then a row for a newer version, one
-/// for what changed and one for why its source did not list it.
+/// a step on stderr for `dataset` when its sources serve every file. otherwise it gives a row on
+/// stdout for its files not served, one for those not checked and one for those only a mirror
+/// serves. each has a row under it for each file, at most `shown` but for `-v`. then come a row
+/// for a newer version, one for what changed and one for why its source did not list it.
 fn tell_dataset(output: &Output, dataset: &Dataset, shown: Option<usize>) {
     let files = units::count(dataset.files, "file", "files");
     if dataset.not_served.is_empty()
@@ -1086,11 +1086,11 @@ fn upgrade(moved: &[&str]) -> String {
     )
 }
 
-/// fails for `--check`: with `data.not_ready` naming each file no mirror or source serves and each
-/// dataset its source no longer lists, else with `source.changed` naming each newer version and
-/// change, else with the missing list of a dataset that waits for one, else, when some could not
-/// be checked, with the error a download would meet, a refusal's before no answer's, since asking
-/// again later does not end a refusal.
+/// fails for `--check`. the error is `data.not_ready`, naming each file no mirror or source serves
+/// and each dataset its source no longer lists. failing that it is `source.changed`, naming each
+/// newer version and change. failing that it is the missing list of a dataset that waits for one.
+/// otherwise, when some could not be checked, it is the error a download would meet. a refusal's
+/// comes before no answer's, since asking again later does not end a refusal.
 pub(super) fn ready(report: &Report) -> Result<(), Error> {
     if report.lockless {
         return Err(Error::new(

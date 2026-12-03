@@ -1,5 +1,6 @@
-//! `fetchloom lock` where a git merge left both sides in data.toml or data.lock, merged a dataset
-//! at a time, each side whole from git where it can tell, with nothing resolved or downloaded.
+//! `fetchloom lock` where a git merge left conflicts in data.toml or data.lock. it merges one
+//! dataset at a time, takes each side whole from git where it can, and resolves or downloads
+//! nothing.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -18,7 +19,8 @@ use crate::project::lock::{self, Lock};
 use crate::project::manifest::{self, Manifest};
 use crate::units;
 
-/// data.toml and data.lock as a merge left them, with sides for each holding conflict lines.
+/// data.toml and data.lock as a merge left them, with the sides of each file that holds conflict
+/// lines.
 struct Conflicted {
     manifest: String,
     /// none when the project has no data.lock.
@@ -36,9 +38,9 @@ impl Conflicted {
             .any(|sides| sides.stashed)
     }
 
-    /// the files a merge settles, as a message names them: those that hold conflict lines, and
-    /// those `merged` writes anew, as data.toml for a side chosen that brings back a dataset the
-    /// other removed; `lock_changed` when it writes data.lock.
+    /// the files a merge settles, named as a message names them. they are the files that hold
+    /// conflict lines and the files `merged` writes anew, such as data.toml when a chosen side
+    /// brings back a dataset the other removed. `lock_changed` says the merge writes data.lock.
     fn files(&self, merged: &Merged, lock_changed: bool) -> &'static str {
         let manifest = self.manifest_sides.is_some() || merged.manifest != self.manifest;
         match (manifest, self.lock_sides.is_some() || lock_changed) {
@@ -49,8 +51,8 @@ impl Conflicted {
     }
 }
 
-/// the merge `lock` makes when data.toml or data.lock holds git's conflict lines, written unless
-/// `--dry-run`, or none when neither does.
+/// the merge `lock` makes when data.toml or data.lock holds git's conflict lines. it is written
+/// unless `--dry-run` is given, and it is none when neither file holds conflict lines.
 pub(super) fn merge(
     context: &Context,
     project: &Project,
@@ -143,9 +145,9 @@ pub(super) fn merge(
     }))
 }
 
-/// the refusal of `--ours` or `--theirs` where neither file holds git's conflict lines, as after a
-/// side was chosen: while git is still in the merge, or still holds both sides of either file, as
-/// after `git stash pop`, `git checkout -m` brings the lines back.
+/// the refusal of `--ours` or `--theirs` where neither file holds git's conflict lines. that
+/// happens after a side was chosen, while git is still in the merge, or still holds both sides of
+/// either file. after `git stash pop`, `git checkout -m` brings the lines back.
 fn nothing_to_choose(conflicted: &Conflicted, git: Option<&Path>, root: &Path) -> Error {
     let error = Error::new(
         Kind::Usage,
@@ -214,7 +216,7 @@ fn choices(args: &args::Lock) -> Result<Choices, Error> {
     Ok(choices)
 }
 
-/// data.toml and data.lock as the usual readers read them, never through a link, and their sides.
+/// data.toml and data.lock as the usual readers read them, never through a link, plus their sides.
 fn read(project: &Project) -> Result<Conflicted, Error> {
     let manifest = project.manifest_text()?;
     let lock = project.lock_text()?;
@@ -232,8 +234,9 @@ fn read(project: &Project) -> Result<Conflicted, Error> {
     })
 }
 
-/// data.lock's sides come whole from git's index when `git` has them, so no pin mixes both sides.
-/// data.toml keeps its conflict lines' sides, which hold what git merged itself and edits since.
+/// the sides of both files. data.lock's sides come whole from git's index when `git` has them, so
+/// no pin mixes both sides. data.toml keeps the sides from its conflict lines, which hold what git
+/// merged itself and any edits since.
 fn sides(git: Option<&Path>, root: &Path, conflicted: &Conflicted) -> (Sides, Option<Sides>) {
     let reads = |file: &'static str| move |base: &String| merge::reads(file, base);
     let manifest = match &conflicted.manifest_sides {
@@ -281,9 +284,8 @@ fn same(text: &str, whole: Option<[String; 2]>) -> Sides {
     }
 }
 
-/// `error`, a merge that needs a choice, with whose each side is and its commit, since a rebase
-/// turns git's ours and theirs around from the branch a person is on. any other error stays as
-/// it is.
+/// `error`, a merge that needs a choice, with whose each side is and its commit. a rebase turns
+/// git's ours and theirs around from the branch a person is on. any other error stays as it is.
 fn whose(mut error: Error, git: Option<&Path>, root: &Path, stashed: bool) -> Error {
     let Some(git) = git.filter(|_| error.kind == Kind::Unconfirmed) else {
         return error;
@@ -319,7 +321,7 @@ fn whose(mut error: Error, git: Option<&Path>, root: &Path, stashed: bool) -> Er
     error
 }
 
-/// the most columns a commit's short name and subject take in a message.
+/// the most columns that a commit's short name and subject take in a message.
 const SUBJECT: usize = 72;
 
 /// `error` with the project beside what the merge found, so `--json` names both.
@@ -332,7 +334,8 @@ fn in_project(error: Error, project: &Project) -> Error {
     error.with_result(result)
 }
 
-/// writes what changed, data.lock when `rendered`, and returns the parts of lists it wrote anew.
+/// writes what changed, including data.lock when `rendered`, and returns the list parts it wrote
+/// anew.
 fn write(
     project: &Project,
     merged: &Merged,
@@ -344,8 +347,8 @@ fn write(
     }
     let mut written = Vec::new();
     if let Some(lock) = &merged.lock {
-        // the lists first, so data.lock never names a part that is not there yet, and a part the
-        // git merge deleted, which the side kept still names, comes back
+        // the lists come first, so data.lock never names a part that is not there yet. a part
+        // that the git merge deleted but the kept side still names comes back
         written = project.write_lists(lock)?;
         if let Some(text) = rendered {
             project.write(lock::FILE, text.as_bytes())?;
@@ -355,7 +358,8 @@ fn write(
     Ok(written)
 }
 
-/// what the merge did, then what is left: `operation` is what git is in, which says how to finish.
+/// tells what the merge did, then what is left. `operation` is what git is in, which says how to
+/// finish.
 fn tell(
     context: &Context,
     project: &Project,
@@ -398,7 +402,7 @@ fn tell(
     if merged.lock.is_some() {
         files.push(lock::FILE);
     }
-    // a part git's merge brought in that the merge then swept is a deletion to add too
+    // a part that git's merge brought in and the merge then swept away is a deletion to add too
     if super::names_lists(project) {
         files.push(lock::lists::FOLDER);
     }
@@ -426,8 +430,8 @@ fn tell(
     ));
 }
 
-/// how the datasets came out, in a few words: `alpha from ours, beta from theirs, 1 the same`, and
-/// those alike on both sides that no side pins.
+/// how the datasets came out, in a few words such as `alpha from ours, beta from theirs, 1 the
+/// same`, plus the datasets that are alike on both sides and that no side pins.
 fn facts(summary: &Summary) -> String {
     let mut facts = Vec::new();
     for (names, how) in [
@@ -466,8 +470,8 @@ fn facts(summary: &Summary) -> String {
 mod tests {
     use super::*;
 
-    /// the merge's line counts the datasets no side pins apart from those that are the same, so a
-    /// merge of two data.toml files with no data.lock still says what it holds.
+    /// the merge's line counts the datasets that no side pins apart from those that are the same,
+    /// so a merge of two data.toml files with no data.lock still says what it holds.
     #[test]
     fn the_merge_line_counts_unpinned_datasets_apart() {
         let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();

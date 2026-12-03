@@ -326,9 +326,9 @@ fn web_missing(location: &Location, look: web::Look) -> Option<Skip> {
 }
 
 /// the warning and help for the mirror at `location`, skipped once a request to it ended with
-/// `error`; `otherwise` words one no answer came from. a mirror that answered is never told to
-/// check its address or called unreachable: one that asked to wait is busy, one that refused
-/// names its sign-in, and a server error points at whoever keeps it.
+/// `error`. `otherwise` words one no answer came from. a mirror that answered is never told to
+/// check its address or called unreachable. one that asked to wait is busy, one that refused names
+/// its sign-in, and a server error points at whoever keeps it.
 fn skip_warning(
     location: &Location,
     error: &Error,
@@ -633,11 +633,11 @@ pub(in crate::cli) fn pinned(jobs: &[Job], cache: &Cache) -> Vec<Wanted> {
         .collect()
 }
 
-/// puts into the cache what the data folder, then the reuse folders, then each mirror in order hold
-/// of the files `wanted` lists; a damaged copy on a mirror is told and left for a later one or the
-/// source. `wanted` runs only when one may hold something, since listing what the cache lacks
-/// reads every file. fails at a stop, a cache write, or `unconfirmed` past what a person agreed to
-/// download.
+/// puts into the cache what the data folder, then the reuse folders, then each mirror in order
+/// hold of the files `wanted` lists. a damaged copy on a mirror is told and left for a later one
+/// or the source. `wanted` runs only when one may hold something, since listing what the cache
+/// lacks reads every file. it fails at a stop, a cache write, or `unconfirmed` past what a person
+/// agreed to download.
 pub(in crate::cli) async fn fill(
     context: &Context,
     net: &Arc<Net>,
@@ -1103,8 +1103,8 @@ mod tests {
         assert!(!listed.load(Ordering::Relaxed));
     }
 
-    /// a mirror whose objects refuse a run says how to sign in to it, by host and port, a server
-    /// error points at whoever keeps it, and only a mirror no one reached blames the address.
+    /// a mirror whose objects refuse a run says how to sign in to it, by host and port. a server
+    /// error points at whoever keeps it. only a mirror that no one reached blames the address.
     #[test]
     fn a_failed_mirror_is_told_by_how_it_failed() {
         let web = Location::Web(url::Url::parse("http://127.0.0.1:34271/m/").unwrap());
@@ -1132,9 +1132,9 @@ mod tests {
         );
     }
 
-    /// S3 answers 403, not 404, for a key a mirror lacks when its reader may not list the bucket,
-    /// so on an S3 mirror that answered at all, a refusal is a file not there, or not readable,
-    /// and the mirror is still asked for the rest.
+    /// S3 answers 403, not 404, for a key a mirror lacks when its reader may not list the bucket.
+    /// so on an S3 mirror that answered at all, a refusal means the file is not there or not
+    /// readable, and the mirror is still asked for the rest.
     #[test]
     fn an_s3_mirror_s_refusal_of_one_file_is_a_file_it_lacks() {
         let bucket = Location::parse("s3://lab-data/fetchloom", None).unwrap();

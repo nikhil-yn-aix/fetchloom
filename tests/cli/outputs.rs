@@ -160,10 +160,10 @@ fn a_teammate_gets_an_output_where_the_author_had_it_and_may_write_it() -> Resul
     Ok(())
 }
 
-/// a teammate pulling an output's moved folder gets its pin in the new folder, and the copies a
-/// sync placed in the old one go as any dataset's old placement goes, with the emptied folder and
-/// its marker. a copy changed there, or a file added, stays under the folder's marker, and one line
-/// names the folder, once; status lists them as extra, as git sees none of them. the marker goes
+/// a teammate pulling an output's moved folder gets its pin in the new folder. the copies a sync
+/// placed in the old one go as any dataset's old placement goes, with the emptied folder and its
+/// marker. a copy changed there, or a file added, stays under the folder's marker, and one line
+/// names the folder, once. status lists them as extra, as git sees none of them. the marker goes
 /// with the folder once those files go.
 #[test]
 fn a_moved_outputs_old_copies_go_from_a_teammates_folder() -> Result {
@@ -404,11 +404,11 @@ fn an_outputs_folder_gets_its_marker_and_never_takes_it_in() -> Result {
 }
 
 /// a renamed output folder takes fetchloom's marker with it, which the state records under the
-/// old name: still the marker writer's own by its text, it is never taken into the output, by a
-/// pin again or its dry run, and never a change, so nothing asks for a yes or tells of an
+/// old name. it is still the marker writer's own by its text, so a pin again or its dry run never
+/// takes it into the output. it is never a change, so nothing asks for a yes or tells of an
 /// addition. a .gitignore of the author's own stays the output's, even one that begins as the
-/// marker does, and so does a file of another name holding the marker's text: pinned, and a change
-/// when a new one comes.
+/// marker does, and so does a file of another name holding the marker's text. both are pinned,
+/// and a change when a new one comes.
 #[test]
 fn a_renamed_outputs_folder_never_takes_its_marker_in() -> Result {
     let sandbox = Sandbox::new()?;
@@ -672,8 +672,8 @@ fn a_gone_output_no_cache_holds_names_its_pipeline() -> Result {
 }
 
 /// an output captured here, put back by `sync --force` and then lost with its cache, is told as
-/// any output whose pinned files no cache or mirror here holds, in the same words by `sync --force`
-/// and push, which says it once.
+/// any output whose pinned files no cache or mirror here holds. `sync --force` and push tell it
+/// in the same words, and push says it once.
 #[test]
 fn a_restored_output_lost_again_is_told_as_out_of_reach() -> Result {
     let sandbox = Sandbox::new()?;
@@ -709,11 +709,11 @@ fn a_restored_output_lost_again_is_told_as_out_of_reach() -> Result {
     Ok(())
 }
 
-/// an output pinned here whose pinned bytes no cache here holds, as after a new `FETCHLOOM_CACHE`:
-/// an `at` changed without the folder moved, an edited folder and the folder a forced sync makes
-/// to wait for the pipeline are offered no `sync --force`, which would put back nothing, and push
-/// says it sends nothing it cannot. a folder whose only change is an extra file, which `--force`
-/// deletes, still is.
+/// an output pinned here whose pinned bytes no cache here holds, as after a new `FETCHLOOM_CACHE`,
+/// is offered no `sync --force`, which would put back nothing. that covers an `at` changed without
+/// the folder moved, an edited folder and the folder a forced sync makes to wait for the pipeline.
+/// push says it sends nothing it cannot. a folder whose only change is an extra file, which
+/// `--force` deletes, is still offered it.
 #[test]
 fn a_changed_output_no_cache_holds_offers_no_force() -> Result {
     let sandbox = Sandbox::new()?;
@@ -799,7 +799,7 @@ const REFUSED: [&str; 2] = [
 
 /// a teammate's sync placed an output's first pin from a mirror; the author pinned a new run on
 /// their machine and pushed nothing, and the teammate added a note to the folder. no `sync --force`
-/// is offered, as it would have to write the new pin's files, which nothing here holds, and every
+/// is offered, as it would have to write the new pin's files, which nothing here holds. every
 /// command says so in the same words, which claim nothing of the machine that made them.
 #[test]
 fn a_teammates_output_pinned_anew_elsewhere_offers_no_force() -> Result {
@@ -857,8 +857,8 @@ fn a_teammates_output_pinned_anew_elsewhere_offers_no_force() -> Result {
 }
 
 /// a push that refuses an output, as neither the target nor anything here holds its files, says
-/// nothing else of it, whether a forced sync put the capture back before the cache was lost or
-/// not, and though a forced sync made its folder anew for the pipeline.
+/// nothing else of it. that holds whether a forced sync put the capture back before the cache was
+/// lost or not, and though a forced sync made its folder anew for the pipeline.
 #[test]
 fn a_push_refusing_an_output_says_only_that() -> Result {
     for restored in [false, true] {
@@ -980,7 +980,7 @@ fn a_move_into_a_missing_folder_makes_it_first() -> Result {
 }
 
 /// an output's folder that is gone, as after a move data.toml does not know of yet or a failed
-/// run, is told as gone with the two ways back, and an add of it in any spelling says so rather
+/// run, is told as gone with the two ways back. an add of it in any spelling says so rather
 /// than send the folder's name off as search words.
 #[test]
 fn a_gone_outputs_folder_is_told_as_gone_and_never_searched_for() -> Result {
@@ -1040,12 +1040,12 @@ fn a_gone_outputs_folder_is_told_as_gone_and_never_searched_for() -> Result {
     Ok(())
 }
 
-/// git carries data.lock, never an output's bytes: a teammate whose cache and mirrors lack them
-/// still gets every other dataset, and the run names the output once, as in no cache or mirror
-/// here, with both ways on, and ends well, so a pipeline run after it can make the output. the output's
-/// folder is made with fetchloom's marker, as a placed output's is, so that run writes out of
-/// git's sight, and `path` names a folder that is there. only a strict sync or a status check calls
-/// the data not ready, and a dry run makes nothing.
+/// git carries data.lock, never an output's bytes. a teammate whose cache and mirrors lack them
+/// still gets every other dataset. the run names the output once, as in no cache or mirror
+/// here, with both ways on, and ends well. a pipeline run after it can make the output. the
+/// output's folder is made with fetchloom's marker, as a placed output's is, so that run writes
+/// out of git's sight, and `path` names a folder that is there. only a strict sync or a status
+/// check calls the data not ready, and a dry run makes nothing.
 #[test]
 fn a_teammate_without_an_outputs_bytes_gets_the_rest_and_both_ways_on() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1150,8 +1150,8 @@ fn a_teammate_without_an_outputs_bytes_gets_the_rest_and_both_ways_on() -> Resul
 }
 
 /// a teammate's waiting output that pins a .gitignore of the author's own, as dvc writes beside
-/// what it makes, gets its folder with no marker of fetchloom's, since that file goes there once
-/// the bytes come; `path` names the folder, which is there.
+/// what it makes, gets its folder with no marker of fetchloom's. that file goes there once
+/// the bytes come. `path` names the folder, which is there.
 #[test]
 fn a_waiting_output_with_its_own_gitignore_gets_its_folder_alone() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1182,7 +1182,7 @@ fn a_waiting_output_with_its_own_gitignore_gets_its_folder_alone() -> Result {
 }
 
 /// a teammate's status names every output whose pinned files no cache or mirror here holds in one
-/// hint, with the ways on for each, in the words a sync that asked a mirror tells each with.
+/// hint, with the ways on for each. the words are those a sync that asked a mirror tells each with.
 #[test]
 fn status_names_the_outputs_out_of_reach_in_one_hint() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1226,7 +1226,7 @@ fn status_names_the_outputs_out_of_reach_in_one_hint() -> Result {
 
 /// a teammate's sync placed an output's first pin; the author pinned a second run with another
 /// cache and pushed nothing. the teammate's outdated copy is one a sync must replace, and nothing
-/// here holds the new pin's bytes, so sync and `status --check` name it in the same neutral words,
+/// here holds the new pin's bytes. sync and `status --check` name it in the same neutral words,
 /// and nothing sends the person to a sync that places nothing.
 #[test]
 fn an_outdated_output_no_cache_holds_reads_alike_in_status_and_sync() -> Result {
@@ -1346,7 +1346,7 @@ impl<'s> Teammate<'s> {
 
 /// the c4 case with the team's mirror set: the author pushed the first pin there, pinned a second
 /// run and pushed nothing. until a sync asks the mirror, `status --check` names sync, as the
-/// mirror may hold the files; once a sync found them in no cache or mirror, status and `status
+/// mirror may hold the files. once a sync found them in no cache or mirror, status and `status
 /// --check` say so in sync's words, so a gate on status stops sending people to a sync that places
 /// nothing. a newer pin, which no sync asked the mirror for, names sync again, and once the author
 /// pushed it, one sync places it and the check passes.
@@ -1408,7 +1408,7 @@ fn lacked_ways(pin: &str, back: &str) -> String {
 }
 
 /// the c4m case where the teammate then adds a file of their own to the output's folder, which a
-/// plain sync leaves whole and asks no mirror about: once a sync found the new pin's files in no
+/// plain sync leaves whole and asks no mirror about. once a sync found the new pin's files in no
 /// cache or mirror, status, sync and an add offer no `sync --force`, which would place nothing,
 /// across plain syncs too, and name the way back instead. `sync --force` asks the mirror again,
 /// and once the author pushed the pin, places it.
@@ -1576,10 +1576,10 @@ fn a_sync_that_makes_a_waiting_outputs_folder_counts_it() -> Result {
 }
 
 /// a teammate without an output's bytes is told once per output and pin, by sync and path alike,
-/// that no cache or mirror here holds them; each sync's last line still names it, and json says it on
-/// every run, as a script reads each run alone. a run of another dataset alone, as a notebook's
-/// `path` of it, keeps what was told. a new pin is told of again, and so is an output dropped from
-/// data.toml and pinned again with the same files.
+/// that no cache or mirror here holds them. each sync's last line still names it, and json says
+/// it on every run, as a script reads each run alone. a run of another dataset alone, as a
+/// notebook's `path` of it, keeps what was told. a new pin is told of again, and so is an output
+/// dropped from data.toml and pinned again with the same files.
 #[test]
 fn an_output_out_of_reach_is_told_once_per_pin() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1835,7 +1835,7 @@ fn a_branch_switch_between_two_pinned_runs_mixes_no_runs() -> Result {
 }
 
 /// an output's extra files, what `sync --force` deletes as its snapshot lacks them, are those no
-/// record names: a person's file a forced run kept aside there, a file another dataset's record
+/// record names. a person's file a forced run kept aside there, a file another dataset's record
 /// names and one the output's own record names that changed since all stay, while the file no one
 /// recorded goes. status lists another dataset's file as no change to the output, and counts the
 /// change as sync does.
@@ -2038,9 +2038,9 @@ fn status_after_a_rerun_names_the_pin_first() -> Result {
     Ok(())
 }
 
-/// a changed output is told of once per change, as a kept edit is: a later sync finding the same
+/// a changed output is told of once per change, as a kept edit is. a later sync finding the same
 /// change, or its dry run, only counts it in the last line, in json too, also after runs that left
-/// the output out, and a new change is told of again, as is a change after the output was pinned
+/// the output out. a new change is told of again, as is a change after the output was pinned
 /// again.
 #[test]
 fn a_changed_output_is_told_once_per_change() -> Result {
@@ -2232,11 +2232,11 @@ fn a_changed_outputs_table_is_pinned_again_by_its_add() -> Result {
     Ok(())
 }
 
-/// after a pipeline run, `status --verify --check` is the check a script runs on an output: it
-/// hashes every file, so a rewrite that kept size and time shows, and it fails while the folder
+/// after a pipeline run, `status --verify --check` is the check a script runs on an output. it
+/// hashes every file, so a rewrite that kept size and time shows. it fails while the folder
 /// holds other files than the output pins, naming the output once with what changed, as `sync
-/// --strict --verify` does, which heals no part of it. a dry run of the same add shows what pinning
-/// it again would change. none of them writes data.toml or data.lock.
+/// --strict --verify` does, which heals no part of it. a dry run of the same add shows what
+/// pinning it again would change. none of them writes data.toml or data.lock.
 #[test]
 fn status_check_and_a_dry_run_judge_an_outputs_whole_folder() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2433,8 +2433,8 @@ fn a_pipelines_unchanged_add_pins_its_output_on_every_run() -> Result {
 }
 
 /// an output keeps the files its pipeline wrote, so `--decompress`, which places single compressed
-/// files unpacked, is refused for one, new or pinned, before anything is written, and so is
-/// `--web-page`, which keeps the page a link answers with: a folder of the project is no link.
+/// files unpacked, is refused for one, new or pinned, before anything is written. `--web-page`,
+/// which keeps the page a link answers with, is refused too: a folder of the project is no link.
 #[test]
 fn an_output_takes_no_decompress_or_web_page() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2473,7 +2473,7 @@ fn an_output_takes_no_decompress_or_web_page() -> Result {
 }
 
 /// a pipeline on a cluster writes data/processed through the data folder's link onto scratch,
-/// which `data_links` lists, once an import put the raw files there: the output is pinned where it
+/// which `data_links` lists, once an import put the raw files there. the output is pinned where it
 /// is, by either spelling, as one in a real data folder is. reading the folder's link takes
 /// nothing over, so the import's own sync records the link's first follow, and what the pipeline
 /// writes there later is the person's.
@@ -2841,10 +2841,11 @@ fn a_pin_leaves_out_what_tools_keep_beside_files() -> Result {
     Ok(())
 }
 
-/// a dropping coming or going is no change: an output pinned while an editor had a file open is
-/// unchanged once the editor closes, and once a notebook and an office suite leave theirs, the
-/// system its own, a disk's trash what a person deleted there, a repository its metadata, and a
-/// stopped run a copy under the name it stages files in.
+/// a dropping coming or going is no change. an output pinned while an editor had a file open is
+/// unchanged once the editor closes. it is unchanged too once a notebook and an office suite
+/// leave theirs. the same goes for the system's own, a disk's trash with what a person deleted
+/// there, a repository's metadata, and the copy a stopped run leaves under the name it stages
+/// files in.
 #[test]
 fn a_dropping_coming_or_going_is_no_change_to_an_output() -> Result {
     let sandbox = Sandbox::new()?;
@@ -3010,10 +3011,10 @@ fn audit_and_diff_say_what_an_output_is() -> Result {
     Ok(())
 }
 
-/// data.toml comes with a clone, so an output's `at` may name a folder of code: sync and status
-/// offer no `--force` while nothing there is a file this machine placed, and `--force` never
+/// data.toml comes with a clone, so an output's `at` may name a folder of code. sync and status
+/// offer no `--force` while nothing there is a file this machine placed. `--force` never
 /// deletes or overwrites a file git tracks, as one at a pinned path holding edits not committed,
-/// though it deletes the rest its pin lacks; status says such a file stays.
+/// though it deletes the rest its pin lacks. status says such a file stays.
 #[test]
 fn force_never_deletes_what_git_tracks_in_an_outputs_folder() -> Result {
     let sandbox = Sandbox::new()?;
@@ -3078,9 +3079,9 @@ fn force_never_deletes_what_git_tracks_in_an_outputs_folder() -> Result {
     Ok(())
 }
 
-/// a file git tracks that `sync --force` keeps stays unresolved: when a teammate commits a data.lock
+/// a file git tracks that `sync --force` keeps stays unresolved. when a teammate commits a data.lock
 /// pinning other bytes than git's copy of an output's file, the forced run never says the files
-/// are in place nor marks the data ready, and every readiness check after it, hashing or not, names
+/// are in place nor marks the data ready. every readiness check after it, hashing or not, names
 /// the file and why it stayed, never offering a `--force` that cannot change it.
 #[test]
 fn a_file_git_tracks_that_force_keeps_leaves_the_data_not_ready() -> Result {
@@ -3142,7 +3143,7 @@ fn a_file_git_tracks_that_force_keeps_leaves_the_data_not_ready() -> Result {
 /// an output's folder git keeps, as a person may on purpose: a rerun that changes a file there
 /// changes the output, and no line offers the `--force` that cannot change that file, not even the
 /// re-pin that waits for a yes. each names the pin of what the folder holds now, or git's copy
-/// brought back to data.lock, and a forced run keeps the file, as kept, never calling it in place
+/// brought back to data.lock. a forced run keeps the file, as kept, never calling it in place
 /// nor blaming `at`.
 #[test]
 fn a_tracked_output_file_a_rerun_changed_is_never_offered_to_force() -> Result {
@@ -3315,11 +3316,12 @@ fn force_updates_a_tracked_copy_sync_placed_as_a_plain_sync_does() -> Result {
 }
 
 /// an output git tracks, pinned with LF line ends and checked out where git makes them CRLF, as git
-/// for windows does by default, differs from its pin only in those line ends: status, its check, the
-/// re-pin's refusal and a forced sync say so, with the .gitattributes line and the fresh checkout
-/// that write the bytes git keeps, never a re-pin, which would only move the difference to the
-/// other system, nor a doubt about `at`. it stays not ready, as a pin is exact bytes, until that
-/// checkout, which writes the file even where git trusts its record of the CRLF one.
+/// for windows does by default, differs from its pin only in those line ends. status, its check,
+/// the re-pin's refusal and a forced sync say so, with the .gitattributes line and the fresh
+/// checkout that write the bytes git keeps. none offers a re-pin, which would only move the
+/// difference to the other system, nor casts a doubt about `at`. it stays not ready, as a pin is
+/// exact bytes, until
+/// that checkout, which writes the file even where git trusts its record of the CRLF one.
 #[test]
 fn an_outputs_line_ends_git_converted_are_told_with_their_fix() -> Result {
     let sandbox = Sandbox::new()?;
@@ -3384,8 +3386,8 @@ fn an_outputs_line_ends_git_converted_are_told_with_their_fix() -> Result {
     Ok(())
 }
 
-/// a file of an output's folder that git tracks as a link, as a clone can hold one to a fifo, a
-/// terminal or any file of the person's, is never opened to look at its line ends: it is no file
+/// a file of an output's folder that git tracks as a link is never opened to look at its line
+/// ends. a clone can hold one to a fifo, a terminal or any file of the person's. it is no file
 /// that differs from its pin only in those, whatever the file it names holds.
 #[cfg(unix)]
 #[test]
@@ -3420,8 +3422,8 @@ fn a_tracked_link_in_an_outputs_folder_is_never_read_for_its_line_ends() -> Resu
     Ok(())
 }
 
-/// the line-ends check reads the blobs git keeps for its files with one git run, as `-vv` tells,
-/// tells each file and the one checkout that writes them all, and runs nothing the repository's own
+/// the line-ends check reads the blobs git keeps for its files with one git run, as `-vv` tells.
+/// it tells each file and the one checkout that writes them all, and runs nothing the repository's own
 /// config names.
 #[test]
 fn line_ends_are_told_with_one_git_run() -> Result {
@@ -3484,9 +3486,9 @@ fn line_ends_are_told_with_one_git_run() -> Result {
     Ok(())
 }
 
-/// the line-ends check starts no git for blobs where it has none to read, and tells what it finds:
+/// the line-ends check starts no git for blobs where it has none to read, and tells what it finds.
 /// a file git tracks that holds other bytes than its pin, not only other line ends, is not told as
-/// line ends, and a file that differs only in its line ends but whose staged blob is not the
+/// line ends. a file that differs only in its line ends but whose staged blob is not the
 /// committed one is told so, with no checkout offered.
 #[test]
 fn line_ends_with_no_blob_to_read_run_no_git_batch() -> Result {
@@ -3551,10 +3553,10 @@ fn line_ends_with_no_blob_to_read_run_no_git_batch() -> Result {
     Ok(())
 }
 
-/// line ends are decided file by file: beside a rerun of a file git tracks, a file that differs
+/// line ends are decided file by file. beside a rerun of a file git tracks, a file that differs
 /// from the pin only in the line ends git's checkout gave it is told so, with the fresh checkout
-/// of it alone, never as other bytes, and with no doubt about `at`. the re-pin comes after that
-/// fix, so it pins the rerun beside the file as pinned, never its CRLF.
+/// of it alone. it is never told as other bytes, and no doubt about `at` is raised. the re-pin
+/// comes after that fix, so it pins the rerun beside the file as pinned, never its CRLF.
 #[test]
 fn line_ends_are_told_file_by_file_beside_a_rerun() -> Result {
     let sandbox = Sandbox::new()?;
@@ -3712,7 +3714,7 @@ fn the_line_ends_fix_told_in_a_subfolder_starts_git_in_the_project() -> Result {
 }
 
 /// gives the file at `path` a modified time long past before git records it, so git trusts its
-/// record of the file, as one a checkout wrote long ago leaves it, and a checkout that compares
+/// record of the file, as one a checkout wrote long ago leaves it. a checkout that compares
 /// the file with that record alone skips it.
 fn aged(path: &Path) -> Result {
     let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
@@ -3770,9 +3772,9 @@ fn an_outputs_line_ends_git_kept_as_lf_are_told_with_their_fix() -> Result {
 }
 
 /// a rerun pinned but not committed, which git wrote back with CRLF line ends while its index still
-/// holds the first run, as `git stash`, a pull and `git stash pop` leave it, differs from the pin
-/// only in line ends, though no checkout brings the pin back, as git keeps the first run: none is
-/// offered, nor a re-pin, and nothing fetchloom does writes the first run over the rerun.
+/// holds the first run, differs from the pin only in line ends. `git stash`, a pull and `git
+/// stash pop` leave it so. no checkout brings the pin back, as git keeps the first run, so none is
+/// offered, nor a re-pin. nothing fetchloom does writes the first run over the rerun.
 #[test]
 fn line_ends_over_a_rerun_git_has_not_staged_offer_no_checkout() -> Result {
     let sandbox = Sandbox::new()?;
@@ -4032,9 +4034,9 @@ fn the_told_attributes_line_keeps_just_the_outputs_folder() -> Result {
     Ok(())
 }
 
-/// push asks first, as no source says who may read an output, and then sends the files an output
+/// push asks first, as no source says who may read an output. it then sends the files an output
 /// pins, never what its folder holds since, and says so when the folder changed, with the pin that
-/// sends the folder's files instead; a folder that is gone gets the ways back.
+/// sends the folder's files instead. a folder that is gone gets the ways back.
 #[test]
 fn push_sends_an_outputs_pinned_files_and_says_when_its_folder_changed() -> Result {
     let sandbox = Sandbox::new()?;

@@ -75,9 +75,9 @@ impl Write for Pieces {
     }
 }
 
-/// `json` as it goes to a terminal, with c1 and bidi controls, which a terminal may act on or show
-/// out of order, written as `\u` escapes, which json holds only in strings and reads back alike.
-/// `document` as `--json` prints it, `indented` for a person at a terminal, in ASCII alone.
+/// `document` as `--json` prints it, `indented` for a person at a terminal, in ASCII alone. c1 and
+/// bidi controls, which a terminal may act on or show out of order, are written as `\u` escapes,
+/// which json holds only in strings and reads back alike.
 pub(super) fn encoded(document: &impl Serialize, indented: bool) -> serde_json::Result<Pieces> {
     let mut pieces = Pieces::default();
     if indented {
@@ -97,7 +97,7 @@ pub(super) fn encoded(document: &impl Serialize, indented: bool) -> serde_json::
 }
 
 /// the JSON a formatter writes, with each character past ASCII as `\uXXXX`, a surrogate pair past
-/// U+FFFF: a reader that decodes stdout with another code page, as powershell 5.1 does with the
+/// U+FFFF. a reader that decodes stdout with another code page, as powershell 5.1 does with the
 /// console's, reads the same document, and no control or bidi mark reaches a terminal raw.
 struct Ascii<F>(F);
 

@@ -623,6 +623,10 @@ fn publish(path: &Path, text: &str, force: bool) -> Result<PathBuf, Error> {
         Ok(_) if !force => return Err(taken(path)),
         _ => {}
     }
+    // the folders -o names are made, as `get -o` makes them
+    Placer::in_named_folder(folder)
+        .check_folders(&target, true)
+        .map_err(|err| Error::io(writing(), &err))?;
     let hidden = write_hidden(folder, &name.to_string_lossy(), text.as_bytes())
         .map_err(|err| Error::io(writing(), &err))?;
     let placer = Placer::in_named_folder(folder);

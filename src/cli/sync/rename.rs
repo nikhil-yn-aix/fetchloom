@@ -1,5 +1,5 @@
-//! datasets data.toml renamed: a new name whose table pins what a gone name's entry pins takes that
-//! entry over, so a rename never asks the source again or pins other bytes.
+//! datasets that data.toml renamed. a new name whose table pins what a gone name's entry pins
+//! takes that entry over, so a rename never asks the source again or pins other bytes.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -8,16 +8,16 @@ use super::{Scope, Upgrade};
 use crate::project::lock::{Lock, Locked};
 use crate::project::manifest::Manifest;
 
-/// an entry of data.lock carried over to the name data.toml gives it now, the old name's entry
-/// gone.
+/// an entry of data.lock carried over to the name that data.toml gives it now. the old name's
+/// entry is gone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::cli) struct Rename {
     pub(in crate::cli) old: String,
     pub(in crate::cli) new: String,
 }
 
-/// `lock` with its entries carried to the names data.toml gives them now, as a relock of every
-/// dataset would, so status agrees with what a sync keeps; other entries stay as they are.
+/// `lock` with its entries carried to the names that data.toml gives them now, as a relock of
+/// every dataset would, so status agrees with what a sync keeps. other entries stay as they are.
 pub(in crate::cli) fn forecast(manifest: &Manifest, lock: Lock) -> (Lock, Vec<Rename>) {
     let mut datasets = Vec::new();
     let mut others = lock.datasets;
@@ -99,12 +99,13 @@ fn rename_to(name: &mut String, new: &str) -> Rename {
     }
 }
 
-/// carries the entries of renamed fetched datasets into `kept` under their new names, for the new
-/// names in `scope` the run may pin, matched one to one by spec and `extract` among every name
-/// data.toml has, so a named run pairs only what a run of all would. the old entry moves, from
-/// `others` or from `kept`, where a named run leaves it, since no table in data.toml has its name
-/// any more. `kept` keeps data.lock's name order. an import stays: every import's table reads
-/// `ref = "local"`, so a match tells no rename from a new table.
+/// carries the entries of renamed fetched datasets into `kept` under their new names. only the
+/// new names in `scope` that the run may pin are considered. each is matched one to one by spec
+/// and `extract` among every name data.toml has, so a named run pairs only what a run of all
+/// would. the old entry moves, from `others` or from `kept` where a named run leaves it, since no
+/// table in data.toml has its name any more. `kept` keeps data.lock's name order. an import
+/// stays, because every import's table reads `ref = "local"`, so a match cannot tell a rename
+/// from a new table.
 pub(super) fn carry(
     manifest: &Manifest,
     scope: &Scope,
@@ -175,7 +176,7 @@ mod tests {
     use super::*;
     use std::fmt::Write as _;
 
-    /// a name pairs with the one old name that answers it, and with none when either side has
+    /// a name pairs with the one old name that answers it. it pairs with none when either side has
     /// several that answer.
     #[test]
     fn only_one_to_one_answers_pair() {
@@ -260,8 +261,8 @@ mod tests {
         assert_eq!(others, [imported]);
     }
 
-    /// a run of one name moves the old entry it takes over, as a run of all would, and takes none
-    /// another name in data.toml answers too, though that name is outside the run.
+    /// a run of one name moves the old entry it takes over, as a run of all would. it takes none
+    /// that another name in data.toml answers too, even though that name is outside the run.
     #[test]
     fn a_named_run_moves_a_renamed_pin_unless_another_name_answers_it() {
         let old = fetched("old", "https://example.org/source", true);

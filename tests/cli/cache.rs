@@ -285,8 +285,8 @@ fn the_cache_report_warns_of_a_file_others_may_write() -> Result {
 }
 
 /// in a cache a group shares, a setgid folder its group may write as a lab makes it, a folder a
-/// run made without `umask 002` lets only its owner write to it, so the group's other members
-/// cannot add to it: a run that uses the cache says so.
+/// run made without `umask 002` lets only its owner write to it. the group's other members
+/// cannot add to it, and a run that uses the cache says so.
 #[cfg(unix)]
 #[test]
 fn a_folder_the_group_cannot_write_in_a_shared_cache_is_told() -> Result {
@@ -338,9 +338,9 @@ fn a_folder_the_group_cannot_write_in_a_shared_cache_is_told() -> Result {
 }
 
 /// in a cache a group shares, a folder of unfinished downloads only its owner may write keeps the
-/// group's other members from downloading: a run warns of it as of a folder of objects, and the
+/// group's other members from downloading. a run warns of it as of a folder of objects. the
 /// download it refuses names the folder, its owner and the `chmod` that gives the group its write,
-/// never that the member should leave the group's cache. a debug build told it runs as another
+/// and never says the member should leave the group's cache. a debug build told it runs as another
 /// user stands for the member, and a folder its owner may not write either for one they may not.
 #[cfg(all(unix, debug_assertions))]
 #[test]
@@ -404,7 +404,7 @@ fn a_partial_folder_the_group_cannot_write_is_told_with_its_fix() -> Result {
 
 /// a lab's cache is a setgid folder its group may write. what a run makes there with the usual
 /// `umask 022` lets the group's other members add to each folder, as `umask 002` would, and with
-/// `umask 077` read each file too; nothing becomes writable by every user, an object stays
+/// `umask 077` read each file too. nothing becomes writable by every user, an object stays
 /// read-only for everyone, and the records a member keeps as their own stay theirs alone. a run
 /// as root in the group, as a lab's container may be, gives the group the same, though only what
 /// it makes is root's.
@@ -596,9 +596,9 @@ fn verify_tells_a_changed_import_apart() -> Result {
 #[test]
 fn an_unused_empty_file_is_not_reported_as_needed() -> Result {
     let sandbox = Sandbox::new()?;
+    sandbox.make_cache(&sandbox.cache())?;
     let empty = sandbox.run(&["cache"])?;
     assert!(text(&empty.stderr)?.contains("the cache has no data files"));
-    sandbox.make_cache(&sandbox.cache())?;
     let digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     let object = sandbox
         .cache()
@@ -677,7 +677,7 @@ fn the_report_counts_linked_copied_and_freeable_bytes() -> Result {
 }
 
 /// a data folder put back from a copy made by `rsync -a` without -H holds files of its own where it
-/// had links to the cache, which the report counts as copies that were linked when placed, until
+/// had links to the cache. the report counts them as copies that were linked when placed, until
 /// a sync in the project links them again.
 #[test]
 fn a_project_copied_without_hardlinks_is_reported() -> Result {
@@ -829,9 +829,9 @@ fn a_cache_folder_that_refuses_a_write_is_named() -> Result {
 }
 
 /// a run as root takes no cache another user owns, as a person's own cache mounted into a
-/// container run as root is: what it made there would be root's, which the person's later runs
+/// container run as root is. what it made there would be root's, which the person's later runs
 /// could not change. it stops before writing anything, naming the folder, its owner and how to run
-/// as them, and a command that only reads, as status, goes on, warning that the cache is another
+/// as them. a command that only reads, as status, goes on, warning that the cache is another
 /// user's.
 #[cfg(all(unix, debug_assertions))]
 #[test]
@@ -1115,7 +1115,7 @@ fn the_cache_report_creates_nothing() -> Result {
         .command(&["--json", "cache"])
         .env("FETCHLOOM_CACHE", &missing)
         .output()?;
-    assert_eq!(report.status.code(), Some(0), "{}", text(&report.stdout)?);
+    assert_eq!(report.status.code(), Some(50), "{}", text(&report.stdout)?);
     assert!(!missing.exists());
     let documents = sandbox.folder("documents")?;
     fs::write(documents.join("notes.txt"), b"mine\n")?;
@@ -1251,6 +1251,51 @@ fn gc_and_verify_refuse_a_missing_folder_and_answer_an_empty_one() -> Result {
             "{args:?}: {stderr}"
         );
     }
+    Ok(())
+}
+
+/// the plain report refuses a folder `FETCHLOOM_CACHE` or the cache setting names that is missing,
+/// as gc and verify do, and makes no folder; an empty one still gets its report.
+#[test]
+fn the_cache_report_refuses_a_missing_folder_as_gc_does() -> Result {
+    let sandbox = Sandbox::new()?;
+    let missing = sandbox.folder("place")?.join("no-cache-yet");
+    let empty = sandbox.folder("empty")?;
+    let settings = sandbox.folder("settings")?.join("settings.toml");
+    fs::write(&settings, format!("cache = '{}'\n", missing.display()))?;
+    let variable = "FETCHLOOM_CACHE names that folder: check it for a typo";
+    let setting = "the cache setting names that folder: check it for a typo, or change it with `fetchloom settings set cache <folder>`";
+    for (set, help) in [
+        ("FETCHLOOM_CACHE", variable),
+        ("FETCHLOOM_SETTINGS", setting),
+    ] {
+        let mut command = sandbox.command(&["--json", "cache"]);
+        if set == "FETCHLOOM_CACHE" {
+            command.env(set, &missing);
+        } else {
+            command.env_remove("FETCHLOOM_CACHE").env(set, &settings);
+        }
+        let output = command.output()?;
+        assert_eq!(output.status.code(), Some(50), "{set}");
+        let error = &json(&output)?["errors"][0];
+        assert_eq!(error["kind"], "local.io", "{set}");
+        assert_eq!(
+            error["message"],
+            format!(
+                "there is no cache at {}, so there is nothing to report",
+                missing.display()
+            ),
+            "{set}"
+        );
+        assert_eq!(error["help"], help, "{set}");
+    }
+    assert!(!missing.exists());
+    let output = sandbox
+        .command(&["--json", "cache"])
+        .env("FETCHLOOM_CACHE", &empty)
+        .output()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
+    assert_eq!(fs::read_dir(&empty)?.count(), 0);
     Ok(())
 }
 
@@ -2010,8 +2055,8 @@ fn gc_names_each_project_it_forgets() -> Result {
 }
 
 /// a registered project whose data.toml a pull made a link, as a clone can hold one to any file,
-/// stops gc before it frees anything, even what only a forgotten project needed, naming the link
-/// it does not follow; the cache report warns of it and goes on.
+/// stops gc before it frees anything, even what only a forgotten project needed. gc names the
+/// link it does not follow, and the cache report warns of it and goes on.
 #[cfg(unix)]
 #[test]
 fn gc_frees_nothing_while_a_registered_data_toml_is_a_link() -> Result {
@@ -2071,7 +2116,7 @@ fn gc_frees_nothing_while_a_registered_data_toml_is_a_link() -> Result {
 }
 
 /// bytes a download kept without their record, as one stopped before its first record leaves,
-/// are continued only by a run that knows the file's hash, which checks them, so the report says
+/// are continued only by a run that knows the file's hash, which checks them. the report says
 /// so rather than promise to continue them.
 #[test]
 fn an_unfinished_download_without_its_record_is_told_to_start_again() -> Result {
@@ -2435,8 +2480,8 @@ fn hashes_on_threads() -> bool {
 }
 
 /// `status --verify` of a project's one large file reads it ahead on a second thread, once no
-/// other hash of its batch waits, as `-vv` tells, and says what a run held to one thread, which
-/// reads it in turn, says.
+/// other hash of its batch waits, as `-vv` tells. it also says what a run held to one thread,
+/// which reads it in turn, says.
 #[test]
 fn status_verify_reads_a_lone_large_file_ahead() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2501,8 +2546,9 @@ fn verify_reads_a_large_object_ahead() -> Result {
     Ok(())
 }
 
-/// a sandbox whose project holds, as a typical one does, two largest files of 6 MiB, three of
-/// 5 MiB, which are large enough to read ahead too, and small ones, added from a local folder.
+/// a sandbox whose project holds, as a typical one does, two largest files of 6 MiB and three of
+/// 5 MiB. the three are large enough to read ahead too. it also holds small files, all added from
+/// a local folder.
 fn two_largest_among_others() -> Result<Sandbox> {
     let sandbox = Sandbox::new()?;
     let big = sandbox.folder("big")?;
@@ -2542,8 +2588,8 @@ fn kept_readers(output: &std::process::Output) -> Result<usize> {
 }
 
 /// `status --verify` of a project's two largest files, among three others large enough to read
-/// ahead and small ones, gives each of the two a reader its batch kept, from its first block, as
-/// `-vv` tells once a hash, and says what a run on one thread says, where no hash reads ahead.
+/// ahead and small ones, gives each of the two a reader its batch kept, from its first block. `-vv`
+/// tells this once a hash. the command says what a run on one thread says, where no hash reads ahead.
 #[test]
 fn status_verify_reads_both_large_files_ahead() -> Result {
     let sandbox = two_largest_among_others()?;

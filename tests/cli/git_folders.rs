@@ -693,7 +693,7 @@ fn added_secret(sandbox: &Sandbox, big: &[u8]) -> Result<Routes> {
 }
 
 /// a key that reads a private repository pins its folder's files at github's api, each by its
-/// blob and in its raw bytes, with the access github states, and the key goes to the api alone; a
+/// blob and in its raw bytes, with the access github states. the key goes to the api alone. a
 /// key that cannot read the repository is told so.
 #[test]
 fn a_private_github_folder_pins_at_the_api_and_the_key_goes_there_alone() -> Result {
@@ -1067,7 +1067,7 @@ fn a_private_release_downloads_through_the_api_and_its_redirect_carries_no_key()
 }
 
 /// github serves the files git-lfs keeps for a private repository only through github.com, where
-/// fetchloom sends no github key, so such a file is named with the reason and left out by its
+/// fetchloom sends no github key. such a file is named with the reason and left out by its
 /// pattern, and the folder's other files pin.
 #[test]
 fn a_git_lfs_file_of_a_private_repository_is_refused_by_name() -> Result {
@@ -1258,7 +1258,7 @@ fn gitlab_at(
 }
 
 /// a file a folder's tree lists may have no bytes on its server, as a git-lfs file whose object was
-/// never uploaded: its own commit link cannot have moved, so the help says why and leaves it out
+/// never uploaded. its own commit link cannot have moved, so the help says why and leaves it out
 /// by its pattern to pin the rest, or says no other file is left to pin.
 #[test]
 fn a_listed_file_its_server_has_no_bytes_for_is_left_out_by_name() -> Result {
@@ -1320,9 +1320,9 @@ fn a_listed_file_its_server_has_no_bytes_for_is_left_out_by_name() -> Result {
     Ok(())
 }
 
-/// a link at a commit never moves, so its 404 never says it may have: not in a get, nor in an
-/// upgrade, which say why its server may have no bytes for the file, nor in a sync of a dataset of
-/// that one file, which says how to keep the pinned bytes.
+/// a link at a commit never moves, so its 404 never says it may have. that holds in a get and in
+/// an upgrade, which say why its server may have no bytes for the file, and in a sync of a
+/// dataset of that one file, which says how to keep the pinned bytes.
 #[test]
 fn a_commit_links_404_never_says_it_moved() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1395,7 +1395,7 @@ fn a_commit_links_404_never_says_it_moved() -> Result {
 }
 
 /// gitlab lists a folder in pages, each naming the next in a `Link` header: a page on the host
-/// that answered is asked, and the folder pins whole; one on any other origin, by its scheme, its
+/// that answered is asked, and the folder pins whole. one on any other origin, by its scheme, its
 /// host or its port, stops the add with both named, and is never asked, rather than pin part of
 /// the folder.
 #[test]
@@ -2158,7 +2158,7 @@ fn a_cache_that_never_held_the_old_commit_downloads_each_file_once() -> Result {
 }
 
 /// a teammate's cache that synced data.lock holds the commit it pins, so their first upgrade to a
-/// commit that changed one file downloads that file alone: the others are proven by their blob
+/// commit that changed one file downloads that file alone. the others are proven by their blob
 /// ids, computed from the bytes the sync brought, and recorded, so a later commit that moves one
 /// finds it by its blob alone.
 #[test]
@@ -2374,7 +2374,7 @@ fn rewrite_records(
 /// a damaged record is no record, so the notes, moved where data.lock pins nothing, download and
 /// are pinned by their own bytes. a record naming other bytes the cache holds stands for its blob
 /// unread in a cache only this user writes, as a url record does there, so a relock pins those
-/// bytes; in one others may write, where another member's add left the records, which a debug
+/// bytes. in one others may write, where another member's add left the records, which a debug
 /// build told it runs as another user stands for, those bytes do not have the blob's id, so the
 /// file downloads and is pinned by its own. the rest come from the cache.
 #[test]

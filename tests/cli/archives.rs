@@ -2040,10 +2040,10 @@ fn added(sandbox: &Sandbox, name: &str, zip: &[u8], answers: Vec<Vec<Part>>) -> 
 }
 
 /// an archive that fails to unpack leaves its own dataset waiting and every other archive to
-/// unpack and place, and the one error names each that failed: of a, b and c, unpacked one at a
-/// time in that order, a and c are past `FETCHLOOM_ARCHIVE_FILES`, and b between them still lands,
-/// whether the archives unpack as their downloads end or, as `FETCHLOOM_TEST_UNPACKED_EARLY=0`
-/// makes a small sync do, once they all end.
+/// unpack and place. the one error names each that failed. of a, b and c, unpacked one at a time
+/// in that order, a and c are past `FETCHLOOM_ARCHIVE_FILES` and b between them still lands. this
+/// holds whether the archives unpack as their downloads end or, as
+/// `FETCHLOOM_TEST_UNPACKED_EARLY=0` makes a small sync do, once they all end.
 #[test]
 fn an_archive_that_fails_to_unpack_leaves_the_others_to_place() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2251,11 +2251,11 @@ fn a_cached_archive_unpacks_while_another_downloads() -> Result {
     Ok(())
 }
 
-/// a download that fails ends a clone's sync whose archives unpack as their downloads end as it
-/// ends one whose archives unpack once they all end, as `FETCHLOOM_TEST_UNPACKED_EARLY=0` makes a
-/// small sync do: the same exit code, the same error, naming the archive that failed, the same
-/// files placed, and the archive that came unpacked into the cache. a second sync, once that
-/// archive's server answers, asks for the one that came no more and places both.
+/// a download that fails ends a clone's sync the same way whether its archives unpack as their
+/// downloads end or once they all end, as `FETCHLOOM_TEST_UNPACKED_EARLY=0` makes a small sync do.
+/// both give the same exit code, the same error naming the archive that failed, the same files
+/// placed, and the archive that came unpacked into the cache. a second sync, once that archive's
+/// server answers, asks for the one that came no more and places both.
 #[test]
 fn a_failed_download_ends_alike_when_archives_unpack_early() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2388,11 +2388,11 @@ fn an_unpack_error_goes_before_a_download_error_when_archives_unpack_early() -> 
     Ok(())
 }
 
-/// an archive that comes after another failed to unpack early still unpacks and places: as archives
-/// unpack while others download, b's server answers only once the run said a's unpack failed, a
-/// being past `FETCHLOOM_ARCHIVE_FILES`, and b lands as it does when archives unpack once the
-/// downloads end, where b answers at once; both end with a's error, its exit code and the same
-/// files placed.
+/// an archive that comes after another that failed to unpack early still unpacks and places.
+/// archives unpack while others download, so b's server answers only once the run said a's unpack
+/// failed, a being past `FETCHLOOM_ARCHIVE_FILES`, and b lands. it lands as it does when archives
+/// unpack once the downloads end, where b answers at once. both runs end with a's error, its exit
+/// code and the same files placed.
 #[test]
 fn an_archive_after_an_early_unpack_error_still_places() -> Result {
     let sandbox = Sandbox::new()?;

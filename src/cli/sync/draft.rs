@@ -1,5 +1,5 @@
-//! a dataset on its way into data.lock: resolved and filtered, with every hash no source states
-//! filled in from earlier locks or from the bytes themselves.
+//! a dataset on its way into data.lock. it is resolved and filtered, and every hash that no source
+//! states is filled in from earlier locks or from the bytes themselves.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
@@ -56,23 +56,23 @@ pub(super) struct Draft {
 struct DraftFile {
     remote: Remote,
     path: String,
-    /// the S3 version the bytes were, once known, which the file's link in data.lock pins.
+    /// the S3 version that the bytes were, once known. the file's link in data.lock pins it.
     version: Option<String>,
     /// the hash and size once known: stated, carried from data.lock, or learned from the bytes.
     known: Option<(Sha256, u64)>,
     /// for an archive, the tree hash of what it unpacks to, once known.
     unpacks_to: Option<Sha256>,
-    /// the pin data.lock had for a file an upgrade asks about again, since no checksum tells
-    /// whether its bytes changed. only a dry run, which cannot ask, plans with it.
+    /// the pin that data.lock had for a file that an upgrade asks about again, since no checksum
+    /// tells whether its bytes changed. only a dry run, which cannot ask, plans with it.
     was: Option<LockedFile>,
     /// whether a members table of the dataset chooses files inside it.
     tabled: bool,
-    /// what a folder listing says of the file's size, which plans its download alone.
+    /// what a folder listing says about the file's size. it alone plans the file's download.
     listed: Listed,
 }
 
-/// the files of `previous` by their link; with `versions`, a link pinned to an object version goes
-/// by the link without it.
+/// the files of `previous` by their link. with `versions`, a link pinned to an object version is
+/// keyed by the link without the version.
 fn by_link(previous: Option<&Locked>, versions: bool) -> HashMap<String, Vec<&LockedFile>> {
     let mut by_url: HashMap<String, Vec<&LockedFile>> = HashMap::new();
     for file in previous.iter().flat_map(|locked| &locked.files) {
@@ -86,8 +86,8 @@ fn by_link(previous: Option<&Locked>, versions: bool) -> HashMap<String, Vec<&Lo
     by_url
 }
 
-/// a file a dry run stands a hash in for, as `<dataset>/<path>`, with the hash its source
-/// states, as a list does with no size: its SHA-256, else its MD5.
+/// a file that a dry run stands a hash in for, as `<dataset>/<path>`, with the hash its source
+/// states, such as a list that gives no size: its SHA-256, else its MD5.
 pub(super) type Guess = (String, Option<Checksum>);
 
 impl Draft {
@@ -113,11 +113,11 @@ impl Draft {
         )
     }
 
-    /// a dataset's files with every hash known without a download: stated, carried from data.lock
-    /// or remembered from an earlier download. an upgrade carries no pin no checksum backs, since
-    /// only asking the server tells whether its bytes changed. the MD5 records a cache others may
-    /// write holds for the files it asks about one at a time are proved first, at once, on
-    /// `threads`.
+    /// a dataset's files with every hash that is known without a download: stated, carried from
+    /// data.lock, or remembered from an earlier download. an upgrade carries no pin that no
+    /// checksum backs, since only asking the server tells whether its bytes changed. the MD5
+    /// records, in a cache that others may write, for the files it asks about one at a time are
+    /// proved first, at once, on `threads`.
     pub(super) fn proving(
         name: &str,
         entry: &Entry,
@@ -128,11 +128,11 @@ impl Draft {
         threads: Threads,
     ) -> Result<Draft, Error> {
         let previous = previous.filter(|locked| !lock::page_no_longer_asked(locked, source));
-        // data.lock's files by their link, so a dataset of many files needs no search for each; a
-        // link pinned to an object version goes by the link without it, as the listing gives it
+        // data.lock's files by their link, so a dataset of many files needs no search for each. a
+        // link pinned to an object version is keyed by the link without it, as the listing gives it
         let versions = listing.resolved.keeps_versions();
         let by_url = by_link(previous, versions);
-        // listed again at the revision data.lock pins, a revision nobody can change holds the
+        // when listed again at the revision data.lock pins, a revision nobody can change holds the
         // same bytes, so an upgrade has nothing to ask of its files
         let asks = upgrading
             && !(listing.resolved.fixes_bytes()
@@ -169,13 +169,13 @@ impl Draft {
                 let version = stated
                     .and_then(|stated| stated.version)
                     .or_else(|| listed.and_then(|record| record.validators.version));
-                // carried over, a file keeps the path data.lock gave it: a name its server gave,
-                // or the zip its source wrapped it in
+                // carried over, a file keeps the path data.lock gave it. that is either a name its
+                // server gave or the zip its source wrapped it in
                 let path = earlier.map_or_else(|| remote.path.clone(), |file| file.path.clone());
                 // the same bytes unpack to the same files while the dataset unpacks and the name
-                // says archive, or decompresses and the name says compressed; an upgrade pins
-                // this machine's record of them instead, so a tree another fetchloom version
-                // pinned is replaced without downloading again
+                // says archive, or while it decompresses and the name says compressed. an upgrade
+                // pins this machine's record of them instead, so a tree that another fetchloom
+                // version pinned is replaced without downloading again
                 let decompressed =
                     archive::decompressed_as(source.decompress, &path).and_then(Result::ok);
                 let unpacks = decompressed.is_some()
@@ -233,15 +233,16 @@ impl Draft {
         Ok(draft)
     }
 
-    /// knows each file of a git repository whose blob a download here brought before, without a
-    /// download: the cache's record of the blob names the object, else `previous`, data.lock's pin
-    /// of the same file at its commit then, does, as a sync of data.lock brought its bytes, and the
-    /// object's bytes must still be that blob, which a cache only this user writes takes from its
-    /// own record unread while no doubt touches the object. a pin whose link names the blob
-    /// itself, as a private repository's at github's api does, is the same file at any commit. the
-    /// records are looked up first, then the bytes they name checked at once; a pin's bytes found
-    /// to be the blob are recorded when `recording`, as a download's are, so a later commit that
-    /// moves the file finds them.
+    /// fills in the hash of each git repository file whose blob an earlier download here brought,
+    /// without downloading it again. the cache's record of the blob names the object. failing
+    /// that, `previous`, data.lock's pin of the same file at its earlier commit, names it, since a
+    /// sync of data.lock brought those bytes. a pin whose link names the blob itself, as a private
+    /// repository's link at github's api does, is the same file at any commit. the object's bytes
+    /// must still be that blob. a cache that only this user writes takes this from its own record
+    /// without reading the object, while nothing casts doubt on the object. the records are looked
+    /// up first, then the bytes they name are checked at once. when `recording` is true, a pin's
+    /// bytes found to be the blob are recorded, as a download's are, so a later commit that moves
+    /// the file finds them.
     pub(super) fn recall_blobs(
         &mut self,
         cache: &Cache,
@@ -294,16 +295,17 @@ impl Draft {
         Ok(())
     }
 
-    /// the blob in a git repository file `index` is, as its tree states.
+    /// the blob that file `index` of a git repository is, as its tree states.
     pub(super) fn blob(&self, index: usize) -> Option<&Blob> {
         self.files[index].remote.blob.as_ref()
     }
 
-    /// knows the parts of each split archive no checksum pins by the records of what their links
-    /// served, while the listing's strong `ETag`s and sizes match them all and the files those
-    /// parts unpacked to are in the cache, as a lone archive is known once its own bytes are gone.
+    /// fills in the parts of each split archive that no checksum pins, from the records of what
+    /// their links served. this applies while the listing's strong `ETag`s and sizes match all the
+    /// parts and the files those parts unpacked to are in the cache, as a lone archive is known
+    /// once its own bytes are gone.
     fn recall_split(&mut self, cache: &Cache) {
-        // a source stating a checksum for every file, as most do, leaves nothing to recall
+        // a source that states a checksum for every file, as most do, leaves nothing to recall
         let unpinned = |file: &DraftFile| {
             file.known.is_none() && file.remote.sha256.is_none() && file.remote.md5.is_none()
         };
@@ -331,8 +333,9 @@ impl Draft {
         }
     }
 
-    /// the records `record` finds for the parts `set`, which no checksum pins and no other way
-    /// knows, when the parts they name unpacked here and the cache holds every file they made.
+    /// the records that `record` finds for the parts `set`, which no checksum pins and no other
+    /// way knows. they apply when the parts they name unpacked here and the cache holds every file
+    /// they made.
     fn recalled(
         &self,
         set: &[usize],
@@ -359,8 +362,9 @@ impl Draft {
             .then_some(records)
     }
 
-    /// gives each split archive's first part its pinned tree while every part is the one pinned, or
-    /// for an upgrade the tree recorded here; a changed, new or gone part makes another archive.
+    /// gives each split archive's first part its pinned tree while every part is the one pinned,
+    /// or for an upgrade the tree recorded here. a changed, new or gone part makes another
+    /// archive.
     fn carry_split(&mut self, previous: Option<&Locked>, upgrading: bool, cache: &Cache) {
         let pinned = previous.map(|locked| lock::archives::pinned(&locked.files));
         let earlier: HashMap<&str, lock::archives::Archive<'_>> = pinned
@@ -406,15 +410,15 @@ impl Draft {
     }
 
     /// works the archives among the files out once and keeps them until a download renames a
-    /// file, rather than at each ask.
+    /// file, instead of working them out at each ask.
     pub(super) fn keep_archives(&mut self) {
         self.kept_archives = Some(std::sync::OnceLock::new());
     }
 
-    /// refuses a single compressed file the dataset decompresses whose name without its ending no
-    /// file may take, as `aux.gz`. [`filter`] refuses each name a download cannot change before
-    /// any byte moves; this one is for the names downloads gave. `added` names the datasets an
-    /// add brings, whose patterns came on its command line.
+    /// refuses a single compressed file that the dataset decompresses when no file may take its
+    /// name without the ending, such as `aux.gz`. [`filter`] refuses each name that a download
+    /// cannot change before any byte moves. this one is for the names that downloads gave. `added`
+    /// names the datasets an add brings, whose patterns came on its command line.
     pub(super) fn refuse_names(&self, added: &BTreeSet<String>) -> Result<(), Error> {
         let patterns = if added.contains(&self.name) {
             Patterns::OnCommandLine
@@ -432,8 +436,8 @@ impl Draft {
         set.iter().map(|index| self.files[*index].known).collect()
     }
 
-    /// what this machine recorded the archive `unit` unpacks to, once its bytes are known; in a
-    /// cache others may write, only the tree data.lock pinned it unpacking to.
+    /// what this machine recorded the archive `unit` unpacks to, once its bytes are known. in a
+    /// cache that others may write, only the tree that data.lock pinned it unpacking to counts.
     fn recorded(&self, unit: &Unit, cache: &Cache) -> Option<Sha256> {
         let was = self.files[unit.first()]
             .was
@@ -444,7 +448,7 @@ impl Draft {
     }
 
     /// a dataset whose entry changed only in `extract`, drafted from the files data.lock pins with
-    /// no listing; what each archive unpacks to is learned again as for any draft.
+    /// no listing. what each archive unpacks to is learned again, as for any draft.
     pub(super) fn switched(
         entry: &Entry,
         source: &Source,
@@ -497,9 +501,10 @@ impl Draft {
         Ok(draft)
     }
 
-    /// the downloads this dataset needs, each with the index of the file whose hash it learns:
-    /// files of unknown hash and archives to unpack, each part of a split one. a file no checksum
-    /// pins is asked about with what its URL served before, so held bytes are not sent again.
+    /// the downloads this dataset needs, each with the index of the file whose hash it learns.
+    /// they are files of unknown hash and archives to unpack, each part of a split archive
+    /// included. a file that no checksum pins is asked about with what its URL served before, so
+    /// held bytes are not sent again.
     pub(super) fn jobs(&self, cache: &Cache) -> Vec<(Option<usize>, Job)> {
         let mut unpacking = vec![false; self.files.len()];
         let mut whole = vec![false; self.files.len()];
@@ -508,8 +513,8 @@ impl Draft {
             if let Unit::Whole(index) = unit {
                 whole[index] = true;
             }
-            // a part of an archive this cache unpacked is asked whether it changed, as a lone
-            // archive is, rather than downloaded again
+            // a part of an archive that this cache unpacked is asked whether it changed, as a lone
+            // archive is, instead of being downloaded again
             if let Unit::Split(set) = &unit
                 && let Some(records) = self.recalled(set, cache, |file| {
                     let was = file.was.as_ref().map(|was| &was.sha256);
@@ -580,8 +585,9 @@ impl Draft {
         jobs
     }
 
-    /// the downloads placing makes once the lock is done: each file whose hash is known, that
-    /// unpacks nothing and that the cache lacks, as [`Draft::jobs`] leaves them for later.
+    /// the downloads that placing makes once the lock is done. they are the files whose hash is
+    /// known, that unpack nothing and that the cache lacks, which [`Draft::jobs`] leaves for
+    /// later.
     pub(super) fn ahead(&self, cache: &Cache) -> Vec<Job> {
         let mut unpacking = vec![false; self.files.len()];
         for unit in self.archives().unpack {
@@ -620,7 +626,8 @@ impl Draft {
             .collect()
     }
 
-    /// records what the bytes of file `index` turned out to be, and the zip a source wrapped it in.
+    /// records what the bytes of file `index` turned out to be, and the zip that a source wrapped
+    /// it in.
     pub(super) fn learn(&mut self, index: usize, fetched: &Fetched, cache: &Cache) {
         let file = &mut self.files[index];
         file.known = Some((fetched.digest, fetched.size));
@@ -640,9 +647,10 @@ impl Draft {
         }
     }
 
-    /// the entry as the clash check before any download sees it, with a stand-in for each hash only
-    /// a download learns. a file whose path [`Draft::learn`] may change, and an archive never
-    /// unpacked here, stand as archives with no record, left to the check after the downloads.
+    /// the entry as the clash check before any download sees it, with a stand-in for each hash
+    /// that only a download learns. a file whose path [`Draft::learn`] may change, and an archive
+    /// never unpacked here, stand as archives with no record, left to the check after the
+    /// downloads.
     pub(super) fn foreseen(&self, cache: &Cache) -> Locked {
         let mut trees: Vec<Option<Sha256>> = self
             .files
@@ -698,8 +706,9 @@ impl Draft {
         }
     }
 
-    /// the archives to unpack to learn what they hold, each with the index of the file that carries
-    /// its tree, a split archive's first part; one unpacked here before is known from its record.
+    /// the archives to unpack to learn what they hold, each with the index of the file that
+    /// carries its tree, which is a split archive's first part. an archive unpacked here before is
+    /// known from its record.
     pub(super) fn unknown_archives(&mut self, cache: &Cache) -> Vec<(usize, Unpack)> {
         let mut todo = Vec::new();
         for unit in self.archives().unpack {
@@ -744,8 +753,8 @@ impl Draft {
             .collect()
     }
 
-    /// the numbered tar shards among the dataset's files while its archives unpack and no members
-    /// table covers one, since such a table chooses to unpack them.
+    /// the numbered tar shards among the dataset's files while its archives unpack, when no
+    /// members table covers one. such a table chooses to unpack them.
     pub(super) fn shards(&self) -> Option<archive::Shards<'_>> {
         if !self.extract {
             return None;
@@ -759,10 +768,11 @@ impl Draft {
         (!tabled).then_some(shards)
     }
 
-    /// the entry a dry run plans with, never written: [`Draft::finish`] with a stand-in matching no
-    /// cached object for each hash only a download or unpacking learns, and the files, as
-    /// `<dataset>/<path>`, whose hash is one, each with the SHA-256 its source states, as a list
-    /// does with no size. a file an upgrade asks about again keeps its pin.
+    /// the entry that a dry run plans with, never written. it is [`Draft::finish`] with a stand-in
+    /// that matches no cached object for each hash that only a download or unpacking learns. it
+    /// also returns the files, as `<dataset>/<path>`, whose hash is a stand-in, each with the
+    /// SHA-256 its source states, as a list does with no size. a file that an upgrade asks about
+    /// again keeps its pin.
     pub(super) fn stand_in(mut self, now: &str) -> Result<(Locked, Vec<Guess>), Error> {
         let mut guessed = Vec::new();
         for file in &mut self.files {
@@ -790,8 +800,8 @@ impl Draft {
         Ok((self.finish(now)?, guessed))
     }
 
-    /// the entry for data.lock. two files pinned on one path would leave a data.lock no run can
-    /// read, as when a source wrapped a file in a zip named like another file it lists.
+    /// the entry for data.lock. two files pinned on one path would leave a data.lock that no run
+    /// can read, as when a source wrapped a file in a zip named like another file it lists.
     pub(super) fn finish(self, now: &str) -> Result<Locked, Error> {
         let patterns = self.patterns;
         let versions = self.versions;
@@ -851,8 +861,8 @@ impl Draft {
     }
 }
 
-/// the pin of `locked`, an import, once data.toml switched its `extract` or its `at` to `entry`'s:
-/// the same files, with what each archive unpacks to left to learn again.
+/// the pin of `locked`, an import, once data.toml switched its `extract` or its `at` to `entry`'s.
+/// it has the same files, with what each archive unpacks to left to learn again.
 pub(super) fn switched_import(entry: &Entry, locked: &Locked) -> Locked {
     let mut switched = locked.clone();
     switched.extract = entry.source.extract;
@@ -864,16 +874,16 @@ pub(super) fn switched_import(entry: &Entry, locked: &Locked) -> Locked {
     switched
 }
 
-/// the pin of `locked` once data.toml changed only its `at` to `entry`'s: the same files, pinned for
-/// the folder data.toml names.
+/// the pin of `locked` once data.toml changed only its `at` to `entry`'s. it has the same files,
+/// pinned for the folder that data.toml names.
 pub(super) fn moved(entry: &Entry, locked: &Locked) -> Locked {
     let mut moved = locked.clone();
     moved.at.clone_from(&entry.at);
     moved
 }
 
-/// the pin of `locked` once `source`'s exclude leaves out the files at `paths`, made without a
-/// listing, as relocking the same listing would pin it.
+/// the pin of `locked` once `source`'s exclude leaves out the files at `paths`. it is made without
+/// a listing, as relocking the same listing would pin it.
 pub(in crate::cli) fn without_files(
     locked: &Locked,
     source: &Source,
@@ -883,7 +893,7 @@ pub(in crate::cli) fn without_files(
     let mut kept = locked.clone();
     kept.files
         .retain(|file| !paths.contains(file.path.as_str()));
-    // a page's pin data.toml no longer asks for stays out of date, so a relock drops it
+    // a page's pin that data.toml no longer asks for stays out of date, so a relock drops it
     if !lock::page_no_longer_asked(locked, source) {
         kept.spec = lock::spec(source);
     }
@@ -891,8 +901,8 @@ pub(in crate::cli) fn without_files(
     kept
 }
 
-/// fills in, for a dry run, what each archive of `locked`, an import pinned whole, unpacks to, or a
-/// stand-in, returning the archives a run would unpack to learn it.
+/// fills in, for a dry run, what each archive of `locked` unpacks to, or a stand-in. `locked` is
+/// an import pinned whole. it returns the archives that a real run would unpack to learn it.
 pub(super) fn stand_in_trees(locked: &mut Locked, cache: &Cache) -> Vec<String> {
     let mut unknown = Vec::new();
     let found = archives(
@@ -917,7 +927,8 @@ pub(super) fn stand_in_trees(locked: &mut Locked, cache: &Cache) -> Vec<String> 
     unknown
 }
 
-/// the archives among a dataset's files, by name: what unpacks, and what stays packed and why.
+/// the archives among a dataset's files, by name: those that unpack, and those that stay packed,
+/// with why.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Archives {
     pub(super) unpack: Vec<Unit>,
@@ -940,7 +951,8 @@ pub(super) enum Unit {
 }
 
 impl Unit {
-    /// the file data.lock gives what the archive unpacks to: the archive, or its first part.
+    /// the file to which data.lock gives what the archive unpacks to: the archive, or its first
+    /// part.
     pub(super) fn first(&self) -> usize {
         match self {
             Unit::Whole(index) | Unit::Decompressed(index, _) => *index,
@@ -956,8 +968,8 @@ impl Unit {
         }
     }
 
-    /// the key the cache's record of what the archive unpacks to goes by, from each of `files`'
-    /// SHA-256 and size as `known` gives them; none while one is not known.
+    /// the key that the cache's record of what the archive unpacks to goes by. it is made from
+    /// each of `files`' SHA-256 and size as `known` gives them, and is none while one is unknown.
     pub(super) fn key<T>(
         &self,
         files: &[T],
@@ -978,19 +990,20 @@ impl Unit {
 /// why an archive stays packed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Why {
-    /// fetchloom does not unpack its format, `rar`.
+    /// fetchloom does not unpack its format, such as `rar`.
     Format(&'static str),
-    /// its bytes are an archive of a format fetchloom does not unpack, though its name is that of
-    /// one it does, as a rar named `.zip`.
+    /// its bytes are an archive of a format that fetchloom does not unpack, though its name is
+    /// that of one it does, such as a rar named `.zip`.
     Bytes(&'static str),
-    /// it spans several volumes only its own tools join: rar's, or a zip's `.z01` and on.
+    /// it spans several volumes that only its own tools join, such as rar's, or a zip's `.z01`
+    /// and on.
     Volumes { format: &'static str, count: usize },
     /// it is split into parts, and the part at this path is missing.
     Missing(String),
 }
 
-/// the archives among `paths`, a dataset's files, by name, none when `extract` is false, and the
-/// single compressed files when `decompress` is true.
+/// the archives among `paths`, a dataset's files, by name. it finds none when `extract` is false,
+/// and finds the single compressed files when `decompress` is true.
 pub(super) fn archives<'a>(
     paths: impl Iterator<Item = &'a str>,
     extract: bool,
@@ -1024,7 +1037,8 @@ pub(super) fn archives<'a>(
     found
 }
 
-/// the split archives and spanned volumes among `paths` into `found`, each file of them `taken`.
+/// adds the split archives and spanned volumes among `paths` to `found`, marking each file of
+/// them in `taken`.
 fn split_archives(paths: &[&str], found: &mut Archives, taken: &mut [bool]) {
     let split = parts::split(paths.iter().copied());
     for set in split.sets {
@@ -1054,14 +1068,14 @@ fn split_archives(paths: &[&str], found: &mut Archives, taken: &mut [bool]) {
     }
 }
 
-/// the key of the record of what the bytes `sha256` unpack to: their own hash for an archive, or
-/// for a file that decompresses to `name`, [`decompressed_key`] of both.
+/// the key of the record of what the bytes `sha256` unpack to. for an archive it is their own
+/// hash, and for a file that decompresses to `name` it is [`decompressed_key`] of both.
 fn record_key(sha256: Sha256, decompressed: Option<&str>) -> Sha256 {
     decompressed.map_or(sha256, |name| decompressed_key(&sha256, name))
 }
 
-/// the refusal of a file `dataset` decompresses, for `why` its name without the ending is no name
-/// a file may take.
+/// the refusal of a file that `dataset` decompresses, for `why` its name without the ending is not
+/// a name a file may take.
 pub(super) fn refused_name(dataset: &str, why: String, patterns: Patterns) -> Error {
     let help = match patterns {
         Patterns::OnCommandLine => {
@@ -1091,8 +1105,9 @@ pub(super) fn link(dataset: &str, file: &LockedFile) -> Result<Url, Error> {
     })
 }
 
-/// a git file's link with its commit left out, as `…/lab/survey/*/data/rows.csv`, so the links of
-/// one file of one repository at two commits read alike, and those of a fork's file do not.
+/// a git file's link with its commit left out, such as `…/lab/survey/*/data/rows.csv`. the links
+/// of one file of one repository at two commits then read alike, and those of a fork's file do
+/// not.
 fn without_commit(url: &str) -> String {
     let commit = |segment: &str| {
         matches!(segment.len(), 40 | 64) && segment.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -1103,14 +1118,16 @@ fn without_commit(url: &str) -> String {
         .join("/")
 }
 
-/// whether the file at `url` of the dataset resolved as `resolved` is one only its server vouches
-/// for: the dataset's own link, or a file below its folder's link, which no source's checksum
-/// pins, so a download of it keeps what the server sent for an upgrade to ask whether it changed.
+/// whether the file at `url` of the dataset resolved as `resolved` is one that only its server
+/// vouches for. that is the dataset's own link, or a file below its folder's link, which no
+/// source's checksum pins. a download of it keeps what the server sent, for an upgrade to ask
+/// whether it changed.
 pub(super) fn vouched_by_server(resolved: &str, url: &str) -> bool {
     url == resolved || (resolved.ends_with('/') && url.starts_with(resolved))
 }
 
-/// a hash no bytes have, standing for one only a download learns, for a dry run or the clash check.
+/// a hash that no bytes have, standing for one that only a download learns, for a dry run or the
+/// clash check.
 fn stand_in(what: &str) -> Sha256 {
     crate::digest::sha256(format!("fetchloom dry run stand-in for {what}").as_bytes())
 }
@@ -1121,9 +1138,9 @@ fn renamed_by_download(file: &DraftFile) -> bool {
     file.known.is_none() && source::may_rename(&file.remote, &file.path)
 }
 
-/// records each blob of `learned` as the object a download brought for it, all at once, where
-/// the object's bytes prove to be that blob. a record only spares a later download, so one that
-/// cannot be written costs nothing more.
+/// records each blob of `learned` as the object that a download brought for it, all at once,
+/// where the object's bytes prove to be that blob. a record only spares a later download, so one
+/// that cannot be written costs nothing more.
 pub(super) fn remember_blobs(
     cache: &Cache,
     learned: &[(Blob, Sha256, u64)],
@@ -1148,8 +1165,8 @@ pub(super) fn remember_blobs(
     Ok(())
 }
 
-/// the bytes an earlier download of this link proved match the MD5 its source states, and the
-/// S3 version they were.
+/// the record of the bytes that an earlier download of this link proved to match the MD5 its
+/// source states, with the S3 version they were.
 fn stated(cache: &Cache, remote: &Remote) -> Option<crate::cache::Stated> {
     let stated = cache.stated(&remote.md5?, remote.url.as_str())?;
     if remote.sha256.is_some_and(|sha256| sha256 != stated.digest) {
@@ -1161,9 +1178,10 @@ fn stated(cache: &Cache, remote: &Remote) -> Option<crate::cache::Stated> {
         .then_some(stated)
 }
 
-/// what the cache recorded the link served, while the listing's strong `ETag` and size match it and
-/// the cache holds its bytes or files, trusting `ETag`s to change; a web page is asked for again.
-/// `was` is data.lock's pin of the file, which alone a record in a cache others write may name.
+/// what the cache recorded the link served, while the listing's strong `ETag` and size match it
+/// and the cache holds its bytes or files. `ETag`s are trusted to change, and a web page is asked
+/// for again. `was` is data.lock's pin of the file, which alone a record in a cache that others
+/// write may name.
 fn unchanged(
     cache: &Cache,
     remote: &Remote,
@@ -1182,8 +1200,8 @@ fn unchanged(
 }
 
 /// what the cache recorded the link served, while the listing's strong `ETag` and size match it,
-/// whether or not the cache still holds those bytes; never a web page. in a cache others may
-/// write, only a record naming `was`, data.lock's pin of the file, counts.
+/// whether or not the cache still holds those bytes. a web page never counts. in a cache that
+/// others may write, only a record naming `was`, data.lock's pin of the file, counts.
 fn listed_record(cache: &Cache, remote: &Remote, was: Option<&Sha256>) -> Option<UrlRecord> {
     let etag = remote
         .etag
@@ -1195,9 +1213,9 @@ fn listed_record(cache: &Cache, remote: &Remote, was: Option<&Sha256>) -> Option
         .then_some(record)
 }
 
-/// proves at once on `threads` the MD5 records of the files of `remotes` the draft asks the cache
-/// about, as [`stated_ahead`] finds them. a cache only this user writes proves nothing, so its
-/// files are not gone through twice.
+/// proves at once, on `threads`, the MD5 records of the files of `remotes` that the draft asks the
+/// cache about, as [`stated_ahead`] finds them. a cache that only this user writes proves nothing,
+/// so its files are not gone through twice.
 fn prove_ahead(
     cache: &Cache,
     threads: Threads,
@@ -1210,8 +1228,9 @@ fn prove_ahead(
     }
 }
 
-/// the MD5 and link of each of `remotes` the draft asks the cache about, as [`Draft::proving`]
-/// decides: one with a stated MD5, and neither a SHA-256 with its size nor a pin data.lock carries.
+/// the MD5 and link of each of `remotes` that the draft asks the cache about, as
+/// [`Draft::proving`] decides. these are files with a stated MD5 that have neither a SHA-256 with
+/// its size nor a pin that data.lock carries.
 fn stated_ahead<'r>(
     remotes: &'r [Remote],
     by_url: &HashMap<String, Vec<&LockedFile>>,
@@ -1228,13 +1247,14 @@ fn stated_ahead<'r>(
         .collect()
 }
 
-/// a blob a relock checks the cache for: the file's index, the blob, the object the cache's record
-/// or data.lock's pin names for it, the object's size, and whether data.lock's pin named it.
+/// a blob that a relock checks the cache for. it holds the file's index, the blob, the object that
+/// the cache's record or data.lock's pin names for it, the object's size, and whether data.lock's
+/// pin named it.
 type Proof<'a> = (usize, &'a Blob, Sha256, u64, bool);
 
-/// the bytes a pass over `proofs` reads, which size the workers it runs on: every object's, but
-/// only the pins' when `marks` lets the cache's own records stand unread, since a look tells
-/// those apart without reading them.
+/// the bytes that a pass over `proofs` reads, which size the workers it runs on. they are every
+/// object's bytes, but only the pins' bytes when `marks` lets the cache's own records stand
+/// unread, since a look tells those apart without reading them.
 fn read_bytes(proofs: &[Proof<'_>], marks: Option<&HashMap<Sha256, u64>>) -> u64 {
     proofs
         .iter()
@@ -1243,9 +1263,9 @@ fn read_bytes(proofs: &[Proof<'_>], marks: Option<&HashMap<Sha256, u64>>) -> u64
 }
 
 /// whether the cache holds each blob of `proofs` in the object named for it, in order. the pins
-/// are read, and recorded when `recording`; the cache's own records are looked at where
-/// [`Cache::blob_marks`] lets them stand unread, and those a look finds in doubt are read in a
-/// second pass, so each pass's workers are sized by the bytes it reads.
+/// are read, and recorded when `recording` is true. the cache's own records are looked at where
+/// [`Cache::blob_marks`] lets them stand unread, and those that a look finds in doubt are read in
+/// a second pass, so each pass's workers are sized by the bytes it reads.
 fn prove_blobs(
     cache: &Cache,
     proofs: &[Proof<'_>],
@@ -1288,9 +1308,10 @@ fn prove_blobs(
         .collect()
 }
 
-/// the file data.lock pins for this remote file when it is the same file: the same link, and path
-/// unless the server names it or its source zips it, when a listed size says nothing. a pin made
-/// without an MD5 cannot vouch for one now stated, unless the source states the SHA-256 too.
+/// the file that data.lock pins for this remote file when it is the same file. that means the
+/// same link, and the same path unless the server names it or its source zips it, when a listed
+/// size says nothing. a pin made without an MD5 cannot vouch for an MD5 that is stated now,
+/// unless the source states the SHA-256 too.
 fn carried<'a>(
     by_url: &HashMap<String, Vec<&'a LockedFile>>,
     remote: &Remote,
@@ -1307,8 +1328,8 @@ fn carried<'a>(
     })
 }
 
-/// the exclude patterns of `source` that match no path `listing` names, before select chooses,
-/// which leave out no file it lists.
+/// the exclude patterns of `source` that match no path `listing` names, before select chooses.
+/// they leave out no file that the listing has.
 pub(super) fn unlisted(source: &Source, listing: &Listing) -> Vec<String> {
     source
         .exclude
@@ -1318,9 +1339,9 @@ pub(super) fn unlisted(source: &Source, listing: &Listing) -> Vec<String> {
         .collect()
 }
 
-/// the files `select` keeps and `exclude` leaves; with no select, every file but those the
-/// listing keeps only if selected. a select pattern that matches nothing is a mistake worth
-/// stopping for, with real paths to compare against.
+/// the files that `select` keeps and `exclude` leaves. with no select, it keeps every file except
+/// those that the listing keeps only if selected. a select pattern that matches nothing is a
+/// mistake worth stopping for, with real paths to compare against.
 pub(in crate::cli) fn filter(
     name: &str,
     entry: &Entry,
@@ -1386,7 +1407,8 @@ pub(in crate::cli) fn filter(
             Patterns::OnCommandLine => "loosen the patterns given to --select and --exclude",
         }));
     }
-    // before any byte moves; a name a download may still change is refused once the file came
+    // before any byte moves. a name that a download may still change is refused once the file
+    // came
     if source.decompress
         && let Some(why) = kept
             .iter()
@@ -1398,8 +1420,9 @@ pub(in crate::cli) fn filter(
     Ok(kept)
 }
 
-/// the error for a dataset left no file because its every file not excluded, `unselected`, stays
-/// out unless selected, as in a hugging face repository that holds only `.gitattributes`.
+/// the error for a dataset left with no file because every file that is not excluded, in
+/// `unselected`, stays out unless selected, as in a hugging face repository that holds only
+/// `.gitattributes`.
 fn only_unselected(name: &str, patterns: Patterns, unselected: &[&str]) -> Error {
     let first = unselected[0];
     let pattern = glob::escape(first);
@@ -1483,7 +1506,8 @@ pub(super) fn written(entry: &Entry) -> Patterns {
     }
 }
 
-/// a pattern that keeps no file is a mistake on the command line, or in data.toml.
+/// the kind of error a pattern that keeps no file is: a mistake on the command line, or in
+/// data.toml.
 fn kind(entry: &Entry) -> Kind {
     match written(entry) {
         Patterns::OnCommandLine => Kind::Usage,
@@ -1550,10 +1574,11 @@ fn unmatched(name: &str, entry: &Entry, source: &Source, glob: &Glob, listing: &
     }
 }
 
-/// warns of each of `exclude`, the patterns written for `of` as `patterns` says, that matches no
-/// file `listing` names: it leaves nothing out, as a `*` meant to reach into folders, which stops
-/// at `/`, does. one that may name files inside an archive that unpacks is told of when placing,
-/// and one that kept a web server's folder out of the listing matched it there, so neither is.
+/// warns of each pattern in `exclude`, written for `of` as `patterns` says, that matches no file
+/// `listing` names, so it leaves nothing out. a `*` meant to reach into folders does this, since
+/// it stops at `/`. a pattern that may name files inside an archive that unpacks is reported when
+/// placing, and one that kept a web server's folder out of the listing matched it there, so
+/// neither is reported here.
 pub(in crate::cli) fn tell_unmatched_excludes(
     output: &Output,
     (of, patterns): (&str, Patterns),
@@ -1583,13 +1608,13 @@ pub(in crate::cli) fn tell_unmatched_excludes(
     }
 }
 
-/// the warning for the exclude pattern `named` as it was written, which matches no file of `of`.
+/// the warning for the exclude pattern `named`, as it was written, that matches no file of `of`.
 pub(in crate::cli) fn unmatched_said(named: &str, of: &str) -> String {
     format!("{named} matched no file of {of}, so it leaves nothing out")
 }
 
-/// the warning, and its help, for the exclude pattern `glob`, `named` as it was written, that
-/// matches none of `paths`, the files of `of`.
+/// the warning, and its help, for the exclude pattern `glob`, written as `named`, that matches
+/// none of `paths`, the files of `of`.
 pub(in crate::cli) fn unmatched_exclude<'a, I: Iterator<Item = &'a str>>(
     named: &str,
     glob: &Glob,
@@ -1617,7 +1642,7 @@ pub(in crate::cli) fn unmatched_exclude<'a, I: Iterator<Item = &'a str>>(
 }
 
 /// the first few of `paths` to show as examples, leaving out hidden ones such as `.gitattributes`,
-/// which a host keeps beside the data; the first path when every one is hidden.
+/// which a host keeps beside the data. when every path is hidden, it gives the first path.
 fn examples<'a, I: Iterator<Item = &'a str>>(paths: impl Fn() -> I) -> Vec<&'a str> {
     const SHOWN: usize = 3;
     let hidden = |path: &str| path.split('/').any(|part| part.starts_with('.'));
@@ -1629,9 +1654,10 @@ fn examples<'a, I: Iterator<Item = &'a str>>(paths: impl Fn() -> I) -> Vec<&'a s
     }
 }
 
-/// how to keep only the files inside `archive` that `glob`, a select pattern of `name` matching no
-/// listed file, was likely meant for: a members table, one per shard of `shards`, or exclude.
-/// advice for a command-line pattern also works for get, which keeps no project.
+/// how to keep only the files inside `archive` that `glob` was probably meant for. `glob` is a
+/// select pattern of `name` that matches no listed file. the advice is a members table, one per
+/// shard of `shards`, or exclude. advice for a command-line pattern also works for get, which
+/// keeps no project.
 fn inside(
     name: &str,
     glob: &Glob,
@@ -1671,8 +1697,8 @@ mod tests {
     use super::*;
     use crate::cache::Member;
 
-    /// advice for a command-line pattern works for add and get alike, offering the project's tools
-    /// only in a project; a pattern in data.toml moves to the members table.
+    /// advice for a command-line pattern works for add and get alike, and offers the project's
+    /// tools only in a project. a pattern in data.toml moves to the members table.
     #[test]
     fn a_pattern_meant_for_inside_an_archive_gets_advice_its_command_can_follow() {
         let glob = Glob::new("*.data").unwrap();
@@ -1811,8 +1837,9 @@ mod tests {
         );
     }
 
-    /// the names say what unpacks: an archive in one file, and a split archive whose parts are
-    /// all there, as one; a part missing, rar and spanned zips stay packed, each said once.
+    /// the names say what unpacks. an archive in one file, and a split archive whose parts are all
+    /// there, count as one archive each. a missing part, rar and spanned zips stay packed, each
+    /// said once.
     #[test]
     fn names_say_what_unpacks_and_why_the_rest_stays_packed() {
         let paths = [
@@ -1858,8 +1885,8 @@ mod tests {
     }
 
     /// with decompress, a single compressed file unpacks to its name without the ending, and one
-    /// whose name would be no file's is refused; an archive's name stays extract's, so a
-    /// `.tar.gz` stays packed when extract is off.
+    /// whose name would be no file's is refused. an archive's name stays extract's, so a `.tar.gz`
+    /// stays packed when extract is off.
     #[test]
     fn decompress_takes_single_compressed_files_and_leaves_archives_to_extract() {
         let paths = [
@@ -1906,8 +1933,8 @@ mod tests {
         assert_ne!(key, Unit::Whole(0).key(&files, |file| Some(*file)));
     }
 
-    /// a file its server names keeps that name on its way down, so its progress line shows it
-    /// once the server answers, as with --as, which skips the add's own naming download.
+    /// a file whose server names it keeps that name on its way down, so its progress line shows
+    /// it once the server answers, as with --as, which skips the add's own naming download.
     #[test]
     fn a_download_of_a_file_its_server_names_says_so() {
         let folder = tempfile::tempdir().unwrap();
@@ -1945,8 +1972,8 @@ mod tests {
         }
     }
 
-    /// a split archive unpacks once from all of its parts, recorded at its first part; a part that
-    /// changed, or one more, makes another archive.
+    /// a split archive unpacks once from all of its parts, recorded at its first part. a part that
+    /// changed, or one more part, makes another archive.
     #[test]
     fn a_split_archive_keeps_its_tree_only_while_every_part_is_unchanged() {
         let folder = tempfile::tempdir().unwrap();
@@ -2027,9 +2054,10 @@ mod tests {
         }
     }
 
-    /// the parts of a split archive no checksum pins are known again by the records of what their
-    /// links served while the files the parts unpacked to are in the cache, though the parts' own
-    /// bytes are gone: by a listing's strong `ETag` and size with no request, else asked about.
+    /// the parts of a split archive that no checksum pins are known again from the records of what
+    /// their links served, while the files the parts unpacked to are in the cache, even though the
+    /// parts' own bytes are gone. a listing's strong `ETag` and size decide it with no request,
+    /// else the server is asked.
     #[test]
     fn a_split_archives_parts_are_known_by_their_links_records() {
         let folder = tempfile::tempdir().unwrap();
@@ -2100,8 +2128,9 @@ mod tests {
         assert_eq!(held, digests, "each part is asked about");
     }
 
-    /// exclude rewrites a dataset's pin offline when it leaves out a file its source lists: the
-    /// same pin a relock of the same listing makes with the pattern exclude writes.
+    /// exclude rewrites a dataset's pin offline when it leaves out a file that its source lists.
+    /// the pin is the same one that a relock of the same listing makes with the pattern that
+    /// exclude writes.
     #[test]
     fn a_source_exclude_rewrites_the_lock_as_a_relock_would() {
         let folder = tempfile::tempdir().unwrap();
@@ -2168,7 +2197,7 @@ mod tests {
     }
 
     /// what archives unpack to comes from this machine's record, with nothing to download or
-    /// unpack, and nothing is learned when they stay packed.
+    /// unpack. nothing is learned when they stay packed.
     #[test]
     fn an_extract_switch_keeps_the_pins_and_learns_only_trees() {
         let folder = tempfile::tempdir().unwrap();
@@ -2372,9 +2401,9 @@ mod tests {
         );
     }
 
-    /// a draft that keeps its archives once worked out answers as one that works them out at
-    /// each ask: before its downloads, and after one renames a file into an archive, as kaggle's
-    /// zip of train.csv does.
+    /// a draft that keeps its archives once worked out answers as a draft that works them out at
+    /// each ask. this holds before its downloads, and after one renames a file into an archive, as
+    /// kaggle's zip of train.csv does.
     #[test]
     fn kept_archives_answer_as_archives_worked_out_at_each_ask() {
         use crate::source::recorded::fixture_bytes;
@@ -2440,8 +2469,8 @@ mod tests {
     }
 
     /// three files of the dataset `d`, each in `cache` with the record of the MD5 its source
-    /// states: one only stated, one with its SHA-256 and size too, one data.lock pins, with what
-    /// data.lock pins and the files as the source lists them.
+    /// states. one is only stated, one has its SHA-256 and size too, and one is pinned by
+    /// data.lock. it returns what data.lock pins and the files as the source lists them.
     #[cfg(unix)]
     fn stated_three(cache: &Cache) -> (Locked, Vec<Remote>, Vec<crate::cache::Stored>) {
         let link = |name: &str| Url::parse(&format!("https://example.org/d/{name}")).unwrap();
@@ -2502,9 +2531,9 @@ mod tests {
         (locked, remotes, stored)
     }
 
-    /// in a cache others may write, a draft proves ahead the MD5 records of exactly the files it
-    /// asks about, a stated MD5 with neither a SHA-256 and its size nor a pin carried, and knows
-    /// each file as its stated record, its listing or data.lock does.
+    /// in a cache that others may write, a draft proves ahead the MD5 records of exactly the files
+    /// it asks about. those have a stated MD5 with neither a SHA-256 and its size nor a carried
+    /// pin. it knows each file as its stated record, its listing or data.lock does.
     #[cfg(unix)]
     #[test]
     fn a_draft_proves_ahead_only_the_records_it_asks_about() {
@@ -2567,10 +2596,11 @@ mod tests {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    /// the workers that read blob objects are sized by the bytes they read, as main sized them:
-    /// every record's in a cache others may write, where none stands unread, and where the
-    /// cache's doubts cannot be read; in a cache only this user writes, at first only the pins',
-    /// since a look tells the cache's own records apart without reading them.
+    /// the workers that read blob objects are sized by the bytes they read, as main sized them.
+    /// in a cache that others may write, that is every record's bytes, since none stands unread
+    /// and the cache's doubts cannot be read. in a cache that only this user writes, at first it
+    /// is only the pins' bytes, since a look tells the cache's own records apart without reading
+    /// them.
     #[cfg(unix)]
     #[test]
     fn blob_proofs_are_sized_by_the_bytes_they_read() {
@@ -2611,9 +2641,9 @@ mod tests {
         mode(&changed, 0o700);
     }
 
-    /// a relock looks at the cache's own blob records before it reads any: an intact object
-    /// stands for its blob unread, even one no one may read, while one a look finds in doubt, as
-    /// one made writable, is read, so it is known only while its bytes are still the blob.
+    /// a relock looks at the cache's own blob records before it reads any. an intact object stands
+    /// for its blob unread, even one that no one may read. an object that a look finds in doubt,
+    /// such as one made writable, is read, so it is known only while its bytes are still the blob.
     #[cfg(unix)]
     #[test]
     fn a_relock_reads_only_the_blob_records_a_look_leaves_in_doubt() {
@@ -2911,8 +2941,8 @@ mod tests {
         assert_eq!(locked.files[0].sha256, stored.digest);
     }
 
-    /// an S3 object's version comes from its download or an earlier one's record and stays in a
-    /// later lock, found by the listed link; a plain link stays whatever its server says.
+    /// an S3 object's version comes from its download or an earlier download's record and stays
+    /// in a later lock, found by the listed link. a plain link stays whatever its server says.
     #[test]
     fn an_s3_object_is_pinned_at_the_version_its_bytes_were() {
         use md5::Digest as _;
@@ -3182,8 +3212,9 @@ mod tests {
         );
     }
 
-    /// a listing's strong `ETag` and size vouch for the bytes the cache recorded its link served,
-    /// unless those came as a web page: that file is asked for again, where the page rule decides.
+    /// a listing's strong `ETag` and size vouch for the bytes that the cache recorded its link
+    /// served, unless those came as a web page. that file is asked for again, where the page rule
+    /// decides.
     #[test]
     fn a_listings_etag_never_vouches_for_a_kept_web_page() {
         let folder = tempfile::tempdir().unwrap();
@@ -3235,7 +3266,7 @@ mod tests {
     }
 
     /// what [`filter`] keeps of `paths`, listed by `reference`, for a dataset of that reference
-    /// with `select` written in data.toml, or on the command line when `cli`.
+    /// with `select` written in data.toml, or on the command line when `cli` is true.
     fn kept_of(
         reference: &str,
         paths: &[&str],
@@ -3279,7 +3310,7 @@ mod tests {
     }
 
     /// a hugging face repository's `.gitattributes`, at any depth, tells git how to store its
-    /// files, so it stays out until a select pattern keeps it; another source's is data.
+    /// files, so it stays out until a select pattern keeps it. another source's is data.
     #[test]
     fn a_hugging_face_gitattributes_stays_out_unless_selected() {
         let paths = [

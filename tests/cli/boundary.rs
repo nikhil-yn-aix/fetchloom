@@ -11,7 +11,7 @@ use crate::support::{
 };
 
 /// a marker whose record went with a lost state is fetchloom's still, in a data folder no link
-/// leads to, though it names the id the lost state held: status never lists it as extra,
+/// leads to, though it names the id the lost state held. status never lists it as extra,
 /// the next sync writes it again naming the project's new id, and removing the dataset takes it
 /// with the folder.
 #[test]
@@ -77,11 +77,12 @@ fn write_all(sandbox: &Sandbox, files: &[(&str, &str)]) -> Result {
     Ok(())
 }
 
-/// status judges only what lies in a dataset's folder: files a pipeline writes beside the
+/// status judges only what lies in a dataset's folder. files a pipeline writes beside the
 /// datasets, as cookiecutter's data/processed and data/interim, are the person's, which git sees,
-/// never counted or listed. a file a person puts in a dataset's folder, which its .gitignore keeps
-/// out of git, is extra, as a row, in json and in the count, with a hint that says so. sync, with
-/// --force too, leaves every one as it was, and lock --check has nothing to say of them.
+/// and are never counted or listed. a file a person puts in a dataset's folder, which its
+/// .gitignore keeps out of git, is extra: a row, in json and in the count, with a hint that says
+/// so. sync, with --force too, leaves every one as it was, and lock --check has nothing to say
+/// of them.
 #[test]
 fn only_files_in_dataset_folders_are_judged() -> Result {
     let sandbox = Sandbox::new()?;
@@ -539,7 +540,7 @@ fn a_marker_comes_back_but_never_over_a_persons_file() -> Result {
 
 /// a .gitignore that holds just what fetchloom writes, `*`, in a dataset's folder of a data folder
 /// no link leads to, is taken as its marker, as one whose record was lost is, and written again
-/// naming the project: status lists none as extra, and removing the dataset takes it with the
+/// naming the project. status lists none as extra, and removing the dataset takes it with the
 /// folder.
 #[test]
 fn a_gitignore_like_fetchlooms_is_taken_as_its_marker() -> Result {
@@ -642,10 +643,10 @@ fn the_marker_is_readable_as_a_persons_own_files_are() -> Result {
 }
 
 /// a dataset placed in the data folder itself shares it with the person's own files, so its
-/// .gitignore names the dataset's own entries, anchored, rather than everything: git still sees
+/// .gitignore names the dataset's own entries, anchored, rather than everything. git still sees
 /// what the person writes there, and status lists none of it. the list follows the datasets'
 /// entries as they change, and a folder that holds another dataset's folder is listed the same
-/// way, while a folder only a dataset fills keeps `*`, so status lists the person's files there.
+/// way. a folder only a dataset fills keeps `*`, so status lists the person's files there.
 #[test]
 fn a_marker_in_a_folder_shared_with_the_person_names_the_datasets_entries() -> Result {
     let sandbox = Sandbox::new()?;
@@ -857,7 +858,7 @@ fn unnamed_warning(count: &str) -> String {
 
 /// a thousand entries in a folder the person shares are named one by one. past that, git would
 /// match too many lines, and `*` would hide the person's files there again, so the folder gets no
-/// .gitignore of fetchloom's: the one there goes, and a sync says once which line would keep the
+/// .gitignore of fetchloom's. the one there goes, and a sync says once which line would keep the
 /// dataset out of git, or that a folder of its own needs none.
 #[test]
 fn a_shared_folder_too_full_to_name_gets_no_wildcard() -> Result {
@@ -927,10 +928,10 @@ fn a_shared_folder_too_full_to_name_gets_no_wildcard() -> Result {
 }
 
 /// n3: results/, an output's folder the person keeps in git with its tables committed, gets no
-/// .gitignore at its first pin, which would hide the next table from git: the add says once that
+/// .gitignore at its first pin, which would hide the next table from git. the add says once that
 /// git keeps it and fetchloom pins it too, and a sync or a pin again says nothing more of it. a
 /// folder git holds only a .gitkeep, a .keep or a .gitignore in, at any depth, is not kept in git
-/// and gets its .gitignore, and so does results/ pinned first again once git no longer tracks it.
+/// and gets its .gitignore. so does results/ pinned first again once git no longer tracks it.
 #[test]
 fn an_output_the_person_keeps_in_git_gets_no_marker() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1183,10 +1184,10 @@ fn kept_line(folder: &str) -> String {
 }
 
 /// m3: each pin reads again whether git keeps an output's folder. figures/, where git held only a
-/// .gitkeep at the first pin, gets its .gitignore then; once the person takes it out and commits a
+/// .gitkeep at the first pin, gets its .gitignore then. once the person takes it out and commits a
 /// figure there, the next pin leaves the folder to git and says so once, so a new figure shows in
 /// git. when git lets go of the figure, a pin gives the folder its .gitignore back, said again,
-/// and the syncs after keep it: a sync asks git only before it makes one.
+/// and the syncs after keep it. a sync asks git only before it makes one.
 #[test]
 fn every_pin_reads_whether_git_keeps_an_outputs_folder() -> Result {
     let sandbox = Sandbox::new()?;

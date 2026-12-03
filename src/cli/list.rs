@@ -642,9 +642,9 @@ fn source(dataset: &Listed) -> String {
     plain(&dataset.reference).into_owned()
 }
 
-/// the rows, aligned: the source cut in the middle to `source` columns, or left out with none,
-/// a name wider than `names` on a line of its own above its row, then the folders and whether
-/// the license shows.
+/// the rows, aligned. the source is cut in the middle to `source` columns, or left out with none.
+/// a name wider than `names` goes on a line of its own above its row. then come the folders and
+/// whether the license shows.
 fn columns(
     datasets: &[Listed],
     (source, names): (Option<usize>, usize),

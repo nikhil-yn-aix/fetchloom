@@ -1379,6 +1379,16 @@ fn a_link_made_writable_is_sealed_again() -> Result {
         status.contains("Outdated data/iris/iris.csv · a link to the cache's copy made writable"),
         "{status}"
     );
+    // data.lock did not change, so --check does not call the file one of an older data.lock
+    let checked = sandbox.run(&["status", "--check"])?;
+    assert_eq!(checked.status.code(), Some(1));
+    let stderr = text(&checked.stderr)?;
+    assert!(
+        stderr.contains("data/iris/iris.csv is a link to the cache's copy made writable"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("older data.lock"), "{stderr}");
+    assert_eq!(sandbox.run(&["lock", "--check"])?.status.code(), Some(0));
     let synced = sandbox.run(&["sync"])?;
 
     assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
@@ -4361,7 +4371,7 @@ fn a_kept_edit_fails_a_strict_sync_and_status_check_until_it_matches() -> Result
     Ok(())
 }
 
-/// copies need room on the data folder's disk, not just the cache's: on exFAT a sync that cannot
+/// copies need room on the data folder's disk, not only the cache's: on exFAT a sync that cannot
 /// fit them asks first, naming the disk, places nothing with nobody to ask, and `--yes` goes on.
 #[cfg(debug_assertions)]
 #[test]

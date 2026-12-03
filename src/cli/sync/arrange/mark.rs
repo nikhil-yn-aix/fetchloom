@@ -1,11 +1,11 @@
-//! the .gitignore fetchloom keeps in each dataset folder it places files in, so git ignores what
-//! it placed and leaves everything beside it to the person: `*` in a folder only datasets fill,
-//! and in one the person shares, the data folder itself or one holding another dataset's folder,
-//! the datasets' own entries, each anchored, as `/train.csv` and `/images/`. one writer makes and
-//! rewrites them all, and one record in the state, the SHA-256 of what fetchloom last wrote in
-//! each, says which are fetchloom's: made only where nothing stands, recorded before it is made,
-//! and rewritten or deleted only while it holds what the record says. one that only looks like it
-//! is never taken.
+//! the .gitignore that fetchloom keeps in each dataset folder it places files in, so git ignores
+//! what it placed and leaves everything beside it to the person. in a folder that only datasets
+//! fill, it holds `*`. in a folder the person shares, which is the data folder itself or one
+//! holding another dataset's folder, it holds the datasets' own entries, each anchored, as
+//! `/train.csv` and `/images/`. one writer makes and rewrites them all. one record in the state,
+//! the SHA-256 of what fetchloom last wrote in each, says which are fetchloom's. a marker is made
+//! only where nothing stands, recorded before it is made, and rewritten or deleted only while it
+//! holds what the record says. one that only looks like a marker is never taken.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Read as _, Write as _};
@@ -27,7 +27,7 @@ const TEXT: &[u8] = b"*\n";
 /// the first line of a marker that names the datasets' entries.
 const NAMES: &str = "# fetchloom keeps the dataset files placed here out of git, and rewrites this list as they change\n";
 
-/// how the last line of a marker starts, which names the project it is of: a marker is this
+/// how the last line of a marker starts. it names the project the marker is of. a marker is this
 /// project's only while it names this project's id, so another project's, a copy's or a moved
 /// root's, which name another, are never taken for its own.
 const PROJECT: &str = "# fetchloom project ";
@@ -52,11 +52,12 @@ pub(super) enum Content {
     Tracked,
 }
 
-/// what each dataset folder of `targets` should have for a marker: `*`, or for one the person
-/// shares, the data folder itself or one holding another dataset's folder, the top entries of
-/// the datasets placed there, anchored, and the marker itself, or none past [`MOST_NAMED`] of
-/// them, and none in an output's folder git keeps. the files the survey's state records for a
-/// dataset of `unsure` count too, since they stay while nothing tells which it needs.
+/// what each dataset folder of `targets` should have for a marker. it is `*`. for a folder the
+/// person shares, the data folder itself or one holding another dataset's folder, it is the top
+/// entries of the datasets placed there, anchored, and the marker itself. it is none past
+/// [`MOST_NAMED`] of them, and none in an output's folder that git keeps. the files the survey's
+/// state records for a dataset of `unsure` count too, since they stay while nothing tells which it
+/// needs.
 pub(super) fn contents(
     manifest: &Manifest,
     targets: &[Target],
@@ -426,12 +427,12 @@ fn holds_placed(state: &State, folder: &str) -> bool {
         .is_some_and(|(path, _)| path.starts_with(&below))
 }
 
-/// forgets the marker of each folder the state records that no dataset of `targets` or `unsure`
-/// places files in, that holds no file fetchloom placed, and that is none of `kept` or a dropped
-/// dataset's holding a file still, as after a dataset's removal or move, and deletes it while it
-/// holds what fetchloom wrote, with the folders it leaves empty. one a person changed stays
-/// theirs, and so does one outside the folders the run lists, where a sync deletes nothing. says
-/// whether the state changed.
+/// forgets the marker of each folder the state records that meets three conditions. no dataset of
+/// `targets` or `unsure` places files in it, it holds no file fetchloom placed, and it is none of
+/// `kept` or a dropped dataset's folder that still holds a file. this is the case after a
+/// dataset's removal or move. it deletes the marker while it holds what fetchloom wrote, with the
+/// folders it leaves empty. a marker a person changed stays theirs, and so does one outside the
+/// folders the run lists, where a sync deletes nothing. it says whether the state changed.
 pub(super) fn retire(
     root: &Path,
     manifest: &Manifest,
@@ -572,11 +573,12 @@ fn delete(root: &Path, placer: &mut Placer, folder: &str, wrote: &str) {
     }
 }
 
-/// what a run does about the markers of `wanted`, and of every folder `contents` decides on: the
-/// folders whose marker it writes, those of `wanted` with nothing at the marker's path or whose
-/// recorded marker is gone, and those whose marker of fetchloom's should hold another text now, as
-/// after a dataset there came or went, or none, and the records of `wanted` to forget, whose path
-/// a link, a folder or a special file took, or whose folder gets no marker now.
+/// what a run does about the markers of `wanted`, and of every folder `contents` decides on. it
+/// writes the marker of the folders of `wanted` with nothing at the marker's path or whose
+/// recorded marker is gone, and of those whose marker of fetchloom's should hold another text now,
+/// as after a dataset there came or went, or should hold none. it also forgets the records of
+/// `wanted` whose path a link, a folder or a special file took, or whose folder gets no marker
+/// now.
 pub(super) fn planned(
     survey: &Survey,
     wanted: &BTreeSet<String>,
@@ -621,9 +623,10 @@ pub(super) struct Planned {
     pub(super) forget: Vec<String>,
 }
 
-/// plans the markers of `wanted` and of the folders `contents` gives texts for, records each new
-/// one with its text before it is made, so the state written ahead of placing names it before it
-/// exists, and forgets those something else took. the plan, and whether the state changed.
+/// plans the markers of `wanted` and of the folders `contents` gives texts for. it records each new
+/// marker with its text before the marker is made, so the state written ahead of placing names it
+/// before it exists, and it forgets the records that something else took. it returns the plan and
+/// whether the state changed.
 pub(super) fn to_write(
     survey: &mut Survey,
     wanted: &BTreeSet<String>,
@@ -668,9 +671,9 @@ pub(super) fn would_make(
         .collect()
 }
 
-/// those of `made`, folders whose marker a run made or changed, each with whether it names the
-/// datasets' entries, whose line no run said to a person in git yet in that kind, as `state`
-/// records, so a folder a pipeline writes again is told of once.
+/// those of `made`, folders whose marker a run made or changed, whose line no run said to a
+/// person in git yet in that kind, as `state` records. each comes with whether its marker names
+/// the datasets' entries. so a folder a pipeline writes again is told of once.
 pub(super) fn untold(state: &State, made: &[(String, bool)]) -> Vec<(String, bool)> {
     made.iter()
         .filter(|(folder, named)| !state.told.has(said_as(*named), folder))
@@ -718,14 +721,14 @@ fn text_of<'c>(contents: &'c BTreeMap<String, Content>, folder: &str) -> Option<
     }
 }
 
-/// writes the marker of each folder `planned` names, with the text `contents` gives it: a new one,
-/// which the state records already, never over anything, and fetchloom's own while it holds what
-/// the state records, or the new text already, as a run cut short after writing it leaves it. one
-/// the person changed is theirs, and its record goes, as does that of a new one that cannot be
-/// made, so a later run tries again. fetchloom's own in a folder that gets none now is deleted.
-/// whether the state changed, and the folders a person hears of, each with whether its marker
-/// names the datasets' entries: those made, and those whose marker went from `*` to naming them or
-/// back.
+/// writes the marker of each folder `planned` names, with the text `contents` gives it. a new
+/// marker, which the state records already, is never written over anything. fetchloom's own
+/// marker is rewritten while it holds what the state records, or the new text already, as a run
+/// cut short after writing it leaves it. one the person changed is theirs, and its record goes,
+/// as does that of a new one that cannot be made, so a later run tries again. fetchloom's own in a
+/// folder that gets none now is deleted. it returns whether the state changed, and the folders a
+/// person hears of, each with whether its marker names the datasets' entries. those are the
+/// folders made, and those whose marker went from `*` to naming them or back.
 pub(super) fn write(
     root: &Path,
     placer: &mut Placer,
@@ -897,8 +900,9 @@ impl Written {
 }
 
 /// writes `text` under a hidden name beside the marker of `folder`, to be flushed before it takes
-/// the marker's name: over nothing when fetchloom's own does not stand `there`, so a file someone
-/// made meanwhile stays, else over fetchloom's own while it holds what the state records.
+/// the marker's name. it writes over nothing when fetchloom's own does not stand `there`, so a
+/// file someone made meanwhile stays. otherwise it writes over fetchloom's own while it holds what
+/// the state records.
 fn begin(
     root: &Path,
     placer: &mut Placer,
@@ -1000,9 +1004,10 @@ pub(super) fn take_back(
     changed
 }
 
-/// whether every dataset folder of `scope` holding files fetchloom placed has its marker, an
-/// entry of someone else's where the marker would go, or none as too full to name or as git's,
-/// and no record waits to be forgotten, as a run that changes nothing leaves the markers.
+/// whether every dataset folder of `scope` holding files fetchloom placed is settled. it has its
+/// marker, or an entry of someone else's stands where the marker would go, or it gets none because
+/// it is too full to name or git keeps it. no record may wait to be forgotten. this is how a run
+/// that changes nothing leaves the markers.
 pub(crate) fn settled(manifest: &Manifest, survey: &Survey, scope: &Scope) -> bool {
     let state = &survey.state;
     let folders = std::cell::OnceCell::new();
@@ -1136,10 +1141,10 @@ fn hiding_line(root: &Path, folder: &str, deliberate: bool) -> Option<(usize, St
     })
 }
 
-/// once markers keep dataset folders out of git, says once to a person at a terminal of a line of
-/// the project's .gitignore that still hides the whole data folder, the person's own files there
-/// too, which fetchloom never edits: theirs to keep, or to take out for git to see those files.
-/// says whether the state changed.
+/// once markers keep dataset folders out of git, says once to a person at a terminal about a line
+/// of the project's .gitignore that still hides the whole data folder, the person's own files
+/// there too. fetchloom never edits that line. it is theirs to keep, or to take out for git to see
+/// those files. it says whether the state changed.
 pub(super) fn tell_hiding_line(
     output: &Output,
     root: &Path,
@@ -1169,12 +1174,12 @@ pub(super) fn tell_hiding_line(
 }
 
 /// says once of the .gitignore line that keeps the data folder link at `link`, its path in the
-/// project, out of git, when no line of the project's .gitignore hides the link itself: git keeps a
-/// link as a file, which a line ending in `/`, as cookiecutter's `/data/`, never hides, so a commit
-/// takes it and each clone then refuses it. a notebook runs fetchloom with no terminal, so it is
-/// said whatever the terminal. no line untracks a link git has already, and telling which it is
-/// would take a run of git, so the hint names the command that does too. fetchloom never edits
-/// .gitignore or git's index. says whether the state changed.
+/// project, out of git, when no line of the project's .gitignore hides the link itself. git keeps
+/// a link as a file, which a line ending in `/`, as cookiecutter's `/data/`, never hides, so a
+/// commit takes it and each clone then refuses it. a notebook runs fetchloom with no terminal, so
+/// it is said whatever the terminal. no line untracks a link git has already, and telling which
+/// it is would take a run of git, so the hint names the command that does too. fetchloom never
+/// edits .gitignore or git's index. it says whether the state changed.
 pub(super) fn tell_link_line(output: &Output, root: &Path, link: &str, state: &mut State) -> bool {
     let rule = format!("/{}", gitignore_escaped(link));
     if link_hidden(root, link) || !state.told.note(Once::Link, &rule) {

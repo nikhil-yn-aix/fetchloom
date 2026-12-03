@@ -17,8 +17,8 @@ use crate::source::local;
 use crate::{plan, units};
 
 impl Loop<'_> {
-    /// refuses the first of `links` a request would be refused before it is sent, as a private
-    /// address `allowed_origins` does not list, so no line says it downloads.
+    /// refuses the first of `links` that a request would refuse before sending, such as a private
+    /// address that `allowed_origins` does not list, so no line says it downloads.
     pub(in crate::cli) fn refuse_unasked<'u>(
         &self,
         links: impl IntoIterator<Item = &'u Url>,
@@ -29,8 +29,8 @@ impl Loop<'_> {
         }
     }
 
-    /// refuses, when offline, the jobs whose bytes the cache lacks; one that learns its hash counts
-    /// as held when the cache has what its link served last, as after a `get` of it.
+    /// refuses, when offline, the jobs whose bytes the cache lacks. a job that learns its hash
+    /// counts as held when the cache has what its link served last, as after a `get` of it.
     pub(super) fn refuse_offline(&self, jobs: &[Job]) -> Result<(), Error> {
         self.refuse_offline_with(jobs, |job| {
             in_cache(&self.cache, &job.fetch)
@@ -51,8 +51,8 @@ impl Loop<'_> {
             return Ok(());
         }
         let unfilled = self.unfilled.lock().unwrap_or_else(PoisonError::into_inner);
-        // a new link has no fingerprint yet, so the cache cannot be asked for it. a pin data.lock
-        // keeps by what its source states, an md5 or a size, is no new link
+        // a new link has no fingerprint yet, so the cache cannot be asked for it. a pin that
+        // data.lock keeps by what its source states, an md5 or a size, is not a new link
         let new = |expect: &Expect| {
             expect.sha256.is_none() && expect.md5.is_none() && expect.size.is_none()
         };
@@ -75,8 +75,9 @@ impl Loop<'_> {
         Err(self.offline_missing(&unlearned, &missing))
     }
 
-    /// refuses, before any link is read, what `lacking` still lacks after the data folder and
-    /// mirrors that no download may fetch: anything offline or mirror-only, else an import's files.
+    /// refuses, before any link is read, what `lacking` still lacks after the data folder and the
+    /// mirrors, when no download may fetch it. offline or in mirror-only mode that is anything,
+    /// and otherwise it is an import's files.
     pub(super) fn refuse_unfetchable(
         &self,
         manifest: &Manifest,
@@ -86,8 +87,8 @@ impl Loop<'_> {
         self.unimported(manifest, lacking).map_or(Ok(()), Err)
     }
 
-    /// refuses what `lacking` still lacks when no download may fetch anything of it: offline, or
-    /// a source only a mirror may stand in for.
+    /// refuses what `lacking` still lacks when no download may fetch any of it, which is the case
+    /// offline, or for a source that only a mirror may stand in for.
     pub(super) fn refuse_unreachable(
         &self,
         manifest: &Manifest,
@@ -119,8 +120,8 @@ impl Loop<'_> {
         fetch::mirrors::sources_allowed(self.context, &named)
     }
 
-    /// the error for the imports among `lacking`, whose files no link fetches, naming each one's
-    /// files, or none when it holds no import.
+    /// the error for the imports among `lacking`, whose files no link fetches. it names each
+    /// import's files, and is none when `lacking` holds no import.
     pub(super) fn unimported(
         &self,
         manifest: &Manifest,
@@ -143,7 +144,8 @@ impl Loop<'_> {
             }
             several => local::several_imported_elsewhere(several, mirrored),
         };
-        // each import's first file before any import's second, so the details name every one
+        // each import's first file comes before any import's second, so the details name every
+        // import
         let mut seen: HashMap<&str, usize> = HashMap::new();
         let mut imported: Vec<_> = lacking
             .iter()
@@ -164,10 +166,10 @@ impl Loop<'_> {
         )
     }
 
-    /// the error for files an offline run lacks, `unlearned` first: those pinned by what their
-    /// sources state with no SHA-256, which only a download learns, then `missing`, which
-    /// data.lock names by theirs, with ways that need no network. offline asks no web mirror, so
-    /// the help says so rather than leave the mirror looking empty.
+    /// the error for files an offline run lacks, with the `unlearned` ones first. those are files
+    /// pinned by what their sources state with no SHA-256, which only a download learns. then come
+    /// `missing`, which data.lock names by their hash, with ways that need no network. offline asks
+    /// no web mirror, so the help says so instead of leaving the mirror looking empty.
     pub(super) fn offline_missing(&self, unlearned: &[&str], missing: &[&str]) -> Error {
         let offline = self.net.offline();
         if missing.is_empty() {
@@ -201,7 +203,7 @@ impl Loop<'_> {
         let lacking: Vec<&str> = unlearned.iter().chain(missing).copied().collect();
         let error = Error::new(Kind::OfflineMissing, message).details_up_to(&lacking, NAMED);
         let them = if lacking.len() == 1 { "it" } else { "them" };
-        // a folder mirror is read by SHA-256, which an unlearned file has none of yet
+        // a folder mirror is read by SHA-256, which an unlearned file does not have yet
         let help = if unlearned.is_empty() {
             format!(
                 "{}, or name a folder mirror that holds {them} with `--mirror <folder>`",
@@ -238,9 +240,9 @@ impl Loop<'_> {
         })
     }
 
-    /// the error for the files of `import` an offline run lacks: no link fetches an import, so it
-    /// is the error an online run gives, and its help offers only the folder the files came from or
-    /// a folder mirror.
+    /// the error for the files of `import` that an offline run lacks. no link fetches an import,
+    /// so it is the error an online run gives, and its help offers only the folder the files came
+    /// from or a folder mirror.
     fn offline_imported(
         &self,
         manifest: &Manifest,

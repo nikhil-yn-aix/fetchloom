@@ -38,7 +38,7 @@ pub(in crate::cli) async fn hold_until<T>(
     let mut told = false;
     let mut told_owner = false;
     let mut setup = Some(context.output.setup("Locking", "the project"));
-    // counts its seconds on a terminal until the hold is taken
+    // on a terminal this counts the seconds spent waiting until the hold is taken
     let mut _waiting = None;
     loop {
         if context.stop.is_asked() {
@@ -96,8 +96,9 @@ pub(in crate::cli) async fn hold_until<T>(
     }
 }
 
-/// the error for a project another system's fetchloom, `who`, may hold from a machine this one
-/// cannot check, by the record at `path`, which waiting would not end if it is gone.
+/// the error for a project that another system's fetchloom, `who`, may hold from a machine this
+/// one cannot check. the record at `path` says so, and waiting would not end if that record is
+/// gone.
 fn unchecked(who: &str, path: &std::path::Path) -> Error {
     Error::new(
         Kind::ProjectInvalid,

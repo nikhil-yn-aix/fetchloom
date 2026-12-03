@@ -113,11 +113,11 @@ fn a_data_folder_linked_into_a_listed_folder_is_followed() -> Result {
 }
 
 /// a link a cloned project brings can aim anywhere, so a data folder link is followed only into a
-/// listed folder. one to the home folder or its autostart folder, one into a folder whose name only
-/// begins as the listed one's does, one whose path climbs out of the listed folder with `..`, one
-/// through a link inside the listed folder that leads out, and one to a folder that is gone are
-/// refused before anything is written there; the refusal names the setting with the command that
-/// lists the folder, and a folder a link leads to is never made.
+/// listed folder. one to the home folder or its autostart folder is refused before anything is
+/// written there. so is one into a folder whose name only begins as the listed one's does, and
+/// one whose path climbs out of the listed folder with `..`. so are one through a link inside the
+/// listed folder that leads out, and one to a folder that is gone. the refusal names the setting
+/// with the command that lists the folder, and a folder a link leads to is never made.
 #[test]
 fn a_data_folder_link_anywhere_else_is_refused() -> Result {
     let sandbox = Sandbox::new()?;
@@ -352,7 +352,7 @@ fn listing(root: &Path) -> Result<Vec<PathBuf>> {
 /// a cloned project's committed `data` link may lead into another project's data folder under a
 /// listed root, as /scratch/$USER holds each of a person's projects. its first follow takes no
 /// folder holding a file of other bytes at a path data.lock pins, nor one inside another project's
-/// folder, so neither a sync, the `sync --force` that replaces files, `path`, nor an add of another
+/// folder. so neither a sync, the `sync --force` that replaces files, `path`, nor an add of another
 /// dataset, after which a later run would trust the folder, writes anything there.
 #[test]
 fn a_cloned_link_into_another_projects_data_folder_is_refused() -> Result {
@@ -434,7 +434,7 @@ fn a_cloned_link_into_another_projects_data_folder_is_refused() -> Result {
 
 /// a cloned commit's `data` link may lead into another user's folder under a listed root, as
 /// carol's, holding the iris.csv she fetched by hand. a first follow takes only a folder this user
-/// owns, the folder and each entry there, so neither a sync nor a remove writes or deletes
+/// owns, the folder and each entry there. neither a sync nor a remove writes or deletes
 /// anything of hers, and the refusal names whose it is. its owner follows the same folder as any
 /// folder of their own.
 #[cfg(all(unix, debug_assertions))]
@@ -524,10 +524,10 @@ fn a_link_to_another_users_file_in_ones_own_folder_is_followed() -> Result {
 }
 
 /// a teammate's clone holds the author's data link when it was committed before the line that
-/// hides it. refused as not on this machine, not listed, another user's or holding what a first
-/// follow could harm, a link git tracks is said to have come with the clone, with the way to a
-/// plain data folder: deleting it, and committing that. a link git does not track gets no such
-/// line.
+/// hides it. a link git tracks is said to have come with the clone, with the way to a plain data
+/// folder, deleting it and committing that. this holds when the link is refused as not on this
+/// machine, not listed, another user's or holding what a first follow could harm. a link git does
+/// not track gets no such line.
 #[cfg(unix)]
 #[test]
 fn a_refused_link_git_tracks_says_it_came_with_the_clone() -> Result {
@@ -630,8 +630,8 @@ fn taken_over(target: &Path, markers: &str) -> Result<[String; 2]> {
 }
 
 /// a copy of a project whose data folder is a link, as `cp -a` makes one beside the original, keeps
-/// the link to the folder the original still uses, with a state whose markers name that folder's
-/// datasets. a copied state grants nothing there: the copy's sync, add, path and remove refuse the
+/// the link to the folder the original still uses. it comes with a state whose markers name that
+/// folder's datasets. a copied state grants nothing there. the copy's sync, add, path and remove refuse the
 /// folder as the data folder of the project it was copied or moved from, and the original's files
 /// stay as they are.
 #[test]
@@ -978,7 +978,7 @@ fn a_data_folder_on_another_disk_than_the_cache_moves_the_cache() -> Result {
 }
 
 /// a data folder link git already tracks, as `git add -A` takes it, stays committed whatever
-/// .gitignore says, so the hint also names the command that takes it out of git and leaves it in
+/// .gitignore says. the hint also names the command that takes it out of git and leaves it in
 /// place, with the link's name quoted for the shell.
 #[test]
 fn a_committed_data_link_is_told_how_to_leave_git() -> Result {
@@ -1099,7 +1099,7 @@ fn a_pipelines_files_written_before_the_first_follow_stay() -> Result {
 }
 
 /// a file downloaded by hand to the path data.lock pins, before the link's first follow, is taken
-/// as placed when it holds the pinned bytes, as a copied project's files are; one holding other
+/// as placed when it holds the pinned bytes, as a copied project's files are. one holding other
 /// bytes, or a file where data.lock pins a folder, is what `sync --force` would replace, so the
 /// first follow refuses the folder.
 #[test]
@@ -1236,7 +1236,7 @@ fn a_told_edit_moved_with_its_data_folder_is_followed() -> Result {
 }
 
 /// w1: an output its pipeline wrote again, changing one file and adding another, which sync told
-/// of and left whole, moves with its data folder onto scratch keeping its times: both files are
+/// of and left whole, moves with its data folder onto scratch keeping its times. both files are
 /// the person's, as a told edit is, so the link's first follow takes the folder, and sync, an add
 /// and path work through it. pinned again, the files are the pin's, and their records go.
 #[test]
@@ -1441,11 +1441,11 @@ fn a_first_follow_takes_a_file_the_own_state_records() -> Result {
     Ok(())
 }
 
-/// a file in the folder of an output this project declares that `sync --force` would harm, one no
-/// pin of the output places, which it deletes as the output's snapshot lacks it, or a rerun's at a
-/// path the pin holds, which it replaces, refuses a link's first follow of the folder holding it,
-/// with help naming the pin of the folder again; git's placeholder there is no file of the output.
-/// pinning that folder again claims the file, and the link is followed then.
+/// a file in the folder of an output this project declares that `sync --force` would harm refuses
+/// a link's first follow of the folder holding it, with help naming the pin of the folder again.
+/// that is a file no pin of the output places, which it deletes as the output's snapshot lacks it,
+/// or a rerun's at a path the pin holds, which it replaces. git's placeholder there is no file of
+/// the output. pinning that folder again claims the file, and the link is followed then.
 #[test]
 fn a_file_force_would_harm_in_an_outputs_folder_refuses_the_first_follow() -> Result {
     for (file, bytes, harm) in [
@@ -1584,9 +1584,10 @@ fn status_checks_a_first_follow_as_a_sync_does() -> Result {
 }
 
 /// a .gitignore in fetchloom's own marker form that this project's state does not record marks
-/// another project's or another copy's dataset folder, so a first follow refuses the folder holding it,
-/// whatever else lies beside it: a fresh link's, and a settled project's whose data folder moved
-/// there, which a sync with nothing to place checks as well.
+/// another project's or another copy's dataset folder. a first follow therefore refuses the
+/// folder holding it, whatever else lies beside it. that holds for a fresh link's, and for a
+/// settled project's whose data folder moved there, which a sync with nothing to place checks as
+/// well.
 #[test]
 fn a_folder_another_projects_marker_holds_is_refused() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1762,7 +1763,7 @@ fn a_project_that_lost_its_own_folder_hears_its_markers_may_be_its_own() -> Resu
     Ok(())
 }
 
-/// an output's capture claims the folder it pins, so a capture that is a link's first follow takes
+/// an output's capture claims the folder it pins. a capture that is a link's first follow takes
 /// the folder with a marker of fetchloom's form in it, as a renamed output folder carries its own.
 #[test]
 fn a_capture_claims_a_marker_in_the_folder_it_pins() -> Result {

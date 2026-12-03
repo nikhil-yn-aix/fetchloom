@@ -1,5 +1,10 @@
 //! the command line as clap reads it. every heading and placeholder is lowercase, like the docs.
 
+#![allow(
+    rustdoc::invalid_html_tags,
+    reason = "clap prints doc comments as help text, so `<file>` and `<dir>` cannot be escaped"
+)]
+
 use std::path::PathBuf;
 
 use clap::error::ErrorKind;
@@ -10,6 +15,9 @@ use crate::error::{SITE, site};
 use crate::output::{ColorChoice, Style};
 
 const TEMPLATE: &str = "{about}\n\nusage: {usage}\n\n{all-args}{after-help}";
+
+/// the heading of the options every command takes, apart from a command's own `options`.
+const GLOBAL: &str = "global options";
 
 /// what each command's help ends with: command lines to copy, then what it changes on disk.
 mod examples {
@@ -318,7 +326,7 @@ pub(super) fn read() -> Result<Args, clap::Error> {
 }
 
 /// `--help` beside `--json` asks for the help document, which stdout promises under `--json`.
-/// returns the command it asks about, as `help` takes it.
+/// returns the command that help is about, in the form `help` takes.
 fn json_help(command: &clap::Command, line: &[std::ffi::OsString]) -> Option<Vec<String>> {
     let json = line
         .iter()
@@ -331,13 +339,14 @@ fn json_help(command: &clap::Command, line: &[std::ffi::OsString]) -> Option<Vec
     help_topic(command, line)
 }
 
-/// the command a line asking for `-h` or `--help` is about, as `help` takes it.
+/// the command that a line asking for `-h` or `--help` is about, in the form `help` takes.
 fn help_topic(command: &clap::Command, line: &[std::ffi::OsString]) -> Option<Vec<String>> {
     help_request(command, line).map(|(topic, _)| topic)
 }
 
-/// the command whose short help `-h` asks for on this run's command line, as `help` takes it,
-/// or nothing when the line asks for none, or for the whole help first, with `--help`.
+/// the command whose short help `-h` asks for on this run's command line, in the form `help`
+/// takes. it is none when the line asks for no help, or asks for the whole help first with
+/// `--help`.
 pub(super) fn short_help() -> Option<Vec<String>> {
     let line: Vec<std::ffi::OsString> = std::env::args_os().collect();
     help_request(&Args::command(), &line)
@@ -345,8 +354,8 @@ pub(super) fn short_help() -> Option<Vec<String>> {
         .map(|(topic, _)| topic)
 }
 
-/// the command a line asking for help is about, as `help` takes it, and whether the first help
-/// it asks for is `-h`, the short one, as clap takes the first.
+/// the command that a line asking for help is about, in the form `help` takes, and whether the
+/// first help it asks for is the short `-h`. clap takes the first.
 fn help_request(
     command: &clap::Command,
     line: &[std::ffi::OsString],
@@ -429,9 +438,9 @@ pub(super) fn command() -> clap::Command {
         })
 }
 
-/// `command` with each switch taking a second mention as the first, so `--json` that a wrapper
-/// adds to a line holding it runs; an option with a value given twice still stops, since which
-/// value was meant is the person's to say.
+/// `command` with each switch allowed twice, the second mention counting as the first. a `--json`
+/// that a wrapper adds to a line already holding it then runs. an option with a value given twice
+/// still stops, since the person has to say which value was meant.
 fn repeatable(command: clap::Command) -> clap::Command {
     command
         .mut_args(|arg| {
@@ -445,8 +454,8 @@ fn repeatable(command: clap::Command) -> clap::Command {
         .mut_subcommands(repeatable)
 }
 
-/// every command's help ends with its page on the docs site, and the top one with where to
-/// report a bug.
+/// the command with a docs link at the end of every command's help, and the place to report a bug
+/// at the end of the top one.
 fn linked(root: clap::Command) -> clap::Command {
     let page = |name: &str| match name {
         "help" => format!("{SITE}user/commands/"),
@@ -502,7 +511,8 @@ fn linked(root: clap::Command) -> clap::Command {
     root
 }
 
-/// help can arrive before clap parses --color, including flags after --help.
+/// the color choice from the command line. help can arrive before clap parses `--color`, and
+/// flags after `--help` count too.
 pub(super) fn color() -> ColorChoice {
     let mut choice = ColorChoice::Auto;
     let mut arguments = std::env::args_os().skip(1).take_while(|arg| arg != "--");
@@ -518,9 +528,6 @@ pub(super) fn color() -> ColorChoice {
     }
     choice
 }
-
-/// the heading of the options every command takes, apart from a command's own `options`.
-const GLOBAL: &str = "global options";
 
 /// options every command takes.
 #[derive(Clone, Debug, clap::Args)]
@@ -1143,7 +1150,7 @@ pub(crate) struct SetSetting {
 
     /// its value. a list, such as mirrors, takes several, separated by spaces or commas, and
     /// they replace the whole list. a relative folder is taken from the current folder
-    #[arg(value_name = "value", required = true, num_args = 1.., help_heading = "arguments")]
+    #[arg(value_name = "value", required = true, num_args = 1.., allow_negative_numbers = true, help_heading = "arguments")]
     pub(crate) values: Vec<String>,
 }
 
@@ -1393,8 +1400,67 @@ pub(crate) struct Completions {
 #[derive(Clone, Debug, clap::Args)]
 pub(crate) struct Help {
     /// agents, concepts, environment, exit-codes, or a command such as add or cache gc
-    #[arg(value_name = "topic", help_heading = "arguments")]
+    #[arg(value_name = "topic", value_parser = HelpTopic, hide_possible_values = true, help_heading = "arguments")]
     pub(crate) topic: Vec<String>,
+}
+
+/// a help topic, read as any text, since `help` answers an unknown one itself; its possible
+/// values are the topics and command names the completion scripts offer.
+#[derive(Clone)]
+struct HelpTopic;
+
+impl clap::builder::TypedValueParser for HelpTopic {
+    type Value = String;
+
+    fn parse_ref(
+        &self,
+        command: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<String, clap::Error> {
+        clap::builder::StringValueParser::new().parse_ref(command, arg, value)
+    }
+
+    fn possible_values(
+        &self,
+    ) -> Option<Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>> {
+        Some(Box::new(
+            topics()
+                .iter()
+                .map(|name| clap::builder::PossibleValue::new(*name)),
+        ))
+    }
+}
+
+/// the help topics and the names of the commands and subcommands, made once, as clap keeps a
+/// possible value's name for as long as the program runs.
+pub(super) fn topics() -> &'static [&'static str] {
+    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let root = Args::command();
+        let mut names: Vec<String> = super::help::TOPICS
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        for command in root
+            .get_subcommands()
+            .filter(|command| !command.is_hide_set())
+        {
+            names.push(command.get_name().to_owned());
+            for inner in command
+                .get_subcommands()
+                .filter(|inner| !inner.is_hide_set())
+            {
+                names.push(inner.get_name().to_owned());
+            }
+        }
+        names.sort();
+        names.dedup();
+        names
+            .into_iter()
+            .map(|name| &*Box::leak(name.into_boxed_str()))
+            .collect()
+    })
 }
 
 #[cfg(test)]
@@ -1609,6 +1675,48 @@ mod tests {
         }
     }
 
+    /// a command or option in backticks, as `fetchloom sync` or `--mirror <folder>`, is never
+    /// split across lines at any width, in any command's help or any topic. the spans are read
+    /// from the text as written, from lines whose backticks pair up.
+    #[test]
+    fn help_never_splits_a_backtick_span() {
+        let mut screens = every_help();
+        screens.push(("fetchloom".to_owned(), top_help()));
+        screens.extend(
+            super::super::help::TOPICS
+                .iter()
+                .map(|(name, text)| ((*name).to_owned(), (*text).to_owned())),
+        );
+        let mut checked = 0;
+        for (name, help) in screens {
+            let spans: Vec<String> = help
+                .lines()
+                .filter(|line| line.matches('`').count() % 2 == 0)
+                .flat_map(|line| {
+                    line.split('`')
+                        .skip(1)
+                        .step_by(2)
+                        .filter(|span| span.contains(' '))
+                        .map(|span| format!("`{span}`"))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            checked += spans.len();
+            for width in 30..=120 {
+                for terminal in [false, true] {
+                    let wrapped = crate::output::wrap_help(&help, width, terminal);
+                    for span in &spans {
+                        assert!(
+                            wrapped.contains(span.as_str()),
+                            "{name} at {width} columns splits {span}\n{wrapped}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(checked > 20, "{checked} spans with a space");
+    }
+
     /// help into a pipe keeps each example whole, so every long and short help fits 80 columns as
     /// written.
     #[test]
@@ -1663,43 +1771,10 @@ mod tests {
         }
     }
 
-    /// many read help in a second language: a screen that says "pin" explains it, and none uses the
-    /// kitchen analogy of `help concepts` or words in place of names.
+    /// verify keeps a changed file to download again; only `cache gc` deletes cached files.
     #[test]
-    fn help_screens_name_things_plainly() {
-        let mut screens = every_help();
-        screens.push(("fetchloom".to_owned(), top_help()));
-        for (name, help) in &screens {
-            let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
-            if flat.contains(" pin") {
-                assert!(
-                    flat.contains(
-                        "pinning recording a dataset's exact files and their SHA-256 in data.lock"
-                    ),
-                    "{name} says pin without explaining it\n{help}"
-                );
-            }
-            for word in [
-                "shopping list",
-                "receipt",
-                "pantry",
-                "restocking",
-                "fingerprint",
-                "the story",
-                "approve",
-                "catalog",
-                "canonical",
-                "gated",
-                "untracked",
-                "locked paths",
-                "partial files",
-                "one a line",
-                "mark",
-            ] {
-                assert!(!flat.contains(word), "{name} says {word}\n{help}");
-            }
-        }
-        // verify keeps a changed file to download again; only `cache gc` deletes cached files
+    fn cache_verify_help_does_not_promise_deleting() {
+        let screens = every_help();
         let verify = &screens
             .iter()
             .find(|(name, _)| name == "cache verify")

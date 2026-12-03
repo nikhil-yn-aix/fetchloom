@@ -747,15 +747,20 @@ pub(super) fn proxy_down(url: &Url, carrier: &address::Carrier, reason: &str) ->
     };
     Error::new(
         Kind::NetworkUnreachable,
-        format!(
-            "could not reach the proxy at {}, {named}: {reason}",
-            carrier.shown
-        ),
+        format!("{PROXY_DOWN}{}, {named}: {reason}", carrier.shown),
     )
     .help(format!(
         "{check}. `{}` lists the proxy settings",
         crate::suggested::anywhere("help environment")
     ))
+}
+
+/// how the error of a proxy that cannot be reached starts.
+const PROXY_DOWN: &str = "could not reach the proxy at ";
+
+/// whether `error` says a proxy cannot be reached, as [`proxy_down`] words it.
+pub(crate) fn is_proxy_down(error: &Error) -> bool {
+    error.kind == Kind::NetworkUnreachable && error.message.starts_with(PROXY_DOWN)
 }
 
 /// whether `err` ended a request before the proxy carrying it answered. a tunnel it refused or

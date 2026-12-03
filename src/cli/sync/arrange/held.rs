@@ -58,9 +58,10 @@ pub(crate) fn now_writable(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.permissions().readonly())
 }
 
-/// whether a file placed as `placed` has its dataset's mode: writable for `copy = true`, else no
-/// cache link someone made writable, which opens the copy every project shares to edits, and no
-/// writable copy fetchloom made while the dataset asked for copies. a person's own file stays.
+/// whether a file placed as `placed` has its dataset's mode. it is writable for `copy = true`.
+/// otherwise it is neither a cache link someone made writable, which opens the copy every project
+/// shares to edits, nor a writable copy fetchloom made while the dataset asked for copies. a
+/// person's own file stays.
 pub(crate) fn fits(target: &Target, placed: &Placed, survey: &Survey) -> bool {
     if target.copy {
         placed.writable

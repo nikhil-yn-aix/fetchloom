@@ -110,7 +110,7 @@ fn dryad_stating(kind: &str, files: &[(&str, &[u8], &str)]) -> Result<Routes> {
 }
 
 /// dryad's numbered pages past the first are asked together once the first counts them, as many
-/// at once as its host takes: pages 2 and 3 are answered only once both were asked, which a
+/// at once as its host takes. pages 2 and 3 are answered only once both were asked, which a
 /// listing asking for a page at a time would wait on for ever, hence the short deadline.
 #[test]
 fn dryads_numbered_pages_are_asked_together() -> Result {
@@ -1225,7 +1225,7 @@ fn bytes_geo_remade_under_the_same_name_are_refused_by_the_lock() -> Result {
     Ok(())
 }
 
-/// NCBI refuses a program the listing of its folders at times while it serves their files: a
+/// NCBI refuses a program the listing of its folders at times while it serves their files. a
 /// series is still pinned from the names GEO gives every series and the tar its filelist names,
 /// at the size the filelist states, and the add says what such a listing leaves out rather than
 /// calling the series private.
@@ -1465,7 +1465,7 @@ fn a_zenodo_record_pins_as_it_always_has() -> Result {
 
 /// a file in a hugging face bucket, which its owner may change at any time and which states no
 /// SHA-256, is a plain link pinned by the SHA-256 of its bytes, fetched from wherever hugging face
-/// sends the request; a link to the bucket's own page names the form of a file's link.
+/// sends the request. a link to the bucket's own page names the form of a file's link.
 #[test]
 fn a_hugging_face_bucket_file_is_a_plain_link_pinned_by_its_bytes() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1932,7 +1932,7 @@ fn openneuro_answers(key: &str, scan: &[u8]) -> Result<Vec<(String, Vec<Part>)>>
     ])
 }
 
-/// openneuro's folders of one level are asked together, as many at once as its host takes: the
+/// openneuro's folders of one level are asked together, as many at once as its host takes. the
 /// three subjects' folders are answered only once all three were asked, which a walk asking for
 /// one folder at a time would wait on for ever, hence the short deadline.
 #[test]
@@ -2436,7 +2436,7 @@ fn an_offline_sync_places_what_it_has_while_a_stated_pin_waits() -> Result {
     Ok(())
 }
 
-/// a dry run promises nothing its run does not do: a pin by its source's MD5 that the run cannot
+/// a dry run promises nothing its run does not do. a pin by its source's MD5 that the run cannot
 /// fill, offline, alone or beside a file data.lock names that the cache lacks, or with only a
 /// folder mirror to ask, which keeps no file by its MD5, is not told as one it would lock, and the
 /// dry run refuses with its run's words and exit code.

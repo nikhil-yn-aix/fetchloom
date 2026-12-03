@@ -53,9 +53,22 @@ pub(crate) use typed::judged;
 pub(in crate::cli) use typed::meant;
 use typed::{TYPED, command_line, moved_command};
 
-/// how long retries to one host stay quiet after the line that told one, so downloads that lost
-/// the network together do not fill the screen with the same line.
+/// how long retries to one host stay quiet after a retry line for it. downloads that lose the
+/// network together then do not fill the screen with the same line.
 const RETRY_LINES: Duration = Duration::from_secs(30);
+
+/// how long the end of a run on windows waits for the runtime's threads to exit. in 1,920
+/// measured runs the threads let go within 10.1 ms. a stopped run whose scan still runs ends this
+/// long after `Stopped`.
+const EXIT_WAIT: Duration = Duration::from_millis(25);
+
+/// the output and stop signal of the running command, set once they exist. a run that waits for
+/// the cache prints to the first and listens to the second, and `open_cache` is called where
+/// neither is at hand.
+static WAITS: std::sync::OnceLock<(Arc<Output>, Arc<Stop>)> = std::sync::OnceLock::new();
+
+/// the settings file this run read. the places that open the cache without a [`Context`] use it.
+static SETTINGS_FILE: std::sync::OnceLock<File> = std::sync::OnceLock::new();
 
 /// what every command gets: where to print, the settings, the counters and the stop signal.
 struct Context {
@@ -64,20 +77,20 @@ struct Context {
     yes: bool,
     settings: Settings,
     rate: Option<Arc<net::Rate>>,
-    /// the mirror of huggingface.co `HF_ENDPOINT` names.
+    /// the mirror of huggingface.co that `HF_ENDPOINT` names.
     hf_endpoint: Option<net::Endpoint>,
     threads: Threads,
-    /// when a large download splits across streams, which `FETCHLOOM_SPLIT` sets.
+    /// when a large download splits across streams. `FETCHLOOM_SPLIT` sets it.
     split: net::Splitting,
     work: Arc<Work>,
     stop: Arc<Stop>,
-    /// a failed command's refusal that signing in may lift, kept so a person at the terminal
-    /// can sign in and run it again.
+    /// the refusal that ended a failed command, when signing in may lift it. a person at the
+    /// terminal can then sign in and run the command again.
     needed: std::sync::Mutex<Option<Refusal>>,
-    /// a key signed in with during this command but not saved, which the run again still uses.
+    /// keys signed in with during this command but not saved. a rerun in the same command still
+    /// uses them.
     unsaved: std::sync::Mutex<Vec<crate::auth::Credential>>,
-    /// a website's key signed in with during this command but not saved, with its host, which
-    /// the run again still sends there.
+    /// the same as `unsaved` for website keys, each with the host it is sent to.
     unsaved_sites: std::sync::Mutex<Vec<(String, crate::auth::site::Saved)>>,
     /// whether this run has already warned about keys it cannot use safely or at all.
     cautioned: Arc<std::sync::atomic::AtomicBool>,
@@ -85,36 +98,37 @@ struct Context {
     mirrors: fetch::mirrors::Mirrored,
     /// the folders read for pinned files before any mirror, such as hugging face's cache.
     reuse: fetch::reuse::Reused,
-    /// what the run may ask web archives for a pinned file no source gives any more.
+    /// what the run may ask web archives for a pinned file that no source gives any more.
     archived: Arc<fetch::archived::Archived>,
-    /// the parts of file lists this run wrote anew into a project's data.lock.d, with the
-    /// project's folder, so the run can end by naming those git does not have.
+    /// the file-list parts this run newly wrote into a project's data.lock.d, with the project
+    /// folder. the run ends by naming the ones git does not have yet.
     lists: std::sync::Mutex<Vec<(std::path::PathBuf, String)>>,
-    /// what this machine remembers of each host's speed, and what this run's transfers add.
+    /// the speed this machine remembers for each host, plus what this run's transfers add.
     speeds: net::speeds::Speeds,
     /// whether the command works with no project, as `get` does, so no advice names a dataset.
     projectless: bool,
-    /// how the run's downloads hash, read from its settings once, shared by every download.
+    /// how this run's downloads hash. read from the settings once and shared by every download.
     hashing: crate::cache::Hashing,
-    /// the data folder this run places in, once a project's run knows it, so a download whose
-    /// server states its size is checked against that disk too, before its body comes.
+    /// the data folder this run places files in, once a project's run knows it. a download whose
+    /// server states its size is then checked against that disk before the body arrives.
     placing_in: std::sync::OnceLock<std::path::PathBuf>,
 }
 
 /// a refusal that signing in may lift.
 struct Refusal {
     error: Error,
-    /// whether the error was told already, as `-q` tells it, above the offer.
+    /// whether the error was already printed, as `-q` prints it, above the sign-in offer.
     told: bool,
 }
 
 impl Context {
-    /// notes `data_dir`, a project's data folder below `root`, as where the run places, once.
+    /// records `data_dir`, a project's data folder below `root`, as where this run places files.
+    /// only the first call counts.
     fn placing_into(&self, root: &std::path::Path, data_dir: &str) {
         let _ = self.placing_in.set(crate::project::native(root, data_dir));
     }
 
-    /// takes the refusal the command ended with, if signing in may lift it.
+    /// takes the refusal that ended the command, if signing in may lift it.
     fn refusal(&self) -> Option<Refusal> {
         self.needed
             .lock()
@@ -150,8 +164,8 @@ impl Context {
         }
     }
 
-    /// runs on `settings` from here on: their thread cap, how downloads hash, and what work deep
-    /// inside a run reads.
+    /// switches this run to `settings`. they set the thread cap, how downloads hash, and what the
+    /// code deep inside a run reads.
     fn take_settings(&mut self, settings: Settings) {
         if let Some(threads) = settings.threads {
             self.threads = self.threads.at_most(threads.value);
@@ -178,15 +192,15 @@ impl Context {
             .extend(written.into_iter().map(|part| (root.to_path_buf(), part)));
     }
 
-    /// the network, with credentials from where each source keeps them, looked for when a
-    /// request first needs one, and retries reported as warnings.
+    /// the network. credentials come from where each source keeps them, are looked for when a
+    /// request first needs one, and retries are reported as warnings.
     fn net(&self) -> Net {
+        // a key signed in with but not saved comes first, so this run keeps using it
         let mut credentials = self
             .unsaved
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        // a key the person would rather not save comes first, as the one this run signed in with
         let mut sites = self
             .unsaved_sites
             .lock()
@@ -194,8 +208,8 @@ impl Context {
             .clone();
         let output = Arc::clone(&self.output);
         let cautioned = Arc::clone(&self.cautioned);
-        // checking a key goes through `net_with`, so hugging face's token is checked with
-        // huggingface.co itself, the one host it goes to
+        // checking a key goes through `net_with`, so a hugging face token is checked against
+        // huggingface.co, the one host it is sent to
         self.net_with(Vec::new())
             .with_hf_endpoint(self.hf_endpoint.clone())
             .finding_credentials(move || {
@@ -209,8 +223,8 @@ impl Context {
             })
     }
 
-    /// the `allowed_origins` setting, and whether only its variable changes it for this run: the
-    /// variable sets it, or the run reads no settings file.
+    /// the `allowed_origins` setting. `by_variable` is true when only the environment variable
+    /// decides it for this run: the variable sets it, or the run reads no settings file.
     fn allowed(&self) -> net::Allowed {
         let allowed = &self.settings.allowed_origins;
         net::Allowed {
@@ -220,7 +234,7 @@ impl Context {
         }
     }
 
-    /// the network with only `credentials`, as checking one key needs.
+    /// the network with only `credentials`, which is what checking a single key needs.
     fn net_with(&self, credentials: Vec<crate::auth::Credential>) -> Net {
         let output = self.output.clone();
         let lines = RetryLines::default();
@@ -262,7 +276,7 @@ impl Context {
             credentials,
             split: self.split,
         };
-        // a bucket mirror a person named counts as listed: data.toml can never name a mirror
+        // a bucket mirror a person named counts as listed, since data.toml can never name a mirror
         let mut listed = self.settings.s3_buckets.value.clone();
         for bucket in self.mirrors.mirrors.buckets() {
             if !listed.contains(bucket) {
@@ -306,8 +320,8 @@ impl Context {
         } else {
             net
         };
-        // a person names a mirror as they type a link, so it may be a lab server on their network.
-        // only its origin is trusted, no other port or scheme of its host
+        // a person types a mirror like a link, so it may be a lab server on their network. only
+        // its own origin is trusted, not another port or scheme of the same host
         net.trust(self.mirrors.mirrors.web().map(url::Url::origin));
         net.trust(
             self.mirrors
@@ -319,9 +333,9 @@ impl Context {
     }
 }
 
-/// warns once per run about a `.netrc` other users can open, a key file of fetchloom's own it
-/// cannot read and keys no request header can carry, so a command that quietly signs in without
-/// them says why.
+/// warns once per run about keys it cannot use: a `.netrc` other users can open, an unreadable
+/// key file of fetchloom's own, and keys no request header can carry. a command that quietly
+/// signs in without them then says why.
 fn caution(
     output: &Output,
     cautioned: &std::sync::atomic::AtomicBool,
@@ -367,15 +381,16 @@ fn caution(
     }
 }
 
-/// when each host's retries last got a line.
+/// the last time each host's retries got a line.
 #[derive(Default)]
 struct RetryLines {
     told: std::sync::Mutex<std::collections::HashMap<String, Instant>>,
 }
 
 impl RetryLines {
-    /// whether a retry to `host` at `now` gets a line: the first, then one every [`RETRY_LINES`]
-    /// while trouble lasts, and each of a host taking one request at a time, seconds apart.
+    /// whether a retry to `host` at `now` gets a line. the first retry does, then one every
+    /// [`RETRY_LINES`] while trouble lasts. a host that takes one request at a time always does,
+    /// since its retries come seconds apart.
     fn tell(&self, host: &str, now: Instant) -> bool {
         if crate::source::access::most_at_once(&crate::source::paced_as(host)) == Some(1) {
             return true;
@@ -395,8 +410,8 @@ impl RetryLines {
     }
 }
 
-/// the project's folder `root` as a path from `here`, a folder inside it: `../` for each folder
-/// between them, so a command a help line names works where the person ran fetchloom.
+/// the project folder `root` as a path from `here`, a folder inside it: `../` for each folder
+/// between them. a command that a help line names then works where the person ran fetchloom.
 fn up_to(root: &std::path::Path, here: &std::path::Path) -> String {
     let depth = here
         .strip_prefix(root)
@@ -404,15 +419,15 @@ fn up_to(root: &std::path::Path, here: &std::path::Path) -> String {
     "../".repeat(depth)
 }
 
-/// `folder`, a folder of the project at `root` as data.toml names it, as a command run from the
-/// current folder names it.
+/// `folder`, a project folder as data.toml names it, written as a path from the current folder.
+/// `root` is the project folder.
 fn folder_from_here(root: &std::path::Path, folder: &str) -> String {
     let here = std::env::current_dir().unwrap_or_else(|_| root.to_path_buf());
     format!("{}{folder}", up_to(root, &here))
 }
 
-/// the warning that `what` goes again after `wait`, as try `next` of `of`: `trying iris.csv again
-/// in 1.2 s (try 2 of 5)`. a count past tries that `waited` for a rate limit says so.
+/// the warning that `what` is tried again after `wait`, as try `next` of `of`: `trying iris.csv
+/// again in 1.2 s (try 2 of 5)`. when `waited` tries were rate-limit waits, the line says so.
 fn retry_line(
     what: &str,
     reason: &str,
@@ -457,7 +472,7 @@ fn rate_wait(host: &str, quota: Option<u64>, window: Option<Duration>, wait: Dur
 }
 
 /// whether `FETCHLOOM_OFFLINE`, as `value` holds it, asks for offline mode. a value [`switch`]
-/// cannot read fails, rather than let a run meant to be offline go online.
+/// cannot read is an error, so a run meant to be offline never goes online.
 fn offline(value: Option<&std::ffi::OsStr>) -> Result<bool, Error> {
     switch(
         "FETCHLOOM_OFFLINE",
@@ -466,8 +481,8 @@ fn offline(value: Option<&std::ffi::OsStr>) -> Result<bool, Error> {
     )
 }
 
-/// reads the on/off variables a named command needs into `context`, `flag` being `--offline`. a
-/// value that is neither true nor false stops the run before any request.
+/// reads the on/off variables that a named command needs into `context`. `flag` is `--offline`.
+/// a value that is neither true nor false stops the run before any request.
 fn read_switches(
     context: &mut Context,
     flag: bool,
@@ -479,7 +494,8 @@ fn read_switches(
     keyring(var("FETCHLOOM_KEYRING").as_deref())
 }
 
-/// the settings file, or one left unread when `flag`, `--no-config`, or `FETCHLOOM_NO_CONFIG` asks.
+/// the settings file, or a file left unread when `flag` (`--no-config`) or `FETCHLOOM_NO_CONFIG`
+/// asks for that.
 fn settings_file(flag: bool, var: crate::machine::Var<'_>) -> Result<File, Error> {
     match no_config(flag, var("FETCHLOOM_NO_CONFIG").as_deref())? {
         Some(by) => Ok(File::bypassed(var, by)),
@@ -487,8 +503,9 @@ fn settings_file(flag: bool, var: crate::machine::Var<'_>) -> Result<File, Error
     }
 }
 
-/// `error`, when it is about the settings file, which every message about it names, with how to
-/// run without the file, since a bad one stops every named command, `settings` included.
+/// `error`, with how to run without the settings file added when the error is about that file.
+/// every message about the file names it. a bad file stops every named command, `settings`
+/// included, so the way around it has to be in the message.
 fn bypassable(mut error: Error, var: crate::machine::Var<'_>) -> Error {
     let named = File::bypassed(var, "")
         .path
@@ -504,7 +521,7 @@ fn bypassable(mut error: Error, var: crate::machine::Var<'_>) -> Error {
     error
 }
 
-/// what leaves the settings file unread: `--no-config`, as `flag` says, or `FETCHLOOM_NO_CONFIG`.
+/// what leaves the settings file unread: `flag` (`--no-config`) or `FETCHLOOM_NO_CONFIG`.
 fn no_config(flag: bool, value: Option<&std::ffi::OsStr>) -> Result<Option<&'static str>, Error> {
     if flag {
         return Ok(Some("--no-config"));
@@ -517,16 +534,17 @@ fn no_config(flag: bool, value: Option<&std::ffi::OsStr>) -> Result<Option<&'sta
     Ok(bypassed.then_some("FETCHLOOM_NO_CONFIG"))
 }
 
-/// the variable `name`'s `value` as true or false, read as every on/off variable is: unset or
-/// empty is false, and anything but true, false, 1 or 0 is a usage error whose help is `help`.
+/// the variable `name` with `value` as true or false. like every on/off variable, unset or empty
+/// is false, and anything but true, false, 1 or 0 is a usage error with `help`.
 fn switch(name: &str, value: Option<&std::ffi::OsStr>, help: &str) -> Result<bool, Error> {
     crate::machine::switched(name, value)
         .map(|on| on.unwrap_or(false))
         .map_err(|error| error.help(help))
 }
 
-/// when large downloads split, by `FETCHLOOM_SPLIT`. unset waits until one stream proves slow:
-/// splitting at once lost in the lab on lan and home, and won only on far, where a stream is slow.
+/// when large downloads split, from `FETCHLOOM_SPLIT`. unset waits until a stream proves slow.
+/// in lab runs, splitting at once lost on the lan and home profiles and won only on far, where a
+/// single stream is slow.
 fn splits(value: Option<&std::ffi::OsStr>) -> Result<net::Splitting, Error> {
     let split = crate::machine::switched("FETCHLOOM_SPLIT", value).map_err(|error| {
         error.help("set FETCHLOOM_SPLIT to true to split large downloads from the start or false to never split them, or unset it to split one once it proves slow")
@@ -538,8 +556,8 @@ fn splits(value: Option<&std::ffi::OsStr>) -> Result<net::Splitting, Error> {
     })
 }
 
-/// refuses a `FETCHLOOM_KEYRING` that is neither true nor false before any work, as a setting
-/// that cannot be read stops every named command, though only `auth login` saves keys.
+/// refuses a `FETCHLOOM_KEYRING` that is neither true nor false before any work. a setting that
+/// cannot be read stops every named command, though only `auth login` saves keys.
 fn keyring(value: Option<&std::ffi::OsStr>) -> Result<(), Error> {
     switch(
         "FETCHLOOM_KEYRING",
@@ -549,7 +567,7 @@ fn keyring(value: Option<&std::ffi::OsStr>) -> Result<(), Error> {
     .map(|_| ())
 }
 
-/// the cache this machine uses, created on first use and held shared until the last clone is
+/// the cache this machine uses, created on first use. it is held shared until the last clone is
 /// dropped, so `cache gc` waits for this run.
 fn open_cache() -> Result<Cache, Error> {
     let unset = Stop::default();
@@ -558,7 +576,7 @@ fn open_cache() -> Result<Cache, Error> {
         None => (None, &unset),
     };
     let _setup = output.map(|output| output.setup("Opening", "the cache"));
-    // counts its seconds on a terminal until the cache is held
+    // on a terminal this counts the seconds spent waiting until the cache is held
     let waiting = std::sync::Mutex::new(None);
     let cache = hold_cache(open_unheld()?, Access::Shared, stop, &|| {
         if let Some(output) = output {
@@ -578,8 +596,8 @@ fn open_cache() -> Result<Cache, Error> {
     Ok(cache)
 }
 
-/// warns once a run when the cache at `root`, which a group shares, stops being one the group may
-/// add to, as a folder there that only its owner may write makes it.
+/// warns once per run when the cache at `root` is shared by a group but the group may no longer
+/// add to it. a folder there that only its owner may write causes this.
 #[cfg(unix)]
 fn tell_unshared(output: &Output, root: &std::path::Path) {
     if let Some(unshared) = crate::cache::unshared(root)
@@ -593,9 +611,9 @@ fn tell_unshared(output: &Output, root: &std::path::Path) {
     }
 }
 
-/// warns once a run when the cache at `root` is another user's or others may write it.
+/// warns once per run when the cache at `root` is another user's or others may write it.
 fn tell_exposed(output: &Output, root: &std::path::Path) {
-    // a run may open the cache more than once, and says this only the first time
+    // a run may open the cache more than once, but warns only the first time
     if let Some(exposed) = crate::cache::exposed(root)
         && output.once("cache exposed")
     {
@@ -614,10 +632,6 @@ fn tell_exposed(output: &Output, root: &std::path::Path) {
     }
 }
 
-/// what a run that waits for the cache tells and listens to: the command's output and stop
-/// signal, once they exist. `open_cache` is called where neither is at hand.
-static WAITS: std::sync::OnceLock<(Arc<Output>, Arc<Stop>)> = std::sync::OnceLock::new();
-
 /// holds `cache` for `access`, calling `waiting` once if another run makes this one wait.
 fn hold_cache(
     cache: Cache,
@@ -633,7 +647,7 @@ fn hold_cache(
                 "stopped while waiting for another fetchloom",
             );
         }
-        // only gc needs the lock: other runs go on without one where the disk gives none
+        // only gc needs the lock, so other runs go on without it where the disk gives none
         if crate::volume::gives_no_locks(&err) {
             return Error::io(
                 format_args!("could not lock the cache at {}", root.display()),
@@ -652,20 +666,17 @@ fn hold_cache(
     })
 }
 
-/// the settings file this run read, kept for the places that open the cache without a
-/// [`Context`].
-static SETTINGS_FILE: std::sync::OnceLock<File> = std::sync::OnceLock::new();
-
-/// whether `FETCHLOOM_CACHE` names the cache, so the cache setting does not.
+/// whether `FETCHLOOM_CACHE` names the cache, which means the cache setting does not.
 fn cache_named_by_variable() -> bool {
     crate::machine::folder_var(&crate::machine::env, "FETCHLOOM_CACHE").is_some()
 }
 
-/// the help for the cache folder `root` that could not be used. the folder fetchloom chose may be
-/// one the user does not own, as in a container whose user has a home of `/`, so it names the
-/// variable too; a folder of other files gets an empty or a new folder, as one inside it.
+/// adds help to `error` for the cache folder `root` that could not be used. fetchloom may have
+/// chosen a folder the user does not own, as in a container whose user has `/` as home, so the
+/// help also names the variable. when other files fill the folder, it suggests an empty or new
+/// folder, such as one inside it.
 fn moved_by_variable(error: Error, err: &std::io::Error, root: &std::path::Path) -> Error {
-    // a folder where fetchloom keeps a file comes with its own fix, which a move would only hide
+    // a folder where fetchloom wants a file has its own fix, and moving the cache would hide it
     if err.kind() == std::io::ErrorKind::IsADirectory {
         return error;
     }
@@ -729,8 +740,8 @@ fn open_unheld() -> Result<Cache, Error> {
             format_args!("could not open the cache at {}", root.display()),
             &err,
         );
-        // a cache folder that is there and takes no write is read-only for this account, as an
-        // empty shared cache may be; one that could not be made is the container case below
+        // a cache folder that is there but takes no write is read-only for this account, as an
+        // empty shared cache may be. a folder that could not be made is the container case below
         if existed && crate::cache::read_only(&err) {
             return error.help(crate::cache::READ_ONLY);
         }
@@ -742,8 +753,8 @@ fn open_unheld() -> Result<Cache, Error> {
     Ok(cache)
 }
 
-/// the cache this machine uses, for a dry run: read as it is, with no folder or file created, so
-/// a missing cache or cache folder stands for an empty one.
+/// the cache this machine uses, for a dry run. it is read as it is, with no folder or file
+/// created, so a missing cache or cache folder stands for an empty one.
 fn peek_cache() -> Result<Cache, Error> {
     let root = cache_root()?;
     blocked(&root)?;
@@ -757,7 +768,7 @@ fn peek_cache() -> Result<Cache, Error> {
             &root,
         )
     })?;
-    // a command that only reads, as status, says what others may change as one that writes does
+    // a command that only reads, such as status, still warns about what others may change
     if let Some((output, _)) = WAITS.get() {
         tell_exposed(output, cache.root());
     }
@@ -767,9 +778,9 @@ fn peek_cache() -> Result<Cache, Error> {
     Ok(cache)
 }
 
-/// warns once a run that the cache at `root` had lost its tag, which a cleaner deleting files by
-/// age takes first, as it was made with the cache: one opened to write got it back, and one only
-/// read, as status reads it, keeps the promise to change nothing.
+/// warns once per run that the cache at `root` had lost its tag, which a cleaner that deletes
+/// files by age takes first. a run that opens the cache to write puts the tag back. a run that
+/// only reads it, as status does, keeps the promise to change nothing.
 fn tell_untagged(root: &std::path::Path, put_back: bool) {
     let Some((output, _)) = WAITS.get() else {
         return;
@@ -792,12 +803,12 @@ fn tell_untagged(root: &std::path::Path, put_back: bool) {
     );
 }
 
-/// for a command that only frees or checks a cache, as gc and verify do: the cache folder when it
-/// holds no cache yet, which the first command that needs one makes there, or none when a cache is
-/// there. a folder `FETCHLOOM_CACHE` or the cache setting names that is missing is refused, so a
-/// mistyped one never answers Ok, and the help names where it was set, which is where a typo would
-/// be; an empty one is answered as `fetchloom cache` answers it, since a lab makes its shared
-/// cache's folder before anyone syncs.
+/// the cache folder for a command that only frees or checks a cache, such as gc and verify.
+/// it is the folder when it holds no cache yet, which the first command that needs one will
+/// make there, and none when a cache is there. a missing folder that `FETCHLOOM_CACHE` or the
+/// cache setting names is refused, so a mistyped one never answers Ok, and the help names where
+/// it was set, since that is where the typo is. an empty folder is answered as `fetchloom cache`
+/// answers it, because a lab makes its shared cache folder before anyone syncs.
 fn absent_cache(nothing: &str) -> Result<Option<std::path::PathBuf>, Error> {
     let root = cache_root()?;
     if !crate::cache::absent(&root) {
@@ -834,6 +845,7 @@ fn cache_folder() -> Option<std::path::PathBuf> {
     Cache::locate(&|name| std::env::var_os(name), filed.as_deref())
 }
 
+/// the cache folder from [`cache_folder`], or an error when there is none.
 fn cache_root() -> Result<std::path::PathBuf, Error> {
     cache_folder().ok_or_else(|| {
         Error::new(Kind::LocalIo, "could not find a folder for the cache")
@@ -841,10 +853,10 @@ fn cache_root() -> Result<std::path::PathBuf, Error> {
     })
 }
 
-/// why fetchloom cannot start in `folder`, as `-C` asks in the run `typed` gives, on `windows` or
-/// not. windows calls a name it refuses invalid, as it calls a working folder whose path passes 258
-/// characters too long, so a refused character is named there, and a project deeper than that is
-/// named with its length.
+/// why fetchloom cannot start in `folder`, which `-C` named. `typed` is the command line the run
+/// was given and `windows` says whether this is windows. windows calls a name it refuses invalid,
+/// and also calls a working folder whose path passes 258 characters invalid. so a refused
+/// character is named there, and a project deeper than that is named with its length.
 fn unusable(
     folder: &std::path::Path,
     err: &std::io::Error,
@@ -899,7 +911,7 @@ fn unusable(
     })
 }
 
-/// hands the settings that work deep inside a run reads to it, once a run has read them.
+/// hands the settings that code deep inside a run reads over to it, once the run has read them.
 fn share(settings: &Settings) {
     crate::project::lock::set_most_files(settings.most_files.value);
     crate::project::lock::set_room(settings.machine.container_room());
@@ -909,9 +921,10 @@ fn share(settings: &Settings) {
     sync::disk::set_level(settings.resources.value);
 }
 
-/// the folder whose programs a run in `here` never runs: the project it works in, else the
-/// repository around it, unless that repository is the home folder or holds it, as a dotfiles
-/// repository does, since what a person installs under their home, as in ~/.local/bin, is theirs.
+/// the folder whose programs a run in `here` never runs. it is the project the run works in,
+/// else the repository around it. a repository that is the home folder, or that holds it as a
+/// dotfiles repository does, is skipped, because what a person installs under their home, such
+/// as in ~/.local/bin, is theirs.
 fn untrusted(
     here: &std::path::Path,
     home: Option<std::path::PathBuf>,
@@ -960,7 +973,7 @@ pub(crate) fn run() -> ExitCode {
                 std::env::consts::OS,
                 std::env::consts::ARCH,
                 commit().unwrap_or("unknown, built outside git"),
-                // a broken settings file is told by the commands that use it, not by --version
+                // a broken settings file is reported by the commands that use it, not by --version
                 Cache::locate(
                     &var,
                     settings_file(global.no_config, &var)
@@ -976,7 +989,7 @@ pub(crate) fn run() -> ExitCode {
     if let Some(args::Command::Help(asked)) = &args.command {
         return help::show(&context, &asked.topic, started);
     }
-    // a shell profile loads the script on every start, so no setting fetchloom reads for its
+    // a shell profile loads the script on every start, so no setting that fetchloom reads for its
     // work may stop it
     if let Some(args::Command::Completions(asked)) = &args.command {
         return completions::print(&context, asked, started);
@@ -988,11 +1001,11 @@ pub(crate) fn run() -> ExitCode {
             let error = unusable(folder, &err, std::env::args_os().skip(1), cfg!(windows));
             return finish::<()>(&context, name, Err(error), started);
         }
-        // the folder as the system names it, which a pasted command finds from any folder
+        // the folder as the system names it, so a pasted command works from any folder
         let worked_in = std::env::current_dir().unwrap_or_else(|_| folder.clone());
         crate::suggested::set_directory(crate::suggested::shell_folder_path(&worked_in));
     }
-    // a program the project holds never runs, whichever command reaches for one
+    // no command ever runs a program that the project holds
     if let Ok(here) = std::env::current_dir()
         && let Some(folder) = untrusted(&here, crate::machine::home(&crate::machine::env))
     {
@@ -1007,7 +1020,8 @@ pub(crate) fn run() -> ExitCode {
     };
     settings::warn_misnamed(&context.output, std::env::vars_os().map(|(name, _)| name));
     settings::warn_unread(&context.output, &var);
-    // set and unset read the settings file themselves, so one that would stop a run can be fixed
+    // set and unset read the settings file themselves, so a file that would stop other commands
+    // can still be fixed with them
     if let args::Command::Settings(args::Settings {
         action: Some(action),
     }) = &command
@@ -1033,8 +1047,8 @@ pub(crate) fn run() -> ExitCode {
     execute(context, Some(command), started)
 }
 
-/// the mirror of huggingface.co `HF_ENDPOINT` names, and the mirrors `given` and the settings
-/// name, among which mirror-only mode counts that mirror.
+/// reads the mirror of huggingface.co that `HF_ENDPOINT` names, then the mirrors `given` and the
+/// settings name. mirror-only mode counts the huggingface mirror among them.
 fn read_mirrors(
     context: &mut Context,
     given: &[String],
@@ -1049,11 +1063,15 @@ fn read_mirrors(
 fn execute(context: Context, command: Option<args::Command>, started: Instant) -> ExitCode {
     crate::threads::remember_processors();
     crate::place::remember_synced();
-    // as the md5 lanes do, a run kept to one thread, or lean, keeps each hash's reads on its own
+    // a run kept to one thread, or lean, keeps each hash's reads on its own thread, as the md5
+    // lanes do
     if context.threads.limit(context.settings.hash_workers()) > 1 {
         crate::digest::read_ahead();
     }
     let name = command.as_ref().map(args::Command::name);
+    if let Some(error) = context.settings.machine.too_few_open_files() {
+        return finish::<()>(&context, name, Err(error), started);
+    }
     let context = Arc::new(context);
     let runtime = match command_runtime(&context) {
         Ok(runtime) => runtime,
@@ -1083,8 +1101,8 @@ fn execute(context: Context, command: Option<args::Command>, started: Instant) -
         match offered {
             Some((Ok(true), command)) => {
                 outcome = dispatch(&context, command, Instant::now());
-                // signed in, the command is not offered a sign-in again; a key kept out of files,
-                // which `fetchloom auth` cannot show, is the one this refusal came with
+                // after signing in, the command is not offered a sign-in again. a key kept out of
+                // files, which `fetchloom auth` cannot show, is the one this refusal came with
                 if let Some(again) = context.refusal().filter(|again| !again.told) {
                     let error = with_key(again.error, "the key you signed in with", None);
                     context.output.error(&error);
@@ -1095,7 +1113,7 @@ fn execute(context: Context, command: Option<args::Command>, started: Instant) -
             Some((Err(error), _)) => {
                 let error = stop_named(error, context.output.stopped_by());
                 context.output.error(&error);
-                // a stop at the offer exits as every stop does; a no keeps the refusal's own code
+                // a stop at the offer exits as every stop does. a no keeps the refusal's own code
                 if error.kind == Kind::Interrupted {
                     outcome = ExitCode::from(error.kind.exit_code());
                 }
@@ -1110,8 +1128,8 @@ fn execute(context: Context, command: Option<args::Command>, started: Instant) -
     outcome
 }
 
-/// ends the run, its error told as any other's, once windows never finishes giving a file its
-/// name: no kill ends the thread stuck in that call, so the run cannot wait for it.
+/// ends the run, with its error printed like any other, once windows never finishes giving a
+/// file its name. no kill ends the thread stuck in that call, so the run cannot wait for it.
 fn end_at_a_stall(context: &Arc<Context>, name: Option<&'static str>, started: Instant) {
     let context = Arc::clone(context);
     crate::volume::stall::when_stalled(move |error| {
@@ -1122,12 +1140,9 @@ fn end_at_a_stall(context: &Arc<Context>, name: Option<&'static str>, started: I
     });
 }
 
-/// how long the end of a run on windows waits for the runtime's threads to exit. 1,920 measured
-/// runs let go within 10.1 ms; a stopped run whose scan still runs ends this much after `Stopped`.
-const EXIT_WAIT: Duration = Duration::from_millis(25);
-
-/// ends `runtime`. on windows it waits at most `wait` for its threads, since returning from main
-/// ends them wherever they are, and one ended holding a lock `-vv`'s logging takes hung the run.
+/// ends `runtime`. on windows it waits at most `wait` for the runtime's threads. returning from
+/// main ends them wherever they are, and a thread ended while holding a lock that `-vv` logging
+/// takes once hung the run.
 fn end_runtime(runtime: tokio::runtime::Runtime, wait: Duration) {
     if cfg!(windows) {
         runtime.shutdown_timeout(wait);
@@ -1142,14 +1157,14 @@ pub(crate) fn definition() -> clap::Command {
     <args::Args as clap::CommandFactory>::command()
 }
 
-/// what fetchloom does and the welcome, which the manual page describes it with.
+/// what fetchloom does, plus the welcome. the manual page describes the program with it.
 #[cfg(test)]
 pub(crate) fn description() -> String {
     format!("{}\n\n{}", args::ABOUT, args::WELCOME)
 }
 
-/// commands after which the cache may remind a person what no project needs: they change what
-/// projects need, and a dry run changes nothing at all.
+/// commands after which the cache may remind a person of what no project needs. they change what
+/// projects need, but a dry run changes nothing.
 fn reminds(command: &args::Command) -> bool {
     match command {
         args::Command::Add(args) => !args.dry.dry_run,
@@ -1162,7 +1177,7 @@ fn reminds(command: &args::Command) -> bool {
     }
 }
 
-/// whether `command` moves, hashes or places data, so `-v` starts it with what it spends.
+/// whether `command` moves, hashes or places data, so `-v` starts it by printing what it spends.
 fn spends(command: &args::Command) -> bool {
     matches!(
         command,
@@ -1354,10 +1369,11 @@ fn alone(context: &Arc<Context>, started: Instant) -> ExitCode {
     about(context, &pinned, &below, started)
 }
 
-/// asks before a large download, `size` about as large where a listing rounds it, or one the
-/// cache's disk may lack room for, `room` being the cache folder and the bytes needed on its disk.
-/// `yes` answers it; with no terminal it stops and names the flag. true when a person said yes to
-/// going on without room, which covers the size too.
+/// asks before a download that is large past `above`, or that the cache's disk may lack room
+/// for. `size` is the download's size, about as large as a listing rounds it, and `room` is the
+/// cache folder with the bytes needed on its disk. `yes` answers the question, and with no
+/// terminal the run stops and names the flag. it returns true when a person said yes to going on
+/// without room, which also covers the size.
 fn confirm(
     output: &Output,
     yes: bool,
@@ -1377,7 +1393,7 @@ fn confirm(
     )
 }
 
-/// [`confirm`], with `doing` naming what needs the room, as downloading and unpacking does.
+/// [`confirm`], with `doing` naming what needs the room, such as downloading or unpacking.
 fn confirm_doing(
     output: &Output,
     yes: bool,
@@ -1402,8 +1418,9 @@ fn confirm_doing(
     ask(output, yes, what, &size.words(), above).map(|()| false)
 }
 
-/// asks whether to go on `doing` what needs `needed` bytes on the disk holding `cache`, which has
-/// `free`. a disk that compresses can hold more than it tells, so a person may say yes.
+/// asks whether to go on with `doing`, which needs `needed` bytes on the disk holding `cache`.
+/// the disk has `free` bytes. a disk that compresses can hold more than it reports, so a person
+/// may say yes.
 fn ask_room(
     output: &Output,
     doing: &str,
@@ -1420,8 +1437,8 @@ fn ask_room(
     )
 }
 
-/// [`ask_room`] on the disk holding `place`, as `the cache at ~/.cache/fetchloom` names it, with
-/// `help` for a run no one can answer.
+/// [`ask_room`] on the disk holding `place`, a phrase such as `the cache at ~/.cache/fetchloom`.
+/// `help` is what a run that no one can answer says.
 fn ask_room_on(
     output: &Output,
     doing: &str,
@@ -1447,7 +1464,7 @@ fn ask_room_on(
 fn shortage(doing: &str, (needed, free): (u64, u64), place: &str) -> String {
     let needs = units::size(needed);
     let mut has = units::size(free);
-    // sizes that round alike would read as a contradiction, so the gap is said instead
+    // sizes that round to the same text would read as a contradiction, so the gap is given instead
     if has == needs {
         has = format!(
             "{} less than that",
@@ -1457,14 +1474,14 @@ fn shortage(doing: &str, (needed, free): (u64, u64), place: &str) -> String {
     format!("{doing} needs at least {needs} on the disk holding {place}, which has {has} free")
 }
 
-/// warns, for a run told `--yes`, that `doing` may lack room on the disk holding `place`: free
-/// space is an estimate on network disks and under quotas, so the run goes on.
+/// warns, for a run told `--yes`, that `doing` may lack room on the disk holding `place`. free
+/// space is only an estimate on network disks and under quotas, so the run goes on.
 fn warn_short(output: &Output, doing: &str, room: (u64, u64), place: &str) {
     output.warn(Warning::SpaceShort, &shortage(doing, room, place));
 }
 
-/// asks whether to download `what`, which needs `size`, past `above`, the `ask_above` setting, as
-/// [`confirm`] does.
+/// asks whether to download `what`, which needs `size`, when it is past `above` (the `ask_above`
+/// setting). it answers like [`confirm`].
 fn ask(output: &Output, yes: bool, what: &str, size: &str, above: u64) -> Result<(), Error> {
     if yes {
         return Ok(());
@@ -1500,7 +1517,7 @@ fn command_runtime(context: &Arc<Context>) -> Result<tokio::runtime::Runtime, Er
     })
     .map_err(|err| Error::io("could not start", &err))?;
     let mut signal = Box::pin(tokio::signal::ctrl_c());
-    // polling once installs the OS listener before a synchronous scan can occupy this thread
+    // polling once installs the OS signal listener before a synchronous scan can occupy this thread
     let already_stopped = runtime
         .block_on(std::future::poll_fn(|cx| {
             std::task::Poll::Ready(match signal.as_mut().poll(cx) {
@@ -1534,8 +1551,9 @@ fn command_runtime(context: &Arc<Context>) -> Result<tokio::runtime::Runtime, Er
     Ok(runtime)
 }
 
-/// passes each ctrl-c on to `heard`: the first, which `first` listens for from before the work
-/// started, or at once when it came `already`, then each one after it.
+/// passes each ctrl-c on to `heard`. the first one is awaited through `first`, which started
+/// listening before the work did, or counts at once when it came `already`. each later ctrl-c
+/// follows.
 async fn pass_on_ctrl_c(
     first: impl Future<Output = std::io::Result<()>>,
     already: bool,
@@ -1546,7 +1564,7 @@ async fn pass_on_ctrl_c(
     }
 }
 
-/// passes each SIGTERM, as a scheduler sends a job it ends, on to `heard`. tokio keeps the handler
+/// passes each SIGTERM on to `heard`. a scheduler sends one to end a job. tokio keeps the handler
 /// for the rest of the process, so a SIGTERM stops the work as a ctrl-c does.
 #[cfg(unix)]
 fn listen_for_terminate(
@@ -1566,16 +1584,16 @@ fn listen_for_terminate(
     }
 }
 
-/// what a first ctrl-c does, as [`Stop::hear`] decides, told through `tell` only after, so the work
-/// sees a stop by the time `Stopping` shows.
+/// what a first ctrl-c does, as [`Stop::hear`] decides. `tell` runs only after that, so the work
+/// sees the stop by the time `Stopping` shows.
 fn first_ctrl_c(stop: &Stop, tell: impl FnOnce(Heard)) -> Heard {
     let heard = stop.hear();
     tell(heard);
     heard
 }
 
-/// a first `interrupt`, told on `output` in words that name a second one, while every other line
-/// waits, so none that the stopping work tells comes before `Stopping`.
+/// handles a first `interrupt`. `output` says so in words that name a second one, and every
+/// other line waits, so no line from the stopping work comes before `Stopping`.
 fn heard_first(stop: &Stop, output: &Output, interrupt: Interrupt) -> Heard {
     output.interrupted_by(interrupt);
     let mut alone = output.alone();
@@ -1586,8 +1604,8 @@ fn heard_first(stop: &Stop, output: &Output, interrupt: Interrupt) -> Heard {
     })
 }
 
-/// what ctrl-c and SIGTERM do: at the first interrupt `heard`, `stopping` asks the work to wind
-/// down, told as that interrupt; at the next of either, `quitting` ends the run now.
+/// what ctrl-c and SIGTERM do. at the first interrupt `heard`, `stopping` asks the work to wind
+/// down and says which interrupt it was. at the next one of either, `quitting` ends the run now.
 async fn interrupts(
     mut heard: tokio::sync::mpsc::UnboundedReceiver<Interrupt>,
     stopping: impl FnOnce(Interrupt),
@@ -1608,23 +1626,24 @@ fn block_on<T>(
     let runtime = tokio::runtime::Handle::try_current()
         .map_err(|err| Error::new(Kind::LocalIo, format!("cannot run the command: {err}")))?;
     let outcome = runtime.block_on(command);
-    // a command that stopped says itself what it left behind
+    // a command that was stopped has already said what it left behind
     if outcome
         .as_ref()
         .is_err_and(|error| error.kind == Kind::Interrupted)
     {
         return outcome;
     }
-    // work a stop cut short ends as stopped, even if it ended well, unless the command marked it as
-    // finishing; a stop asked between its last look for one and that mark leaves the work done
+    // work that a stop cut short ends as stopped, even if it ended well, unless the command marked
+    // it as finishing. a stop asked between its last look for one and that mark leaves the work
+    // done
     context.stop.check_unfinished()?;
     outcome
 }
 
-/// what a command on a blocking thread does to files, which decides what a stop does to it.
+/// what a command on a blocking thread does to files. it decides what a stop does to the command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Effect {
-    /// reads alone, so a stop returns at once and leaves the scan to end with the process.
+    /// only reads, so a stop returns at once and leaves the scan to end with the process.
     Reads,
     /// writes, so a stop waits for the work to see it and remove what it started. a second
     /// ctrl-c still ends the run at once.
@@ -1657,7 +1676,7 @@ async fn on_its_thread<T: Send + 'static>(
     }
 }
 
-/// what a command on its own thread returned, or why it ended without returning.
+/// what a command on its own thread returned, or an error saying why it ended without returning.
 fn ended<T>(outcome: Result<Result<T, Error>, tokio::task::JoinError>) -> Result<T, Error> {
     outcome.map_err(|err| {
         Error::new(
@@ -1694,8 +1713,8 @@ fn finish<T: Serialize>(
         context.output.retell();
     }
     if let Err(error) = &outcome {
-        // a person who can answer the offer to sign in reads it first; `-q` tells the error
-        // above it, as without the offer
+        // a person who can answer the sign-in offer reads it first. `-q` prints the error above
+        // it, as it would without the offer
         let offered = error.need.is_some() && context.output.can_ask();
         let told = !offered || !context.output.shows_items();
         if told {
@@ -1721,10 +1740,10 @@ fn finish<T: Serialize>(
     }
 }
 
-/// `error`, when it is a stop a SIGTERM asked, saying so rather than that a person asked, as in
-/// `stopped by a SIGTERM while talking to zenodo.org`. any other error stays as it is.
+/// `error`, with a stop that a SIGTERM caused named as such instead of as a person's request, as
+/// in `stopped by a SIGTERM while talking to zenodo.org`. any other error stays as it is.
 fn stop_named(mut error: Error, by: Option<Interrupt>) -> Error {
-    // a SIGTERM at a question ends it, though no person chose to cancel, so the stop says so
+    // a SIGTERM at a question ends it though no person chose to cancel, so the message says so
     if error.kind == Kind::Interrupted
         && by == Some(Interrupt::Terminate)
         && let Some(what) = error.cancelled.take()
@@ -1744,8 +1763,9 @@ fn stop_named(mut error: Error, by: Option<Interrupt>) -> Error {
     error
 }
 
-/// `error`, a refusal signing in could lift, when `var` gives a key for its account already: since
-/// signing in is no remedy, [`with_key`] says to check that key. any other error stays as it is.
+/// `error`, when it is a refusal that signing in could lift and `var` already gives a key for its
+/// account. signing in is no remedy then, so [`with_key`] says to check that key. any other error
+/// stays as it is.
 fn with_key_here(error: Error, var: crate::machine::Var<'_>) -> Error {
     let Some(need) = error.need.as_deref() else {
         return error;
@@ -1755,7 +1775,7 @@ fn with_key_here(error: Error, var: crate::machine::Var<'_>) -> Error {
         return error;
     };
     let named = found.origin.named();
-    // a detail that names the key already, as one saying it went with the request, is enough
+    // a detail that already names the key, such as one saying it went with the request, is enough
     let key = if error.details.iter().any(|line| line.starts_with(&named)) {
         "the key".to_owned()
     } else {
@@ -1768,9 +1788,10 @@ fn with_key_here(error: Error, var: crate::machine::Var<'_>) -> Error {
     with_key(error, &key, Some(&check))
 }
 
-/// `error`, a refusal signing in could lift, refused with `key`: its help says the key was refused
-/// or has no access, then `check`, and only a need for terms to accept stays. a key went, so it is
-/// `auth.required`, even where a source that hides a name it does not know answered alike.
+/// `error`, a refusal that signing in could lift, when it was refused with `key`. its help says
+/// the key was refused or has no access, then gives `check`. only a need for terms to accept
+/// stays. a key was sent, so the kind becomes `auth.required` even where a source that hides the
+/// names it does not know answered the same way.
 fn with_key(mut error: Error, key: &str, check: Option<&str>) -> Error {
     let Some(need) = error.need.as_deref() else {
         return error;
@@ -1792,7 +1813,7 @@ fn with_key(mut error: Error, key: &str, check: Option<&str>) -> Error {
     error.help(help)
 }
 
-/// how much of the story `-q` and `-v` ask for.
+/// how much output `-q` and `-v` ask for.
 fn level(quiet: bool, verbose: u8) -> Level {
     match (quiet, verbose) {
         (true, _) => Level::Quiet,
@@ -1807,7 +1828,7 @@ mod tests {
     use super::*;
 
     thread_local! {
-        /// the cache a unit test's commands open, set by the test, so none reaches the cache of
+        /// the cache a unit test's commands open, set by the test. no test reaches the cache of
         /// the machine running it, which other runs hold and which would list the test's project.
         pub(super) static CACHE: std::cell::RefCell<Option<std::path::PathBuf>> =
             const { std::cell::RefCell::new(None) };
@@ -1831,7 +1852,7 @@ mod tests {
     }
 
     /// a disk short by less than the sizes' last digit says by how much, so a refusal never reads
-    /// "needs at least 4.0 GiB ... which has 4.0 GiB free"; one short by more reads as before.
+    /// "needs at least 4.0 GiB ... which has 4.0 GiB free". a disk short by more reads as before.
     #[test]
     fn a_shortage_the_sizes_round_away_names_the_gap() {
         let place = "the data folder at R:\\p\\data";
@@ -1860,9 +1881,9 @@ mod tests {
     }
 
     /// windows calls a working folder whose name holds a character it refuses invalid, as it does
-    /// a path too long, so the character is named, and a `"` left by a backslash before a closing
-    /// quote, with the words it took, is told as that slip with the line meant. only a name with
-    /// none of them is too long.
+    /// a path that is too long. so the error names the character. a `"` left by a backslash before
+    /// a closing quote is told as that slip, with the words it took and the line meant. only a
+    /// name with none of these is too long.
     #[test]
     fn a_folder_windows_refuses_names_its_character_not_its_length() {
         let invalid = std::io::Error::from(std::io::ErrorKind::InvalidFilename);

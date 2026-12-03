@@ -71,14 +71,14 @@ pub(crate) struct Output {
     json: bool,
     bars: Option<MultiProgress>,
     /// lines told while a person answers a question, written once the answer is in. every line goes
-    /// out holding it, so a first ctrl-c holding it keeps all others back.
+    /// out while holding this lock, so a first ctrl-c that takes it keeps all other lines back.
     held: Arc<Mutex<Option<Vec<String>>>>,
     /// taken while a question waits, so two never share the terminal.
     question: Mutex<()>,
-    /// set when a question's read gave ctrl-c: the key, or a signal from another process, as
-    /// `kill -INT` sends, which cuts the read short and reads as that key. such a signal can end
-    /// the question before its stop is heard, and that stop then tells no `Stopping` line, since
-    /// the question says what it cancelled.
+    /// set when a question's read ended with ctrl-c, either the key or a signal from another
+    /// process such as `kill -INT`. the signal cuts the read short and reads as that key. it can
+    /// end the question before its stop is heard, and that stop then tells no `Stopping` line,
+    /// since the question says what it cancelled.
     cut: AtomicBool,
     warnings: Mutex<Vec<Warned>>,
     failed: Mutex<Option<Error>>,
@@ -86,36 +86,35 @@ pub(crate) struct Output {
     hints: bool,
     /// whether plain progress lines still go to stderr beside `--json`, as `--progress` asks.
     progress: bool,
-    /// whether the run was asked to leave data.lock as it is, as `--locked` asks, so no fix may
-    /// change it.
+    /// whether `--locked` asked the run to leave data.lock as it is, so no fix may change it.
     locked: AtomicBool,
     /// set at the first ctrl-c, so every bar says the run is stopping.
     stopping: Arc<AtomicBool>,
-    /// whether the interrupt heard last was the SIGTERM a scheduler sends, so the lines told for
-    /// it say what a second SIGTERM does rather than ctrl-c.
+    /// whether the interrupt heard last was a SIGTERM from a scheduler, so its lines say what a
+    /// second SIGTERM does rather than ctrl-c.
     terminated: AtomicBool,
     /// the interrupt whose `Stopping` was told first, which the stop it asked names.
     stopped_by: std::sync::OnceLock<Interrupt>,
     /// whether report rows on stdout take color, which stdout decides apart from stderr.
     report_color: bool,
-    /// whether the `--json` document is indented for a person, as at a terminal; a program
-    /// reading a pipe gets it on one line.
+    /// whether the `--json` document is indented for a person at a terminal. a program reading a
+    /// pipe gets it on one line.
     indented: bool,
     /// every bar made, so a first ctrl-c redraws each at once to say it is stopping.
     drawn: Mutex<Vec<indicatif::WeakProgressBar>>,
     /// how long work that is usually quick goes untold at a terminal.
     untold: Duration,
-    /// how long a batch runs before its first plain line, or none when a test turns off what only
+    /// how long a batch runs before its first plain line. none when a test turns off what only
     /// the machine's speed decides: those lines, and a slow disk's time in a download's closing line.
     moment: Option<Duration>,
-    /// the last closing line, such as `Added iris`, and whether a finishing ctrl-c came after it: a
-    /// terminal drops what it had not yet shown at a ctrl-c, so the line is told again at the end.
+    /// the last closing line, such as `Added iris`, and whether a finishing ctrl-c came after it.
+    /// a terminal drops what it had not yet shown at a ctrl-c, so the line is told again at the end.
     closing: Mutex<(Option<String>, bool)>,
-    /// what this run said once, by key: a line many paths reach, such as each open of the cache,
-    /// that a run says only the first time.
+    /// what this run said once, by key. a line many paths reach, such as each open of the cache,
+    /// is said only the first time.
     once: Mutex<std::collections::HashSet<String>>,
-    /// lines told only once another line follows, as a dry run's `Would start`, which a run that
-    /// fails first never says.
+    /// lines told only once another line follows, such as a dry run's `Would start`. a run that
+    /// fails first never says them.
     pending: Mutex<Vec<String>>,
     /// every line told, in the order it went out, for tests.
     #[cfg(test)]
@@ -123,24 +122,24 @@ pub(crate) struct Output {
     /// the verb and what of each [`Output::lasting`] made, in order, for tests.
     #[cfg(test)]
     lasted: Mutex<Vec<String>>,
-    /// reads the width of the terminal stderr goes to as each line is told, which a line wraps at
-    /// between words, so a terminal resized during a run gets lines as wide as it is now; none for
-    /// a pipe, a file or a coding agent.
+    /// reads the width of the terminal stderr goes to as each line is told, so a terminal resized
+    /// during a run gets lines as wide as it is now. a line wraps between words at that width.
+    /// none for a pipe, a file or a coding agent.
     columns: Option<Width>,
-    /// reads the width of stdout where a person reads both streams at a terminal, which a report's
-    /// row wraps at between words, as a story line does; none where a script reads stdout.
+    /// reads the width of stdout where a person reads both streams at a terminal. a report's row
+    /// wraps between words at that width, as a story line does. none where a script reads stdout.
     answer_columns: Option<Width>,
-    /// the words withheld from the commands rows on stdout name, so every row of the run gives
-    /// one name one placeholder, said once.
+    /// the words withheld from the commands that rows on stdout name, so every row of the run
+    /// gives one name one placeholder, said once.
     withheld: Mutex<crate::suggested::Withheld>,
     /// when the command started: an import's bars wait until it has lasted [`Output::untold`].
     started: Instant,
-    /// an import's bars waiting for that moment, each to join the terminal's bars at its time,
+    /// an import's bars waiting for that moment. each joins the terminal's bars at its time,
     /// where bars draw.
     joining: Option<Arc<progress::Joining>>,
 }
 
-/// the output while a first ctrl-c is decided and told, from [`Output::alone`]: every other line
+/// the output while a first ctrl-c is decided and told, from [`Output::alone`]. every other line
 /// waits until it is dropped, so a line told by work that sees the stop never comes first.
 pub(crate) struct Alone<'a> {
     output: &'a Output,
@@ -148,8 +147,8 @@ pub(crate) struct Alone<'a> {
 }
 
 impl Alone<'_> {
-    /// says that a first ctrl-c or SIGTERM was heard, and what a second one does. every bar says
-    /// it is stopping from then on.
+    /// says that a first ctrl-c or SIGTERM was heard, and what a second one does. from then on,
+    /// every bar says it is stopping.
     pub(crate) fn stopping(&mut self) {
         let output = self.output;
         output.stopping.store(true, Ordering::Relaxed);
@@ -192,7 +191,7 @@ impl Alone<'_> {
     }
 
     /// says that a first ctrl-c or SIGTERM came once every byte of `count` downloads was in and
-    /// the disk only keeps them, so the run finishes rather than download them again next time.
+    /// the disk only keeps them. the run finishes rather than download them again next time.
     pub(crate) fn finishing_downloads(&mut self, count: usize) {
         let which = if count == 1 {
             "the download is"
@@ -229,8 +228,8 @@ pub(crate) struct Lasting {
 }
 
 impl Lasting {
-    /// what says whether the work's plain lines said what it does, for a step that says it first,
-    /// after which its live line tells only its time.
+    /// whether the work's plain lines already said what it does. a step that says it first then
+    /// tells only its time on its live line.
     pub(crate) fn begun(&self) -> Begun {
         self.ticker.begun().naming(self.setup.told())
     }
@@ -298,9 +297,10 @@ pub(crate) struct Runnable {
 
 /// the first `fetchloom` command quoted in `help`, without its backticks, when a script may run it
 /// as the next step. json-output.md's `errors[].fix` lists what never is: an example, a guess, a
-/// person's choice, one of the ways offered with `or`, under `locked` a write to data.lock, or a
-/// command this run did not write itself, as `written` tells, such as one a name from a project
-/// file or a server spells out between backticks, or the command that failed, given back.
+/// person's choice, one of the ways offered with `or`, a write to data.lock under `locked`, and a
+/// command this run did not write itself, as `written` tells. that covers a command a name from
+/// a project file or a server spells out between backticks, and the command that failed, given
+/// back.
 fn fix(
     help: &str,
     locked: bool,
@@ -349,9 +349,10 @@ fn fix(
     None
 }
 
-/// whether the clause of `help` holding the quoted command at byte `at` offers a choice of ways:
-/// `or` after a comma, at its start, or between two quoted commands. a clause ends at `.`, `:`,
-/// `;` or `?`, so an `or` in a reason before it, as "was refused, or has no access", offers none.
+/// whether the clause of `help` holding the quoted command at byte `at` offers a choice of ways.
+/// that is an `or` after a comma, at the clause's start, or between two quoted commands. a clause
+/// ends at `.`, `:`, `;` or `?`, so an `or` in a reason before it, as in "was refused, or has no
+/// access", offers none.
 fn offers_choice(help: &str, at: usize) -> bool {
     const ENDS: [&str; 4] = [". ", ": ", "; ", "? "];
     // what backticks quote is blanked, byte for byte, so only the prose is read
@@ -453,8 +454,8 @@ impl Output {
         output
     }
 
-    /// records that this run says what `key` names, a line it says once however many paths reach
-    /// it: whether it had not said it yet.
+    /// records that this run says what `key` names. a line many paths reach is said only once, so
+    /// this returns whether the run had not said it yet.
     pub(crate) fn once(&self, key: &str) -> bool {
         self.once
             .lock()
@@ -470,8 +471,8 @@ impl Output {
             .contains(key)
     }
 
-    /// [`Output::step`] told only once another line follows, before it, so a run that fails
-    /// first never says it: what a dry run would do before what it would do first.
+    /// [`Output::step`] told only once another line follows, and just before that line. a run
+    /// that fails first never says it.
     pub(crate) fn step_before_next(&self, verb: &str, text: &str) {
         if self.tells(Level::Normal) {
             let line = verb_line(verb, text, verb_color(verb), self.style.color);
@@ -489,16 +490,16 @@ impl Output {
         }
     }
 
-    /// a step in `tone`, which its caller chooses where the verb alone would read wrong: a step
-    /// still running is work, and one that discards a person's own bytes asks for attention.
+    /// a step in `tone`. the caller picks it where the verb alone would read wrong: a step still
+    /// running is work, and one that discards a person's own bytes asks for attention.
     pub(crate) fn step_in(&self, verb: &str, text: &str, tone: Tone) {
         if self.tells(Level::Normal) {
             self.line(&verb_line(verb, text, tone, self.style.color));
         }
     }
 
-    /// says at once that work `verb` and `what` name begins, as a step still running, unless the
-    /// plain lines of the work `begun` belongs to said so first, which then never say it.
+    /// says at once that the work `verb` and `what` name begins, as a step still running. it says
+    /// nothing if the plain lines of the work `begun` belongs to said so first.
     pub(crate) fn beginning(&self, begun: &Begun, verb: &str, what: &str) {
         if self.tells(Level::Normal) && begun.first() {
             self.step_in(verb, what, Tone::Work);
@@ -561,13 +562,13 @@ impl Output {
         self.warn_detailed(kind, text, None, std::iter::empty::<&str>());
     }
 
-    /// a warning and what to do about it, the help on a line of its own as an error's is, so
-    /// neither runs long. `--json` gives the help a field of its own.
+    /// a warning and what to do about it. the help goes on a line of its own, as an error's does,
+    /// so neither runs long. `--json` gives the help a field of its own.
     pub(crate) fn warn_with(&self, kind: Warning, text: &str, help: &str) {
         self.warn_detailed(kind, text, Some(help), std::iter::empty::<&str>());
     }
 
-    /// a warning with the paths or names it is about, which `--json` lists in its `details`. a
+    /// a warning with the paths or names it is about. `--json` lists them in its `details`; a
     /// person reads them, if at all, in the lines its caller tells under it.
     pub(crate) fn warn_detailed(
         &self,
@@ -576,8 +577,8 @@ impl Output {
         help: Option<&str>,
         details: impl IntoIterator<Item = impl std::fmt::Display>,
     ) {
-        // a name no command here can hold safely is told on a line of its own, once for the
-        // message, its details and its help, by one placeholder in all of them
+        // a name no command here can hold safely gets one placeholder in the message, its details
+        // and its help, and is told once on a line of its own
         let details: Vec<String> = details
             .into_iter()
             .map(|detail| detail.to_string())
@@ -724,8 +725,8 @@ impl Output {
         self
     }
 
-    /// keeps the plain progress lines on stderr under `--json`, as `--progress` asks, so a
-    /// script that reads the one document still shows a person how a long run goes.
+    /// keeps the plain progress lines on stderr under `--json`, as `--progress` asks. a script that
+    /// reads the one document still shows a person how a long run goes.
     pub(crate) fn with_progress(mut self, on: bool) -> Self {
         self.progress = on;
         self
@@ -753,8 +754,8 @@ impl Output {
         }
     }
 
-    /// [`Output::hint`] told only once another line follows, after the lines waiting so, as
-    /// [`Output::step_before_next`] tells them.
+    /// [`Output::hint`] told only once another line follows, queued after the lines
+    /// [`Output::step_before_next`] already holds.
     pub(crate) fn hint_before_next(&self, text: &str) {
         if self.shows_hints() {
             let line = hint_line(text, self.style.color);
@@ -832,8 +833,8 @@ impl Output {
     }
 
     /// the arrow fetchloom writes between a value and the one that replaced it, as in `not set →
-    /// 5`: `->` where only ascii shows. a line takes it as it is made, since [`shown`] leaves alone
-    /// the arrow a name holds, as `x→y.csv` in a command a line suggests.
+    /// 5`, or `->` where only ascii shows. a line takes it as it is made, since [`shown`] leaves
+    /// alone an arrow inside a name, such as `x→y.csv` in a command a line suggests.
     pub(crate) fn arrow(&self) -> &'static str {
         if self.style.unicode { "\u{2192}" } else { "->" }
     }
@@ -850,8 +851,9 @@ impl Output {
         self.answer_columns.and_then(|read| read())
     }
 
-    /// one match of a search: what to type, padded to `pad`, then its padded title and dim facts,
-    /// the facts on a line of their own when `below`. a narrow terminal cuts the end, not the name.
+    /// one match of a search: what to type, padded to `pad`, then its padded title and dim facts.
+    /// the facts go on a line of their own when `below`. a narrow terminal cuts the end, not the
+    /// name.
     pub(crate) fn candidate(
         &self,
         typed: &str,
@@ -912,9 +914,9 @@ impl Output {
     }
 
     /// one match of a search whose title has no room beside what to type, as a paper's on a
-    /// narrow terminal: the title on a line of its own under it, then its dim facts, without the
-    /// spaces that line sizes up in a column. `narrow` says some match's id has no room past the
-    /// verb column, so every match's id starts near the edge and what is under it just past.
+    /// narrow terminal. the title goes on a line of its own under it, then its dim facts, without
+    /// the spaces that line sizes up in a column. `narrow` says some match's id has no room past
+    /// the verb column. every match's id then starts near the edge, and what is under it just past.
     pub(crate) fn candidate_under(&self, typed: &str, title: &str, facts: &str, narrow: bool) {
         if !self.tells(Level::Normal) {
             return;
@@ -957,9 +959,9 @@ impl Output {
         }
     }
 
-    /// the lines an answer of `text` takes on stdout: a name no command here can hold safely
-    /// given its placeholder, the same one every row of the run gives it, and the first row that
-    /// shows it followed by a line saying which name it stands for.
+    /// the lines an answer of `text` takes on stdout. a name no command here can hold safely is
+    /// given its placeholder, the same one every row of the run gives it. the first row that
+    /// shows it is followed by a line saying which name it stands for.
     fn answered(&self, text: &str) -> Vec<String> {
         let mut withheld = self.withheld.lock().unwrap_or_else(PoisonError::into_inner);
         let (shown, named) = withheld.place(text, &[]);
@@ -1034,10 +1036,10 @@ impl Output {
         bar
     }
 
-    /// a bar for a step of work that usually ends in a moment, as an import's copying: it joins
+    /// a bar for a step of work that usually ends in a moment, as an import's copying. it joins
     /// the terminal's bars once the command has lasted [`Output::untold`] since it started,
-    /// whatever came before the step, and at once when that has passed, so work that ends within
-    /// the moment draws no frame. hidden unless a person is watching the terminal.
+    /// whatever came before the step, or at once if that has passed. work that ends within the
+    /// moment draws no frame. hidden unless a person is watching the terminal.
     pub(crate) fn short_bar(&self, verb: &'static str, message: String) -> Bar {
         let (Some(bars), Some(joining)) = (&self.bars, &self.joining) else {
             return self.bar(verb, message);
@@ -1056,10 +1058,10 @@ impl Output {
         self.remember(bar)
     }
 
-    /// a bar for one download of a batch whose own bar counts them all: it joins the terminal's
+    /// a bar for one download of a batch whose own bar counts them all. it joins the terminal's
     /// bars once the download has lasted `after`, so a batch of quick files keeps one steady line
-    /// rather than a bar for each file that comes and goes many times a second. hidden unless a
-    /// person is watching the terminal.
+    /// instead of a bar per file that comes and goes many times a second. hidden unless a person
+    /// is watching the terminal.
     pub(crate) fn bar_after(&self, verb: &'static str, message: String, after: Duration) -> Bar {
         let (Some(bars), Some(joining)) = (&self.bars, &self.joining) else {
             return self.bar(verb, message);
@@ -1083,8 +1085,8 @@ impl Output {
             .unwrap_or_default()
     }
 
-    /// [`Output::wait`], its bar a [`Output::short_bar`]; its plain lines where no bar shows are the
-    /// same.
+    /// [`Output::wait`] with a [`Output::short_bar`] for its bar. its plain lines, where no bar
+    /// shows, are the same.
     pub(crate) fn short_wait(&self, verb: &'static str, what: String) -> Wait {
         Wait {
             _bar: self.short_bar(verb, what.clone()),
@@ -1118,8 +1120,8 @@ impl Output {
         }
     }
 
-    /// work that is usually quick but grows with its size, such as placing many files: a live line
-    /// once it lasts a second, or where no bar shows, a long batch's plain lines.
+    /// work that is usually quick but grows with its size, such as placing many files. it shows a
+    /// live line once it lasts a second, or, where no bar shows, a long batch's plain lines.
     pub(crate) fn lasting(&self, verb: &'static str, what: String) -> Lasting {
         #[cfg(test)]
         self.lasted
@@ -1133,8 +1135,8 @@ impl Output {
     }
 
     /// [`Output::lasting`] for work a command reaches after other steps, as an import's walk of its
-    /// folder: the live line shows once the command, not the work, has lasted [`Output::untold`],
-    /// at once when it already has, so a person hears of the work about a second after pressing
+    /// folder. the live line shows once the command, not the work, has lasted [`Output::untold`],
+    /// or at once if it already has. a person hears of the work about a second after pressing
     /// enter, whatever came before it.
     pub(crate) fn lasting_from_start(&self, verb: &'static str, what: String) -> Lasting {
         self.lasting_at(verb, what, Instant::now())
@@ -1154,8 +1156,8 @@ impl Output {
         self.bars.is_some()
     }
 
-    /// a wait for another program, which a person may sit through for a while: on a terminal a
-    /// live line that counts its seconds until dropped, elsewhere one line, as a log needs. words
+    /// a wait for another program, which a person may sit through for a while. on a terminal it is
+    /// a live line that counts its seconds until dropped, elsewhere one line, as a log needs. words
     /// too long for the terminal's line are told whole once, wrapped, and the live line under them
     /// counts the seconds alone, so what they say stays after a ctrl-c.
     pub(crate) fn waiting(&self, verb: &'static str, text: &str) -> Bar {
@@ -1183,7 +1185,7 @@ impl Output {
         }
     }
 
-    /// plain lines about a batch where no bar shows it, such as `Downloading 3 files`, beside
+    /// plain lines about a batch where no bar shows it, such as `Downloading 3 files`, and under
     /// `--json` too with `--progress`. `sizes` holds each file's size, or none for one not known.
     pub(crate) fn ticker(
         &self,
@@ -1195,7 +1197,7 @@ impl Output {
     }
 
     /// [`Output::ticker`] for a download batch whose sizes are all known and which takes about
-    /// `time`, which its first line says where the run told no plan, as under `--json`.
+    /// `time`. its first line says the time where the run told no plan, as under `--json`.
     pub(crate) fn ticker_foreseen(
         &self,
         verb: &'static str,
@@ -1255,8 +1257,8 @@ impl Output {
         self.json
     }
 
-    /// what a read of the terminal's stdin waits for, as `-i -`'s links, so it never looks hung:
-    /// told with `-q` too, never with `--json`, as [`Output::read_hidden`]'s prompt is.
+    /// what a read of the terminal's stdin waits for, as `-i -`'s links, told so it never looks
+    /// hung. it is told with `-q` too, never with `--json`, as [`Output::read_hidden`]'s prompt is.
     pub(crate) fn awaiting(&self, text: &str) {
         if !self.json {
             self.line(&plain(text));
@@ -1397,8 +1399,9 @@ impl Output {
         !self.json && self.level >= level
     }
 
-    /// runs `ask`, a question to a person, with the bars cleared and hidden but free to move, since
-    /// suspending them would stall every download's progress until the answer. lines told wait.
+    /// runs `ask`, a question to a person, with the bars cleared and hidden but free to move.
+    /// suspending them would stall every download's progress until the answer. lines told
+    /// meanwhile wait.
     fn asking<R>(&self, ask: impl FnOnce() -> R) -> R {
         let _alone = self.question.lock().unwrap_or_else(PoisonError::into_inner);
         *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some(Vec::new());
@@ -1416,8 +1419,8 @@ impl Output {
         answer
     }
 
-    /// the output for a first ctrl-c or SIGTERM to decide and tell what it does while every other
-    /// line waits, so no line of the stopping work comes before `Stopping`.
+    /// the output for a first ctrl-c or SIGTERM to decide and tell what it does, while every other
+    /// line waits. no line of the stopping work comes before `Stopping`.
     pub(crate) fn alone(&self) -> Alone<'_> {
         Alone {
             output: self,
@@ -1425,8 +1428,8 @@ impl Output {
         }
     }
 
-    /// says which interrupt came last, ctrl-c or a SIGTERM, whose second one the lines told
-    /// from then on name.
+    /// says which interrupt came last, ctrl-c or a SIGTERM. the lines told from then on name its
+    /// second one.
     pub(crate) fn interrupted_by(&self, interrupt: Interrupt) {
         self.terminated
             .store(interrupt == Interrupt::Terminate, Ordering::Relaxed);
@@ -1446,13 +1449,13 @@ impl Output {
     }
 
     /// says that the run finishes after all, as when a stop came after its last look for one but
-    /// before it marked its work as finishing, and what a second ctrl-c or SIGTERM does.
+    /// before it marked its work as finishing. it also says what a second ctrl-c or SIGTERM does.
     pub(crate) fn finishing(&self) {
         self.alone().finishing();
     }
 
-    /// `line`, clearing its own line first at a terminal, which echoes `^C` where its cursor
-    /// waits, at the start of a fresh line unless bars are drawn there.
+    /// `line` with an erase-line escape before it at a terminal, which echoes `^C` where its
+    /// cursor waits, so the line is written over that echo. a pipe gets the line as it is.
     fn over_echo(&self, line: &str) -> String {
         if self.style.interactive {
             format!("\u{1b}[2K{line}")
@@ -1471,8 +1474,8 @@ impl Output {
         }
     }
 
-    /// ends the story at a second ctrl-c: clears the bars, tells in one line that the run quit
-    /// and shows the cursor again, so it leaves the terminal as it found it.
+    /// ends the story at a second ctrl-c. it clears the bars, tells in one line that the run quit
+    /// and shows the cursor again, so the terminal is left as it was found.
     pub(crate) fn quit(&self) {
         self.abandon();
         if self.tells(Level::Normal) {
@@ -1486,8 +1489,8 @@ impl Output {
     }
 
     /// puts back the mode a question holds the terminal in, clears the bars and shows the cursor
-    /// again, for a run that ends at once, as at a second ctrl-c, so it leaves the terminal as it
-    /// found it.
+    /// again, for a run that ends at once, as at a second ctrl-c. the terminal is left as it was
+    /// found.
     pub(crate) fn abandon(&self) {
         raw::release();
         if let Some(bars) = &self.bars {
@@ -1558,8 +1561,8 @@ impl Output {
 }
 
 impl Output {
-    /// one row of a report on stdout, as `mark` draws it on stderr, so a pipe or a file gets the
-    /// rows, the answer `-q` keeps; `--json` prints none.
+    /// one row of a report on stdout, as `mark` draws it on stderr. a pipe or a file gets the rows,
+    /// which are the answer `-q` keeps; `--json` prints none.
     pub(crate) fn report(&self, verb: &str, text: &str) {
         let Some(line) = self.report_text(verb, text) else {
             return;
@@ -1571,8 +1574,8 @@ impl Output {
         }
     }
 
-    /// rows of a report under `verb`, each as [`Output::report`] writes it, written together: a
-    /// write each [`ROWS_AT_ONCE`] bytes rather than a write and a flush a row.
+    /// rows of a report under `verb`, each written as [`Output::report`] writes it. they go out
+    /// together, one write per [`ROWS_AT_ONCE`] bytes rather than a write and a flush per row.
     pub(crate) fn report_all<T: AsRef<str>>(&self, verb: &str, texts: impl IntoIterator<Item = T>) {
         let mut texts = texts.into_iter().peekable();
         if !self.tells(Level::Quiet) || texts.peek().is_none() {
@@ -1593,7 +1596,7 @@ impl Output {
     }
 
     /// writes the rows of `texts` under `verb` to `out`, gathered into writes of at least
-    /// [`ROWS_AT_ONCE`] bytes but the last, each ending with a whole row.
+    /// [`ROWS_AT_ONCE`] bytes, except the last. each write ends with a whole row.
     fn write_rows<T: AsRef<str>>(
         &self,
         out: &mut dyn Write,
@@ -1622,8 +1625,9 @@ impl Output {
         self.report_line(verb, text, self.answer_width())
     }
 
-    /// a report's row as stdout takes it: wrapped between words at `width`, the terminal's, so the
-    /// terminal never wraps one inside a word, and whole for a script.
+    /// a report's row as stdout takes it. at a terminal it wraps between words at `width`, so the
+    /// terminal never wraps one inside a word. for a script, `width` is none and the row stays
+    /// whole.
     fn report_line(&self, verb: &str, text: &str, width: Option<usize>) -> Option<String> {
         self.tells(Level::Quiet).then(|| {
             let line = verb_line(verb, text, difference(verb), self.report_color);
@@ -1706,7 +1710,7 @@ pub(super) fn shown(text: &str, unicode: bool) -> Cow<'_, str> {
     )
 }
 
-/// puts the terminal back as a question found it, for a crash, which ends the run before the
+/// puts the terminal back as a question found it, for a crash. a crash ends the run before the
 /// question lets go of it.
 pub(crate) fn release_terminal() {
     raw::release();
@@ -1715,7 +1719,7 @@ pub(crate) fn release_terminal() {
 /// reads the width a line told on stderr wraps at as it is told.
 pub(crate) type Width = fn() -> Option<usize>;
 
-/// how a line told on stderr finds the width it wraps at between words: that of the terminal
+/// how a line told on stderr finds the width it wraps at between words. that is the terminal
 /// stderr goes to, read as each line is told, or none for a pipe, a file or a coding agent, which
 /// reads each line whole.
 pub(crate) fn story_columns() -> Option<Width> {
@@ -1740,7 +1744,7 @@ fn stdout_columns() -> Option<usize> {
     Some(usize::from(console::Term::stdout().size().1))
 }
 
-/// fetchloom's mark, a pin's head seen from above, and nothing on an ascii terminal; the site's
+/// fetchloom's mark, a pin's head seen from above, and nothing on an ascii terminal. the site's
 /// pin, drawn from the side by `python/build_site.py`, is held to this glyph.
 const PIN: (&str, &str) = ("•", "");
 
@@ -1809,8 +1813,8 @@ fn failure_text(error: &Error, level: Level, color: bool) -> String {
     error_text(error, level, color)
 }
 
-/// a stop the person asked for: a `Stopped` line made from the error's sentence, which every stop
-/// starts with "stopped", its supporting lines dim under it, and its help as a hint.
+/// a stop the person asked for. it is a `Stopped` line made from the error's sentence, which
+/// every stop starts with "stopped", with its supporting lines dim under it and its help as a hint.
 fn stopped_text(error: &Error, color: bool) -> String {
     let style = toned(color, Tone::Warn);
     let dim = paint(color, Paint::new().dimmed());
@@ -1864,10 +1868,10 @@ fn error_text(error: &Error, level: Level, color: bool) -> String {
     text
 }
 
-/// the lines a person reads for the detail `line`, `indent` columns in: two whole SHA-256 or MD5
-/// values compared, as `expected sha256 <a>, got <b>`, one under the other with every digit, to
-/// check against a published checksum, each label on its own line where 80 columns would wrap a
-/// hash. any other line as [`hashes_apart`] shows it.
+/// the lines a person reads for the detail `line`, `indent` columns in. two whole SHA-256 or MD5
+/// values compared, as in `expected sha256 <a>, got <b>`, go one under the other with every digit,
+/// to check against a published checksum. each label gets its own line where 80 columns would
+/// wrap a hash. any other line is shown as [`hashes_apart`] shows it.
 fn readable(line: &str, indent: usize) -> Vec<Cow<'_, str>> {
     const COLUMNS: usize = 80;
     let pair = [64, 32]
@@ -2010,8 +2014,8 @@ fn accented(text: &str, around: Paint, color: bool) -> String {
     shown
 }
 
-/// a step's facts with what it is about, such as a file or a dataset, in bold: the text before
-/// the first `·`, or the whole text when it is one word. the facts after it are dim.
+/// a step's text with what it is about, such as a file or a dataset, in bold. that is the text
+/// before the first `·`, or the whole text when it is one word. the facts after it are dim.
 fn subject(text: &str, color: bool) -> String {
     let bold = paint(color, Paint::new().bold());
     let dim = paint(color, Paint::new().dimmed());
@@ -2037,7 +2041,7 @@ fn write_line(color: bool, text: &str) {
 }
 
 /// `text` with control characters, bidi ones too, as escapes, so a server's text cannot move the
-/// cursor, recolor or reorder words; a table a command lays out escapes each cell before measuring.
+/// cursor, recolor or reorder words. a table a command lays out escapes each cell before measuring.
 pub(crate) fn plain(text: &str) -> Cow<'_, str> {
     crate::name::escaped(text)
 }

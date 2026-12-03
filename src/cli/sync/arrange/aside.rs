@@ -47,9 +47,9 @@ impl AsideAt {
 }
 
 /// deletes each file `--force` moved aside once `in_place` says every file in its stead is in
-/// place, else moves it back, so a failed or stopped replacement leaves it. returns each that
-/// cannot go back, as when a folder took its path, by its hidden name's path in the project, with
-/// the path it had. a stop does not stop this.
+/// place. otherwise it moves the file back, so a failed or stopped replacement leaves it. it
+/// returns each file that cannot go back, as when a folder took its path, by its hidden name's
+/// path in the project, with the path it had. a stop does not stop this.
 pub(super) fn settle_aside(
     project: &Project,
     root: &Path,
@@ -128,7 +128,7 @@ pub(super) fn track_aside(
 }
 
 /// gives each file `--force` moved aside its name back where a run cut off at once left it
-/// hidden and nothing took the name since, in any dataset, and returns those names; with `dry`,
+/// hidden and nothing took the name since, in any dataset, and returns those names. with `dry`,
 /// only the survey sees them back. a record whose hidden file is gone is forgotten, and one whose
 /// name is taken stays, for sync and status to say where the file is.
 pub(crate) fn restore_aside(

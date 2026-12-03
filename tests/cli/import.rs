@@ -1369,7 +1369,7 @@ fn status_says_what_pins_an_import_no_sync_can_pin() -> Result {
 }
 
 /// while an import no sync pins blocks a plain sync, no line of status names a sync that is
-/// refused: what fetchloom placed for a dataset data.lock does not pin is no extra file, a row a
+/// refused. what fetchloom placed for a dataset data.lock does not pin is no extra file, a row a
 /// sync acts on says so without a command, the hints give the order, and `--check` names the
 /// sync of each line's own dataset, which works then.
 #[test]

@@ -1,9 +1,9 @@
-//! a pinned file that no cache, mirror or source gives any more is asked of two public archives:
-//! software heritage by its SHA-256, then the wayback machine for a capture of its link in
-//! data.lock. the pinned hash decides, as for a mirror, so an archive can withhold a file but
-//! never change one. neither is asked about a file this machine could have needed a key for, by
-//! its host or by the cache's mark of a key that came with it before, one on a private network,
-//! offline or in mirror-only mode.
+//! a pinned file that no cache, mirror or source gives any more is asked of two public archives.
+//! software heritage is asked by its SHA-256, then the wayback machine for a capture of its link
+//! in data.lock. the pinned hash decides, as for a mirror, so an archive can withhold a file but
+//! never change one. neither is asked about a file this machine could have needed a key for,
+//! judged by its host or by the cache's mark of a key that came with it before. neither is asked
+//! about a link on a private network, or when the run is offline or in mirror-only mode.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -163,8 +163,9 @@ fn wayback_may_see(link: &Url) -> bool {
 }
 
 /// the file `job` pins from software heritage, else from the wayback machine's first capture of
-/// its link since `changed`, when `failed`, the source's own failure, says the file is gone or
-/// changed there and the archives may be asked. what they said joins `failed` otherwise.
+/// its link since `changed`. this applies when `failed`, the source's own failure, says the file
+/// is gone or changed there and the archives may be asked. otherwise what they said joins
+/// `failed`.
 #[expect(
     clippy::too_many_arguments,
     reason = "each is one part of the download the archives stand in for"
@@ -353,7 +354,7 @@ mod tests {
     }
 
     /// a link on this machine, a private network, or an origin the settings allow there names a
-    /// file no archive may hold, as does one a key of this machine went with before, and a run
+    /// file no archive may hold. so does a link that a key of this machine went with before. a run
     /// asks about at most [`MOST`] files.
     #[test]
     fn archives_are_asked_only_about_public_files_and_at_most_so_many() {

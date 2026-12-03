@@ -298,9 +298,9 @@ impl Lack {
 /// which places [`find`] asks, in what order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::cli) enum Ask {
-    /// as `audit` asks: each file's source, then for a file its source does not serve
-    /// at its size, the mirrors, a folder mirror's copy by its size and an unpacked archive by the
-    /// list of its files a mirror keeps, as push leaves it.
+    /// as `audit` asks. each file's source comes first. then, for a file its source does not serve
+    /// at its size, come the mirrors: a folder mirror's copy by its size, and an unpacked archive
+    /// by the list of its files that a mirror keeps, as push leaves it.
     Sources,
     /// as `drop` asks: the web and bucket mirrors, then the source of a file none holds. folder
     /// mirrors are the caller's, which hashes their copies.

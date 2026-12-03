@@ -66,7 +66,7 @@ pub(super) async fn run(
     }
     let mut resolved = resolve_all(context, net, &cache, args, &links).await?;
     // as a dry add does, each lone link's server is asked for the file's first byte, where the
-    // get downloads it, so the file is named as the get names it, and fails where the get would
+    // get downloads it. so the file is named as the get names it, and fails where the get would
     for found in &mut resolved {
         let Ok((_, listing, files)) = found else {
             continue;

@@ -402,6 +402,12 @@ fn with_names(shell: Shell, script: &str) -> String {
                 "KEYS",
                 &crate::settings::keys().collect::<Vec<_>>().join(" "),
             ));
+            // clap's fish script leaves the words after `help` to file names
+            let _ = writeln!(
+                glue,
+                "complete -c fetchloom -n '__fish_fetchloom_using_subcommand help' -f -a '{}'",
+                args::topics().join(" ")
+            );
             // an option still waiting for its value, as `--color ` is, fails argparse, and the line
             // has no command yet, so the top's entries, that option's values among them, still hold
             let script = script.replacen(

@@ -1,5 +1,5 @@
-//! `sync` and `lock`, and the steps other project commands share: the run that brings data.lock,
-//! the cache and the data folder in line. a command takes the project lock, as `hold` does, only
+//! `sync` and `lock`, and the steps other project commands share. the main step brings data.lock,
+//! the cache and the data folder in line. a command takes the project lock, through `hold`, only
 //! when it changes something, and leaves the order of work to the sync loop.
 
 mod conflicts;
@@ -76,8 +76,9 @@ impl Report {
     }
 }
 
-/// ends a run that wrote lists into data.lock.d that git lacks, which `git commit -a` leaves out
-/// and a clone then misses; without a terminal it warns, so scripts and `--json` read it too.
+/// ends a run that wrote lists into data.lock.d that git lacks. `git commit -a` leaves such files
+/// out, so a clone would miss them. without a terminal it warns, so scripts and `--json` read it
+/// too.
 pub(super) fn remind_lists(context: &Context) {
     let written = std::mem::take(
         &mut *context
@@ -120,8 +121,9 @@ pub(super) fn remind_lists(context: &Context) {
     }
 }
 
-/// the parts of `parts`, lists below the project at `root`, that are there and that git does not
-/// have, sorted. none when git cannot tell, as with no git or outside a repository.
+/// the files of `parts` that exist and that git does not have, sorted. `parts` are lists below
+/// the project at `root`. the result is empty when git cannot tell, as with no git or outside a
+/// repository.
 pub(super) fn untracked<'a>(root: &Path, parts: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut parts: Vec<&str> = parts.filter(|part| native(root, part).is_file()).collect();
     if parts.is_empty() {
@@ -139,8 +141,9 @@ pub(super) fn untracked<'a>(root: &Path, parts: impl Iterator<Item = &'a str>) -
         .collect()
 }
 
-/// the project files a person commits: data.lock.d too, if any, since a clone without it cannot
-/// read data.lock, or once a run removed its last list git has, so the commit takes that away too.
+/// the project files a person commits. data.lock.d is named too when it exists, because a clone
+/// without it cannot read data.lock. it is also named when a run removed the last list git has, so
+/// the commit takes that away too.
 pub(super) fn committed(project: &Project) -> &'static str {
     if names_lists(project) {
         "data.toml, data.lock and data.lock.d"
@@ -149,8 +152,8 @@ pub(super) fn committed(project: &Project) -> &'static str {
     }
 }
 
-/// whether what to commit names data.lock.d: it is there, or git has lists in it that a run
-/// swept with the folder, whose deletion is committed too.
+/// whether the files to commit include data.lock.d. they do when the folder exists, or when git
+/// has lists in it that a run swept away with the folder, since that deletion is committed too.
 pub(super) fn names_lists(project: &Project) -> bool {
     project.root.join(lock::lists::FOLDER).is_dir()
         || (Project::repository(&project.root).is_some() && lists_gone(&project.root))
@@ -161,7 +164,7 @@ fn lists_gone(root: &Path) -> bool {
     git::tracked(root, lock::lists::FOLDER).is_some_and(|tracked| !tracked.is_empty())
 }
 
-/// `sync`, failing with `--strict` when the data asked for is not ready once it is done.
+/// `sync`. with `--strict` it fails when the data asked for is not ready after the sync.
 pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, Error> {
     let strict = args.strict.then(|| args.names.clone());
     let (report, closing) = sync_as_asked(context, args).await?;
@@ -189,7 +192,7 @@ pub(super) async fn sync(context: &Context, args: args::Sync) -> Result<Report, 
     Ok(report)
 }
 
-/// the sync `args` asks for, and its last lines, which a dry run tells itself.
+/// the sync `args` asks for, with its last lines. a dry run prints those lines itself.
 async fn sync_as_asked(
     context: &Context,
     args: args::Sync,
@@ -202,8 +205,8 @@ async fn sync_as_asked(
     } else {
         match hold(context, &project, "sync").await {
             Ok(held) => Some(held),
-            // a checkout this user may not write, as a job's read-only mount, still answers a
-            // sync that would write nothing
+            // a checkout this user may not write, such as a job's read-only mount, still gets an
+            // answer when the sync would write nothing
             Err(error) if error.kind == Kind::LocalIo => {
                 return match settled_unheld(context, &project, &args)? {
                     Some((report, closing)) => Ok((report, Some(closing))),
@@ -234,8 +237,8 @@ async fn sync_held(
     let dropped = project.dropped();
     super::drop::tell_left_out(&context.output, &manifest, &scope, &dropped);
     let manifest = super::drop::placed_owned(manifest, &scope, &dropped);
-    // a named dataset dropped here comes back, which the last sync's word that all was in place
-    // left out
+    // a named dataset that was dropped comes back in this sync, so the last sync's note that
+    // everything was in place does not apply to it
     let back = super::drop::names_any(&scope, &dropped);
     if !dry_run
         && !args.locked
@@ -319,8 +322,8 @@ fn waiting_in(lock: &Lock) -> Vec<lock::Waiting> {
     lock.still_waiting().cloned().collect()
 }
 
-/// `result`, having warned of `waiting` in `scope` first when it failed, as the report of a run
-/// that ends well does.
+/// `result`, after warning of the datasets `waiting` in `scope` when it failed. a run that ends
+/// well warns of them in its report instead.
 fn waited<T>(
     output: &Output,
     waiting: &[lock::Waiting],
@@ -333,8 +336,9 @@ fn waited<T>(
     result
 }
 
-/// data.toml's `text` as [`manifest::read_plain`] reads it, with its SHA-256, for a plain sync of
-/// every dataset when the last complete sync read the same text; none, so it is parsed, otherwise.
+/// data.toml's `text` read by [`manifest::read_plain`], with its SHA-256. it is used for a plain
+/// sync of every dataset when the last complete sync read the same text. otherwise it is none and
+/// the text is parsed in full.
 fn settled_plain(
     project: &Project,
     text: &str,
@@ -348,7 +352,7 @@ fn settled_plain(
     if synced.manifest != read {
         return None;
     }
-    // a read too big for the container is left to the parse, which refuses it
+    // a read too big for the container is left to the full parse, which refuses it
     let weighed = lock::limited();
     if weighed && lock::fits_manifest(text.len() as u64, manifest::plain_weight(text)).is_err() {
         return None;
@@ -360,8 +364,9 @@ fn settled_plain(
     Some((plain, read))
 }
 
-/// a sync of every dataset from `plain`, data.toml's `text` as [`settled_plain`] read it with its
-/// SHA-256: settled from it alone, else run from the text parsed whole and the survey made.
+/// a sync of every dataset from `plain`, which is data.toml's `text` as [`settled_plain`] read it
+/// with its SHA-256. it settles from that alone when it can. otherwise it parses the text in full
+/// and makes the survey.
 async fn sync_plain(
     context: &Context,
     project: &Project,
@@ -386,7 +391,7 @@ async fn sync_plain(
         (old, seen, waiting)
     };
     let work = Loop::new(context, project, Arc::new(context.net()), open_cache()?).filling();
-    // the shortcut leaves data.lock's files uncounted, so the state read first is weighed instead
+    // the shortcut leaves data.lock's files uncounted, so the state is weighed instead
     if tried {
         project.fits_state()?;
     }
@@ -397,7 +402,7 @@ async fn sync_plain(
     let (whole, outcome) = if let Some(outcome) = settle(&work, plain, &mut survey, &seen)? {
         (None, outcome)
     } else {
-        // the shortcut was tried before data.lock was parsed, which the long way needs
+        // the shortcut ran before data.lock was parsed, and the long way needs it parsed
         if tried {
             let lock = project.lock_and_text()?;
             seen.lock = lock
@@ -448,11 +453,11 @@ async fn sync_plain(
     Ok((report, closing))
 }
 
-/// what a settled sync reads data.lock as, `read` being data.toml's SHA-256, when data.lock's text
-/// is the one the state's last complete sync read, in this fetchloom's format, and every list it
-/// names is whole: its SHA-256, without parsing it. none when the shortcut cannot answer from the
-/// text alone, and data.lock is then parsed first, as it always was, so a newer fetchloom's lock
-/// is refused even where that newer fetchloom left the project settled.
+/// the SHA-256 pair that a settled sync reads data.lock as, without parsing it. `read` is
+/// data.toml's SHA-256. it applies when data.lock's text is the one the state's last complete sync
+/// read, in this fetchloom's format, and every list it names is whole. it is none when the text
+/// alone cannot answer. data.lock is then parsed first, as it always was, so a newer fetchloom's
+/// lock is refused even where that newer fetchloom left the project settled.
 fn settled_text(project: &Project, read: digest::Sha256) -> Result<Option<Seen>, Error> {
     let Some(synced) = project.synced().filter(|synced| synced.complete) else {
         return Ok(None);
@@ -473,7 +478,7 @@ fn settled_text(project: &Project, read: digest::Sha256) -> Result<Option<Seen>,
     }))
 }
 
-/// the datasets `names` asks `command` for, every one when it names none.
+/// the datasets `names` asks `command` for, or every dataset when `names` is empty.
 pub(super) fn selected(
     manifest: &Manifest,
     names: &[String],
@@ -486,8 +491,9 @@ pub(super) fn selected(
     Ok(Scope::Only(names.iter().cloned().collect()))
 }
 
-/// a sync of named datasets that would write nothing, costing only what they hold. none when it
-/// cannot tell, as when the state must be written again, which needs every record.
+/// a sync of named datasets that would write nothing, costing only what those datasets hold. it
+/// is none when it cannot tell, as when the state must be written again, which needs every
+/// record.
 fn settled_named(
     context: &Context,
     project: &Project,
@@ -505,7 +511,7 @@ fn settled_named(
         manifest: digest::sha256(text.as_bytes()),
         lock: Some(digest::sha256(lock_text.as_bytes())),
     };
-    // a large lock's text would otherwise stay in memory through the survey
+    // the survey would otherwise keep a large lock's text in memory
     drop(lock_text);
     let work =
         Loop::new(context, project, Arc::new(context.net()), open_cache()?).within(scope.clone());
@@ -530,7 +536,7 @@ fn settled_named(
     else {
         return Ok(None);
     };
-    // a sync of named datasets reads only their records, so it notes nothing in the state
+    // a sync of named datasets reads only their records, so it records nothing in the state
     if arrange::links_copies(project, manifest, &mut survey, &work.cache, scope, false) {
         return Ok(None);
     }
@@ -562,8 +568,9 @@ fn settled_named(
     Ok(Some((report, closing)))
 }
 
-/// a sync that would write nothing, found without the project's hold: both files as the last
-/// complete sync left them, every file as placed and the ignore rule in place. none otherwise.
+/// a sync that would write nothing, found without the project's hold. it needs both files as the
+/// last complete sync left them, every file as placed, and the ignore rule in place. it is none
+/// otherwise.
 fn settled_unheld(
     context: &Context,
     project: &Project,
@@ -588,7 +595,8 @@ fn settled_unheld(
         lock: Some(digest::sha256(lock_text.as_bytes())),
     };
     // the cache, unlike the project, may well be writable, and a project listed there needs no
-    // write. a cache this user cannot hold either is only read, as a dry run reads it
+    // write access of its own. a cache this user cannot hold either is only read, as a dry run
+    // reads it
     let (cache, held) = match open_cache() {
         Ok(cache) => (cache, true),
         Err(_) => (peek_cache()?, false),
@@ -601,8 +609,9 @@ fn settled_unheld(
         &context.stop,
     )?;
     drop(reading);
-    // hashing proved files placed too recently to trust by time unchanged, and only asks for the
-    // state to be written again, which this project cannot take. an edit it found stays an edit
+    // hashing found files placed too recently to trust by time unchanged, which only asks for the
+    // state to be written again, and this project cannot take a write. an edit it found stays an
+    // edit
     survey.needs_writing = false;
     survey.check_doubted(&project.root, &cache)?;
     if args.verify {
@@ -645,8 +654,8 @@ struct Closing {
 }
 
 impl Closing {
-    /// a closing `Ok` says nothing is amiss, so a strict sync whose data is not `ready` leaves it
-    /// untold, and its error says what is not ready instead.
+    /// prints the closing lines. a closing `Ok` says nothing is amiss, so a strict sync whose data
+    /// is not `ready` leaves it out, and its error says what is not ready instead.
     fn tell(self, output: &Output, ready: bool) {
         if self.verb == "Ok" && !ready {
             return;
@@ -658,6 +667,7 @@ impl Closing {
     }
 }
 
+/// the closing lines for a sync of `scope`, from what it changed and left alone.
 fn closing(
     project: &Project,
     manifest: &Manifest,
@@ -695,7 +705,7 @@ fn closing(
             next: None,
         };
     }
-    // an edit of a copy, which `copy = true` is for, is told as kept, never warned of
+    // an edit of a copy, which `copy = true` is for, is reported as kept and never warned of
     let warned = placement
         .kept
         .iter()
@@ -710,7 +720,7 @@ fn closing(
         .iter()
         .map(|changed| changed.name.as_str())
         .collect();
-    // the files git tracks that no pin places stay too, beside the kept ones
+    // the files git tracks that no pin places are left alone too, beside the kept ones
     let extra: u64 = placement.tracked.iter().map(|held| held.added).sum();
     let edits = placement
         .kept
@@ -728,8 +738,8 @@ fn closing(
         kept,
         (&waiting, &elsewhere, &placement.made_waiting),
     );
-    // `path` answers only a dataset placed in the data folder, and the line names one this
-    // sync just placed
+    // `path` answers only for a dataset placed in the data folder, and this line names one that
+    // this sync just placed
     let first = placement.filled.iter().find(|name| {
         scope.includes(name)
             && manifest
@@ -760,9 +770,9 @@ fn closing(
     Closing { verb, text, next }
 }
 
-/// the datasets a sync of every dataset places that wait for their file lists, whose files, any
-/// placed before included, it leaves as they are, as their warning says; none for a sync of named
-/// datasets.
+/// the datasets of a sync of every dataset that wait for their file lists and that it places.
+/// the sync leaves their files as they are, including any placed before, as their warning says.
+/// it is empty for a sync of named datasets.
 fn waiting_named(waiting: &[lock::Waiting], manifest: &Manifest, scope: &Scope) -> Vec<String> {
     if *scope != Scope::All {
         return Vec::new();
@@ -774,11 +784,13 @@ fn waiting_named(waiting: &[lock::Waiting], manifest: &Manifest, scope: &Scope) 
         .collect()
 }
 
-/// the last line of a sync of `scope` that changed something, as its verb and text, with the
-/// files it `kept`, the outputs it `left` whole as they changed since they were pinned, and
-/// whether a warning above tells of any. the datasets `waiting` for their file lists were left as
-/// they were, and so were the outputs made `elsewhere`, whose files this machine lacks, so they
-/// are named apart, though one whose folder the run `made` counts too.
+/// the last line of a sync of `scope` that changed something, as its verb and text.
+///
+/// `kept` counts the files it left unchanged, `left` names the outputs left whole because they
+/// changed since they were pinned, and `warned` says whether a warning above tells of any. the
+/// datasets `waiting` for their file lists were left as they were. so were the outputs made
+/// `elsewhere`, whose files this machine lacks, which are named apart. an output whose folder the
+/// run `made` still counts as placed.
 fn synced(
     manifest: &Manifest,
     scope: &Scope,
@@ -864,9 +876,9 @@ fn synced(
     ("Synced", format!("{said}{waits}{kept}"))
 }
 
-/// what a sync of `scope` with nothing to do found in place, leaving out the files of the datasets
-/// `absent`, which are not: those waiting for their file lists, and outputs whose files this
-/// machine lacks.
+/// what a sync of `scope` with nothing to do found in place. the files of the datasets `absent`
+/// are left out, because they are not in place: those waiting for their file lists, and outputs
+/// whose files this machine lacks.
 fn in_place(manifest: &Manifest, scope: &Scope, verified: bool, absent: &[String]) -> String {
     let placed = |name: &String| manifest.datasets.get(name).is_some_and(|entry| entry.place);
     let files = match scope {
@@ -900,7 +912,7 @@ fn in_place(manifest: &Manifest, scope: &Scope, verified: bool, absent: &[String
     }
 }
 
-/// `processed waits for its files`, for outputs whose files this machine lacks.
+/// `processed waits for its files`, said for outputs whose files this machine lacks.
 fn waiting_for_files(outputs: &[String]) -> String {
     match outputs {
         [one] => format!("{one} waits for its files"),
@@ -908,6 +920,7 @@ fn waiting_for_files(outputs: &[String]) -> String {
     }
 }
 
+/// the one dataset's name, or a count when there are several.
 fn named(names: &BTreeSet<String>) -> String {
     match names.iter().next() {
         Some(only) if names.len() == 1 => only.clone(),
@@ -915,7 +928,7 @@ fn named(names: &BTreeSet<String>) -> String {
     }
 }
 
-/// `sync --dry-run`, given data.lock as `read` and both files as `seen`.
+/// `sync --dry-run`. `read` is data.lock and `seen` records both files as read.
 async fn preview_sync(
     context: &Context,
     project: &Project,
@@ -959,14 +972,14 @@ async fn preview_sync(
 
 pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, Error> {
     let project = find(context)?;
-    // a check or a dry run changes nothing, so it needs no hold. anything else reads what it
-    // changes only once no other fetchloom can change it
+    // a check or a dry run changes nothing, so it needs no hold. any other run takes the hold
+    // first and reads what it changes only once no other fetchloom can change it
     let _held = if args.check || args.dry.dry_run {
         None
     } else {
         Some(hold(context, &project, "lock").await?)
     };
-    // a check or an upgrade reads both files as they are, and so says to merge them first
+    // a check or an upgrade reads both files as they are, so it says to merge them first
     if !args.check
         && args.upgrade.is_none()
         && let Some(report) = conflicts::merge(context, &project, &args)?
@@ -1009,7 +1022,7 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
         .relock(&manifest, old, &upgrade, Vec::new())
         .await
         .map_err(|error| without_private_lfs(error, &manifest, &upgrade))?;
-    // a stop asked while the datasets were resolved leaves data.lock as it was
+    // a stop asked while the datasets were being resolved leaves data.lock as it was
     context.stop.check()?;
     context.stop.finish();
     tell_waiting(&context.output, &waiting_in(&lock), &Scope::All);
@@ -1036,7 +1049,7 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
             committed(&project)
         ));
     } else {
-        // an upgrade asks no source of a dataset waiting for its list
+        // an upgrade asks no source about a dataset that waits for its list
         let unasked: Vec<&str> = lock
             .still_waiting()
             .map(|waiting| waiting.name.as_str())
@@ -1063,9 +1076,9 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
     })
 }
 
-/// `error` from relocking, whose downloads of new files git-lfs keeps for a private repository
-/// failed: its help names the patterns that leave them out of their dataset in data.toml and the
-/// command to run again, as an add names its `--exclude`.
+/// `error` from relocking, when downloads of new files that git-lfs keeps for a private
+/// repository failed. its help names the patterns that leave those files out of their dataset in
+/// data.toml, and the command to run again, as an add names its `--exclude`.
 fn without_private_lfs(mut error: Error, manifest: &Manifest, upgrade: &Upgrade) -> Error {
     let refused = |help: &str| help.starts_with(crate::source::PRIVATE_LFS);
     let files: Vec<(&str, &str)> = error
@@ -1123,6 +1136,7 @@ fn without_private_lfs(mut error: Error, manifest: &Manifest, upgrade: &Upgrade)
     error
 }
 
+/// tells which imports and outputs `lock --upgrade` skips, and why.
 fn tell_imports_kept(output: &Output, project: &Project, manifest: &Manifest) {
     let (outputs, imported): (Vec<&str>, Vec<&str>) = manifest
         .datasets
@@ -1155,7 +1169,7 @@ fn tell_imports_kept(output: &Output, project: &Project, manifest: &Manifest) {
     output.step("Skipped", &again);
 }
 
-/// the folder of `name`, when it is an output, as a command run here names it.
+/// the folder of `name` when it is an output, written as a command run from here names it.
 fn output_from_here(project: &Project, manifest: &Manifest, name: &str) -> Option<String> {
     manifest
         .datasets
@@ -1164,8 +1178,8 @@ fn output_from_here(project: &Project, manifest: &Manifest, name: &str) -> Optio
         .map(|_| super::folder_from_here(&project.root, &plan::folder(manifest, name)))
 }
 
-/// `lock --dry-run`, which never downloads, unpacks or writes. a file no checksum pins keeps its
-/// old pin and is listed as a download, since only its bytes can tell whether it changed.
+/// `lock --dry-run`, which never downloads, unpacks or writes. a file that no checksum pins keeps
+/// its old pin and is listed as a download, since only its bytes can tell whether it changed.
 async fn preview_lock(
     context: &Context,
     project: &Project,
@@ -1175,7 +1189,7 @@ async fn preview_lock(
 ) -> Result<Report, Error> {
     let work = Loop::new(context, project, Arc::new(context.net()), peek_cache()?);
     let dry = work.relock_dry(manifest, old, upgrade, Vec::new()).await?;
-    // a link the run itself would refuse is refused here too, before anything says it would pin
+    // a link that a real run would refuse is refused here too, before anything says it would pin
     work.refuse_unasked(dry.jobs.iter().map(|job| &job.fetch.from))?;
     let output = &context.output;
     tell_waiting(output, &waiting_in(&dry.lock), &Scope::All);
@@ -1239,7 +1253,7 @@ async fn preview_lock(
 }
 
 /// the help for a project without data.lock, such as a clone whose owner never committed it. no
-/// source lists an import's files, so `lock` pins the rest only once each import of `manifest` is
+/// source lists an import's files, so `lock` can pin them only after each import in `manifest` is
 /// imported again.
 pub(super) fn unpinned(manifest: &Manifest) -> String {
     let imports: Vec<&str> = manifest
@@ -1270,7 +1284,7 @@ pub(super) fn unpinned(manifest: &Manifest) -> String {
     }
 }
 
-/// what `--locked` asks: data.lock is there and up to date with data.toml for `scope`. `instead`
+/// what `--locked` asks: data.lock exists and is up to date with data.toml for `scope`. `instead`
 /// is the help's other way out, such as "sync without --locked".
 pub(super) fn locked(
     project: &Project,
@@ -1296,7 +1310,7 @@ pub(super) fn locked(
             Kind::Outdated => error.help(help),
             _ => error,
         })?;
-    // filling in what only a source's digests pin changes data.lock, which --locked forbids
+    // filling in what only a source's digests pin would change data.lock, which --locked forbids
     let stated: Vec<&lock::Stated> = lock
         .stated
         .iter()
@@ -1322,7 +1336,7 @@ fn check(
     let empty = Lock::default();
     let old = old.unwrap_or(&empty);
     let mut stale: Vec<String> = Vec::new();
-    // an output's folder is read again only by its add, which its line names, as lock refuses it
+    // an output's folder is read again only by its add, which the line names. lock refuses it
     let mut outputs = 0;
     for (name, entry) in &manifest.datasets {
         if !scope.includes(name) {
@@ -1335,8 +1349,8 @@ fn check(
                 crate::suggested::command(&crate::source::local::output_pin(name, &at))
             ))
         };
-        // a pin by its source's digests counts as locked until data.toml changes, and so does
-        // one waiting for its list, whose missing list is told of below
+        // a pin by its source's digests counts as locked until data.toml changes. so does a pin
+        // that waits for its list, whose missing list is reported below
         let stated = old.stated(name).map(|stated| &stated.pin);
         let waiting = old.waits(name).map(lock::Waiting::pin);
         match old
@@ -1392,7 +1406,8 @@ fn check(
         };
         return Err(error.help(format!("{steps} and commit data.lock")));
     }
-    // its pin stands, but nothing here can place or check it until its list is back
+    // the pin of a dataset waiting for its list stands, but nothing here can place or check it
+    // until the list is back
     if let Some(waiting) = old
         .still_waiting()
         .find(|waiting| scope.includes(&waiting.name))
@@ -1408,8 +1423,8 @@ fn check(
     })
 }
 
-/// a pin in `scope` whose size is not that of its SHA-256's bytes, as a placed file that still
-/// hashes to it shows; only a file the state records at another size is read.
+/// the first pin in `scope` whose size is not that of its SHA-256's bytes, as a placed file that
+/// still hashes to it shows. only a file that the state records at another size is read.
 fn mispinned(project: &Project, manifest: &Manifest, lock: &Lock, scope: &Scope) -> Option<Error> {
     let (state, _) = project.state();
     if state.files.is_empty() {
@@ -1421,7 +1436,7 @@ fn mispinned(project: &Project, manifest: &Manifest, lock: &Lock, scope: &Scope)
         .filter(|locked| scope.includes(&locked.name))
     {
         let folder = plan::folder(manifest, &locked.name);
-        // a dataset of one file is found as fast by its path alone
+        // for a dataset of one file, looking up its path is as fast as walking the state
         let found = if locked.files.len() > 1 {
             mispinned_beside(project, &state, &folder, locked)
         } else {
@@ -1434,8 +1449,8 @@ fn mispinned(project: &Project, manifest: &Manifest, lock: &Lock, scope: &Scope)
     None
 }
 
-/// the first file of `locked`, in `folder`, whose size the state's record of it says is not the
-/// size of its SHA-256's bytes, as [`mispinned`] finds one.
+/// the first file of `locked` in `folder` whose size, in the state's record, is not the size of
+/// its SHA-256's bytes. this is how [`mispinned`] finds one.
 fn mispinned_in(
     project: &Project,
     state: &State,
@@ -1460,8 +1475,8 @@ fn mispinned_in(
     None
 }
 
-/// [`mispinned_in`], walking the state's records below `folder` beside the files of `locked`,
-/// both in path order, rather than making each file's path and looking it up.
+/// [`mispinned_in`], but walking the state's records below `folder` beside the files of `locked`,
+/// both in path order, instead of building each file's path and looking it up.
 fn mispinned_beside(
     project: &Project,
     state: &State,
@@ -1473,7 +1488,8 @@ fn mispinned_beside(
         let Some((record, placed)) = below.find(&file.path) else {
             continue;
         };
-        // what `placed_other_size` asks first, without the path it needs only to read the file
+        // the two cheap checks `placed_other_size` makes first, before building the path it needs
+        // only to read the file
         if placed.sha256 != file.sha256 || placed.look.size == file.size {
             continue;
         }
@@ -1491,7 +1507,8 @@ fn mispinned_beside(
 }
 
 /// the entries of a map keyed by path below one folder, found for names asked in path order by
-/// walking the map beside them: a name asked out of order, or far past the last one, is looked up.
+/// walking the map beside them. a name asked out of order, or far past the last one, is looked up
+/// instead.
 struct Below<'a, 'w, V> {
     map: &'a BTreeMap<String, V>,
     /// the folder and a `/`, then the last name looked up.
@@ -1545,10 +1562,10 @@ impl<'a, 'w, V> Below<'a, 'w, V> {
     }
 }
 
-/// data.toml and data.lock as a run read them, which the state records as the run leaves them.
+/// data.toml and data.lock as a run read them. the state records them as the run leaves them.
 #[derive(Clone, Copy)]
 pub(super) enum Read<'a> {
-    /// a data folder still as a complete sync left them needs no plan, as `sync` finds.
+    /// a data folder still as a complete sync left it needs no plan, as `sync` finds.
     Settled(&'a Seen),
     /// the run plans even so, as `add` and `path` must, since they answer from what planning
     /// learns, such as what an archive holds.
@@ -1562,14 +1579,14 @@ pub(super) struct Outcome<T> {
     /// the datasets newly pinned, pinned to other data or files, or no longer pinned.
     pub(super) pins: Vec<String>,
     pub(super) placed: T,
-    /// what the lock the run wrote leaves behind data.toml outside a named scope.
+    /// what the lock the run wrote leaves out of date in data.toml outside a named scope.
     pub(super) behind: Behind,
 }
 
-/// the datasets outside a run's named scope whose entries data.lock, as the run left it, no
-/// longer answers, which a commit now would take behind data.toml: those `lock` would pin anew
-/// and those it would remove. none for a run of every dataset, and none waiting for its file
-/// list, as no lock brings that list.
+/// the datasets outside a run's named scope whose data.lock entries, as the run left them, no
+/// longer match data.toml, so a commit now would take them behind it. these are the datasets that
+/// `lock` would pin anew and those it would remove. it is empty for a run of every dataset, and
+/// leaves out datasets waiting for their file list, since no lock brings that list.
 #[derive(Debug, Default)]
 pub(super) struct Behind {
     pins: Vec<String>,
@@ -1577,7 +1594,7 @@ pub(super) struct Behind {
 }
 
 impl Behind {
-    /// what `lock`, as a run of `scope` wrote it, leaves behind `manifest`.
+    /// what `lock`, as a run of `scope` wrote it, leaves out of date in `manifest`.
     fn of(manifest: &Manifest, lock: &Lock, scope: &Scope) -> Behind {
         if *scope == Scope::All {
             return Behind::default();
@@ -1600,7 +1617,7 @@ impl Behind {
         }
     }
 
-    /// what `fetchloom lock` does about them, as `pins beta and removes gamma`; none when the
+    /// what `fetchloom lock` does about them, as `pins beta and removes gamma`. none when the
     /// lock answers every entry.
     fn told(&self) -> Option<String> {
         let mut does = Vec::new();
@@ -1636,8 +1653,8 @@ impl<'a> Run<'a> {
     }
 }
 
-/// brings the lock, the cache and the data folder in line, in that order, leaving the state to
-/// record both files as read and as left. `given` is a listing already resolved for one dataset.
+/// brings the lock, the cache and the data folder in line, in that order. the state records both
+/// files as read and as left. `given` is a listing already resolved for one dataset.
 pub(super) async fn sync_all(
     work: &Loop<'_>,
     manifest: &Manifest,
@@ -1650,8 +1667,8 @@ pub(super) async fn sync_all(
     sync_surveyed(work, manifest, old, given, run, survey).await
 }
 
-/// the data folder as a sync starts from it: read, its doubted links checked, and with `verify`
-/// every file hashed.
+/// reads the data folder as a sync starts from it, checks its doubted links, and with `verify`
+/// hashes every file.
 fn surveyed(work: &Loop<'_>, folders: &Folders, verify: bool) -> Result<Survey, Error> {
     let reading = work.context.output.setup("Reading", "the data folder");
     let mut survey = Survey::read(
@@ -1671,8 +1688,8 @@ fn surveyed(work: &Loop<'_>, folders: &Folders, verify: bool) -> Result<Survey, 
     Ok(survey)
 }
 
-/// a sync with nothing to do, finished: none unless [`arrange::untouched`] finds it settled and no
-/// copy of a cached file waits to be linked to it.
+/// finishes a sync that has nothing to do. it is none unless [`arrange::untouched`] finds the
+/// project settled and no copy of a cached file waits to be linked to it.
 fn settle(
     work: &Loop<'_>,
     manifest: &Manifest,
@@ -1694,15 +1711,15 @@ fn settle(
     ) {
         return Ok(None);
     }
-    // files hashing found unchanged settle with a state written now; a project folder
-    // that takes no write fails no run that changed nothing
+    // files that hashing found unchanged settle with a state written now. a project folder that
+    // takes no write fails no run that changed nothing
     if survey.needs_writing
         && let Err(error) = work.project.write_state(&survey.state)
     {
         tracing::debug!(error = %error, "could not settle the state");
     }
-    // nothing is left to do, so a stop asked from here on, as by ctrl-c while the
-    // last lines print, leaves the sync done
+    // nothing is left to do, so a stop asked from here on, such as ctrl-c while the last lines
+    // print, leaves the sync done
     work.context
         .stop
         .check()
@@ -1717,7 +1734,7 @@ fn settle(
     }))
 }
 
-/// [`sync_all`] from `survey`, read as it reads one.
+/// [`sync_all`] starting from an already read `survey`.
 async fn sync_surveyed(
     work: &Loop<'_>,
     manifest: &Manifest,
@@ -1762,7 +1779,7 @@ async fn sync_surveyed(
         .map_err(|error| work.before_placing(error))?;
     work.tell_versions_kept(manifest, &before, &lock, &upgrade);
     // a lock whose files cannot all land is refused before it is written, so data.lock never
-    // pins what no sync can place. archives not unpacked here yet are checked once they are
+    // pins what no sync can place. an archive not unpacked yet is checked once it is unpacked
     let plan = plan::from_cache(manifest, &lock, &work.cache)?;
     let written = work.write_lock(&before, &lock)?;
     let changed = written.is_some();
@@ -1784,8 +1801,8 @@ async fn sync_surveyed(
     {
         Ok(placement) => placement,
         Err(error) => {
-            // data.lock pins what this run placed and downloaded before it failed, which gc keeps
-            // only for a registered project
+            // data.lock pins what this run placed and downloaded before it failed, and gc keeps
+            // that only for a registered project
             register(work);
             return Err(refetched.iter().cloned().fold(error, Error::detail));
         }
@@ -1801,8 +1818,9 @@ async fn sync_surveyed(
     })
 }
 
-/// error lines naming files of `scope` linked to a changed cache copy, why a sync that stops
-/// before placing fetches their bytes again; its error alone may name only the download.
+/// error lines naming the files of `scope` that are linked to a changed cache copy. they say why
+/// a sync that stops before placing fetches those bytes again, since its error alone may name only
+/// the download.
 pub(super) fn refetched(survey: &Survey, scope: &Scope) -> Vec<String> {
     let mut paths: Vec<&String> = survey
         .elsewhere
@@ -1834,9 +1852,10 @@ pub(super) fn refetched(survey: &Survey, scope: &Scope) -> Vec<String> {
     said
 }
 
-/// what [`sync_all`] would do, told as it is found. it changes nothing: no download, unpacking,
-/// lock, state or registration, and cached objects are read without being sealed or marked. given
-/// `seen`, a settled project needs neither the cache nor the network, as in [`sync_all`].
+/// what [`sync_all`] would do, reported as it is found. it changes nothing: no download,
+/// unpacking, lock, state or registration, and cached objects are read without being sealed or
+/// marked. given `seen`, a settled project needs neither the cache nor the network, as in
+/// [`sync_all`].
 pub(super) async fn preview_all(
     work: &Loop<'_>,
     manifest: &Manifest,
@@ -1918,8 +1937,8 @@ pub(super) async fn preview_all(
     })
 }
 
-/// refuses a run of named datasets that names one waiting for its file list, before anything
-/// else, since the run has nothing to place for it.
+/// refuses a run of named datasets that names one waiting for its file list. this comes before
+/// anything else, since the run has nothing to place for it.
 fn refuse_named_waiting(lock: Option<&Lock>, scope: &Scope) -> Result<(), Error> {
     if let (Scope::Only(names), Some(lock)) = (scope, lock) {
         lock.refuse_waiting(names.iter().map(String::as_str))?;
@@ -1927,8 +1946,8 @@ fn refuse_named_waiting(lock: Option<&Lock>, scope: &Scope) -> Result<(), Error>
     Ok(())
 }
 
-/// warns of each dataset of `waiting`, those that wait for their file list, in `scope`, with the
-/// part that is not there and how to bring it back.
+/// warns of each dataset in `waiting`, those that wait for their file list, within `scope`. the
+/// warning names the part that is missing and how to bring it back.
 pub(super) fn tell_waiting(output: &Output, waiting: &[lock::Waiting], scope: &Scope) {
     for waiting in waiting {
         if let Scope::Only(names) = scope
@@ -1946,7 +1965,7 @@ pub(super) fn tell_waiting(output: &Output, waiting: &[lock::Waiting], scope: &S
     }
 }
 
-/// the last line of every dry run, with what it found when there is nothing to do.
+/// the last line of every dry run, which says what it found when there is nothing to do.
 pub(super) fn dry_run_done(output: &Output, nothing_to_do: Option<&str>) {
     if let Some(found) = nothing_to_do {
         output.done("Ok", &format!("{found}; dry run, nothing was changed"));
@@ -1956,7 +1975,8 @@ pub(super) fn dry_run_done(output: &Output, nothing_to_do: Option<&str>) {
     }
 }
 
-/// a failure only warns: gc keeps what registered projects need, so it risks a later download.
+/// lists the project in the cache, so gc keeps what the project needs. a failure only warns,
+/// because it risks a later download and nothing worse.
 pub(super) fn register(work: &Loop<'_>) {
     if let Err(err) = work.cache.register(&work.project.root) {
         work.context.output.warn_with(
@@ -1970,8 +1990,8 @@ pub(super) fn register(work: &Loop<'_>) {
     }
 }
 
-/// what to do when the cache could not list this project: the open-file limit's own help when
-/// it ran out of files to open, however the error was explained on its way here.
+/// what to do when the cache could not list this project. it is the open-file limit's own help
+/// when the cache ran out of files to open, however the error was wrapped on its way here.
 fn unregistered_help(err: &std::io::Error) -> &'static str {
     crate::error::out_of_handles(err).map_or(
         "check the cache folder's permissions, then run the command again",
@@ -1979,7 +1999,7 @@ fn unregistered_help(err: &std::io::Error) -> &'static str {
     )
 }
 
-/// the folders a project's data folder may be a link into, as the run's settings list them.
+/// the folders that a project's data folder may be a link into, as the run's settings list them.
 pub(super) fn data_links(context: &Context) -> crate::project::DataLinks {
     let listed = &context.settings.data_links;
     crate::project::DataLinks {
@@ -1988,14 +2008,15 @@ pub(super) fn data_links(context: &Context) -> crate::project::DataLinks {
     }
 }
 
-/// refuses a name data.toml does not have, suggesting the closest as `command` would take it, as
-/// `path` in `fetchloom path iris`; a link typed as a name is shown with its secrets masked.
+/// refuses a name that data.toml does not have, suggesting the closest one in the form `command`
+/// would take, such as `path` in `fetchloom path iris`. a link typed as a name is shown with its
+/// secrets masked.
 pub(super) fn known(manifest: &Manifest, name: &str, command: &str) -> Result<(), Error> {
     known_with_rest(manifest, name, "", command, &[])
 }
 
-/// [`known`] for each of `names`, given together: an example names a dataset none of them is,
-/// or leaves the name out where it would repeat one given.
+/// [`known`] for each of `names`, given together. an example that names a dataset never picks one
+/// of them, and leaves the name out where it would repeat one already given.
 pub(super) fn known_each(
     manifest: &Manifest,
     names: &[String],
@@ -2006,8 +2027,8 @@ pub(super) fn known_each(
         .try_for_each(|name| known_with_rest(manifest, name, "", command, names))
 }
 
-/// [`known`] for a name typed with `rest` after it, such as `/iris.csv` in `irs/iris.csv`,
-/// which a guess at the name keeps, among the names `given` together, none or all with it.
+/// [`known`] for a name typed with `rest` after it, such as `/iris.csv` in `irs/iris.csv`. the
+/// suggestion keeps `rest`. `given` are the names typed together with it.
 pub(super) fn known_with_rest(
     manifest: &Manifest,
     name: &str,
@@ -2040,7 +2061,7 @@ pub(super) fn known_with_rest(
         error.help(format!("leave it out, as in `{shown}`"))
     };
     // fetchloom names datasets in lowercase, while a source may write the same id in capitals,
-    // as GEO's GSE60450
+    // such as GEO's GSE60450
     let lower = name.to_lowercase();
     Err(
         match name::closest(&lower, manifest.datasets.keys().map(String::as_str)) {
@@ -2090,9 +2111,9 @@ pub(crate) mod tests {
         assert!(super::unregistered_help(&denied).contains("permissions"));
     }
 
-    /// every folder below that holds a project counts, a name a shell needs quoted too, but one
-    /// no command in backticks can carry is never named, so no clone's folder name steers the
-    /// help, or the `fix` taken from it.
+    /// every folder below that holds a project counts, and so does a name a shell needs quoted.
+    /// but a name that no command in backticks can carry is never named, so no clone's folder name
+    /// steers the help or the `fix` taken from it.
     #[test]
     fn projects_below_count_every_folder_and_name_only_those_a_help_can_quote() {
         let root = tempfile::tempdir().unwrap();

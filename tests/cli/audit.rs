@@ -611,7 +611,7 @@ fn a_retry_names_the_file_not_its_link() -> Result {
     Ok(())
 }
 
-/// an import has no source to lose a file, so a mirror that holds its files simply serves them,
+/// an import has no source to lose a file, so a mirror that holds its files serves them,
 /// and one that does not leaves them not served, as imported.
 #[test]
 fn an_import_a_mirror_holds_is_served_by_it() -> Result {

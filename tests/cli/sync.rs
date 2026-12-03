@@ -1029,11 +1029,11 @@ fn list_part(work: &std::path::Path) -> Result<std::path::PathBuf> {
     Ok(parts[0].clone())
 }
 
-/// a settled project's sync, which tries the settled shortcut with data.lock's text before it
-/// parses data.lock, finds every change, and ends as a sync that parsed data.lock first ends: its
-/// exit code, what it tells and the files it leaves, for nothing changed, a placed file replaced
-/// by the person's own or deleted, data.lock edited, its file list gone or changed, and fewer files
-/// allowed than the list holds.
+/// a settled project's sync tries the settled shortcut with data.lock's text before it parses
+/// data.lock. it finds every change and ends as a sync that parsed data.lock first ends, with the
+/// same exit code, what it tells and the files it leaves. the cases are nothing changed, a placed
+/// file replaced by the person's own or deleted, data.lock edited, its file list gone or changed,
+/// and fewer files allowed than the list holds.
 #[test]
 fn a_settled_sync_finds_every_change_before_reading_data_lock() -> Result {
     const SEPALS: &[u8] = b"length,width\n5.1,3.5\n";

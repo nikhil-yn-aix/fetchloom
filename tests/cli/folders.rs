@@ -481,7 +481,7 @@ fn a_forge_page_says_what_works_there() -> Result {
 }
 
 /// ncei links each folder inside a listing without its `/`, under its name with one, and the
-/// folder above as `..`: the dry run tells the files of the folders inside as the add then pins
+/// folder above as `..`. the dry run tells the files of the folders inside as the add then pins
 /// them, neither asks for a folder as a file, and neither warns of the folder above.
 #[test]
 fn a_folder_linked_without_its_slash_is_listed_as_ncei_writes_it() -> Result {

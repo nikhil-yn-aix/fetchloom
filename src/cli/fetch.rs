@@ -72,7 +72,7 @@ const PAGE_TAGS: [&[u8]; 20] = [
     b"<center",
 ];
 
-/// whether `head`, a file's first bytes, is html: past a utf-8, utf-16 or utf-32 byte order mark,
+/// whether `head`, a file's first bytes, is html. past a utf-8, utf-16 or utf-32 byte order mark,
 /// white space and comments, it opens with `<!doctype html` or a tag only a page opens with, or it
 /// holds `<html`, in any case.
 pub(in crate::cli) fn reads_as_html(head: &[u8]) -> bool {
@@ -181,9 +181,9 @@ pub(in crate::cli) fn page_call(job: &Job, given: Option<&str>) -> PageCall {
     }
 }
 
-/// the refusal of a web page `job`'s link answered with where it expected a file, which `named`
-/// says the link's name promised, as `data.csv` does, and `slashed` that came from the link with a
-/// `/` added, as a folder's listing does: only then is the folder's link offered.
+/// the refusal of a web page that `job`'s link answered with where it expected a file. `named`
+/// says the link's name promised a file, as `data.csv` does, and `slashed` says the link came from
+/// the link with a `/` added, as a folder's listing does. only then is the folder's link offered.
 pub(in crate::cli) fn page_refused(job: &Job, named: bool, slashed: bool) -> Error {
     if let Some(refused) = super::share::page_refused(&job.fetch.url) {
         return refused;
@@ -474,8 +474,9 @@ impl Overall {
     }
 
     /// whether the download of `job` is the first of its bytes to tell the batch `told`, which
-    /// the batch counts once; never one whose bytes the cache held as it began, nor a size any
-    /// file sharing them stated then, which the batch's total holds already.
+    /// the batch counts once. it is never true for a download whose bytes the cache held as it
+    /// began, nor for a size any file sharing them stated then, which the batch's total holds
+    /// already.
     fn first(&self, job: &Job, told: Telling) -> bool {
         let counted = Counted::of(job.fetch.expect.sha256, &job.fetch.url, &job.label);
         let Some(&at) = self.counting.get(&counted) else {
@@ -745,8 +746,8 @@ struct Approval {
 }
 
 /// the disk of the data folder a run places in, as a download whose server states its size sees
-/// it: one that takes no file past a size, as FAT32, refuses a larger one, and one placing copies
-/// to needs room for the whole file.
+/// it. a disk that takes no file past a size, as FAT32, refuses a larger one, and a disk that
+/// placing copies to needs room for the whole file.
 struct DataDisk {
     folder: std::path::PathBuf,
     /// the nearest folder of `folder` that is there, whose disk is the data folder's.
@@ -806,16 +807,17 @@ impl Approval {
     }
 
     /// stops a download of no stated size before it takes the cache past `budget`, as the
-    /// `cache_budget` setting gives it, from the `held` bytes the cache's files take now, and has
-    /// one whose server states a size past it ask first.
+    /// `cache_budget` setting gives it. it works from the `held` bytes that the cache's files take
+    /// now. a download whose server states a size past the budget asks first.
     fn with_budget(mut self, budget: u64, held: u64) -> Approval {
         self.budget = Some((held, budget));
         self
     }
 
-    /// the most a download of no stated size may take, with what bounds it, from what the cache's
-    /// disk has `free` and what such downloads `taken` already: the disk, as [`spared`] leaves it,
-    /// or the budget when that leaves less. none when neither is known.
+    /// the most a download of no stated size may take, with what bounds it. it works from what the
+    /// cache's disk has `free` and what such downloads `taken` already. the bound is the disk, as
+    /// [`spared`] leaves it, or the budget when that leaves less. it is none when neither is
+    /// known.
     fn unbounded_room(&self, free: Option<u64>, taken: u64) -> Option<(u64, Bound)> {
         let disk = free.map(|free| (spared(free), Bound::Disk));
         let budget = self.budget.map(|(held, budget)| {
@@ -833,8 +835,8 @@ impl Approval {
 }
 
 /// what a download of no stated size may take of the `free` room on the cache's disk: all but 1%
-/// of it, and at least 1 MiB, which the blocks, records and metadata of the file take past its
-/// bytes, so the download stops before the disk is full.
+/// of it, and at least 1 MiB. the rest covers the blocks, records and metadata the file takes past
+/// its bytes, so the download stops before the disk is full.
 fn spared(free: u64) -> u64 {
     free.saturating_sub((free / 100).max(1 << 20))
 }
@@ -922,10 +924,10 @@ struct Watch<'a> {
     /// when the download gets large.
     unbounded: AtomicBool,
     received: AtomicU64,
-    /// for a download of no stated size, the room it may take as it started, `u64::MAX` when
-    /// unwatched, what bounds that room, `received` then, and what all such downloads had taken
-    /// then: what they take from then on, together, stops the download past it, in
-    /// [`Watch::room`].
+    /// for a download of no stated size, the room it may take as it started. it is `u64::MAX`
+    /// when unwatched. it holds what bounds that room, `received` then, and what all such
+    /// downloads had taken then. what they take from then on, together, stops the download past
+    /// it, in [`Watch::room`].
     free: AtomicU64,
     bound: Mutex<Bound>,
     free_from: AtomicU64,
@@ -1253,7 +1255,7 @@ impl<'a> Watch<'a> {
     /// stops a download of no stated size once `received` passes the room it may take, before
     /// writing the bytes that just arrived, so the disk is left near full and the budget kept. a
     /// person at a terminal may let it go on. --yes goes on past the budget, as a yes there does,
-    /// and the disk's room still bounds it; at the disk, with --yes or with no one to ask, nothing
+    /// and the disk's room still bounds it. at the disk, with --yes or with no one to ask, nothing
     /// else would end a body that never ends, so it stops.
     fn room(&self, received: u64) -> Result<(), Error> {
         let room = self.free.load(Ordering::Relaxed);
@@ -1327,9 +1329,9 @@ impl<'a> Watch<'a> {
         taken.saturating_sub(self.taken_from.load(Ordering::Relaxed))
     }
 
-    /// once a download of no stated size may go past its room, the room the disk holding `cache`
-    /// can spare now bounds it, past the `taken` bytes the downloads of no stated size took since
-    /// it began.
+    /// once a download of no stated size may go past its room, the room that the disk holding
+    /// `cache` can spare now bounds it. `taken` is the bytes that the downloads of no stated size
+    /// took since it began.
     fn on_the_disk(&self, taken: u64, cache: &std::path::Path) {
         let free = (self.approval.free)(cache);
         *self.bound.lock().unwrap_or_else(PoisonError::into_inner) = Bound::Disk;
@@ -1384,9 +1386,10 @@ impl<'a> Watch<'a> {
     }
 
     /// checks a download whose server states its size, `total`, against the data folder's disk
-    /// before its body comes, as one the cache's disk could take: refused where the disk takes no
-    /// file that large, and asked about, as a question about room is, where placing copies it to
-    /// a disk without the room. later checks before placing ask too, so `--yes` lets this one by.
+    /// before its body comes, as it does for the cache's disk. it is refused where the disk takes
+    /// no file that large, and asked about, as a question about room is, where placing copies it
+    /// to a disk without the room. later checks before placing ask too, so `--yes` lets this one
+    /// by.
     fn check_data_disk(&self, total: u64) -> Result<(), Error> {
         let Some(data) = &self.approval.data else {
             return Ok(());
@@ -1536,10 +1539,10 @@ impl<'a> Watch<'a> {
     }
 
     /// how a download whose size only its server states, as `total`, would take the cache past
-    /// the `cache_budget` setting, the whole file and an archive's files beside it counting, since
-    /// a partial download is no cached file, and what does: the download alone, or the run's
-    /// downloads of no stated size together, which need `together`. none within it, or when the
-    /// server states no size.
+    /// the `cache_budget` setting. it counts the whole file and an archive's files beside it,
+    /// since a partial download is no cached file. it names what goes over: the download alone,
+    /// or the run's downloads of no stated size together, which need `together`. it is none
+    /// within the budget, or when the server states no size.
     fn past_budget(
         &self,
         total: Option<u64>,
@@ -1554,9 +1557,9 @@ impl<'a> Watch<'a> {
             .map(|past| (past, self.overall.told_as(&self.label())))
     }
 
-    /// counts `bytes` and `room`, what this download's server said it brings and the room that
-    /// takes, in the run's sums for downloads of no stated size, in place of what its last try
-    /// counted, and says the sums.
+    /// counts `bytes` and `room` in the run's sums for downloads of no stated size. `bytes` is
+    /// what this download's server said it brings, and `room` is the room that takes. they
+    /// replace what its last try counted. it then says the sums.
     fn together(&self, bytes: u64, room: u64) -> (u64, u64) {
         let count = |mine: &AtomicU64, sum: &AtomicU64, now: u64| {
             sum.fetch_sub(mine.swap(now, Ordering::Relaxed), Ordering::Relaxed);
@@ -1583,9 +1586,9 @@ impl<'a> Watch<'a> {
         cache_budget::ask(self.output, self.yes, &over)
     }
 
-    /// the refusal of a web page the job's link answered with where it expected a file, which
-    /// `named` says the link's name promised, as `data.csv` does, and `slashed` that came from the
-    /// link with a `/` added.
+    /// the refusal of a web page that the job's link answered with where it expected a file.
+    /// `named` says the link's name promised one, as `data.csv` does, and `slashed` says it came
+    /// from the link with a `/` added.
     fn page_refused(&self, named: bool, slashed: bool) -> Error {
         page_refused(self.job, named, slashed)
     }
@@ -1726,9 +1729,9 @@ fn encoded(path: &str, encoding: &str) -> (String, String) {
     (said, help)
 }
 
-/// how long the downloads `jobs`, each a host and what is known of its size, should take, added
-/// up by pacing name from each host's remembered speed, its source's pacing and the run's job
-/// limits.
+/// how long the downloads `jobs`, each a host and what is known of its size, should take. it is
+/// added up by pacing name from each host's remembered speed, its source's pacing and the run's
+/// job limits.
 pub(super) fn planned<S: Into<estimate::Size>>(
     context: &Context,
     jobs: impl IntoIterator<Item = (String, S)>,
@@ -1769,9 +1772,9 @@ fn add_size(host: &mut estimate::Host, size: u64) {
     host.largest = host.largest.max(size);
 }
 
-/// the downloads at `links` a sync may ask for, each by its host and size. a link a request is
-/// refused before it is sent, as a private address `allowed_origins` does not list, is left out,
-/// with a warning for each origin, so nothing says it downloads.
+/// the downloads at `links` a sync may ask for, each by its host and size. a link that a request
+/// would refuse before sending, such as a private address that `allowed_origins` does not list,
+/// is left out, with a warning for each origin, so nothing says it downloads.
 pub(super) fn askable(
     context: &Context,
     links: Vec<(Url, Option<u64>)>,
@@ -1832,8 +1835,8 @@ pub(super) fn size_of(job: &Job) -> estimate::Size {
     estimate::Size::of(job.fetch.expect.size, job.fetch.listed)
 }
 
-/// what `total` brings and about how long it takes, as `3 files · 1.2 GiB · about 3 min`, which
-/// [`all`] tells after `Downloading` once a download goes ahead, where no bar shows: a bar at a
+/// what `total` brings and about how long it takes, as `3 files · 1.2 GiB · about 3 min`. [`all`]
+/// tells it after `Downloading` once a download goes ahead, where no bar shows. a bar at a
 /// terminal says it as the downloads run, so no line stays above the closing one saying they are
 /// still to come. a total with no size known has nothing to say yet.
 pub(super) fn planned_line(output: &Output, what: &str, total: &estimate::Total) -> Option<String> {
@@ -1893,9 +1896,9 @@ pub(super) fn tell_would_fetch<D: std::borrow::Borrow<super::sync::arrange::Down
     tell_would(output, &what, total);
 }
 
-/// what a download is called before it starts: its label, or for a file that takes the name its
-/// server gives where its link names no file, as a drive link's `download` does, its folder and
-/// that its server names it, since only the download learns how.
+/// what a download is called before it starts. that is its label. a file that takes the name its
+/// server gives, where its link names no file, as a drive link's `download` does, is called by its
+/// folder and the fact that its server names it, since only the download learns how.
 pub(super) fn foreseen(job: &Job) -> String {
     let named_by_link = std::path::Path::new(&job.label).extension().is_some();
     if !job.fetch.named || named_by_link {
@@ -1937,8 +1940,8 @@ pub(super) fn called<'a>(mut labels: impl Iterator<Item = &'a str>, files: u64) 
 /// downloads every job within the network's limits, returning what each fetched in order. on linux
 /// finished downloads are flushed and named a group at a time, the last once every job ended.
 /// `cached` marks the jobs whose bytes the caller found in the cache, which the batch does not
-/// count as downloads. `plan`, the line [`planned_line`] gives, is told once the first download goes
-/// ahead, so a run that only waited while another fetchloom brought its files never says it
+/// count as downloads. `plan`, the line [`planned_line`] gives, is told once the first download
+/// goes ahead, so a run that only waited while another fetchloom brought its files never says it
 /// downloads them.
 pub(super) async fn all(
     context: &Context,
@@ -1951,9 +1954,9 @@ pub(super) async fn all(
     Box::pin(all_telling(context, net, cache, jobs, plan, &|_| {})).await
 }
 
-/// [`all`], telling `came` each job's place among `jobs` as it ends well, its file then in the
-/// cache under its name, on the task that waits for them; a batch whose downloads take their
-/// names later tells none.
+/// [`all`], calling `came` with each job's place among `jobs` as it ends well, with its file then
+/// in the cache under its name, on the task that waits for them. a batch whose downloads take
+/// their names later calls it for none.
 pub(super) async fn all_telling(
     context: &Context,
     net: &Arc<Net>,
@@ -2151,7 +2154,7 @@ impl<T> Iterator for Queue<T> {
 
 /// what each job fetched, or why it failed on its own, in the jobs' order, `cached` marking those
 /// whose bytes the caller found in the cache. `apart` keeps every failure but an interruption
-/// with its job; `came` is told each job that ended well.
+/// with its job. `came` is told each job that ended well.
 async fn each(
     context: &Context,
     net: &Arc<Net>,
@@ -2187,9 +2190,9 @@ fn labelled((index, mut job): (usize, Job)) -> (usize, Job) {
 /// the files a running download keeps open: its claim and the file it writes.
 const OPEN_PER_DOWNLOAD: u64 = crate::cache::OPEN_PER_CLAIM + 1;
 
-/// how many downloads run at once: two for each of the `jobs` slots keep every slot busy and few
-/// enough keep memory flat, and no more than fill a quarter of `open_files`, since each claims
-/// its file before it waits for a slot.
+/// how many downloads run at once. two for each of the `jobs` slots keep every slot busy, and few
+/// enough keep memory flat. no more than fill a quarter of `open_files`, since each claims its
+/// file before it waits for a slot.
 fn admitted(jobs: usize, open_files: Option<u64>) -> usize {
     let busy = jobs.saturating_mul(2);
     open_files.map_or(busy, |open| {
@@ -2403,9 +2406,9 @@ async fn recovering(
     }
 }
 
-/// ends every download still running for `failed`, a job's failure no other job goes on after: a
-/// stop winds them down, keeping what each holds for the next run, and any other failure aborts
-/// them and is joined with those of `results` that failed on their own before it.
+/// ends every download still running for `failed`, a job's failure no other job goes on after. a
+/// stop winds them down, keeping what each holds for the next run. any other failure aborts them
+/// and is joined with those of `results` that failed on their own before it.
 async fn ended(
     context: &Context,
     tasks: &mut JoinSet<(usize, Result<Fetched, Error>)>,
@@ -2443,9 +2446,9 @@ fn ended_by(
     }
 }
 
-/// the error for `stopping`, the failure of the job at `index` that stops every download, joined
-/// with those of `results` that failed on their own before it, so each keeps its line and the
-/// first failure in the jobs' order gives the kind and exit code.
+/// the error for `stopping`, the failure of the job at `index` that stops every download. it is
+/// joined with those of `results` that failed on their own before it. each keeps its line, and
+/// the first failure in the jobs' order gives the kind and exit code.
 fn stopped(
     labels: &[String],
     results: &mut [Option<Result<Fetched, Error>>],
@@ -2742,8 +2745,8 @@ pub(super) struct Told<'a> {
 }
 
 /// the lines one error gives for `failed`, in order. failures alike, of one kind and help with the
-/// same words but for what each names, are told once, then each other named, then their help unless
-/// `shared`. the first [`NAMED`] failures are named and the rest counted.
+/// same words but for what each names, are told once. then each other is named, then their help
+/// unless `shared`. the first [`NAMED`] failures are named and the rest counted.
 pub(super) fn alike(failed: &[Told<'_>], shared: bool) -> Vec<String> {
     let mut groups: Vec<Vec<&Told<'_>>> = Vec::new();
     let mut group_of: HashMap<(&str, Option<&str>, String), usize> = HashMap::new();
@@ -2860,9 +2863,9 @@ fn explain(error: Error, job: &Job, damaged: Option<std::path::PathBuf>) -> Erro
     }
 }
 
-/// how pinned bytes a source no longer serves are kept: pushed to a folder mirror, or, when
-/// `damaged` is a folder mirror holding a damaged copy, pushed there by a push that checks the
-/// copies it finds, since a plain push leaves one of the pinned size as it is.
+/// how pinned bytes that a source no longer serves are kept: pushed to a folder mirror. when
+/// `damaged` is a folder mirror holding a damaged copy, they are pushed there by a push that
+/// checks the copies it finds, since a plain push leaves a copy of the pinned size as it is.
 fn keep_pinned(damaged: Option<std::path::PathBuf>) -> String {
     match damaged {
         Some(root) => format!(
@@ -2971,7 +2974,7 @@ mod tests {
     }
 
     /// `Downloading 2 files · 15.0 KiB · the time shows once it starts` once stayed above the
-    /// closing `Downloaded` line at a terminal, still to come once it was done: there the bars say
+    /// closing `Downloaded` line at a terminal, still to come once it was done. there the bars say
     /// it as the downloads run, and a log, where none shows, gets the line.
     #[test]
     fn the_line_a_download_starts_with_is_for_a_log_alone() {
@@ -3201,6 +3204,19 @@ mod tests {
         assert_eq!(admitted(8, Some(64)), 5);
         assert_eq!(admitted(8, Some(4)), 1);
         assert_eq!(admitted(256, Some(1024)), 85);
+    }
+
+    /// from the least limit a run starts under, the downloads in flight never hold more than a
+    /// quarter of the open files, whatever `jobs` asks for, so a limit only slows them.
+    #[cfg(unix)]
+    #[test]
+    fn the_least_open_files_still_hold_a_download() {
+        for open in crate::machine::LEAST_OPEN_FILES..=4096 {
+            for jobs in 1..=64 {
+                let held = admitted(jobs, Some(open)) as u64 * OPEN_PER_DOWNLOAD;
+                assert!(held <= open / 4, "{jobs} jobs under {open} open files");
+            }
+        }
     }
 
     #[test]
@@ -3469,11 +3485,11 @@ mod tests {
         );
     }
 
-    /// a stated size is weighed against the data folder's disk too, before the body comes: refused
-    /// where the disk takes no file that large, as FAT32, whatever the answers, and asked about
-    /// where placing copies it to a disk without the room, the download's too when the cache is
-    /// there, which no one can answer here. `--yes` leaves that to the checks before placing, and a
-    /// disk placing links to needs no room.
+    /// a stated size is weighed against the data folder's disk too, before the body comes. it is
+    /// refused where the disk takes no file that large, as FAT32 does, whatever the answers. it is
+    /// asked about where placing copies it to a disk without the room, the download's too when the
+    /// cache is there, which no one can answer here. `--yes` leaves that to the checks before
+    /// placing. a disk that placing links to needs no room.
     #[test]
     fn a_stated_size_is_weighed_against_the_data_folders_disk() {
         let output = Output::new(
@@ -3893,9 +3909,9 @@ mod tests {
         assert_eq!(watch.on(&started).unwrap_err().kind, Kind::Unconfirmed);
     }
 
-    /// a size a folder listing rounds was asked about with the run's others before any download
-    /// began, so what its server states, or sends with no size stated, asks nothing again, while
-    /// `cache_budget` still judges what the server states.
+    /// a size that a folder listing rounds was asked about with the run's others before any
+    /// download began. so what its server states, or sends with no size stated, asks nothing
+    /// again, while `cache_budget` still judges what the server states.
     #[test]
     fn a_rounded_size_asked_about_before_asks_nothing_again() {
         let output = Output::new(
@@ -4161,7 +4177,7 @@ mod tests {
         assert!(overall.ticker.get().is_some());
     }
 
-    /// a batch ending in 15 s once had a file of it needing 29 s: its files' bars leave the time
+    /// a batch ending in 15 s once had a file of it needing 29 s. its files' bars leave the time
     /// left to the batch's bar, which, as a lone download's bar, says about how long it takes from
     /// the speed this machine remembers until it can tell its own.
     #[test]
@@ -4228,9 +4244,9 @@ mod tests {
         assert_eq!(watch.bar().timing(), (true, Some("under 10 s".to_owned())));
     }
 
-    /// a batch's own bar counts its files, so a file of it gets a bar of its own only once it has
-    /// lasted a moment, and a batch of quick files keeps one steady line rather than a bar that
-    /// comes and goes for each; a lone download's bar shows at once.
+    /// a batch's own bar counts its files. so a file of it gets a bar of its own only once it has
+    /// lasted a moment, and a batch of quick files keeps one steady line instead of a bar that
+    /// comes and goes for each. a lone download's bar shows at once.
     #[test]
     fn a_file_of_a_batch_shows_its_own_bar_only_once_it_lasts() {
         let context = Context::new(Output::on_screen(crate::output::screen::Screen::default()));
@@ -4351,9 +4367,9 @@ mod tests {
         );
     }
 
-    /// a batch counts what it downloads: files sharing a SHA-256 once, and none whose bytes the
-    /// cache held as it began, in its line, its total and the files it says are done, as does a
-    /// sync's batch of what the cache lacked.
+    /// a batch counts what it downloads in its line, its total and the files it says are done.
+    /// files sharing a SHA-256 count once, and files whose bytes the cache held as it began do not
+    /// count. a sync's batch counts the same way, of what the cache lacked.
     #[test]
     fn a_batch_counts_each_download_once() {
         let (_dir, cache) = crate::cache::tests::cache();
@@ -4925,11 +4941,11 @@ mod tests {
     }
 
     /// a page that names no file, at a link that names none either, is a folder listing or a
-    /// site's page, refused before its bytes, one at a folder's link as no listing fetchloom
-    /// reads, and the folder's own link, ending in /, is offered where the server sent the link
-    /// on to it, as servers send a folder's link without its `/`; a link
-    /// that names a page, a file the server names, pinned bytes, and a link named as data, whose
-    /// first bytes decide, are not.
+    /// site's page. it is refused before its bytes. at a folder's link it is refused as no listing
+    /// that fetchloom reads. the folder's own link, ending in /, is offered where the server sent
+    /// the link on to it, as servers send a folder's link without its `/`. these are not refused:
+    /// a link that names a page, a file the server names, pinned bytes, and a link named as data,
+    /// whose first bytes decide.
     #[test]
     fn a_web_page_that_names_no_file_is_refused_before_its_bytes() {
         let pinned = Some(crate::digest::sha256(b"a pinned listing"));

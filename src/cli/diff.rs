@@ -518,8 +518,8 @@ impl<'a> Pin<'a> {
     }
 }
 
-/// a dataset removed and another added with the same fields, files and links, which a rename of
-/// its table in data.toml makes, as one dataset renamed, `before` and `after` being the locks the
+/// a dataset removed and another added with the same fields, files and links is one dataset
+/// renamed. a rename of its table in data.toml makes this. `before` and `after` are the locks the
 /// two come from. the others stay as they are.
 fn renamed(datasets: Vec<Dataset>, before: &Lock, after: &Lock) -> Vec<Dataset> {
     type Pins<'a> = (
@@ -671,10 +671,9 @@ fn dataset(
     })
 }
 
-/// each field that differs, in words: a version that is its link again is left to the link's
-/// line, and a spec, a hash of what data.toml asks, is said as what it stands for: the
-/// `patterns` each side asks, when they are known. `arrow` stands between a value and the one
-/// that replaced it.
+/// each field that differs, in words. a version that is its link again is left to the link's
+/// line. a spec, a hash of what data.toml asks, is said as what it stands for, the `patterns` each
+/// side asks, when they are known. `arrow` stands between a value and the one that replaced it.
 fn fields_said(fields: &[Field], patterns: Option<&Patterns>, arrow: &str) -> Vec<String> {
     let field = |name: &str| fields.iter().find(|field| field.name == name);
     let value = |value: &Option<String>| {
@@ -890,9 +889,9 @@ pub(in crate::cli) fn files(before: Vec<(&str, Pinned)>, after: Vec<(&str, Pinne
 }
 
 /// `changed`, the files `before` and `after` pin otherwise, each with its link before and after
-/// where the two pin it at other links, and with each file pinned with the same bytes at another
-/// link, relinked, all sorted by path: a pull request may move a file's link alone, and a clone
-/// then asks that host first.
+/// where the two pin it at other links. it also holds each file pinned with the same bytes at
+/// another link, relinked. all are sorted by path. a pull request may move a file's link alone,
+/// and a clone then asks that host first.
 fn with_links(mut changed: Vec<File>, before: Pin<'_>, after: Pin<'_>) -> Vec<File> {
     let masked = |link: &str| crate::shown::mask_query(link).into_owned();
     let now: std::collections::HashMap<&str, &str> = after.links().into_iter().collect();
@@ -934,8 +933,8 @@ fn with_links(mut changed: Vec<File>, before: Pin<'_>, after: Pin<'_>) -> Vec<Fi
 const SHOWN: usize = 20;
 
 /// tells each dataset that differs on stdout: a line of what changed in it, then, unless `-q`
-/// asked for those lines alone, a line for each file as `git diff --name-status` gives one, at a
-/// terminal at most [`SHOWN`] of them, with `again`, the command that lists every one.
+/// asked for those lines alone, a line for each file as `git diff --name-status` gives one. at a
+/// terminal it shows at most [`SHOWN`] of them, with `again`, the command that lists every one.
 fn tell(context: &Context, datasets: &[Dataset], (from, to): (&str, &str), again: &str) {
     let output = &context.output;
     let most = output

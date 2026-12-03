@@ -13,17 +13,19 @@ use crate::plan::Target;
 use crate::project::manifest::Manifest;
 use crate::project::{Followed, Project, native};
 
-/// refuses the first follow of `link` before anything is written through it when the folder it
-/// leads to holds what a run could harm: a .gitignore in the form of fetchloom's markers that names
-/// another project than this one, or none, whatever the state records of its folder, as it marks
-/// a dataset folder of another project or another copy, or of the project this one was copied or
-/// moved from; a file at a path `targets` place holding other bytes, a record of the path there or
-/// not, as one could be of the folder the link led to before, or a file where they place a folder,
-/// which `sync --force` replaces; or a file in an output's folder that no pin places and the state
-/// does not record, which `sync --force` deletes. `actions` are those decided for `targets`. a file of the pinned
-/// bytes is taken as placed, an edit the state told of, by its path, size and time, is the
-/// person's own moved with their folder, what the folder an output's capture pins holds is the
-/// person's claim, and everything else there is theirs, as anywhere in a data folder.
+/// refuses the first follow of `link` before anything is written through it, when the folder it
+/// leads to holds what a run could harm. `actions` are those decided for `targets`. three things
+/// count. the first is a .gitignore in the form of fetchloom's markers that names another project
+/// than this one, or none, whatever the state records of its folder, as it marks a dataset folder
+/// of another project or another copy, or of the project this one was copied or moved from. the
+/// second is a file at a path `targets` place holding other bytes, a record of the path there or
+/// not, as one could be of the folder the link led to before, or a file where they place a
+/// folder, which `sync --force` replaces. the third is a file in an output's folder that no pin
+/// places and the state does not record, which `sync --force` deletes. everything else is left
+/// alone. a file of the pinned bytes is taken as placed. an edit the state told of, by its path,
+/// size and time, is the person's own, moved with their folder. what the folder an output's
+/// capture pins holds is the person's claim. everything else there is theirs, as anywhere in a
+/// data folder.
 pub(super) fn refuse_harm(
     project: &Project,
     manifest: &Manifest,
@@ -112,8 +114,8 @@ pub(super) fn refuse_harm(
 }
 
 /// the refusal of the first follow of `link` for `deleted`, files in an output's folder that no
-/// pin places, each with its output's name and folder, `files` as the refusal lists them, with the
-/// add that pins the folder again.
+/// pin places, each with its output's name and folder. `files` are as the refusal lists them. the
+/// help gives the add that pins the folder again.
 fn unpinned(
     project: &Project,
     link: &Followed,
@@ -170,11 +172,11 @@ fn keeping(project: &Project, outputs: &BTreeSet<(&str, &str)>, count: usize) ->
     )
 }
 
-/// refuses the first follow of `link` when the folder it leads to holds a marker of fetchloom's that
-/// names another project than this one, or none, as [`marked`] finds them, `named` listing them:
-/// one of the project this one was copied or moved from, as the copied state's id says, with the
-/// way out of each reading, or of another project, another copy or this project before its
-/// .fetchloom folder was lost.
+/// refuses the first follow of `link` when the folder it leads to holds a marker of fetchloom's
+/// that names another project than this one, or none, as [`marked`] finds them, with `named`
+/// listing them. a marker may be one of the project this one was copied or moved from, as the
+/// copied state's id says, or one of another project, another copy or this project before its
+/// .fetchloom folder was lost. the help gives the way out of each reading.
 fn refuse_marked(
     project: &Project,
     survey: &Survey,
@@ -231,10 +233,10 @@ fn refuse_marked(
     ))
 }
 
-/// the .gitignore files `inside` takes, those the state records as markers and those it does not,
-/// that are in the form of fetchloom's markers and name another project than this one, or none,
-/// each with the id it names: the state records markers by their folder in the project, which a
-/// copy's state or a link pointed elsewhere shares with another project's.
+/// the .gitignore files `inside` takes that are in the form of fetchloom's markers and name
+/// another project than this one, or none, each with the id it names. it takes those the state
+/// records as markers and those it does not. the state records markers by their folder in the
+/// project, which a copy's state or a link pointed elsewhere shares with another project's.
 fn marked(
     project: &Project,
     survey: &Survey,
@@ -263,10 +265,10 @@ fn marked(
 }
 
 /// the files `inside` takes at paths `targets` place that hold other bytes than pinned, as
-/// `actions` decided them or, for a dataset the run leaves alone, which a later run places
-/// trusting the folder, as a placing would, but for an edit the state told of while its file
-/// looked as it does now; and the files where they place a folder, which `sync --force` always
-/// removes.
+/// `actions` decided them. for a dataset the run leaves alone, which a later run places trusting
+/// the folder, it takes them as a placing would, except for an edit the state told of while its
+/// file looked as it does now. it also takes the files where they place a folder, which
+/// `sync --force` always removes.
 fn replaced<'s>(
     project: &Project,
     (targets, actions): (&'s [Target], &'s [Action]),
@@ -332,9 +334,9 @@ fn deleted<'m, 's>(
         .collect()
 }
 
-/// the folder `link` leads to when another user than `me` owns it, else the first entry `survey`
-/// lists there, by its path below that folder, that another user owns, with that user, as
-/// `owner` tells who owns an entry: a first follow takes only a folder this user owns, whole, as
+/// the folder `link` leads to when another user than `me` owns it. otherwise it is the first entry
+/// `survey` lists there, by its path below that folder, that another user owns, with that user, as
+/// `owner` tells who owns an entry. a first follow takes only a folder this user owns, whole, as
 /// others share bytes through a cache rather than a data folder. windows keeps no user id, so
 /// there a folder anyone owns is followed.
 #[cfg(unix)]

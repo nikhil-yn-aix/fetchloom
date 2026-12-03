@@ -161,9 +161,9 @@ pub(crate) struct Placement {
     #[serde(skip)]
     pub(crate) left_behind: Option<LeftBehind>,
     /// dataset folders given a .gitignore that keeps them out of git, or that a dry run would give
-    /// one, each with whether it names the datasets' entries rather than holding `*`: those whose
-    /// line no run said yet in that kind, so a folder a pipeline writes again gets its marker
-    /// quietly.
+    /// one. each comes with whether it names the datasets' entries rather than holding `*`. only
+    /// folders whose line no run said yet in that kind are listed, so a folder a pipeline writes
+    /// again gets its marker quietly.
     #[serde(skip)]
     pub(crate) marked: Vec<(String, bool)>,
     /// whether the project is in a git repository, where the lines for `marked` matter.
@@ -241,11 +241,12 @@ fn pinned_tree(name: &str, files: &[LockedFile]) -> String {
     format!("{name}:{}", crate::cache::tree_hash(&members).hex())
 }
 
-/// how the mirrors may supply the files an output's pin holds, as `pins` gives them by its name:
-/// not at all when none is set, as `mirrored` says, else they may, unless a sync here asked them
-/// for those files and found some lacking, as `told` records, which sync writes for outputs alone.
-/// a sync asks again each run for the files it must write, as `--force` does for those it would,
-/// and one that finds them there places them and drops that record.
+/// how the mirrors may supply the files that an output's pin holds, which `pins` gives by the
+/// output's name. they may not at all when none is set, as `mirrored` says. otherwise they may,
+/// unless a sync here asked them for those files and found some lacking, as `told` records. sync
+/// writes that record for outputs alone. a sync asks again each run for the files it must write,
+/// as `--force` does for those it would, and one that finds them there places them and drops that
+/// record.
 pub(crate) fn mirror_reach<'a>(
     mirrored: bool,
     told: &'a Told,
@@ -282,9 +283,10 @@ pub(crate) struct ChangedOutput {
     /// its files a run leaves as they are, at pinned paths or added, as edits are told of, so a
     /// folder moved keeping their times keeps them the person's.
     pub(crate) edits: Vec<String>,
-    /// whether its folder holds none of the files it pins and nothing else of the output's: nothing
-    /// is at it, as after a move or a run that deleted it, or only what fetchloom made there, as a
-    /// forced sync makes it for the pipeline. pinning what it holds now would pin nothing.
+    /// whether its folder holds none of the files it pins and nothing else of the output's.
+    /// either nothing is at it, as after a move or a run that deleted it, or only what fetchloom
+    /// made there, as a forced sync makes it for the pipeline. pinning what it holds now would pin
+    /// nothing.
     pub(crate) gone: bool,
     /// the folder of a gone output that data.toml named before and that still holds its pin, as
     /// a command names it.
@@ -434,9 +436,10 @@ impl ChangedOutput {
         }
     }
 
-    /// notes those of this output's files git tracks that differ from the pin only in the line
-    /// ends git converted, as [`line_ends`](crate::project::git::line_ends) finds them, `pins`, given the output's name, saying what
-    /// the pin holds at each path, as its SHA-256 and size.
+    /// notes those of this output's files that git tracks and that differ from the pin only in
+    /// the line ends git converted, as [`line_ends`](crate::project::git::line_ends) finds them.
+    /// `pins`, given the output's name, says what the pin holds at each path, as its SHA-256 and
+    /// size.
     pub(crate) fn note_line_ends(
         &mut self,
         root: &Path,
@@ -648,9 +651,9 @@ impl Placement {
     }
 }
 
-/// the disk the data folder at `data_dir` is on, which the copy reason is told once for: the
-/// number the system gives it, or in a debug build `FETCHLOOM_TEST_DISK`, so a test can give a
-/// project another disk.
+/// the disk that the data folder at `data_dir` is on, which the copy reason is told once for. it
+/// is the number the system gives the disk, or in a debug build `FETCHLOOM_TEST_DISK`, so a test
+/// can give a project another disk.
 fn data_disk(data_dir: &Path) -> String {
     crate::machine::pretended("FETCHLOOM_TEST_DISK")
         .or_else(|| crate::space::disk(data_dir))
@@ -658,7 +661,8 @@ fn data_disk(data_dir: &Path) -> String {
 }
 
 /// the file a person unpacked from `target`, a single compressed file of a dataset that keeps
-/// such files packed, beside it, as `gunzip` leaves it: one the state records no placing of.
+/// such files packed. it sits beside the target, as `gunzip` leaves it, and the state records no
+/// placing of it.
 fn unpacked_beside(manifest: &Manifest, survey: &Survey, target: &Target) -> Option<String> {
     let packed = manifest
         .datasets
@@ -755,14 +759,15 @@ fn edited_path(edit: &str) -> &str {
     edit.rsplitn(3, ':').nth(2).unwrap_or(edit)
 }
 
-/// records in `state` what `placement` told once, so later runs stay quiet of it: each edit kept,
-/// and each file kept as fetchloom did not place it, with how its file looks on `disk`, each change
-/// of an output left whole, with how each file it changed or added looks, each folder told how to
-/// keep away, the data folder told how to keep elsewhere, an R package told where raw files go,
-/// each folder told it is too full to name, why files were copied on the data folder's disk, the
-/// lines of the markers made, and whether git keeps the folder of an output pinned now, as
-/// `git_keeps` reads it. forgets the edits and output changes of `scope` this run found no more,
-/// and the folders, and their markers' lines, no dataset has now. says whether the state changed.
+/// records in `state` what `placement` told once, so later runs stay quiet about it. that covers
+/// each edit kept, and each file kept as fetchloom did not place it, with how its file looks on
+/// `disk`; each change of an output left whole, with how each file it changed or added looks; each
+/// folder told how to keep away; the data folder told how to keep elsewhere; an R package told
+/// where raw files go; each folder told it is too full to name; why files were copied on the data
+/// folder's disk; the lines of the markers made; and whether git keeps the folder of an output
+/// pinned now, as `git_keeps` reads it. it forgets the edits and output changes of `scope` that
+/// this run found no more, and the folders, and their markers' lines, that no dataset has now. it
+/// says whether the state changed.
 fn note_told(
     state: &mut State,
     manifest: &Manifest,
@@ -872,10 +877,10 @@ fn note_told(
     changed
 }
 
-/// marks each file of `kept` fetchloom did not place, never told of here, whose very edit the
-/// state a copy of the project brought told of while the file looked as it does now, so its help
-/// is a kept edit's. that state only chooses words: anyone could have written it. it is read with
-/// the survey, before a run writes this folder's own state.
+/// marks each file of `kept` that fetchloom did not place and never told of here, when the state a
+/// copy of the project brought told of that very edit while the file looked as it does now. its
+/// help is then a kept edit's. that state only chooses words, since anyone could have written it.
+/// it is read with the survey, before a run writes this folder's own state.
 fn copied_edits(survey: &Survey, kept: &mut [Kept]) {
     let told = &survey.state.copied.told;
     for kept in kept
@@ -1011,20 +1016,20 @@ pub(crate) enum Action {
     Unblock(Blocker),
     Blocked(Blocker),
     /// an unneeded file fetchloom placed is in the way, or a folder of only such files, which
-    /// removal clears first; one changed since the scan stays, and the file is blocked.
+    /// removal clears first. one changed since the scan stays, and the file is blocked.
     Freed(Blocker),
     Replace(Stale),
     /// `--force` replaces a file sync would otherwise keep for this reason, and names it.
     Overwrite(Reason),
     Adopt(Look),
-    /// a hardlink a mark put in doubt that still holds the locked bytes: kept, with the time
+    /// a hardlink a mark put in doubt that still holds the locked bytes. it is kept, with the time
     /// the scan began and how it looks by name now.
     Vouch(Look),
     Leave(Reason),
     /// a file of a dataset the run leaves alone: nothing happens to it, and nothing counts it.
     Unselected,
     /// a file fetchloom did not place, of the pinned size, that could not be read to tell what it
-    /// holds: a run stops there, as [`Action::readable`] says, and status lists it.
+    /// holds. a run stops there, as [`Action::readable`] says, and status lists it.
     Unreadable(std::io::Error),
 }
 
@@ -1078,8 +1083,9 @@ pub(crate) struct Placing<'a> {
     /// the folders of the outputs a removal takes out of data.toml that no folder the run lists
     /// holds, whose markers it deletes by name.
     unmarking: Vec<String>,
-    /// the folders of the datasets a drop frees here, whose markers stay while files are there:
-    /// an output's, as data.lock still pins what it holds, or any keeping a person's file.
+    /// the folders of the datasets a drop frees here, whose markers stay while files are there.
+    /// they are an output's, as data.lock still pins what it holds, or any folder keeping a
+    /// person's file.
     still_marked: Vec<String>,
     /// the outputs left out, as no cache or mirror this machine reaches holds their files.
     elsewhere: Vec<Elsewhere>,
@@ -1255,13 +1261,13 @@ impl<'a> Placing<'a> {
     }
 
     /// says the datasets outside the scope were `settled` before the run, as an add in a synced
-    /// project finds them and leaves them as they were, so placing every file of the scope settles
+    /// project finds them and leaves them as they were. so placing every file of the scope settles
     /// the project as a sync of all would.
     pub(crate) fn vouch_rest(&mut self, settled: bool) {
         self.vouched |= settled;
     }
 
-    /// takes each listed dataset's excludes that matched no listed file; without them none is told
+    /// takes each listed dataset's excludes that matched no listed file. without them none is told
     /// as reaching into an archive, since data.lock keeps no file an exclude left out.
     pub(crate) fn listed(&mut self, unlisted: plan::Unlisted) {
         self.unlisted = unlisted;
@@ -1292,7 +1298,7 @@ impl<'a> Placing<'a> {
 
     /// the locked files whose bytes placing needs and the cache lacks, each once with its dataset,
     /// an archive for its missing files. an object a mark puts in doubt is hashed first and listed
-    /// when changed; a failed read, seal or change mark stops the run.
+    /// when changed. a failed read, seal or change mark stops the run.
     pub(crate) fn missing(&self, cache: &Cache) -> Result<Vec<(String, &'a LockedFile)>, Error> {
         let marks = cache.doubts()?;
         self.lacking(|digest, size| {
@@ -1304,8 +1310,9 @@ impl<'a> Placing<'a> {
     }
 
     /// notes, for each output of the changes, whether a `sync --force` here can write the files it
-    /// would write in its folder, as [`note_lost`] does for `cache` and the mirrors, set as
-    /// `mirrored` says, which may hold the files `lock` pins unless a sync found them lacking.
+    /// would write in its folder, as [`note_lost`] does for `cache` and the mirrors. `mirrored`
+    /// says whether mirrors are set, which may hold the files `lock` pins unless a sync found them
+    /// lacking.
     pub(crate) fn note_reach(&mut self, cache: &Cache, mirrored: bool, lock: &Lock) {
         let forced = self.forced.iter().map(|at| &self.targets[*at]);
         let told = &self.survey.state.told;
@@ -1313,8 +1320,8 @@ impl<'a> Placing<'a> {
         note_lost(&mut self.changed, forced, (cache, mirrors));
     }
 
-    /// the datasets with a file placing needs whose bytes `holds` says the cache lacks, whatever was
-    /// to bring them, as a run that could not get them leaves each such dataset waiting.
+    /// the datasets with a file placing needs whose bytes `holds` says the cache lacks, whatever
+    /// was to bring them. a run that could not get them leaves each such dataset waiting.
     pub(crate) fn short(&self, holds: impl Fn(&Sha256, u64) -> bool + Sync) -> BTreeSet<String> {
         let needed: Vec<&Target> = self
             .targets
@@ -1346,9 +1353,9 @@ impl<'a> Placing<'a> {
     }
 
     /// hashes, for `--verify`, each cached object placing takes, and marks one whose bytes changed
-    /// though its size did not, as a cache restored from elsewhere can hold one, so the run fetches
-    /// it again rather than placing it, with a warning naming a file it was for. a link the survey
-    /// found changed is that object, already fetched again. `output` shows a bar of the bytes; an
+    /// though its size did not, as a cache restored from elsewhere can hold. the run then fetches
+    /// it again instead of placing it, with a warning naming a file it was for. a link the survey
+    /// found changed is that object, already fetched again. `output` shows a bar of the bytes. an
     /// object that cannot be read stops the check.
     pub(crate) fn check_cached(&self, cache: &Cache, output: &Output) -> Result<(), Error> {
         let mut unique = HashSet::new();
@@ -1530,9 +1537,9 @@ impl<'a> Placing<'a> {
             .collect()
     }
 
-    /// what placing needs that `holds` says the cache lacks, as [`Placing::missing`] lists it,
-    /// asking of each object once, holding of each answer a word rather than a whole error, and
-    /// keeping only the objects the cache lacks, not every one it holds.
+    /// what placing needs that `holds` says the cache lacks, as [`Placing::missing`] lists it. it
+    /// asks of each object once, holds a word for each answer instead of a whole error, and keeps
+    /// only the objects the cache lacks, not every one it holds.
     fn lacking(
         &self,
         holds: impl Fn(&Sha256, u64) -> Result<bool, Error> + Sync,
@@ -1574,7 +1581,8 @@ impl<'a> Placing<'a> {
     }
 
     /// what [`Placing::apply`] would do, writing nothing. a file already where one goes whose hash
-    /// is a stand-in, `guessed` as `<dataset>/<path>`, is one to check: only its download tells.
+    /// is a stand-in, `guessed` as `<dataset>/<path>`, is one to check, since only its download
+    /// tells.
     pub(crate) fn preview(&mut self, guessed: &HashSet<String>) -> Preview {
         let mut preview = Preview::default();
         preview.placement.elsewhere.clone_from(&self.elsewhere);
@@ -1775,10 +1783,11 @@ impl<'a> Placing<'a> {
         left_by_move(&mut preview.placement.retired, &preview.placement.kept);
     }
 
-    /// the most bytes the run could download for placing: the size of the locked file of each
-    /// target it needs, a file two share counted twice, so at least what the room counts were the
-    /// cache to lack them all. none where a file is an archive, whose download the room counts with
-    /// its parts, or too large for a FAT32 cache, which the room refuses by name.
+    /// the most bytes the run could download for placing. it is the size of the locked file of
+    /// each target it needs, with a file that two targets share counted twice, so it is at least
+    /// what the room counts were the cache to lack them all. it is none where a file is an
+    /// archive, whose download the room counts with its parts, or is too large for a FAT32 cache,
+    /// which the room refuses by name.
     pub(crate) fn placing_bound(&self) -> Option<u64> {
         self.targets
             .iter()
@@ -1811,7 +1820,7 @@ impl<'a> Placing<'a> {
         self.targets.len()
     }
 
-    /// how many files the run places as decided: missing, outdated or in the way. one found
+    /// how many files the run places as decided: missing, outdated or in the way. a file found
     /// changed since the survey once placing starts, or behind what cannot be cleared, stays.
     pub(crate) fn placing_now(&self) -> usize {
         #[cfg(test)]
@@ -1828,8 +1837,9 @@ impl<'a> Placing<'a> {
         self.told_at_once = Some((files, begun));
     }
 
-    /// what placing copies rather than links to `cache` or clones, told before trying: all on
-    /// another disk, FAT, exFAT or read-only cache; synced or `copy = true` ones `clones` denies.
+    /// what placing copies rather than links to `cache` or clones, told before trying. that is
+    /// everything on another disk, FAT, exFAT or a read-only cache, and the synced or `copy = true`
+    /// files that `clones` denies.
     pub(crate) fn copies(
         &self,
         cache: &Path,
@@ -1872,9 +1882,10 @@ impl<'a> Placing<'a> {
         }))
     }
 
-    /// removes what no dataset needs, places what is missing or outdated and records it, `synced`
-    /// complete if every file the lock asks for is in place. `told` names an add's datasets, whose
-    /// lines wait for `-v` since the add tells them, and whose files go if placing fails or stops.
+    /// removes what no dataset needs, places what is missing or outdated and records it. `synced`
+    /// is marked complete if every file the lock asks for is in place. `told` names an add's
+    /// datasets, whose lines wait for `-v` since the add tells them, and whose files go if placing
+    /// fails or stops.
     #[expect(
         clippy::too_many_lines,
         reason = "one pass over the plan, in the order it is told"
@@ -2063,7 +2074,7 @@ impl<'a> Placing<'a> {
         let ended = |error: Error| kept_copies(error, &placement.changed_copies);
         flushed.map_err(ended)?;
         // a run of named datasets vouches for the others only as its caller says, else the next
-        // sync looks at all; one that leaves a dataset waiting for its list never settles, since
+        // sync looks at all. a run that leaves a dataset waiting for its list never settles, since
         // the list can come back with data.toml and data.lock as they are
         let whole = vouched && unknown.is_empty() && waiting.is_empty();
         let complete = whole
@@ -2237,7 +2248,7 @@ pub(crate) fn tell_marked(output: &Output, placement: &Placement) {
 }
 
 /// what a placing says about git once its markers are written: the folders still waiting, the
-/// markers not told yet, and what git keeps. says whether it told the rule that hides the data
+/// markers not told yet, and what git keeps. it says whether it told the rule that hides the data
 /// folder, and whether it told a line for a link a data folder is followed through.
 fn note_git(
     output: &Output,
@@ -2275,8 +2286,8 @@ fn note_git(
     (told_rule, told_link)
 }
 
-/// the stop of a sync that placed `placed` of its `todo` files: how many are in place, as each
-/// file is placed whole or not at all, and that a rerun places the rest.
+/// the stop of a sync that placed `placed` of its `todo` files. it says how many are in place,
+/// since each file is placed whole or not at all, and that a rerun places the rest.
 fn stopped_placing(placed: u64, todo: usize) -> Error {
     let files = crate::units::count(todo as u64, "file", "files");
     let (left, rest) = match placed {
@@ -2313,8 +2324,8 @@ fn removals_unflushed(err: &std::io::Error) -> Error {
 }
 
 /// writes `synced` and what a run did to the state. what it placed, removed or took as placed,
-/// `recorded`, must be written; settled hashes and the synced mark need not be,
-/// so a project folder that takes no write, as on a full disk, fails no run that changed nothing.
+/// `recorded`, must be written. settled hashes and the synced mark need not be, so a project
+/// folder that takes no write, as on a full disk, fails no run that changed nothing.
 fn record(
     project: &Project,
     state: &mut State,
@@ -2353,8 +2364,8 @@ pub(crate) struct Seen {
 }
 
 /// the first of `targets` that placing puts on a disk taking no file past `largest`, by its path
-/// and size. placing copies every file onto such a disk, so one the cache holds counts too, while
-/// one the cache's disk cannot take either, as `cache_takes` says, is left to the cache's refusal.
+/// and size. placing copies every file onto such a disk, so one the cache holds counts too. one
+/// the cache's disk cannot take either, as `cache_takes` says, is left to the cache's refusal.
 fn too_large<'t>(
     targets: &'t [Target<'_>],
     actions: &[Action],
@@ -2383,8 +2394,8 @@ pub(crate) fn needs_bytes(action: &Action) -> bool {
 }
 
 /// whether `sync --force` writes the pinned file whose action, decided without `--force`, is
-/// `action`: one a plain sync writes as well, or one it leaves that `--force` overwrites or clears
-/// the way for, as [`decide`] decides with it.
+/// `action`. it does when a plain sync writes it as well, or when a plain sync leaves it and
+/// `--force` overwrites it or clears the way for it, as [`decide`] decides with it.
 pub(crate) fn forced_write(action: &Action) -> bool {
     needs_bytes(action)
         || matches!(
@@ -2395,11 +2406,11 @@ pub(crate) fn forced_write(action: &Action) -> bool {
 }
 
 /// the datasets among `written`, files a run must write, whose bytes nothing here can supply,
-/// each with how [`reach`] finds them and those files: an import's or an output's, which no link
-/// fetches, out of reach of `cache` and of the mirrors as `mirrors` says by a dataset's name.
-/// status asks it of what a plain sync writes, as [`needs_bytes`] tells, and status, sync and add
-/// of what `--force` writes in a changed output's folder, as [`forced_writes`] picks, so each
-/// tells such a file the same way.
+/// each with how [`reach`] finds them and those files. these are an import's or an output's files,
+/// which no link fetches, out of reach of `cache` and of the mirrors as `mirrors` says by a
+/// dataset's name. status asks it of what a plain sync writes, as [`needs_bytes`] tells. status,
+/// sync and add ask it of what `--force` writes in a changed output's folder, as [`forced_writes`]
+/// picks. so each tells such a file the same way.
 pub(crate) fn unsupplied<'t, 'p: 't>(
     written: impl IntoIterator<Item = &'t Target<'p>>,
     (cache, mirrors): (&Cache, impl Fn(&str) -> Reach),
@@ -2494,11 +2505,12 @@ fn pins_by_path(own: &[&Target]) -> HashMap<String, (Sha256, u64)> {
         .collect()
 }
 
-/// what a sync with nothing to do placed, or none unless data.toml and data.lock are as the last
-/// complete sync left them, every file looks as recorded and the survey raised no doubt and
-/// followed no data folder link for the first time, which a placing checks; the caller
-/// writes the state again for racy files found intact. `make` false, for a dry run, makes no data
-/// folder, and the count covers `scope` alone, though the whole project must be settled.
+/// what a sync with nothing to do placed. it is none unless data.toml and data.lock are as the
+/// last complete sync left them and every file looks as recorded. it also needs the survey to have
+/// raised no doubt and followed no data folder link for the first time, which a placing checks.
+/// the caller writes the state again for racy files found intact. with `make` false, for a dry
+/// run, it makes no data folder. the count covers `scope` alone, though the whole project must be
+/// settled.
 pub(crate) fn untouched(
     project: &Project,
     manifest: &Manifest,
@@ -2610,8 +2622,8 @@ fn added_here(
 }
 
 /// takes back what this run recorded for an add's datasets, `adding`, as the add is rolled back,
-/// whatever stop is asked: a file it placed goes with its record unless it changed or will not go,
-/// and a file it took as placed stays, losing its record. says whether the state changed.
+/// whatever stop is asked. a file it placed goes with its record unless it changed or will not
+/// go, and a file it took as placed stays, losing its record. it says whether the state changed.
 fn undo(
     project: &Project,
     root: &Path,
@@ -2669,10 +2681,10 @@ fn forget_replaced(root: &Path, state: &mut State, checked: u64) -> bool {
 
 /// writes to the state, before settling moves or removes anything, the hidden name each file
 /// `--force` moves out of the way takes, and the files fetchloom placed that it removes to place
-/// the pinned ones, so a run cut off at once leaves each moved file findable by the name it had
-/// and no removal of fetchloom's own told as someone's; and, when `marking`, the folders whose
-/// markers the run makes. writes nothing when settling moves and removes nothing, and no marker
-/// is made.
+/// the pinned ones. so a run cut off at once leaves each moved file findable by the name it had,
+/// and no removal of fetchloom's own told as someone's. when `marking`, it also writes the folders
+/// whose markers the run makes. it writes nothing when settling moves and removes nothing, and no
+/// marker is made.
 fn write_ahead(
     project: &Project,
     survey: &mut Survey,
@@ -2700,7 +2712,7 @@ fn write_ahead(
         }
     }
     // a first follow's record goes before any file, so a run cut off leaves no file of its own
-    // that the next run's first look takes for another's, and a new id before any marker names it
+    // that the next run's first look takes for another's. a new id goes before any marker names it
     let followed = survey.followed.iter().any(|link| link.first);
     if placement.aside_names.is_empty()
         && replacing.is_empty()
@@ -2718,10 +2730,11 @@ fn write_ahead(
     project.write_state(state)
 }
 
-/// carries out every decision short of placing: counts what stays, records files found holding the
-/// locked bytes, and removes files about to be replaced unless changed since the scan, moving those
-/// `--force` replaces aside. returns the targets to place, whether the state changed, and the first
-/// failure to take a file away: that file stays as it is while the others go ahead, as in placing.
+/// carries out every decision short of placing. it counts what stays, records files found holding
+/// the locked bytes, and removes files about to be replaced unless changed since the scan, moving
+/// those `--force` replaces aside. it returns the targets to place, whether the state changed,
+/// and the first failure to take a file away. that file stays as it is while the others go ahead,
+/// as in placing.
 fn settle<'t, 'a>(
     project: &Project,
     placer: &mut Placer,
@@ -2908,10 +2921,10 @@ fn adopt(
     placement.unchanged += 1;
 }
 
-/// records as adopted each file at a place of `targets` the state records nothing at that holds
-/// its target's bytes, as status counts it in place, so a removal of its dataset frees it as a
-/// placed file, as in a copy of the project, whose state is not used. returns the paths of those
-/// holding other bytes, which stay.
+/// records as adopted each file at a place of `targets` that the state records nothing at and
+/// that holds its target's bytes, as status counts it in place. a removal of its dataset then
+/// frees it as a placed file, as in a copy of the project, whose state is not used. it returns the
+/// paths of those holding other bytes, which stay.
 pub(crate) fn take_in_place(
     project: &Project,
     cache: &Cache,
@@ -3051,9 +3064,9 @@ fn clear(
     }
 }
 
-/// what the file at `destination` needs, the one decision sync, status and a link's first follow
-/// take. a changed file holding the locked bytes is adopted if its mode fits, since a run cut off
-/// before writing the state leaves a replaced file recorded as old.
+/// what the file at `destination` needs, the one decision that sync, status and a link's first
+/// follow take. a changed file holding the locked bytes is adopted if its mode fits, since a run
+/// cut off before writing the state leaves a replaced file recorded as old.
 pub(crate) fn decide(
     target: &Target,
     survey: &Survey,
@@ -3263,9 +3276,9 @@ pub(crate) fn placed_here(state: &State, name: &str) -> bool {
     state.files.values().any(|placed| placed.dataset == name)
 }
 
-/// the outputs whose folders hold the author's own files, as `state` recorded their capture there:
-/// every difference from the pin in such a folder is the author's, so sync renews no file there and
-/// fills in none, which would mix two runs of a pipeline in one folder.
+/// the outputs whose folders hold the author's own files, as `state` recorded their capture there.
+/// every difference from the pin in such a folder is the author's, so sync renews no file there
+/// and fills in none, which would mix two runs of a pipeline in one folder.
 pub(crate) fn authored(state: &State) -> HashSet<&str> {
     state
         .files
@@ -3307,10 +3320,10 @@ pub(crate) fn passed_over(manifest: &Manifest, survey: &Survey, path: &str) -> b
 }
 
 /// the outputs in `scope` whose folders changed since they were pinned, as `survey` saw them and
-/// `actions` decided their files: a file of other bytes or something in a file's way, a file a
-/// record placed there that is gone, or a file there no pin places that the output's patterns
-/// keep, with those last files. links, special files and what a system, a repository or a tool
-/// makes there are never an output's, as a capture never takes them.
+/// `actions` decided their files. a change is a file of other bytes or something in a file's way,
+/// a file a record placed there that is gone, or a file there that no pin places and that the
+/// output's patterns keep, which are listed with it. links, special files and what a system, a
+/// repository or a tool makes there are never an output's, as a capture never takes them.
 pub(crate) fn changed_outputs(
     (root, manifest): (&Path, &Manifest),
     targets: &[Target],
@@ -3446,11 +3459,12 @@ fn clear_extras(
 }
 
 /// takes out of what `sync --force` alone does to outputs' folders the files git tracks, which
-/// stay as they are: those of `extras`, which it deletes, and those of `targets` it overwrites, or
-/// replaces as they changed in place, as `actions` and `state` tell, which it keeps, as data.toml
-/// may name a folder of code as an output's and a tracked file may hold edits not committed. a copy
-/// a sync placed that no one changed it updates as a plain sync does. one git run for each output's
-/// folder holding one. each output of `changed` keeping one, counting and naming just those.
+/// stay as they are. those are the files of `extras`, which it deletes, and the files of `targets`
+/// it overwrites, or replaces as they changed in place, as `actions` and `state` tell, which it
+/// keeps. data.toml may name a folder of code as an output's, and a tracked file may hold edits
+/// not committed. a copy a sync placed that no one changed it updates as a plain sync does. one
+/// git run serves each output's folder holding one. each output of `changed` keeping one counts
+/// and names just those.
 fn keep_tracked(
     (root, manifest, state): (&Path, &Manifest, &State),
     (targets, actions): (&[Target], &mut [Action]),
@@ -3529,8 +3543,8 @@ fn keep_tracked(
 }
 
 /// whether the file of an output at `path`, stale for `why`, is a change to the output rather than
-/// a copy a sync brings up to date: hashing found other bytes than its look tells, which is a change
-/// all the same, or `state` records it as the author's own, as after a branch switch.
+/// a copy a sync brings up to date. it is a change when hashing found other bytes than its look
+/// tells, or when `state` records it as the author's own, as after a branch switch.
 fn stale_change(why: Stale, state: &State, path: &str) -> bool {
     why == (Stale::Damaged { linked: false })
         || state.files.get(path).is_some_and(|placed| placed.adopted)
@@ -3605,7 +3619,7 @@ fn unplaced(manifest: &Manifest, placed: &Placed) -> bool {
 }
 
 /// deletes what an interrupted placement left under its hidden staging names, within `folders` if
-/// given; the project lock keeps other syncs from staging meanwhile. a leftover that changed or
+/// given. the project lock keeps other syncs from staging meanwhile. a leftover that changed or
 /// will not go stays for a later sync.
 fn sweep(
     project: &Project,
@@ -3746,8 +3760,8 @@ fn unwanted(
         .map(|(path, placed)| {
             let fate = match survey.disk.get(path) {
                 // the author's own files stay, and so do the copies of an output data.toml names no
-                // more, as remove promises, and those where a sync deletes nothing; those of one
-                // whose pin moved go as any old placement
+                // more, as remove promises, and the files where a sync deletes nothing. the copies
+                // of an output whose pin moved go as any old placement
                 _ if placed.output
                     && (placed.adopted
                         || !outputs.named.contains(&placed.dataset)
@@ -3813,10 +3827,10 @@ fn placed(target: &Target, method: Method, look: Look, writable: bool, checked: 
     }
 }
 
-/// the record of a file at `path` holding the target's bytes, a hardlink when it is the cached
-/// object, as a cut-off run leaves it, so the audit covers it and its read-only flag stays, else a
-/// copy, found `writable` or not. a copy is recorded writable only for `copy = true`, so [`fits`]
-/// never replaces a file taken as placed for being writable.
+/// the record of a file at `path` holding the target's bytes. it is a hardlink when the file is
+/// the cached object, as a cut-off run leaves it, so the audit covers it and its read-only flag
+/// stays. otherwise it is a copy, found `writable` or not. a copy is recorded writable only for
+/// `copy = true`, so [`fits`] never replaces a file taken as placed for being writable.
 fn adoption(
     target: &Target,
     look: Look,
@@ -3856,9 +3870,10 @@ mod tests {
         );
     }
 
-    /// a data folder on a disk taking no file past a size, as FAT32, refuses the first file placing
-    /// puts there that is larger, whether the cache holds it or not, and leaves one the cache's
-    /// disk cannot take either to the cache's own refusal; a file placing leaves alone never counts.
+    /// a data folder on a disk that takes no file past a size, as FAT32, refuses the first file
+    /// placing puts there that is larger, whether the cache holds it or not. a file that the
+    /// cache's disk cannot take either is left to the cache's own refusal. a file placing leaves
+    /// alone never counts.
     #[test]
     fn the_first_file_past_the_data_folders_largest_is_too_large() {
         fn target<'a>(path: &str, file: &'a LockedFile) -> Target<'a> {
@@ -4263,7 +4278,7 @@ mod tests {
     }
 
     /// files a removal or a sync deletes leave the state only once the folder that held them is
-    /// flushed: a power cut that undid the removal would otherwise bring back files no record
+    /// flushed. a power cut that undid the removal would otherwise bring back files no record
     /// names, which no later run removes. a folder emptied goes with its parent's flush.
     #[cfg(unix)]
     #[test]
@@ -4351,9 +4366,10 @@ mod tests {
         }
     }
 
-    /// a file gone before a run forgets it, which a removal that ended before its flush leaves,
-    /// leaves the state only once the folders above it are flushed, whether the survey found it
-    /// gone or it went after: nothing says the earlier run's flush happened.
+    /// a file that is gone before a run forgets it, as a removal that ended before its flush
+    /// leaves it, leaves the state only once the folders above it are flushed. this holds whether
+    /// the survey found it gone or it went after, since nothing says the earlier run's flush
+    /// happened.
     #[cfg(unix)]
     #[test]
     fn a_file_gone_already_leaves_the_state_only_once_its_folder_is_flushed() {
@@ -4710,7 +4726,7 @@ mod tests {
         );
     }
 
-    /// only a run that tells its placing says it at once: an add tells what it placed in its own
+    /// only a run that tells its placing says it at once. an add tells what it placed in its own
     /// lines, `-q` and `--json` tell no step, and a run that places nothing has nothing to say.
     /// their live lines name every file the plan puts in the data folder, and only the last counts
     /// the files it places now.
@@ -5011,12 +5027,12 @@ mod tests {
         PASSES.set(PASSES.get() + 1);
     }
 
-    /// what one sync from the cache of weather's three files did, with a cache `budget`, which keeps
-    /// the room's own look at what the cache lacks, and the first file's object left writable (in
-    /// doubt) if `writable`: the looks at what placing lacks that preparing made, and the sync's
-    /// answer, after `between` had its way with the cache and the three objects' digests once
-    /// prepared. `after` then sees the cache and the project. the files' links are on this machine,
-    /// which no download may reach.
+    /// what one sync from the cache of weather's three files did, with a cache `budget`, which
+    /// keeps the room's own look at what the cache lacks, and the first file's object left
+    /// writable (in doubt) if `writable`. it returns the looks at what placing lacks that
+    /// preparing made, and the sync's answer, after `between` had its way with the cache and the
+    /// three objects' digests once prepared. `after` then sees the cache and the project. the
+    /// files' links are on this machine, which no download may reach.
     fn synced_from_cache(
         (budget, writable): (Option<u64>, bool),
         between: impl FnOnce(&Cache, &[Sha256]),
@@ -5156,9 +5172,9 @@ mod tests {
         }
     }
 
-    /// the most a placing could download is the size of the file of every target it needs, one
-    /// two share twice, and of none it keeps; an archive, or a file larger than FAT32 holds, gives
-    /// no bound, as the room refuses that by name.
+    /// the most a placing could download is the size of the file of every target it needs, with a
+    /// file two share counted twice, and of none it keeps. an archive, or a file larger than FAT32
+    /// holds, gives no bound, as the room refuses that by name.
     #[test]
     fn the_bound_of_a_placing_is_the_size_of_every_file_it_needs() {
         let dir = tempfile::tempdir().unwrap();
@@ -5355,7 +5371,7 @@ mod tests {
     }
 
     /// the marker a renamed output folder took along, in fetchloom's form, is no file the output
-    /// gained, so a settled sync stays on its quick way, and nor is a file its records name; a
+    /// gained, so a settled sync stays on its quick way. nor is a file its records name. a
     /// person's new file is one.
     #[test]
     fn a_marker_a_renamed_output_took_along_is_no_gain() {
@@ -5434,7 +5450,7 @@ mod tests {
     }
 
     /// an object the cache found, then swapped for a link by someone sharing the cache before it
-    /// is read by its name, is never hashed through the link: bytes elsewhere that hash to the pin
+    /// is read by its name, is never hashed through the link. bytes elsewhere that hash to the pin
     /// never show the pin's size wrong, and the object counts as absent.
     #[cfg(unix)]
     #[test]

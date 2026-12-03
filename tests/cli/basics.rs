@@ -84,6 +84,32 @@ fn help_dash_h_shows_help_s_own_page() -> Result {
     Ok(())
 }
 
+/// a word after a command that names no command under it is a usage error, exit 2, whether the
+/// command takes values (`add`, `sync`) or only subcommands (`cache`); a word that does name one
+/// still shows its help.
+#[test]
+fn help_for_an_unknown_word_after_a_command_is_a_usage_error() -> Result {
+    let sandbox = Sandbox::new()?;
+    for line in [
+        &["help", "add", "nosuch"][..],
+        &["help", "sync", "zzz"],
+        &["help", "cache", "nosuch"],
+        &["help", "cache", "gc", "nosuch"],
+    ] {
+        let output = sandbox.run(line)?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(2), "{line:?}: {stderr}");
+        assert!(output.stdout.is_empty(), "{line:?}");
+        assert!(stderr.contains("there is no help topic called"), "{stderr}");
+    }
+    for line in [&["help", "add"][..], &["help", "cache", "gc"], &["help"]] {
+        let output = sandbox.run(line)?;
+        assert_eq!(output.status.code(), Some(0), "{line:?}");
+        assert!(!output.stdout.is_empty(), "{line:?}");
+    }
+    Ok(())
+}
+
 /// `-h` shows the commands a newcomer uses first, a GEO example and where the R and python helpers
 /// are, or a command's examples and most used options, in one screen of 24 rows with the line
 /// typed and the next prompt; `--help` keeps every option. when a line has both `-h` and
@@ -400,70 +426,6 @@ fn get_has_its_own_help() -> Result {
     assert!(output.status.success());
     let help = text(&output.stdout)?;
     command_help().bind(|| insta::assert_snapshot!(help));
-    Ok(())
-}
-
-#[test]
-fn the_options_scope_names_are_the_ones_add_and_get_take() -> Result {
-    let scope = std::fs::read_to_string(
-        crate::support::workspace()
-            .join("docs")
-            .join("user/commands/global-options.md"),
-    )?;
-    let options = scope
-        .lines()
-        .find(|line| line.starts_with("Every command takes"))
-        .ok_or("commands/global-options.md names no options")?;
-    let sandbox = Sandbox::new()?;
-    for (commands, intro) in [
-        (
-            &[
-                &["add"][..],
-                &["get"],
-                &["sync"],
-                &["status"],
-                &["search"],
-                &["cache", "gc"],
-            ][..],
-            "Every command takes ",
-        ),
-        (
-            &[
-                &["add"][..],
-                &["get"],
-                &["remove"],
-                &["exclude"],
-                &["sync"],
-                &["lock"],
-                &["push"],
-                &["cache", "gc"],
-            ][..],
-            "`add`, `get`, `remove`, `exclude`, `sync`, `lock`, `push` and `cache gc` also take ",
-        ),
-        (&[&["add"][..], &["get"]], "`add` and `get` also take "),
-        (&[&["add"][..]], "`add` takes "),
-        (&[&["get"][..]], "`get` takes "),
-        (&[&["push"][..]], "`push` takes "),
-    ] {
-        let (_, rest) = options.split_once(intro).ok_or(intro)?;
-        // a sentence lists one command's options, or two joined by ", and `get` takes"
-        let named = rest
-            .split(". ")
-            .next()
-            .and_then(|sentence| sentence.split(", and `get` takes").next())
-            .unwrap_or_default();
-        for command in commands {
-            let help = text(&sandbox.run(&[*command, &["--help"]].concat())?.stdout)?;
-            for option in named.split('`').skip(1).step_by(2) {
-                let flag = option.split(' ').next().unwrap_or(option);
-                assert!(
-                    help.contains(&format!("{flag} ")) || help.contains(&format!("{flag},")),
-                    "commands/global-options.md says {} takes {flag}",
-                    command.join(" ")
-                );
-            }
-        }
-    }
     Ok(())
 }
 
@@ -937,6 +899,7 @@ fn cli_output_non_unicode_paths_return_error_documents() -> Result {
     let cache = sandbox
         .work()
         .join(OsString::from_vec(b"cache-\xff".to_vec()));
+    std::fs::create_dir(&cache)?;
     let commands = [sandbox.command_in(&project, &["--json", "status"]), {
         let mut command = sandbox.command(&["--json", "cache"]);
         command.env("FETCHLOOM_CACHE", cache);

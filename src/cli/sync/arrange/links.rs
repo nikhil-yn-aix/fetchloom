@@ -91,12 +91,13 @@ pub(super) fn links_possible(folder: &Path, cache: &Path) -> bool {
 }
 
 /// whether a sync of `scope` with nothing else to do would link a file to the cache: a copy of its
-/// own, as [`is_copy`] tells, looking as recorded, whose object the cache holds out of doubt, where
-/// [`links_possible`]. the state and the survey tell which files may be such copies; a project
-/// with none pays nothing, and one that cannot link a look at two folders. a cache found holding
-/// none of their objects is noted in the state when `remember`, so later syncs look at the folders
-/// those objects would sit in rather than at every object, until the cache takes one; a folder
-/// changed in the last two seconds may change again within its clock's tick, so it is not noted.
+/// own, as [`is_copy`] tells, looking as recorded, whose object the cache holds out of doubt,
+/// where [`links_possible`]. the state and the survey tell which files may be such copies. a
+/// project with none pays nothing, and one that cannot link pays a look at two folders. a cache
+/// found holding none of their objects is noted in the state when `remember`, so later syncs look
+/// at the folders those objects would sit in rather than at every object, until the cache takes
+/// one. a folder changed in the last two seconds may change again within its clock's tick, so it
+/// is not noted.
 pub(crate) fn links_copies(
     project: &Project,
     manifest: &Manifest,
@@ -174,12 +175,12 @@ pub(super) fn summed(copies: &[&Placed]) -> u64 {
 }
 
 /// links each file of `found` that the state still records as a copy of its own to the cache's
-/// copy of its bytes, as placing links a new file, where [`links_possible`]: the file is read
-/// first unless this run already read it, and a file whose bytes prove other than the pinned ones,
-/// or that the disk refuses a link for, is marked so no later sync tries it again. a file with
-/// another name stays, since a link frees nothing, as does one the cache cannot vouch for; a file
-/// changed meanwhile or held open, as windows holds one, stays as it is for the next sync. says
-/// whether the state changed.
+/// copy of its bytes, as placing links a new file, where [`links_possible`]. the file is read
+/// first unless this run already read it. a file whose bytes prove other than the pinned ones, or
+/// that the disk refuses a link for, is marked so no later sync tries it again. a file with
+/// another name stays, since a link frees nothing, as does one the cache cannot vouch for. a file
+/// changed meanwhile or held open, as windows holds one, stays as it is for the next sync. it
+/// says whether the state changed.
 #[expect(
     clippy::too_many_arguments,
     reason = "each is a part of the placing whose copies are linked"

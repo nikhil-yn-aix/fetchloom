@@ -372,9 +372,10 @@ fn request(args: &mut Add, project: &Project, mirrored: bool) -> Result<Request,
     Ok(Request::Link(link))
 }
 
-/// whether `word`, which is no path as typed, names a file or folder here and holds what no
-/// dataset's name can, a `/` or `\` between names or a file type, so no search could mean it:
-/// `data/processed` is `./data/processed`, while a bare `iris` beside a folder may be search words.
+/// whether `word`, which is not a path as typed, names a file or folder here. it also needs
+/// something no dataset's name can hold, a `/` or `\` between names or a file type, so no search
+/// could mean it. `data/processed` is `./data/processed`, while a bare `iris` beside a folder may
+/// be search words.
 fn written_here(word: &str) -> bool {
     let word = word.trim();
     let written = word.contains(['/', '\\']) || local::reads_as_path(word);
@@ -404,7 +405,7 @@ fn names_project_folder(word: &str, project: &Project) -> bool {
 }
 
 /// the refusal of `word`, typed here, when it names the folder of an output of `project` with
-/// nothing there, as after a move or a failed run: an add of it says so, whatever its spelling,
+/// nothing there, as after a move or a failed run. an add of it says so, whatever its spelling,
 /// rather than send the folder's name off as search words. its ways on offer no `sync --force`
 /// when no cache here holds the files it pins and no mirror set may, as `mirrored` says and the
 /// state records of a sync that asked them.
@@ -613,9 +614,10 @@ async fn before_holding(
     Ok(())
 }
 
-/// why an add asks before starting a project in `root`, and its question, or none when it
-/// starts one unasked: `root` is the home folder or a disk's root, which take in far more than
-/// one project's folders, or folders below hold projects, `below`, which the new one would wrap.
+/// why an add asks before starting a project in `root`, and its question, or none when it starts
+/// one unasked. it asks when `root` is the home folder or a disk's root, which take in far more
+/// than one project's folders, or when folders below hold projects, `below`, which the new one
+/// would wrap.
 fn start_asked(
     root: &Path,
     home: Option<&Path>,
@@ -683,8 +685,8 @@ fn tell_would_start(context: &Context, root: &Path, home: Option<&Path>) {
 }
 
 /// asks before starting a project in `root` when it is the home folder or a disk's root, which
-/// take in far more than one project's folders, or when a folder below holds a project already,
-/// which the new one would wrap. with nobody to ask it refuses, unless `--yes`.
+/// take in far more than one project's folders. it also asks when a folder below holds a project
+/// already, which the new one would wrap. with nobody to ask it refuses, unless `--yes`.
 fn start_here(context: &Context, root: &Path, home: Option<&Path>) -> Result<(), Error> {
     if context.yes {
         return Ok(());
@@ -1101,10 +1103,11 @@ fn kept_files(manifest: &Manifest, name: &str, listing: &Listing) -> usize {
 }
 
 /// `error` from adding `name`, which keeps `kept` files. when some but not all of them had nothing
-/// at their links, the link did not move: the help leaves those files out, each by its pattern.
-/// `tree` is a git folder at its commit, whose tree just listed them: its own commit links cannot
-/// have moved, so the help says its server has no bytes for them, whether or not others are left.
-/// a private repository's files git-lfs keeps cannot be downloaded at all, which it says alike.
+/// at their links, the link did not move, and the help leaves those files out, each by its
+/// pattern. `tree` is a git folder at its commit, whose tree just listed them. its own commit
+/// links cannot have moved, so the help says its server has no bytes for them, whether or not
+/// others are left. a private repository's files that git-lfs keeps cannot be downloaded at all,
+/// which it says alike.
 fn some_missing(mut error: Error, name: &str, kept: usize, tree: Option<&str>) -> Error {
     let prefix = format!("{name}/");
     let failed = |kind: fn(&str) -> bool| -> Vec<&str> {
@@ -1286,7 +1289,7 @@ fn typed_help(help: &str, several: bool) -> Option<String> {
 }
 
 /// `error` from downloading what the typed links of `lines` name, each failure of a link's dataset
-/// with [`typed`]'s help; one of no typed link stays as is.
+/// with [`typed`]'s help. a failure of no typed link stays as is.
 fn on_lines(mut error: Error, lines: &[FromLine]) -> Error {
     let from = |file: &str, message: &str| {
         lines.iter().find(|line| {
@@ -1459,8 +1462,9 @@ async fn preview_add(
 }
 
 /// whether the datasets an add of `names` leaves alone were in place before it, as `survey` read
-/// the state, so placing those it adds settles the project: the last complete sync left the
-/// data.toml and data.lock the add began from, or data.toml, `lock` and the state name no other.
+/// the state, so placing those it adds settles the project. this holds when the last complete sync
+/// left the data.toml and data.lock the add began from, or when data.toml, `lock` and the state
+/// name no other.
 fn settled_before(
     adding: &AddProject,
     (manifest, lock): (&Manifest, &Lock),
@@ -1487,7 +1491,7 @@ fn settled_before(
 
 /// brings the project in line with `manifest`, the add's data.toml, `updated` its text when the add
 /// changes it. every byte goes into the cache before data.toml or data.lock is written, so an add
-/// cut off while it downloads has changed nothing; a later failure or stop puts both back.
+/// cut off while it downloads has changed nothing. a later failure or stop puts both back.
 #[expect(
     clippy::too_many_lines,
     reason = "each step guards the next write, so they read best in order"
@@ -1574,9 +1578,10 @@ pub(super) async fn sync_add(
     let manifest_text = updated.or(adding.text.as_deref()).unwrap_or_default();
     // from the first write on, a project folder the add started stays, even if it quits at once
     work.context.stop.keep_at_quit();
-    // data.lock goes first: a stop between the two writes, as a kill or a second ctrl-c makes,
-    // leaves a pin data.toml does not name yet, which the next sync drops, never a dataset in
-    // data.toml without its pin, which no sync can make again for an import
+    // data.lock goes first. a stop between the two writes, as a kill or a second ctrl-c makes,
+    // leaves a pin that data.toml does not name yet, and the next sync drops it. the other order
+    // could leave a dataset in data.toml without its pin, which no sync can make again for an
+    // import
     let committed = (|| -> Result<Outcome<Placement>, Error> {
         let written = match relocked {
             Some(text) => {
@@ -1752,10 +1757,11 @@ fn private_origins<'r>(
     private
 }
 
-/// the last lines of an add: a warning for each `private` origin the settings do not list, since
-/// typing its link trusted it for this run alone, then what to commit, the `list` in the project
-/// the add read among it, and what a clone runs. the files of `imported`, a dataset of files from
-/// this machine, reach a clone only through a mirror, so the line names the push that fills one.
+/// the last lines of an add. they hold a warning for each `private` origin that the settings do
+/// not list, since typing its link trusted it for this run alone. they then give what to commit,
+/// the `list` in the project that the add read among it, and what a clone runs. the files of
+/// `imported`, a dataset of files from this machine, reach a clone only through a mirror, so the
+/// line names the push that fills one.
 fn close(work: &Loop<'_>, private: &[url::Origin], list: Option<&str>, imported: Option<&str>) {
     let context = work.context;
     let unlisted: Vec<&url::Origin> = private
@@ -2210,7 +2216,7 @@ async fn learn_names(
 }
 
 /// asks the server of each lone file whose name only its server knows for the file's first byte,
-/// where an add or a get downloads it to learn that name: a dry run then names the dataset and
+/// where an add or a get downloads it to learn that name. a dry run then names the dataset and
 /// its file as the command would, with the size the server states, and fails where it would.
 /// offline, the last download of the link the cache keeps answers instead, as it does for the
 /// command. with `rename` false, as patterns written against the link's own name ask, the file
@@ -2506,7 +2512,7 @@ mod tests {
         }
     }
 
-    /// a near miss's link is what a person typed, often pasted from a page, so the add it names
+    /// a near miss's link is what a person typed, often pasted from a page. so the add it names
     /// reads back as a shell reads it, and a link that may hold a secret is in no command at all.
     #[test]
     fn a_near_miss_names_a_quoted_add_and_never_a_secret() {

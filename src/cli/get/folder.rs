@@ -243,7 +243,7 @@ fn occupied(destination: &Path) -> Error {
     .help("move it away to fetch this file, or choose another folder with --dir")
 }
 
-/// whether the file at `path` holds the target's bytes. a hardlink is the cached object itself; a
+/// whether the file at `path` holds the target's bytes. a hardlink is the cached object itself. a
 /// copy or clone may carry the object's size and time over other bytes, so only a hash says.
 fn holds(path: &Path, object: Option<&Path>, target: &Target) -> Result<bool, Error> {
     let there = fs::metadata(path).map_err(|err| local(path, &err))?;
@@ -333,7 +333,7 @@ fn tell_placed(
     }
     // a person at a terminal meets them as an editor's permission denied; a script needs no telling
     if output.shows_next() {
-        // only a hard link is the cache's copy itself; a clone or a copy keeps the read-only mode,
+        // only a hard link is the cache's copy itself. a clone or a copy keeps the read-only mode,
         // as cp and windows' copy give it, but writing to it could not harm the cache
         let linked = outcomes.iter().any(|outcome| {
             matches!(

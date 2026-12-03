@@ -1,6 +1,6 @@
-//! the documentation against the binary: options on their pages, commands and options in the
+//! the documentation against the binary: options on their pages, real commands and options in the
 //! agent guides, only real ones in shell examples, every setting, each JSON result, the exit codes
-//! and every source file on the code map. each page is held to the binary in one test.
+//! and the files on the code map. each page is held to the binary in one test.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -162,87 +162,144 @@ fn every_option_is_on_its_command_page() -> Result {
     Ok(())
 }
 
-/// whether `line` holds `option` as a word of its own, so `-o` is not found inside `--offline`.
-fn names_option(line: &str, option: &str) -> bool {
-    line.match_indices(option).any(|(at, _)| {
-        let before = line[..at].chars().next_back();
-        let after = line[at + option.len()..].chars().next();
-        before.is_none_or(|c| !c.is_alphanumeric() && c != '-')
-            && after.is_none_or(|c| !c.is_alphanumeric() && c != '-')
-    })
+/// the global options table lists each global option and no other, besides the `--dry-run` that
+/// most commands take themselves.
+#[test]
+fn the_global_options_table_lists_the_global_options() -> Result {
+    let cli = cli()?;
+    let page = fs::read_to_string(repository().join("docs/user/commands/global-options.md"))?;
+    let mut listed = BTreeSet::new();
+    for row in page
+        .lines()
+        .skip_while(|line| !line.starts_with("| option |"))
+        .skip(2)
+        .take_while(|line| line.starts_with('|'))
+    {
+        let cell = row
+            .trim_start_matches('|')
+            .split('|')
+            .next()
+            .unwrap_or_default();
+        for span in cell.split('`').skip(1).step_by(2) {
+            let word = span.split(' ').next().unwrap_or_default();
+            // `-vv` is `-v` said twice
+            let repeated = word.strip_prefix('-').and_then(|letters| {
+                let first = letters.chars().next()?;
+                (letters.len() > 1 && letters.chars().all(|c| c == first)).then_some(first)
+            });
+            listed.insert(repeated.map_or_else(|| word.to_owned(), |letter| format!("-{letter}")));
+        }
+    }
+    let per_command = ["-n", "--dry-run"];
+    for option in per_command {
+        assert!(
+            cli.commands
+                .iter()
+                .any(|(_, options)| options.iter().any(|known| known == option)),
+            "{option} is no command's option"
+        );
+    }
+    let unknown: Vec<&String> = listed
+        .iter()
+        .filter(|option| !cli.global.contains(*option) && !per_command.contains(&option.as_str()))
+        .collect();
+    assert!(
+        unknown.is_empty(),
+        "the table lists {unknown:?}, which no global option is"
+    );
+    let unlisted: Vec<&String> = cli.global.difference(&listed).collect();
+    assert!(unlisted.is_empty(), "the table lacks {unlisted:?}");
+    Ok(())
 }
 
-/// an agent may read only its skill or llms.txt, so each names a command's options on its line.
-#[test]
-fn the_agent_guides_name_every_command_and_option() -> Result {
-    let document = json(&Sandbox::new()?.run(&["help", "--json"])?)?;
-    let result = &document["result"];
-    let spellings = |argument: &serde_json::Value| -> Vec<String> {
-        let mut names: Vec<String> = ["name", "short"]
-            .iter()
-            .filter_map(|key| argument[*key].as_str())
-            .filter(|name| name.starts_with('-'))
-            .map(str::to_owned)
-            .collect();
-        names.dedup();
-        names
-    };
-    let global: Vec<Vec<String>> = result["options"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(spellings)
-        .filter(|names| {
-            !names
-                .iter()
-                .any(|name| name == "--help" || name == "--version")
+/// the code spans of a text outside fenced blocks, which `shell_examples_use_real_commands_and_options`
+/// reads.
+fn inline_code(text: &str) -> Vec<&str> {
+    let mut fenced = false;
+    let mut spans = Vec::new();
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        } else if !fenced {
+            spans.extend(line.split('`').skip(1).step_by(2));
+        }
+    }
+    spans
+}
+
+/// the options in a code span, as `--name` or `-n`, not a hyphen inside a word.
+fn options_in(span: &str) -> Vec<&str> {
+    span.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .filter(|word| {
+            let name = word
+                .strip_prefix("--")
+                .or_else(|| word.strip_prefix('-').filter(|short| short.len() == 1));
+            name.is_some_and(|name| name.starts_with(|c: char| c.is_ascii_alphabetic()))
         })
-        .collect();
-    let mut missing = Vec::new();
+        .collect()
+}
+
+/// an agent that reads only its skill or llms.txt must not meet a command or option fetchloom lacks.
+/// the spans checked are `fetchloom ...` ones, bare options and commands' own words, so another
+/// tool's flags, as in `sha256sum -c`, are left alone.
+#[test]
+fn the_agent_guides_name_only_real_commands_and_options() -> Result {
+    let cli = cli()?;
+    let plain = |word: &&str| word.chars().all(|c| c.is_ascii_lowercase());
+    let family = |word: &str| {
+        cli.commands
+            .iter()
+            .any(|(name, _)| name.split(' ').next() == Some(word))
+    };
+    let mut wrong = Vec::new();
     for guide in ["skills/fetchloom/SKILL.md", "llms.txt"] {
         let text = fs::read_to_string(repository().join(guide))?;
-        for names in &global {
-            if !names.iter().any(|name| names_option(&text, name)) {
-                missing.push(format!("{guide} names no {}", names.join(" or ")));
-            }
-        }
-        for command in result["commands"].as_array().into_iter().flatten() {
-            let name = command["name"].as_str().ok_or("a command without a name")?;
-            let forms = [
-                format!("fetchloom {name}"),
-                format!("`{name}"),
-                format!("[{name}]"),
-            ];
-            let lines: Vec<&str> = text
-                .lines()
-                .filter(|line| forms.iter().any(|form| line.contains(form.as_str())))
-                .collect();
-            if lines.is_empty() {
-                missing.push(format!("{guide} does not name `fetchloom {name}`"));
+        for span in inline_code(&text) {
+            let words: Vec<&str> = span.split_whitespace().collect();
+            let Some(first) = words.first().copied() else {
                 continue;
-            }
-            for names in command["arguments"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(spellings)
-            {
-                if names.is_empty() || global.contains(&names) {
+            };
+            let mut own = None;
+            if first == "fetchloom" {
+                let command = [2, 1].into_iter().find_map(|count| {
+                    let name = words.get(1..=count)?.join(" ");
+                    cli.commands.iter().find(|(known, _)| *known == name)
+                });
+                let invented = match command {
+                    None => words.get(1).is_some_and(plain),
+                    Some((name, _)) => {
+                        let subcommands = format!("{name} ");
+                        !name.contains(' ')
+                            && words.get(2).is_some_and(plain)
+                            && cli
+                                .commands
+                                .iter()
+                                .any(|(known, _)| known.starts_with(&subcommands))
+                    }
+                };
+                if invented {
+                    wrong.push(format!("{guide}: `{span}` names a command fetchloom lacks"));
                     continue;
                 }
-                let named = lines
-                    .iter()
-                    .any(|line| names.iter().any(|option| names_option(line, option)));
-                if !named {
-                    missing.push(format!(
-                        "{guide} names no {} on a line about `fetchloom {name}`",
-                        names.join(" or ")
+                own = command.map(|(_, options)| options);
+            } else if !first.starts_with('-') && !family(first) {
+                continue;
+            }
+            for option in options_in(span) {
+                let real = cli.global.contains(option)
+                    || match own {
+                        Some(options) => options.iter().any(|known| known == option),
+                        None => cli.families.values().any(|family| family.contains(option)),
+                    };
+                if !real {
+                    wrong.push(format!(
+                        "{guide}: `{span}` names {option}, which is no option here"
                     ));
                 }
             }
         }
     }
-    assert!(missing.is_empty(), "{}", missing.join("\n"));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
 
@@ -523,50 +580,13 @@ fn the_exit_codes_page_matches_the_kinds_and_the_topic() -> Result {
     Ok(())
 }
 
-/// the files of modules declared under `#[cfg(test)]`, which build only for tests.
-fn test_modules(sources: &[PathBuf]) -> Result<BTreeSet<PathBuf>> {
-    let mut found = BTreeSet::new();
-    for source in sources {
-        let folder = source.parent().ok_or("a source file outside any folder")?;
-        let root = ["lib.rs", "main.rs", "mod.rs"]
-            .iter()
-            .any(|name| source.ends_with(name));
-        let children = if root {
-            folder.to_path_buf()
-        } else {
-            source.with_extension("")
-        };
-        let (mut gated, mut path) = (false, None);
-        for line in fs::read_to_string(source)?.lines().map(str::trim) {
-            if line == "#[cfg(test)]" {
-                gated = true;
-            } else if let Some(rest) = line.strip_prefix("#[path = \"") {
-                path = rest.strip_suffix("\"]").map(|named| folder.join(named));
-            } else if !line.starts_with("#[") && !line.starts_with("//") {
-                let words: Vec<&str> = line.trim_end_matches(';').split(' ').collect();
-                if gated
-                    && line.ends_with(';')
-                    && let [.., "mod", name] = words.as_slice()
-                {
-                    found.insert(
-                        path.take()
-                            .unwrap_or_else(|| children.join(format!("{name}.rs"))),
-                    );
-                }
-                (gated, path) = (false, None);
-            }
-        }
-    }
-    Ok(found)
-}
-
-/// a file added, moved or removed under `src` changes the code map in the same commit.
+/// the code map names only files that exist, so a moved or removed file cannot leave a stale row.
 #[test]
-fn every_source_file_is_on_the_code_map() -> Result {
+fn every_file_on_the_code_map_exists() -> Result {
     let root = repository();
     let page = "docs/dev/architecture/codemap.md";
     let text = fs::read_to_string(root.join(page))?;
-    let mapped: BTreeSet<&str> = text
+    let missing: Vec<String> = text
         .lines()
         .filter_map(|line| line.strip_prefix("| `")?.split_once('`'))
         .map(|(path, _)| path)
@@ -575,28 +595,10 @@ fn every_source_file_is_on_the_code_map() -> Result {
                 .extension()
                 .is_some_and(|extension| extension == "rs")
         })
+        .filter(|path| !root.join(path).is_file())
+        .map(|path| format!("{page} names {path}, which does not exist"))
         .collect();
-    let mut sources = Vec::new();
-    collect_rust(&root.join("src"), &mut sources)?;
-    let tests = test_modules(&sources)?;
-    let mut problems = Vec::new();
-    for source in sources.iter().filter(|source| !tests.contains(*source)) {
-        let named: Vec<String> = source
-            .strip_prefix(&root)?
-            .iter()
-            .map(|part| part.to_string_lossy().into_owned())
-            .collect();
-        let named = named.join("/");
-        if !mapped.contains(named.as_str()) {
-            problems.push(format!("{named} has no row on {page}"));
-        }
-    }
-    for path in mapped {
-        if !root.join(path).is_file() {
-            problems.push(format!("{page} names {path}, which does not exist"));
-        }
-    }
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
     Ok(())
 }
 

@@ -531,11 +531,11 @@ fn hashed(context: &Context, walked: &Walked) -> Result<Vec<LockedFile>, Error> 
         .collect()
 }
 
-/// refuses the files `walk` found in `start` once a second walk finds them otherwise: one more or
-/// fewer, or one of another size, time or file, or once a file a coarse clock leaves in doubt
-/// holds other bytes than were `read`, the digests in the files' order, so what was read is no
-/// state the folder held. files written apart may still belong to no single run, which no walk
-/// can tell.
+/// refuses the files `walk` found in `start` once a second walk finds them otherwise. that means
+/// one more or fewer, or one of another size, time or file. it also refuses them once a file that
+/// a coarse clock leaves in doubt holds other bytes than were `read`, the digests in the files'
+/// order. what was read is then no state the folder held. files written apart may still belong to
+/// no single run, which no walk can tell.
 fn reread(
     context: &Context,
     walk: &Walk,
@@ -705,11 +705,12 @@ fn preview(work: &Loop<'_>, (name, shown): (&str, &str), changes: Option<&Change
 }
 
 /// the output `name` as its folder `at`, `shown` as typed, holds `changes` from its pin of
-/// `pinned`, as a sync finds a changed output, so a refused re-pin offers the ways on sync offers:
-/// none but the fix where git converted the line ends of files it tracks, no `sync --force` where
-/// this machine placed none of the output, as in a clone, or where nothing here can write the files
-/// the folder lacks or holds changed, since `cache` lacks one and no mirror set may hold it, as
-/// none is or a sync here found them lacking.
+/// `pinned`, as a sync finds a changed output. so a refused re-pin offers the ways on that a sync
+/// offers. it offers none but the fix where git converted the line ends of files it tracks. it
+/// offers no `sync --force` where this machine placed none of the output, as in a clone, or where
+/// nothing here can write the files the folder lacks or holds changed. that is so when `cache`
+/// lacks one and no mirror set may hold it. a mirror set may hold none because none is set, or
+/// because a sync here found them lacking.
 fn found_as_changed(
     context: &Context,
     (project, at): (&Project, &str),

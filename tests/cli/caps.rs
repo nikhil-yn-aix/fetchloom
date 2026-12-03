@@ -74,6 +74,7 @@ fn settings_show_each_value_and_where_it_came_from() -> Result {
     );
     assert_eq!(document["result"]["file"]["found"], true);
     // the cache the file names is the one every command uses
+    std::fs::create_dir_all(&cache)?;
     let info = json(
         &sandbox
             .command(&["--json", "cache"])
@@ -395,6 +396,81 @@ fn a_low_open_file_limit_says_once_why_downloads_take_longer() -> Result {
     Ok(())
 }
 
+/// a real limit on open files, set for the child alone, only slows a get of twelve links whose
+/// bytes the cache holds, as the warning says; the cache's own files, which the run keeps open,
+/// were what ran it out at 32. under the least limit a run is refused at once, before any request
+/// and with the limit's help, where 6 once stopped it on a panic.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_low_open_file_limit_only_slows_a_warm_get_and_a_lower_one_is_refused_at_once() -> Result {
+    let routes = Routes::start(
+        (0..12)
+            .map(|index| {
+                let body = format!("{index}\n");
+                (
+                    format!("/f/{index}.csv"),
+                    file(body.as_bytes(), &format!("\"{index}\"")),
+                )
+            })
+            .collect(),
+    )?;
+    let sandbox = Sandbox::new()?;
+    sandbox.allow(&routes.url);
+    let links: Vec<String> = (0..12)
+        .map(|index| format!("{}/f/{index}.csv", routes.url))
+        .collect();
+    let get = |folder: &'static str| -> Vec<&str> {
+        let mut args = vec!["get"];
+        args.extend(links.iter().map(String::as_str));
+        args.extend(["--dir", folder]);
+        args
+    };
+    let warm = sandbox.run(&get("warm"))?;
+    assert_eq!(warm.status.code(), Some(0), "{}", text(&warm.stderr)?);
+    let slow = sandbox
+        .command(&get("out"))
+        .env("FETCHLOOM_JOBS", "8")
+        .env("FETCHLOOM_HOST_JOBS", "4")
+        .with_open_files(24)
+        .output()?;
+    let stderr = text(&slow.stderr)?;
+    assert_eq!(slow.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("lets 2 downloads run at a time rather than 4"),
+        "{stderr}"
+    );
+    for index in 0..12 {
+        let placed = sandbox.work().join(format!("out/{index}/{index}.csv"));
+        assert_eq!(std::fs::read_to_string(placed)?, format!("{index}\n"));
+    }
+    let before = routes.requests().len();
+    for limit in [6, 12, 19] {
+        let refused = sandbox
+            .command(&get("refused"))
+            .with_open_files(limit)
+            .output()?;
+        let stderr = text(&refused.stderr)?;
+        assert_eq!(refused.status.code(), Some(50), "{limit}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "error: fetchloom needs 20 open files and this shell allows {limit}"
+            )),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("the hard limit on open files (`ulimit -Hn`) is too low"),
+            "{stderr}"
+        );
+    }
+    assert_eq!(
+        routes.requests().len(),
+        before,
+        "a refused run asks nothing"
+    );
+    assert!(!sandbox.work().join("refused").exists());
+    Ok(())
+}
+
 /// each knob lean sets shows `resources` as its origin, but `most_files` is not sized from lean's
 /// memory, and a knob set by name keeps its own value.
 #[test]
@@ -525,8 +601,8 @@ fn a_project_too_big_for_its_container_is_refused_before_it_is_read() -> Result 
 }
 
 /// in a container, data.toml's read is weighed before it begins, beside what a run holds before
-/// it reads a project: one whose read would overrun the room is refused by its size before it is
-/// parsed, and what the manifest holds once read counts against data.lock's read beside it, so a
+/// it reads a project. one whose read would overrun the room is refused by its size before it is
+/// parsed. what the manifest holds once read counts against data.lock's read beside it, so a
 /// lock that fits the room alone is refused once the manifest takes its part. it is weighed read
 /// line by line, as `add` writes it, and by the parser, which a ref in single quotes takes.
 #[test]
@@ -744,7 +820,7 @@ fn settings_says_the_usual_file_is_unread_under_a_named_one() -> Result {
 
 /// a cache or mirror folder `settings set` saves in a git work tree, its top too, as a relative
 /// folder given in a project lands, is warned of, since `git add .` there would take what
-/// fetchloom writes in it for every project; one an ignore rule keeps out of git, or one outside
+/// fetchloom writes in it for every project. one an ignore rule keeps out of git, or one outside
 /// any repository, is not.
 #[test]
 fn a_folder_saved_in_a_git_work_tree_is_warned_of() -> Result {
@@ -789,6 +865,7 @@ fn a_folder_saved_in_a_git_work_tree_is_warned_of() -> Result {
 fn a_bad_settings_file_stops_commands_but_not_help_or_version() -> Result {
     let sandbox = Sandbox::new()?;
     let path = settings_file(&sandbox)?;
+    sandbox.make_cache(&sandbox.cache())?;
     std::fs::write(&path, "job = 3\n")?;
     let output = sandbox.run(&["--json", "cache"])?;
     assert_eq!(output.status.code(), Some(2));
@@ -1252,13 +1329,40 @@ fn settings_unset_fixes_a_file_that_stops_every_run() -> Result {
     assert_eq!(std::fs::read_to_string(&path)?, "jobs = 0\n");
     let unset = sandbox.run(&["settings", "unset", "jobs"])?;
     assert_eq!(unset.status.code(), Some(0), "{}", text(&unset.stderr)?);
+    sandbox.make_cache(&sandbox.cache())?;
     assert!(sandbox.run(&["cache"])?.status.success());
+    Ok(())
+}
+
+/// a negative number is a value of `settings set`, so the setting's own range message answers it
+/// rather than clap's "unexpected argument"; a value after it, and an option after the values, are
+/// read as before.
+#[test]
+fn settings_set_takes_a_negative_number_as_a_value_for_its_range_message() -> Result {
+    let sandbox = Sandbox::new()?;
+    let path = settings_file(&sandbox)?;
+    std::fs::write(&path, "jobs = 4\n")?;
+    let refused = json(&sandbox.run(&["--json", "settings", "set", "timeout", "-5"])?)?;
+    let message = refused["errors"][0]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("timeout") && message.contains("\"-5\""),
+        "{refused}"
+    );
+    assert_eq!(std::fs::read_to_string(&path)?, "jobs = 4\n");
+    let plain = sandbox.run(&["settings", "set", "timeout", "-5"])?;
+    assert!(
+        !text(&plain.stderr)?.contains("unexpected argument"),
+        "{}",
+        text(&plain.stderr)?
+    );
+    let saved = json(&sandbox.run(&["--json", "settings", "set", "jobs", "8", "--quiet"])?)?;
+    assert_eq!(saved["status"], "ok", "{saved}");
     Ok(())
 }
 
 /// a change that would leave a file every run stops at, as `mirrors_only` with no mirror to ask, is
 /// refused, set or unset, naming the way out: a mirror to keep first when the change sets
-/// `mirrors_only`, never unsetting what the person sets; a file a problem stops already still
+/// `mirrors_only`, never unsetting what the person sets. a file a problem stops already still
 /// takes a change, with a warning that the problem is there.
 #[test]
 fn settings_set_refuses_a_file_every_run_would_stop_at() -> Result {
@@ -1304,7 +1408,7 @@ fn settings_set_refuses_a_file_every_run_would_stop_at() -> Result {
 }
 
 /// a cache folder runs refuse, named in the settings file, stops only the runs that open the
-/// cache, so a change of another key says so, with the command that moves it; a change that
+/// cache, so a change of another key says so, with the command that moves it. a change that
 /// brings a failure of its own is refused, though the file stopped runs for another reason
 /// before, in either order of the two.
 #[test]

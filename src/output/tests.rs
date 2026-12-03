@@ -707,7 +707,7 @@ fn report_rows_follow_stdout_alone() {
     json.report("Missing", "data/iris/iris.csv");
 }
 
-/// a status row once broke inside `data.lock` at an 80-column terminal, which got each row whole:
+/// a status row once broke inside `data.lock` at an 80-column terminal, which got each row whole.
 /// at a terminal a row wraps between words under its verb, as a story line does, and a script
 /// reading a pipe still gets each row on one line.
 #[test]
@@ -896,7 +896,7 @@ fn a_terminal_without_unicode_gets_the_name_alone() {
 }
 
 /// under `LANG=C` a cron log once read `Saved retries - not set → 5`, and writing every `→` as
-/// `->` then changed `x→y.csv` in the command a warning suggests: fetchloom's symbols have ascii
+/// `->` then changed `x→y.csv` in the command a warning suggests. fetchloom's symbols have ascii
 /// forms, its arrow chosen as a line is made, and a name's own letters stay as they are.
 #[test]
 fn a_terminal_that_shows_only_ascii_gets_every_symbol_in_ascii() {
@@ -1269,7 +1269,7 @@ fn telling(interactive: bool) -> Output {
 }
 
 /// a resized terminal once got every later line wrapped for the width the run began at, which the
-/// terminal then broke inside words: each line wraps at the width the terminal has as it is told.
+/// terminal then broke inside words. each line wraps at the width the terminal has as it is told.
 #[test]
 fn a_line_wraps_at_the_width_the_terminal_has_as_it_is_told() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1392,7 +1392,7 @@ fn a_wait_for_another_program_counts_on_a_terminal() {
 }
 
 /// a wait on an owner record another system wrote lost its verb and, at 80 columns, the middle of
-/// the path to delete, and a ctrl-c erased it: words too long for a line are told whole once, the
+/// the path to delete, and a ctrl-c erased it. words too long for a line are told whole once, the
 /// live line counting under them.
 #[test]
 fn a_wait_too_long_for_a_line_is_told_whole_and_counts_below() {
@@ -1441,7 +1441,7 @@ fn lasting_work_is_told_once_it_lasts() {
     drop(placing);
 }
 
-/// a step told at once says so as work, then neither it nor the work's plain lines say it again;
+/// a step told at once says so as work, then neither it nor the work's plain lines say it again.
 /// under `-q` or `--json` it says nothing and leaves saying it to those lines, which `--progress`
 /// keeps beside `--json`.
 #[test]
@@ -1629,7 +1629,7 @@ fn json_leaves_as_ascii_and_reads_back_the_same() {
 }
 
 /// a name withheld from a command on windows that reaches a line no help went through still shows
-/// as a placeholder, named on a line under it, so no line holds what a shell there would run.
+/// as a placeholder, named on a line under it. no line holds what a shell there would run.
 #[test]
 fn a_withheld_name_on_a_plain_line_is_named_under_it() {
     let output = telling(false);
@@ -1898,7 +1898,7 @@ fn a_signal_that_ends_a_question_first_tells_no_stopping_line() {
     );
 }
 
-/// a backtick in an output's `at` never moves where a command of its help starts or ends: the
+/// a backtick in an output's `at` never moves where a command of its help starts or ends. the
 /// word holding it is withheld from the commands, so `fetchloom sync --force figs` stays on one
 /// line at every width, in the help for a changed folder and for one left elsewhere.
 #[test]
@@ -1964,8 +1964,8 @@ fn keeps_whole(label: &str, text: &str, command: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// a backtick a name from data brings into the prose of a line never ends a command early: a
-/// command opens at a backtick before a program's name whatever came before it, so each stays
+/// a backtick a name from data brings into the prose of a line never ends a command early. a
+/// command opens at a backtick before a program's name whatever came before it. each stays
 /// on one line at every width, with a file ``a`b.csv`` git tracks, a folder ``fi`gs`` named in
 /// .gitattributes' pattern, or a data folder ``da`ta`` named before the command.
 #[test]
@@ -1996,7 +1996,7 @@ fn a_backtick_in_a_name_never_opens_a_command_early() {
 }
 
 /// the lines status and sync tell of an output at ``data/proc`x`` with a file git tracks,
-/// ``tracked`name.csv``, in it: the backticks of the names are prose, so each line wraps within
+/// ``tracked`name.csv``, in it. the backticks of the names are prose, so each line wraps within
 /// the width, past a command wider than it, and keeps its commands whole.
 #[test]
 fn a_backtick_in_a_name_never_stops_its_line_wrapping() {

@@ -1,10 +1,10 @@
 //! pinned files the cache lacks that hugging face's or kagglehub's cache, or a folder the `reuse`
-//! setting names, holds: taken into the cache before any mirror or source is asked, as a clone
-//! where the disk makes one, else as a copy, once their bytes hash to the pin. those folders are
-//! only read. a file another tool keeps is never linked, so deleting it there leaves the cache
-//! whole, and a link would seal that tool's file read-only. the caches read by default give what
-//! their own layout names alone; any file of a pinned size is looked at only in folders a person
-//! lists, since that walk costs every run that downloads something.
+//! setting names, holds. they are taken into the cache before any mirror or source is asked, as a
+//! clone where the disk makes one, else as a copy, once their bytes hash to the pin. those
+//! folders are only read. a file another tool keeps is never linked, so deleting it there leaves
+//! the cache whole, and a link would seal that tool's file read-only. the caches read by default
+//! give what their own layout names alone. any file of a pinned size is looked at only in folders
+//! a person lists, since that walk costs every run that downloads something.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
@@ -394,9 +394,9 @@ impl Reused {
 /// a file a copy came from, with the hugging face repository folder it was found through.
 type Found<'a> = (&'a Path, Option<&'a Path>);
 
-/// where the other copy of `bytes` copied from the folder at `root` stays, and how to free it there
-/// once nothing else needs it: `hf cache rm` with each repository for hugging face's cache, the
-/// one each file was found through, else the folder below `root` it is in.
+/// where the other copy of `bytes` copied from the folder at `root` stays, and how to free it
+/// there once nothing else needs it. that is `hf cache rm` with each repository for hugging
+/// face's cache, the one each file was found through, else the folder below `root` it is in.
 fn kept_there(root: &Path, tool: Option<Tool>, bytes: u64, paths: &[Found<'_>]) -> String {
     let size = units::size(bytes);
     match tool {

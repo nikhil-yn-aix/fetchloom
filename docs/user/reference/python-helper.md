@@ -31,13 +31,13 @@ frame = pd.read_csv(fetchloom.get("https://example.org/iris.csv", "data.csv"))
 |---|---|
 | `fetchloom.sync(project=".", *, names=(), yes=False, offline=False, strict=False, locked=False, verify=False)` | absolute project root as `pathlib.Path` |
 | `fetchloom.path(name, project=".", *, yes=False, offline=False, locked=False)` | dataset, file or subfolder as `pathlib.Path` |
-| `fetchloom.get(link, path=None, *, folder=None, sha256=None, force=False, yes=False, offline=False)` | with `path`, the file written there; otherwise the folder, `folder` or a new one named after the download; as `pathlib.Path` |
+| `fetchloom.get(link, path=None, *, folder=None, sha256=None, decompress=False, force=False, yes=False, offline=False)` | with `path`, the file written there; otherwise the folder, `folder` or a new one named after the download; as `pathlib.Path` |
 
 `project` names any folder in the project and defaults to python's working folder. a script started from another folder, as a job scheduler starts one, needs it, as in `fetchloom.path("iris", project=Path(__file__).parent)`. finding no data.toml there or above raises `project.not_found`.
 
 `names`, a list of dataset names or one name as a string, syncs those datasets alone, as `fetchloom sync <name>...` does. a string is always one name, so pass several as a list. `path()` may sync the dataset it names and download its data when it is not ready.
 
-`get()` passes `path` as `-o`, `folder` as `--dir`, and `sha256`, `force`, `yes` and `offline` as their flags; a leading `~` in `path`, `folder` or `project` is your home folder, as pandas reads it. `path` and `folder` cannot both be given, and `force=True` needs `path`: either raises kind `usage` before anything runs. a file already at `path` holding the same bytes is returned, so running a notebook cell again is safe; one holding other bytes raises kind `local.not_empty` unless `force=True` replaces it.
+`get()` passes `path` as `-o`, `folder` as `--dir`, and `sha256`, `decompress`, `force`, `yes` and `offline` as their flags; `decompress=True` decompresses a single `.gz`, `.bz2`, `.xz` or `.zst` file, as [`--decompress`](../commands/get.md) does, and `sha256` still names the bytes as they downloaded; a leading `~` in `path`, `folder` or `project` is your home folder, as pandas reads it. `path` and `folder` cannot both be given, and `force=True` needs `path`: either raises kind `usage` before anything runs. a file already at `path` holding the same bytes is returned, so running a notebook cell again is safe; one holding other bytes raises kind `local.not_empty` unless `force=True` replaces it.
 
 without `path`, an archive is unpacked into the folder `get()` returns, and one whose members share one top folder loses it, as [archives](archives.md) shows: a `flowers.zip` holding `flowers/iris.csv` gives a folder `flowers` with `iris.csv` in it. the files in that folder may be read-only links to the cache's one copy, shared with every project holding the same bytes, while the file `get()` writes at `path` is your own writable copy. to change data, write a new file, such as `df.to_csv("results/iris-clean.csv")`.
 

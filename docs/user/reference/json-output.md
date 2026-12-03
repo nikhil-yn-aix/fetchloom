@@ -130,7 +130,7 @@ a warning's `kind` says what it is about, so a script can act on one without rea
 | `cache.unregistered` | the project could not join the cache's list of projects, so `cache gc` may delete files it needs |
 | `cache.untagged` | the cache had lost its tag, `CACHEDIR.TAG`, which a cleaner deleting old files takes first, and held nothing but what fetchloom keeps there: a command that writes to the cache put the tag back, and one that only reads it, as `status`, changes nothing and says such a command will |
 | `download.encoded` | a server sent a file compressed with `Content-Encoding`, and it is kept as sent |
-| `download.open_files` | the limit on open files lets fewer downloads run at once than the `jobs` and `host_jobs` settings and the number of files would, so downloading takes longer; said once a run, and `help` names the hard limit, `ulimit -Hn`, which only the system's settings can raise |
+| `download.open_files` | the limit on open files lets fewer downloads run at once than the `jobs` and `host_jobs` settings and the number of files would, so downloading takes longer; said once a run, and `help` names the hard limit, `ulimit -Hn`, which only the system's settings can raise. a hard limit under 20 open files ends the run before it starts, as `local.io`, with the same help |
 | `download.unnamed` | a server gave no name for a file |
 | `download.web_page` | a link meant for a data file answered with a web page |
 | `export.incomplete` | a citation `export` wrote is built from data.lock alone, marked incomplete in the file: offline, doi.org was not asked; doi.org gave no record for its DOI; or the dataset has no DOI |

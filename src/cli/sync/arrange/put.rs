@@ -183,7 +183,7 @@ fn failed(
 }
 
 /// the error for placing `target` at `destination` when `err` comes from the nearest folder of it
-/// that exists taking no new files, as `chmod a-w data/nums` leaves it: that folder, named in the
+/// that exists taking no new files, as `chmod a-w data/nums` leaves it. that folder, named in the
 /// project, is what to fix, not the cache's copy.
 fn read_only_folder(
     project: &Project,
@@ -225,7 +225,7 @@ fn is_link(path: &Path) -> bool {
 
 /// the name of the file beside `destination` that windows answers its name for, as the short 8.3
 /// name it gave that file, when that is why `err` says the name is taken. a link at the name is
-/// no such file: following it would name what it points to.
+/// no such file, since following it would name what it points to.
 fn short_name_taker(destination: &Path, err: &io::Error) -> Option<String> {
     if !cfg!(windows) || err.kind() != io::ErrorKind::AlreadyExists || is_link(destination) {
         return None;

@@ -2094,7 +2094,7 @@ fn a_kept_page_is_refused_unless_asked_for_on_every_path() -> Result {
     Ok(())
 }
 
-/// a page pinned with `web_page = true` follows that line: sync takes it while data.toml asks
+/// a page pinned with `web_page = true` follows that line. sync takes it while data.toml asks
 /// for it, and once the line is gone, the link is asked again and its page refused, also when
 /// the server says the page is unchanged.
 /// a project's download that waited while another fetchloom took the same link is handed the

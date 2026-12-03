@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use super::Cache;
 use crate::digest::{Block, Sha256};
-use crate::error::Error;
+use crate::error::{Error, Kind};
 use crate::units::nanos;
 use crate::volume::is_plain;
 
@@ -437,14 +437,17 @@ fn file_index(path: &Path) -> io::Result<(u64, u64)> {
 }
 
 fn unreadable_mark(path: &Path, err: &io::Error) -> Error {
-    Error::io(
-        format_args!(
-            "could not read the cache's list of changed files at {}",
-            path.display()
-        ),
-        err,
+    let doing = format!(
+        "could not read the cache's list of changed files at {}",
+        path.display()
+    );
+    // no file to open is the open-file limit's to fix, not the cache's
+    if let Some((words, help)) = crate::error::out_of_handles(err) {
+        return Error::new(Kind::LocalIo, format!("{doing}: {words}")).help(help);
+    }
+    Error::io(doing, err).help(
+        "check the cache storage and permissions, then run `fetchloom cache verify` and retry",
     )
-    .help("check the cache storage and permissions, then run `fetchloom cache verify` and retry")
 }
 
 /// hashes the object at `path`, which `seen` describes, against `digest`. an intact one whose time
@@ -672,6 +675,35 @@ mod tests {
                 path.display()
             )
         );
+    }
+
+    /// a run out of open files is told to raise the limit, not to check the cache's storage.
+    #[cfg(unix)]
+    #[test]
+    fn a_note_that_ran_out_of_open_files_names_the_limit() {
+        use rustix::io::Errno;
+        let path = Path::new("cache/changed");
+        for (code, words, help) in [
+            (
+                Errno::MFILE,
+                crate::error::NO_HANDLES,
+                crate::error::MORE_HANDLES,
+            ),
+            (
+                Errno::NFILE,
+                crate::error::NO_SYSTEM_HANDLES,
+                crate::error::FEWER_PROGRAMS,
+            ),
+        ] {
+            let error = unreadable_mark(path, &io::Error::from_raw_os_error(code.raw_os_error()));
+            assert_eq!(
+                error.message,
+                format!(
+                    "could not read the cache's list of changed files at cache/changed: {words}"
+                )
+            );
+            assert_eq!(error.help.as_deref(), Some(help));
+        }
     }
 
     #[cfg(unix)]

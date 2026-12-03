@@ -702,8 +702,8 @@ fn tell_skipped(output: &Output, shown: &str, skipped: &[String]) {
 }
 
 /// says what an import left out of `walked`: links and special files, and what the system or a
-/// tool keeps beside files, such as finder's `.DS_Store` and vim's swap files, and warns of each
-/// exclude pattern that left nothing out, one data.toml gave when `from_toml` says so.
+/// tool keeps beside files, such as finder's `.DS_Store` and vim's swap files. it also warns of
+/// each exclude pattern that left nothing out, when `from_toml` says data.toml gave it.
 pub(super) fn tell_left_out(output: &Output, shown: &str, walked: &Walked, from_toml: bool) {
     tell_skipped(output, shown, &walked.skipped);
     for (pattern, help) in &walked.unmatched {
@@ -821,9 +821,9 @@ pub(super) fn located(typed: &str, here: &Path, home: Option<&Path>) -> Result<P
     })
 }
 
-/// the refusal of `typed`, a path given to add on the command line `line` that leads to `path`,
-/// which windows, as `windows` says, could not open with `err` since a name in it holds a
-/// character windows takes in none: a typing slip, not a fault of the disk.
+/// the refusal of `typed`, a path given to add on the command line `line` that leads to `path`.
+/// windows, as `windows` says, could not open it with `err`, since a name in it holds a character
+/// that windows takes in none. it is a typing slip, not a fault of the disk.
 fn refused_name(
     typed: &str,
     path: &Path,
@@ -949,8 +949,8 @@ pub(super) fn word_in_data_folder(typed: &str, here: &Path) -> Option<Error> {
 }
 
 /// the refusal of `shown`, `start`, a file inside `data_dir` of the project at `root`, seen from
-/// `here`, whose help moves it out and adds it back, or sets the `data_dir` that keeps it as it
-/// is. a folder there is pinned where it is, as an output, and never refused here.
+/// `here`. its help moves the file out and adds it back, or sets the `data_dir` that keeps it as
+/// it is. a folder there is pinned where it is, as an output, and never refused here.
 fn in_data_folder(
     (start, shown): (&Path, &str),
     root: &Path,
@@ -1360,8 +1360,9 @@ fn refused(shown: &str, path: &str, reason: &str) -> Error {
     .help("rename it, or leave it out with --exclude")
 }
 
-/// refuses, before any byte is copied, a file too large for the cache's disk, as on FAT32, and,
-/// unless the person said yes, more than it has free, which a disk that clones would not need.
+/// refuses, before any byte is copied, a file too large for the cache's disk, as on FAT32. unless
+/// the person said yes, it also refuses more than the disk has free, which a disk that clones
+/// would not need.
 pub(super) fn room(
     context: &Context,
     cache: &Cache,
@@ -1418,7 +1419,7 @@ pub(super) struct Copied {
 
 /// copies every file `walked` found into the cache and pins each. none is in the cache under its
 /// hash until every one is on disk and `unchanged` passes, given the digests of the copies in the
-/// files' order, so a failure, a stop or a change seen meanwhile leaves none of them there.
+/// files' order. so a failure, a stop or a change seen meanwhile leaves none of them there.
 fn into_cache(
     context: &Context,
     cache: &Cache,

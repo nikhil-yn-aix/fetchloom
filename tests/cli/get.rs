@@ -113,8 +113,8 @@ pub(crate) fn flowers() -> Result<(crate::support::Routes, crate::support::Route
 }
 
 /// `--select` keeping one file of a dataset puts it in a folder named after the dataset, as a get
-/// of the whole dataset does, and the dry run says the same folder, also when the source listed
-/// only the selected file's folder; a link to that one file still names the folder after the
+/// of the whole dataset does. the dry run says the same folder, also when the source listed
+/// only the selected file's folder. a link to that one file still names the folder after the
 /// file, as any link to one file does.
 #[cfg(debug_assertions)]
 #[test]
@@ -325,9 +325,9 @@ fn a_dropped_connection_resumes_where_it_stopped() -> Result {
 }
 
 /// a try that cannot go on from the bytes an earlier try of the run brought starts over, and says
-/// why: a server that sent the whole file again, as a whole answer or as a part from its first
-/// byte, whatever its `Accept-Ranges` says, a file that changed on the server, or what the server
-/// sent that names no version a request for the rest may name.
+/// why. the cases are a server that sent the whole file again, as a whole answer or as a part
+/// from its first byte, whatever its `Accept-Ranges` says. another is a file that changed on the
+/// server. a third is what the server sent that names no version a request for the rest may name.
 #[test]
 fn a_try_that_starts_over_says_why() -> Result {
     let body: Vec<u8> = (0..100_000u32).flat_map(u32::to_le_bytes).collect();
@@ -428,7 +428,7 @@ fn a_try_that_starts_over_says_why() -> Result {
 }
 
 /// a request for the rest answered with no part, as a 416 that states no length, or with a part
-/// from another byte, starts over, and says the server did not send what was asked, not that the
+/// from another byte, starts over. it says the server did not send what was asked, not that the
 /// file changed.
 #[test]
 fn a_try_answered_with_another_part_than_asked_starts_over_and_says_so() -> Result {
@@ -1451,8 +1451,8 @@ fn a_killed_download_continues_with_a_range_from_its_last_second() -> Result {
 }
 
 /// a server that goes quiet in the middle of a file has every byte it sent recorded within a
-/// second, though they are fewer than a stream hands its writer at once, so a run killed while it
-/// waits, as a job a scheduler ends is, loses none of them: the next run asks for the rest alone.
+/// second, though they are fewer than a stream hands its writer at once. a run killed while it
+/// waits, as a job a scheduler ends is, loses none of them. the next run asks for the rest alone.
 #[test]
 fn a_run_killed_while_its_server_is_quiet_keeps_every_byte_it_got() -> Result {
     let body: Vec<u8> = (0..65_536u32).flat_map(u32::to_le_bytes).collect();
@@ -1599,7 +1599,7 @@ fn a_stopped_get_says_so_in_a_plain_line() -> Result {
 }
 
 /// a server that names no version, by an `ETag` or a `Last-Modified`, leaves nothing to show that
-/// kept bytes are the same file, so the rerun starts over and says why once, though a broken
+/// kept bytes are the same file. the rerun starts over and says why once, though a broken
 /// connection restarts it.
 #[cfg(unix)]
 #[test]
@@ -2412,7 +2412,7 @@ fn set_writable(folder: &std::path::Path, writable: bool) -> Result {
 }
 
 /// a cache this user may not write, as a lab's shared one may be, still lets a get keep a file
-/// that holds the bytes `--sha256` names, as it did before a get claimed its link first; a get
+/// that holds the bytes `--sha256` names. it did so before a get claimed its link first. a get
 /// that needs a download there fails with the shared cache's help, before any request.
 #[cfg(unix)]
 #[test]
@@ -2468,9 +2468,60 @@ fn a_cache_that_cannot_be_written_still_keeps_a_file_holding_the_named_bytes() -
     Ok(())
 }
 
+/// a get of a file already there, with no hash, in a cache this user may not write, needs a
+/// download to compare, which the cache refuses; its help names the two ways that keep the file
+/// without one, and both work.
+#[cfg(unix)]
+#[test]
+fn a_cache_that_cannot_be_written_tells_how_to_keep_a_file_already_there() -> Result {
+    if rustix::process::geteuid().is_root() {
+        return crate::support::skipped("unprivileged", "root ignores file permissions");
+    }
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
+    let first = sandbox.run(&["get", &server.url, "-o", "out/data.csv"])?;
+    assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr)?);
+    let cache = sandbox.cache();
+    set_writable(&cache, false)?;
+    let refused = fs::write(cache.join("probe"), b"").is_ok();
+    let runs = if refused {
+        None
+    } else {
+        let args = ["get", &server.url, "-o", "out/data.csv"];
+        let plain = sandbox.run(&args);
+        let offline = sandbox.run(&["--offline", args[0], args[1], args[2], args[3]]);
+        let new = sandbox.run(&["get", &server.url, "-o", "out/new.csv"]);
+        Some((plain, offline, new))
+    };
+    set_writable(&cache, true)?;
+    let Some((plain, offline, new)) = runs else {
+        return crate::support::skipped(
+            "permissions",
+            "this disk lets anyone write a read-only folder",
+        );
+    };
+    let (plain, offline, new) = (plain?, offline?, new?);
+    let stderr = text(&plain.stderr)?;
+    assert_eq!(plain.status.code(), Some(50), "{stderr}");
+    assert!(stderr.contains("could not write to the cache"), "{stderr}");
+    assert!(
+        stderr.contains("give its hash with `--sha256 <hash>`, or add `--offline`"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("ask whoever keeps"), "{stderr}");
+    let stderr = text(&offline.stderr)?;
+    assert_eq!(offline.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("already holds what"), "{stderr}");
+    let stderr = text(&new.stderr)?;
+    assert_eq!(new.status.code(), Some(50), "{stderr}");
+    assert!(stderr.contains("ask whoever keeps"), "{stderr}");
+    assert_eq!(server.requests().len(), 1, "no download began");
+    Ok(())
+}
+
 /// a run held just before it claims the link, while the first has the bytes in the cache and not
-/// yet in the file, claims it once the first has written the file and let it go, with the bytes
-/// out of the cache: it decides then, and with `--sha256` asks nothing.
+/// yet in the file, still claims it. it does so once the first has written the file and let it
+/// go, with the bytes out of the cache. it decides then, and with `--sha256` asks nothing.
 #[cfg(debug_assertions)]
 #[test]
 fn a_run_held_before_its_claim_decides_after_the_first_has_written_its_file() -> Result {
@@ -3700,8 +3751,8 @@ fn a_download_fat32_cannot_hold_is_refused_before_any_byte_moves() -> Result {
     Ok(())
 }
 
-/// get marks its work finishing once its files are placed or it begins the `-o` file, so a ctrl-c
-/// while the disk writes a large copy lets it end with exit 0 rather than as stopped.
+/// get marks its work finishing once its files are placed or it begins the `-o` file. a ctrl-c
+/// while the disk writes a large copy then lets it end with exit 0 rather than as stopped.
 #[cfg(unix)]
 #[test]
 fn a_ctrl_c_past_gets_mark_lets_it_finish() -> Result {
@@ -4105,7 +4156,7 @@ fn a_name_change_that_never_returns_ends_the_run_with_what_to_do() -> Result {
 }
 
 /// a tar in one xz stream of several blocks decodes on the archive's share of the threads, as
-/// `-vv` tells, and unpacks to the same files on the one thread a cap of one leaves it.
+/// `-vv` tells. it unpacks to the same files on the one thread a cap of one leaves it.
 #[test]
 fn a_get_unpacks_xz_blocks_on_its_share_of_the_threads() -> Result {
     let sandbox = Sandbox::new()?;
@@ -4209,8 +4260,8 @@ fn get_never_writes_over_a_projects_own_files() -> Result {
 }
 
 /// windows answers a file by its 8.3 short name and drops a name's trailing dots and spaces, as
-/// linux's FAT driver does too, so `get -o` and `export -o` refuse those spellings of a project's
-/// pins and placed files too, wherever the disk takes them for those files.
+/// linux's FAT driver does too. `get -o` and `export -o` therefore refuse those spellings of a
+/// project's pins and placed files too, wherever the disk takes them for those files.
 #[test]
 fn o_never_writes_a_projects_files_by_a_short_name_or_a_trailing_dot() -> Result {
     let sandbox = Sandbox::new()?;
@@ -4327,7 +4378,7 @@ fn short_name(_work: &std::path::Path, relative: &str) -> Result<Option<String>>
 }
 
 /// `get -o` and `export -o` never write into a `.git` or `.fetchloom` folder, nor over a file a
-/// sync placed or the .gitignore it keeps in a dataset's folder, `--force` or not, and never offer
+/// sync placed or the .gitignore it keeps in a dataset's folder, `--force` or not. they never offer
 /// `--force` for them: git would break, or keep the dataset's files, and no command would notice.
 #[test]
 fn o_never_writes_into_git_fetchloom_or_what_sync_placed() -> Result {

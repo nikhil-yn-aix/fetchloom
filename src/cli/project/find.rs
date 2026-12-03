@@ -1,5 +1,6 @@
 //! finding the project around the current folder, and refusing a path inside a project that a
-//! command must not write: its own files, and what a sync made in its data folders.
+//! command must not write. those paths are the project's own files and what a sync made in its
+//! data folders.
 
 use std::path::{Path, PathBuf};
 
@@ -13,11 +14,12 @@ use crate::project::lock;
 use crate::project::manifest;
 use crate::units;
 
-/// refuses `path`, the one file `-o` names, `--force` or not, when writing it would break the
-/// project or git where no command notices: a project's own data.toml or data.lock, anything in
-/// its data.lock.d, in a `.git` or a `.fetchloom` folder, and what a sync made in a data folder,
-/// a file it placed or the .gitignore it keeps there. names are compared as [`name::fold`] keys,
-/// so a spelling that a disk ignoring case or unicode composition takes for one of these counts.
+/// refuses `path`, the one file `-o` names, whether or not `--force` is given, when writing it
+/// would break the project or git without any command noticing. these are a project's own
+/// data.toml or data.lock, and anything in its data.lock.d, in a `.git` or a `.fetchloom` folder.
+/// they also include what a sync made in a data folder, meaning a file it placed or the
+/// .gitignore it keeps there. names are compared as [`name::fold`] keys, so a spelling that a
+/// disk ignoring case or unicode composition takes for one of these counts.
 pub(in crate::cli) fn refuse_own_file(path: &Path) -> Result<(), Error> {
     let Ok(target) = std::path::absolute(path) else {
         return Ok(());
@@ -26,8 +28,9 @@ pub(in crate::cli) fn refuse_own_file(path: &Path) -> Result<(), Error> {
         return Ok(());
     };
     let folder = listed(resolved(lexical));
-    // windows and FAT also answer a file by its 8.3 short name, as DATA~1.LOC for data.lock, and
-    // drop a name's trailing dots, so a file that exists is judged by the name its folder lists too
+    // windows and FAT also answer to a file's 8.3 short name, such as DATA~1.LOC for data.lock,
+    // and drop a name's trailing dots. so a file that exists is judged by the names its folder
+    // lists for it too
     let long = long_names(&target, &folder);
     for name in std::iter::once(name).chain(long.iter().map(std::ffi::OsString::as_os_str)) {
         refuse_named(path, &target, (&folder, lexical), name)?;
@@ -35,8 +38,8 @@ pub(in crate::cli) fn refuse_own_file(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// [`refuse_own_file`] for the file `name` in `folder`, the folder `-o` names resolved, or in
-/// `lexical`, that folder as typed.
+/// [`refuse_own_file`] for the file `name` in `folder`, which is the folder `-o` names resolved,
+/// or in `lexical`, the same folder as typed.
 fn refuse_named(
     path: &Path,
     target: &Path,
@@ -105,9 +108,9 @@ fn refuse_named(
     }
 }
 
-/// the names the disk keeps for the file `target` names another way, by its 8.3 short name or with
-/// trailing dots or spaces, as data.lock for DATA~1.LOC: none for a file that does not exist,
-/// through a link on windows, or where the name typed is that name.
+/// the other names the disk keeps for the file `target` names, such as its 8.3 short name or the
+/// name with trailing dots or spaces, as data.lock for DATA~1.LOC. it is empty for a file that
+/// does not exist, through a link on windows, or where the name typed is already that name.
 fn long_names(target: &Path, folder: &Path) -> Vec<std::ffi::OsString> {
     let Some(typed) = target.file_name() else {
         return Vec::new();
@@ -125,9 +128,9 @@ fn long_names(target: &Path, folder: &Path) -> Vec<std::ffi::OsString> {
         .collect()
 }
 
-/// `folder`, an absolute path, with each folder below the outermost project around it named as
-/// its parent lists it, as windows' canonical paths already are: FAT, as linux mounts it, answers
-/// a folder by its short name or with a trailing dot without saying so.
+/// `folder`, an absolute path, with each folder below the outermost project around it written as
+/// its parent lists it. windows' canonical paths already do this. FAT, as linux mounts it,
+/// answers a folder by its short name or with a trailing dot without saying so.
 fn listed(folder: PathBuf) -> PathBuf {
     if cfg!(windows) {
         return folder;
@@ -151,8 +154,9 @@ fn listed(folder: PathBuf) -> PathBuf {
     listed
 }
 
-/// the names `folder` lists for the file it finds at `name`, when it does not list `name` itself:
-/// the names of the same file, by device and inode, as FAT lists data.lock for DATA~1.LOC.
+/// the names `folder` lists for the file it finds at `name`, when it does not list `name` itself.
+/// they are the names of the same file, by device and inode, as FAT lists data.lock for
+/// DATA~1.LOC.
 #[cfg(unix)]
 fn listed_names(folder: &Path, name: &std::ffi::OsStr) -> Vec<std::ffi::OsString> {
     use std::os::unix::fs::MetadataExt as _;
@@ -160,7 +164,7 @@ fn listed_names(folder: &Path, name: &std::ffi::OsStr) -> Vec<std::ffi::OsString
     let Ok(kind) = std::fs::symlink_metadata(&path).map(|found| found.file_type()) else {
         return Vec::new();
     };
-    // FAT numbers a file only while it keeps it in memory, and an open file stays there
+    // FAT numbers a file only while it keeps it in memory, and an open file stays in memory
     let open = (kind.is_file() || kind.is_dir())
         .then(|| std::fs::File::open(&path).ok())
         .flatten();
@@ -190,8 +194,8 @@ fn listed_names(_folder: &Path, _name: &std::ffi::OsStr) -> Vec<std::ffi::OsStri
     Vec::new()
 }
 
-/// refuses `path`, the file `-o` names, when this machine's disks cannot store its name, as
-/// windows cannot keep a trailing dot: the file written would be another one.
+/// refuses `path`, the file `-o` names, when this machine's disks cannot store its name. windows
+/// cannot keep a trailing dot, for example, so the file written would be another one.
 pub(in crate::cli) fn refuse_unstorable(path: &Path) -> Result<(), Error> {
     let Some(reason) = path
         .file_name()
@@ -215,9 +219,9 @@ enum Made {
     Marker(String),
 }
 
-/// what a sync made at `name` in `folder`, as the state of any project around it records it, or
-/// none: a data.toml in a dataset's folder hides no record of the project that placed it there,
-/// and a folder named through `..` holds nothing a sync made.
+/// what a sync made at `name` in `folder`, as the state of any project around it records it. it
+/// is none when there is no such record: a data.toml in a dataset's folder hides no record of
+/// the project that placed it there, and a folder named through `..` holds nothing a sync made.
 fn made_by_sync(folder: &Path, name: &std::ffi::OsStr) -> Option<Made> {
     let name = name.to_str()?;
     folder
@@ -268,8 +272,9 @@ fn made_in(project: &Project, folder: &Path, name: &str) -> Option<Made> {
         .map(|(placed, dataset)| Made::Placed(dataset.clone(), placed.clone()))
 }
 
-/// whether `target`, the path `-o` names as typed, ends in `recorded`, a path in a project, spelled
-/// alike: a disk that ignores case finds the typed folder in the recorded spelling.
+/// whether `target`, the path `-o` names as typed, ends in `recorded`, a path in a project, when
+/// both are spelled alike. a disk that ignores case finds the typed folder in the recorded
+/// spelling.
 fn typed_as(target: &Path, recorded: &str) -> bool {
     let parts: Vec<&str> = recorded.split('/').collect();
     let typed: Vec<std::path::Component<'_>> =
@@ -282,8 +287,9 @@ fn typed_as(target: &Path, recorded: &str) -> bool {
             .all(|(typed, part)| typed.as_os_str() == std::ffi::OsStr::new(part))
 }
 
-/// the folders whose records could hold what `at`, a folder in `project`, names: `at` as written
-/// and composed, and each dataset folder `at` lies in as a disk that folds names compares them.
+/// the folders whose records could hold what `at`, a folder in `project`, names. these are `at`
+/// as written and as composed, plus each dataset folder `at` lies in, compared as a disk that
+/// folds names compares them.
 fn spellings(project: &Project, at: &str) -> Vec<String> {
     let folded = name::fold(at);
     let mut folders = vec![at.to_owned(), name::composed(at)];
@@ -305,8 +311,8 @@ fn spellings(project: &Project, at: &str) -> Vec<String> {
     folders
 }
 
-/// refuses `path` when it is a project's own data.toml or data.lock, or lies in its
-/// data.lock.d: writing it would take the pins.
+/// refuses `path` when it is a project's own data.toml or data.lock, or lies in its data.lock.d,
+/// because writing it would take the pins.
 fn refuse_pins(
     path: &Path,
     folder: &Path,
@@ -344,9 +350,10 @@ fn refuse_pins(
     ))
 }
 
-/// `folder`, an absolute path, with its links and `..` resolved as the system resolves them once
-/// the folders it lacks are made: the part that exists through the disk, and the rest by its
-/// names, since a folder made there is no link. `new/..` is the folder `new` would be made in.
+/// `folder`, an absolute path, with its links and `..` resolved as the system will resolve them
+/// once the folders it lacks are made. the part that exists is resolved through the disk and the
+/// rest by its names, since a folder made there is no link. `new/..` is the folder `new` would be
+/// made in.
 fn resolved(folder: &Path) -> PathBuf {
     let mut made = Vec::new();
     let mut there = folder;
@@ -396,13 +403,13 @@ pub(in crate::cli) fn find(context: &Context) -> Result<Project, Error> {
             return error.help(match repository {
                 Some(_) => format!("run `{}` to start a project here, or give -C the folder of a project outside this repository, as in `fetchloom -C <folder> <command>`", crate::suggested::command("add <link>")),
                 None if here.parent().is_none() => format!("{} is the root of a disk: go into your project's folder first, or run `fetchloom -C <folder> <command>`", here.display()),
-                // add asks before starting a project in the home folder, which takes in every
-                // folder below it, so the help starts one in a folder of its own
+                // add asks before starting a project in the home folder, which would take in
+                // every folder below it, so the help starts one in a folder of its own
                 None if is_home(&here) => format!("go into your project's folder first, or run `fetchloom -C <folder> <command>`; to start a project, make a folder for it, such as with `mkdir my-project` and `cd my-project`, then run `{}`", crate::suggested::command("add <link>")),
                 None => format!("go into your project's folder first, or run `fetchloom -C <folder> <command>`; to start a project here, run `{}`", crate::suggested::command("add <link>")),
             });
         };
-        // after -C, the folder below it is named whole, as the run's own folder is
+        // after -C, the folder below it is named in full, as the run's own folder is
         let run = crate::cli::typed::in_folder(first).map_or_else(
             || {
                 let folder = here.join(first);
@@ -439,12 +446,13 @@ fn is_home(folder: &Path) -> bool {
     std::env::home_dir().is_some_and(|home| same_file::is_same_file(home, folder).unwrap_or(false))
 }
 
-/// the folders below `here` that hold a data.toml, real folders only, as paths from it with `/`
-/// between folders: those at the nearest depth that has any, up to three folders down, named ones
-/// first. hidden folders and links are passed by, and a large tree is read only in part. a path
-/// holding a backtick, a control character or a name that is no text is none: it counts, but no
-/// help names it, so no folder's name steers a help, or the `fix` taken from it. none below the
-/// root of a disk, where a project found is as likely another user's as the person's own.
+/// the folders below `here` that hold a data.toml, as paths from `here` with `/` between folders.
+/// only real folders count. it takes those at the nearest depth that has any, up to three folders
+/// down, with named ones first. hidden folders and links are skipped, and a large tree is read
+/// only in part. a path holding a backtick, a control character or a name that is not text is
+/// none. it counts, but no help names it, so no folder's name steers a help or the `fix` taken
+/// from it. the result is empty at the root of a disk, where a project found is as likely another
+/// user's as the person's own.
 pub(in crate::cli) fn projects_below(here: &Path) -> Vec<Option<String>> {
     const DEPTH: usize = 3;
     const MOST_FOLDERS: usize = 2_000;
@@ -498,7 +506,7 @@ pub(in crate::cli) fn projects_below(here: &Path) -> Vec<Option<String>> {
 }
 
 /// how a line names `below`, the folders below that hold a project, as `projects_below` finds
-/// them: each it may name, with `/` after it, then how many others hold one.
+/// them. each one it may name comes with `/` after it, then a count of how many others hold one.
 pub(in crate::cli) fn named_below(below: &[Option<String>]) -> Vec<String> {
     let mut named: Vec<String> = below
         .iter()

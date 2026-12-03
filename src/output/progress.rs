@@ -24,7 +24,7 @@ const STEADY: Duration = Duration::from_secs(30);
 /// and then before it says it receives nothing instead of showing a fading rate.
 const STILL: Duration = Duration::from_secs(1);
 const STALL: Duration = Duration::from_secs(2);
-/// how far into a transfer its rate starts over, once, so bytes that arrive at once when it
+/// how far into a transfer its rate starts over, once. bytes that arrive at once when it
 /// begins, as those a server sent while this run checked what an earlier run kept, are no speed.
 const RERATE: Duration = Duration::from_secs(1);
 /// how often the point a bar's rate is measured from moves on, so the rate covers the last 10 to
@@ -52,8 +52,8 @@ enum First {
     Moment,
 }
 
-/// when a batch of `verb` first says what it does: one that waits on the network at once, so a
-/// person reading plain lines hears that it began, and other work after a moment.
+/// when a batch of `verb` first says what it does. one that waits on the network says it at once,
+/// so a person reading plain lines hears that it began. other work says it after a moment.
 fn first(verb: &str) -> First {
     match verb {
         "Downloading" => First::Sized,
@@ -68,8 +68,8 @@ pub(crate) struct Bar {
     color: bool,
     unicode: bool,
     moved: Arc<Moved>,
-    /// for a bar that joins the terminal's bars only once the command has lasted a moment, as an
-    /// import's, its place among the bars waiting to join.
+    /// the bar's place among the bars waiting to join, for a bar that joins the terminal's bars
+    /// only once the command has lasted a moment, as an import's does.
     later: Option<Arc<Later>>,
 }
 
@@ -221,8 +221,9 @@ impl Moved {
     }
 
     /// the rate and the time left of a transfer `length` bytes long with `moved` bytes moved, by
-    /// `now`: the rate up to the last bytes, which a link sending them in bursts leaves steady
-    /// between them, and the time left from then, so it only counts down until more come.
+    /// `now`. the rate is that up to the last bytes, so a link sending them in bursts leaves it
+    /// steady between them. the time left counts from then, so it only counts down until more
+    /// come.
     fn pace(&self, moved: u64, length: Option<u64>, now: Instant) -> (f64, Duration) {
         let last = self.last().min(now);
         let rate = self.rate(moved, last);
@@ -237,8 +238,9 @@ impl Moved {
         (rate, left)
     }
 
-    /// what a bar saying `verb` knows of its time left, `left` its own: none in a batch, whose bar
-    /// tells it, and the time foreseen only while it downloads, never while it waits or checks.
+    /// what a bar saying `verb` knows of its time left, with `left` its own. a batch's bar tells
+    /// it, so a bar in a batch knows none. the time foreseen shows only while it downloads, never
+    /// while it waits or checks.
     fn timed(&self, verb: &str, left: Duration) -> Timed {
         let foreseen = (verb == "Downloading")
             .then(|| {
@@ -261,9 +263,9 @@ impl Moved {
         }
     }
 
-    /// widens `counters` to the most room each took on this bar, which it keeps: the count, the
+    /// widens `counters` to the most room each took on this bar, which it keeps. the count, the
     /// rate and a time left only ever widen the line, so the cut in its name stays put as they
-    /// narrow, while a stall's or a try's words take their own room only as long as they show.
+    /// narrow. a stall's or a try's words take their own room only as long as they show.
     fn hold(&self, counters: &mut Counters) {
         let mut held = self.room.lock().unwrap_or_else(PoisonError::into_inner);
         let room = counters.room;
@@ -291,7 +293,7 @@ impl Moved {
             .saturating_sub(Duration::from_millis(self.at.load(Ordering::Relaxed)))
     }
 
-    /// how long a download's data had not come at `now`, once a server answered or bytes came:
+    /// how long a download's data had not come at `now`, once a server answered or bytes came.
     /// until then the bar waits for an answer, as a check of a cached file does, which is no
     /// stall.
     fn silence(&self, now: Instant) -> Option<Duration> {
@@ -359,9 +361,9 @@ impl Bar {
         }
     }
 
-    /// a failed try, after which try `next` of at most `of`, or of no last one while the file
-    /// keeps coming when `open`, goes out after `wait`, once the rate limit of the host `limit`
-    /// names resets when it names one.
+    /// records that the download's last try failed. the bar then says try `next` of at most `of`,
+    /// with no last try when `open` because the file kept coming, and that it starts after `wait`.
+    /// `limit` names the host whose rate limit the wait is for, if it is for one.
     pub(crate) fn retrying(
         &self,
         (next, of, open): (u32, u32, bool),
@@ -557,7 +559,7 @@ impl Later {
 /// together wake the thread adding them no more than 20 times a second.
 const JOINS_EVERY: Duration = Duration::from_millis(50);
 
-/// bars of work that usually ends in a moment, such as an import's copying, which join the
+/// bars of work that usually ends in a moment, such as an import's copying. they join the
 /// terminal's bars only at a time they are given, so work that ends before draws no frame. a bar
 /// that comes and goes redraws every bar on the terminal, a flash a person cannot read.
 #[derive(Default)]
@@ -713,8 +715,8 @@ fn style(
         )
 }
 
-/// the counters of a live line under a line that says what its work does, which keeps the verb
-/// column blank: its time, said as the time so far, since nothing beside it says so.
+/// the counters of a live line under a line that says what its work does, so its verb column
+/// stays blank. they are its time, said as the time so far, since nothing beside it says so.
 fn told_below(counters: &mut Counters, stopping: bool) {
     if let Some(then) = counters
         .then
@@ -747,7 +749,7 @@ fn percent(done: u64, total: u64) -> u8 {
 }
 
 /// a bar 20 wide filled as far as `done` got of `total`. in color with `unicode` the fill is told
-/// by its color alone; with plain ASCII it is `#`, colored or not, since the ASCII `-` both would
+/// by its color alone. with plain ASCII it is `#`, colored or not, since the ASCII `-` both would
 /// become shows no fill where color is hard to tell apart.
 fn meter(done: u64, total: u64, (color, unicode): (bool, bool)) -> String {
     let filled = if total == 0 {
@@ -832,9 +834,9 @@ impl Counters {
         }
     }
 
-    /// gives a transfer's counters the room they grow to, with `total` its length when known:
-    /// the count at its widest, at its end or below one of its unit, as `0.94/6.0 MiB` is, whole
-    /// and as its bytes alone, and the rate and the time left at theirs.
+    /// gives a transfer's counters the room they grow to, with `total` its length when known.
+    /// that is the count at its widest, at its end or below one of its unit, as `0.94/6.0 MiB`
+    /// is, whole and as its bytes alone, and the rate and the time left at theirs.
     fn steady(&mut self, total: Option<u64>) {
         if let Some(total) = total {
             for count in [fraction(total, total), fraction(0, total)] {
@@ -847,8 +849,9 @@ impl Counters {
         self.room.rate = self.room.rate.max(RATE_WIDEST);
     }
 
-    /// what a line shows of them, with `rate`, the count in its `count` form and what comes
-    /// `then`, and the room that takes, a transfer's counters yet to come with theirs.
+    /// the counters a line keeps, as text, and the room they take. `rate` says whether the rate
+    /// stays, `count` which form of the count, and `then` whether what comes after stays. each
+    /// counter takes its room even before it has text, so a transfer's line keeps one width.
     fn kept(&self, rate: bool, count: Count, then: bool) -> (String, usize) {
         let count = match count {
             Count::Whole => Some((self.count.clone(), self.room.count)),
@@ -899,11 +902,12 @@ enum Mark {
 /// the least a name keeps that is the whole name.
 const WHOLE: usize = usize::MAX;
 
-/// a bar's line at `width` columns, its verb kept, so a person always sees what is happening, and
-/// its progress kept before its name: as the terminal narrows, the name is cut in the middle
+/// a bar's line at `width` columns. its verb stays, so a person always sees what is happening, and
+/// its progress stays before its name. as the terminal narrows, the name is cut in the middle
 /// first, then the bar gives way to its percent, then the counters go from the least useful, the
-/// rate first; the time left and the percent stay longest. a terminal too narrow for the verb and
-/// the shortest name loses the verb, then the rest in the same order; a name alone is cut to fit.
+/// rate first. the time left and the percent stay longest. a terminal too narrow for the verb and
+/// the shortest name loses the verb, then the rest in the same order, and a name alone is cut to
+/// fit.
 fn render(
     name: &str,
     verb: &str,
@@ -1022,7 +1026,7 @@ struct Timed {
 /// the counters of a bar that got `done` of `total`: the rate once it settles and the time left
 /// once it holds, `no data` once `quiet`, which local work leaves none, passes [`STALL`], the disk
 /// once every byte is in, and `stopping` alone. a wait with nothing counted says how long it has
-/// lasted; a transfer shows its bytes, rate and time left instead.
+/// lasted. a transfer shows its bytes, rate and time left instead.
 fn measure(
     (done, total): (u64, Option<u64>),
     rate: f64,
@@ -1229,7 +1233,7 @@ impl TermLike for Rested {
         self.term.clear_line()
     }
 
-    /// ends what indicatif drew or cleared; after a frame, the cursor goes back to its line's
+    /// ends what indicatif drew or cleared. after a frame, the cursor goes back to its line's
     /// start.
     fn flush(&self) -> std::io::Result<()> {
         if self.drawn.swap(false, Ordering::Relaxed) {
@@ -1358,8 +1362,8 @@ impl Shared {
         (self.unknown.load(Ordering::Relaxed) == 0).then(|| self.total.load(Ordering::Relaxed))
     }
 
-    /// says what the batch does, unless it has, ending with `time` when one is known. whether it
-    /// said so now.
+    /// says what the batch does unless it already has, ending with `time` when one is known. it
+    /// returns whether it said so now.
     fn begin(&self, time: Option<&str>) -> bool {
         if self.begun.swap(true, Ordering::Relaxed) {
             return false;
@@ -1384,8 +1388,9 @@ impl Shared {
 pub(crate) struct Begun(Option<Arc<Shared>>, Option<Arc<AtomicBool>>);
 
 impl Begun {
-    /// whether this is the first to say what the batch does, which its plain lines then never
-    /// say: always, where the batch has none. the first leaves a live line only its time.
+    /// whether this is the first to say what the batch does. its plain lines then never say it.
+    /// this is always true where the batch has none. the first to say it leaves a live line only
+    /// its time.
     pub(crate) fn first(&self) -> bool {
         let first = self
             .0
@@ -1431,7 +1436,7 @@ impl Ticker {
 
     /// tells `verb` and `what` through `say` once the batch lasts `moment`, its known sizes adding
     /// up to `total`, with `unknown` more files whose downloads have yet to tell theirs. `planned`
-    /// says the run told a download batch's plan, which then said it began; otherwise a batch
+    /// says the run told a download batch's plan, which then said it began. otherwise a batch
     /// whose sizes are all known says it began itself, with `time` when there are grounds.
     pub(super) fn start(
         verb: &'static str,
@@ -1502,7 +1507,7 @@ impl Ticker {
         Begun(self.shared.clone(), None)
     }
 
-    /// adds the size a download just told; the one that makes its batch's size known says what the
+    /// adds the size a download just told. the one that makes its batch's size known says what the
     /// batch does, with `time` when there are grounds, unless it told none, as a refused one does.
     pub(crate) fn sized(&self, bytes: u64, time: Option<&str>) {
         if let Some(shared) = &self.shared
@@ -1577,9 +1582,10 @@ fn tick(shared: &Shared, (moment, every): (Duration, Duration)) {
     }
 }
 
-/// the line a batch tells once it has run `elapsed`: what it does the `first` time, then how far it
-/// got of `total`, with how long it has run and, once bytes came, about how long is left at the
-/// rate so far, or once every byte is in, that a download waits on the disk or an unpack ends.
+/// the line a batch tells once it has run `elapsed`. the `first` time it says what it does. after
+/// that it says how far it got of `total`, with how long it has run. once bytes came it adds about
+/// how long is left at the rate so far, or, once every byte is in, that a download waits on the
+/// disk or an unpack ends.
 fn report(
     verb: &'static str,
     what: &str,
@@ -2118,8 +2124,8 @@ mod tests {
     }
 
     /// a hugging face shard's line at 80 and 40 columns once showed no bar, no percent and no time
-    /// left, and then no verb once its counters took their room: the verb stays, so a person sees
-    /// what is happening, the name is cut in the middle first, the bar gives way to its percent,
+    /// left, and then no verb once its counters took their room. the verb stays, so a person sees
+    /// what is happening. the name is cut in the middle first, the bar gives way to its percent,
     /// then the rate, then the count, and the time left stays.
     #[test]
     fn narrow_progress_cuts_the_name_before_the_progress() {
@@ -2777,8 +2783,8 @@ mod tests {
         );
     }
 
-    /// a plain line's time is how long the batch has run, said so, and once bytes came, the time
-    /// left at the rate so far, which a guess made before any byte came never stands for.
+    /// a plain line's time is how long the batch has run, said so. once bytes came, it adds the
+    /// time left at the rate so far, which a guess made before any byte came never stands for.
     #[test]
     fn a_plain_line_tells_its_time_so_far_apart_from_its_time_left() {
         let told = |done, elapsed| {

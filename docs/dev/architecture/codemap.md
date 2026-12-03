@@ -2,7 +2,7 @@
 
 fetchloom is one rust crate whose files group into the layers the [module calls](README.md#module-calls) diagram draws. each row names what a file owns, the item to read first and its other main items; `Type::name` is a method.
 
-unit tests sit beside their module, in `tests.rs`, `*_tests.rs` or another file declared under `#[cfg(test)]`; this map lists only their shared helpers, under [tests](#tests). a new file under `src/` needs a row here, or the docs test `every_source_file_is_on_the_code_map` fails; it also fails on a row whose file is gone.
+unit tests sit beside their module, in `tests.rs`, `*_tests.rs` or another file declared under `#[cfg(test)]`; this map lists only their shared helpers, under [tests](#tests). a new file under `src/` should get a row here, and the docs test `every_file_on_the_code_map_exists` fails on a row whose file is gone.
 
 ## entry
 

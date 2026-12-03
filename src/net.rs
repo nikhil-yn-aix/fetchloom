@@ -56,7 +56,7 @@ pub(crate) use download::{
 };
 pub(crate) use endpoint::Endpoint;
 pub(crate) use failure::{
-    METADATA_HELP, MOST_RETRIES, MOVED_HELP, RETRIES, offline as offline_missing,
+    METADATA_HELP, MOST_RETRIES, MOVED_HELP, RETRIES, is_proxy_down, offline as offline_missing,
 };
 #[cfg(debug_assertions)]
 pub(crate) use google::test_token_endpoint;

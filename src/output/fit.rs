@@ -10,12 +10,13 @@ const COMMENT: &str = "    # ";
 /// a backtick in powershell.
 pub(super) const MARK: &str = if cfg!(windows) { " `" } else { " \\" };
 
-/// `text` with each line wider than `width` wrapped between words, colors kept, going on under its
-/// own text as [`hanging`] finds it. a command in backticks is never split, since a shell would run
-/// a split command's first line alone: one too wide for the room under that text starts at the
-/// first column, where it fits whole or the terminal wraps it. a name in double quotes too wide
-/// for that room wraps at its own spaces, and a word too wide for it, as a link or a path, is cut
-/// at the edge, each going on under the text, never leaving a label such as `help:` alone.
+/// `text` with each line wider than `width` wrapped between words, colors kept. a wrapped line
+/// goes on under its own text, as [`hanging`] finds it. a command in backticks is never split,
+/// since a shell would run a split command's first line alone. one too wide for the room under
+/// that text starts at the first column, where it fits whole or the terminal wraps it. a name in
+/// double quotes too wide for that room wraps at its own spaces. a word too wide for it, as a link
+/// or a path, is cut at the edge. each goes on under the text, never leaving a label such as
+/// `help:` alone.
 pub(super) fn fit(text: &str, width: usize) -> String {
     text.split('\n')
         .map(|line| fit_line(line, width))
@@ -59,9 +60,9 @@ fn fit_line(line: &str, width: usize) -> String {
 const ROOM: usize = 12;
 
 /// the indexes in `shown`, the characters a line shows, of the spaces it breaks at to fit
-/// `width`, or of the character a word too wide for a line is cut before, each with the column
-/// the line after it starts at: `indent`, or the first column for a command too wide for the room
-/// past it. a number keeps its unit.
+/// `width`, or of the character a word too wide for a line is cut before. each comes with the
+/// column the line after it starts at. that is `indent`, or the first column for a command too
+/// wide for the room past it. a number keeps its unit.
 fn breaks(shown: &[(usize, char)], indent: usize, width: usize) -> Vec<(usize, usize)> {
     let room = width - indent;
     let breakable = spanning(shown, indent, room);
@@ -231,11 +232,11 @@ const PROGRAMS: &[&str] = &[
     "help",
 ];
 
-/// whether each of `shown` belongs to a command in backticks, the backticks with it: from a
-/// backtick a program's name and a space follow, as in `` `fetchloom sync` ``, to the next
-/// backtick or the end of the line, or from a backtick that starts a word to the next one that
-/// ends a word, as in `` `--mirror <folder>` ``, with no such command between them. any other
-/// backtick is prose, as one a name brings into a line, as ``data/a`b.csv``, is.
+/// whether each of `shown` belongs to a command in backticks, the backticks with it. a command
+/// runs from a backtick that a program's name and a space follow, as in `` `fetchloom sync` ``, to
+/// the next backtick or the end of the line. it also runs from a backtick that starts a word to
+/// the next one that ends a word, as in `` `--mirror <folder>` ``, with no such command between
+/// them. any other backtick is prose, as one a name brings into a line, as ``data/a`b.csv``, is.
 fn spans(shown: &[(usize, char)]) -> Vec<bool> {
     let mut spans = vec![false; shown.len()];
     let ticks: Vec<usize> = (0..shown.len()).filter(|&at| shown[at].1 == '`').collect();
@@ -301,6 +302,27 @@ fn ticked(shown: &[(usize, char)]) -> Vec<bool> {
     ticked
 }
 
+/// the words of `line` from byte `from` on, split at spaces, where a command or option in
+/// backticks, as [`spans`] finds one, stays one word with its spaces and its punctuation.
+pub(super) fn words(line: &str, from: usize) -> Vec<&str> {
+    let shown: Vec<(usize, char)> = line.char_indices().collect();
+    let ticked = ticked(&shown);
+    let mut words = Vec::new();
+    let mut start = None;
+    for (at, &(offset, c)) in shown.iter().enumerate() {
+        if offset < from {
+            continue;
+        }
+        if c == ' ' && !ticked[at] {
+            words.extend(start.take().map(|start| &line[start..offset]));
+        } else if start.is_none() {
+            start = Some(offset);
+        }
+    }
+    words.extend(start.map(|start| &line[start..]));
+    words
+}
+
 /// [`breakable`], with the spaces inside a name in double quotes too wide for `room`, the columns
 /// a line has past its indent, which wraps at them.
 fn spanning(shown: &[(usize, char)], indent: usize, room: usize) -> Vec<bool> {
@@ -327,9 +349,10 @@ fn spanning(shown: &[(usize, char)], indent: usize, room: usize) -> Vec<bool> {
     breakable
 }
 
-/// whether each of `shown` is a space a line may break at: the one that ends the label or verb
-/// before `indent`, or one past it, the first of a run of spaces, outside backticks and double
-/// quotes, and not between a number and its unit, nor after a `·` that separates two parts.
+/// whether each of `shown` is a space a line may break at. that is the one that ends the label or
+/// verb before `indent`, or one past it, the first of a run of spaces, outside backticks and
+/// double quotes. it is not between a number and its unit, nor after a `·` that separates two
+/// parts.
 fn breakable(shown: &[(usize, char)], indent: usize) -> Vec<bool> {
     let mut breakable = vec![false; shown.len()];
     let mut column = 0;
@@ -601,9 +624,9 @@ mod tests {
     use super::fit;
 
     /// a command in backticks too wide to follow its label on the first line goes on the next,
-    /// whole, under the text or as far left as it needs to fit, never at the first column, and
-    /// never split, since a shell would run a split command's first line alone. its punctuation
-    /// stays with it, so no line starts with a comma.
+    /// whole, under the text or as far left as it needs to fit. it never starts at the first
+    /// column and is never split, since a shell would run a split command's first line alone. its
+    /// punctuation stays with it, so no line starts with a comma.
     #[test]
     fn a_command_too_wide_beside_its_label_goes_on_the_next_line() {
         assert_eq!(
@@ -635,8 +658,8 @@ mod tests {
         );
     }
 
-    /// a step whose verb is two words goes on under its text, as one of one word does, while a
-    /// line of prose that happens to have a space at the verb column's edge keeps its indent.
+    /// a step whose verb is two words goes on under its text, as one of one word does. a line of
+    /// prose that happens to have a space at the verb column's edge keeps its indent.
     #[test]
     fn a_two_word_verb_wraps_under_its_text() {
         assert_eq!(

@@ -35,7 +35,7 @@ pub(crate) enum Warning {
     /// in a cache its group shares, a folder lets only its owner write to it, so the group's other
     /// members cannot add to the cache.
     #[cfg_attr(
-        all(not(unix), not(test)),
+        not(unix),
         expect(
             dead_code,
             reason = "only unix gives a folder's group a write of its own"
@@ -104,8 +104,8 @@ pub(crate) enum Warning {
     NetworkPrivateOrigin,
     /// a request failed and is tried again.
     NetworkRetry,
-    /// an output's folder changed since it was pinned: a file changed, added or removed, so sync
-    /// left it whole and push sends the pinned files.
+    /// an output's folder changed since it was pinned: a file changed, was added or was removed.
+    /// sync left it whole and push sends the pinned files.
     OutputChanged,
     /// an output's files are in no cache or mirror this machine reaches, as in a clone of the
     /// project that made it, so sync leaves it out and places the rest.

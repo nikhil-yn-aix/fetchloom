@@ -1,6 +1,6 @@
 //! whether the data a run asked for is ready to use: every placed file holds its pinned bytes, and
-//! data.lock pins what data.toml asks. `sync --strict` and
-//! `status --check` share it, failing with `data.not_ready`.
+//! data.lock pins what data.toml asks. `sync --strict` and `status --check` share it, failing with
+//! `data.not_ready`.
 
 use std::collections::HashSet;
 
@@ -30,6 +30,12 @@ pub(in crate::cli) enum Unready {
     Missing(String),
     /// a file placed for an older data.lock, which sync replaces.
     Outdated(String),
+    /// a link to the cache's copy that someone made writable, so an edit would change the copy
+    /// every project shares; sync makes it read-only again.
+    Unsealed(String),
+    /// a file whose bytes are the pinned ones, placed as the cache's copy where `copy = true` now
+    /// asks for a writable copy of its own.
+    NeedsCopy(String),
     /// a placed file that no longer holds the pinned bytes though no edit of this project's
     /// shows, which only hashing found when `hashed`.
     Damaged { path: String, hashed: bool },
@@ -73,6 +79,8 @@ impl Unready {
             | Unready::Unreadable(path)
             | Unready::Missing(path)
             | Unready::Outdated(path)
+            | Unready::Unsealed(path)
+            | Unready::NeedsCopy(path)
             | Unready::Unpacked(path) => Some(path),
             _ => None,
         }
@@ -103,6 +111,14 @@ impl Unready {
             Unready::Missing(path) => format!("{path} is missing: `{}` places it", command(sync)),
             Unready::Outdated(path) => format!(
                 "{path} is from an older data.lock: `{}` replaces it",
+                command(sync)
+            ),
+            Unready::Unsealed(path) => format!(
+                "{path} is a link to the cache's copy made writable, so an edit would change it for every project: `{}` makes it read-only again",
+                command(sync)
+            ),
+            Unready::NeedsCopy(path) => format!(
+                "{path} needs a writable copy, as copy = true asks: `{}` makes it",
                 command(sync)
             ),
             Unready::Damaged { path, hashed } => format!(
@@ -154,6 +170,8 @@ impl Unready {
             self,
             Unready::Missing(_)
                 | Unready::Outdated(_)
+                | Unready::Unsealed(_)
+                | Unready::NeedsCopy(_)
                 | Unready::Damaged { hashed: false, .. }
                 | Unready::Unpacked(_)
                 | Unready::NotDownloaded { .. }
@@ -169,9 +187,8 @@ pub(super) fn line(refused: &Error) -> String {
     }
 }
 
-/// fails with `data.not_ready` naming each of `unready` with what to do; only when a plain sync
-/// makes all of it ready does the help name sync, so it never points at replacing an edit or
-/// repinning.
+/// fails with `data.not_ready` naming each of `unready` with what to do. the help names sync only
+/// when a plain sync makes all of it ready, so it never points at replacing an edit or repinning.
 pub(in crate::cli) fn ready(unready: &[Unready]) -> Result<(), Error> {
     ready_by(unready, &|_| None)
 }
@@ -281,8 +298,8 @@ pub(super) fn lacking_outputs(status: &Status) -> Vec<(&String, &String)> {
 }
 
 /// what keeps the data of every dataset from being ready, as `status` found the data folder of
-/// `manifest`'s datasets: each output whose folder holds other files than it pins is one line for
-/// all its files, as sync leaves such a folder whole, and so is each import, output or not, whose
+/// `manifest`'s datasets. each output whose folder holds other files than it pins is one line for
+/// all its files, as sync leaves such a folder whole. so is each import, output or not, whose
 /// files this machine lacks, as no sync brings them.
 pub(super) fn of_status(status: &Status, manifest: &Manifest) -> Vec<Unready> {
     let outputs = &status.changed_outputs;
@@ -343,7 +360,13 @@ pub(super) fn of_status(status: &Status, manifest: &Manifest) -> Vec<Unready> {
         placed: false,
     }));
     unready.extend(each(&status.unreadable, Unready::Unreadable));
-    unready.extend(each(&status.outdated, Unready::Outdated));
+    unready.extend(
+        status
+            .outdated
+            .iter()
+            .filter(alone)
+            .map(|path| outdated(status, path)),
+    );
     unready.extend(each(&status.not_unpacked, Unready::Unpacked));
     unready.extend(
         status
@@ -381,12 +404,39 @@ pub(super) fn of_status(status: &Status, manifest: &Manifest) -> Vec<Unready> {
     unready
 }
 
+/// the outdated file at `path`, with why when its bytes are the pinned ones.
+fn outdated(status: &Status, path: &String) -> Unready {
+    if status.unsealed.contains(path) {
+        Unready::Unsealed(path.clone())
+    } else if status.to_copy.contains(path) {
+        Unready::NeedsCopy(path.clone())
+    } else {
+        Unready::Outdated(path.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// the help names sync alone only for what a plain sync puts in place: replacing a file a
     /// sync keeps is the person's call.
+    /// a file only made writable, or only asked to be a copy, is not called a file of an older
+    /// data.lock, since data.lock did not change.
+    #[test]
+    fn an_outdated_file_says_why_when_its_bytes_are_the_pinned_ones() {
+        let path = || "data/iris/iris.csv".to_owned();
+        let said = |unready: Unready| ready(&[unready]).unwrap_err().details.remove(0);
+        let older = said(Unready::Outdated(path()));
+        assert!(older.contains("is from an older data.lock"), "{older}");
+        for unready in [Unready::Unsealed(path()), Unready::NeedsCopy(path())] {
+            let line = said(unready);
+            assert!(!line.contains("older data.lock"), "{line}");
+        }
+        assert!(said(Unready::Unsealed(path())).contains("made writable"));
+        assert!(said(Unready::NeedsCopy(path())).contains("copy = true"));
+    }
+
     #[test]
     fn only_what_a_plain_sync_puts_in_place_gets_it_as_the_next_step() {
         let missing = || Unready::Missing("data/iris/iris.csv".to_owned());
