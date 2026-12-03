@@ -1,5 +1,5 @@
 //! `fetchloom completions`: a script that teaches a shell fetchloom's commands, options and
-//! dataset names. it is text for the shell, so `--json` is a usage error rather than a document.
+//! dataset names. it is text for the shell, so `--json` is a usage error, not a document.
 
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
@@ -12,10 +12,11 @@ use clap_complete::Shell;
 use super::{Context, args, finish};
 use crate::error::{Error, Kind};
 
-/// prints the script, or for the scripts' own call, `--names`, the dataset names [`names`] finds.
+/// prints the script. when the script calls back with `--names`, prints the dataset names
+/// [`names`] finds instead.
 pub(super) fn print(context: &Context, asked: &args::Completions, started: Instant) -> ExitCode {
     if let Some(current) = &asked.names {
-        return names_told(current, &asked.words, asked.shell == Shell::Bash);
+        return print_names(current, &asked.words, asked.shell == Shell::Bash);
     }
     let shell = asked.shell;
     let outcome = if context.output.json() {
@@ -34,10 +35,11 @@ pub(super) fn print(context: &Context, asked: &args::Completions, started: Insta
     finish(context, Some("completions"), outcome, started)
 }
 
-/// exits 1 where no dataset's name goes, so the script falls back on its own completer.
-/// `narrowed` leaves out the names that cannot start with `current`, as bash's script keeps only
-/// those: at 100,000 datasets, its own filter over every name took most of a tab's time.
-fn names_told(current: &str, before: &[String], narrowed: bool) -> ExitCode {
+/// prints the dataset names that fit `current`, or exits 1 where no dataset name goes, so the
+/// script falls back on its own completer. `narrowed` drops the names that cannot start with
+/// `current`, because with 100,000 datasets the bash script's own filter took most of a tab's
+/// time.
+fn print_names(current: &str, before: &[String], narrowed: bool) -> ExitCode {
     let Some(names) = names(current, before) else {
         return ExitCode::FAILURE;
     };
@@ -55,9 +57,9 @@ fn names_told(current: &str, before: &[String], narrowed: bool) -> ExitCode {
     }
 }
 
-/// whether `name` may be one bash's script keeps after `current` was typed, `[[ $name ==
-/// "$current"* ]]`: a start the same in ascii letters of either case, which `nocasematch` may
-/// take, and every name when `current` is not ascii, which a locale may fold in its own way.
+/// whether the bash script may keep `name` after `current` was typed, as `[[ $name == "$current"*
+/// ]]` would. ascii letters match in either case, since `nocasematch` may be on. every name
+/// matches when `current` is not ascii, since a locale may fold case in its own way.
 fn may_start(name: &str, current: &str) -> bool {
     !current.is_ascii()
         || name
@@ -66,10 +68,10 @@ fn may_start(name: &str, current: &str) -> bool {
             .is_some_and(|start| start.eq_ignore_ascii_case(current.as_bytes()))
 }
 
-/// the dataset names of the project `-C` names, else the current folder's, when `current`, after
-/// `before`, stands where a dataset's name goes, as after `path` or `lock --upgrade`; after
-/// `path <name>/`, what the dataset's folder holds. it reads data.toml and the data folder alone
-/// and asks nothing of the network.
+/// the names to offer for the word `current`, typed after the words `before`, or none. it offers
+/// dataset names where one goes, as after `path` or `lock --upgrade`, from the project that `-C`
+/// names or else the current folder's. after `path <name>/` it offers what the dataset's folder
+/// holds. it reads data.toml and the data folder only and never uses the network.
 fn names(current: &str, before: &[String]) -> Option<Vec<String>> {
     if current.starts_with('-') {
         return None;
@@ -114,23 +116,23 @@ fn names(current: &str, before: &[String]) -> Option<Vec<String>> {
     if !wanted {
         return None;
     }
-    let start = std::path::absolute(from_home(directory.unwrap_or("."))).ok()?;
+    let start = std::path::absolute(expand_home(directory.unwrap_or("."))).ok()?;
     let project = crate::project::Project::find(&start)?;
     // a fifo there would hold the tab until something wrote to it
     let text = project.manifest_text().ok()?;
     match current.split_once('/') {
         None => dataset_names(&text),
         Some((name, rest)) if pending.is_none() && command.get_name() == "path" => {
-            placed(&project, &text, name, rest)
+            folder_entries(&project, &text, name, rest)
         }
         Some(_) => None,
     }
 }
 
-/// what `path` names below dataset `name`'s folder after `rest`, as in `path iris/images/`: the
-/// files and folders in the folder `rest` ends in, a folder with `/` after it. a name a shell
-/// could read as more than one word, or a hidden one, is never offered.
-fn placed(
+/// the files and folders `path` can name below dataset `name`'s folder, as in `path iris/images/`.
+/// it lists the folder that `rest` ends in, with `/` after each folder. a hidden name, or one a
+/// shell could read as more than one word, is never offered.
+fn folder_entries(
     project: &crate::project::Project,
     text: &str,
     name: &str,
@@ -173,10 +175,11 @@ fn placed(
     Some(found)
 }
 
-/// the names of the datasets data.toml's `text` has. a data.toml fetchloom wrote names each in a
-/// `[datasets.<name>]` header, which a look at each line finds; any other shape is parsed whole.
+/// the dataset names in the data.toml `text`. a data.toml that fetchloom wrote has a
+/// `[datasets.<name>]` header per dataset, which a scan of each line finds. any other shape is
+/// parsed whole.
 fn dataset_names(text: &str) -> Option<Vec<String>> {
-    let names = if let Some(names) = headed(text) {
+    let names = if let Some(names) = names_from_headers(text) {
         names
     } else {
         let manifest: toml::Table = text.parse().ok()?;
@@ -187,8 +190,8 @@ fn dataset_names(text: &str) -> Option<Vec<String>> {
             .cloned()
             .collect()
     };
-    // data.toml may come from anyone, and a shell puts a completion on the command line as it
-    // is, so a name fetchloom would refuse, which could hold `$(…)`, is never offered
+    // data.toml may come from anyone and a shell puts a completion on the command line as it
+    // is, so a name fetchloom would refuse, such as one holding `$(…)`, is never offered
     Some(
         names
             .into_iter()
@@ -197,9 +200,10 @@ fn dataset_names(text: &str) -> Option<Vec<String>> {
     )
 }
 
-/// the names in `[datasets.<name>]` headers, or none where a line alone cannot tell them: no such
-/// header, a multi-line string, a `[datasets]` table, dotted keys or a quoted name.
-fn headed(text: &str) -> Option<Vec<String>> {
+/// the names in `[datasets.<name>]` headers, or none when single lines cannot tell them. that is
+/// the case with no such header, a multi-line string, a `[datasets]` table, dotted keys or a
+/// quoted name.
+fn names_from_headers(text: &str) -> Option<Vec<String>> {
     if text.contains("\"\"\"") || text.contains("'''") {
         return None;
     }
@@ -225,9 +229,9 @@ fn headed(text: &str) -> Option<Vec<String>> {
     (!names.is_empty()).then(|| names.into_iter().collect())
 }
 
-/// `folder` with a leading `~` read as the home folder, which a shell has not yet replaced in the
+/// `folder` with a leading `~` read as the home folder. a shell has not yet replaced it in the
 /// words it completes.
-fn from_home(folder: &str) -> std::path::PathBuf {
+fn expand_home(folder: &str) -> std::path::PathBuf {
     let rest = folder
         .strip_prefix('~')
         .filter(|rest| rest.is_empty() || rest.starts_with(std::path::is_separator));
@@ -240,8 +244,8 @@ fn from_home(folder: &str) -> std::path::PathBuf {
     }
 }
 
-/// the option `word` names, of `command` or of the program itself, with a value written in the
-/// same word, as `-Cdata` or `--color=never`.
+/// the option that `word` names, from `command` or the program itself, and the value written in
+/// the same word, as in `-Cdata` or `--color=never`.
 fn option<'c>(
     root: &'c clap::Command,
     command: &'c clap::Command,
@@ -272,11 +276,11 @@ fn takes_names(arg: &clap::Arg) -> bool {
             .is_some_and(|names| names.iter().any(|name| name == "name"))
 }
 
-/// the completion script for `shell`, for `fetchloom` on PATH and with `short` for `fl` too,
-/// asking fetchloom for dataset names where they go.
+/// the completion script for `shell`. it completes `fetchloom` on PATH, and `fl` too when `short`
+/// is set, and asks fetchloom for dataset names where they go.
 pub(super) fn script(shell: Shell, short: bool) -> Vec<u8> {
     let mut script = Vec::new();
-    clap_complete::generate(shell, &mut completed(), "fetchloom", &mut script);
+    clap_complete::generate(shell, &mut completion_command(), "fetchloom", &mut script);
     let named = with_names(shell, &String::from_utf8_lossy(&script));
     if short {
         with_short_name(shell, &named).into_bytes()
@@ -286,8 +290,8 @@ pub(super) fn script(shell: Shell, short: bool) -> Vec<u8> {
 }
 
 /// whether `fl`, the short name the installers and the python package make for fetchloom, runs
-/// `program` here: the first `fl` on `path` is it through a link, or the python package's
-/// starter. another program called fl keeps its own completions.
+/// `program` here. that holds when the first `fl` on `path` is a link to `program` or the python
+/// package's starter. another program called fl keeps its own completions.
 fn short_name_runs(path: Option<&std::ffi::OsStr>, program: Option<&std::path::Path>) -> bool {
     let (Some(path), Some(program)) = (path, program) else {
         return false;
@@ -299,23 +303,24 @@ fn short_name_runs(path: Option<&std::ffi::OsStr>, program: Option<&std::path::P
     else {
         return false;
     };
-    same_file::is_same_file(&found, program).unwrap_or(false) || starter(&found)
+    same_file::is_same_file(&found, program).unwrap_or(false) || is_python_starter(&found)
 }
 
-/// whether `file` is the python package's starter, which names fetchloom's module: a short
-/// script, or on windows a small program with the script at its end.
-fn starter(file: &std::path::Path) -> bool {
+/// whether `file` is the python package's starter. it is a short script that names fetchloom's
+/// module, or on windows a small program with that script at its end.
+fn is_python_starter(file: &std::path::Path) -> bool {
     const MODULE: &[u8] = b"fetchloom.__main__";
     std::fs::metadata(file).is_ok_and(|found| found.len() <= 1 << 20)
         && std::fs::read(file)
             .is_ok_and(|bytes| bytes.windows(MODULE.len()).any(|window| window == MODULE))
 }
 
-/// fetchloom's command line as the scripts complete it, without the arguments only the scripts
-/// give `completions`: clap writes hidden arguments into the scripts too.
-fn completed() -> clap::Command {
+/// fetchloom's command line as the scripts complete it. the arguments of `completions` that only
+/// the scripts use are left out, since clap would write hidden arguments into the scripts too.
+fn completion_command() -> clap::Command {
     let command = args::Args::command();
-    // mut_subcommand moves the command it changes to the end, so those after it follow it again
+    // mut_subcommand moves the command it changes to the end, so the commands after it are moved
+    // again to restore their order
     let after: Vec<String> = command
         .get_subcommands()
         .map(|sub| sub.get_name().to_owned())
@@ -340,7 +345,7 @@ fn completed() -> clap::Command {
 }
 
 /// the commands that take a dataset's name, as `path` and `lock --upgrade` do.
-fn naming() -> Vec<String> {
+fn commands_taking_names() -> Vec<String> {
     args::Args::command()
         .get_subcommands()
         .filter(|command| command.get_arguments().any(takes_names))
@@ -349,7 +354,7 @@ fn naming() -> Vec<String> {
 }
 
 /// the options that take a dataset's name, each with its command, as `lock` and `upgrade`.
-fn naming_options() -> Vec<(String, String)> {
+fn options_taking_names() -> Vec<(String, String)> {
     let line = args::Args::command();
     line.get_subcommands()
         .flat_map(|command| {
@@ -364,9 +369,9 @@ fn naming_options() -> Vec<(String, String)> {
 }
 
 /// `script` with a completer that asks `fetchloom completions --names` after a command that takes
-/// dataset names, and else, or when that fails, uses the script's own completer.
+/// dataset names. everywhere else, or when that call fails, it uses the script's own completer.
 fn with_names(shell: Shell, script: &str) -> String {
-    let commands = naming();
+    let commands = commands_taking_names();
     match shell {
         Shell::Bash => {
             let wrapper = BASH_NAMES.replace("COMMANDS", &commands.join("|"));
@@ -391,7 +396,7 @@ fn with_names(shell: Shell, script: &str) -> String {
         Shell::Fish => {
             let mut glue = FISH_NAMES.replace("COMMANDS", &commands.join(" "));
             // fish completes the value of an option only from the entries for that option
-            for (command, long) in naming_options() {
+            for (command, long) in options_taking_names() {
                 let _ = writeln!(
                     glue,
                     "complete -c fetchloom -n '__fish_seen_subcommand_from {command}; and \
@@ -408,8 +413,8 @@ fn with_names(shell: Shell, script: &str) -> String {
                 "complete -c fetchloom -n '__fish_fetchloom_using_subcommand help' -f -a '{}'",
                 args::topics().join(" ")
             );
-            // an option still waiting for its value, as `--color ` is, fails argparse, and the line
-            // has no command yet, so the top's entries, that option's values among them, still hold
+            // an option still waiting for its value, as `--color ` is, fails argparse and the line
+            // has no command yet. returning 0 keeps the top-level entries, that option's values among them
             let script = script.replacen(
                 "-- $cmd 2>/dev/null\n    or return\n",
                 "-- $cmd 2>/dev/null\n    or return 0\n",
@@ -503,8 +508,8 @@ end
 complete -c fetchloom -n '__fish_seen_subcommand_from COMMANDS; and __fetchloom_names' -f -a '$__fetchloom_found'
 "#;
 
-/// fish: the keys `settings set` and `settings unset` take, as the key alone, which clap's fish
-/// script leaves to file names.
+/// fish: completes the keys that `settings set` and `settings unset` take. clap's fish script
+/// leaves them to file names.
 const FISH_KEYS: &str = r#"function __fetchloom_settings_key
     set -l words (commandline -opc)
     set -l at (contains -i -- set $words; or contains -i -- unset $words)
@@ -565,7 +570,8 @@ Register-ArgumentCompleter -Native -CommandName 'fetchloom' -ScriptBlock {
 fn with_short_name(shell: Shell, script: &str) -> String {
     match shell {
         Shell::Bash => script.replace("-o default fetchloom\n", "-o default fetchloom fl\n"),
-        // compinit reads the first line of a script in fpath; the last line serves one sourced
+        // compinit reads the first line of a script in fpath, and the last line serves a script
+        // that is sourced
         Shell::Zsh => script
             .replacen("#compdef fetchloom\n", "#compdef fetchloom fl\n", 1)
             .replace(
@@ -601,7 +607,8 @@ mod tests {
     use super::*;
 
     /// a name may start with the typed word in ascii letters of either case, and every name may
-    /// when the word is not ascii, so bash's own filter, `nocasematch` or not, keeps the same.
+    /// when the word is not ascii. that keeps whatever bash's own filter keeps, with or without
+    /// `nocasematch`.
     #[test]
     fn a_name_may_start_with_a_word_of_either_case_or_beyond_ascii() {
         for (name, current, may) in [
@@ -645,8 +652,8 @@ mod tests {
         assert_eq!(dataset_names("[datasets.iris\n"), None);
     }
 
-    /// fl is completed only where it runs fetchloom: a link to it, or the python package's
-    /// starter; someone's own fl, or none, keeps its completions.
+    /// fl is completed only where it runs fetchloom, through a link or the python package's
+    /// starter. someone else's fl, or none, keeps its own completions.
     #[cfg(unix)]
     #[test]
     fn fl_is_completed_only_where_it_runs_fetchloom() {
@@ -720,8 +727,11 @@ mod tests {
             let subs = line.get_subcommands();
             subs.map(|sub| sub.get_name().to_owned()).collect()
         };
-        assert_eq!(commands(&completed()), commands(&args::Args::command()));
-        // the names' completer hands every other word to the script's own, renamed
+        assert_eq!(
+            commands(&completion_command()),
+            commands(&args::Args::command())
+        );
+        // the names completer hands every other word to the script's own, which is renamed
         for (shell, kept) in [
             (Shell::Bash, "_fetchloom_static() {"),
             (Shell::Zsh, "_fetchloom_static() {"),

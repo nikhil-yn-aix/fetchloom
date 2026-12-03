@@ -1,5 +1,5 @@
 //! `fetchloom settings`: every setting a run would use, with its value and where it came from,
-//! what fetchloom read about this machine, and where the settings file is. it changes nothing;
+//! what fetchloom read about this machine, and where the settings file is. it changes nothing.
 //! `settings set` and `settings unset` change one key of the settings file.
 
 use std::fmt::Write as _;
@@ -29,8 +29,8 @@ struct Shown {
     name: &'static str,
     /// a number for counts, bytes and seconds, text for a folder or a mode, null for no limit.
     value: Value,
-    /// where the value came from: one origin, or for mirrors `--mirror` names before the
-    /// setting's, the command line and then the setting's origin.
+    /// where the value came from. it is one origin, or for mirrors the command line first, when
+    /// `--mirror` names some, and then the setting's origin.
     #[serde(rename = "origins", serialize_with = "named")]
     origin: Vec<Origin>,
     variable: &'static str,
@@ -139,9 +139,9 @@ pub(super) struct Edited {
     overridden_by: Option<&'static str>,
 }
 
-/// `settings set` or `settings unset`, which `--no-config`, given as `no_config`, or
-/// `FETCHLOOM_NO_CONFIG` refuses, since the settings file is to be left alone then. it reads the
-/// settings file itself, so a file with a mistake in it can be fixed this way.
+/// changes one key for `settings set` or `settings unset`. `--no-config`, given as `no_config`, or
+/// `FETCHLOOM_NO_CONFIG` refuses it, since the settings file is to be left alone then. it reads
+/// the settings file itself, so a file with a mistake in it can be fixed this way.
 pub(super) fn change(
     context: &Context,
     action: &args::SettingsAction,
@@ -197,9 +197,9 @@ pub(super) fn change(
 }
 
 /// what every run checks of its settings once each is read. the cache folder that the settings
-/// file names must be one a run can open, which stops the runs that open the cache.
-/// `mirrors_only` must have a mirror to ask, where no `--mirror` gives one, which stops every run.
-/// a change that `sets_it` is told to keep a mirror first.
+/// file names must be one a run can open, and one it cannot open stops the runs that open the
+/// cache. `mirrors_only` must have a mirror to ask, where no `--mirror` gives one, and without one
+/// every run stops. a change that `sets_it` is told to keep a mirror first.
 fn usable(settings: &crate::settings::Settings, sets_it: bool) -> Vec<Stops> {
     let mut stops = Vec::new();
     if let Some(folder) = settings.file.cache()
@@ -239,9 +239,10 @@ fn usable(settings: &crate::settings::Settings, sets_it: bool) -> Vec<Stops> {
     stops
 }
 
-/// warns when `folder`, which the setting `key` names for every project on this machine, or a
-/// push wrote to for `key` "push", is in a git work tree. that tree would take what fetchloom
-/// writes there, as a relative folder given inside a project lands.
+/// warns when `folder` is in a git work tree. `folder` is what the setting `key` names for every
+/// project on this machine, or what a push wrote to when `key` is "push". `git add .` in that tree
+/// would take every file fetchloom writes there. a relative folder given inside a project often
+/// lands in such a tree.
 pub(super) fn tell_in_git(output: &Output, key: &str, folder: &std::path::Path) {
     let Some(top) = crate::project::git::taking(folder) else {
         return;
@@ -277,8 +278,8 @@ pub(super) fn tell_in_git(output: &Output, key: &str, folder: &std::path::Path) 
     output.warn_with(Warning::GitFolderInTree, &what, &help);
 }
 
-/// says what `changed` did: the key's value before and after, and in which file, then, when a
-/// variable gives the key its value in this run, that the variable wins.
+/// says what `changed` did: the key's value before and after, and in which file. when a variable
+/// gives the key its value in this run, it also says that the variable wins.
 fn tell_changed(
     output: &Output,
     changed: &crate::settings::edit::Changed,
@@ -370,11 +371,12 @@ fn tell_changed(
     }
 }
 
-/// after the cache moved, that the one before keeps what it cached, since fetchloom moves no
-/// cache, and what deleting it frees or loses: data/ holds its own links or copies, a link there
-/// keeps its bytes, and no source gives back bytes imported from files. a folder that is no cache,
-/// as a person's own a setting named by mistake, or the cache in use named another way, is not
-/// told.
+/// hints, after a change to the cache setting moved the cache, that the old cache keeps what it
+/// cached, since fetchloom moves no cache, and what deleting it would free or lose. data/ folders
+/// hold their own links or copies, and a link there keeps its bytes when the old cache is
+/// deleted. no source gives back bytes imported from files. it says nothing when the old folder
+/// is no cache, such as a person's own folder that a setting named by mistake, or when it is the
+/// cache in use, named another way.
 fn tell_old_cache(context: &Context, changed: &crate::settings::edit::Changed) {
     // a relative folder is taken from where runs find the settings file, as runs take it
     let folder = |value: Option<&toml_edit::Value>| {
@@ -445,9 +447,9 @@ struct Held {
     imported: u64,
 }
 
-/// what [`old_cache`] tells of a cache a move left: what it holds, when its files could be
-/// counted, whether it holds bytes imported from files at all, and the folder it could be moved
-/// to whole, where none is yet.
+/// what [`old_cache`] tells of a cache a move left. it holds what the cache keeps, when its files
+/// could be counted, whether it holds bytes imported from files at all, and the folder it could be
+/// moved to whole, where none is yet.
 struct Told<'a> {
     held: Option<Held>,
     imports: bool,
@@ -455,7 +457,7 @@ struct Told<'a> {
 }
 
 /// what the cache `shown` a move left keeps and what deleting it frees, from `told`. a clone in
-/// data/ shares blocks no name counts, so it frees up to that; bytes imported from files that no
+/// data/ shares blocks no name counts, so it frees up to that. bytes imported from files that no
 /// name outside the cache holds would be lost, since no source gives them back.
 fn old_cache(shown: &str, told: &Told<'_>) -> Option<String> {
     let kept = "since fetchloom moves no cache";
@@ -561,7 +563,8 @@ pub(super) fn warn_misnamed(output: &Output, names: impl IntoIterator<Item = std
 }
 
 /// the variables that change only what a person sees, each with the help for a value that is
-/// neither true nor false, which leaves it off with a warning rather than stopping the run.
+/// neither true nor false. such a value leaves the variable off with a warning rather than
+/// stopping the run.
 const DISPLAY_VARIABLES: [(&str, &str); 2] = [
     (
         "FETCHLOOM_ACCESSIBLE",

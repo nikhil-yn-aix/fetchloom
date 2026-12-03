@@ -544,9 +544,9 @@ const COMMON_COMMANDS: [&str; 8] = [
     "add", "get", "search", "sync", "status", "path", "list", "remove",
 ];
 
-/// the arguments a command's `-h` shows, each with a short line of what it does, for the commands
-/// a newcomer meets first whose every option would not fit a screen. `--help` shows each of them,
-/// and every other option, with all it says.
+/// the arguments that a command's `-h` shows, each with a short line about what it does. this is
+/// for the commands a newcomer meets first, whose every option would not fit a screen. `--help`
+/// shows each of them, and every other option, with all it says.
 const SHORT_ARGUMENTS: [(&str, &[(&str, &str)]); 4] = [
     (
         "add",

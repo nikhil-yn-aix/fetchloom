@@ -54,9 +54,9 @@ pub(super) async fn path_held(
 }
 
 /// `start`, a real path, as a path from the top of `project` with `/` between names, empty for
-/// the project's own folder: below the project's folder, or below its data folder `data_dir`
-/// reached through the link the project follows there, as a cluster's pipeline writes
-/// data/processed onto scratch. none for a path elsewhere.
+/// the project's own folder. it covers paths below the project's folder and paths below its data
+/// folder `data_dir`, reached through the link the project follows there, as when a cluster's
+/// pipeline writes data/processed onto scratch. none for a path elsewhere.
 pub(super) fn in_project(
     project: &Project,
     data_dir: &str,
@@ -190,8 +190,9 @@ async fn import_held(
     Ok(report)
 }
 
-/// the import data.toml has under `own`, the name the files `found` in `shown` would take, when
-/// they are its pinned files: other paths or sizes are refused before a copy, other bytes after.
+/// the import that data.toml has under `own`, the name the files `found` in `shown` would take,
+/// when they are its pinned files. other paths or sizes are refused before a copy, and other
+/// bytes after it.
 fn retaken<'m>(
     manifest: &'m Manifest,
     old: Option<&Lock>,
@@ -211,8 +212,9 @@ fn retaken<'m>(
     }
 }
 
-/// the refusal of the files in `shown`, which differ from those import `name` pins as `difference`
-/// says; a numbered name would leave scripts on the old files, so the person chooses.
+/// the error for the files in `shown`, which differ from those that import `name` pins, as
+/// `difference` says. a numbered name would leave scripts on the old files, so the person
+/// chooses.
 fn other_import(manifest: &Manifest, name: &str, shown: &str, difference: Option<String>) -> Error {
     let difference =
         difference.unwrap_or_else(|| "data.toml chooses its files with other patterns".to_owned());
@@ -257,8 +259,8 @@ fn new_name(
     )
 }
 
-/// warns when `start`, the files an import read, is in the git work tree the project at `project`
-/// is in, where `git add .` takes raw data into the repository, or git has it already.
+/// warns when `start`, the files an import read, is in the git work tree that the project at
+/// `project` is in. there `git add .` takes raw data into the repository, or git has it already.
 fn warn_in_git(output: &Output, project: &Path, (start, shown): (&Path, &str)) {
     let real = |path: &Path| std::fs::canonicalize(path).ok();
     let Some((top, root)) = Project::repository(project)
@@ -505,8 +507,8 @@ fn other_files(shown: &str, name: &str, difference: String) -> Error {
     ))
 }
 
-/// supplies an import from its files copied into the cache: when data.lock pins them only the data
-/// folder changes, and with no pin they are pinned as data.toml asks. other bytes are refused.
+/// supplies an import from its files copied into the cache. when data.lock pins them, only the
+/// data folder changes. with no pin, they are pinned as data.toml asks. other bytes are refused.
 async fn supply(
     work: &Loop<'_>,
     adding: &AddProject,
@@ -611,9 +613,9 @@ fn preview_import(
     }
 }
 
-/// the name the files at `start` take without `--as`, when `old` has an import of it that waits
-/// for its list: those files supply it as `--as` does, since only its list can tell other files
-/// from its own, and writing other files' list in its place is refused.
+/// the name the files at `start` take without `--as`, when `old` has an import of that name that
+/// waits for its list. those files supply it as `--as` does, since only its list can tell other
+/// files from its own, and writing other files' list in its place is refused.
 fn waiting_import(args: &Add, start: &Path, old: Option<&Lock>) -> Option<String> {
     let own = args
         .name
@@ -675,8 +677,9 @@ fn walk_import(
     Ok((supplied, source, walked))
 }
 
-/// what `walk` gives, told as `Reading <shown>` while it lasts once the command has lasted a
-/// moment: a folder of a million files takes seconds to walk.
+/// runs `walk` and returns what it gives. once the command has lasted a moment, it shows
+/// `Reading <shown>` while the walk lasts, since a folder of a million files takes seconds to
+/// walk.
 fn told_walk<T>(output: &Output, shown: &str, walk: impl FnOnce() -> T) -> T {
     let _reading = output.lasting_from_start("Reading", shown.to_owned());
     walk()
@@ -1070,9 +1073,9 @@ pub(super) struct Found {
     seen: Seen,
 }
 
-/// how a file looked when a walk found it, which a later look must match for the file to be the
-/// one read: its size and time, and on unix its inode and the time its metadata last changed,
-/// which a rewrite keeping both still moves.
+/// how a file looked when a walk found it. a later look must match it for the file to be the one
+/// read. it holds the size and time, and on unix the inode and the time the metadata last
+/// changed, which a rewrite that keeps both still moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Seen {
     look: crate::project::state::Look,
@@ -1361,8 +1364,8 @@ fn refused(shown: &str, path: &str, reason: &str) -> Error {
 }
 
 /// refuses, before any byte is copied, a file too large for the cache's disk, as on FAT32. unless
-/// the person said yes, it also refuses more than the disk has free, which a disk that clones
-/// would not need.
+/// the person said yes, it also refuses more bytes than the disk has free, though a disk that
+/// clones would not need the room.
 pub(super) fn room(
     context: &Context,
     cache: &Cache,
@@ -1393,8 +1396,9 @@ pub(super) fn room(
     )
 }
 
-/// what reading the folder `shown` did: its files and bytes, copied or cloned into the cache, or
-/// held there already, and the folder left where it is, never moved or changed.
+/// the line that says what reading the folder `shown` did. it names the files and bytes copied or
+/// cloned into the cache, or already held there, and says the folder was left where it is, never
+/// moved or changed.
 fn read_line(walked: &Walked, copied: &Copied, shown: &str) -> String {
     let how = match (copied.new, copied.cloned) {
         (false, _) => "the cache held the bytes already",
@@ -1554,7 +1558,7 @@ fn sealed(
         imported
     };
     // files that wait for one flush take as many workers as their bytes repay, as hashing does
-    // elsewhere, and on linux files flushed one by one take a few, since each waits on the disk;
+    // elsewhere. on linux, files flushed one by one take a few, since each waits on the disk.
     // none past a failure starts and every one before it finishes, so the first failure in the
     // files' order is the one told, as when they run in turn
     let imported = if !flush_each {
@@ -1659,9 +1663,10 @@ impl Beneath {
     }
 }
 
-/// the folder an import reads, held, and each folder below it held once a file in it is opened,
-/// until the import ends: each is opened as itself, never through a link or a junction, and while
-/// held no one renames or replaces it, so no file is reached through one that appears meanwhile.
+/// the folder an import reads, held until the import ends, and each folder below it, held once a
+/// file in it is opened. each is opened as itself, never through a link or a junction, and while
+/// held no one renames or replaces it, so no file is reached through a link that appears
+/// meanwhile.
 #[cfg(windows)]
 struct Beneath {
     root: PathBuf,
@@ -1702,8 +1707,8 @@ impl Beneath {
     }
 }
 
-/// `folder` open and held so no one renames or removes it: opened as itself unless `follow`, and
-/// refused when it is a link, a junction or no folder.
+/// opens `folder` and holds it so no one renames or removes it. it is opened as itself unless
+/// `follow`, and refused when it is a link, a junction or no folder.
 #[cfg(windows)]
 fn hold(folder: &Path, follow: bool) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt as _;
@@ -1809,8 +1814,9 @@ mod tests {
     use crate::project::manifest::Manifest;
 
     /// on windows a path holding a character windows takes in no name is a typing slip, exit 2,
-    /// not a fault of the disk; a `"` there is what a backslash before a closing quote leaves, with
-    /// the words after it, so the help gives the line meant. elsewhere such a name is a name.
+    /// not a fault of the disk. a `"` there is what a backslash before a closing quote leaves,
+    /// along with the words after it, so the help gives the line meant. elsewhere such a name is a
+    /// name.
     #[test]
     fn a_name_windows_refuses_is_a_slip_on_the_command_line() {
         let invalid = std::io::Error::from(std::io::ErrorKind::InvalidFilename);
@@ -1843,9 +1849,9 @@ mod tests {
         assert!(refused_name(&typed, Path::new(&*typed), &invalid, &line, false).is_none());
     }
 
-    /// the current folder spelled otherwise than the project's real path, as windows spells one
-    /// without the `\\?\` its real path has, still counts its folders up to the project: a
-    /// file is never to be moved onto itself.
+    /// the current folder may be spelled differently from the project's real path, as windows
+    /// spells one without the `\\?\` its real path has. it still counts its folders up to the
+    /// project, so a file is never moved onto itself.
     #[cfg(unix)]
     #[test]
     fn a_folder_spelled_another_way_still_counts_its_way_up() {

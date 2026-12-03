@@ -11,10 +11,10 @@ use crate::suggested::{command_words, shell_word};
 /// suggests a corrected command line. tests that never `run` leave it unset.
 pub(super) static TYPED: std::sync::OnceLock<Vec<std::ffi::OsString>> = std::sync::OnceLock::new();
 
-/// how `--json`'s `fix` may treat `command`, as help quotes it: none when it is no whole command
-/// line fetchloom accepts.
+/// how `--json`'s `fix` may treat `command`, as help quotes it. none when it is not a whole
+/// command line that fetchloom accepts.
 pub(crate) fn judged(command: &str) -> Option<Runnable> {
-    runs(command).then(|| Runnable {
+    is_whole_command(command).then(|| Runnable {
         harmless: harmless(command),
         changes_lock: changes_lock(command),
     })
@@ -22,7 +22,7 @@ pub(crate) fn judged(command: &str) -> Option<Runnable> {
 
 /// whether `command`, as help quotes it, is a whole command line fetchloom accepts, which a script
 /// handed it as the next step can run. `fetchloom add` alone is not one.
-fn runs(command: &str) -> bool {
+fn is_whole_command(command: &str) -> bool {
     use clap::Parser;
     command_words(command, cfg!(windows))
         .is_some_and(|words| args::Args::try_parse_from(words).is_ok())
@@ -39,8 +39,8 @@ fn harmless(command: &str) -> bool {
         })
 }
 
-/// whether `command`, as help quotes it, may write data.lock, which a run asked to leave it as it
-/// is never hands a script as the next step.
+/// whether `command`, as help quotes it, may write data.lock. a run asked to leave data.lock as
+/// it is never hands a script such a command as the next step.
 fn changes_lock(command: &str) -> bool {
     use clap::Parser;
     command_words(command, cfg!(windows))
@@ -146,8 +146,8 @@ pub(in crate::cli) fn in_folder(folder: &str) -> Option<String> {
     command_line(words.into_iter().chain(line.iter().cloned()))
 }
 
-/// `word` as seen from a folder inside the one it was typed in: a relative path, as
-/// [`crate::source::local::is_path`] reads one or as a `relative` list's name, one folder up.
+/// `word` as seen from a folder inside the one it was typed in. a relative path, as
+/// [`crate::source::local::is_path`] reads one, or a `relative` list's name, goes one folder up.
 fn up_one(word: &str, relative: bool) -> String {
     let dotted = [".", ".."].iter().any(|dots| {
         word.strip_prefix(dots)
@@ -193,8 +193,9 @@ pub(super) fn command_line(args: impl Iterator<Item = std::ffi::OsString>) -> Op
     Some(line)
 }
 
-/// whether `arg` holds a link with a query, a fragment or a login, which may carry a secret under
-/// a name no list knows, as dropbox's `rlkey`, even after `=` or a short option or percent-encoded.
+/// whether `arg` holds a link with a query, a fragment or a login. these may carry a secret under
+/// a name no list knows, such as dropbox's `rlkey`. the link counts even after `=`, after a short
+/// option or percent-encoded.
 pub(in crate::cli) fn may_hold_secret(arg: &str) -> bool {
     if matches!(crate::shown::mask_query(arg), Cow::Owned(_)) {
         return true;
@@ -231,10 +232,10 @@ pub(in crate::cli) fn may_hold_secret(arg: &str) -> bool {
     })
 }
 
-/// `error`, for a reference `command` could not read, with the line retyped where `typed`'s prefix
-/// is one typo from one fetchloom reads, as `zenodoo:` is, or where `typed` comes inside the marks
-/// an email, markdown or a quote put around a link; a link that may hold a secret, or a login
-/// before a host, gets none.
+/// `error` for a reference `command` could not read, with the line retyped in two cases. one is
+/// where the prefix of `typed` is one typo from a prefix fetchloom reads, as `zenodoo:` is. the
+/// other is where `typed` sits inside the marks an email, markdown or a quote put around a link.
+/// a link that may hold a secret, or a login before a host, gets no retyped line.
 pub(in crate::cli) fn scheme_meant(
     error: crate::error::Error,
     typed: &str,
@@ -288,9 +289,9 @@ pub(in crate::cli) fn scheme_meant(
 }
 
 /// the text inside the marks an email, markdown, a quote or prose put around a link, as in
-/// `<https://zenodo.org/records/3608990>.`: each pair goes from both ends, nested ones too, a
-/// mark whose partner the text lacks goes alone, and the punctuation a sentence puts after a
-/// closing mark goes with it. none when nothing goes.
+/// `<https://zenodo.org/records/3608990>.`. each pair of marks is removed from both ends, nested
+/// pairs too. a mark whose partner the text lacks is removed alone, and the punctuation a sentence
+/// puts after a closing mark goes with it. none when nothing is removed.
 fn unwrapped(text: &str) -> Option<&str> {
     const PAIRS: [(char, char); 8] = [
         ('<', '>'),
@@ -333,7 +334,7 @@ fn unwrapped(text: &str) -> Option<&str> {
 }
 
 /// the command line as typed with the words `typed` changed to `meant`, so a flag such as
-/// `--dry-run` stays in what a person pastes, or `instead` when that line cannot be repeated.
+/// `--dry-run` stays in what a person pastes. it is `instead` when that line cannot be repeated.
 pub(in crate::cli) fn meant(typed: &[&str], meant: &[&str], instead: String) -> String {
     TYPED
         .get()
@@ -353,10 +354,10 @@ pub(in crate::cli) fn refused_in_name(path: &std::path::Path) -> Option<char> {
     })
 }
 
-/// the help for `word`, a path on the command line `line` whose name holds `refused`, which
+/// the help for `word`, a path on the command line `line` whose name holds `refused`, a character
 /// windows takes in no name, or `otherwise`. cmd and powershell read a backslash right before a
-/// closing quote as a quote, which leaves a `"` in the word with every word after it, so the
-/// line meant ends the word before the `"` and gives back each word after it.
+/// closing quote as a quote. that leaves a `"` in the word with every word after it, so the line
+/// meant ends the word before the `"` and gives back each word after it.
 pub(in crate::cli) fn refused_help(
     refused: char,
     word: &str,
@@ -547,8 +548,8 @@ mod tests {
         );
     }
 
-    /// a guess shows a login before a host masked, its password never; the `@` of a reference such
-    /// as `figshare:1@2` names no host, so the reference stays as typed.
+    /// a guess shows a login before a host masked, and never its password. the `@` of a reference
+    /// such as `figshare:1@2` names no host, so the reference stays as typed.
     #[test]
     fn a_guess_masks_a_login_before_a_host() {
         let line = |args: &[&str], typed: &str, meant: &str| {
@@ -665,8 +666,10 @@ mod tests {
             "fetchloom -C 'my project' list",
             "fetchloom status",
         ] {
-            assert!(runs(command), "{command}");
+            assert!(is_whole_command(command), "{command}");
         }
-        assert!(!runs("fetchloom -C 'an unfinished quote status"));
+        assert!(!is_whole_command(
+            "fetchloom -C 'an unfinished quote status"
+        ));
     }
 }

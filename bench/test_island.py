@@ -1,3 +1,4 @@
+import argparse
 import contextlib
 import io
 import json
@@ -48,7 +49,6 @@ class CpuTests(unittest.TestCase):
         self.assertEqual(os.sched_getaffinity(0), before)
 
     def test_measured_spawn_inherits_selected_mask(self):
-        from types import SimpleNamespace
         before = os.sched_getaffinity(0)
         chosen = (min(before),)
         seen = []
@@ -111,14 +111,12 @@ class CpuTests(unittest.TestCase):
 
 class IslandCheckTests(unittest.TestCase):
     def test_build_cores_must_be_disjoint(self):
-        import island
         island.disjoint((0, 1), (2, 3))
         for first, second in (((0, 1), (1, 2)), ((), (1,)), ((0,), ())):
             with self.assertRaises(ValueError):
                 island.disjoint(first, second)
 
     def test_an_aa_run_is_only_the_requested_full_aa_cases(self):
-        import island
         command = island.aa_command(Path("/binary"), Path("/results"), (0, 2), 20, 17)
         self.assertIn("s3,s5,s6", command)
         self.assertIn("aa:FETCHLOOM_EXP_NONE=1", command)
@@ -130,7 +128,6 @@ class IslandCheckTests(unittest.TestCase):
         self.assertIn("--locked", build)
 
     def test_selected_cases_do_not_expand_into_a_cartesian_matrix(self):
-        import island
         cases = ("ext4/lan/s3", "ext4/home/s4", "xfs/home/s4", "ext4/home/s1", "ext4/poor/s2r")
         for case in cases:
             self.assertEqual(island.case_choice(case), case)
@@ -140,13 +137,11 @@ class IslandCheckTests(unittest.TestCase):
             self.assertEqual(command[command.index("--profiles") + 1], profile)
             self.assertEqual(command[command.index("--scenarios") + 1], scenario)
             self.assertEqual(command[command.index("--rounds") + 1], "10")
-        import argparse
         for bad in ("ext4/poor/s3", "ext4/lan/s1", "ntfs/lan/s3", "ext4/far/s1", "lan/s3"):
             with self.assertRaises(argparse.ArgumentTypeError):
                 island.case_choice(bad)
 
     def test_progress_updates_replace_a_complete_json_file(self):
-        import island
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "ready.json"
             island.write_state(path, dict(iteration=1))
@@ -155,8 +150,6 @@ class IslandCheckTests(unittest.TestCase):
             self.assertEqual(list(Path(folder).iterdir()), [path])
 
     def test_build_worker_rejects_an_unowned_target_before_compiling(self):
-        import island
-        from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(island.subprocess, "run") as compile:
             root = Path(folder)
             args = SimpleNamespace(target=root, ready=root / "ready", worktree=root, cpus=(0,))
@@ -168,7 +161,6 @@ class IslandCheckTests(unittest.TestCase):
             compile.assert_not_called()
 
     def test_noise_check_rejects_build_slowdown_and_added_noise(self):
-        import island
         def result(scenario):
             return dict(case=f"ext4/lan/{scenario}", variant="fetchloom+aa", failed=dict(base=0, variant=0),
                         unmatched=dict(base=[], variant=[]), metrics=dict(wall=dict(n_log_pairs=20,
@@ -187,7 +179,6 @@ class IslandCheckTests(unittest.TestCase):
         self.assertEqual([r["passed"] for r in results], [False, False, True])
 
     def test_the_noise_file_is_ab_json_output_of_a_quiet_aa_run(self):
-        import island
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             rows = [dict(kind="lab", tool=tool, filesystem="ext4", profile="lan", scenario="s2", round=n,

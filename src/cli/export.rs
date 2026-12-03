@@ -1,7 +1,9 @@
-//! `fetchloom export`: the SHA-256 of placed files, or the link and SHA-256 of downloaded ones, as
-//! `sha256sum -c` input, a list of links or an aria2c input file, asking no server; a citation of
-//! each dataset, asking doi.org about each DOI; or a data availability statement. a text form is
-//! complete or not written, but for datasets with nothing to write, which it names.
+//! `fetchloom export`: writes the project's files or citations in a form other tools read. the
+//! forms are the SHA-256 of placed files, or the link and SHA-256 of downloaded ones, as
+//! `sha256sum -c` input, a list of links or an aria2c input file, none of which asks a server. the
+//! others are a citation of each dataset, which asks doi.org about each DOI, and a data
+//! availability statement. a text form is complete or not written, and it names the datasets that
+//! have nothing to write.
 
 mod cite;
 
@@ -49,7 +51,7 @@ pub(super) struct Report {
     /// why each link of `no_link` is not written, but for imported files, which have none.
     #[serde(skip)]
     refused: Vec<String>,
-    /// the datasets imported from a folder, which no link holds, each with its number of files.
+    /// the datasets imported from a folder, each with its number of files. no link holds them.
     #[serde(skip)]
     imported: Vec<(String, u64)>,
 }
@@ -119,7 +121,8 @@ pub(super) fn run(context: &Context, args: &args::Export) -> Result<Report, Erro
             .map(|(lock, _)| lock)
     }
     .unwrap_or_default();
-    // a citation and the statement need no SHA-256, which a dataset its source's MD5 pins lacks
+    // a citation and the statement need no SHA-256, which a dataset pinned only by its source's
+    // MD5 lacks
     let checksums = !args.format.cites() && args.format != Format::Statement;
     if args.names.is_empty() {
         if checksums {
@@ -240,8 +243,9 @@ fn tell_imported(output: &crate::output::Output, report: &Report, format: Format
     );
 }
 
-/// the datasets `names`, or every one when none is named, that `format` never lists, that
-/// `dropped` here leaves out of the data folder, or that wait for their file list.
+/// the datasets among `names`, or among all datasets when none is named, that the export leaves
+/// out. these are the ones `format` never lists, the ones `fetchloom drop` freed on this machine
+/// and the ones waiting for their file list.
 fn left_out(
     manifest: &Manifest,
     (dropped, waiting): (&std::collections::BTreeSet<String>, &[Waiting]),
@@ -400,8 +404,8 @@ fn sources(manifest: &Manifest, lock: &Lock, report: &mut Report) -> Result<(), 
     Ok(())
 }
 
-/// the pins of the datasets `args` names, or of every one, that a citation or a statement names,
-/// which the inventory does not keep.
+/// the pins of the datasets `args` names, or of every dataset, for a citation or a statement. the
+/// inventory does not keep them.
 fn pins(lock: &Lock, manifest: &Manifest, args: &args::Export) -> Vec<Locked> {
     if !args.format.cites() && args.format != Format::Statement {
         return Vec::new();
@@ -419,8 +423,8 @@ fn pins(lock: &Lock, manifest: &Manifest, args: &args::Export) -> Vec<Locked> {
     pins
 }
 
-/// the pins of `pins` a citation names: those `report` does not leave out, but for imports, which
-/// no source holds.
+/// the pins in `pins` that a citation covers. these are the ones `report` does not leave out,
+/// without imports, since no source holds them.
 fn cited(manifest: &Manifest, pins: &[Locked], report: &Report) -> Vec<Locked> {
     pins.iter()
         .filter(|locked| !report.unlocked.contains(&locked.name) && !imported(manifest, locked))
@@ -436,9 +440,9 @@ fn imported(manifest: &Manifest, locked: &Locked) -> bool {
         .is_some_and(Entry::is_import)
 }
 
-/// the link a reader can open for `locked` where it has no DOI: the link it was pinned from, a
-/// list's own link, or the page of the dataset its ref names, when that is a web link export would
-/// write.
+/// a link a reader can open for `locked`, used where it has no DOI. it is the link the dataset
+/// was pinned from, a list's own link, or the page its ref names, as long as export would write
+/// that link.
 fn link_of(locked: &Locked) -> Option<String> {
     match Reference::parse(&locked.resolved).ok()?.reference {
         Reference::Url(url) | Reference::List(List::Link(url)) => link(url.as_str()).ok(),
@@ -487,8 +491,9 @@ fn stated_checksum(file: &lock::StatedFile) -> String {
     }
 }
 
-/// `text` as export and list write a link, or why not: fetchloom never pins a link with a login
-/// or a secret, or one a line cannot hold, so such a link was written by someone else.
+/// `text` as export and list write a link, or the reason it cannot be written. fetchloom never
+/// pins a link with a login, a secret or anything a line cannot hold, so such a link was written
+/// by someone else.
 pub(super) fn link(text: &str) -> Result<String, &'static str> {
     if text.contains(|character: char| character.is_whitespace() || name::is_control(character)) {
         return Err("holds a space or a control character");
@@ -600,8 +605,9 @@ fn render(report: &Report, format: Format) -> (String, u64) {
     (text, count)
 }
 
-/// writes `text` in full under a hidden name beside `path`, flushed, then names it without
-/// replacing anything; with `force`, a file there is moved aside until the new one has its name.
+/// writes `text` in full to a hidden file beside `path`, flushes it, then gives it its final name
+/// without replacing anything. with `force`, an existing file is moved aside until the new one
+/// has its name.
 fn publish(path: &Path, text: &str, force: bool) -> Result<PathBuf, Error> {
     let writing = || format!("could not write {}", path.display());
     let target = std::path::absolute(path).map_err(|err| Error::io(writing(), &err))?;

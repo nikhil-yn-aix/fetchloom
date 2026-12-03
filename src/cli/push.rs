@@ -1,6 +1,6 @@
-//! `fetchloom push`: the files data.lock pins, copied from this machine's cache into a folder
-//! mirror or an S3 bucket's, with the lists of what their archives unpack to. it writes only the
-//! mirror, and the cache for a file it lacks, taken in as a sync would; it never changes the
+//! `fetchloom push`: copies the files data.lock pins from this machine's cache into a folder
+//! mirror or an S3 bucket's, along with the lists of what their archives unpack to. it writes only
+//! the mirror, and the cache for a file it lacks, taken in as a sync would. it never changes the
 //! project.
 
 use std::cell::RefCell;
@@ -145,9 +145,10 @@ struct Asking {
     imported: bool,
 }
 
-/// where this machine keeps a key: hosts with a saved login or token, a `.netrc` line or a site
-/// sign-in, and the buckets its settings list for signing. a file from one of them may have needed
-/// the key, so a push asks about it whatever data.lock, which a clone brings, says.
+/// the places where this machine keeps a key: hosts with a saved login or token, a `.netrc` line
+/// or a site sign-in, and the buckets its settings list for signing. a file from one of them may
+/// have needed the key, so a push asks about it whatever data.lock says. a clone brings data.lock
+/// with it.
 #[derive(Default)]
 pub(in crate::cli) struct Keys {
     hosts: HashSet<String>,
@@ -199,9 +200,10 @@ impl Keys {
             || (self.drive && (host.ends_with("google.com") || host == "www.googleapis.com"))
     }
 
-    /// what `locked` asks before a push, and whether a key of this machine made it ask: data.lock's
-    /// access, or an account's for a dataset it calls public whose files may have needed a key,
-    /// by their hosts, or came with one, as `marked` says the cache recorded for one of them.
+    /// the access to ask about for `locked` before a push, and whether a key of this machine made
+    /// it ask. it is data.lock's access, except that a dataset data.lock calls public gets a login
+    /// in two cases. one is when this machine has an account for its files' hosts. the other is
+    /// when `marked` says a key came with one of their downloads, as the cache recorded it.
     fn access(&self, locked: &crate::project::lock::Locked, marked: bool) -> (Access, bool) {
         let keyed = locked.access == Access::Public
             && (marked || locked.files.iter().any(|file| self.signs_in(&file.url)));
@@ -383,10 +385,10 @@ pub(super) fn run(context: &Context, args: &args::Push) -> Result<Report, Error>
     Ok(report)
 }
 
-/// warns of each output of `datasets` whose folder changed since it was pinned, as sync finds it:
-/// push sends the files data.lock pins, never what the folder holds now. an output of `refused`,
-/// which push refuses, and a folder that cannot be read, which the command that places it tells
-/// of, get no warning.
+/// warns of each output of `datasets` whose folder changed since it was pinned, as sync finds it,
+/// since push sends the files data.lock pins, never what the folder holds now. an output of
+/// `refused`, which push refuses, gets no warning, and neither does a folder that cannot be read,
+/// which the command that places it tells of.
 fn tell_changed_outputs(
     context: &Context,
     project: &Project,
@@ -455,9 +457,9 @@ fn tell_changed_outputs(
     }
 }
 
-/// the folder or S3 bucket to push to, as `--to` names it, else the `push_to` setting; `usage`
-/// when neither names one, naming the mirrors of the `mirrors` setting push could copy into,
-/// which it never picks itself, or when `--to` names a web address.
+/// the folder or S3 bucket to push to, as `--to` names it, else the `push_to` setting. the error
+/// is `usage` when neither names one, naming the mirrors of the `mirrors` setting push could copy
+/// into, which it never picks itself. it is also `usage` when `--to` names a web address.
 fn target(context: &Context, args: &args::Push) -> Result<Location, Error> {
     let Some(to) = &args.to else {
         let push_to = &context.settings.push_to;
@@ -570,9 +572,9 @@ fn waiting<T>(work: impl std::future::Future<Output = Result<T, Error>>) -> Resu
     runtime.block_on(work)
 }
 
-/// `target` as an absolute path without `.` or `..`, the folder the system reaches: on unix a link
-/// before a `..` reaches another folder than the path without both, so the part up to the last `..`
-/// is resolved as the system resolves it.
+/// `target` as an absolute path without `.` or `..`, naming the folder the system reaches. on unix
+/// a link before a `..` reaches another folder than the path with the link and `..` removed, so
+/// the part up to the last `..` is resolved as the system resolves it.
 fn reached(target: PathBuf) -> PathBuf {
     let absolute = std::path::absolute(&target).unwrap_or(target);
     let parts: Vec<Component<'_>> = absolute.components().collect();
@@ -645,9 +647,9 @@ fn selected(manifest: &Manifest, names: &[String]) -> Vec<String> {
     chosen.into_iter().map(str::to_owned).collect()
 }
 
-/// what pushing `datasets` into `target` needs, what the mirror holds of it already, one look a
-/// file, and what neither the mirror nor the cache holds; fails for a folder that cannot take a
-/// push, or a mirror that cannot be looked in or refuses this machine's keys.
+/// what pushing `datasets` into `target` needs, what the mirror holds of it already, after one
+/// look at each file, and what neither the mirror nor the cache holds. fails for a folder that
+/// cannot take a push, or a mirror that cannot be looked in or refuses this machine's keys.
 fn plan(
     context: &Context,
     manifest: &Manifest,
@@ -716,8 +718,8 @@ fn plan(
 }
 
 /// reads back and hashes each copy the folder mirror at `root` holds at the right size, as `there`
-/// says, and marks one whose bytes are not its pin's damaged, so the push replaces it. fails for a
-/// copy that cannot be read, or at a stop.
+/// says. it marks a copy whose bytes are not its pin's as damaged, so the push replaces it. fails
+/// for a copy that cannot be read, or at a stop.
 fn read_back(
     context: &Context,
     root: &Path,
@@ -759,10 +761,10 @@ fn read_back(
     Ok(())
 }
 
-/// moves to `planned.taking` the files of `planned.lacked` the data folder holds: a `dry_run` only
-/// those vouched for or hashing to their pin, a push any of the pinned size the state does not
-/// record as other bytes, since taking checks it. fails with `project.invalid` for a pin no bytes
-/// can have.
+/// moves to `planned.taking` the files of `planned.lacked` that the data folder holds. a `dry_run`
+/// takes only those vouched for or hashing to their pin. a push takes any of the pinned size that
+/// the state does not record as other bytes, since taking checks it. fails with
+/// `project.invalid` for a pin no bytes can have.
 fn settle(
     context: &Context,
     project: &Project,
@@ -818,9 +820,9 @@ fn fetching(planned: &Planned) -> Fetching<'_> {
     (names, &planned.whole)
 }
 
-/// downloads into the cache what a push lacks of the fetched datasets `names`, as a sync does,
-/// asking the data folder and mirrors first, then each archive of `whole` it sends whole; fails
-/// offline or mirror-only for what no mirror holds, for a failed download, or at a stop.
+/// downloads into the cache what a push lacks of the fetched datasets `names`, as a sync does. it
+/// asks the data folder and mirrors first, then each archive of `whole` that it sends whole.
+/// fails offline or mirror-only for what no mirror holds, for a failed download, or at a stop.
 fn fetch(
     context: &Context,
     project: &Project,
@@ -842,7 +844,7 @@ fn fetch(
 }
 
 /// the error for a file of `lacked` that `lock` pins at another size than the bytes its SHA-256
-/// names, which the cache holds: no download could bring other bytes, so none is tried.
+/// names, which the cache holds. no download could bring other bytes, so none is tried.
 fn mispinned(cache: &Cache, lock: &Lock, lacked: &[&Needed]) -> Option<Error> {
     lacked
         .iter()
@@ -1097,8 +1099,9 @@ fn missing(lacked: &[&Needed], unknown: &[(String, Fetch)]) -> Error {
         .help("run the push again, which downloads them")
 }
 
-/// the datasets of `needed` that data.lock calls public with a file to copy, as `there` says,
-/// that a key of this machine came with, as the cache marks it. every other dataset asks anyway.
+/// the datasets of `needed` that data.lock calls public, with a file to copy as `there` says, and
+/// whose download came with a key of this machine, as the cache marks it. every other dataset asks
+/// anyway.
 fn marked<'n>(
     context: &Context,
     cache: &Cache,
@@ -1150,8 +1153,9 @@ fn asking(lock: &Lock, datasets: &[String], keys: &Keys, marked: &BTreeSet<&str>
 }
 
 /// asks before copying the files of datasets whose sources wanted an account or accepted terms, or
-/// did not say, since a mirror's readers get them without either. `--yes` answers; with no one to
-/// ask, the push stops with `unconfirmed` and no command to run, as only a person may agree.
+/// did not say, since a mirror's readers get them without either. `--yes` answers the question.
+/// with no one to ask, the push stops with `unconfirmed` and no command to run, as only a person
+/// may agree.
 fn ask(context: &Context, planned: &Planned) -> Result<(), Error> {
     if planned.asks.is_empty() || context.yes {
         return Ok(());
@@ -1199,8 +1203,9 @@ fn ask(context: &Context, planned: &Planned) -> Result<(), Error> {
     }
 }
 
-/// asks about the datasets the second plan adds beside `asked`, those the first plan asked about,
-/// so no dataset is pushed without its question; `unconfirmed` when nobody said yes.
+/// asks about the datasets the second plan adds beside `asked`, the ones the first plan asked
+/// about, so no dataset is pushed without its question. the error is `unconfirmed` when nobody
+/// said yes.
 fn ask_again(context: &Context, planned: &mut Planned, asked: &[String]) -> Result<(), Error> {
     let (earlier, fresh): (Vec<Asking>, Vec<Asking>) = std::mem::take(&mut planned.asks)
         .into_iter()
@@ -1289,8 +1294,8 @@ fn reasons(asks: &[Asking]) -> String {
 }
 
 /// writes what `planned` found the mirror lacks, files before lists so no list comes before its
-/// files, and says whether it started the mirror and what each write gave, in `planned.needed`
-/// order. the first write that fails ends it; files written before keep their names.
+/// files. it says whether it started the mirror and what each write gave, in `planned.needed`
+/// order. the first write that fails ends it, and files written before keep their names.
 fn write(context: &Context, cache: &Cache, planned: &Planned) -> Result<(bool, Vec<Put>), Error> {
     let root = match &planned.target {
         To::Folder { root, .. } => root,
@@ -1448,8 +1453,8 @@ fn bucket_failure(fault: s3::Fault, needed: &Needed) -> Error {
     }
 }
 
-/// writes `files` from the cache as [`Target::put_all`] does, with a bar of the bytes written,
-/// then, once they are on the disk, one of the bytes read back and named in its place.
+/// writes `files` from the cache as [`Target::put_all`] does, with a bar of the bytes written.
+/// once they are on the disk, a second bar shows the bytes read back and named in its place.
 fn put_files(
     context: &Context,
     cache: &Cache,
@@ -1663,7 +1668,7 @@ fn report(planned: &Planned, outcome: Outcome<'_>) -> Report {
         let put = match (there, &mut puts) {
             (There::Present, _) => Some(Put::Present),
             (_, Some(puts)) => puts.next().copied(),
-            // a dry run counts what it would write; a push that stopped wrote nothing
+            // a dry run counts what it would write, and a push that stopped wrote nothing
             (There::Damaged, None) if dry_run => Some(Put::Replaced),
             (There::Absent, None) if dry_run => Some(Put::Copied),
             (There::Damaged | There::Absent, None) => None,
@@ -1726,8 +1731,8 @@ impl Report {
         }
     }
 
-    /// counts `needed`, which the mirror held as `there` when the push planned, and which writing
-    /// it gave `put`, or which was not written.
+    /// counts `needed`. `there` is what the mirror held when the push planned, and `put` is what
+    /// writing it gave, or none when it was not written.
     fn tally(&mut self, needed: &Needed, there: There, put: Option<Put>) {
         let size = needed.item.size;
         if let Source::List(_) = needed.source {
@@ -1965,9 +1970,10 @@ mod tests {
         }
     }
 
-    /// with no `--to` and no `push_to`, the help names `settings set push_to` and the details the
-    /// mirrors a person may choose; an empty `FETCHLOOM_PUSH_TO` is named as what cleared
-    /// `push_to`, rather than sending a person to set it in a settings file that may already.
+    /// with no `--to` and no `push_to`, the help names `settings set push_to` and the details name
+    /// the mirrors a person may choose. an empty `FETCHLOOM_PUSH_TO` is named as what cleared
+    /// `push_to`, rather than sending a person to set it in a settings file that may already set
+    /// it.
     #[test]
     fn an_empty_push_to_variable_is_named_as_what_cleared_the_folder() {
         let mut context = Context::new(crate::output::Output::new(
@@ -2114,8 +2120,8 @@ mod tests {
         );
     }
 
-    /// bytes read back wrong point at the disk, `integrity.mismatch`; a file something else put in
-    /// its place is `local.io`, with what to stop, since no disk fault caused it.
+    /// bytes read back wrong point at the disk, as `integrity.mismatch`. a file something else put
+    /// in its place is `local.io`, with what to stop, since no disk fault caused it.
     #[test]
     fn a_replaced_file_is_told_apart_from_bytes_the_disk_changed() {
         let needed = Needed {

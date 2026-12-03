@@ -55,9 +55,9 @@ impl Asked {
     }
 }
 
-/// the host `typed` names for a website's credential: a host name with its port when that is
-/// not 443, or what a login's name stands for, as earthdata does. an account that takes a key of
-/// its own, such as hf, has none, and neither has a typo of one's name, as `hff`.
+/// the host that `typed` names for a website's credential. it is a host name, with its port when
+/// that is not 443, or what a login's name stands for, as earthdata does. an account that takes a
+/// key of its own, such as hf, names no host, and neither does a typo of its name, such as `hff`.
 fn site_host(typed: &str) -> Result<String, Error> {
     match Account::parse(typed) {
         Ok(Account::Login(host)) => Ok(host),
@@ -75,10 +75,11 @@ fn site_host(typed: &str) -> Result<String, Error> {
 }
 
 /// signs in to the website `login` names with its own credential, saved for its host alone. a
-/// key in the header a source names for its installations, as dataverse's `x-dataverse-key`, is
-/// checked as that source checks one first; `chosen` says the person typed the host, rather than
-/// a refusal naming it, so the check may reach it on a private network. with `rerun` the command
-/// runs again after, which a key the person would rather not save still serves.
+/// key in the header that a source names for its installations, as dataverse's `x-dataverse-key`,
+/// is first checked as that source checks one. `chosen` says the person typed the host, rather
+/// than a refusal naming it, so the check may reach it on a private network. with `rerun` the
+/// command runs again afterwards, and a key the person would rather not save still serves that
+/// run.
 pub(super) async fn sign_in(
     context: &Arc<Context>,
     login: &Login,
@@ -159,8 +160,9 @@ pub(super) async fn sign_in(
     })
 }
 
-/// signs in to `host` with the key of one installation that `key` shapes, as a refusal from that
-/// host offered, which a file may have named, so its check never reaches a private network.
+/// signs in to `host` with the key of one installation that `key` shapes, after a refusal from
+/// that host offered it. a file may have named the host, so the check never reaches a private
+/// network.
 pub(super) async fn sign_in_key(
     context: &Arc<Context>,
     host: &str,
@@ -175,7 +177,7 @@ pub(super) async fn sign_in_key(
 }
 
 /// asks `host` whether `secret` works as the key of one installation that `key` shapes, as its
-/// source checks one: a refused key is an error, and an accepted one says whose it is. offline,
+/// source checks one. a refused key is an error, and an accepted one says whose it is. offline,
 /// with mirrors alone, or with no answer, the key is kept unchecked.
 async fn checked(
     context: &Arc<Context>,
@@ -446,9 +448,9 @@ fn from_file(context: &Context, host: &str, path: &Path) -> Result<Saved, Error>
 /// how to make a file of cookies fetchloom reads, as the error for one that holds none says it.
 const EXPORT: &str = "export them again as cookies.txt, the netscape format: a cookie a line, seven fields apart by tabs";
 
-/// the error for the cookies.txt file `shown`, which `err` kept from being read: a path typed
-/// wrong, a folder or a file that is not text are the person's to fix, as `usage`, and anything
-/// else is the disk's.
+/// the error for the cookies.txt file `shown`, which `err` kept from being read. a path typed
+/// wrong, a folder or a file that is not text is the person's to fix, so it is a `usage` error.
+/// anything else is the disk's.
 fn unreadable(shown: &str, err: &std::io::Error) -> Error {
     match err.kind() {
         std::io::ErrorKind::NotFound => {
@@ -509,8 +511,8 @@ fn none_kept(host: &str, picked: &Picked, place: &str, again: &str) -> Error {
     error.detail(format!("it holds cookies for {}", named.join(", ")))
 }
 
-/// the cookies for `host` in the profile of the browser `typed` names, once they are shown, by
-/// name, domain and expiry, with those left out that a person might have expected.
+/// the cookies for `host` in the profile of the browser `typed` names. they are shown first, by
+/// name, domain and expiry, along with the left-out ones a person might have expected.
 fn from_browser(context: &Context, host: &str, typed: &str) -> Result<Saved, Error> {
     let browser = cookies::Browser::parse(typed)?;
     let (mut picked, profile) = browser.cookies(&crate::machine::env, host, SystemTime::now())?;
@@ -748,14 +750,14 @@ fn keep(context: &Context, host: &str, saved: &Saved, told: bool) -> Result<Opti
     let failed = |err: std::io::Error| {
         Error::io(format!("could not save {} for {host}", saved.what()), &err)
     };
-    let (it, they) = if matches!(saved, Saved::Cookies { .. }) {
+    let (item, they) = if matches!(saved, Saved::Cookies { .. }) {
         ("them", "they")
     } else {
         ("it", "it")
     };
     if store::KEYRING.usable(var) {
         if !told {
-            let question = format!("save {it} in {}?", auth::keyring_name());
+            let question = format!("save {item} in {}?", auth::keyring_name());
             if !agrees(context, host, saved, &question, true)? {
                 return Ok(None);
             }
@@ -764,7 +766,7 @@ fn keep(context: &Context, host: &str, saved: &Saved, told: bool) -> Result<Opti
             site::save(var, host, saved, store::Place::Keyring)
         })
         .map(Some)
-        .map_err(|err| not_saved(host, saved, &err, it));
+        .map_err(|err| not_saved(host, saved, &err, item));
     }
     let file = crate::machine::settings_folder(var)
         .unwrap_or_default()
@@ -778,7 +780,7 @@ fn keep(context: &Context, host: &str, saved: &Saved, told: bool) -> Result<Opti
             "FETCHLOOM_KEYRING is off"
         };
         let question = format!(
-            "{why}, so {they} would go in {}\nsave {it} to {}?",
+            "{why}, so {they} would go in {}\nsave {item} to {}?",
             privacy.file(),
             crate::units::path(&file)
         );
@@ -809,9 +811,10 @@ fn keep(context: &Context, host: &str, saved: &Saved, told: bool) -> Result<Opti
     Ok(Some(origin))
 }
 
-/// the error for `saved`, which the credential store would not keep for `host`, for `err`, with
-/// how to keep `it` elsewhere when the store is locked or `saved` outgrows windows' entries.
-fn not_saved(host: &str, saved: &Saved, err: &std::io::Error, it: &str) -> Error {
+/// the error for `saved`, which the credential store would not keep for `host` because of `err`.
+/// it says how to keep `item` elsewhere when the store is locked or `saved` outgrows windows'
+/// entries.
+fn not_saved(host: &str, saved: &Saved, err: &std::io::Error, item: &str) -> Error {
     let locked = store::locked(err);
     let too_long = err
         .get_ref()
@@ -833,11 +836,11 @@ fn not_saved(host: &str, saved: &Saved, err: &std::io::Error, it: &str) -> Error
             Kind::LocalIo,
             format!("could not save {} for {host}: {why}", saved.what()),
         )
-        .help(super::elsewhere(it, false));
+        .help(super::elsewhere(item, false));
     }
     let error = Error::io(format!("could not save {} for {host}", saved.what()), err);
     if locked || site::too_big_for_windows(saved) {
-        error.help(super::elsewhere(it, locked))
+        error.help(super::elsewhere(item, locked))
     } else {
         error
     }
@@ -860,7 +863,7 @@ fn described(saved: &Saved) -> String {
     }
 }
 
-/// when `seconds` after 1970 is, next to `now`: its date, as `2026-12-01`, or on the same day
+/// `seconds` after 1970 as a date, next to `now`: its date, as `2026-12-01`, or on the same day
 /// its time, as `today at 14:30 UTC`.
 fn date(seconds: i64, now: SystemTime) -> String {
     let stamp = crate::units::timestamp(moment(seconds));
@@ -886,7 +889,7 @@ fn expiring(saved: &Saved, now: SystemTime) -> String {
 }
 
 /// a line for each website with a saved credential: its host, the kind, where it is kept and,
-/// for cookies, when the soonest expires; cookies past it are marked expired with how to save
+/// for cookies, when the soonest expires. cookies past that are marked expired, with how to save
 /// new ones, and their row is not valid. an installation's key is checked there, as a source's
 /// key is, and a refused one is marked with how to replace it.
 pub(super) async fn listed(context: &Arc<Context>) -> Vec<State> {
@@ -948,8 +951,8 @@ pub(super) async fn listed(context: &Arc<Context>) -> Vec<State> {
     rows
 }
 
-/// what the installation at `host` answers of `saved` when it is the key of one installation,
-/// in the header its source names; none for any other credential, or when nothing is asked.
+/// what the installation at `host` answers about `saved` when it is the key of one installation,
+/// sent in the header its source names. none for any other credential, or when nothing is asked.
 async fn answered(
     context: &Arc<Context>,
     host: &str,
@@ -963,7 +966,7 @@ async fn answered(
     asked(context, host, key, value, true).await
 }
 
-/// tells how the credential `saved` for `host`, kept in `from`, stands as `answer` says, and
+/// tells how the credential `saved` for `host`, kept in `from`, stands, as `answer` says. it
 /// gives whose it is and whether it was accepted: refused, with `fix`, or signed in.
 fn told(
     output: &Output,
@@ -1002,7 +1005,8 @@ fn told(
 }
 
 /// removes a website's saved credential for the host `logout` names. none when it names an
-/// account, or a login's host with nothing saved for it here, which `auth logout` goes on to.
+/// account, or a login's host with nothing saved for it here. `auth logout` then goes on to
+/// those.
 pub(super) fn sign_out(context: &Context, logout: &Logout) -> Result<Option<Report>, Error> {
     let (host, named) = match Account::parse(&logout.account) {
         Ok(Account::Login(host)) => (host, true),

@@ -34,12 +34,12 @@ struct Listed {
     files: Option<u64>,
     bytes: Option<u64>,
     folder: String,
-    /// whether `fetchloom drop` freed it on this machine, so a plain sync leaves it out; only
-    /// a dropped dataset says so.
+    /// whether `fetchloom drop` freed it on this machine, so a plain sync leaves it out. only a
+    /// dropped dataset says so.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     dropped: bool,
-    /// the part of its file list that data.lock names and that is not beside it, so it waits;
-    /// only a waiting dataset says so.
+    /// the part of its file list that data.lock names and that is not beside it, so the dataset
+    /// waits. only a waiting dataset says so.
     #[serde(skip_serializing_if = "Option::is_none")]
     waiting: Option<String>,
     /// whether `folder` is the usual `data/<name>`, which a narrow table leaves to the name.
@@ -105,7 +105,7 @@ pub(super) fn run(context: &Context, name: Option<&str>) -> Result<Report, Error
         if let Some(dataset) = report.datasets.first()
             && !output.json()
         {
-            one(output, dataset);
+            print_files(output, dataset);
         }
     } else if report.datasets.is_empty() {
         output.done("Ok", "data.toml has no datasets yet");
@@ -125,7 +125,7 @@ pub(super) fn run(context: &Context, name: Option<&str>) -> Result<Report, Error
 
 /// one dataset's files on stdout, a path and a size per line. the heading is an aside for a
 /// person, since data.lock and `--json` keep what it says.
-fn one(output: &crate::output::Output, dataset: &Listed) {
+fn print_files(output: &crate::output::Output, dataset: &Listed) {
     if let Some(part) = &dataset.waiting {
         // the warning above says how to bring the list back
         output.mark(
@@ -207,8 +207,8 @@ fn file_lines(files: &[(String, u64)]) -> String {
         .join("\n")
 }
 
-/// the files the fetched dataset `name` puts in its folder, by their paths there: an archive as
-/// the files its members table keeps of what `cache` recorded, else as itself, every part. a
+/// the files the fetched dataset `name` puts in its folder, by their paths there. an archive counts
+/// as the files its members table keeps of what `cache` recorded, or else as itself, every part. a
 /// members table that does not fit the pin leaves every pinned file as it is.
 fn held(
     manifest: &Manifest,
@@ -397,14 +397,15 @@ fn locked_files(locked: &Locked) -> Vec<ListedFile> {
 /// a license longer than this is cut, so one long statement does not push the table off screen.
 const LICENSE: usize = 32;
 
-/// a license as `list` shows it: a creative commons license's link, as arXiv states one, by its
-/// id, `CC-BY-NC-ND-4.0`, which a column holds whole; any other as data.lock has it.
+/// a license as `list` shows it. a creative commons license's link, as arXiv states one, shows as
+/// its id, such as `CC-BY-NC-ND-4.0`, which a column holds whole. any other license shows as
+/// data.lock has it.
 fn license_shown(license: &str) -> Cow<'_, str> {
     creative_commons(license).map_or(Cow::Borrowed(license), Cow::Owned)
 }
 
 /// the id of the creative commons license `link` names, as `CC-BY-SA-3.0-US` for
-/// `http://creativecommons.org/licenses/by-sa/3.0/us/` or `CC0-1.0`; none for other text.
+/// `http://creativecommons.org/licenses/by-sa/3.0/us/` or `CC0-1.0`. none for other text.
 fn creative_commons(link: &str) -> Option<String> {
     let url = url::Url::parse(link.trim()).ok()?;
     let host = url.host_str()?;
@@ -453,8 +454,8 @@ fn creative_commons(link: &str) -> Option<String> {
     }
 }
 
-/// the marks the table writes itself, ascii where the terminal or locale shows no unicode: what
-/// parts a file count from its size, and what ends a license cut short.
+/// the marks the table writes itself, in ascii where the terminal or locale shows no unicode.
+/// they are what separates a file count from its size and what ends a license that was cut short.
 #[derive(Clone, Copy)]
 struct Marks {
     dot: &'static str,
@@ -473,10 +474,11 @@ enum Folders {
     None,
 }
 
-/// the datasets in aligned columns, a line each for `grep`. a narrow terminal leaves out usual
-/// folders, cuts the source to [`SOURCE`], leaves out the license, folders, the source, then
-/// [`folded`] lays it. while the folders show, a name wider than half of it takes a line of its
-/// own above its row before anything gives way, so one long name leaves the rest their columns.
+/// the datasets in aligned columns, a line each for `grep`. on a narrow terminal things give way
+/// in order: usual folders go, the source is cut to [`SOURCE`], then the license, the folders and
+/// the source go, and then [`folded`] lays out the rows. while the folders show, a name wider than
+/// half the width takes a line of its own above its row before anything gives way, so one long
+/// name leaves the rest their columns.
 fn table(datasets: &[Listed], width: Option<usize>, marks: Marks) -> String {
     let names: Vec<Cow<'_, str>> = datasets
         .iter()
@@ -541,7 +543,8 @@ fn table(datasets: &[Listed], width: Option<usize>, marks: Marks) -> String {
 }
 
 /// the datasets at a terminal `width`, as search folds rows: each name beside its contents, and an
-/// unusual folder beside them or indented below; a name too wide takes a line, the rest below.
+/// unusual folder beside them or indented below. a name too wide takes a line, with the rest
+/// below.
 fn folded(datasets: &[Listed], width: usize, marks: Marks) -> String {
     let rows: Vec<(Cow<'_, str>, String, String)> = datasets
         .iter()
@@ -596,8 +599,9 @@ fn folded(datasets: &[Listed], width: usize, marks: Marks) -> String {
     lines.join("\n")
 }
 
-/// what a dataset holds, as its row says it: its files and bytes, or why it has none yet, and
-/// that it is dropped here, which leaves the folder column to the datasets that have a folder.
+/// what a dataset holds, as its row says it. that is its files and bytes, or why it has none
+/// yet, and that it is dropped here, which leaves the folder column to the datasets that have a
+/// folder.
 fn contents(dataset: &Listed, marks: Marks) -> String {
     let held = held_here(dataset, marks);
     if dataset.dropped {
@@ -1170,9 +1174,9 @@ mod tests {
         );
     }
 
-    /// a project with one dataset of each kind a list shows: one whose link holds a secret, one not
-    /// locked, an archive this machine recorded with a members table, and one it never unpacked;
-    /// with the cache that recorded it.
+    /// a project with one dataset of each kind a list shows. one has a link holding a secret, one
+    /// is not locked, one is an archive this machine recorded with a members table, and one is an
+    /// archive it never unpacked. the cache that recorded them comes with the project.
     fn every_kind() -> (Manifest, Lock, tempfile::TempDir, Cache) {
         use crate::project::lock::LockedFile;
         let manifest = Manifest::parse(concat!(

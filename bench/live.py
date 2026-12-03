@@ -10,18 +10,22 @@ import random
 import shutil
 import subprocess
 import time
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 import urllib.request
+import xml.etree.ElementTree as ET
 
 import fixtures
 import lab
 import run
 import tools
 
-SERVICES = ("zenodo", "huggingface", "kaggle", "figshare", "dataverse")
-# the services the real run measures, as the design names them; figshare stays available to --services, and
-# dataverse, whose full dataset its own tool cannot fetch byte for byte as fetchloom does, only for a smoke run
-RUN = ("zenodo", "huggingface", "kaggle")
+SERVICES = ("zenodo", "huggingface", "kaggle", "figshare", "dataverse", "awsopendata")
+# the services the real run measures, as the design names them. the others stay available to --services: figshare
+# for lack of room in the live budget, and dataverse, whose full dataset its own tool cannot fetch byte for byte
+# as fetchloom does, only for a smoke run
+RUN = ("zenodo", "huggingface", "kaggle", "awsopendata")
+# the programs a service's own tool needs that the python environment does not bring, by service
+NATIVE_CLIENTS = {"awsopendata": "aws"}
 # rounds of a full run; quick runs one
 ROUNDS = 10
 PYTHON = str(lab.VENV / "bin" / "python")
@@ -58,17 +62,9 @@ def get_json(url):
         return json.load(response)
 
 
-def catalog(service, quick):
-    """the dataset a service's runs fetch, from its public api: refs, selection and each file's name,
-    size, url and checksum, small ones only when quick; ValueError when no file matches."""
-    result = dict(service=service, select=[], quick=quick)
-    fields, files = DATASETS[service](quick)
-    result.update(fields)
-    if not files:
-        raise ValueError("the public API returned no matching files")
-    result["files"] = files
-    result["bytes"] = sum(item["size"] for item in files)
-    return result
+def get_text(url):
+    with request(url) as response:
+        return response.read().decode()
 
 
 def zenodo_dataset(quick):
@@ -113,6 +109,40 @@ def figshare_dataset(quick):
     return fields, files
 
 
+# the one public prefix of the AWS Open Data registry that awsopendata fetches: PhysioNet's version 1.0.0 of the
+# Valsalva maneuver recordings, 111 objects of 6.3 MB that its registry entry says are not updated
+BUCKET, PREFIX = "physionet-open", "rvmh1/1.0.0/"
+S3_XML = "{http://s3.amazonaws.com/doc/2006-03-01/}"
+
+
+def list_objects(bucket, prefix):
+    """every object under a public bucket's prefix, from its anonymous ListObjectsV2 pages: key, size and
+    ETag, in the order listed; keys ending in a slash only mark folders and are left out."""
+    objects, token = [], None
+    while True:
+        query = ["list-type=2", "encoding-type=url", f"prefix={quote(prefix)}"]
+        if token:
+            query.append("continuation-token=" + quote(token, safe=""))
+        page = ET.fromstring(get_text(f"https://{bucket}.s3.amazonaws.com/?{'&'.join(query)}"))
+        for entry in page.findall(f"{S3_XML}Contents"):
+            key = unquote(entry.findtext(f"{S3_XML}Key"))
+            if not key.endswith("/"):
+                objects.append((key, int(entry.findtext(f"{S3_XML}Size")), entry.findtext(f"{S3_XML}ETag").strip('"')))
+        token = page.findtext(f"{S3_XML}NextContinuationToken")
+        if not token:
+            return objects
+
+
+def awsopendata_dataset(quick):
+    # an ETag with a dash comes from a multipart upload and is no MD5 of the bytes
+    files = [dict(name=key.removeprefix(PREFIX), size=size, url=f"https://{BUCKET}.s3.amazonaws.com/{quote(key)}",
+                  checksum=None if "-" in etag else "md5:" + etag)
+             for key, size, etag in list_objects(BUCKET, PREFIX)]
+    select = ["*.hea"] if quick else []
+    files = [item for item in files if not select or any(fnmatch.fnmatch(item["name"], pattern) for pattern in select)]
+    return dict(ref=f"s3://{BUCKET}/{PREFIX}", native=f"s3://{BUCKET}/{PREFIX}", tool="aws", select=select), files
+
+
 def dataverse_dataset(quick):
     base = "https://dataverse.harvard.edu"
     data = get_json(base + "/api/datasets/:persistentId/?persistentId=doi:10.7910/DVN/TJCLKP")["data"]
@@ -145,7 +175,20 @@ def dataverse_dataset(quick):
 
 # each service's dataset and selection, read from its public api
 DATASETS = {"zenodo": zenodo_dataset, "huggingface": huggingface_dataset, "kaggle": kaggle_dataset,
-            "figshare": figshare_dataset, "dataverse": dataverse_dataset}
+            "figshare": figshare_dataset, "dataverse": dataverse_dataset, "awsopendata": awsopendata_dataset}
+
+
+def catalog(service, quick):
+    """the dataset a service's runs fetch, from its public api: refs, selection and each file's name,
+    size, url and checksum, small ones only when quick; ValueError when no file matches."""
+    result = dict(service=service, select=[], quick=quick)
+    fields, files = DATASETS[service](quick)
+    result.update(fields)
+    if not files:
+        raise ValueError("the public API returned no matching files")
+    result["files"] = files
+    result["bytes"] = sum(item["size"] for item in files)
+    return result
 
 
 def reference(dataset, root):
@@ -187,6 +230,7 @@ def fingerprint(root, client=None):
         result[str(relative)] = fixtures.sha256(path)
     return result
 
+
 def command(name, dataset, work, fetchloom):
     """the argv that runs a client on a dataset; hf and kagglehub run inside a script that also
     checks each sha256."""
@@ -207,6 +251,17 @@ def command(name, dataset, work, fetchloom):
         checks = work / "SHA256SUMS"
         checks.write_text("".join(f"{digest}  {dest / filename}\n"
                                   for filename, digest in dataset["expected_sha256"].items()))
+        return tools.script(work / "command.sh", [tools.shell(argv), tools.shell(["sha256sum", "-c", checks])])
+    if name == "aws":
+        # the aws cli checks no hash of its own here, so the command checks each file after it, as hf's does. its
+        # requests are held to 4, fetchloom's own default for one host, in a config file the run's environment names
+        (work / "aws-config").write_text("[default]\ns3 =\n  max_concurrent_requests = 4\n")
+        argv = ["aws", "s3", "cp", "--recursive", "--no-sign-request", "--only-show-errors"]
+        if dataset["select"]:
+            argv += ["--exclude", "*"] + [word for pattern in dataset["select"] for word in ("--include", pattern)]
+        argv += [dataset["native"], str(dest)]
+        checks = work / "SHA256SUMS"
+        checks.write_text("".join(f"{digest}  {dest / filename}\n" for filename, digest in dataset["expected_sha256"].items()))
         return tools.script(work / "command.sh", [tools.shell(argv), tools.shell(["sha256sum", "-c", checks])])
     script = work / "download.py"
     if name == "kagglehub":
@@ -229,11 +284,20 @@ def command(name, dataset, work, fetchloom):
     return [PYTHON, str(script)]
 
 
+def missing_client(service):
+    """why a service cannot run, when the program its own tool needs is not installed, or None."""
+    program = NATIVE_CLIENTS.get(service)
+    if program and not shutil.which(program, path=lab.environment()["PATH"]):
+        return f"{program} is not installed, and this service's own tool is {program}"
+    return None
+
+
 def versions(services):
-    """the version of each python client these services use, or why it is unknown."""
+    """the version of each client these services use, or why it is unknown."""
     distributions = {"zenodo": ("zenodo_get",), "huggingface": ("huggingface_hub", "hf_xet"),
-                     "kaggle": ("kagglehub",), "figshare": ("datahugger",), "dataverse": ("datahugger",)}
-    result = {}
+                     "kaggle": ("kagglehub",), "figshare": ("datahugger",), "dataverse": ("datahugger",),
+                     "awsopendata": ()}
+    result = {program: native_version(program) for service, program in NATIVE_CLIENTS.items() if service in services}
     for name in dict.fromkeys(name for service in services for name in distributions[service]):
         try:
             result[name] = subprocess.check_output(
@@ -246,9 +310,18 @@ def versions(services):
     return result
 
 
+def native_version(program):
+    """the first line of a program's --version, or why it has none."""
+    try:
+        return subprocess.check_output([program, "--version"], env=lab.environment(), stderr=subprocess.STDOUT,
+                                       text=True).splitlines()[0]
+    except (OSError, subprocess.CalledProcessError) as error:
+        return f"unavailable: {error}"
+
+
 def abba(pair, rounds, rng):
-    """each round's order of a pair: a seeded first round, then each round the other way round, so
-    the runs go A B B A A B and a service's slow minute meets both tools alike."""
+    """each round's order of a pair. the first round is seeded and each later one is the other way round, so
+    the runs go A B, B A, A B and a service's slow minute meets both tools alike."""
     first = list(pair)
     rng.shuffle(first)
     return [first if number % 2 == 0 else first[::-1] for number in range(rounds)]
@@ -272,7 +345,8 @@ def one_run(name, dataset, work, out, number, fetchloom, meta, timeout, *, cpus=
                    HF_HUB_CACHE=str(work / "cache" / "hf" / "hub"),
                    HUGGINGFACE_HUB_CACHE=str(work / "cache" / "hf" / "hub"),
                    HF_TOKEN_PATH=str(work / "home" / "hf-token"), HF_HUB_DISABLE_IMPLICIT_TOKEN="1",
-                   KAGGLEHUB_CACHE=str(work / "cache" / "kaggle"), HF_HUB_DISABLE_TELEMETRY="1")
+                   KAGGLEHUB_CACHE=str(work / "cache" / "kaggle"), HF_HUB_DISABLE_TELEMETRY="1",
+                   AWS_CONFIG_FILE=str(work / "aws-config"), AWS_DEFAULT_REGION="us-east-1", AWS_EC2_METADATA_DISABLED="true")
         argv = command(name, dataset, work, fetchloom)
         row["command"] = run.exact_command(argv, work)
         row["command"]["cwd"] = str(work)
@@ -283,7 +357,8 @@ def one_run(name, dataset, work, out, number, fetchloom, meta, timeout, *, cpus=
                               if key in ("HOME", "XDG_CACHE_HOME", "FETCHLOOM_CACHE", "TMPDIR",
                                          "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_XET_CACHE",
                                          "KAGGLEHUB_CACHE", "HF_TOKEN_PATH", "HF_HUB_DISABLE_IMPLICIT_TOKEN",
-                                         "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "HF_HUB_DISABLE_TELEMETRY",
+                                         *lab.TRUST_SETTINGS, "HF_HUB_DISABLE_TELEMETRY",
+                                         "AWS_CONFIG_FILE", "AWS_DEFAULT_REGION", "AWS_EC2_METADATA_DISABLED",
                                          "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL")}
         run.write_metadata(out / "meta.json", meta)
         logfile = out / f"{service}-{number}-{name}.log"
@@ -310,16 +385,23 @@ def one_run(name, dataset, work, out, number, fetchloom, meta, timeout, *, cpus=
     return row
 
 
-def main():
+def arguments():
+    """the command line of a live run."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fetchloom", required=True, type=Path)
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--rounds", type=int, help=f"rounds per service, instead of a full run's {ROUNDS}")
-    parser.add_argument("--services", type=lambda x: run.csv_choices(x, SERVICES), default=list(SERVICES))
+    parser.add_argument("--services", type=lambda x: run.csv_choices(x, SERVICES), default=list(RUN),
+                        help=f"the services to run, by default the real run's: {','.join(RUN)}")
     parser.add_argument("--seed", type=int, default=1729)
     parser.add_argument("--out", type=Path, default=lab.ROOT / "results" / "live")
     parser.add_argument("--timeout", type=run.seconds_choice, default=1200)
     parser.add_argument("--cpus", type=lab.cpu_choice, default=os.environ.get("FL_BENCH_CPUS", ""))
+    return parser
+
+
+def main():
+    parser = arguments()
     args = parser.parse_args()
     if args.rounds is not None and args.rounds < 1:
         parser.error("rounds must be positive")
@@ -328,7 +410,7 @@ def main():
         parser.error(f"write results under {lab.ROOT}")
     if not (lab.ROOT / "owned.json").exists():
         parser.error("run lab.py setup first")
-    with lab.exclusive():
+    with lab.guarded([lab.ROOT / "fs" / "ext4" / "live-work"]), lab.exclusive():
         if (args.out / "runs.jsonl").exists():
             parser.error("output already contains runs")
         args.fs = ["ext4"]
@@ -345,6 +427,13 @@ def main():
         failures = 0
         for service in args.services:
             reference_root = args.out / "references" / service
+            reason = missing_client(service)
+            if reason:
+                # a service of the real run whose tool is missing fails the run, so a smoke run cannot pass without it
+                run.append(args.out / "runs.jsonl", dict(kind="live", service=service, status="skipped", reason=reason, quick=args.quick))
+                print(f"{service}: {'failed' if service in RUN else 'skipped'}: {reason}", flush=True)
+                failures += service in RUN
+                continue
             try:
                 begun = time.monotonic()
                 dataset = catalog(service, args.quick)

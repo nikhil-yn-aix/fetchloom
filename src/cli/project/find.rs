@@ -46,9 +46,10 @@ fn refuse_named(
     (folder, lexical): (&Path, &Path),
     name: &std::ffi::OsStr,
 ) -> Result<(), Error> {
+    // FAT and windows drop a name's trailing dots and spaces, so `data.lock.` is data.lock there
     let is = |name: &std::ffi::OsStr, own: &str| {
         name.to_str()
-            .is_some_and(|name| name::fold(name) == name::fold(own))
+            .is_some_and(|name| name::fold(name.trim_end_matches(['.', ' '])) == name::fold(own))
     };
     refuse_pins(path, folder, name, &is)?;
     let inside = folder

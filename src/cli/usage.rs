@@ -12,8 +12,9 @@ use crate::error::{Error, Kind};
 use crate::name;
 use crate::output::{ColorChoice, Level, Output, Style};
 
-/// a command-line mistake as one of our errors, in the document `--json` asks for or with the
-/// detail and colors the options clap read ask for. argument reading routes JSON help itself.
+/// turns a command-line mistake into one of our errors, printed as the document `--json` asks for
+/// or as text with the detail and colors the options clap read ask for. argument reading routes
+/// JSON help itself.
 pub(super) fn answer(err: &clap::Error, started: Instant) -> ExitCode {
     if err.kind() == ErrorKind::DisplayHelp {
         let color = args::color();
@@ -122,9 +123,9 @@ fn typed(err: &clap::Error, kind: ContextKind) -> Vec<String> {
     }
 }
 
-/// a conflict whose reason one sentence gives better than clap's words: --force with --dir, or an
-/// option with a value given twice, which clap calls a conflict with itself, where which value
-/// was meant is the person's to say.
+/// a conflict whose reason one sentence gives better than clap's words. the cases are --force with
+/// --dir, and an option given a value twice, which clap calls a conflict with itself, where which
+/// value was meant is the person's to say.
 fn explained(err: &clap::Error) -> Option<Error> {
     if err.kind() != ErrorKind::ArgumentConflict {
         return None;
@@ -223,8 +224,8 @@ fn habit(command: &str) -> Option<String> {
     })
 }
 
-/// `settings set jobs=4`, which gives the key and its value as one word: the line with them
-/// apart, as the help for the value it lacks.
+/// the line to run for `settings set jobs=4`, which gives the key and its value as one word. it
+/// has them apart, and it is the help for the value the command lacks.
 fn key_and_value(parent: Option<&str>, line: &[String]) -> Option<String> {
     if parent != Some("settings set") {
         return None;
@@ -252,7 +253,8 @@ fn special(err: &clap::Error, parent: Option<&str>, line: &[String]) -> Option<E
         .or_else(|| dashed_revision(err, parent, line))
 }
 
-/// `settings unset` given several keys, which takes out one at a time, as `settings set` saves one.
+/// the error for `settings unset` given several keys. it takes out one key at a time, as
+/// `settings set` saves one.
 fn several_keys(err: &clap::Error, parent: Option<&str>, line: &[String]) -> Option<Error> {
     if parent != Some("settings unset") || err.kind() != ErrorKind::UnknownArgument {
         return None;
@@ -315,8 +317,9 @@ fn dashed_revision(err: &clap::Error, parent: Option<&str>, line: &[String]) -> 
     )
 }
 
-/// what a missing argument of `command` may be, when that is a short closed list, as a help that
-/// lists it, the shell `shell` names first for `completions`, with the first in an example.
+/// the help that lists what a missing argument of `command` may be, when that is a short closed
+/// list. for `completions` the shell named by `shell` comes first, and the first choice is used in
+/// an example.
 fn choices(command: &str, shell: Option<&std::ffi::OsStr>) -> Option<String> {
     let mut values: Vec<String> = match command {
         "auth login" | "auth logout" => {
@@ -454,8 +457,9 @@ fn describe(
     error.help(help)
 }
 
-/// the error line for `err`, a missing argument said as what `parent` needs from its usage lines
-/// `forms`, with the help when all that is missing is the file -o names, which --force needs.
+/// the error line for `err`, a missing argument. it says what `parent` needs, from its usage lines
+/// `forms`, and gives help when all that is missing is the file that -o names, which --force
+/// needs.
 fn said(
     err: &clap::Error,
     parent: Option<&str>,
@@ -524,8 +528,8 @@ fn guess(err: &clap::Error, parent: Option<&str>) -> Option<String> {
 }
 
 /// what to run for a link, an id, search words or a path typed where the command goes, as in
-/// `fetchloom iris`: the person's own line with `get` or `add` before the word, as `download` is
-/// answered. a word that may hold a secret is never repeated.
+/// `fetchloom iris`. it is the person's own line with `get` or `add` before the word, as
+/// `download` is answered. a word that may hold a secret is never repeated.
 fn dataset_meant(err: &clap::Error, parent: Option<&str>) -> Option<String> {
     if parent.is_some() || err.kind() != ErrorKind::InvalidSubcommand {
         return None;
@@ -1265,8 +1269,8 @@ mod tests {
         Ok(())
     }
 
-    /// an option with a value given twice is told as that, as which value was meant is the
-    /// person's to say, never as a clash with itself.
+    /// an option with a value given twice is told as that, never as a clash with itself, since
+    /// which value was meant is the person's to say.
     #[test]
     fn an_option_given_twice_is_told_as_twice() -> Result<(), Box<dyn std::error::Error>> {
         let error = problem(&["fetchloom", "push", "--to", "/mnt/a", "--to", "/mnt/b"])?;
@@ -1296,7 +1300,7 @@ mod tests {
         Ok(())
     }
 
-    /// --force with --dir in either order says what --force replaces, not just that they clash.
+    /// --force with --dir in either order says what --force replaces, not only that they clash.
     #[test]
     fn force_with_a_folder_says_what_force_replaces() -> Result<(), Box<dyn std::error::Error>> {
         for arguments in [

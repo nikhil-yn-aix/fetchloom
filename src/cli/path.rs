@@ -34,7 +34,7 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<Report, 
     let project = find(context)?;
     let before = state_stamp(&project);
     let (_, manifest) = project.manifest()?;
-    let target = placed(&project, &manifest, &args.target).unwrap_or(args.target);
+    let target = split_dataset_path(&project, &manifest, &args.target).unwrap_or(args.target);
     named(&manifest, &target)?;
     if let Some(error) = in_no_folder(&project, &manifest, &target) {
         return Err(error);
@@ -51,7 +51,7 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<Report, 
         }
     })?;
     let mut cache = None;
-    let (lock, scope, ready) = first_look(
+    let (lock, scope, ready) = lock_and_ready_path(
         context,
         (&project, &manifest),
         &mut cache,
@@ -129,11 +129,11 @@ pub(super) async fn path(context: &Context, args: args::Path) -> Result<Report, 
     Ok(Report { path })
 }
 
-/// `target` as path reads it, a dataset's name and a path in it, when it is typed as a path to a
+/// `target` split into a dataset's name and a path in it, when it is typed as a path to a
 /// dataset's folder or to something in it, as `ls` shows them: `data/iris/Iris.csv` from the
 /// project's folder, or `Iris.csv` from data/iris. none when it starts with a dataset's name or
 /// names no one dataset's folder.
-fn placed(project: &Project, manifest: &Manifest, target: &str) -> Option<String> {
+fn split_dataset_path(project: &Project, manifest: &Manifest, target: &str) -> Option<String> {
     let first = target.split(['/', '\\']).next().unwrap_or(target);
     if manifest.datasets.contains_key(first) {
         return None;
@@ -173,8 +173,9 @@ fn placed(project: &Project, manifest: &Manifest, target: &str) -> Option<String
     })
 }
 
-/// the refusal of `target`, typed as a path in the data folder that no dataset's folder holds, as a
-/// typo in `data/irs/iris.csv` leaves it: with the path one dataset's folder a typo away gives.
+/// the error for `target`, typed as a path in the data folder that no dataset's folder holds, such
+/// as `data/irs/iris.csv` with a typo. its help gives the path in the one dataset folder that is a
+/// typo away.
 fn in_no_folder(project: &Project, manifest: &Manifest, target: &str) -> Option<Error> {
     let first = target.split(['/', '\\']).next().unwrap_or(target);
     if manifest.datasets.contains_key(first) {
@@ -222,8 +223,9 @@ fn in_no_folder(project: &Project, manifest: &Manifest, target: &str) -> Option<
     )))
 }
 
-/// the help for `target`, which names no dataset, when the folder of one dataset alone holds a
-/// file or folder at that path, as data/iris holds `Iris.csv`: the command that names it.
+/// the help for `target`, which names no dataset, when the folder of exactly one dataset holds a
+/// file or folder at that path, as data/iris holds `Iris.csv`. the help is the command that names
+/// it.
 fn held_by(project: &Project, manifest: &Manifest, target: &str) -> Option<String> {
     let typed = target.trim_matches('/');
     let plain = typed
@@ -249,8 +251,8 @@ fn held_by(project: &Project, manifest: &Manifest, target: &str) -> Option<Strin
     ))
 }
 
-/// refuses a target that names no dataset before it is split into a name and a path in it: an
-/// empty one, and a path on this machine, which its first `/` would leave with no name at all.
+/// refuses a target that names no dataset, before it is split into a name and a path in it. these
+/// are an empty target and a path on this machine, whose first `/` would leave no name at all.
 fn named(manifest: &Manifest, target: &str) -> Result<(), Error> {
     let message = if target.is_empty() {
         "\"\" names no dataset".to_owned()
@@ -274,11 +276,12 @@ fn named(manifest: &Manifest, target: &str) -> Result<(), Error> {
     )))
 }
 
-/// data.lock with only the pins of [`needed`] for `name`, or none when the project has none yet.
+/// data.lock with only the pins of [`needed_datasets`] for `name`, or none when the project has
+/// none yet.
 fn pins(project: &Project, manifest: &Manifest, name: &str) -> Result<Option<Lock>, Error> {
-    let needed = needed(manifest, name);
+    let needed_datasets = needed_datasets(manifest, name);
     let lock = project
-        .lock_only(&|other| needed.contains(other))?
+        .lock_only(&|other| needed_datasets.contains(other))?
         .map(|(lock, _)| lock);
     if let Some(lock) = &lock {
         lock.refuse_waiting([name])?;
@@ -287,9 +290,9 @@ fn pins(project: &Project, manifest: &Manifest, name: &str) -> Result<Option<Loc
 }
 
 /// data.lock as path reads it for `name`, the scope of its answer, and the answer when what it
-/// names is in place; a `file` named in the dataset is answered from that dataset's rows at the
+/// names is in place. a `file` named in the dataset is answered from the dataset's rows for that
 /// file alone when they can tell.
-fn first_look(
+fn lock_and_ready_path(
     context: &Context,
     (project, manifest): (&Project, &Manifest),
     cache: &mut Option<Cache>,
@@ -298,31 +301,32 @@ fn first_look(
 ) -> Result<(Option<Lock>, Scope, Option<PathBuf>), Error> {
     let asked = file.filter(|file| !is_locked && !file.is_empty());
     if let Some(asked) = asked
-        && let Some(lock) = pins_one(project, manifest, name, asked)
+        && let Some(lock) = pins_at_file(project, manifest, name, asked)
         && let Ok(ready) = ready_path(context, project, manifest, Some(&lock), cache, name, file)
     {
-        let scope = answered(project, manifest, Some(&lock), name, is_locked)?;
+        let scope = scope_of_answer(project, manifest, Some(&lock), name, is_locked)?;
         return Ok((Some(lock), scope, ready));
     }
     let lock = pins(project, manifest, name)?;
-    let scope = answered(project, manifest, lock.as_ref(), name, is_locked)?;
+    let scope = scope_of_answer(project, manifest, lock.as_ref(), name, is_locked)?;
     let ready = ready_path(context, project, manifest, lock.as_ref(), cache, name, file)?;
     Ok((lock, scope, ready))
 }
 
-/// [`pins`] with of `name` only the files at `asked`, inside it or above it, as a disk that ignores
-/// case compares paths, so planning finds every clash with the files asked for: none when data.lock
-/// would not answer from them as from all of its rows, as for an archive, and [`pins`] reads it.
-fn pins_one(project: &Project, manifest: &Manifest, name: &str, asked: &str) -> Option<Lock> {
-    let needed = needed(manifest, name);
-    project.lock_rows(&|other| needed.contains(other), name, &|path| {
-        related(path, asked)
+/// [`pins`] reduced, for `name`, to the files at `asked`, inside it or above it, compared as a disk
+/// that ignores case compares paths. planning then still finds every clash with the files asked
+/// for. none when data.lock would not answer from these rows as it would from all of its rows, as
+/// for an archive, and then [`pins`] reads it.
+fn pins_at_file(project: &Project, manifest: &Manifest, name: &str, asked: &str) -> Option<Lock> {
+    let needed_datasets = needed_datasets(manifest, name);
+    project.lock_rows(&|other| needed_datasets.contains(other), name, &|path| {
+        overlaps_ignoring_case(path, asked)
     })
 }
 
 /// whether `path`, a file of a dataset, is `asked`, inside it or above it, compared as a disk that
 /// ignores case compares them.
-fn related(path: &str, asked: &str) -> bool {
+fn overlaps_ignoring_case(path: &str, asked: &str) -> bool {
     if path.is_ascii() && asked.is_ascii() {
         let (short, long) = if path.len() <= asked.len() {
             (path, asked)
@@ -341,7 +345,7 @@ fn related(path: &str, asked: &str) -> bool {
 
 /// the datasets path reads from data.lock for `name`: it, and those whose folders meet its folder,
 /// so planning finds every clash with its files.
-fn needed(manifest: &Manifest, name: &str) -> BTreeSet<String> {
+fn needed_datasets(manifest: &Manifest, name: &str) -> BTreeSet<String> {
     let folder = crate::name::fold(&plan::folder(manifest, name));
     manifest
         .datasets
@@ -354,9 +358,9 @@ fn needed(manifest: &Manifest, name: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// the scope of a path to `name`, once nothing keeps it from an answer: with `locked`, a dataset
-/// data.lock does not pin as data.toml asks, which stops it as `sync --locked` stops.
-fn answered(
+/// the scope of a path to `name`, once nothing keeps it from answering. with `locked`, a dataset
+/// that data.lock does not pin as data.toml asks stops it, as `sync --locked` does.
+fn scope_of_answer(
     project: &Project,
     manifest: &Manifest,
     lock: Option<&Lock>,
@@ -370,8 +374,9 @@ fn answered(
     Ok(scope)
 }
 
-/// where `file` in `name`, or `name`'s folder, is among what `planned` places: the plan that
-/// decided whether it is ready, so the answer never names a path that plan leaves out.
+/// the path of `file` in `name`, or of `name`'s folder, among what `planned` places. `planned` is
+/// the plan that decided whether it is ready, so the answer never names a path that plan leaves
+/// out.
 fn planned_path(
     project: &Project,
     manifest: &Manifest,
@@ -419,9 +424,9 @@ fn planned_path(
     Ok(native(&project.root, &relative))
 }
 
-/// the file or folder among `paths` that `wanted` names in another unicode spelling, as `café`
-/// typed decomposed for a name an archive stored composed, in its own spelling. a mac's disk
-/// takes both for one name, and no dataset places both.
+/// the file or folder among `paths` that `wanted` names in another unicode spelling, returned in
+/// its own spelling. `café` typed decomposed matches a name an archive stored composed, for
+/// example. a mac's disk takes both for one name, and no dataset places both.
 fn composed_alike<'p>(paths: impl Iterator<Item = &'p str>, wanted: &str) -> Option<String> {
     let depth = wanted.split('/').count();
     paths
@@ -462,10 +467,10 @@ fn not_in(name: &str, file: &str, inside: &[&str]) -> Error {
     ))
 }
 
-/// the answer when the files it names are in place, from one read of data.lock and one plan,
-/// without holding the project; none when a sync must place them first. it reads the cache's
-/// records as status does, making no cache, so a job whose cache folder is gone or mistyped still
-/// gets the path of data in place.
+/// the answer when the files `path` names are in place, or none when a sync must place them
+/// first. it uses one read of data.lock and one plan and does not hold the project. it reads the
+/// cache's records as status does and makes no cache, so a job whose cache folder is gone or
+/// mistyped still gets the path of data that is in place.
 fn ready_path(
     context: &Context,
     project: &Project,
@@ -684,7 +689,7 @@ mod tests {
     }
 
     fn needed_in(manifest: &Manifest, name: &str) -> Vec<String> {
-        needed(manifest, name).into_iter().collect()
+        needed_datasets(manifest, name).into_iter().collect()
     }
 
     #[tokio::test(start_paused = true)]

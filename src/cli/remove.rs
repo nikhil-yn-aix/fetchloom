@@ -21,13 +21,13 @@ pub(super) async fn remove(context: &Context, args: Remove) -> Result<Report, Er
     if args.names.is_empty() {
         return Err(unnamed(context));
     }
-    let names = distinct(args.names);
+    let names = without_repeats(args.names);
     let project = find(context)?;
     let dry_run = args.dry.dry_run;
     let mut read = None;
     if !dry_run && let Ok((text, manifest)) = project.manifest() {
-        // the names first, so no yes is asked for a removal a typo then stops; asked before the
-        // project is held, so other runs never wait on the answer
+        // check the names first, so no yes is asked for a removal that a typo then stops, and
+        // before the project is held, so other runs never wait on the answer
         named(&manifest, &names)?;
         ask_import(context, &manifest, &names)?;
         read = Some((text, manifest));
@@ -39,7 +39,7 @@ pub(super) async fn remove(context: &Context, args: Remove) -> Result<Report, Er
     };
     let (text, mut kept) = read_again(&project, read)?;
     named(&kept, &names)?;
-    // one edit of data.toml for every name, which a stop between names ends with nothing written
+    // one edit of data.toml covers every name, so a stop between names leaves nothing written
     let updated = manifest::without_datasets(&text, &names, |at| {
         stop_for_tests(&context.stop, at);
         context.stop.check()
@@ -116,9 +116,9 @@ pub(super) async fn remove(context: &Context, args: Remove) -> Result<Report, Er
     })
 }
 
-/// what to do after removing `names`, the datasets of `gone`: commit, and what other clones do with
-/// their files. a fetched dataset's unchanged files go there with a sync, and an output's folder
-/// keeps its files everywhere.
+/// the hint for what to do after removing `names`, the datasets in `gone`: commit, and what other
+/// clones do with their files. a fetched dataset's unchanged files go from other clones on their
+/// next sync, and an output's folder keeps its files in every clone.
 fn next(project: &crate::project::Project, gone: &Manifest, names: &[String]) -> String {
     let commit = format!("commit {}", committed(project));
     let (outputs, fetched): (Vec<&String>, Vec<&String>) = names
@@ -148,7 +148,8 @@ fn next(project: &crate::project::Project, gone: &Manifest, names: &[String]) ->
     }
 }
 
-/// the folders of the outputs of `gone` that none of `folders`, those the removal lists, holds.
+/// the folders of the outputs in `gone` that none of `folders` holds. `folders` are the ones the
+/// removal lists.
 fn unlisted_outputs(gone: &Manifest, folders: &Folders) -> Vec<String> {
     gone.datasets
         .values()
@@ -157,8 +158,8 @@ fn unlisted_outputs(gone: &Manifest, folders: &Folders) -> Vec<String> {
         .collect()
 }
 
-/// data.toml as the project's hold finds it: `read` again when its text is the same as before
-/// the hold, else parsed anew.
+/// data.toml as the project's hold finds it. it is the earlier `read` when the text is unchanged
+/// since before the hold, and parsed anew otherwise.
 fn read_again(
     project: &Project,
     read: Option<(String, Manifest)>,
@@ -262,7 +263,7 @@ fn tell_unrecorded(output: &Output, unrecorded: &[(String, Vec<String>)], dry_ru
 }
 
 /// `asked` without the names given twice, in the order given.
-fn distinct(asked: Vec<String>) -> Vec<String> {
+fn without_repeats(asked: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::with_capacity(asked.len());
     asked
         .into_iter()
@@ -270,9 +271,9 @@ fn distinct(asked: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-/// refuses the first of `names` data.toml does not have; a path in the data folder is answered
-/// with the dataset it names or with `exclude`, and a name near none, given with others, with the
-/// command line that leaves it out.
+/// refuses the first of `names` that data.toml does not have. for a path in the data folder, the
+/// help names the dataset or `exclude`. for a name close to no dataset that was given with others,
+/// the help gives the command line that leaves it out.
 fn named(manifest: &Manifest, names: &[String]) -> Result<(), Error> {
     for name in names {
         known_with_rest(manifest, name, "", "remove", names).map_err(|error| {
@@ -347,21 +348,21 @@ fn stop_for_tests(stop: &Stop, at: usize) {
     }
 }
 
-/// what a removal of `names` asks first: the imports among them, whose files no source can give
-/// back once gc frees them from the cache. an output's files stay in its folder, so removing one
-/// asks nothing.
-struct Asked {
+/// the first question a removal of `names` asks: whether to remove the imports among them, since
+/// no source can give their files back once gc frees them from the cache. an output's files stay
+/// in its folder, so removing one asks nothing.
+struct ImportQuestion {
     /// the imports, listed.
     name: String,
-    /// why the removal asks, the question's first part.
+    /// why the removal asks, the first part of the question.
     why: String,
     question: String,
-    it: &'static str,
-    its: &'static str,
+    object_pronoun: &'static str,
+    possessive: &'static str,
 }
 
 /// the question a removal of `names` from `manifest` asks first, or none when it asks nothing.
-fn import_question(manifest: &Manifest, names: &[String]) -> Option<Asked> {
+fn import_question(manifest: &Manifest, names: &[String]) -> Option<ImportQuestion> {
     let imports: Vec<&str> = names
         .iter()
         .filter(|name| {
@@ -376,7 +377,7 @@ fn import_question(manifest: &Manifest, names: &[String]) -> Option<Asked> {
         return None;
     }
     let name = crate::units::listed(&imports, "and");
-    let (was, it, its) = if imports.len() == 1 {
+    let (was, object_pronoun, possessive) = if imports.len() == 1 {
         ("was", "it", "its")
     } else {
         ("were", "them", "their")
@@ -387,20 +388,20 @@ fn import_question(manifest: &Manifest, names: &[String]) -> Option<Asked> {
         .collect();
     let why = format!("{name} {was} imported from files, and no source can give them back");
     let question = format!(
-        "{why} once {} and the cache's copy are gone. remove {it} anyway?",
+        "{why} once {} and the cache's copy are gone. remove {object_pronoun} anyway?",
         crate::units::listed(&folders, "and")
     );
-    Some(Asked {
+    Some(ImportQuestion {
         name,
         why,
         question,
-        it,
-        its,
+        object_pronoun,
+        possessive,
     })
 }
 
-/// `remove --dry-run`'s word that the removal asks first, as `add --dry-run` gives its own,
-/// unless `--yes` answers it. `gone` holds the entries of `names`.
+/// `remove --dry-run`'s note that the removal asks first, as `add --dry-run` gives its own. it is
+/// left out when `--yes` answers the question. `gone` holds the entries of `names`.
 fn tell_would_ask(context: &Context, gone: &Manifest, names: &[String]) {
     if let Some(asked) = import_question(gone, names).filter(|_| !context.yes) {
         context.output.hint(&format!(
@@ -410,17 +411,18 @@ fn tell_would_ask(context: &Context, gone: &Manifest, names: &[String]) {
     }
 }
 
-/// asks before removing the imports among `names`; with nobody to ask it refuses, unless `--yes`.
+/// asks before removing the imports among `names`. with nobody to ask it refuses, unless `--yes`
+/// is given.
 fn ask_import(context: &Context, manifest: &Manifest, names: &[String]) -> Result<(), Error> {
     if context.yes {
         return Ok(());
     }
-    let Some(Asked {
+    let Some(ImportQuestion {
         name,
         why,
         question,
-        it,
-        its,
+        object_pronoun,
+        possessive,
     }) = import_question(manifest, names)
     else {
         return Ok(());
@@ -439,10 +441,10 @@ fn ask_import(context: &Context, manifest: &Manifest, names: &[String]) -> Resul
         ),
         None => Err(Error::new(
             Kind::Unconfirmed,
-            format!("{why}, so removing {it} needs a yes"),
+            format!("{why}, so removing {object_pronoun} needs a yes"),
         )
         .help(format!(
-            "answer yes at a terminal, or run `{}` once you keep {its} files elsewhere",
+            "answer yes at a terminal, or run `{}` once you keep {possessive} files elsewhere",
             crate::suggested::command(&format!("remove {} --yes", names.join(" ")))
         ))),
     }

@@ -63,11 +63,11 @@ def bootstrap(values, seed, resamples, level=.95):
 
 
 def sign_interval(values, level=.95):
-    """the exact distribution-free interval for the median of values, from order statistics: the
-    sign test's. with k the largest rank whose lower tail, P(Binomial(n, 1/2) <= k - 1), is at most
-    (1 - level) / 2, it is the k-th smallest value to the k-th largest, and it covers the true median
-    at least `level` of the time when the values are independent draws. None when n is too small to
-    reach the level, never a narrower interval."""
+    """the exact distribution-free interval for the median of values: the sign test's, read from the ordered
+    values. it runs from the k-th smallest to the k-th largest, with k the largest rank whose lower tail is
+    at most (1 - level) / 2. that tail is the chance that a Binomial(n, 1/2) count is at most k - 1. when
+    the values are independent draws, the interval covers the true median at least `level` of the time. it
+    is None when n is too small to reach the level, never a narrower interval."""
     ordered = sorted(values)
     n = len(ordered)
     rank = sign_rank(n, level)
@@ -75,8 +75,9 @@ def sign_interval(values, level=.95):
 
 
 def sign_rank(n, level=.95):
-    """the largest k whose lower tail, P(Binomial(n, 1/2) <= k - 1), is at most (1 - level) / 2, or 0
-    when no rank is: n is too small to reach the level."""
+    """the largest k whose lower tail is at most (1 - level) / 2, where the tail is the chance that a
+    Binomial(n, 1/2) count is at most k - 1. it is 0 when no rank qualifies, which means n is too small to
+    reach the level."""
     rank, below = 0, 0
     for position in range((n + 1) // 2):
         below += math.comb(n, position)
@@ -87,9 +88,10 @@ def sign_rank(n, level=.95):
 
 
 def paired(base, other, key="wall_seconds", *, level=.95, seed, resamples=RESAMPLES):
-    """other's runs over base's, rounds matched by number and both passed: how many pairs, the median
-    ratio, its exact sign-test interval at this level (None when the pairs are too few for it) and, for
-    description only, a paired percentile bootstrap 95% spread; None without a positive pair."""
+    """other's runs over base's, rounds matched by number and both passed. it gives the number of pairs, the
+    median ratio and its exact sign-test interval at this level, None when the pairs are too few for one.
+    for description only, it adds a paired percentile bootstrap 95% spread. the median ratio is None
+    without a positive pair."""
     pairs = [(value(base[n], key), value(other[n], key)) for n in sorted(base.keys() & other.keys())
              if base[n].get("status") == other[n].get("status") == "passed"]
     logs = [math.log(b) - math.log(a) for a, b in pairs if a is not None and b is not None and a > 0 and b > 0]
@@ -193,6 +195,7 @@ def table(results, threshold=THRESHOLD, min_pairs=MIN_PAIRS):
     """the results as a markdown table, ending with what a win requires."""
     lines = ["case | variant | metric | log median | ratio | 95% ratio interval | wins/n | ties | n log | missing/nonpositive | decision | failed (base/variant) | unmatched (base/variant)",
              "--- | --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- | ---: | ---:"]
+
     def cell(value):
         return f"{value:.6f}" if value is not None else "-"
     for result in results:

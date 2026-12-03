@@ -1,6 +1,8 @@
 import argparse
 import contextlib
+import hashlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -12,7 +14,10 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+import fixtures
 import lab
+import stubs
+import live
 import run
 import tools
 
@@ -51,7 +56,6 @@ class TimerTests(unittest.TestCase):
                             spawn.assert_not_called()
 
     def test_cli_deadlines_are_checked_before_lab_access(self):
-        import live
         for module in (run, live):
             for value in ("0", "-1", "nan", "inf"):
                 with self.subTest(module=module.__name__, value=value), \
@@ -174,7 +178,7 @@ class TimerTests(unittest.TestCase):
                  mock.patch.object(run.os, "wait4", side_effect=wait), \
                  mock.patch.object(run.os, "killpg", side_effect=[None, ProcessLookupError] if gone else None) as kill_group, \
                  mock.patch.object(run.os, "kill", side_effect=ProcessLookupError if gone else None) as kill_child, \
-                 mock.patch.object(run, "group", return_value=[987654, 987655]), \
+                 mock.patch.object(run, "group_members", return_value=[987654, 987655]), \
                  mock.patch.object(run.signal, "signal", side_effect=install), \
                  mock.patch.object(run.signal, "setitimer") as timer, \
                  mock.patch.object(run.time, "monotonic", side_effect=[100, 102, 110, 116, 117]), \
@@ -222,6 +226,45 @@ class TimerTests(unittest.TestCase):
             else:
                 self.assertEqual([round(delay, 6) for delay in delays[:2]], [.008, 5])
 
+    def test_a_command_part_way_gets_sigkill_for_its_whole_group_at_once_and_its_wait_status_must_say_so(self):
+        # the clock reads the start, the first deadline and each tick, the last one past the deadline when it is never part way
+        for readings, clock, timeout, status, sigkilled in (
+                ([False, False, True], [100, 100.01, 100.02, 100.03, 100.04], False, signal.SIGKILL, True),
+                # it ended on its own an instant before the kill reached it: killed, but not by SIGKILL
+                ([False, False, True], [100, 100.01, 100.02, 100.03, 100.04], False, 0, False),
+                # another signal ended it first
+                ([False, False, True], [100, 100.01, 100.02, 100.03, 100.04], False, signal.SIGTERM, False),
+                ([False, False, False], [100, 100.01, 100.02, 100.03, 121], True, signal.SIGKILL, False)):
+            handler, asked = {}, iter(readings + [readings[-1]] * 5)
+
+            def wait(*args):
+                for _ in range(len(readings)):
+                    handler[signal.SIGALRM](None, None)
+                return 987654, status, USAGE
+
+            with self.subTest(readings=readings, status=status), tempfile.TemporaryDirectory() as folder, \
+                 mock.patch.object(run.os, "posix_spawn", return_value=987654), \
+                 mock.patch.object(run.os, "wait4", side_effect=wait), \
+                 mock.patch.object(run.os, "killpg") as kill_group, mock.patch.object(run.os, "kill") as kill_child, \
+                 mock.patch.object(run.signal, "signal", side_effect=handler.__setitem__), \
+                 mock.patch.object(run.signal, "setitimer") as timer, \
+                 mock.patch.object(run.time, "monotonic", side_effect=itertools.chain(clock, itertools.repeat(clock[-1]))), \
+                 mock.patch.object(lab, "end_group") as ended:
+                root = Path(folder)
+                result = run.measure(["true"], root, {"PATH": "/usr/bin:/bin"}, root / "log", 20, kill_when=lambda: next(asked))
+            self.assertEqual((result["timeout"], result["interruption_sent"]), (timeout, False))
+            self.assertEqual(result["killed_after_seconds"] is not None, not timeout)
+            self.assertEqual(result["killed_by_sigkill"], sigkilled)
+            if timeout:
+                # never part way before the deadline: the usual ctrl-c
+                kill_group.assert_any_call(987654, signal.SIGINT)
+                continue
+            # the command's own group, GNU time included, is signalled directly, and nothing is sent to single processes
+            kill_group.assert_called_once_with(987654, signal.SIGKILL)
+            kill_child.assert_not_called()
+            self.assertEqual([call.args[1] for call in timer.call_args_list[1:3]], [run.POLL, run.POLL])
+            ended.assert_called_once_with(987654)
+
     def test_a_command_gone_by_its_deadline_is_not_a_timeout(self):
         handler = {}
 
@@ -247,7 +290,6 @@ class TimerTests(unittest.TestCase):
 
 class ProvenanceTests(unittest.TestCase):
     def test_metadata_identifies_bytes_at_a_reused_executable_path(self):
-        import hashlib
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "owned.json").write_text("{}")
@@ -288,7 +330,6 @@ class MetadataWriteTests(unittest.TestCase):
 
 class WarmTests(unittest.TestCase):
     def test_only_cold_scenarios_drop_the_page_cache(self):
-        import tools
 
         class Stub(tools.Tool):
             name = "stub"
@@ -304,7 +345,7 @@ class WarmTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "www").mkdir()
-            for scenario in ("s3", "s6", "s9"):
+            for scenario in ("s3", "s6"):
                 case = dict(id=scenario, profile="lan", quick=True, count=1, size=1, files=[], members=[],
                             key="key", server_dir=str(root / "www"))
                 with mock.patch.object(lab, "ROOT", root), mock.patch.object(lab, "forget_connections"), \
@@ -315,7 +356,7 @@ class WarmTests(unittest.TestCase):
                      mock.patch.object(run, "free_bytes", return_value=1), mock.patch.object(run.time, "sleep"):
                     run.one_run(Stub("unused"), case, root / "fs" / "ext4" / "work", root, 1, False, 30)
                 dropped[scenario] = drop.called
-        self.assertEqual(dropped, {"s3": True, "s6": False, "s9": False})
+        self.assertEqual(dropped, {"s3": True, "s6": False})
 
 
 class ManyVariantTests(unittest.TestCase):
@@ -333,7 +374,7 @@ class ManyVariantTests(unittest.TestCase):
                         files=[dict(name="payload.bin", size=3, url="https://lab.flb/payload.bin",
                                     sha256="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")])
             def measured(argv, cwd, env, logfile, *args, **kwargs):
-                dest = Path(cwd) / "data" / "f00000"
+                dest = Path(cwd) / "data" / "files"
                 dest.mkdir(parents=True)
                 (dest / "payload.bin").write_bytes(b"abc")
                 return dict(wall_seconds=1, user_seconds=1, sys_seconds=1, maxrss_bytes=1,
@@ -350,7 +391,7 @@ class ManyVariantTests(unittest.TestCase):
                 with mock.patch.object(sys, "argv", argv), mock.patch.object(lab, "ROOT", root), \
                      mock.patch.multiple(lab, require_root=mock.DEFAULT, profile=mock.DEFAULT, trees=mock.DEFAULT, live_offloads=mock.DEFAULT, Tree=Tree,
                                          drop_caches=mock.DEFAULT, forget_connections=mock.DEFAULT, flush=mock.DEFAULT), \
-                     mock.patch.object(lab, "pin_server", create=True, return_value={}), \
+                     stubs.isolated_run(), mock.patch.object(lab, "pin_server", create=True, return_value={}), \
                      mock.patch.object(run, "metadata", side_effect=metadata), \
                      mock.patch.object(run.os.path, "ismount", return_value=True), \
                      mock.patch.object(run.fixtures, "case_specs", return_value=[case]), \
@@ -404,7 +445,7 @@ class WholeRunTests(unittest.TestCase):
 
         def measured(argv, cwd, env, logfile, *args, **kwargs):
             # where fetchloom places the file, and where a downloader writes it
-            for folder in (Path(cwd) / "data" / "f00000", Path(cwd).parent / "project" / "data"):
+            for folder in (Path(cwd) / "data" / "files", Path(cwd).parent / "project" / "data"):
                 folder.mkdir(parents=True, exist_ok=True)
                 (folder / "payload.bin").write_bytes(b"abc")
             return dict(wall_seconds=1, user_seconds=1, sys_seconds=1, maxrss_bytes=1, exit_code=0, timeout=False)
@@ -416,7 +457,7 @@ class WholeRunTests(unittest.TestCase):
         with mock.patch.object(sys, "argv", argv), mock.patch.object(lab, "ROOT", root), \
              mock.patch.object(lab, "require_root"), mock.patch.object(lab, "profile"), \
              mock.patch.multiple(lab, trees=mock.DEFAULT, live_offloads=mock.DEFAULT, Tree=Tree), \
-             mock.patch.object(lab, "pin_server", pinned or mock.Mock(return_value={})), \
+             stubs.isolated_run(), mock.patch.object(lab, "pin_server", pinned or mock.Mock(return_value={})), \
              mock.patch.object(lab, "drop_caches"), mock.patch.object(lab, "forget_connections"), \
              mock.patch.object(run, "metadata", side_effect=lambda *args: dict(commands={}, orders=[], cases=[])), \
              mock.patch.object(run.os.path, "ismount", return_value=True), \
@@ -502,6 +543,30 @@ class WholeRunTests(unittest.TestCase):
         meta, rows = self.whole_run([dict(id="s1", profile="home")], "--control", "--rounds", "3")
         self.assertEqual(sorted({(row["tool"], max(r["round"] for r in rows if r["tool"] == row["tool"])) for row in rows}),
                          [("fetchloom", 3), ("fetchloom+control", 3)])
+
+
+class DefaultMatrixTests(unittest.TestCase):
+    def test_a_bare_run_is_the_documented_matrix_and_naming_scenarios_overrides_it(self):
+        cases = fixtures.case_specs(["lan"], ["s3", "s5", "s6"], False)
+        bare = run.arguments().parse_args(["--fetchloom", "/unused"])
+        self.assertEqual((bare.scenarios, bare.fs), (None, ["ext4", "xfs"]))
+        # ext4 runs every scenario, xfs the second project alone
+        bare.scenarios_named = False
+        self.assertEqual([case["id"] for case in run.cases_on(bare, "ext4", cases)], ["s3", "s5", "s6"])
+        self.assertEqual([case["id"] for case in run.cases_on(bare, "xfs", cases)], ["s5"])
+        # a named list is run as named, on either filesystem
+        bare.scenarios_named = True
+        self.assertEqual([case["id"] for case in run.cases_on(bare, "xfs", cases)], ["s3", "s5", "s6"])
+
+    def test_the_plan_of_a_bare_run_leaves_out_the_cut_cases_on_xfs(self):
+        cases = fixtures.case_specs(["lan"], ["s3", "s5", "s6"], True)
+        adapters = tools.available("/unused")
+        settings = dict(quick=True, rounds=None, no_warmup=False, comparators={})
+        everything = SimpleNamespace(fs=["ext4"], scenarios_named=True, **settings)
+        second_project = SimpleNamespace(fs=["xfs"], scenarios_named=True, **settings)
+        bare = SimpleNamespace(fs=["ext4", "xfs"], scenarios_named=False, **settings)
+        self.assertEqual(run.estimate(bare, adapters, cases),
+                         run.estimate(everything, adapters, cases) + run.estimate(second_project, adapters, [cases[1]]))
 
 
 class HelperTests(unittest.TestCase):
@@ -649,7 +714,7 @@ class HelperTests(unittest.TestCase):
         process = subprocess.Popen([sys.executable, "-c", child], process_group=0, stdout=subprocess.PIPE, text=True)
         try:
             self.assertEqual(process.stdout.readline(), "ready\n")
-            members = run.group(process.pid)
+            members = run.group_members(process.pid)
             self.assertIn(process.pid, members)
             self.assertEqual(len(members), 2)
             self.assertNotIn(os.getpid(), members)
@@ -676,7 +741,7 @@ class HelperTests(unittest.TestCase):
             # a process that ended between the listing and the read
             (proc / "16").mkdir()
             with mock.patch.object(run, "Path", lambda path: proc if path == "/proc" else Path(path)):
-                self.assertEqual(run.group(77), [12])
+                self.assertEqual(run.group_members(77), [12])
 
     def test_a_run_without_gnu_time_is_refused_before_it_starts(self):
         with mock.patch.object(run, "TIME", "/no/such/time"), mock.patch.object(run.os, "posix_spawn") as spawn, \
@@ -746,6 +811,50 @@ class OneRunTests(unittest.TestCase):
                               interruption_sent=False)])
         row = self.one_run(Downloader("unused"), measured, dict(self.case, id="s7", profile="home"))
         self.assertEqual(row["checks"], ["no expected outputs"])
+
+    def test_a_hard_kill_counts_only_when_sigkill_ended_the_first_attempt_after_the_server_served_it_file_bytes(self):
+        class Downloader(tools.Tool):
+            name = "downloader"
+
+            def command(self, scenario, workdir):
+                return ["true"]
+
+            def outputs(self, scenario, workdir):
+                return []
+
+        asked = []
+        none = "first attempt ended before enough of the file had arrived to kill it"
+        not_killed = "first attempt did not end by SIGKILL, its exit was 0"
+        unserved = "the server log shows no file bytes served to the first attempt"
+        for killed, sigkilled, served, problems in ((True, True, 3, []), (False, False, 3, [none]),
+                                                    (True, False, 3, [not_killed]), (True, True, 0, [unserved])):
+            asked.clear()
+
+            def measured(argv, cwd, env, log, timeout, **settings):
+                asked.append(settings)
+                first = len(asked) == 1
+                if first and killed:
+                    settings["kill_when"]()
+                if first and served:
+                    access = self.root / "access.jsonl"
+                    row_served = dict(request="GET /key/a.bin HTTP/1.1", status=200, bytes=served)
+                    access.write_text(access.read_text() + json.dumps(row_served) + "\n")
+                return dict(wall_seconds=3, user_seconds=4, sys_seconds=8, maxrss_bytes=5 if not first else None,
+                            exit_code=-9 if first and sigkilled else 0, timeout=False, interruption_sent=False,
+                            killed_after_seconds=7.0 if first and killed else None, killed_by_sigkill=first and sigkilled)
+
+            with self.subTest(killed=killed, sigkilled=sigkilled, served=served), \
+                 mock.patch.object(lab, "received_bytes", side_effect=[1000, 1600]):
+                row = self.one_run(Downloader("unused"), measured, dict(self.case, id="s14", profile="poor", size=1000))
+            self.assertEqual(row["checks"], ["no expected outputs", *problems])
+            self.assertEqual(row["status"], "failed")
+            arrival = asked[0]["kill_when"]
+            # half the file, counted from the client's counter when the first attempt starts, and no ctrl-c
+            self.assertEqual((arrival.wanted, arrival.base, "interrupt_after" in asked[0]), (500, 1000, False))
+            self.assertNotIn("kill_when", asked[1])
+            # the veth's count at the kill and the first attempt's file bytes are kept, and the unknown largest process is not
+            self.assertEqual((row["received_at_kill_bytes"], row["first_attempt_file_bytes"]), (600 if killed else None, served))
+            self.assertEqual((row["user_seconds"], row["maxrss_bytes"]), (8, 5))
 
     def test_a_run_has_a_cgroup_of_its_own_read_for_what_it_wrote_once_flushed(self):
         made, flushed = [], []
@@ -1083,7 +1192,7 @@ class MainPreparationTests(unittest.TestCase):
             with mock.patch.object(sys, "argv", argv), mock.patch.object(lab, "ROOT", root), \
                  mock.patch.object(lab, "require_root"), mock.patch.object(lab, "profile"), \
                  mock.patch.object(lab, "trees"), mock.patch.object(lab, "live_offloads", return_value={}), \
-                 mock.patch.object(lab, "pin_server", return_value={}), \
+                 stubs.isolated_run(), mock.patch.object(lab, "pin_server", return_value={}), \
                  mock.patch.object(run, "metadata", return_value=dict(commands={}, orders=[], cases=[])), \
                  mock.patch.object(run.os.path, "ismount", return_value=True), \
                  mock.patch.object(run.fixtures, "build", return_value=case), \
@@ -1149,7 +1258,7 @@ class MainRefusalTests(unittest.TestCase):
         said = io.StringIO()
         with mock.patch.object(sys, "argv", argv), mock.patch.object(lab, "ROOT", self.root), \
              mock.patch.object(lab, "require_root"), mock.patch.object(run.os.path, "ismount", return_value=mounted), \
-             mock.patch.object(lab, "exclusive"), mock.patch.object(lab, "pin_server", side_effect=AssertionError("the lab was used")), \
+             mock.patch.object(lab, "exclusive"), stubs.isolated_run(), mock.patch.object(lab, "pin_server", side_effect=AssertionError("the lab was used")), \
              contextlib.redirect_stderr(said), self.assertRaises(SystemExit) as stopped:
             run.main()
         self.assertEqual(stopped.exception.code, 2)
@@ -1168,12 +1277,6 @@ class MainRefusalTests(unittest.TestCase):
         frozen.write_text(json.dumps({"ext4/home/s2r": "curl"}))
         self.assertEqual(self.refused("--comparators", str(frozen)),
                          "run.py: error: curl, a comparator frozen for ext4/home/s2r, is not measured in it")
-        frozen.write_text(json.dumps({"ext4/lan/s5": "curl"}))
-        self.assertEqual(self.refused("--profiles", "lan", "--scenarios", "s5", "--comparators", str(frozen)),
-                         "run.py: error: curl, frozen for ext4/lan/s5, only describes it and is never a rival")
-        frozen.write_text(json.dumps({"ext4/lan/s5": ["pooch"]}))
-        self.assertEqual(self.refused("--profiles", "lan", "--scenarios", "s5", "--comparators", str(frozen)),
-                         "run.py: error: pooch, frozen for ext4/lan/s5, only describes it and is never a rival")
         frozen.write_text(json.dumps({"ext4/home/s2r": ["curl+sync"]}))
         self.assertEqual(self.refused("--comparators", str(frozen)),
                          "run.py: error: curl+sync, frozen for ext4/home/s2r, only describes it and is never a rival")

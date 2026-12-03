@@ -1,13 +1,29 @@
-import tempfile
+import contextlib
+import http.server
+import io
+import json
 import os
+from pathlib import Path
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
 import unittest
+from unittest import mock
+import urllib.request
+
+import lab
+import stubs
+import live
+import run
+import tools
 
 
 class LiveTests(unittest.TestCase):
     def test_live_checker_excludes_only_native_checksum_reports(self):
-        from pathlib import Path
-        import shutil
-        import live
         root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
         (root / "generated").mkdir(parents=True)
         try:
@@ -24,23 +40,18 @@ class LiveTests(unittest.TestCase):
             self.assertEqual(live.fingerprint(root / "value"), {"value": actual["value"]})
         finally:
             shutil.rmtree(root)
+
     def test_live_comparison_reports_layout_and_content_separately(self):
-        import live
         self.assertEqual(live.compare({"a": "1"}, {"x/a": "1"})["status"], "layout-difference")
         self.assertEqual(live.compare({"a": "1"}, {"a": "2"})["status"], "content-difference")
         self.assertEqual(live.compare({"a": "1"}, {"a": "1"})["status"], "identical")
         self.assertEqual(live.compare({}, {})["status"], "empty")
         self.assertEqual(live.compare({"a": "1", "b": "1"}, {"a": "1"})["status"], "content-difference")
 
+
 @unittest.skipUnless(os.environ.get("FL_BENCH_LIVE_CHECKS") == "1", "requires public-service access")
 class NativeIntegrityTests(unittest.TestCase):
     def check_client(self, service, message):
-        import live
-        import tools
-        import lab
-        import run
-        from pathlib import Path
-        import shutil
         dataset = live.catalog(service, True)
         dataset["expected_sha256"] = {item["name"]: "0" * 64 for item in dataset["files"]}
         work = lab.ROOT / "fs" / "ext4" / "negative-check"
@@ -65,6 +76,7 @@ class NativeIntegrityTests(unittest.TestCase):
     def test_kaggle_rejects_a_wrong_expected_hash(self):
         self.check_client("kaggle", "wrong SHA-256")
 
+
 class RecordTests(unittest.TestCase):
     def dataset(self):
         return dict(service="zenodo", tool="zenodo_get", ref="zenodo:1", native="1", select=[],
@@ -72,15 +84,6 @@ class RecordTests(unittest.TestCase):
                     expected_sha256={"input.bin": "digest"})
 
     def test_metadata_precedes_the_first_measured_command(self):
-        import contextlib
-        import io
-        import json
-        from pathlib import Path
-        import sys
-        from unittest import mock
-        import live
-        import lab
-        import run
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "owned.json").write_text("{}")
@@ -100,7 +103,7 @@ class RecordTests(unittest.TestCase):
             metadata = dict(commands={}, orders=[], cases=[], tool_versions={})
             with mock.patch.object(sys, "argv", ["live.py", "--fetchloom", "/unused", "--quick", "--services", "zenodo", "--out", str(out)]), \
                  mock.patch.object(lab, "ROOT", root), mock.patch.object(lab, "require_root"), \
-                 mock.patch.object(lab, "pin_server", return_value={}), \
+                 stubs.isolated_run(), mock.patch.object(lab, "pin_server", return_value={}), \
                  mock.patch.object(lab, "drop_caches"), mock.patch.object(run, "metadata", return_value=metadata), \
                  mock.patch.object(live, "versions", return_value={}), \
                  mock.patch.object(live, "catalog", return_value=self.dataset()), \
@@ -117,15 +120,9 @@ class RecordTests(unittest.TestCase):
 
     def whole_run(self, root, argv, **patches):
         """live.main with the lab, the services and the measuring stood in; its exit and output."""
-        import contextlib
-        import io
-        import sys
-        from unittest import mock
-        import lab
-        import live
-        import run
         metadata = dict(commands={}, orders=[], cases=[], tool_versions={})
-        stood = dict(pin_server=mock.patch.object(lab, "pin_server", return_value={}),
+        stood = dict(isolated=stubs.isolated_run(),
+                     pin_server=mock.patch.object(lab, "pin_server", return_value={}),
                      drop_caches=mock.patch.object(lab, "drop_caches"), flush=mock.patch.object(lab, "flush"),
                      metadata=mock.patch.object(run, "metadata", return_value=metadata),
                      versions=mock.patch.object(live, "versions", return_value={}),
@@ -146,11 +143,6 @@ class RecordTests(unittest.TestCase):
         return code, shown.getvalue(), told.getvalue()
 
     def test_a_run_skips_a_service_it_cannot_reach_and_compares_each_round(self):
-        import json
-        from pathlib import Path
-        from unittest import mock
-        import live
-        import run
 
         def catalog(service, quick):
             if service == "kaggle":
@@ -183,12 +175,41 @@ class RecordTests(unittest.TestCase):
         self.assertEqual([dataset["service"] for dataset in meta["datasets"]], ["zenodo"])
         self.assertEqual([order["tools"] for order in meta["orders"]], [[row["tool"] for row in rows[1:3]]])
 
+    def test_a_service_whose_own_tool_is_not_installed_is_skipped_with_that_reason_before_anything_is_fetched(self):
+        for installed in (None, "/usr/bin/aws"):
+            with self.subTest(installed=installed), mock.patch.object(live.shutil, "which", return_value=installed):
+                self.assertEqual(live.missing_client("awsopendata"),
+                                 None if installed else "aws is not installed, and this service's own tool is aws")
+                # the python clients come from the environment, not from the path
+                self.assertIsNone(live.missing_client("zenodo"))
+        said = "aws is not installed, and this service's own tool is aws"
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(live.shutil, "which", return_value=None):
+            root = Path(folder).resolve()
+            (root / "owned.json").write_text("{}")
+            out = root / "results"
+            code, shown, _ = self.whole_run(root, ["--quick", "--services", "awsopendata", "--out", str(out)],
+                                           catalog=mock.patch.object(live, "catalog", side_effect=AssertionError("fetched")),
+                                           measure=mock.patch.object(run, "measure", side_effect=AssertionError("a run was measured")))
+            rows = [json.loads(line) for line in (out / "runs.jsonl").read_text().splitlines()]
+        # the real run's service is missing its tool, so the run fails, though the row is a skip the renderer takes
+        self.assertEqual((code, rows), (1, [dict(kind="live", service="awsopendata", status="skipped", reason=said, quick=True)]))
+        self.assertEqual(shown, f"awsopendata: failed: {said}\n")
+        # a service outside the real run is only skipped
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(live.shutil, "which", return_value=None), \
+             mock.patch.dict(live.NATIVE_CLIENTS, {"figshare": "datahugger-cli"}):
+            root = Path(folder).resolve()
+            (root / "owned.json").write_text("{}")
+            code, shown, _ = self.whole_run(root, ["--quick", "--services", "figshare", "--out", str(root / "results")],
+                                            catalog=mock.patch.object(live, "catalog", side_effect=AssertionError("fetched")),
+                                            measure=mock.patch.object(run, "measure", side_effect=AssertionError("a run was measured")))
+        self.assertEqual((code, shown), (0, "figshare: skipped: datahugger-cli is not installed, and this service's own tool is datahugger-cli\n"))
+
+    def test_a_bare_live_run_takes_the_real_runs_services_and_a_named_one_takes_any(self):
+        self.assertEqual(live.arguments().parse_args(["--fetchloom", "/unused"]).services, list(live.RUN))
+        self.assertEqual(live.arguments().parse_args(["--fetchloom", "/unused", "--services", "figshare,dataverse"]).services,
+                         ["figshare", "dataverse"])
+
     def test_a_dataset_that_cannot_be_compared_is_reported_once_and_never_run(self):
-        import json
-        from pathlib import Path
-        from unittest import mock
-        import live
-        import run
         said = "datahugger fetches an ingested tabular file as its .tab conversion"
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
@@ -203,12 +224,6 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(shown, f"dataverse: skipped: {said}\n")
 
     def test_a_full_run_has_ten_rounds_in_alternating_order(self):
-        import json
-        from pathlib import Path
-        import random
-        from unittest import mock
-        import live
-        import run
 
         def measured(argv, work, env, logfile, *args, **kwargs):
             return dict(wall_seconds=1, exit_code=0, timeout=False)
@@ -250,9 +265,6 @@ class RecordTests(unittest.TestCase):
         self.assertEqual({live.abba(("a", "b"), 2, random.Random(seed))[0][0] for seed in range(20)}, {"a", "b"})
 
     def test_a_run_that_cannot_be_kept_apart_never_starts(self):
-        from pathlib import Path
-        from unittest import mock
-        import live
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
             out = root / "results"
@@ -271,12 +283,6 @@ class RecordTests(unittest.TestCase):
                     catalog.assert_not_called()
 
     def test_checker_exception_is_a_failed_record(self):
-        import json
-        from pathlib import Path
-        from unittest import mock
-        import live
-        import lab
-        import run
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             work = root / "work"
@@ -293,11 +299,6 @@ class RecordTests(unittest.TestCase):
 
 class RequestTests(unittest.TestCase):
     def test_a_request_names_the_benchmark_and_its_json_is_read(self):
-        import http.server
-        import threading
-        import urllib.request
-        from unittest import mock
-        import live
         agents = []
 
         class Answer(http.server.BaseHTTPRequestHandler):
@@ -329,10 +330,6 @@ class CatalogTests(unittest.TestCase):
     """each service's entry, from answers the rust source tests recorded from the services themselves."""
 
     def catalog(self, service, quick, answers, extra=(), edit=None):
-        import json
-        from pathlib import Path
-        from unittest import mock
-        import live
         sources = Path(live.__file__).resolve().parents[1] / "tests/fixtures/sources"
         asked = []
 
@@ -404,7 +401,6 @@ class CatalogTests(unittest.TestCase):
             self.catalog("figshare", True, answers)
 
     def test_dataverse_takes_original_files_by_folder_and_refuses_an_ingested_table_its_tool_fetches_another_way(self):
-        import live
         base = "https://dataverse.harvard.edu"
         answers = {base + "/api/datasets/:persistentId/?persistentId=doi:10.7910/DVN/TJCLKP": "dataverse/dataset.json"}
         # the full dataset holds a tabular file that dataverse ingested: fetchloom takes the original .tsv and datahugger the
@@ -428,23 +424,59 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(([item["name"] for item in smoke["files"]], smoke["select"], smoke["max_file_size"]),
                          (["code/language.py"], ["**/language.py"], 1024))
 
-    def test_the_real_run_leaves_out_the_service_whose_full_dataset_cannot_be_compared(self):
-        import live
-        self.assertEqual(live.RUN, ("zenodo", "huggingface", "kaggle"))
-        self.assertIn("dataverse", live.SERVICES)
+    def listed(self, pages, bucket, prefix):
+        """live.list_objects over recorded answers, with the urls it asked."""
+        sources = Path(live.__file__).resolve().parents[1] / "tests/fixtures/sources/bucket"
+        asked, answers = [], iter(pages)
+
+        def get_text(url):
+            asked.append(url)
+            return (sources / next(answers)).read_text()
+
+        with mock.patch.object(live, "get_text", side_effect=get_text):
+            return live.list_objects(bucket, prefix), asked
+
+    def test_a_public_bucket_is_listed_page_by_page_and_folder_marks_are_left_out(self):
+        sources = Path(live.__file__).resolve().parents[1] / "tests/fixtures/sources/bucket"
+        objects, asked = self.listed(["openneuro-page1.xml", "openneuro-page2.xml"], "openneuro.org", "ds000001/")
+        self.assertEqual(asked, ["https://openneuro.org.s3.amazonaws.com/?list-type=2&encoding-type=url&prefix=ds000001/",
+                                 "https://openneuro.org.s3.amazonaws.com/?list-type=2&encoding-type=url&prefix=ds000001/"
+                                 "&continuation-token=1a626583KTlgb7ONlPzl9YLS39I6ZpxwWL65%2Fcvpy0Frgusxmb5cxvg%3D%3D"])
+        self.assertEqual(objects[0], ("ds000001/.datalad/.gitattributes", 132, "1beeac62f1ded905f45c6d6d20a4688b"))
+        self.assertIn(("ds000001/CHANGES", 286, "54904bf147105d8c8d2ef5903eeaadad"), objects)
+        keys = [key for page in ("openneuro-page1.xml", "openneuro-page2.xml")
+                for key in re.findall("<Key>([^<]*)</Key>", (sources / page).read_text())]
+        self.assertEqual([key for key, _, _ in objects], [key for key in keys if not key.endswith("/")])
+
+    def test_the_open_data_prefix_is_every_object_with_its_md5_and_a_smoke_run_takes_the_headers_alone(self):
+        sentinel = "sentinel-s2-l2a-cogs/1/C/CV/2018/10/S2B_1CCV_20181004_0_L2A/"
+        with mock.patch.object(live, "BUCKET", "sentinel-cogs"), mock.patch.object(live, "PREFIX", sentinel):
+            with mock.patch.object(live, "get_text", return_value=(Path(live.__file__).resolve().parents[1]
+                                                                   / "tests/fixtures/sources/bucket/sentinel.xml").read_text()):
+                entry = live.catalog("awsopendata", False)
+                with self.assertRaisesRegex(ValueError, "no matching files"):
+                    live.catalog("awsopendata", True)
+        self.assertEqual((entry["ref"], entry["native"], entry["tool"], entry["select"]),
+                         (f"s3://sentinel-cogs/{sentinel}", f"s3://sentinel-cogs/{sentinel}", "aws", []))
+        by_name = {item["name"]: item for item in entry["files"]}
+        self.assertEqual(by_name["AOT.tif"], dict(name="AOT.tif", size=50510, checksum="md5:2e24c2ee324ea478f2f272dbd3f5ce69",
+                                                  url=f"https://sentinel-cogs.s3.amazonaws.com/{sentinel}AOT.tif"))
+        # an ETag with a dash is a multipart upload's, and no MD5 of the bytes
+        self.assertEqual((len(entry["files"]), by_name["B02.tif"]["checksum"]), (21, None))
+        self.assertEqual(entry["bytes"], sum(item["size"] for item in entry["files"]))
+
+    def test_the_real_run_leaves_out_the_services_that_do_not_fit_its_budget_or_cannot_be_compared(self):
+        self.assertEqual(live.RUN, ("zenodo", "huggingface", "kaggle", "awsopendata"))
+        self.assertTrue({"dataverse", "figshare"} <= set(live.SERVICES) - set(live.RUN))
 
 
 class ClientTests(unittest.TestCase):
     def setUp(self):
-        from pathlib import Path
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.work = Path(folder.name)
 
     def test_the_reference_copy_must_have_the_size_and_checksum_the_api_gave(self):
-        import io
-        from unittest import mock
-        import live
 
         def request(url):
             return io.BytesIO(b"abc")
@@ -463,8 +495,6 @@ class ClientTests(unittest.TestCase):
                         live.reference(dataset, folder)
 
     def test_each_client_gets_the_selection_and_the_check_it_offers(self):
-        import lab
-        import live
         output = str(self.work / "output")
         zenodo = dict(service="zenodo", ref="zenodo:1", native="1", select=["*.csv", "*.md"])
         self.assertEqual(live.command("fetchloom", zenodo, self.work, "/bin/fetchloom"),
@@ -483,6 +513,20 @@ class ClientTests(unittest.TestCase):
         script = (self.work / "download.py").read_text()
         self.assertIn("kagglehub.dataset_download('uciml/iris/versions/2', path='Iris.csv')", script)
         self.assertIn(f"if actual != {'e' * 64!r}:\n    raise ValueError('downloaded file has wrong SHA-256')", script)
+        # aws checks no hash of its own, and its requests are held to 4 by a config file, as the other tools' flags hold theirs
+        aws = dict(service="awsopendata", ref="s3://bucket/key/", native="s3://bucket/key/", select=["*.hea"],
+                   expected_sha256={"a.hea": "d" * 64})
+        self.assertEqual(live.command("fetchloom", aws, self.work, "/bin/fetchloom"),
+                         ["/bin/fetchloom", "-q", "--yes", "get", "s3://bucket/key/", "--no-extract", "--dir", output, "--select", "*.hea"])
+        self.assertEqual(live.command("aws", aws, self.work, "/bin/fetchloom"), ["bash", str(self.work / "command.sh")])
+        self.assertEqual((self.work / "command.sh").read_text().splitlines()[1:],
+                         [f"aws s3 cp --recursive --no-sign-request --only-show-errors --exclude '*' --include '*.hea' s3://bucket/key/ {output}",
+                          f"sha256sum -c {self.work / 'SHA256SUMS'}"])
+        self.assertEqual((self.work / "SHA256SUMS").read_text(), f"{'d' * 64}  {output}/a.hea\n")
+        self.assertEqual((self.work / "aws-config").read_text(), "[default]\ns3 =\n  max_concurrent_requests = 4\n")
+        # the whole prefix takes no filter
+        live.command("aws", dict(aws, select=[]), self.work, "/bin/fetchloom")
+        self.assertNotIn("--include", (self.work / "command.sh").read_text())
         for service, prelude in [("figshare", False), ("dataverse", True)]:
             with self.subTest(service):
                 dataset = dict(service=service, native="10.1/x", select=[], max_file_size=1024)
@@ -493,9 +537,6 @@ class ClientTests(unittest.TestCase):
                 self.assertEqual("'User-Agent': 'fetchloom-benchmark/1 datahugger/0.13'" in script, prelude)
 
     def test_each_python_client_reports_its_version_once_or_why_it_has_none(self):
-        import subprocess
-        from unittest import mock
-        import live
         asked = []
 
         def version(argv, **_):
@@ -512,13 +553,13 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(len(asked), 3)
         with mock.patch.object(live.subprocess, "check_output", side_effect=FileNotFoundError):
             self.assertEqual(live.versions(["zenodo"]), {"zenodo_get": "no python env"})
+        # the aws cli is no python package: its own --version, or why it has none
+        with mock.patch.object(live.subprocess, "check_output", return_value="aws-cli/2.17.0 Python/3.12.3 Linux/6.8 exe/x86_64\n"):
+            self.assertEqual(live.versions(["awsopendata"]), {"aws": "aws-cli/2.17.0 Python/3.12.3 Linux/6.8 exe/x86_64"})
+        with mock.patch.object(live.subprocess, "check_output", side_effect=FileNotFoundError("no aws")):
+            self.assertEqual(live.versions(["awsopendata"]), {"aws": "unavailable: no aws"})
 
     def test_an_anonymous_kaggle_refusal_is_a_skip_not_a_failure(self):
-        import json
-        from unittest import mock
-        import lab
-        import live
-        import run
         dataset = dict(service="kaggle", native="uciml/iris/versions/2", select=["Iris.csv"], quick=True,
                        expected_sha256={"Iris.csv": "e" * 64}, bytes=5107)
 
@@ -538,6 +579,26 @@ class ClientTests(unittest.TestCase):
             self.assertEqual((row["status"], "reason" in row), ("failed", False))
         self.assertEqual([json.loads(line)["status"] for line in (self.work / "runs.jsonl").read_text().splitlines()],
                          ["skipped", "failed"])
+
+    def test_the_aws_cli_runs_with_its_own_config_for_4_requests_and_no_keys(self):
+        dataset = dict(service="awsopendata", ref="s3://b/k/", native="s3://b/k/", tool="aws", select=[], quick=False,
+                       expected_sha256={"a.hea": "d" * 64}, bytes=1)
+        seen = []
+
+        def measured(argv, work, env, logfile, *args, **kwargs):
+            seen.append((env, (work / "aws-config").read_text()))
+            return dict(wall_seconds=1, exit_code=0, timeout=False)
+
+        with mock.patch.object(lab, "drop_caches"), mock.patch.object(run, "measure", side_effect=measured), \
+             mock.patch.object(run, "free_bytes", return_value=100), mock.patch.object(live.lab, "flush"), \
+             mock.patch.dict(live.os.environ, {"AWS_ACCESS_KEY_ID": "key", "AWS_PROFILE": "work"}):
+            row = live.one_run("aws", dataset, self.work / "work", self.work, 1, "/bin/fetchloom", dict(commands={}), 30)
+        env, config = seen[0]
+        self.assertIn("max_concurrent_requests = 4", config)
+        self.assertEqual(env["AWS_CONFIG_FILE"], str(self.work / "work" / "aws-config"))
+        # a key of this machine's never reaches it, and the cli does not ask the machine's metadata service for one
+        self.assertEqual((env.get("AWS_ACCESS_KEY_ID"), env.get("AWS_PROFILE"), env["AWS_EC2_METADATA_DISABLED"]), (None, None, "true"))
+        self.assertEqual(row["environment"]["AWS_CONFIG_FILE"], env["AWS_CONFIG_FILE"])
 
 
 if __name__ == "__main__":

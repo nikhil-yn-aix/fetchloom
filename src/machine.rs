@@ -74,7 +74,7 @@ impl Machine {
         self.memory.filter(|_| self.memory_in_cgroup)
     }
 
-    /// the refusal of a run whose open-file limit is below [`LEAST_OPEN_FILES`], which a shell
+    /// the refusal of a run whose open-file limit is below `LEAST_OPEN_FILES`, which a shell
     /// cannot raise once it is the hard limit.
     #[cfg_attr(
         not(unix),

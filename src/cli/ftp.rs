@@ -9,9 +9,9 @@ use crate::error::{Error, Kind};
 use crate::net::{Fetch, Probed};
 use crate::shown::Shown;
 
-/// the https link the ftp link `typed` stands for, as `ftp://ftp.ncbi.nlm.nih.gov/geo/x` gives
-/// `https://ftp.ncbi.nlm.nih.gov/geo/x`: the same host and path, on https's own port, since an
-/// ftp server's port is not its web server's. none for any other link.
+/// the https link that stands for the ftp link `typed`, or none when `typed` is not an ftp link.
+/// it keeps the host and path and drops the port, since an ftp port is not a web port.
+/// `ftp://ftp.ncbi.nlm.nih.gov/geo/x` gives `https://ftp.ncbi.nlm.nih.gov/geo/x`.
 pub(in crate::cli) fn https_of(typed: &str) -> Option<Url> {
     let ftp = Url::parse(typed.trim()).ok()?;
     if ftp.scheme() != "ftp" {
@@ -28,9 +28,9 @@ pub(in crate::cli) fn https_of(typed: &str) -> Option<Url> {
     Some(https)
 }
 
-/// the link `add` or `get` asks for `typed`: `typed` itself, or for an ftp link its https link,
-/// once one request with no retry finds that the host serves it, which the output then says.
-/// offline or in mirror-only mode no request may go, so the https link is taken as it is.
+/// the link `add` or `get` should use for `typed`. an ftp link becomes its https link once one
+/// request, with no retry, finds that the host serves it, and the output says so. offline or in
+/// mirror-only mode no request is sent, so the https link is used as it is.
 ///
 /// # Errors
 ///

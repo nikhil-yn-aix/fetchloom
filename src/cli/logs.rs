@@ -28,20 +28,20 @@ impl Logs {
 }
 
 pub(super) fn start(level: Level, color: bool, var: Var<'_>) -> Logs {
-    let filter = filter(level, var);
+    let stderr = stderr_filter(level, var);
     let timeline = var("FETCHLOOM_TRACE")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    let kept = kept(var);
-    if filter.is_none() && timeline.is_none() && kept.is_none() {
+    let test_log = test_log_file(var);
+    if stderr.is_none() && timeline.is_none() && test_log.is_none() {
         return Logs {
             on_stderr: false,
             _timeline: None,
             refused: None,
         };
     }
-    let on_stderr = filter.is_some();
-    let logs = filter.map(|filter| {
+    let on_stderr = stderr.is_some();
+    let logs = stderr.map(|filter| {
         tracing_subscriber::fmt::layer()
             .with_writer(std::io::stderr)
             .with_ansi(color)
@@ -66,12 +66,12 @@ pub(super) fn start(level: Level, color: bool, var: Var<'_>) -> Logs {
                 .writer(file)
                 .include_args(true)
                 .build();
-            let ours = Targets::new().with_target("fetchloom", LevelFilter::TRACE);
-            (Some(layer.with_filter(ours)), Some(guard))
+            let fetchloom_only = Targets::new().with_target("fetchloom", LevelFilter::TRACE);
+            (Some(layer.with_filter(fetchloom_only)), Some(guard))
         }
         None => (None, None),
     };
-    let kept = kept.map(|file| {
+    let test_log = test_log.map(|file| {
         tracing_subscriber::fmt::layer()
             .with_writer(std::sync::Mutex::new(file))
             .with_ansi(false)
@@ -81,7 +81,7 @@ pub(super) fn start(level: Level, color: bool, var: Var<'_>) -> Logs {
     let _ = tracing_subscriber::registry()
         .with(logs)
         .with(timeline)
-        .with(kept)
+        .with(test_log)
         .try_init();
     Logs {
         on_stderr,
@@ -90,16 +90,17 @@ pub(super) fn start(level: Level, color: bool, var: Var<'_>) -> Logs {
     }
 }
 
-/// what stderr logs: `FETCHLOOM_LOG` read as a filter, else debug events at `-vv`, or none. other
-/// crates log warnings and errors alone, as below that `cookie_store` logs each cookie set.
-fn filter(level: Level, var: Var<'_>) -> Option<Targets> {
-    let asked = var("FETCHLOOM_LOG")
+/// the filter for what stderr logs: `FETCHLOOM_LOG` read as a filter, else debug events at `-vv`,
+/// else none. other crates are capped at warnings, since below that `cookie_store` logs each
+/// cookie set.
+fn stderr_filter(level: Level, var: Var<'_>) -> Option<Targets> {
+    let requested = var("FETCHLOOM_LOG")
         .and_then(|value| value.to_str()?.parse::<Targets>().ok())
         .or_else(|| {
             (level >= Level::Debug)
                 .then(|| Targets::new().with_target("fetchloom", LevelFilter::DEBUG))
         })?;
-    let ours = [
+    let fetchloom_level = [
         tracing::Level::TRACE,
         tracing::Level::DEBUG,
         tracing::Level::INFO,
@@ -107,29 +108,29 @@ fn filter(level: Level, var: Var<'_>) -> Option<Targets> {
         tracing::Level::ERROR,
     ]
     .into_iter()
-    .find(|event| asked.would_enable("fetchloom", event))
+    .find(|event| requested.would_enable("fetchloom", event))
     .map_or(LevelFilter::OFF, LevelFilter::from_level);
-    let capped = asked
+    let limited = requested
         .iter()
-        .fold(Targets::new(), |capped, (target, level)| {
+        .fold(Targets::new(), |limited, (target, level)| {
             let fetchloom = target == "fetchloom" || target.starts_with("fetchloom::");
             let level = if fetchloom {
                 level
             } else {
                 level.min(LevelFilter::WARN)
             };
-            capped.with_target(target, level)
+            limited.with_target(target, level)
         })
-        .with_target("fetchloom", ours);
-    Some(match asked.default_level() {
-        Some(level) => capped.with_default(level.min(LevelFilter::WARN)),
-        None => capped,
+        .with_target("fetchloom", fetchloom_level);
+    Some(match requested.default_level() {
+        Some(level) => limited.with_default(level.min(LevelFilter::WARN)),
+        None => limited,
     })
 }
 
-/// in a debug build, the file `FETCHLOOM_TEST_LOG` names, which gets the debug log as it happens,
-/// an event a write, so a test that ends a stuck run can show where it waited.
-fn kept(var: Var<'_>) -> Option<std::fs::File> {
+/// in a debug build, the file named by `FETCHLOOM_TEST_LOG`. each debug event is written to it as
+/// it happens, so a test that ends a stuck run can show where it waited.
+fn test_log_file(var: Var<'_>) -> Option<std::fs::File> {
     if !cfg!(debug_assertions) {
         return None;
     }
@@ -159,15 +160,15 @@ mod tests {
         }
     }
 
-    /// whatever `FETCHLOOM_LOG` asks, other crates log their warnings and errors alone, since
-    /// below that `cookie_store` logs each cookie a server sets; fetchloom's own log as asked.
+    /// other crates log only warnings and errors, whatever `FETCHLOOM_LOG` asks, since
+    /// `cookie_store` logs each cookie a server sets. fetchloom's own events follow the filter.
     #[test]
     fn other_crates_log_warnings_alone_whatever_the_filter_asks() {
         use tracing::Level as Event;
 
         let asked = |log: &str| {
             let log = OsString::from(log);
-            filter(Level::Normal, &|name| {
+            stderr_filter(Level::Normal, &|name| {
                 (name == "FETCHLOOM_LOG").then(|| log.clone())
             })
             .unwrap()
@@ -196,7 +197,7 @@ mod tests {
         assert!(!narrow.would_enable("fetchloom::net::site", &Event::TRACE));
         assert!(narrow.would_enable("fetchloom::cli", &Event::TRACE));
         assert!(!asked("cookie_store=debug").would_enable("fetchloom", &Event::ERROR));
-        let default = filter(Level::Debug, &|_| None).unwrap();
+        let default = stderr_filter(Level::Debug, &|_| None).unwrap();
         assert!(default.would_enable("fetchloom::net", &Event::DEBUG));
         assert!(!default.would_enable("hyper::proto", &Event::WARN));
     }

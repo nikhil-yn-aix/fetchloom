@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 
 import lab
+import run
 import tools
 
 
@@ -18,8 +19,10 @@ class EnvironmentTests(unittest.TestCase):
                          DATALAD_RUNTIME_MAX_ANNEX_JOBS="1", DVC_CACHE_DIR="/foreign/dvc", POOCH_CACHE="/foreign/pooch")
         with mock.patch.dict(lab.os.environ, inherited, clear=True):
             env = lab.environment()
-        for name in inherited.keys() - {"PATH"}:
+        for name in inherited.keys() - {"PATH", "CURL_CA_BUNDLE"}:
             self.assertNotIn(name, env)
+        # every tool reads its roots from the lab's own file, in place of whatever the shell named
+        self.assertEqual({env[name] for name in lab.TRUST_SETTINGS}, {str(lab.bundle())})
         self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
         self.assertEqual(env["GIT_CONFIG_GLOBAL"], "/dev/null")
 
@@ -49,7 +52,6 @@ class EnvironmentTests(unittest.TestCase):
             case = dict(id="s1", files=[])
             tools.Curl("unused").command(case, root)
             self.assertIn("curl -q --parallel", (root / "command.sh").read_text())
-
 
 
 class FlushTests(unittest.TestCase):
@@ -93,7 +95,6 @@ class FlushTests(unittest.TestCase):
         return flushed
 
     def test_every_run_writes_out_its_test_filesystems_and_then_the_disk_under_their_images(self):
-        import run
         # writing out a test filesystem dirties its image, so the images' disk goes last; a warm run
         # needs both layers too, or a fsync it times waits on what the image holds unwritten
         self.assertEqual(self.flushed(lambda: lab.drop_caches(())), [2, 3, 1])

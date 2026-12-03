@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+from email.utils import formatdate
 import errno
 import hashlib
 import io
@@ -7,24 +8,28 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
+import urllib.error
+import urllib.request
 
 import fixtures
 import lab
+import stubs
+import live
+import run
 import tools
 
 
 class LabPathTests(unittest.TestCase):
     def paths(self, **settings):
-        import json
-        from pathlib import Path
-        import subprocess
-        import sys
         env = {key: value for key, value in os.environ.items()
                if key not in ("FL_BENCH_ROOT", "FL_BENCH_VENV")}
         env.update(settings)
@@ -52,7 +57,6 @@ with tempfile.TemporaryDirectory() as folder:
                           "/data/venv/bin/python", "/data/venv/bin/python", "/data/venv/bin/zenodo_get"])
 
     def test_lab_path_aliases_resolve_before_lifecycle_and_output_checks(self):
-        from pathlib import Path
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             actual = root / "actual"
@@ -80,13 +84,14 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(sorted((c["id"], c["profile"]) for c in cases),
                          sorted([("s1", "home"), ("s1", "poor"), ("s2r", "home"), ("s2r", "poor"), ("s3", "lan"),
                                  ("s4", "home"), ("s5", "lan"), ("s6", "lan"), ("s7", "home"), ("s8", "home"),
-                                 ("s9", "lan"), ("s10", "home"), ("s11", "lan"), ("s12", "home"), ("s13", "local")]))
+                                 ("s10", "home"), ("s11", "lan"), ("s12", "home"), ("s13", "local"), ("s14", "poor")]))
         sized = {(c["id"], c["profile"]): (c["count"], c["size"]) for c in cases}
         self.assertEqual(sized["s1", "home"], (1, 256 * 1024 * 1024))
         # the poor link's sizes come from the runs measured on its loss
         self.assertEqual(sized["s1", "poor"], (1, 4 * 1024 * 1024))
         self.assertEqual(sized["s7", "home"], sized["s1", "home"])
         self.assertEqual(sized["s10", "home"], sized["s1", "home"])
+        self.assertEqual(sized["s14", "poor"], sized["s1", "poor"])
         self.assertEqual(sized["s2r", "home"], (1000, 102400))
         self.assertEqual(sized["s2r", "poor"], (50, 102400))
         self.assertEqual(sized["s3", "lan"], (10000, 4096))
@@ -98,17 +103,17 @@ class FixtureTests(unittest.TestCase):
         shrunk = {(c["id"], c["profile"]): (c["count"], c["size"]) for c in fixtures.case_specs(["poor", "home"], ["s1", "s2r"], False, .5)}
         self.assertEqual(shrunk, {("s1", "poor"): (1, 2 * 1024 * 1024), ("s2r", "poor"): (25, 102400),
                                   ("s1", "home"): sized["s1", "home"], ("s2r", "home"): sized["s2r", "home"]})
-        # the resume keeps its whole file in a smoke run
-        quick = {(c["id"], c["profile"]): c["size"] for c in fixtures.case_specs(list(lab.PROFILES), ["s1", "s7", "s10"], True)}
+        # a broken download keeps its whole file in a smoke run
+        quick = {(c["id"], c["profile"]): c["size"] for c in fixtures.case_specs(list(lab.PROFILES), ["s1", "s7", "s10", "s14"], True)}
         self.assertEqual(quick, {("s1", "home"): 2 * 1024 * 1024, ("s1", "poor"): 2 * 1024 * 1024,
-                                 ("s7", "home"): 256 * 1024 * 1024, ("s10", "home"): 256 * 1024 * 1024})
+                                 ("s7", "home"): 256 * 1024 * 1024, ("s10", "home"): 256 * 1024 * 1024,
+                                 ("s14", "poor"): 4 * 1024 * 1024})
 
-    def test_the_compressed_archive_runs_at_home_and_the_large_no_op_on_lan(self):
-        cases = fixtures.case_specs(["lan", "home"], ["s8", "s9"], False)
-        self.assertEqual([(c["profile"], c["id"], c["base"]) for c in cases], [("lan", "s9", "s3"), ("home", "s8", "s8")])
-        [tiny] = fixtures.case_specs(["lan"], ["s3"], False)
-        self.assertEqual((cases[0]["count"], cases[0]["size"]), (tiny["count"], tiny["size"]))
-        self.assertEqual(cases[0]["size"], 4096)
+    def test_the_second_project_and_the_no_op_run_over_the_files_of_the_many_files_job(self):
+        cases = fixtures.case_specs(["lan", "home"], ["s2r", "s5", "s6"], False)
+        self.assertEqual([(c["profile"], c["id"], c["base"]) for c in cases],
+                         [("lan", "s5", "s2r"), ("lan", "s6", "s2r"), ("home", "s2r", "s2r")])
+        self.assertEqual({(c["count"], c["size"]) for c in cases}, {(1000, 102400)})
 
     def test_shaping_splits_roundtrip_and_limits_server(self):
         client, server = lab.shaping("home")
@@ -139,8 +144,6 @@ class FixtureTests(unittest.TestCase):
                                "rate", "10mbit", "limit", "959"]])
 
     def test_a_link_drop_comes_back_and_never_outlives_its_run(self):
-        import threading
-        import time
 
         def watched(fail=None):
             steps, dropped = [], threading.Event()
@@ -192,13 +195,22 @@ class FixtureTests(unittest.TestCase):
             events.append((profile, on))
 
         drop = lab.LinkDrop("home", after=0, length=0)
-        with mock.patch.object(lab, "blackhole", side_effect=hole), mock.patch.object(lab.LinkDrop, "received", return_value=None):
+        with mock.patch.object(lab, "blackhole", side_effect=hole), mock.patch.object(lab, "received_bytes", return_value=None):
             drop.begin(start, anchor)
             drop.thread.join(30)
             drop.end()
         # it looked until the command's own work began, and only then dropped the link
         self.assertEqual(events, [("looked", False), ("looked", False), ("looked", True), ("home", True), ("home", False)])
         self.assertEqual(drop.record["anchor_at"], 0)
+
+    def test_a_download_is_part_way_once_the_client_has_received_that_many_bytes_since_it_began(self):
+        for readings, base, said, seen in (([1499, 1500, 9000], 500, [False, True, True], 8500),
+                                           ([None, 1500], 500, [False, True], 1000), ([9000], None, [False], None)):
+            with mock.patch.object(lab, "received_bytes", side_effect=[base, *readings]):
+                arrival = lab.Arrival(1000)
+                self.assertEqual([arrival() for _ in readings], said, readings)
+                # the count at the last look is kept, for the row to record
+                self.assertEqual(arrival.seen, seen)
 
     def test_a_tool_is_idle_from_the_links_return_until_it_receives_again(self):
         # the client's counter when the link came back, then a packet or two, then the download moving
@@ -215,7 +227,7 @@ class FixtureTests(unittest.TestCase):
                 return value
 
             with mock.patch.object(lab, "blackhole"), mock.patch.object(lab.LinkDrop, "POLL", 0), \
-                 mock.patch.object(lab.LinkDrop, "received", side_effect=reading):
+                 mock.patch.object(lab, "received_bytes", side_effect=reading):
                 drop.begin(time.monotonic())
                 drop.thread.join(30)
                 drop.end()
@@ -225,7 +237,6 @@ class FixtureTests(unittest.TestCase):
             self.assertIsNone(drop.record["error"])
 
     def test_forgetting_connections_resets_only_the_lab(self):
-        from unittest import mock
         server_flush = ["ip", "-n", lab.NS, "tcp_metrics", "flush", "all"]
         for shown, wanted in (("10.0.0.5 age 3sec rtt 90us\n10.77.0.2 age 1sec rtt 300us\n",
                                [server_flush, ["ip", "tcp_metrics", "flush", lab.SERVER_ADDRESS]]),
@@ -236,11 +247,9 @@ class FixtureTests(unittest.TestCase):
             self.assertEqual([c.args[0] for c in call.call_args_list], wanted)
 
 
-
 class MeasurementTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("FL_BENCH_LAB_CHECKS") == "1", "needs a set-up lab")
     def test_a_profile_without_a_rate_drops_the_last_cap(self):
-        import subprocess
         def server_shaping():
             return subprocess.check_output(["ip", "netns", "exec", lab.NS, "tc", "qdisc", "show", "dev",
                                             lab.SERVER, "root"], text=True).split()
@@ -256,10 +265,6 @@ class MeasurementTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("FL_BENCH_LAB_CHECKS") == "1", "needs a set-up lab")
     def test_server_answers_a_later_if_modified_since_with_not_modified(self):
         # curl -z sends the local file's time, which is when it was downloaded, not the server's time
-        from email.utils import formatdate
-        import time
-        import urllib.error
-        import urllib.request
         path = lab.ROOT / "www" / "if-modified-since"
         path.write_text("fl-bench\n")
         try:
@@ -274,7 +279,6 @@ class MeasurementTests(unittest.TestCase):
             path.unlink()
 
     def test_environment_inherits_no_keys_or_settings(self):
-        from unittest import mock
         inherited = dict(PATH="/usr/bin", LANG="C.UTF-8", HF_TOKEN="hf_x", HUGGING_FACE_HUB_TOKEN="hf_y",
                          ZENODO_TOKEN="z", KAGGLE_KEY="k", KAGGLE_CONFIG_DIR="/k", NETRC="/n",
                          DATAVERSE_API_TOKEN="d", AWS_SECRET_ACCESS_KEY="a", FETCHLOOM_JOBS="1",
@@ -291,8 +295,6 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(tools.Fetchloom("unused").env(Path("/work"))["FETCHLOOM_ALLOWED_ORIGINS"], "https://lab.flb,https://store.flb")
 
     def test_exclusive_lock_rejects_overlapping_runs(self):
-        from pathlib import Path
-        import shutil
         root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
         try:
             with lab.exclusive(root / "lock"):
@@ -304,9 +306,6 @@ class MeasurementTests(unittest.TestCase):
             shutil.rmtree(root)
 
     def test_checker_rejects_missing_and_wrong_files(self):
-        import run
-        from pathlib import Path
-        import shutil
         root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
         try:
             path = root / "value"
@@ -318,10 +317,6 @@ class MeasurementTests(unittest.TestCase):
             shutil.rmtree(root)
 
     def test_a_run_reports_how_its_command_ended_and_leaves_only_its_log(self):
-        import run
-        import os
-        from pathlib import Path
-        import shutil
         root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
         try:
             # a signal reads as its negative number, as in subprocess, and a missing tool as 127
@@ -354,7 +349,6 @@ class MeasurementTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("FL_BENCH_LAB_CHECKS") == "1" and os.geteuid() == 0, "needs root and cgroup v2")
     def test_a_run_counts_every_process_it_starts_even_one_it_left_behind(self):
-        import run
         hold = "import time; b = bytearray(64 << 20); b[::4096] = b'x' * len(b[::4096]); time.sleep(.5)"
         spin = "import time\nend = time.process_time() + .4\nwhile time.process_time() < end: pass"
         script = f'python3 -c "{hold}" & python3 -c "{hold}" & wait; (python3 -c "{spin}" &); sleep 1.5'
@@ -377,7 +371,6 @@ class MeasurementTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("FL_BENCH_LAB_CHECKS") == "1" and os.geteuid() == 0, "needs root and cgroup v2")
     def test_a_run_cgroup_counts_memory_but_never_limits_it(self):
-        import run
         # each cgroup on the way to the run's own, as fetchloom reads them to find a container's limit
         probe = ('cg=$(sed -n "s/^0:://p" /proc/self/cgroup); echo "$cg"; d=/sys/fs/cgroup; '
                  'for part in $(echo "$cg" | tr / " "); do d=$d/$part; echo "$(cat $d/memory.max) $(cat $d/memory.high)"; done; '
@@ -396,9 +389,6 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(seen, [f"/{lab.TREES.name}/{name}", "max max", "max max", "THP_enabled:\t1"])
 
     def test_peak_memory_excludes_the_harness(self):
-        import run
-        from pathlib import Path
-        import shutil
         root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
         ballast = bytearray(os.urandom(200 * 1024 * 1024))
         try:
@@ -413,11 +403,6 @@ class MeasurementTests(unittest.TestCase):
             shutil.rmtree(root)
 
     def test_preparation_timeout_kills_the_whole_group(self):
-        import subprocess
-        from pathlib import Path
-        from unittest import mock
-        import shutil
-        import tools
         root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
         child = root / "child"
         (root / "project").mkdir()
@@ -434,9 +419,6 @@ class MeasurementTests(unittest.TestCase):
             shutil.rmtree(root)
 
     def test_preparation_passes_input_and_reports_failure(self):
-        import subprocess
-        from pathlib import Path
-        import shutil
         root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
         try:
             with (root / "out").open("w") as out:
@@ -448,10 +430,6 @@ class MeasurementTests(unittest.TestCase):
             shutil.rmtree(root)
 
     def test_datalad_clones_outside_the_clock_even_for_a_second_project(self):
-        from pathlib import Path
-        from unittest import mock
-        import shutil
-        import tools
         root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
         try:
             tool = tools.Datalad("fetchloom")
@@ -480,8 +458,6 @@ class MeasurementTests(unittest.TestCase):
             shutil.rmtree(root)
 
     def test_free_space_is_read_once_it_stops_changing(self):
-        from unittest import mock
-        import run
         readings = iter([100, 150, 180, 180, 999])
         with mock.patch.object(run, "free_bytes", lambda _: next(readings)), \
              mock.patch.object(run.lab, "flush"), \
@@ -489,14 +465,11 @@ class MeasurementTests(unittest.TestCase):
             self.assertEqual(run.settled_free_bytes("/"), 180)
 
     def test_dvc_keeps_its_site_cache_in_the_measured_folder(self):
-        from pathlib import Path
-        import tools
         work = lab.ROOT / "fs" / "ext4" / "work"
         env = tools.Dvc("fetchloom").env(work)
         self.assertTrue(Path(env["DVC_SITE_CACHE_DIR"]).is_relative_to(work))
 
     def test_each_case_draws_its_own_reproducible_orders(self):
-        import run
         tools = ["a", "b", "c", "d", "e", "f", "g"]
         def orders(fs, profile, scenario):
             rng = run.case_rng(1729, fs, dict(profile=profile, id=scenario))
@@ -511,7 +484,6 @@ class MeasurementTests(unittest.TestCase):
         self.assertNotEqual(orders("ext4", "lan", "s1"), orders("ext4", "home", "s1"))
 
     def test_access_counts_request_bytes_and_file_only_bytes(self):
-        import run
         result = run.parse_access([
             '{"request":"HEAD /a HTTP/2.0","status":200,"bytes":0}',
             '{"request":"GET /a HTTP/2.0","status":206,"bytes":13}',
@@ -523,32 +495,21 @@ class MeasurementTests(unittest.TestCase):
 
 class MetadataTests(unittest.TestCase):
     def test_native_inventory_keeps_installed_and_missing_packages(self):
-        import run
         versions = run.native_versions(("python3", "fl-bench-package-missing"))
         self.assertRegex(versions[0], r"^python3\t3\.\d+\.")
         self.assertEqual(versions[1], "fl-bench-package-missing\tnot installed")
 
     def test_native_inventory_does_not_count_removed_packages_as_installed(self):
-        import subprocess
-        from unittest import mock
-        import run
         answer = subprocess.CompletedProcess([], 0, "nginx\tconfig-files\t1.24.0\n", "")
         with mock.patch.object(run.subprocess, "run", return_value=answer):
             self.assertEqual(run.native_versions(("nginx",)), ["nginx\tnot installed"])
 
     def test_a_missing_python_environment_is_a_recorded_fact(self):
-        from pathlib import Path
-        from unittest import mock
-        import run
         with tempfile.TemporaryDirectory() as folder, \
              mock.patch.object(lab, "VENV", Path(folder) / "absent"):
             self.assertEqual(run.python_packages(), ["no python env"])
 
     def test_metadata_does_not_require_a_python_environment(self):
-        from pathlib import Path
-        from types import SimpleNamespace
-        from unittest import mock
-        import run
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "owned.json").write_text('{"image_gib": 12}')
@@ -561,9 +522,6 @@ class MetadataTests(unittest.TestCase):
             self.assertEqual(meta["lab_layout"], {"image_gib": 12})
 
     def test_a_broken_python_environment_keeps_its_error(self):
-        from pathlib import Path
-        from unittest import mock
-        import run
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "bin").mkdir()
@@ -576,8 +534,6 @@ class MetadataTests(unittest.TestCase):
 
 class ToolSelectionTests(unittest.TestCase):
     def test_unselected_adapters_are_not_constructed(self):
-        from unittest import mock
-        import tools
         class Unselected(tools.Tool):
             name = "unselected"
             def __init__(self, _):
@@ -588,9 +544,6 @@ class ToolSelectionTests(unittest.TestCase):
         self.assertEqual(list(adapters), ["fetchloom", "fetchloom+aa"])
 
     def test_native_preparation_runs_only_the_selected_client(self):
-        from pathlib import Path
-        import sys
-        from unittest import mock
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             fetchloom = root / "fetchloom"
@@ -607,8 +560,6 @@ class ToolSelectionTests(unittest.TestCase):
             self.assertTrue((prepared / "fetchloom" / ".ready").is_file())
 
     def test_live_versions_query_only_selected_services(self):
-        from unittest import mock
-        import live
         def version(argv, **_):
             self.assertEqual(argv[0], live.PYTHON)
             self.assertIn("version('zenodo_get')", argv[-1])
@@ -619,8 +570,6 @@ class ToolSelectionTests(unittest.TestCase):
 
 class ScenarioTests(unittest.TestCase):
     def test_the_downloaders_and_pooch_unpack_the_compressed_archive(self):
-        from pathlib import Path
-        import tools
         case = dict(id="s8", members=[], files=[dict(name="members.tar.gz", sha256="0" * 64, size=1,
                                                      url="https://lab.flb/key/members.tar.gz")])
         with tempfile.TemporaryDirectory() as folder:
@@ -634,16 +583,31 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual([adapter.name for adapter in tools.CLASSES if not adapter("unused").supports(case)],
                          ["dvc", "datalad", "rsync", "rsync+fsync", "sha256sum", "cp"])
 
-    def test_the_large_no_op_skips_work_as_the_small_one_does(self):
-        from pathlib import Path
-        from unittest import mock
-        import tools
+    def test_aria2c_gets_the_labs_roots_by_flag_as_it_reads_no_setting_for_them(self):
+        files = [dict(name="a.bin", sha256="0" * 64, size=1, url="https://lab.flb/key/a.bin")]
+        with tempfile.TemporaryDirectory() as folder:
+            tools.Aria2c("unused").command(dict(id="s1", files=files, members=[]), Path(folder))
+            argv = (Path(folder) / "command.sh").read_text().splitlines()[2].split()
+        self.assertIn(f"--ca-certificate={lab.bundle()}", argv)
+
+    def test_aria2c_overwrites_only_in_the_kill_case_and_says_which_files_kept_a_control_file(self):
+        files = [dict(name=f"{name}.bin", sha256="0" * 64, size=1, url=f"https://lab.flb/key/{name}.bin") for name in "ab"]
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            for scenario, flagged in (("s14", True), ("s7", False), ("s1", False)):
+                tools.Aria2c("unused").command(dict(id=scenario, files=files, members=[]), work)
+                self.assertEqual("--allow-overwrite=true" in (work / "command.sh").read_text().split(), flagged, scenario)
+            (work / "project" / "data").mkdir(parents=True)
+            (work / "project" / "data" / "a.bin.aria2").write_text("")
+            self.assertEqual(tools.Aria2c("unused").resume_state(dict(files=files), work), dict(control_files=1, files=2))
+        self.assertEqual(tools.Curl("unused").resume_state(dict(files=files), Path("/nowhere")), {})
+
+    def test_a_no_op_skips_work_each_tool_its_own_way(self):
         files = [dict(name="file-00000.bin", sha256="0" * 64, size=1, url="https://lab.flb/key/file-00000.bin")]
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)
-            for adapter, flag in ((tools.Curl, "-z"), (tools.Aria2c, "--check-integrity=true")):
-                adapter("unused").command(dict(id="s9", files=files, members=[]), work)
-                self.assertIn(flag, (work / "command.sh").read_text().split(), adapter.name)
+            tools.Aria2c("unused").command(dict(id="s6", files=files, members=[]), work)
+            self.assertIn("--check-integrity=true", (work / "command.sh").read_text().split())
             # curl asks the server with -z and, as the page says, still hashes every file after it
             tools.Curl("unused").command(dict(id="s6", files=files, members=[]), work)
             lines = (work / "command.sh").read_text().splitlines()
@@ -656,13 +620,12 @@ class ScenarioTests(unittest.TestCase):
                     seen.append(scenario["id"])
                     return ["true"]
             with mock.patch.object(tools.lab, "run_group"):
-                Probe("unused").prepare(dict(id="s9"), work / "work")
-            self.assertEqual(seen, ["s3"])
+                Probe("unused").prepare(dict(id="s6"), work / "work")
+            self.assertEqual(seen, ["s2r"])
 
 
 class VariantTests(unittest.TestCase):
     def test_a_variant_names_only_distinct_fetchloom_settings(self):
-        import tools
         self.assertEqual(tools.variant("lean-2:FETCHLOOM_EXP_A=1,FETCHLOOM_EXP_B=x=y"),
                          ("lean-2", {"FETCHLOOM_EXP_A": "1", "FETCHLOOM_EXP_B": "x=y"}))
         for bad in ("FETCHLOOM_EXP_A=1", "Lean:FETCHLOOM_EXP_A=1", "lean:PATH=/x", "lean:FETCHLOOM_EXP_A",
@@ -671,13 +634,11 @@ class VariantTests(unittest.TestCase):
                 tools.variant(bad)
 
     def test_a_variant_syncs_the_plain_builds_project_with_its_settings(self):
-        from pathlib import Path
-        import tools
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             prepared = root / "prepared"
             (prepared / "fetchloom").mkdir(parents=True)
-            for name in ("data.toml", "data.lock"):
+            for name in ("data.toml", "data.lock", "files.txt"):
                 (prepared / "fetchloom" / name).write_text(name)
             adapters = tools.available("/bin/fetchloom", [("lean", {"FETCHLOOM_EXP_LEAN": "1"})])
             plain, lean = adapters["fetchloom"], adapters["fetchloom+lean"]
@@ -685,7 +646,9 @@ class VariantTests(unittest.TestCase):
             work = root / "work"
             (work / "project").mkdir(parents=True)
             lean.populate(dict(prepared=str(prepared)), work)
+            # the list a dataset reads comes with the project, as a git clone brings it
             self.assertEqual((work / "project" / "data.lock").read_text(), "data.lock")
+            self.assertEqual((work / "project" / "files.txt").read_text(), "files.txt")
             self.assertEqual(lean.command({}, work), plain.command({}, work))
             self.assertEqual(lean.env(work)["FETCHLOOM_EXP_LEAN"], "1")
             self.assertEqual(lean.env(work)["FETCHLOOM_CACHE"], plain.env(work)["FETCHLOOM_CACHE"])
@@ -763,7 +726,7 @@ class ToolTests(unittest.TestCase):
                 self.assertEqual(self.lines(adapter, "s4", zipped, members)[-1], "unzip -q data/members.zip -d data")
         case = dict(id="s4", files=zipped, members=members)
         self.assertEqual(tools.Fetchloom("unused").outputs(case, self.work),
-                         [(self.work / "project/data/f00000/file-00000.bin", "1" * 64)])
+                         [(self.work / "project/data/files/file-00000.bin", "1" * 64)])
         self.assertEqual(tools.Pooch("unused").outputs(case, self.work),
                          [(self.work / "cache/tool/unpacked/file-00000.bin", "1" * 64)])
         plain = dict(id="s1", files=self.FILES, members=[])
@@ -986,10 +949,10 @@ class ToolTests(unittest.TestCase):
         self.assertEqual([cls.name for cls in tools.CLASSES],
                          ["fetchloom", "curl", "curl+sync", "aria2c", "pooch", "dvc", "datalad", "rsync", "rsync+fsync", "sha256sum", "cp"])
         six = {"fetchloom", "curl", "aria2c", "pooch", "dvc", "datalad"}
-        # the flush shows its cost only where many files are written, a tool with no cache downloads again for
-        # a second project and cp copies the first; dvc and datalad track files, not archives
-        expected = {"s1": six, "s2r": six | {"curl+sync"}, "s3": six | {"curl+sync"}, "s5": six | {"curl+sync", "cp"}, "s6": six,
-                    "s7": six, "s9": six, "s10": six, "s12": six, "s4": {"fetchloom", "curl", "curl+sync", "aria2c", "pooch"},
+        # the flush shows its cost only where many files are written, a second project is for the tools that can reuse
+        # local files, and cp copies the first; dvc and datalad track files, not archives
+        expected = {"s1": six, "s2r": six | {"curl+sync"}, "s3": six | {"curl+sync"}, "s5": {"fetchloom", "dvc", "datalad", "cp"},
+                    "s6": six, "s7": six, "s10": six, "s12": six, "s14": six, "s4": {"fetchloom", "curl", "curl+sync", "aria2c", "pooch"},
                     "s8": {"fetchloom", "curl", "curl+sync", "aria2c", "pooch"}, "s11": {"fetchloom", "dvc", "datalad", "rsync", "rsync+fsync"},
                     "s13": {"fetchloom", "sha256sum", "pooch", "datalad"}}
         adapters = tools.available("unused")
@@ -1017,18 +980,15 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in (self.work / "first-project").iterdir()), ["s2r"])
         self.assertEqual(sorted(path.name for path in (self.work / "project").iterdir()), ["s5"])
 
-    def test_the_second_project_is_filled_by_a_copy_of_the_first_and_no_downloader_primes_one_it_never_reuses(self):
+    def test_the_second_project_is_filled_by_a_copy_of_the_first(self):
         served = self.work / "www"
         (served / "key").mkdir(parents=True)
         (served / "key/file-00000.bin").write_bytes(b"abc")
         case = dict(id="s5", base="s2r", members=[], files=[dict(name="file-00000.bin", sha256=hashlib.sha256(b"abc").hexdigest(),
                                                                size=3, url="https://lab.flb/r/key/file-00000.bin")])
-        primed = []
-        with mock.patch.object(lab, "ROOT", self.work), \
-             mock.patch.object(tools.Tool, "untimed", lambda tool, scenario, workdir: primed.append((tool.name, scenario["id"]))):
-            for adapter in (tools.Cp, tools.Curl, tools.DurableCurl, tools.Aria2c):
-                tools.reset(self.work / adapter.name)
-                adapter("unused").prepare(case, self.work / adapter.name)
+        with mock.patch.object(lab, "ROOT", self.work):
+            tools.reset(self.work / "cp")
+            tools.Cp("unused").prepare(case, self.work / "cp")
             # the first project holds the files as the server has them; the second starts empty
             cp = tools.Cp("unused")
             work = self.work / "cp"
@@ -1038,11 +998,6 @@ class ToolTests(unittest.TestCase):
             subprocess.run(cp.command(case, work), check=True)
             self.assertEqual((work / "project/data/file-00000.bin").read_bytes(), b"abc")
             self.assertEqual(cp.outputs(case, work), [(work / "project/data/file-00000.bin", hashlib.sha256(b"abc").hexdigest())])
-        # curl, curl+sync and aria2c fetch everything again, so none of them fetched a first project for nothing
-        self.assertEqual(primed, [])
-        for name in ("curl", "curl+sync", "aria2c"):
-            self.assertFalse((self.work / name / "first-project").exists(), name)
-            self.assertTrue((self.work / name / "project/data").is_dir(), name)
 
     def test_dvc_pulls_into_a_copy_of_its_prepared_project_with_its_cache_in_the_work_folder(self):
         prepared = self.work / "prepared"
@@ -1245,6 +1200,8 @@ class LabLifecycleTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root, self.ca, self.hosts = Path(folder.name) / "lab", Path(folder.name) / "fl-bench.crt", Path(folder.name) / "hosts"
         self.hosts.write_text("127.0.0.1 localhost\n")
+        self.system_roots = Path(folder.name) / "roots.crt"
+        self.system_roots.write_text("system roots\n")
 
     @contextlib.contextmanager
     def machine(self, networks="", link=1, shown=None):
@@ -1252,18 +1209,21 @@ class LabLifecycleTests(unittest.TestCase):
         look for the client link, and tc shows ``shown`` for each device."""
         def show(argv, **_):
             return shown[argv[-2]] if argv[-5:-2] == ["qdisc", "show", "dev"] else networks
-        with mock.patch.object(lab, "ROOT", self.root), mock.patch.object(lab, "CA", self.ca), \
-             mock.patch.object(lab, "HOSTS", self.hosts), mock.patch.object(lab, "require_root"), \
+        with mock.patch.object(lab, "ROOT", self.root), mock.patch.object(lab, "LEGACY_CA", self.ca), \
+             mock.patch.object(lab, "HOSTS", self.hosts), mock.patch.object(lab, "SYSTEM_BUNDLE", self.system_roots), \
+             mock.patch.object(lab, "require_root"), \
              mock.patch.object(lab.subprocess, "check_output", side_effect=show), \
              mock.patch.object(lab.subprocess, "run", return_value=subprocess.CompletedProcess([], link, "", "")):
             yield
 
+    def make_ca(self, argv):
+        """what openssl leaves, for a setup whose commands are stood in: the lab's ca."""
+        if argv[:2] == ["openssl", "req"] and "-x509" in argv:
+            (self.root / "cert" / "ca.crt").write_text("lab ca\n")
+
     def test_setup_refuses_to_replace_what_it_did_not_make(self):
         for name, made, networks, link, said in [
             ("a folder with files", lambda: (self.root / "results").mkdir(parents=True), "", 1, "refusing to overwrite unowned {root}$"),
-            ("a ca", lambda: self.ca.write_text("ca"), "", 1, "lab.flb, store.flb or their CA already exists without an ownership marker"),
-            ("a hosts line", lambda: self.hosts.write_text(lab.HOST_LINE), "", 1, "or their CA already exists"),
-            ("the storage host's name", lambda: self.hosts.write_text("10.0.0.9 store.flb\n"), "", 1, "or their CA already exists"),
             ("a namespace", lambda: None, f"{lab.NS} (id: 0)\n", 1, "unowned benchmark network already exists"),
             ("a link", lambda: None, "", 0, "unowned benchmark network already exists"),
         ]:
@@ -1281,52 +1241,154 @@ class LabLifecycleTests(unittest.TestCase):
         (self.root / "owned.json").write_text("{}")
         seen = []
 
-        def teardown():
-            seen.append(json.loads((self.root / "owned.json").read_text()))
+        def teardown(keep_logs=False):
+            seen.append((json.loads((self.root / "owned.json").read_text()), keep_logs))
             shutil.rmtree(self.root)
+            return []
 
         with self.machine(), mock.patch.object(lab, "teardown", side_effect=teardown), \
              mock.patch.object(lab, "call", side_effect=subprocess.CalledProcessError(1, "openssl")) as call, \
              self.assertRaises(subprocess.CalledProcessError):
             lab.setup()
-        # the lab already there first, then the one set up again, whose marker lets teardown know it is the lab's
-        self.assertEqual(seen, [{}, {"image_gib": 12}])
+        # the lab already there first, then the one set up again, whose marker lets teardown know it is the lab's, and
+        # whose server log a failed setup keeps
+        self.assertEqual(seen, [({}, False), ({"image_gib": 12}, True)])
         self.assertEqual(call.call_args.args[0][:2], ["openssl", "req"])
-        self.assertEqual(self.hosts.read_text(), "127.0.0.1 localhost\n")
+        # the machine's own hosts file and trust store are never touched
+        self.assertEqual((self.hosts.read_text(), self.ca.exists()), ("127.0.0.1 localhost\n", False))
 
     def test_the_server_sends_each_redirected_path_on_to_the_storage_host(self):
         config = lab.nginx_config(Path("/lab/cert"))
         self.assertIn("        server_name lab.flb;\n        location ~ ^/r/(.*)$ {\n            return 302 https://store.flb/$1;\n", config)
         self.assertIn("        server_name store.flb;\n", config)
         self.assertIn(f"    log_format bench escape=json '{lab.ACCESS_FORMAT}';\n", config)
-        self.assertEqual((lab.HOST_LINE, lab.ORIGINS), ("10.77.0.2 lab.flb store.flb # fl-bench\n", ("https://lab.flb", "https://store.flb")))
+        self.assertEqual((lab.HOST_LINE, lab.ORIGINS), ("10.77.0.2 lab.flb store.flb\n", ("https://lab.flb", "https://store.flb")))
 
-    def test_teardown_removes_what_setup_made_and_leaves_the_rest_of_the_machine(self):
-        with self.machine(), contextlib.redirect_stdout(io.StringIO()) as said:
-            lab.teardown()
-        self.assertEqual(said.getvalue(), "lab is already absent\n")
+    @contextlib.contextmanager
+    def lab_to_take_down(self, fail=(), mounted=("ext4",), unmounts=True, pids="4242 4243\n"):
+        """a lab to take down, with ip, umount and kill stood in; returns the steps it ran. `fail` names the argv starts
+        that raise, `mounted` the test filesystems that look mounted, and `unmounts` whether umount takes one off."""
+        mounted = set(mounted)
         (self.root / "fs/ext4").mkdir(parents=True)
         (self.root / "owned.json").write_text("{}")
+        (self.root / "nginx-error.log").write_text("server said\n")
         self.ca.write_text("ca")
-        self.hosts.write_text("127.0.0.1 localhost\n" + lab.HOST_LINE + "10.0.0.9 other\n")
+        self.hosts.write_text("127.0.0.1 localhost\n10.77.0.2 lab.flb store.flb # fl-bench\n10.0.0.9 other\n")
         steps = []
 
         def ran(argv, **_):
             steps.append(argv)
-            return subprocess.CompletedProcess(argv, 0, "4242 4243\n" if argv[:3] == ["ip", "netns", "pids"] else "", "")
+            # the link is gone once it is asked about
+            return subprocess.CompletedProcess(argv, int(argv[:3] == ["ip", "link", "show"]),
+                                               pids if argv[:3] == ["ip", "netns", "pids"] else "", "")
 
-        with self.machine(), mock.patch.object(lab.subprocess, "run", side_effect=ran), \
-             mock.patch.object(lab, "call", side_effect=lambda argv, **_: steps.append(argv)), \
-             mock.patch.object(lab.os.path, "ismount", side_effect=lambda path: Path(path).name == "ext4"), \
-             mock.patch.object(lab.os, "kill", side_effect=[None, ProcessLookupError]) as kill, \
-             mock.patch.object(lab.time, "sleep"), contextlib.redirect_stdout(io.StringIO()) as said:
-            lab.teardown()
-        self.assertEqual(steps, [["umount", self.root / "fs/ext4"], ["ip", "netns", "pids", lab.NS], ["ip", "netns", "del", lab.NS],
-                                 ["ip", "link", "del", lab.CLIENT], ["update-ca-certificates"]])
-        self.assertEqual(kill.call_args_list, [mock.call(4242, 15), mock.call(4243, 15)])
+        def call(argv, **_):
+            steps.append(argv)
+            if argv[0] in fail:
+                raise subprocess.CalledProcessError(32, argv)
+            if argv[0] == "umount" and unmounts:
+                mounted.discard(Path(argv[1]).name)
+
+        with mock.patch.object(lab.subprocess, "run", side_effect=ran), mock.patch.object(lab, "call", side_effect=call), \
+             mock.patch.object(lab.subprocess, "check_output", return_value=""), \
+             mock.patch.object(lab.os.path, "ismount", side_effect=lambda path: Path(path).name in mounted), \
+             mock.patch.object(lab.os, "kill", side_effect=[None, ProcessLookupError]), mock.patch.object(lab.time, "sleep"):
+            yield steps
+
+    def test_teardown_undoes_each_step_in_an_order_that_lets_it_work_and_leaves_the_rest_of_the_machine(self):
+        with self.machine(), contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(lab.teardown(), [])
+        self.assertEqual(said.getvalue(), "lab is already absent\n")
+        with self.machine(), self.lab_to_take_down() as steps, contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(lab.teardown(), [])
+        # the server stops before its namespace goes, the mount before the folder, and what an earlier lab wrote is undone
+        self.assertEqual(steps, [["ip", "netns", "pids", lab.NS], ["umount", self.root / "fs/ext4"], ["ip", "netns", "del", lab.NS],
+                                 ["ip", "link", "del", lab.CLIENT], ["ip", "link", "show", lab.CLIENT], ["update-ca-certificates"]])
         self.assertEqual(self.hosts.read_text(), "127.0.0.1 localhost\n10.0.0.9 other\n")
         self.assertEqual((self.ca.exists(), self.root.exists()), (False, False))
         self.assertEqual(said.getvalue(), "lab removed, including its results; copy wanted results before teardown\n")
+
+    def test_teardown_goes_on_past_a_step_that_fails_and_leaves_the_lab_and_its_logs_for_another_try(self):
+        with self.machine(), self.lab_to_take_down(fail=("umount",)) as steps, contextlib.redirect_stderr(io.StringIO()) as said:
+            failed = lab.teardown()
+        # the failed unmount stops nothing: the namespace, the link and the earlier lab's changes are still undone
+        for step in (["umount", self.root / "fs/ext4"], ["ip", "netns", "del", lab.NS], ["ip", "link", "del", lab.CLIENT],
+                     ["update-ca-certificates"]):
+            self.assertIn(step, steps)
+        self.assertEqual(self.hosts.read_text(), "127.0.0.1 localhost\n10.0.0.9 other\n")
+        self.assertEqual(len(failed), 1)
+        self.assertRegex(failed[0], "the ext4 mount: .*umount")
+        self.assertIn(f"could not undo {failed[0]}", said.getvalue())
+        self.assertIn("is left in place, with its logs", said.getvalue())
+        self.assertEqual((self.root / "nginx-error.log").read_text(), "server said\n")
+
+    def test_a_mount_that_is_still_there_keeps_the_folder_though_no_step_failed(self):
+        with self.machine(), self.lab_to_take_down(unmounts=False), contextlib.redirect_stderr(io.StringIO()):
+            failed = lab.teardown()
+        self.assertEqual(failed, [f"{self.root / 'fs/ext4'} is still mounted"])
+        self.assertTrue((self.root / "owned.json").exists())
+
+    def test_a_setup_that_failed_keeps_the_servers_log_beside_the_folder(self):
+        with self.machine(), self.lab_to_take_down(mounted=()), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(lab.teardown(keep_logs=True), [])
+        self.assertEqual((self.root.parent / "lab-setup-failed.log").read_text(), "server said\n")
+        self.assertFalse(self.root.exists())
+
+    def test_cleanup_steps_all_run_in_order_whatever_one_does_and_ctrl_c_waits_until_they_end(self):
+        ran = []
+
+        def step(name, error=None):
+            def run():
+                ran.append((name, signal.getsignal(signal.SIGINT)))
+                if error:
+                    raise error
+            return run
+
+        failed = lab.attempt([("first", step("first")), ("second", step("second", OSError("busy"))), ("third", step("third"))])
+        self.assertEqual([name for name, _ in ran], ["first", "second", "third"])
+        self.assertEqual(failed, ["second: busy"])
+        # while they run, ctrl-c is held off, and it is back as it was afterwards
+        ran.clear()
+        before = signal.getsignal(signal.SIGINT)
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            lab.undo([("held", step("held", RuntimeError("no")))])
+        self.assertEqual(ran, [("held", signal.SIG_IGN)])
+        self.assertEqual((signal.getsignal(signal.SIGINT), said.getvalue()), (before, "could not undo held: no\n"))
+
+    def test_a_guarded_run_undoes_what_it_changed_when_it_fails_or_is_stopped_by_sigterm(self):
+        folder = self.root / "work"
+        folder.mkdir(parents=True)
+        (self.root / "owned.json").write_text("{}")
+        with mock.patch.object(lab, "ROOT", self.root), mock.patch.object(lab, "profile") as profile:
+            # a run that fails: the link goes back to lan and the work folder goes, though the first step could fail
+            profile.side_effect = RuntimeError("tc is gone")
+            with contextlib.redirect_stderr(io.StringIO()) as said, self.assertRaisesRegex(ValueError, "the run"):
+                with lab.guarded([folder]):
+                    raise ValueError("the run")
+            self.assertFalse(folder.exists())
+            self.assertIn("could not undo the link's profile: tc is gone", said.getvalue())
+            # SIGTERM stops it as ctrl-c would, through its cleanup, and the handler is put back
+            profile.side_effect = None
+            folder.mkdir()
+            before = signal.getsignal(signal.SIGTERM)
+            with self.assertRaises(SystemExit) as stopped, lab.guarded([folder]):
+                signal.raise_signal(signal.SIGTERM)
+            self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+            profile.assert_called_with("lan")
+            self.assertFalse(folder.exists())
+            self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+
+    def test_a_run_reads_names_from_a_hosts_file_of_its_own_in_a_private_mount_namespace(self):
+        steps = []
+        with self.machine(), mock.patch.object(lab.os, "unshare", side_effect=lambda flag: steps.append(("unshare", flag))), \
+             mock.patch.object(lab, "call", side_effect=lambda argv: steps.append(list(argv))):
+            self.root.mkdir()
+            lab.private_hosts()
+            written = (self.root / "hosts").read_text()
+        # the mounts stay inside the namespace, and the machine's own hosts file is only read
+        self.assertEqual(steps, [("unshare", lab.os.CLONE_NEWNS), ["mount", "--make-rprivate", "/"],
+                                 ["mount", "--bind", self.root / "hosts", self.hosts]])
+        self.assertEqual((written, self.hosts.read_text()), ("127.0.0.1 localhost\n" + lab.HOST_LINE, "127.0.0.1 localhost\n"))
 
     def veth(self, **states):
         """ethtool stood in for one veth end: -k lists its features, -K sets the ones named unless the device holds it on."""
@@ -1373,8 +1435,9 @@ class LabLifecycleTests(unittest.TestCase):
              mock.patch.object(lab, "call"), self.assertRaisesRegex(RuntimeError, "shows no tcp-segmentation-offload"):
             lab.disable_offloads([], lab.CLIENT)
         # setup tears the lab down and raises, rather than shaping a link whose queue limit counts 64 KB packets
-        with self.machine(), mock.patch.object(lab, "require_local_disk"), mock.patch.object(lab.shutil, "copyfile"), \
-             mock.patch.object(lab, "call"), mock.patch.object(lab, "disable_offloads", side_effect=RuntimeError("still on")), \
+        with self.machine(), mock.patch.object(lab, "require_local_disk"), \
+             mock.patch.object(lab, "call", side_effect=lambda argv, **_: self.make_ca(argv)), \
+             mock.patch.object(lab, "disable_offloads", side_effect=RuntimeError("still on")), \
              mock.patch.object(lab, "teardown") as teardown, self.assertRaisesRegex(RuntimeError, "still on"):
             lab.setup()
         teardown.assert_called()
@@ -1384,11 +1447,12 @@ class LabLifecycleTests(unittest.TestCase):
         steps = []
 
         def call(argv, **_):
+            self.make_ca(argv)
             steps.append(argv[:2] if argv[0] != "ip" else argv[:4])
             if "nginx" in argv:
                 raise RuntimeError("stop here")
 
-        with self.machine(), mock.patch.object(lab, "require_local_disk"), mock.patch.object(lab.shutil, "copyfile"), \
+        with self.machine(), mock.patch.object(lab, "require_local_disk"), \
              mock.patch.object(lab, "call", side_effect=call), mock.patch.object(lab, "teardown"), \
              mock.patch.object(lab, "disable_offloads", side_effect=[state["client"], state["server"]]) as disable, \
              self.assertRaisesRegex(RuntimeError, "stop here"):
@@ -1397,8 +1461,6 @@ class LabLifecycleTests(unittest.TestCase):
         self.assertEqual(json.loads((self.root / "owned.json").read_text()), {"image_gib": lab.IMAGE_GIB, "offloads": state})
 
     def test_a_run_reads_the_veths_offloads_as_they_are_now_and_refuses_one_left_on(self):
-        from types import SimpleNamespace
-        import run
         off = {"tcp-segmentation-offload": "off", "generic-segmentation-offload": "off", "generic-receive-offload": "off",
                "large-receive-offload": "off [fixed]"}
         on = dict(off, **{"generic-receive-offload": "on"})
@@ -1424,7 +1486,7 @@ class LabLifecycleTests(unittest.TestCase):
         with mock.patch.object(sys, "argv", argv), mock.patch.object(lab, "ROOT", self.root), mock.patch.object(lab, "require_root"), \
              mock.patch.object(run.os.path, "ismount", return_value=True), mock.patch.object(lab, "exclusive"), \
              mock.patch.object(lab, "trees"), mock.patch.object(lab, "offload_state", side_effect=read), \
-             mock.patch.object(lab, "pin_server", side_effect=AssertionError("the lab was used")), \
+             stubs.isolated_run(), mock.patch.object(lab, "pin_server", side_effect=AssertionError("the lab was used")), \
              contextlib.redirect_stderr(said), self.assertRaises(SystemExit):
             run.main()
         self.assertTrue(said.getvalue().endswith("flb-server has generic-receive-offload on, so netem's queue limit would count "
@@ -1473,6 +1535,7 @@ class LabLifecycleTests(unittest.TestCase):
                             (["profile", "--profile", "poor"], [mock.call.exclusive(), mock.call.exclusive().__enter__(),
                                                                 mock.call.profile("poor"), mock.call.exclusive().__exit__(None, None, None)])]:
             stood = mock.MagicMock()
+            stood.teardown.return_value = []
             with self.subTest(argv[0]), mock.patch.object(sys, "argv", ["lab.py", *argv, "--cpus", "1"]), \
                  mock.patch.object(lab.os, "sched_getaffinity", return_value={0, 1}), \
                  mock.patch.multiple(lab, setup=stood.setup, teardown=stood.teardown, profile=stood.profile, exclusive=stood.exclusive):

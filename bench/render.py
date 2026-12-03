@@ -1,5 +1,6 @@
 """render measured results as light and dark SVG cards and a markdown page."""
 import argparse
+import base64
 from collections import Counter, defaultdict
 from functools import cache
 import html
@@ -16,17 +17,22 @@ import fixtures
 LINKS = {"home": "home broadband", "poor": "poor connection", "lan": "local network", "local": "this machine's disk"}
 TITLES = {"s1": "one large file", "s2r": "many files through a redirect", "s3": "tiny files",
           "s4": "download and unpack", "s5": "same data, new project", "s6": "sync again, nothing changed",
-          "s7": "resume after an interruption", "s8": "a compressed archive", "s9": "nothing changed, 10,000 files",
-          "s10": "the link drops for 10 s", "s11": "the team's shared folder", "s12": "the next version",
-          "s13": "a full integrity check"}
+          "s7": "resume after an interruption", "s8": "a compressed archive", "s10": "the link drops for 10 s",
+          "s11": "the team's shared folder", "s12": "the next version", "s13": "a full integrity check",
+          "s14": "resume after a hard kill"}
+
+
+# the clock of a library timed around its calls, as tools.py names it
+WARM_CALL = "call inside a warm interpreter"
 
 
 def summarize(rows):
-    """one tool's runs in one case: median, fastest and slowest passed run, failure counts, medians
-    of the other measures, the most requests any run had in flight to one host and how many runs
-    went over the budget."""
+    """one tool's runs in one case. it gives the median, the fastest and slowest passed run, the failure
+    counts, and the medians of the other measures. it also gives the most requests any run had in flight to
+    one host, and how many runs went over the budget."""
     successful = [r for r in rows if r.get("status") == "passed"]
     times = [r["wall_seconds"] for r in successful]
+
     def metric(name):
         values = [r[name] for r in successful if r.get(name) is not None]
         return median(values) if values else None
@@ -47,7 +53,7 @@ def summarize(rows):
                 over_budget=sum(bool(r.get("over_budget")) for r in rows))
 
 
-def link(profile, shaping=None):
+def link_in_words(profile, shaping=None):
     """a network profile in plain words, with its rate, round trip and loss when its shaping is
     known, such as home broadband, about 100 Mbit and 20 ms."""
     name = LINKS.get(profile, profile)
@@ -62,26 +68,26 @@ def link(profile, shaping=None):
     return f"{name}, {'about ' if rate else ''}{', '.join(facts[:-1])} and {facts[-1]}"
 
 
-def lead(profile):
+def link_order(profile):
     """where a profile's results go on the page: the links in LINKS in their order, then the rest by
     name."""
     order = list(LINKS)
     return (order.index(profile), "") if profile in LINKS else (len(order), profile)
 
 
-def no_bar(result):
+def empty_bar_word(result):
     """what a chart row without a bar says: a tool that only ran out of time did not fail."""
     if not result["failures"]:
         return "skipped"
     return "timed out" if result.get("timeouts") == result["failures"] else "failed"
 
 
-def shown(value):
+def value_or_na(value):
     """a value as the table shows it, or n/a."""
     return "n/a" if value is None else value
 
 
-def in_flight(entry):
+def in_flight_text(entry):
     """the most requests a tool's runs had in flight to one host, and how many runs went over the
     budget, or n/a without a server log."""
     if entry.get("in_flight") is None:
@@ -90,13 +96,13 @@ def in_flight(entry):
     return f"{entry['in_flight']}" + (f", over the budget in {over} of {entry['rounds']} runs" if over else "")
 
 
-def failures(entry):
+def failure_text(entry):
     """failures over rounds, such as 2/5, with timed out when every failure was one."""
     text = f"{entry['failures']}/{entry['rounds']}"
     return text + " timed out" if entry["failures"] and entry.get("timeouts") == entry["failures"] else text
 
 
-def seconds(value):
+def duration(value):
     """a duration in ms, s or min, or n/a."""
     if value is None:
         return "n/a"
@@ -107,7 +113,7 @@ def seconds(value):
     return f"{value / 60:.2f} min"
 
 
-def size(value):
+def byte_size(value):
     """a byte count in binary units, such as 1.5 KiB, or n/a."""
     if value is None:
         return "n/a"
@@ -131,11 +137,11 @@ STORIES = {"s1": "{files} of {size}, downloaded and checked",
            "s6": "{files} already in place, each tool confirms nothing changed",
            "s7": "a {size} download stopped at 10 s, then run again to finish",
            "s8": "a tar.gz of {files} of csv, about {size} each, downloaded, checked and unpacked",
-           "s9": "{files} already in place, each tool confirms nothing changed",
            "s10": "a {size} download whose link drops at 10 s for 10 s, with nothing stopped",
            "s11": "{files} of {size} each, pushed by one teammate to a shared folder and got from it by another with an empty cache; the table times the get",
            "s12": "{files} of {size} each already in place, brought to the dataset's next version, in which one file in ten changed",
-           "s13": "{files} of {size} each already in place, every byte checked against its SHA-256 from a cold disk cache"}
+           "s13": "{files} of {size} each already in place, every byte checked against its SHA-256 from a cold disk cache",
+           "s14": "a {size} download killed with SIGKILL after about half of it has arrived, then run again to finish"}
 
 # the site's stylesheet, whose colors the cli's themes share and the cards take
 STYLESHEET = Path(__file__).resolve().parents[1] / "docs-site/theme/assets/stylesheets/fetchloom.css"
@@ -149,8 +155,8 @@ def mix(color, ground, share):
 
 @cache
 def palette(dark):
-    """the card's colors, from the site's light or dark scheme: a label's paper, its ink and muted
-    text, its accent for fetchloom, and for every other tool a grey between muted text and track."""
+    """the card's colors from the site's light or dark scheme. they are a label's paper, its ink and muted
+    text, an accent for fetchloom, and for every other tool a grey between the muted text and the track."""
     css = STYLESHEET.read_text(encoding="utf-8")
     scheme = "slate" if dark else "default"
     block = re.search(r'\[data-md-color-scheme="' + scheme + r'"\] \{([^}]*)\}', css)[1]
@@ -168,13 +174,13 @@ TIMES = 90
 
 def font_faces():
     """the card's font as an @font-face rule carrying the file inline, with figures that line up."""
-    import base64
     data = base64.b64encode((FONTS / "source-serif-4-latin-wght-normal.woff2").read_bytes()).decode()
     return ("@font-face{font-family:'Source Serif 4';font-weight:200 900;"
             f"src:url(data:font/woff2;base64,{data}) format('woff2')}}"
             "text{font-variant-numeric:lining-nums tabular-nums}")
 
-def times(result):
+
+def as_multiple(result):
     """a ratio as people say it: 3x, 1.6x, 95x."""
     shown = f"{result:.0f}" if result >= 10 else f"{result:.1f}".removesuffix(".0")
     return f"{shown}\u00d7"
@@ -226,10 +232,12 @@ def over_budget(measured):
 
 
 def standing(base, measured, comparison, minimum=ab.MIN_PAIRS, within=False):
-    """why a comparison with fetchloom cannot stand, as a phrase after the tool's name, or None: a
-    failed run, a run over the politeness budget, rounds other than fetchloom's, or, `within`, rounds
-    fetchloom did not run, as a description in a headline case runs the first of fetchloom's rounds
-    alone, or fewer than `minimum` paired rounds. the measurements stay in the table either way."""
+    """why a comparison with fetchloom cannot stand, as a phrase after the tool's name, or None. the reasons
+    are a failed run, a run over the politeness budget, rounds other than fetchloom's, and fewer than
+    `minimum` paired rounds.
+
+    with `within`, a tool may run only some of fetchloom's rounds, as a description in a headline case does,
+    and only rounds fetchloom did not run count against it. the measurements stay in the table either way."""
     failed = sum(row.get("status") != "passed" for row in measured.values())
     if failed:
         return f"failed {failed} of {len(measured)} runs"
@@ -240,7 +248,7 @@ def standing(base, measured, comparison, minimum=ab.MIN_PAIRS, within=False):
     if comparison["pairs"] < minimum:
         return f"has {comparison['pairs']} paired rounds, fewer than {minimum}"
     if comparison["interval"] is None or None in comparison["interval"]:
-        return f"has {comparison['pairs']} paired rounds, too few for a {percent(comparison['level'])} interval"
+        return f"has {comparison['pairs']} paired rounds, too few for a {percent_text(comparison['level'])} interval"
     return None
 
 
@@ -251,14 +259,16 @@ def described(comparison):
 
 
 def judge(case, runs, comparators=None, level=FAMILY):
-    """a case's comparisons and verdicts: each other tool's time over fetchloom's, rounds paired, with
-    an exact interval at `level` on the headline rounds for a comparator frozen for a headline case, at
-    95% on those rounds for the control arm, and a bootstrap spread on the rounds a description needs
-    for every other tool; and a headline case's
-    verdict against each frozen comparator, or the reason there is none. every other comparison only
-    describes, as a case outside the headline set does against the fastest other tool that passed
-    every run. a reason that holds for the whole case, such as a noisy machine, a run
-    cut short of the rounds it planned or no frozen comparator, withholds every verdict."""
+    """a case's comparisons and verdicts. each other tool's time is set over fetchloom's, rounds paired.
+
+    a comparator frozen for a headline case gets an exact interval at `level` on the headline rounds, and the
+    control arm one at 95% on those rounds. every other tool gets a bootstrap spread on the rounds a
+    description needs. a headline case also gets a verdict against each frozen comparator, or the reason there
+    is none.
+
+    every other comparison only describes: a case outside the headline set describes the fastest other tool
+    that passed every run. a reason that holds for the whole case withholds every verdict. such reasons are a
+    noisy machine, a run cut short of its planned rounds, or no frozen comparator."""
     if isinstance(comparators, str):
         comparators = [comparators]
     key = (case["filesystem"], case["profile"], case["scenario"])
@@ -301,7 +311,7 @@ def judge(case, runs, comparators=None, level=FAMILY):
         withheld = f"the control arm {control['unmet']}, so it cannot measure this machine's noise"
     elif headline and case["profile"] in GATED and not (CONTROL_GATE[0] <= control["interval"][0]
                                                          and control["interval"][1] <= CONTROL_GATE[1]):
-        withheld = (f"the control arm's 95% interval, {bounds(control)}, is not inside {CONTROL_GATE[0]} to {CONTROL_GATE[1]}, "
+        withheld = (f"the control arm's 95% interval, {interval_text(control)}, is not inside {CONTROL_GATE[0]} to {CONTROL_GATE[1]}, "
                     "so the machine was too noisy")
     elif headline and not comparators:
         withheld = "no comparator was frozen for it before its runs"
@@ -309,7 +319,7 @@ def judge(case, runs, comparators=None, level=FAMILY):
         withheld = None
     summaries = case["summaries"]
     passing = [tool for tool, comparison in comparisons.items()
-               if not tool.startswith(ab.BASE + "+") and fixtures.may_rival(key[2], tool)
+               if not tool.startswith(ab.BASE + "+") and fixtures.may_rival(tool)
                and not comparison["failed"] and summaries[tool]["median"] is not None]
     # a headline case's rivals are never chosen from the data that judges them
     chosen = list(comparators or []) if headline else [min(passing, key=lambda tool: (summaries[tool]["median"], tool))] if passing else []
@@ -342,9 +352,9 @@ def planned(metas):
 
 
 def frozen(metas):
-    """the comparators each headline case was frozen with before its runs, from the meta.json of the
-    lab run that measured it, so one a later chunk recorded never judges it, and without any tool that
-    only describes in its case; ValueError when two runs froze different ones for a case."""
+    """the comparators each headline case was frozen with before its runs, read from the meta.json of the lab
+    run that measured it. a comparator a later chunk recorded never judges the case, and a tool that only
+    describes in its case is left out. ValueError when two runs froze different comparators for a case."""
     chosen, recorded = {}, {}
     for meta in metas:
         cases = meta.get("cases")
@@ -354,7 +364,7 @@ def frozen(metas):
             if recorded.setdefault(case, tools) != tools:
                 raise ValueError(f"lab runs froze different comparators for {case}; render them separately")
             # archived metadata may name a tool that only describes in the case; it is never a rival here either
-            tools = [tool for tool in tools if fixtures.may_rival(case.split("/")[-1], tool)]
+            tools = [tool for tool in tools if fixtures.may_rival(tool)]
             if tools and (not cases or case in own):
                 chosen[case] = tools
     return chosen
@@ -373,9 +383,9 @@ def family(comparators):
 
 
 def pick(rows):
-    """the comparators to freeze for each headline case a pilot measured: the fastest other tool that
-    passed every run within the budget, and the next fastest too when its time is within TIE of it,
-    the control arm and fetchloom's variants never among them."""
+    """the comparators to freeze for each headline case a pilot measured. that is the fastest other tool that
+    passed every run within the budget, and the next fastest too when its time is within TIE of it. the
+    control arm and fetchloom's variants are never among them."""
     runs = defaultdict(lambda: defaultdict(list))
     for row in rows:
         if row.get("kind") == "lab" and not row.get("warmup") and "tool" in row:
@@ -383,7 +393,7 @@ def pick(rows):
     chosen = {}
     for key in HEADLINE:
         measured = {tool: summarize(values) for tool, values in runs.get(key, {}).items()
-                    if not tool.startswith(ab.BASE) and fixtures.may_rival(key[2], tool)
+                    if not tool.startswith(ab.BASE) and fixtures.may_rival(tool)
                     and not any(row.get("over_budget") for row in values)}
         passing = sorted((tool for tool, entry in measured.items() if not entry["failures"] and entry["median"] is not None),
                          key=lambda tool: (measured[tool]["median"], tool))
@@ -393,13 +403,13 @@ def pick(rows):
     return chosen
 
 
-def bounds(comparison):
+def interval_text(comparison):
     """an interval as the page says it, such as 0.98 to 1.04."""
     low, high = comparison["interval"]
     return f"{low:.2f} to {high:.2f}"
 
 
-def percent(level):
+def percent_text(level):
     """a confidence level as the page says it, such as 95% or 99.375%."""
     return f"{100 * level:.3f}".rstrip("0").removesuffix(".") + "%"
 
@@ -416,24 +426,25 @@ def hero(case):
     if said == "inconclusive":
         return None
     summaries = case["summaries"]
-    label = (f"{TITLES[case['scenario']]}, {link(case['profile'])}: {seconds(summaries[ab.BASE]['median'])} against "
-             f"{seconds(summaries[rival]['median'])} for {rival}")
+    label = (f"{TITLES[case['scenario']]}, {link_in_words(case['profile'])}: {duration(summaries[ab.BASE]['median'])} against "
+             f"{duration(summaries[rival]['median'])} for {rival}")
     # the rival's own flush policy, since flushing costs the time the card sets side by side
-    note = f"{rival} {policy(rival)}"
+    note = f"{rival} {flush_policy(rival)}"
     if summaries[rival].get("clock") == WARM_CALL:
         note += "; its time is its calls in a warm interpreter, import left out"
     if said == "even":
         return label, "even", note
     result = comparison["median_ratio"]
-    return label, f"{times(result)} faster" if said == "fetchloom faster" else f"{times(1 / result)} slower", note
+    return label, f"{as_multiple(result)} faster" if said == "fetchloom faster" else f"{as_multiple(1 / result)} slower", note
+
 
 def story(scenario, count, file_size):
     """what a scenario does in words, with its file count and size."""
     files = f"{count:,} file" + ("" if count == 1 else "s")
-    return STORIES.get(scenario, "{files}").format(files=files, size=size(file_size))
+    return STORIES.get(scenario, "{files}").format(files=files, size=byte_size(file_size))
 
 
-def text(x, y, value, colors, role="text", size=13, weight=400, anchor="start"):
+def svg_text(x, y, value, colors, role="text", size=13, weight=400, anchor="start"):
     """an svg text element; the value is escaped."""
     return (f'<text x="{x:.1f}" y="{y:.1f}" fill="{colors[role]}" font-family="{SERIF}" font-size="{size}" '
             f'font-weight="{weight}" text-anchor="{anchor}">{html.escape(value)}</text>')
@@ -456,22 +467,22 @@ def chart(path, title, subtitle, summaries, dark=False, label=None, note=None):
              f'<rect x=".5" y=".5" width="{WIDTH - 1}" height="{height - 1}" fill="{colors["card"]}" '
              f'stroke="{colors["edge"]}"/>']
     if label:
-        parts += [text(PAD, 42, label, colors, "muted", 14),
-                  text(PAD, 86, title, colors, size=40, weight=560)]
+        parts += [svg_text(PAD, 42, label, colors, "muted", 14),
+                  svg_text(PAD, 86, title, colors, size=40, weight=560)]
         if note:
-            parts.append(text(PAD, 110, note, colors, "muted", 12))
+            parts.append(svg_text(PAD, 110, note, colors, "muted", 12))
     else:
-        parts += [text(PAD, 56, title, colors, size=30, weight=560),
-                  text(PAD, 80, subtitle, colors, "muted", 13)]
+        parts += [svg_text(PAD, 56, title, colors, size=30, weight=560),
+                  svg_text(PAD, 80, subtitle, colors, "muted", 13)]
     for index, (name, result) in enumerate(rows):
         middle = top + ROW * index + ROW / 2
         mine = name == "fetchloom"
-        parts.append(text(PAD, middle + 4, name, colors, "accent" if mine else "text", 14, 600 if mine else 400))
+        parts.append(svg_text(PAD, middle + 4, name, colors, "accent" if mine else "text", 14, 600 if mine else 400))
         parts.append(f'<rect x="{left}" y="{middle - BAR / 2:.1f}" width="{span}" height="{BAR}" '
                      f'fill="{colors["track"]}"/>')
         right = WIDTH - PAD
         if result["median"] is None or result["failures"]:
-            parts.append(text(right, middle + 4, no_bar(result), colors, "muted", 14, anchor="end"))
+            parts.append(svg_text(right, middle + 4, empty_bar_word(result), colors, "muted", 14, anchor="end"))
             continue
         width = max(span * result["median"] / reach, BAR)
         parts.append(f'<rect x="{left}" y="{middle - BAR / 2:.1f}" width="{width:.1f}" height="{BAR}" '
@@ -481,12 +492,13 @@ def chart(path, title, subtitle, summaries, dark=False, label=None, note=None):
             high = left + span * result["high"] / reach
             parts.append(f'<line x1="{low:.1f}" x2="{high:.1f}" y1="{middle:.1f}" y2="{middle:.1f}" '
                          f'stroke="{colors["range"]}" stroke-opacity=".3" stroke-width="1.5"/>')
-        parts.append(text(right, middle + 4, seconds(result["median"]), colors, "text", 14, 600 if mine else 400,
+        parts.append(svg_text(right, middle + 4, duration(result["median"]), colors, "text", 14, 600 if mine else 400,
                           anchor="end"))
     parts.append("</svg>")
     Path(path).write_text("\n".join(parts) + "\n")
 
-def picture(name, title):
+
+def card_picture(name, title):
     """markdown for a card that follows the reader's light or dark theme."""
     escaped = html.escape(title, quote=True)
     return (f'<picture>\n  <source media="(prefers-color-scheme: dark)" srcset="../../assets/bench/{name}-dark.svg">\n'
@@ -540,7 +552,7 @@ def read_whole_run(path):
     if not meta_path.is_file():
         raise ValueError(f"missing metadata for {path}")
     meta = json.loads(meta_path.read_text())
-    if not isinstance(meta, dict) or meta.get("kind") not in ("lab", "live") or not isinstance(meta.get("quick"), bool):
+    if not isinstance(meta, dict) or meta.get("kind") not in ("lab", "live", "capability") or not isinstance(meta.get("quick"), bool):
         raise ValueError(f"invalid run metadata in {meta_path}")
     return meta, [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
@@ -562,7 +574,7 @@ def check_live(row, path, datasets, origins):
         raise ValueError(f"live checked bytes do not match metadata for {service}")
 
 
-def group(rows, metas):
+def group_cases(rows, metas):
     """lab cases in page order and live services by name, each with its file count, size and tool
     summaries, warmups left out; ValueError when a case mixes sizes or is measured twice."""
     conditions = {}
@@ -587,12 +599,12 @@ def group(rows, metas):
     plans = planned(lab_runs)
     shaping = network_profiles(metas)
     cases = []
-    for scenario, profile, fs in sorted(lab, key=lambda key: (lead(key[1]), key)):
-        _, count, file_size = conditions[scenario, profile, fs]
-        case = dict(scenario=scenario, profile=profile, filesystem=fs, count=count, file_size=file_size,
-                    link=link(profile, shaping.get(profile)), summaries=summaries(lab[scenario, profile, fs]),
-                    planned=plans.get(f"{fs}/{profile}/{scenario}"), runs=lab[scenario, profile, fs])
-        cases.append(dict(case, judged=judge(case, lab[scenario, profile, fs], comparators.get(f"{fs}/{profile}/{scenario}"), level)))
+    for scenario, profile, filesystem in sorted(lab, key=lambda key: (link_order(key[1]), key)):
+        _, count, file_size = conditions[scenario, profile, filesystem]
+        case = dict(scenario=scenario, profile=profile, filesystem=filesystem, count=count, file_size=file_size,
+                    link=link_in_words(profile, shaping.get(profile)), summaries=summaries(lab[scenario, profile, filesystem]),
+                    planned=plans.get(f"{filesystem}/{profile}/{scenario}"), runs=lab[scenario, profile, filesystem])
+        cases.append(dict(case, judged=judge(case, lab[scenario, profile, filesystem], comparators.get(f"{filesystem}/{profile}/{scenario}"), level)))
     # a dropped link's cost is set against the same tool's s1, the same file on the same link
     for case in cases:
         if case["scenario"] == "s10" and conditions.get(("s1", case["profile"], case["filesystem"]), ())[1:] == (
@@ -617,8 +629,8 @@ def live_ratios(service, runs):
 
 
 def check_chunks(lab_runs):
-    """ValueError unless lab runs read as one: a run may be measured in chunks, as long
-    as each lists its cases, no case is measured twice and none mixes smoke and full runs."""
+    """ValueError unless lab runs read as one. a run may be measured in chunks, as long as each lists its
+    cases, no case is measured twice and none mixes smoke and full runs."""
     measured = [(case["filesystem"], case["profile"], case["id"]) for meta in lab_runs for case in meta.get("cases") or []]
     if len(lab_runs) > 1 and (any(not meta.get("cases") for meta in lab_runs)
                                or len(measured) != len(set(measured))
@@ -631,7 +643,7 @@ def summaries(runs):
     return {tool: summarize(values) for tool, values in runs.items()}
 
 
-def files(count):
+def file_count(count):
     """a file count in words, such as 1 file or 1,000 files."""
     return f"{count:,} file" + ("" if count == 1 else "s")
 
@@ -641,7 +653,7 @@ def card_name(case):
 
 
 def subtitle(case):
-    return f"{files(case['count'])} of {size(case['file_size'])}, {case['link']}, {case['filesystem']}"
+    return f"{file_count(case['count'])} of {byte_size(case['file_size'])}, {case['link']}, {case['filesystem']}"
 
 
 def network_profiles(metas):
@@ -668,17 +680,16 @@ def draw(charts, cases, services):
     for service, measured in services.items():
         for suffix, dark in (("", False), ("-dark", True)):
             chart(charts / f"live-{service}{suffix}.svg", service,
-                  f"{measured['count']:,} files of {size(measured['file_size'])}, live", measured["summaries"], dark)
+                  f"{measured['count']:,} files of {byte_size(measured['file_size'])}, live", measured["summaries"], dark)
 
 
 # what each tool checks when nothing changed, which differs, so a no-op's times are never a win at
 # equal checking
-NOOP = ("s6", "s9")
 NOOP_CHECKS = ("each tool checks something else when nothing changed: fetchloom trusts each file's size and modification "
                "time, hashing a file whose time is too recent to trust, DVC trusts its own record of each file, datalad "
                "that each file is in its store, curl asks the server with `-z` and then hashes every file with `sha256sum -c`, and "
                "aria2c and pooch hash every file again.")
-# what s7 and s10 count of a download asked for again
+# what the resume, link drop and update cases count of a download asked for again
 REFETCH = "server body bytes / dataset size"
 # what each tool flushes to disk before it says done, as strace shows; the rest flush nothing
 FLUSHES = {"fetchloom": "flushes each file before it takes its name in the cache",
@@ -687,14 +698,14 @@ FLUSHES = {"fetchloom": "flushes each file before it takes its name in the cache
            "rsync+fsync": "flushes each file it writes"}
 RECORDS = ("dvc", "datalad")
 # the cases whose tools write no file
-UNWRITTEN = (*NOOP, "s13")
-# where each tool gets s5's files from instead of the server; the tools in fixtures.REDOWNLOADS fetch them all again
+UNWRITTEN = (fixtures.NOOP, "s13")
+# where each tool gets s5's files from instead of the server
 LOCAL = {"fetchloom": "from its cache", "dvc": "from its cache",
          "datalad": "from a clone of the first project",
          "cp": "by copying the first project's files, a workflow baseline whose source is seeded from the fixture, not checked, "
                "and which it does not hash again"}
-# the clock of a library timed around its calls, as tools.py names it
-WARM_CALL = "call inside a warm interpreter"
+
+
 def headline_rounds(lab_metas):
     """the rounds a headline case's longer arms ran, as the pilot decided once and each run recorded: 10 for a
     run that records none; ValueError when runs recorded different ones."""
@@ -704,7 +715,7 @@ def headline_rounds(lab_metas):
     return chosen.pop() if chosen else 10
 
 
-def ranked(rank):
+def rank_name(rank):
     """what a sign-test rank is called on the page: the smallest, the second smallest, and so on."""
     return "smallest" if rank == 1 else f"{ {2: '2nd', 3: '3rd'}.get(rank, f'{rank}th') } smallest"
 
@@ -715,7 +726,7 @@ def method(comparators, rounds=10):
     count = headline_comparisons(comparators)
     rank = ab.sign_rank(rounds, family(comparators))
     reach = ("from the smallest of the ratios to the largest, so a verdict needs every round to agree" if rank == 1
-             else f"from the {ranked(rank)} ratio to the {ranked(rank).replace('smallest', 'largest')}, so a verdict "
+             else f"from the {rank_name(rank)} ratio to the {rank_name(rank).replace('smallest', 'largest')}, so a verdict "
                   f"tolerates {rank - 1} round{'s' * (rank > 2)} on the wrong side")
     return ("a command-line tool's clock runs from its start to its exit, including interpreter startup, resolution and "
             "verification. pooch, a library, is timed around its calls inside an interpreter that has already imported it, with "
@@ -737,13 +748,12 @@ def method(comparators, rounds=10):
             "interval and no verdict, never a narrower one. a row that only describes rests on 5 rounds, which no 95% interval "
             "fits, so it shows a paired percentile bootstrap spread of its ratios, 20,000 resamples from seed 1729, marked "
             "spread: it shows the rounds' scatter and claims no coverage. "
-            f"in the {len(HEADLINE)} headline cases, s1 and s2r at home and on the poor link, s5 on the local network, and s7, "
-            f"s10 and s12 at home, fetchloom, its control and each comparator frozen from the pilot run {rounds - 5} rounds more, "
+            f"in the {len(HEADLINE)} headline cases, s1 and s2r at home, s1, s2r and s14 on the poor link, s5 on the local network, "
+            f"and s7, s10 and s12 at home, fetchloom, its control and each comparator frozen from the pilot run {rounds - 5} rounds more, "
             f"so each verdict rests on {rounds} pairs, a number the pilot's projection decided once, before any main-run result, "
             "and no round is added after one. a case freezes the pilot's fastest other tool that passed every run within the budget, "
-            "and the next fastest too when its time was within 5% of it; curl, curl+sync and aria2c in s5, which download every "
-            "file again, and pooch there, which fills no project, are never frozen. "
-            f"a frozen comparator's interval in a headline case is {percent(family(comparators))}, marked in its row: the "
+            "and the next fastest too when its time was within 5% of it; a flush control is never frozen. "
+            f"a frozen comparator's interval in a headline case is {percent_text(family(comparators))}, marked in its row: the "
             f"{count} comparisons split a 5% error by bonferroni, so when the rounds are independent the chance that any of these "
             f"intervals misses its true median is at most 5%. with {rounds} pairs it runs {reach}. "
             f"the control arm's interval is 95%, from its {rounds} pairs, and the "
@@ -771,6 +781,7 @@ def page(rows, metas, cases, services):
         lines.append(f"{warmup_failures} warmup commands failed; their records remain in runs.jsonl.\n")
     for case in cases:
         lines += case_section(case)
+    lines += capabilities(rows)
     if any(row.get("kind") == "live" for row in rows):
         lines += ["## live services, on this machine's datacenter link\n",
                   "each service's own tool runs beside fetchloom in every round, in alternating order (ABBA), so a service's "
@@ -779,12 +790,47 @@ def page(rows, metas, cases, services):
                   "content differences, and a content difference fails the run.\n",
                   "dataverse's full dataset is not in the real run: it holds a tabular file that dataverse ingested, which "
                   "fetchloom takes as the original TSV and datahugger as the ingested TAB, so no pair of runs could pass the shared "
-                  "check.\n"]
+                  "check. figshare is not in it either: the live budget of 1.3 hours has room for four services at 20 minutes "
+                  "each, and the figshare article would be a fifth.\n"]
     for service, measured in services.items():
         lines += live_section(service, measured)
     lines += notes(rows)
     lines += ["", "sources: `meta.json` and `runs.jsonl` in the supplied results directory. [benchmark design](benchmark-design.md) defines the cases and fairness rules.\n"]
     return "\n".join(lines)
+
+
+# what an offline check's row says, in the table
+VERDICTS = {"passed": "pass", "failed": "fail"}
+OFFLINE_NOTE = ("each check ran with the network and name lookups shut: the command ran in a network namespace that holds only "
+                "loopback and a mount namespace that hides the resolver's file and sockets. before the checks, a public name had to "
+                "fail at the resolver and the lab server, found by its hosts entry, at the connection inside it, while the lab "
+                "server answered outside it. they are "
+                "checks that pass or fail, not speeds. n/a means the tool keeps no cache to restore from, or that only fetchloom is "
+                "checked.\n")
+OFFLINE_CHECKS = ("- warm cache restore: a second project is restored from what the first one's run left, with fetchloom's "
+                  "`sync --offline`, DVC's `checkout`, pooch's `retrieve` from its cache and datalad's `get` from a clone of the "
+                  "first project; curl and aria2c keep no cache.",
+                  "- folder mirror restore: a teammate with an empty cache runs fetchloom's `sync --locked --mirror` on the folder "
+                  "the first teammate pushed to, as in s11.",
+                  "- missing pin: fetchloom's `--offline sync` of a project with a dataset that data.lock does not pin must fail "
+                  "with exit 20, saying it needs a new entry in data.lock.\n")
+
+
+def capabilities(rows):
+    """the offline checks as a table of tools by check, each pass, fail or n/a, then why each failed;
+    nothing when no check ran."""
+    checks = [row for row in rows if row.get("kind") == "capability"]
+    if not checks:
+        return []
+    names = list(dict.fromkeys(row["check"] for row in checks))
+    found = {(row["tool"], row["check"]): row for row in checks}
+    lines = ["## offline checks\n", f"{checks[0]['count']:,} files of {byte_size(checks[0]['file_size'])} each. {OFFLINE_NOTE}",
+             *OFFLINE_CHECKS, f"| tool | {' | '.join(names)} |", "|---|" + "---|" * len(names)]
+    for tool in dict.fromkeys(row["tool"] for row in checks):
+        cells = [VERDICTS.get((found.get((tool, name)) or {}).get("status"), "n/a") for name in names]
+        lines.append(f"| {tool} | {' | '.join(cells)} |")
+    lines += [f"- {row['check']}, {row['tool']}: {'; '.join(row['reasons'])}" for row in checks if row["status"] == "failed"]
+    return lines + [""]
 
 
 def networks(metas):
@@ -795,11 +841,11 @@ def networks(metas):
     lines = ["| profile | stands for | round-trip delay | loss per direction | server egress | queue at the server |",
              "|---|---|---:|---:|---:|---:|"]
     # this machine's own disk is no network
-    for name in sorted((name for name in shaping if name != "local"), key=lead):
+    for name in sorted((name for name in shaping if name != "local"), key=link_order):
         shape = shaping[name]
         rate = f"{shape['rate_mbit']} Mbit/s" if shape["rate_mbit"] else "unlimited"
         queue = f"{shape['queue_ms'] / 1000:g} s, {shape['limit_packets']:,} packets" if shape.get("limit_packets") else "none"
-        lines.append(f"| {name} | {link(name)} | {shape['delay_ms']} ms | {shape['loss_percent']}% | {rate} | {queue} |")
+        lines.append(f"| {name} | {link_in_words(name)} | {shape['delay_ms']} ms | {shape['loss_percent']}% | {rate} | {queue} |")
     return lines + [""]
 
 
@@ -871,17 +917,17 @@ def case_section(case):
     # a case no tool asked the server anything in has no requests in flight to estimate
     asked = any(item.get("requests") for item in summaries.values())
     floor = max((item.get("in_flight_floor_ms") or 0 for item in summaries.values() if item.get("requests")), default=0)
-    lines = [f"## {case['scenario']}: {title}, {link(case['profile'])} ({case['filesystem']})\n",
+    lines = [f"## {case['scenario']}: {title}, {link_in_words(case['profile'])} ({case['filesystem']})\n",
              f"{case['link']}: {story(case['scenario'], case['count'], case['file_size'])}, median of {rounds} runs.\n",
              f"| tool | median | min to max | time over fetchloom's, 95% interval unless marked, or bootstrap spread | verdict | CPU | peak memory | largest process | written | disk | requests | connections | most in flight to a host{', estimated' if asked else ''} | failures |",
              "|---|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for tool, entry in sorted(summaries.items(), key=lambda item: item[1]["median"] or float("inf")):
-        lines.append(f"| {tool} | {seconds(entry['median'])} | {seconds(entry['low'])} to {seconds(entry['high'])} | {over(tool, judged)} | {said(tool, judged)} | {seconds(entry['cpu'])} | {size(entry['memory'])} | {size(entry['largest'])} | {size(entry['written'])} | {size(entry['disk'])} | {shown(entry['requests'])} | {shown(entry['connections'])} | {in_flight(entry)} | {failures(entry)} |")
+        lines.append(f"| {tool} | {duration(entry['median'])} | {duration(entry['low'])} to {duration(entry['high'])} | {ratio_cell(tool, judged)} | {verdict_cell(tool, judged)} | {duration(entry['cpu'])} | {byte_size(entry['memory'])} | {byte_size(entry['largest'])} | {byte_size(entry['written'])} | {byte_size(entry['disk'])} | {value_or_na(entry['requests'])} | {value_or_na(entry['connections'])} | {in_flight_text(entry)} | {failure_text(entry)} |")
     lines += verdict_lines(case)
     if case["scenario"] not in UNWRITTEN:
         lines.append(flushing(summaries))
     if case["scenario"] == "s5":
-        lines.append(reuse(summaries, case["runs"].get(ab.BASE, [])))
+        lines.append(reuse_note(summaries, case["runs"].get(ab.BASE, [])))
     if asked:
         lines.append("\nthe most in flight is an estimate on every link: nginx cannot see a request still outstanding at the "
                      "client, before it arrives or once its answer has left, so each request counts from its arrival until "
@@ -891,13 +937,13 @@ def case_section(case):
                      f"for, a request counts only while nginx served it, less {floor} ms for its log's millisecond clock, so "
                      f"a request answered within {floor} ms is not counted, and a tool over the budget by such short "
                      "requests can go unflagged.")
-    if case["scenario"] in NOOP:
+    if case["scenario"] == fixtures.NOOP:
         lines.append(f"\n{NOOP_CHECKS}")
     for tool, entry in summaries.items():
         if entry.get("clock") == WARM_CALL:
             lines.append(f"\n{tool}'s times are its calls inside a warm interpreter, as a notebook makes them, and its CPU is "
-                         f"theirs: importing it took {seconds(entry['import_seconds'])} more, and its whole process "
-                         f"{seconds(entry['process'])}.")
+                         f"theirs: importing it took {duration(entry['import_seconds'])} more, and its whole process "
+                         f"{duration(entry['process'])}.")
     if case["scenario"] == "s10":
         unbroken = case.get("unbroken", {})
         lines += ["", f"| tool | with the drop | unbroken, s1 on this link | added | idle once the link was back | {REFETCH} |",
@@ -906,36 +952,60 @@ def case_section(case):
             plain = unbroken.get(tool, {}).get("median")
             added = f"{entry['median'] - plain:+.2f} s" if entry["median"] is not None and plain is not None else "n/a"
             value = entry["body_bytes_ratio"]
-            lines.append(f"| {tool} | {seconds(entry['median'])} | {seconds(plain)} | {added} | {seconds(idle(case['runs'].get(tool, [])))} | "
+            lines.append(f"| {tool} | {duration(entry['median'])} | {duration(plain)} | {added} | {duration(median_idle(case['runs'].get(tool, [])))} | "
                          f"{f'{value:.3f}x' if value is not None else 'n/a'} |")
         lines.append("\nthe link drops at 10 s for 10 s, both ways, and nothing is stopped: new packets are lost while those "
                      "already queued still arrive. the unbroken time is the same tool's median in s1, the same file on the same link. "
                      "idle is how long after the link came back the client went on to receive another 64 KiB, the median of passed runs.\n")
     if case["scenario"] == "s11":
-        lines += pushes(case)
+        lines += push_table(case)
     if case["scenario"] == "s13":
         lines.append("\neach tool runs its documented check of every file: fetchloom `fetchloom status --verify`, sha256sum "
                      "`sha256sum -c` over the files curl downloaded, pooch its `retrieve` of each file, which hashes the copy it "
                      "has against its known hash, and datalad `git annex fsck`. aria2c's `--check-integrity` asks the server for "
                      "each file before it checks it, so it is not a local integrity check, and DVC has no command that hashes every "
                      "file again; neither is here.\n")
-    if case["scenario"] in ("s7", "s12"):
+    if case["scenario"] in (*fixtures.RESUMED, *fixtures.NEXT):
         lines += ["", f"| tool | {REFETCH} |", "|---|---:|"]
         for tool, entry in summaries.items():
             value = entry["body_bytes_ratio"]
             lines.append(f"| {tool} | {value:.3f}x |" if value is not None else f"| {tool} | n/a |")
+    if case["scenario"] in fixtures.RESUMED:
+        lines.append("\nwall time is the second attempt. CPU adds both attempts, peak memory is the larger of the two and bytes cover both, written ones included.")
     if case["scenario"] == "s7":
-        lines.append("\nwall time is the second attempt. CPU adds both attempts, peak memory is the larger of the two and bytes cover both, written ones included; interruption is at 10 s, with a 5 s kill grace period.\n")
+        lines.append("the interruption is at 10 s, with a 5 s kill grace period.\n")
+    if case["scenario"] == "s14":
+        lines.append("the first attempt's process group gets SIGKILL, with no grace period, once the client's end of the link "
+                     "has received about half the file, the same for every tool. the count includes handshakes, headers and "
+                     "retransmissions, so the file bytes behind it are somewhat fewer, and each row keeps the count at the kill. "
+                     "nginx logs a request only when it ends, and each tool keeps its partial file somewhere else, so neither "
+                     "could be the trigger. a round counts only if the first attempt's wait status says SIGKILL and the server "
+                     "log shows file bytes served to it. the same command then runs again: curl with `-C -`, aria2c from its control file, and "
+                     "fetchloom, pooch, DVC and datalad as they are. the killed answer counts as far as nginx wrote it, a little "
+                     "more than the client received, so a tool that asked for nothing again reads slightly above 1.\n")
+        lines.append(resume_note(case["runs"].get("aria2c", [])))
     if case["scenario"] == "s12":
         lines.append("\neach tool updates its own documented way: fetchloom and DVC sync and pull after a git pull brings the new "
                      "data.lock or data.dvc, datalad gets after `datalad update`, pooch retrieves each file by its new hash, "
                      "aria2c checks each file it has with `--check-integrity` and curl runs `sha256sum -c` over the files it has "
                      "against the new list, then fetches only the files that are missing or wrong and checks those. the dataset is "
                      "the new version, so a tool that fetches only what changed asks for about 0.1 of it.\n")
-    if case["scenario"] in ("s7", "s10", "s12"):
+    if case["scenario"] in fixtures.REFETCHED:
         lines.append(f"{REFETCH} counts the body bytes of the server's whole and partial answers for the dataset's files, so it says what a "
                      "tool asked for again; the server cannot see packets the network sent twice.\n")
-    return lines + ["", picture(card_name(case), title)]
+    return lines + ["", card_picture(card_name(case), title)]
+
+
+def resume_note(rows):
+    """what aria2c found after the kill in each round: its control file, which it resumes from, or none, in which case
+    `--allow-overwrite=true` has it start again at the expected path; empty without a recorded round."""
+    states = [row["resume_state"] for row in rows if row.get("resume_state") and not row.get("warmup")]
+    if not states:
+        return ""
+    found = sum(state["control_files"] == state["files"] for state in states)
+    return (f"aria2c's second run found its control file for every file in {found} of {len(states)} rounds and resumed from it; "
+            "in the others it started again at the expected path, since it saves the file on its default interval and "
+            "the page does not tune it.\n")
 
 
 def placed_by(rows):
@@ -946,18 +1016,11 @@ def placed_by(rows):
     return "; ".join(f"{what} in {runs} of {len(rows)} runs" for what, runs in seen.most_common())
 
 
-def reuse(tools, own=()):
-    """which tools in s5 download every file again, which only describe, and which take the files from
-    local files, with how fetchloom placed them and what cp's copy is, on ext4 and on xfs."""
-    again = [tool for tool in fixtures.REDOWNLOADS["s5"] if tool in tools]
+def reuse_note(tools, own=()):
+    """where s5's tools take the second project's files from, with how fetchloom placed them and what
+    cp's copy is, on ext4 and on xfs."""
     local = [f"{tool} {LOCAL[tool]}" for tool in LOCAL if tool in tools]
     lines = []
-    if again:
-        lines.append(f"{', '.join(again)} download every file again, since they keep no cache and never look at the first "
-                     "project, so their rows describe and are never a rival")
-    if "pooch" in tools:
-        lines.append("pooch returns paths in its own cache and never fills the second project, which its checker reads there, "
-                     "so its row describes and is never a rival")
     if local:
         lines.append("these reuse local files: " + "; ".join(local))
     if "cp" in tools:
@@ -968,7 +1031,7 @@ def reuse(tools, own=()):
     return "\n" + ". ".join(lines) + "." if lines else ""
 
 
-def policy(tool):
+def flush_policy(tool):
     """what a tool flushes to disk before it says done: its FLUSHES clause, its own records, or nothing."""
     return FLUSHES.get(tool) or ("flushes only its own records" if tool in RECORDS else "flushes nothing")
 
@@ -988,7 +1051,7 @@ def flushing(tools):
             "small files are written; no case here cuts the power.")
 
 
-def idle(rows):
+def median_idle(rows):
     """the median time a tool's passed runs sat idle after the link came back, or None."""
     gaps = [row["link_drop"]["resumed_at"] - row["link_drop"]["restored_at"] for row in rows
             if row.get("status") == "passed" and (row.get("link_drop") or {}).get("resumed_at") is not None
@@ -996,7 +1059,7 @@ def idle(rows):
     return median(gaps) if gaps else None
 
 
-def pushes(case):
+def push_table(case):
     """the push table of the shared folder's case: each tool's push, its time over fetchloom's,
     rounds paired, with the bootstrap spread of its ratios, and what it cost."""
     runs = case["runs"]
@@ -1009,9 +1072,9 @@ def pushes(case):
         ratio = ""
         if tool != ab.BASE:
             comparison = described(ab.paired(pushed.get(ab.BASE, {}), rounds, seed=f"{SEED}/{case['filesystem']}/{case['profile']}/s11-push/{tool}"))
-            ratio = over(tool, dict(comparisons={tool: dict(comparison, failed=entry["failures"], rounds=entry["rounds"])}))
-        lines.append(f"| {tool} | {seconds(entry['median'])} | {seconds(entry['low'])} to {seconds(entry['high'])} | {ratio} | "
-                     f"{seconds(entry['cpu'])} | {size(entry['memory'])} | {size(entry['written'])} | {size(entry['disk'])} |")
+            ratio = ratio_cell(tool, dict(comparisons={tool: dict(comparison, failed=entry["failures"], rounds=entry["rounds"])}))
+        lines.append(f"| {tool} | {duration(entry['median'])} | {duration(entry['low'])} to {duration(entry['high'])} | {ratio} | "
+                     f"{duration(entry['cpu'])} | {byte_size(entry['memory'])} | {byte_size(entry['written'])} | {byte_size(entry['disk'])} |")
     lines.append("\nthe push copies the first teammate's files into the shared folder, fetchloom into a folder mirror, DVC to a "
                  "local remote, datalad to a sibling and rsync as plain files. the get then fills the second teammate's project "
                  "from that folder: fetchloom syncs with it as a mirror, DVC pulls from the remote, datalad gets from the sibling "
@@ -1020,10 +1083,10 @@ def pushes(case):
     return lines
 
 
-def over(tool, judged):
-    """a tool's time over fetchloom's in the table: the median ratio and its interval, or for a row that
-    describes the bootstrap spread of its ratios, failed n of m for a tool with a failed run, or
-    nothing for fetchloom itself."""
+def ratio_cell(tool, judged):
+    """a tool's time over fetchloom's in the table: the median ratio and its interval. a row that only
+    describes shows the bootstrap spread of its ratios instead. a tool with a failed run shows failed n of
+    m, and fetchloom itself shows nothing."""
     comparison = judged["comparisons"].get(tool)
     if comparison is None:
         return ""
@@ -1033,13 +1096,13 @@ def over(tool, judged):
         return "n/a"
     interval = comparison["interval"]
     shown_interval = f" [{interval[0]:.2f}, {interval[1]:.2f}]" if interval and None not in interval else ""
-    marked = f" at {percent(comparison['level'])}" if shown_interval and comparison.get("level", .95) != .95 else ""
+    marked = f" at {percent_text(comparison['level'])}" if shown_interval and comparison.get("level", .95) != .95 else ""
     if shown_interval and comparison.get("described"):
         marked = " spread"
     return f"{comparison['median_ratio']:.2f}{shown_interval}{marked}"
 
 
-def said(tool, judged):
+def verdict_cell(tool, judged):
     """what a tool's interval says against fetchloom, in the table's verdict column: the verdict, or
     why there is none, for a headline case's frozen comparators alone; withheld when the whole case
     has no verdict, as the line under the table says why; descriptive for every other tool."""
@@ -1074,15 +1137,15 @@ def verdict_lines(case):
             comparison = judged["comparisons"][rival]
             chosen = ("the fastest other tool that passed every run" if not judged["headline"]
                       else "the comparator frozen before these runs" if len(rivals) == 1 else "a comparator frozen before these runs")
-            compared = (f"fetchloom {seconds(case['summaries'][ab.BASE]['median'])} against {seconds(case['summaries'][rival]['median'])} "
+            compared = (f"fetchloom {duration(case['summaries'][ab.BASE]['median'])} against {duration(case['summaries'][rival]['median'])} "
                         f"for {rival}, {chosen}; {rival}'s time over fetchloom's is {comparison['median_ratio']:.2f}, "
-                        f"{'bootstrap spread' if comparison.get('described') else 'interval'} {bounds(comparison)}")
-            lines.append(f"\nverdict (headline, {percent(comparison['level'])} interval): {compared}: {comparison['word']}." if judged["headline"]
+                        f"{'bootstrap spread' if comparison.get('described') else 'interval'} {interval_text(comparison)}")
+            lines.append(f"\nverdict (headline, {percent_text(comparison['level'])} interval): {compared}: {comparison['word']}." if judged["headline"]
                          else f"\ndescriptive, no verdict: {compared}.")
     control = judged["control"]
     if control is not None and control["interval"] is not None:
         noise = "" if case["profile"] in GATED else ", on this lossy link the network's own randomness"
-        lines.append(f"the control arm, fetchloom run again, came to {control['median_ratio']:.2f}, 95% interval {bounds(control)}{noise}.")
+        lines.append(f"the control arm, fetchloom run again, came to {control['median_ratio']:.2f}, 95% interval {interval_text(control)}{noise}.")
     return lines
 
 
@@ -1094,15 +1157,15 @@ def live_section(service, measured):
              "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|"]
     for name, entry in measured["summaries"].items():
         pairs = judged["comparisons"].get(name, {}).get("pairs", "")
-        lines.append(f"| {name} | {seconds(entry['median'])} | {seconds(entry['low'])} to {seconds(entry['high'])} | {over(name, judged)} | {pairs} | {seconds(entry['cpu'])} | {size(entry['largest'])} | {size(entry['disk'])} | n/a | {entry['failures']}/{entry['rounds']} |")
-    return lines + ["", picture(f"live-{service}", service)]
+        lines.append(f"| {name} | {duration(entry['median'])} | {duration(entry['low'])} to {duration(entry['high'])} | {ratio_cell(name, judged)} | {pairs} | {duration(entry['cpu'])} | {byte_size(entry['largest'])} | {byte_size(entry['disk'])} | n/a | {entry['failures']}/{entry['rounds']} |")
+    return lines + ["", card_picture(f"live-{service}", service)]
 
 
 def render(results, repo):
     """the svg cards in docs/assets/bench and docs/dev/performance/benchmarks.md from every whole run
     under results; ValueError, before any card already there goes, for results that do not read as one."""
     rows, metas = load_results(results)
-    cases, services = group(rows, metas)
+    cases, services = group_cases(rows, metas)
     markdown = page(rows, metas, cases, services)
     charts = repo / "docs" / "assets" / "bench"
     draw(charts, cases, services)

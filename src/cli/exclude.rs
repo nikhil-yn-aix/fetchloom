@@ -1,5 +1,6 @@
-//! `fetchloom exclude`: files left out of their dataset for good, by patterns in data.toml, from
-//! data.lock for files a source lists, and from the data folder when unchanged. it asks no server.
+//! `fetchloom exclude`: leaves files out of their dataset for good. it writes patterns in
+//! data.toml, removes the files a source lists from data.lock, and removes unchanged files from
+//! the data folder. it asks no server.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -47,8 +48,9 @@ struct Left {
     pattern: String,
 }
 
-/// a members table written for `archive` as a copy of the glob key `from`'s, which covered it: a
-/// table under the archive's own path wins over a glob, so the copy keeps what the glob chose.
+/// a members table written for `archive` as a copy of the table of the glob key `from`, which
+/// covered it. a table under the archive's own path wins over a glob, so the copy keeps what the
+/// glob chose.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct Copied {
     dataset: String,
@@ -57,7 +59,7 @@ struct Copied {
 }
 
 /// the glob key whose table an archive's own table starts as a copy of, and the select patterns
-/// of it that match no file of the archive, which the copy leaves out.
+/// in that table that match no file of the archive. the copy leaves those patterns out.
 struct FromGlob {
     key: String,
     unmatched: Vec<String>,
@@ -89,13 +91,13 @@ struct Edit<'a> {
     copied: BTreeMap<&'a str, FromGlob>,
     /// the files left out, as `--json` lists them.
     left: Vec<Left>,
-    /// the dataset's select patterns that choose only files `exclude` leaves out, which go so
-    /// data.toml does not ask for files and leave them out at once.
+    /// the dataset's select patterns that choose only files `exclude` leaves out. they are removed
+    /// so data.toml does not ask for files and leave them out at once.
     unselect: Vec<String>,
 }
 
-/// planning's work, a step for each planned file it takes and each listed path it compares with
-/// a pattern, looking for a stop every [`CHUNK`] steps and between its parts.
+/// planning's work. a step is each planned file it takes and each listed path it compares with a
+/// pattern. it looks for a stop every [`CHUNK`] steps and between its parts.
 struct Pace<'p> {
     steps: usize,
     poll: &'p dyn Fn() -> Result<(), Error>,
@@ -299,7 +301,7 @@ fn planning(paths: &[String]) -> String {
 }
 
 /// each of `paths`, typed in `here`, as a path in the data folder of the project at `root`, or in
-/// an output's folder; a dataset's name among them is answered with `remove`.
+/// an output's folder. a dataset's name among them is answered with `remove`.
 fn data_paths(
     manifest: &Manifest,
     (root, here): (&Path, &Path),
@@ -327,8 +329,8 @@ fn data_paths(
         .collect()
 }
 
-/// refuses `paths` when one is in the folder of a dataset waiting for its file list, which files
-/// it holds being not known here.
+/// refuses `paths` when one is in the folder of a dataset waiting for its file list, since the
+/// files it holds are not known here.
 fn refuse_waiting(manifest: &Manifest, lock: &Lock, paths: &[String]) -> Result<(), Error> {
     let inside = |name: &&str| {
         let folder = name::fold(&plan::folder(manifest, name));
@@ -357,8 +359,9 @@ fn removal(manifest: &Manifest, arg: &Path) -> Option<String> {
     ))
 }
 
-/// the line meant by a file named as `path` names one, `iris/Iris.csv`, or by its name alone when
-/// one dataset's folder holds a file of that name: the path in the data folder, seen from `here`.
+/// the "did you mean" help for `arg`, a file typed as `iris/Iris.csv`, or by its name alone when
+/// exactly one dataset's folder holds a file of that name. it gives the path in the data folder,
+/// seen from `here`.
 fn meant(manifest: &Manifest, (root, here): (&Path, &Path), arg: &Path) -> Option<String> {
     let typed = arg.to_str()?;
     let path = match typed.split_once('/') {
@@ -430,7 +433,7 @@ pub(super) fn in_data_folder(
     }
 }
 
-/// the planned files each of `paths` names, compared as a disk that ignores case compares names;
+/// the planned files each of `paths` names, compared as a disk that ignores case compares names.
 /// it fails as `usage` for a path that names none, saying why.
 fn asked<'p, 'a>(
     manifest: &Manifest,
@@ -596,8 +599,9 @@ fn near(sorted: &[(String, &Target)], path: &str) -> Option<String> {
     )
 }
 
-/// `typed` with its names from the first `meant` changes written as in `meant`, so a suggestion
-/// keeps the folder it was typed from; none when they do not end `typed`, as after a `..`.
+/// `typed` with its names from the first one that `meant` changes written as in `meant`, so a
+/// suggestion keeps the folder it was typed from. none when those names do not end `typed`, as
+/// after a `..`.
 fn retyped(typed: &Path, path: &str, meant: &str) -> Option<String> {
     let typed = typed.to_str()?;
     let names: Vec<&str> = path.split('/').collect();
@@ -621,8 +625,9 @@ fn retyped(typed: &Path, path: &str, meant: &str) -> Option<String> {
     Some(format!("{}{}", &typed[..start], changed[first..].join("/")))
 }
 
-/// the help for `path`, a pattern given where exclude takes a path: the exclude to write and where,
-/// when its folder holds planned files of one dataset from its source's list or one archive.
+/// the help for `path`, a pattern given where exclude takes a path. it gives the exclude to write
+/// and where, when the folder holds planned files of one dataset from its source's list, or of one
+/// archive.
 fn exclude_help(
     manifest: &Manifest,
     lock: &Lock,
@@ -1031,8 +1036,8 @@ fn record(
     }
 }
 
-/// leaves out an archive whose every kept file was asked for, every part of it, in the dataset's
-/// exclude, since a members table may not leave its archive no file.
+/// leaves out a whole archive, every part of it, in the dataset's exclude, when every file it
+/// keeps was asked for, since a members table may not leave its archive no file.
 fn whole_archives<'a>(
     locked: &'a Locked,
     edit: &mut Edit<'a>,

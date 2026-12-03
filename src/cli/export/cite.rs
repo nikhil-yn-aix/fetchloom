@@ -1,7 +1,8 @@
-//! citations of the datasets data.lock pins, as `export --format bibtex`, `csl` and `ris` write
-//! them, from each DOI's record, which doi.org gives once a DOI, or from data.lock alone, saying
-//! what it lacks; and the data availability statement `--format statement` writes from data.lock.
-//! data.lock and doi.org's answers are not trusted: every word is cleaned and escaped for its form.
+//! the citations that `export --format bibtex`, `csl` and `ris` write for the datasets data.lock
+//! pins, and the data availability statement that `--format statement` writes. a citation comes
+//! from its DOI's record at doi.org, asked once per DOI, or from data.lock alone, and then it says
+//! what it lacks. data.lock and doi.org's answers are not trusted, so every word is cleaned and
+//! escaped for its form.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -60,7 +61,7 @@ struct Name {
 }
 
 impl Cited {
-    /// the entry data.lock alone gives `locked`, which `link` links to when no DOI does.
+    /// the entry built from data.lock alone for `locked`. `link` is its link when no DOI gives one.
     fn of_lock(locked: &Locked, link: Option<String>) -> Cited {
         let doi = locked.doi.as_deref().and_then(bare_doi);
         let paper =
@@ -73,7 +74,7 @@ impl Cited {
             title: locked
                 .title
                 .as_deref()
-                .map(words)
+                .map(one_line)
                 .filter(|title| !title.is_empty()),
             authors: Vec::new(),
             issued: Vec::new(),
@@ -85,7 +86,7 @@ impl Cited {
             license: locked
                 .license
                 .as_deref()
-                .map(words)
+                .map(one_line)
                 .filter(|license| !license.is_empty()),
             accessed: locked
                 .timestamp
@@ -109,7 +110,7 @@ impl Cited {
             let text = value
                 .as_str()
                 .or_else(|| value.as_array()?.first()?.as_str())?;
-            Some(words(text)).filter(|text| !text.is_empty())
+            Some(one_line(text)).filter(|text| !text.is_empty())
         };
         self.from = "doi.org";
         if let Some(kind) = text("type").filter(|kind| {
@@ -165,8 +166,8 @@ impl Cited {
         self.title.as_deref().unwrap_or(&self.dataset)
     }
 
-    /// what the entry says of itself, where a reader of the file sees it: what it lacks, and,
-    /// when `license` asks, the license data.lock records.
+    /// a note for the reader of the file: what the entry lacks and, when `license` is set, the
+    /// license data.lock records.
     fn note(&self, license: bool) -> Option<String> {
         let mut said = Vec::new();
         if !self.missing.is_empty() {
@@ -201,7 +202,7 @@ fn author(value: &serde_json::Value) -> Option<Name> {
         value
             .get(key)?
             .as_str()
-            .map(words)
+            .map(one_line)
             .filter(|part| !part.is_empty())
     };
     let family = part("family");
@@ -216,19 +217,19 @@ fn author(value: &serde_json::Value) -> Option<Name> {
     })
 }
 
-/// `text` on one line: each control character, a line break or tab among them, a space, and
-/// spaces run together.
-fn words(text: &str) -> String {
+/// `text` on one line. each run of whitespace or control characters, line breaks and tabs
+/// included, becomes one space, and the ends are trimmed.
+fn one_line(text: &str) -> String {
     text.split(|c: char| c.is_whitespace() || name::is_control(c))
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-/// a DOI as data.lock or a source may write it, as `doi:10.5281/zenodo.1` or its doi.org link,
-/// without that prefix, on one line; none when nothing is left.
+/// a DOI as data.lock or a source may write it, such as `doi:10.5281/zenodo.1` or its doi.org
+/// link, reduced to the bare DOI on one line. none when nothing is left.
 fn bare_doi(text: &str) -> Option<String> {
-    let text = words(text);
+    let text = one_line(text);
     let lower = text.to_ascii_lowercase();
     let prefix = [
         "doi:",
@@ -243,13 +244,14 @@ fn bare_doi(text: &str) -> Option<String> {
     Some(text[prefix..].trim().to_owned()).filter(|doi| !doi.is_empty())
 }
 
-/// the version `resolved`, as data.lock writes it, names after `@`, as `kaggle:uciml/iris@2`.
+/// the version that `resolved`, as data.lock writes it, names after `@`, as in
+/// `kaggle:uciml/iris@2`.
 fn version(resolved: &str) -> Option<String> {
     let (base, version) = resolved.rsplit_once('@')?;
-    Reference::version_left_out(resolved, base).then(|| words(version))
+    Reference::version_left_out(resolved, base).then(|| one_line(version))
 }
 
-/// `doi`'s link at doi.org, each character a link cannot hold escaped.
+/// the doi.org link for `doi`, with each character a link cannot hold escaped.
 fn doi_link(doi: &str) -> String {
     const KEPT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
         .remove(b'/')
@@ -266,9 +268,10 @@ fn doi_link(doi: &str) -> String {
     )
 }
 
-/// the entry of each of `pins`, from its DOI's record where doi.org gives one, the DOIs asked
-/// together as the network's limits allow; offline, or when doi.org gives nothing, from data.lock
-/// alone, as a warning says. `link` gives data.lock's link for a dataset. fails at a stop.
+/// the entry for each of `pins`. an entry comes from its DOI's record where doi.org gives one,
+/// with the DOIs asked together as far as the network's limits allow. offline, or when doi.org
+/// gives nothing, it comes from data.lock alone and a warning says so. `link` gives data.lock's
+/// link for a dataset. fails at a stop.
 pub(super) fn cite(
     context: &Context,
     pins: &[Locked],
@@ -360,8 +363,8 @@ pub(super) fn cite(
     Ok(cited)
 }
 
-/// what to fill in by hand in the entries `alone`, built from data.lock alone: each field one of
-/// them lacks, as the source left it out.
+/// what to fill in by hand in the entries `alone`, which were built from data.lock alone. it
+/// lists each field one of them lacks.
 fn fill_in(alone: &[&Cited]) -> String {
     let lacked: Vec<&str> = [
         ("author", "authors"),
@@ -424,8 +427,9 @@ pub(super) fn render(cited: &[Cited], format: Format) -> String {
     }
 }
 
-/// `text` ended by one line break, or empty, for entries each followed by a blank line.
-fn ended(mut text: String) -> String {
+/// `text` with its trailing line breaks cut down to one, or empty text left empty. entries can
+/// then each be followed by a blank line.
+fn with_one_final_newline(mut text: String) -> String {
     text.truncate(text.trim_end_matches('\n').len());
     if !text.is_empty() {
         text.push('\n');
@@ -451,18 +455,18 @@ fn bibtex(cited: &[Cited]) -> String {
             let names: Vec<String> = entry.authors.iter().map(bib_name).collect();
             field("author", &names.join(" and "));
         }
-        field("title", &tex(entry.title()));
+        field("title", &escape_tex(entry.title()));
         if article && let Some(journal) = &entry.container {
-            field("journal", &tex(journal));
+            field("journal", &escape_tex(journal));
         }
         if let Some(publisher) = &entry.publisher {
-            field("publisher", &tex(publisher));
+            field("publisher", &escape_tex(publisher));
         }
         if let Some(year) = entry.year() {
             field("year", &year.to_string());
         }
         if let Some(version) = &entry.version {
-            field("version", &tex(version));
+            field("version", &escape_tex(version));
         }
         if let Some(doi) = &entry.doi {
             field("doi", &verbatim(doi));
@@ -474,14 +478,14 @@ fn bibtex(cited: &[Cited]) -> String {
             field("urldate", accessed);
         }
         if let Some(license) = &entry.license {
-            field("copyright", &tex(license));
+            field("copyright", &escape_tex(license));
         }
         if let Some(note) = entry.note(false) {
-            field("note", &tex(&note));
+            field("note", &escape_tex(&note));
         }
         text.push_str("}\n\n");
     }
-    ended(text)
+    with_one_final_newline(text)
 }
 
 /// a dataset's name as a BibTeX key, which holds no space, comma, brace or quote.
@@ -501,7 +505,7 @@ fn key(dataset: &str) -> String {
 /// an author as BibTeX reads one: `family, given`, or a group's name kept whole in braces.
 fn bib_name(name: &Name) -> String {
     let whole = |part: &str| {
-        let part = tex(part);
+        let part = escape_tex(part);
         // " and " splits authors, so a part holding it stays whole
         if part.to_ascii_lowercase().contains(" and ") {
             format!("{{{part}}}")
@@ -512,16 +516,16 @@ fn bib_name(name: &Name) -> String {
     match (&name.family, &name.given, &name.literal) {
         (Some(family), Some(given), _) => format!("{}, {}", whole(family), whole(given)),
         (Some(family), None, _) => whole(family),
-        (None, _, Some(literal)) => format!("{{{}}}", tex(literal)),
+        (None, _, Some(literal)) => format!("{{{}}}", escape_tex(literal)),
         (None, _, None) => String::new(),
     }
 }
 
 /// `text` on one line for a BibTeX field in braces: LaTeX's special characters escaped, and a
 /// brace written as a command, so no text can close the field or start another entry.
-fn tex(text: &str) -> String {
+fn escape_tex(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
-    for c in words(text).chars() {
+    for c in one_line(text).chars() {
         match c {
             '\\' => escaped.push_str("\\textbackslash{}"),
             '{' => escaped.push_str("\\textbraceleft{}"),
@@ -542,7 +546,7 @@ fn tex(text: &str) -> String {
 /// characters that would end the field or start a command escaped as a link escapes them.
 fn verbatim(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
-    for c in words(text).chars() {
+    for c in one_line(text).chars() {
         match c {
             '{' => escaped.push_str("%7B"),
             '}' => escaped.push_str("%7D"),
@@ -559,7 +563,7 @@ fn ris(cited: &[Cited]) -> String {
     let mut text = String::new();
     for entry in cited {
         let mut line = |tag: &str, value: &str| {
-            let value = words(value);
+            let value = one_line(value);
             if !value.is_empty() {
                 let _ = writeln!(text, "{tag}  - {value}");
             }
@@ -602,7 +606,7 @@ fn ris(cited: &[Cited]) -> String {
         }
         text.push_str("ER  - \n\n");
     }
-    ended(text)
+    with_one_final_newline(text)
 }
 
 /// an author as one line names one: `family, given`, or a group's name.
@@ -721,7 +725,7 @@ pub(super) fn statement(datasets: &[Stated<'_>]) -> String {
         if let Some(title) = locked
             .title
             .as_deref()
-            .map(words)
+            .map(one_line)
             .filter(|title| !title.is_empty())
         {
             said.push(title);
@@ -743,9 +747,9 @@ pub(super) fn statement(datasets: &[Stated<'_>]) -> String {
                         .resolved
                         .rsplit_once('@')
                         .map_or("", |(base, _)| base);
-                    format!("{} at version {version}", words(base))
+                    format!("{} at version {version}", one_line(base))
                 }
-                None => words(&locked.resolved),
+                None => one_line(&locked.resolved),
             };
             said.push(format!("{written} (no DOI or web link is recorded)"));
         }
@@ -755,13 +759,13 @@ pub(super) fn statement(datasets: &[Stated<'_>]) -> String {
                 "not downloaded yet, so by the {digests} its source states"
             ));
         }
-        let _ = writeln!(text, "{}: {}:", words(&locked.name), said.join(", "));
+        let _ = writeln!(text, "{}: {}:", one_line(&locked.name), said.join(", "));
         for (path, checksum) in &dataset.files {
-            let _ = writeln!(text, "{checksum}  {}", words(path));
+            let _ = writeln!(text, "{checksum}  {}", one_line(path));
         }
         text.push('\n');
     }
-    ended(text)
+    with_one_final_newline(text)
 }
 
 /// tells that the citations leave out `imported`, which no source holds.
@@ -831,8 +835,8 @@ mod tests {
         assert_eq!(tags, ["TY", "AU", "TI", "Y2", "N1", "ER"], "{ris}");
         let csl = csl(std::slice::from_ref(&entry));
         let read: serde_json::Value = serde_json::from_str(&csl).unwrap();
-        assert_eq!(read[0]["title"], words(hostile));
-        assert!(!words(hostile).contains(['\n', '\r']));
+        assert_eq!(read[0]["title"], one_line(hostile));
+        assert!(!one_line(hostile).contains(['\n', '\r']));
     }
 
     /// an entry built from data.lock alone says what it lacks, and one from a DOI's record takes

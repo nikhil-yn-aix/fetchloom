@@ -4377,6 +4377,42 @@ fn short_name(_work: &std::path::Path, relative: &str) -> Result<Option<String>>
     }))
 }
 
+/// a FAT drive drops a name's trailing dots and spaces, so `-o data.lock.` would write data.lock
+/// itself. `-o` refuses those spellings of a project's own files on every disk, even before
+/// data.lock exists.
+#[test]
+fn o_never_writes_a_projects_file_spelled_with_a_trailing_dot_or_space() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server =
+        crate::support::Routes::start(vec![("/hello.txt".to_owned(), file(b"hello\n", "\"h1\""))])?;
+    sandbox.allow(&server.url);
+    let work = sandbox.work();
+    std::fs::write(work.join("data.toml"), b"")?;
+    let link = format!("{}/hello.txt", server.url);
+    for name in [
+        "data.lock.",
+        "data.lock ",
+        "data.lock. .",
+        "DATA.TOML.",
+        "data.lock.d .",
+    ] {
+        let output = sandbox
+            .command_in(&work, &["--json", "get", &link, "-o", name, "--force"])
+            .output()?;
+        let document = json(&output)?;
+        assert_eq!(output.status.code(), Some(2), "{name:?}: {document}");
+        assert_eq!(
+            document["errors"][0]["kind"], "usage",
+            "{name:?}: {document}"
+        );
+        assert!(!work.join(name).exists(), "{name:?}");
+    }
+    assert!(!work.join("data.lock").exists());
+    assert_eq!(std::fs::read(work.join("data.toml"))?, b"");
+    assert!(server.requests().is_empty(), "nothing was asked for");
+    Ok(())
+}
+
 /// `get -o` and `export -o` never write into a `.git` or `.fetchloom` folder, nor over a file a
 /// sync placed or the .gitignore it keeps in a dataset's folder, `--force` or not. they never offer
 /// `--force` for them: git would break, or keep the dataset's files, and no command would notice.

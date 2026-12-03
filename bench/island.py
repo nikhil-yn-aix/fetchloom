@@ -38,10 +38,10 @@ def case_choice(value):
 def aa_command(binary, output, cpus, rounds, seed, case=None):
     """the run.py command of an a/a run: plain fetchloom against itself under a setting
     nothing reads."""
-    fs, profile, scenarios = case.split("/") if case else ("ext4", "lan", ",".join(SCENARIOS))
+    filesystem, profile, scenarios = case.split("/") if case else ("ext4", "lan", ",".join(SCENARIOS))
     return [sys.executable, "-B", str(Path(__file__).with_name("run.py")), "--fetchloom", str(binary),
             "--only-tools", "fetchloom", "--profiles", profile, "--scenarios", scenarios,
-            "--fs", fs, "--rounds", str(rounds), "--seed", str(seed),
+            "--fs", filesystem, "--rounds", str(rounds), "--seed", str(seed),
             "--variant", "aa:FETCHLOOM_EXP_NONE=1", "--cpus", ",".join(map(str, cpus)), "--out", str(output)]
 
 

@@ -1,6 +1,7 @@
 """a root-owned, disposable linux network and filesystem lab."""
 import argparse
 from contextlib import contextmanager
+import ctypes
 import fcntl
 import json
 import os
@@ -12,21 +13,23 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
 
 ROOT = Path(os.environ.get("FL_BENCH_ROOT", "/srv/fl-bench")).resolve()
 VENV = Path(os.environ.get("FL_BENCH_VENV", "/opt/fl-bench/venv")).resolve()
 NS = "flb-srv"
 CLIENT = "flb-client"
 SERVER = "flb-server"
-BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
-CA = Path("/usr/local/share/ca-certificates/fl-bench.crt")
+# the machine's own roots, which the lab's bundle starts from, and its hosts file, which a run reads and never edits
+SYSTEM_BUNDLE = Path("/etc/ssl/certs/ca-certificates.crt")
 HOSTS = Path("/etc/hosts")
 SERVER_ADDRESS = "10.77.0.2"
 # the server's own name, and the storage host each file of a redirected case is sent on to, as a
 # repository sends its downloads elsewhere
 HOST, STORE = "lab.flb", "store.flb"
-HOST_LINE = f"{SERVER_ADDRESS} {HOST} {STORE} # fl-bench\n"
+HOST_LINE = f"{SERVER_ADDRESS} {HOST} {STORE}\n"
+# what an earlier lab wrote into the machine's own files, which teardown still removes
+LEGACY_HOSTS_MARK = "# fl-bench"
+LEGACY_CA = Path("/usr/local/share/ca-certificates/fl-bench.crt")
 # the lab server's origins, on a private address
 ORIGINS = (f"https://{HOST}", f"https://{STORE}")
 # one json line per request: which host and connection it came on, and when it arrived and ended,
@@ -162,6 +165,25 @@ def run_group(argv, input=None, timeout=None, **kwargs):
         raise subprocess.CalledProcessError(process.returncode, process.args)
 
 
+# what a command with no network is started by: its mounts stay its own, loopback comes up, the resolver's files and
+# the sockets a resolver library may reach (systemd-resolved, nscd, avahi) are hidden, and the command runs
+OFFLINE_SCRIPT = """mount --make-rprivate / || exit 1
+ip link set lo up || exit 1
+mount --bind /dev/null /etc/resolv.conf 2>/dev/null
+for folder in /run/systemd/resolve /run/nscd /var/run/nscd /run/avahi-daemon; do
+    if [ -d "$folder" ]; then mount -t tmpfs tmpfs "$folder" || exit 1; fi
+done
+exec "$0" "$@"
+"""
+
+
+def without_network(argv):
+    """argv as a command that runs in a network namespace and a mount namespace of its own. the network holds only
+    loopback, and the resolver's configuration and sockets are hidden, so a name lookup has nobody to ask, as on a
+    machine that is offline."""
+    return ["unshare", "--net", "--mount", "sh", "-c", OFFLINE_SCRIPT, *(str(x) for x in argv)]
+
+
 def call(argv, **kwargs):
     """subprocess.run with check; TMPDIR is the lab's scratch once it exists, unless env is given."""
     if (ROOT / "scratch").is_dir():
@@ -169,11 +191,23 @@ def call(argv, **kwargs):
     return subprocess.run([str(x) for x in argv], check=True, **kwargs)
 
 
+def bundle():
+    """the roots every lab command trusts: the machine's own and the lab's disposable ca, in one file that only
+    the commands the lab starts are told to read."""
+    return ROOT / "cert" / "bundle.crt"
+
+
+# the settings each tool reads its roots from: curl, python's requests and ssl, git, the aws cli, fetchloom, and
+# git-annex through the x509 library it is built on, which ignores SSL_CERT_FILE
+TRUST_SETTINGS = ("SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "AWS_CA_BUNDLE", "GIT_SSL_CAINFO",
+                  "SYSTEM_CERTIFICATE_PATH")
+
+
 def environment():
     """the environment of every lab command: the shell's, less keys, accounts and tool settings,
     plus the lab's ca bundle, home, caches, venv, proxy bypass and the origins fetchloom may reach."""
     env = {key: value for key, value in os.environ.items() if not INHERITED.match(key)}
-    env.update(REQUESTS_CA_BUNDLE=BUNDLE, SSL_CERT_FILE=BUNDLE,
+    env.update(dict.fromkeys(TRUST_SETTINGS, str(bundle())),
                TMPDIR=str(ROOT / "scratch"), HOME=str(ROOT / "home"),
                XDG_CACHE_HOME=str(ROOT / "cache"), DVC_NO_ANALYTICS="true",
                GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
@@ -197,9 +231,80 @@ def exclusive(path=None):
         raise RuntimeError("another benchmark is using the lab") from None
     return lock
 
+
 def require_root():
     if os.geteuid() != 0:
         raise SystemExit("the lab needs root for namespaces, mounts and drop_caches")
+
+
+def private_hosts():
+    """gives this process, and everything it starts, a mount namespace of its own in which /etc/hosts also names
+    the lab server. no file of the machine changes, and the namespace ends with the process, however it ends."""
+    require_root()
+    os.unshare(os.CLONE_NEWNS)
+    call(["mount", "--make-rprivate", "/"])
+    (ROOT / "hosts").write_text(HOSTS.read_text() + HOST_LINE)
+    call(["mount", "--bind", ROOT / "hosts", HOSTS])
+
+
+def attempt(steps):
+    """runs each (label, step) whatever an earlier one raised; returns a line for each that failed, naming it."""
+    failed = []
+    for label, step in steps:
+        try:
+            step()
+        except Exception as error:
+            failed.append(f"{label}: {error}")
+    return failed
+
+
+def undo(steps):
+    """attempts every undo step with ctrl-c and SIGTERM held off, and says on stderr what it could not undo; returns
+    those lines."""
+    held = {number: signal.signal(number, signal.SIG_IGN) for number in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        failed = attempt(steps)
+    finally:
+        for number, handler in held.items():
+            signal.signal(number, handler)
+    for line in failed:
+        print(f"could not undo {line}", file=sys.stderr)
+    return failed
+
+
+@contextmanager
+def terminating():
+    """lets SIGTERM stop a run the way ctrl-c does, so its cleanup runs."""
+    def stop(number, _frame):
+        raise SystemExit(128 + number)
+    previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def run_steps(work_folders):
+    """what a run undoes however it ends: the link back to the lan profile, and its work folders removed."""
+    def restore_link():
+        if (ROOT / "owned.json").exists():
+            profile("lan")
+
+    def remove(folder):
+        return lambda: shutil.rmtree(folder) if folder.exists() else None
+
+    return [("the link's profile", restore_link), *((f"{folder}", remove(folder)) for folder in work_folders)]
+
+
+@contextmanager
+def guarded(work_folders):
+    """for a whole run: SIGTERM stops it as ctrl-c does, and however it ends, every step of run_steps is attempted,
+    each whatever the others did. logs and results stay."""
+    with terminating():
+        try:
+            yield
+        finally:
+            undo(run_steps(work_folders))
 
 
 def queue_limit(profile):
@@ -308,14 +413,42 @@ def blackhole(name, on):
         call([*prefix, "tc", "qdisc", "change", "dev", dev, "root", *spec])
 
 
+CLIENT_RX = Path(f"/sys/class/net/{CLIENT}/statistics/rx_bytes")
+
+
+def received_bytes():
+    """bytes the client's end of the link has received so far, or None where it cannot be read."""
+    try:
+        return int(CLIENT_RX.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+class Arrival:
+    """true once the client's end of the link has received `wanted` bytes more than when this was made.
+    it tells that a download is part way the same for every tool, since nginx logs a request only when
+    it ends and each tool keeps its partial file somewhere else."""
+
+    def __init__(self, wanted):
+        self.wanted, self.base, self.seen = wanted, received_bytes(), None
+
+    def __call__(self):
+        """true once enough has arrived; `seen` keeps the bytes received since this began at the last look, which
+        is the count at the look that found it true."""
+        now = received_bytes()
+        if self.base is None or now is None:
+            return False
+        self.seen = now - self.base
+        return self.seen >= self.wanted
+
+
 class LinkDrop:
-    """a link that drops for `length` seconds from `after` seconds into a run, with nothing stopped;
-    `record` says when it dropped and came back, and when the client was receiving again, in seconds
-    from the run's start, and when the command's own work began when the drop counts from that."""
+    """a link that drops for `length` seconds from `after` seconds into a run, with nothing stopped. `record`
+    says, in seconds from the run's start, when the link dropped, when it came back and when the client was
+    receiving again. when the drop counts from the command's own work, it also says when that work began."""
     POLL = .01
     # what the client must receive once the link is back for its download to count as moving again
     MOVING = 64 * 1024
-    COUNTER = Path(f"/sys/class/net/{CLIENT}/statistics/rx_bytes")
 
     def __init__(self, profile, after=10, length=10):
         self.profile, self.after, self.length = profile, after, length
@@ -350,21 +483,14 @@ class LinkDrop:
         except Exception as error:
             self.record["error"] = f"{type(error).__name__}: {error}"
 
-    def received(self):
-        """bytes the client's end of the link has received so far, or None where it cannot be read."""
-        try:
-            return int(self.COUNTER.read_text())
-        except (OSError, ValueError):
-            return None
-
     def watch(self, start):
         """notes when the client has received MOVING bytes more than when the link came back, unless
         the run ends first: until then the tool sat idle."""
-        base = self.received()
+        base = received_bytes()
         if base is None:
             return
         while not self.stopped.wait(self.POLL):
-            now = self.received()
+            now = received_bytes()
             if now is not None and now - base >= self.MOVING:
                 self.record["resumed_at"] = time.monotonic() - start
                 return
@@ -410,9 +536,9 @@ def flat(path):
 
 
 class Tree:
-    """a cgroup v2 that a measured command and every process it starts run in, so helpers and workers
-    count: cpu time from cpu.stat, the most anonymous memory held at once, read from memory.stat every
-    SAMPLE seconds, and the bytes written to a disk from io.stat."""
+    """a cgroup v2 that a measured command and every process it starts run in, so helpers and workers count.
+    it reads cpu time from cpu.stat, the most anonymous memory held at once from memory.stat every SAMPLE
+    seconds, and the bytes written to a disk from io.stat."""
 
     def __init__(self, name, root=None):
         self.path = (root or TREES) / name
@@ -526,11 +652,11 @@ def disk(path, devices):
     return found
 
 
-def disks(fs):
-    """the disk under the lab's root and under each mounted test filesystem among fs, so a result
+def disks(names):
+    """the disk under the lab's root and under each mounted test filesystem among names, so a result
     names what it was measured on."""
     devices = block_devices()
-    mounted = [name for name in fs if os.path.ismount(ROOT / "fs" / name)]
+    mounted = [name for name in names if os.path.ismount(ROOT / "fs" / name)]
     return dict(root=disk(ROOT, devices), **{name: disk(ROOT / "fs" / name, devices) for name in mounted})
 
 
@@ -569,7 +695,6 @@ DROP = Path("/proc/sys/vm/drop_caches")
 
 
 def _syncfs(fd):
-    import ctypes
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.syncfs(fd) != 0:
         error = ctypes.get_errno()
@@ -595,7 +720,7 @@ def flush(*paths):
 def filesystems():
     """the test filesystems mounted under the lab's root, then the filesystem holding their images,
     last, since writing out a test filesystem leaves its image's pages unwritten there."""
-    mounted = [ROOT / "fs" / fs for fs in ("ext4", "xfs")]
+    mounted = [ROOT / "fs" / filesystem for filesystem in ("ext4", "xfs")]
     return [*(target for target in mounted if os.path.ismount(target)), ROOT / "images"]
 
 
@@ -646,87 +771,84 @@ IMAGE_GIB = 12
 
 def setup(cpus=None):
     """a 7-day ca and certificate for both lab names, nginx serving www in its own network namespace
-    and loop-mounted ext4 and xfs images; refuses what it did not make and undoes itself on failure."""
+    and loop-mounted ext4 and xfs images; refuses what it did not make and undoes itself on failure or
+    when stopped. the machine's own hosts file and trust store are left alone."""
     require_root()
     require_local_disk()
-    if (ROOT / "owned.json").exists():
-        teardown()
+    if (ROOT / "owned.json").exists() and teardown():
+        raise SystemExit("the lab already there could not be removed")
     if ROOT.exists() and any(ROOT.iterdir()):
         raise SystemExit(f"refusing to overwrite unowned {ROOT}")
-    if CA.exists() or any(name in HOSTS.read_text() for name in (HOST, STORE)):
-        raise SystemExit(f"{HOST}, {STORE} or their CA already exists without an ownership marker")
     namespaces = subprocess.check_output(["ip", "netns", "list"], text=True)
     if NS in namespaces or subprocess.run(["ip", "link", "show", CLIENT],
                                           capture_output=True).returncode == 0:
         raise SystemExit("unowned benchmark network already exists")
     ROOT.mkdir(parents=True, exist_ok=True)
     (ROOT / "owned.json").write_text(json.dumps({"image_gib": IMAGE_GIB}))
-    try:
-        for name in ("www", "cert", "fs", "images", "prepared", "results", "scratch", "home", "cache"):
-            (ROOT / name).mkdir(exist_ok=True)
-        (ROOT / "www" / "health").write_text("fl-bench\n")
-        cert = ROOT / "cert"
-        quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-        call(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-              "-keyout", cert / "ca.key", "-out", cert / "ca.crt", "-days", "7",
-              "-subj", "/CN=fetchloom disposable benchmark CA"], **quiet)
-        call(["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout",
-              cert / "server.key", "-out", cert / "server.csr", "-subj", f"/CN={HOST}"], **quiet)
-        (cert / "extensions").write_text(f"subjectAltName=DNS:{HOST},DNS:{STORE}\nextendedKeyUsage=serverAuth\n")
-        call(["openssl", "x509", "-req", "-in", cert / "server.csr", "-CA",
-              cert / "ca.crt", "-CAkey", cert / "ca.key", "-CAcreateserial",
-              "-out", cert / "server.crt", "-days", "7", "-extfile", cert / "extensions"], **quiet)
-        for key in cert.glob("*.key"):
-            key.chmod(0o600)
-        shutil.copyfile(cert / "ca.crt", CA)
-        call(["update-ca-certificates"], **quiet)
-        with HOSTS.open("a") as f:
-            f.write(HOST_LINE)
-        call(["ip", "netns", "add", NS])
-        call(["ip", "link", "add", CLIENT, "type", "veth", "peer", "name", SERVER])
-        call(["ip", "link", "set", SERVER, "netns", NS])
-        call(["ip", "addr", "add", "10.77.0.1/24", "dev", CLIENT])
-        call(["ip", "link", "set", CLIENT, "up"])
-        for args in (["addr", "add", f"{SERVER_ADDRESS}/24", "dev", SERVER],
-                     ["link", "set", SERVER, "up"], ["link", "set", "lo", "up"]):
-            call(["ip", "-n", NS, *args])
-        offloads = {"client": disable_offloads([], CLIENT), "server": disable_offloads(["ip", "netns", "exec", NS], SERVER)}
-        (ROOT / "owned.json").write_text(json.dumps({"image_gib": IMAGE_GIB, "offloads": offloads}))
-        (ROOT / "nginx.conf").write_text(nginx_config(cert))
-        with affinity(cpus):
-            call(["ip", "netns", "exec", NS, "nginx", "-c", ROOT / "nginx.conf"])
-        for fs in ("ext4", "xfs"):
-            image = ROOT / "images" / f"{fs}.img"
-            with image.open("wb") as f:
-                f.truncate(IMAGE_GIB * 1024 ** 3)
-            call([f"mkfs.{fs}", "-F" if fs == "ext4" else "-f", image], **quiet)
-            target = ROOT / "fs" / fs
-            target.mkdir(exist_ok=True)
-            call(["mount", "-o", "loop", image, target])
-        profile("lan")
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        # the second answers through the redirect, from the storage host
-        for path in ("health", "r/health"):
-            with opener.open(f"https://{HOST}/{path}", timeout=5) as response:
-                if response.read() != b"fl-bench\n":
-                    raise RuntimeError(f"unexpected lab server response to /{path}")
-    except BaseException:
-        teardown()
-        raise
-    print(f"lab ready at {ROOT}; export REQUESTS_CA_BUNDLE={BUNDLE} SSL_CERT_FILE={BUNDLE}")
+    with terminating():
+        try:
+            build_lab(cpus)
+        except BaseException:
+            teardown(keep_logs=True)
+            raise
+    print(f"lab ready at {ROOT}; every command the lab runs trusts {bundle()} and resolves {HOST} on its own")
 
 
-def teardown():
-    """removes everything setup made, results included."""
-    require_root()
-    if not (ROOT / "owned.json").exists():
-        print("lab is already absent")
-        return
-    lock = exclusive()
-    for fs in ("ext4", "xfs"):
-        target = ROOT / "fs" / fs
-        if os.path.ismount(target):
-            call(["umount", target])
+def build_lab(cpus):
+    """the lab's files, network and mounts, in the order teardown undoes them backwards."""
+    for name in ("www", "cert", "fs", "images", "prepared", "results", "scratch", "home", "cache"):
+        (ROOT / name).mkdir(exist_ok=True)
+    (ROOT / "www" / "health").write_text("fl-bench\n")
+    cert = ROOT / "cert"
+    quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    call(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+          "-keyout", cert / "ca.key", "-out", cert / "ca.crt", "-days", "7",
+          "-subj", "/CN=fetchloom disposable benchmark CA"], **quiet)
+    call(["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout",
+          cert / "server.key", "-out", cert / "server.csr", "-subj", f"/CN={HOST}"], **quiet)
+    (cert / "extensions").write_text(f"subjectAltName=DNS:{HOST},DNS:{STORE}\nextendedKeyUsage=serverAuth\n")
+    call(["openssl", "x509", "-req", "-in", cert / "server.csr", "-CA",
+          cert / "ca.crt", "-CAkey", cert / "ca.key", "-CAcreateserial",
+          "-out", cert / "server.crt", "-days", "7", "-extfile", cert / "extensions"], **quiet)
+    for key in cert.glob("*.key"):
+        key.chmod(0o600)
+    roots = SYSTEM_BUNDLE.read_text() if SYSTEM_BUNDLE.exists() else ""
+    bundle().write_text(roots + (cert / "ca.crt").read_text())
+    call(["ip", "netns", "add", NS])
+    call(["ip", "link", "add", CLIENT, "type", "veth", "peer", "name", SERVER])
+    call(["ip", "link", "set", SERVER, "netns", NS])
+    call(["ip", "addr", "add", "10.77.0.1/24", "dev", CLIENT])
+    call(["ip", "link", "set", CLIENT, "up"])
+    for args in (["addr", "add", f"{SERVER_ADDRESS}/24", "dev", SERVER],
+                 ["link", "set", SERVER, "up"], ["link", "set", "lo", "up"]):
+        call(["ip", "-n", NS, *args])
+    offloads = {"client": disable_offloads([], CLIENT), "server": disable_offloads(["ip", "netns", "exec", NS], SERVER)}
+    (ROOT / "owned.json").write_text(json.dumps({"image_gib": IMAGE_GIB, "offloads": offloads}))
+    (ROOT / "nginx.conf").write_text(nginx_config(cert))
+    with affinity(cpus):
+        call(["ip", "netns", "exec", NS, "nginx", "-c", ROOT / "nginx.conf"])
+    for filesystem in ("ext4", "xfs"):
+        image = ROOT / "images" / f"{filesystem}.img"
+        with image.open("wb") as f:
+            f.truncate(IMAGE_GIB * 1024 ** 3)
+        call([f"mkfs.{filesystem}", "-F" if filesystem == "ext4" else "-f", image], **quiet)
+        target = ROOT / "fs" / filesystem
+        target.mkdir(exist_ok=True)
+        call(["mount", "-o", "loop", image, target])
+    profile("lan")
+    # the second answers through the redirect, from the storage host; curl resolves both names itself, as setup has
+    # no hosts entry of its own
+    for path in ("health", "r/health"):
+        answer = subprocess.check_output(
+            ["curl", "-sSL", "--max-time", "5", "--noproxy", "*", "--cacert", cert / "ca.crt",
+             "--resolve", f"{HOST}:443:{SERVER_ADDRESS}", "--resolve", f"{STORE}:443:{SERVER_ADDRESS}",
+             f"https://{HOST}/{path}"], text=True)
+        if answer != "fl-bench\n":
+            raise RuntimeError(f"unexpected lab server response to /{path}")
+
+
+def stop_server():
+    """asks the lab's nginx to stop, wherever it is in the namespace."""
     pids = subprocess.run(["ip", "netns", "pids", NS], capture_output=True, text=True)
     for pid in pids.stdout.split():
         try:
@@ -734,15 +856,72 @@ def teardown():
         except ProcessLookupError:
             pass
     time.sleep(0.2)
-    subprocess.run(["ip", "netns", "del", NS], capture_output=True)
-    subprocess.run(["ip", "link", "del", CLIENT], capture_output=True)
-    HOSTS.write_text("".join(line for line in HOSTS.read_text().splitlines(keepends=True)
-                             if not line.rstrip().endswith("# fl-bench")))
-    CA.unlink(missing_ok=True)
-    call(["update-ca-certificates"], stdout=subprocess.DEVNULL)
-    shutil.rmtree(ROOT)
-    lock.close()
-    print("lab removed, including its results; copy wanted results before teardown")
+
+
+def unmount(target):
+    if os.path.ismount(target):
+        call(["umount", target])
+
+
+def delete(argv, still_there):
+    """runs a deletion that may find nothing to delete, and raises when what it was to delete is still there."""
+    subprocess.run(argv, capture_output=True)
+    if still_there():
+        raise RuntimeError(f"{' '.join(str(x) for x in argv)} left it in place")
+
+
+def remove_legacy_changes():
+    """removes what an earlier lab wrote into the machine's own hosts file and trust store."""
+    if HOSTS.exists() and LEGACY_HOSTS_MARK in HOSTS.read_text():
+        HOSTS.write_text("".join(line for line in HOSTS.read_text().splitlines(keepends=True)
+                                 if not line.rstrip().endswith(LEGACY_HOSTS_MARK)))
+    if LEGACY_CA.exists():
+        LEGACY_CA.unlink()
+        call(["update-ca-certificates"], stdout=subprocess.DEVNULL)
+
+
+def teardown_steps():
+    """the steps that undo setup, in the order that lets each one work: the server stops before the namespace goes,
+    and the mounts go before anything that holds them."""
+    def namespace_exists():
+        return NS in subprocess.check_output(["ip", "netns", "list"], text=True)
+
+    def link_exists():
+        return subprocess.run(["ip", "link", "show", CLIENT], capture_output=True).returncode == 0
+
+    return [("the lab server", stop_server),
+            *((f"the {filesystem} mount", lambda target=ROOT / "fs" / filesystem: unmount(target)) for filesystem in ("ext4", "xfs")),
+            ("the network namespace", lambda: delete(["ip", "netns", "del", NS], namespace_exists)),
+            ("the veth link", lambda: delete(["ip", "link", "del", CLIENT], link_exists)),
+            ("an earlier lab's changes to the machine's hosts file and trust store", remove_legacy_changes)]
+
+
+def teardown(keep_logs=False):
+    """undoes everything setup made and removes the lab's folder, results included. every step is attempted whatever an
+    earlier one did; if any fails, the folder stays, logs included, so teardown can run again, and the failures are
+    returned. keep_logs copies the server's error log beside the folder first, for a setup that failed."""
+    require_root()
+    if not (ROOT / "owned.json").exists():
+        print("lab is already absent")
+        return []
+    lock = exclusive()
+    try:
+        failed = undo(teardown_steps())
+        mounted = [str(ROOT / "fs" / name) for name in ("ext4", "xfs") if os.path.ismount(ROOT / "fs" / name)]
+        if mounted and not failed:
+            failed = [f"{', '.join(mounted)} is still mounted"]
+        if failed:
+            print(f"the lab at {ROOT} is left in place, with its logs; fix what is listed above and run teardown again, "
+                  "or undo it by hand: umount each folder under fs, ip netns del flb-srv, ip link del flb-client", file=sys.stderr)
+            return failed
+        log = ROOT / "nginx-error.log"
+        if keep_logs and log.exists():
+            shutil.copyfile(log, ROOT.with_name(f"{ROOT.name}-setup-failed.log"))
+        shutil.rmtree(ROOT)
+        print("lab removed, including its results; copy wanted results before teardown")
+        return []
+    finally:
+        lock.close()
 
 
 def main():
@@ -754,11 +933,12 @@ def main():
     if args.action == "setup":
         setup(args.cpus)
     elif args.action == "teardown":
-        teardown()
+        return 1 if teardown() else 0
     else:
         with exclusive():
             profile(args.profile)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

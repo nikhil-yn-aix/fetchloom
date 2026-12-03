@@ -8,8 +8,6 @@ import subprocess
 import fixtures
 import lab
 
-# the scenarios that run again over files already in place, each with its tool's own way to skip work
-NOOP = ("s6", "s9")
 # the most requests any tool may have in flight to one host, fetchloom's own default
 BUDGET = 4
 # the control arm's label and settings: the same fetchloom again, under a setting it never reads, so
@@ -91,10 +89,7 @@ class Tool:
         workdir.mkdir(parents=True, exist_ok=True)
         for folder in ("home", "cache", "project", "scratch"):
             (workdir / folder).mkdir(exist_ok=True)
-        if self.name in fixtures.REDOWNLOADS.get(scenario["id"], ()):
-            # it fetches everything again whatever is in place, so an untimed first project would serve nobody
-            self.populate(scenario, workdir)
-        elif scenario["id"] in fixtures.WARM:
+        if scenario["id"] in fixtures.WARM:
             base = dict(scenario, id=fixtures.WARM[scenario["id"]])
             self.populate(base, workdir)
             self.untimed(base, workdir)
@@ -116,6 +111,15 @@ class Tool:
             self.share(scenario, workdir)
         else:
             self.populate(scenario, workdir)
+
+    def offline(self, scenario, workdir):
+        """the command that restores a second project's files with no network, from what the first project's run
+        left in this tool's cache or clone. it is None for a tool that keeps nothing to restore from."""
+        return None
+
+    def resume_state(self, scenario, workdir):
+        """what the first attempt left that decides how the second goes, for the row to record, or an empty dict."""
+        return {}
 
     def share(self, scenario, workdir):
         """sets the team's shared folder up for the first teammate's push, outside the clock."""
@@ -192,11 +196,12 @@ class Fetchloom(Tool):
 
     def populate(self, scenario, workdir):
         source = Path(scenario["prepared"]) / self.prepared_as / scenario.get("version", "")
-        for name in ("data.toml", "data.lock"):
-            shutil.copyfile(source / name, workdir / "project" / name)
+        for name in ("data.toml", "data.lock", fixtures.LIST):
+            if (source / name).exists():
+                shutil.copyfile(source / name, workdir / "project" / name)
 
     def next_version(self, scenario, workdir):
-        # the next version's data.toml and data.lock, as a git pull brings them
+        # the next version's data.toml, data.lock and list, as a git pull brings them
         self.populate(scenario, workdir)
 
     def push(self, scenario, workdir):
@@ -211,15 +216,15 @@ class Fetchloom(Tool):
             return [self.fetchloom, "status", "--verify"]
         return [self.fetchloom, "-q", "--yes", "sync"]
 
+    def offline(self, scenario, workdir):
+        return [self.fetchloom, "-q", "--yes", "--offline", "sync"]
+
     def env(self, workdir):
         return {**super().env(workdir), "FETCHLOOM_HOST_JOBS": str(BUDGET)}
 
     def outputs(self, scenario, workdir):
-        if scenario["members"]:
-            return [(workdir / "project" / "data" / "f00000" / item["name"], item["sha256"])
-                    for item in scenario["members"]]
-        return [(workdir / "project" / "data" / f"f{i:05}" / item["name"], item["sha256"])
-                for i, item in enumerate(scenario["files"])]
+        return [(workdir / "project" / "data" / fixtures.DATASET / item["name"], item["sha256"])
+                for item in scenario["members"] or scenario["files"]]
 
 
 class Variant(Fetchloom):
@@ -254,8 +259,8 @@ def variant(value):
 
 class Curl(Tool):
     name = "curl"
-    # with no cache, a second project costs curl the whole download again, as it costs aria2c
-    scenarios = Tool.scenarios - {*fixtures.SHARED, *fixtures.CHECKED}
+    # curl and aria2c keep no cache and never look at files in place, so a second project is no job of theirs
+    scenarios = Tool.scenarios - {*fixtures.SHARED, *fixtures.CHECKED, "s5"}
 
     def command(self, scenario, workdir):
         return script(workdir / "command.sh", self.steps(scenario, workdir))
@@ -269,9 +274,9 @@ class Curl(Tool):
                 argv.append("--next")
             # each transfer after --next starts without the options before it
             argv.append("-L")
-            if scenario["id"] in NOOP:
+            if scenario["id"] == fixtures.NOOP:
                 argv.extend(["-z", "data/" + item["name"]])
-            if scenario["id"] == "s7":
+            if scenario["id"] in fixtures.RESUMED:
                 argv.extend(["-C", "-"])
             argv.extend(["--output", "data/" + item["name"], item["url"]])
         return [shell(["cd", workdir / "project"]), shell(argv), self.checks(scenario, workdir),
@@ -300,7 +305,7 @@ class DurableCurl(Curl):
     places, so the cost of making bytes survive a power cut is on both sides; only in the cases that
     write many files."""
     name = "curl+sync"
-    scenarios = {"s2r", "s3", "s4", "s5", "s8"}
+    scenarios = {"s2r", "s3", "s4", "s8"}
 
     def version(self):
         return Curl("unused").version()
@@ -321,20 +326,33 @@ class Aria2c(Tool):
         urls = workdir / "aria2.txt"
         urls.write_text("".join(f'{item["url"]}\n  out={item["name"]}\n  checksum=sha-256={item["sha256"]}\n'
                                 for item in scenario["files"]))
-        # -x splits only the large file, into BUDGET pieces
-        argv = ["aria2c", "-j", str(BUDGET), "-x", str(BUDGET), "-i", urls, "-d", "data"]
+        # -x splits only the large file, into BUDGET pieces. aria2c reads no environment setting for its roots, so the
+        # lab's bundle goes by flag
+        argv = ["aria2c", "-j", str(BUDGET), "-x", str(BUDGET), f"--ca-certificate={lab.bundle()}", "-i", urls, "-d", "data"]
         # its documented check of files already there: a file whose hash is wrong is fetched again
-        if scenario["id"] in NOOP or scenario["id"] in fixtures.NEXT:
+        if scenario["id"] == fixtures.NOOP or scenario["id"] in fixtures.NEXT:
             argv.append("--check-integrity=true")
+        # after a kill that left no control file, aria2c would write the file under a numbered name; this makes it
+        # resume where a control file exists and otherwise start again at the expected path
+        if scenario["id"] == "s14":
+            argv.append("--allow-overwrite=true")
         return script(workdir / "command.sh", [shell(["cd", workdir / "project"]), shell(argv),
                                                *self.unpack(scenario)])
+
+    def resume_state(self, scenario, workdir):
+        """whether the kill left aria2c's control file beside each file, which is what its second run resumes from; a
+        file with none starts again."""
+        data = workdir / "project" / "data"
+        return dict(control_files=sum((data / f"{item['name']}.aria2").exists() for item in scenario["files"]),
+                    files=len(scenario["files"]))
 
 
 class Pooch(Tool):
     """pooch as a notebook uses it: retrieve calls in an interpreter that has already imported it.
     the script times the calls itself, wall and cpu, and the import beside them."""
     name = "pooch"
-    scenarios = Tool.scenarios - set(fixtures.SHARED)
+    # it returns paths in its own cache and never fills a second project, which s5's checker reads
+    scenarios = Tool.scenarios - {*fixtures.SHARED, "s5"}
     clock = "call inside a warm interpreter"
     # what the timed calls report, from inside the process, and when they began
     CALLS = "calls.json"
@@ -372,6 +390,10 @@ class Pooch(Tool):
                           "                       user_seconds=after.ru_utime - before.ru_utime,\n"
                           "                       sys_seconds=after.ru_stime - before.ru_stime), report)\n")
         return [str(lab.VENV / "bin" / "python"), str(source)]
+
+    def offline(self, scenario, workdir):
+        # a file in the cache with the known hash is returned without a request
+        return self.command(scenario, workdir)
 
     def timed(self, result, workdir):
         """the result with its clock moved to the calls: their wall and cpu time from the script's
@@ -439,6 +461,10 @@ class Dvc(Tool):
         subprocess.run(["git", "checkout", "-q", version], cwd=workdir / "project", env=self.env(workdir),
                        check=True, capture_output=True)
 
+    def offline(self, scenario, workdir):
+        # checkout restores the workspace from the cache; pull would ask the remote first
+        return ["dvc", "checkout"]
+
     def command(self, scenario, workdir):
         if scenario["id"] in fixtures.SHARED:
             return ["dvc", "pull", "-r", "shared"]
@@ -485,6 +511,10 @@ class Datalad(Tool):
         # a second project is a clone of the first, made before the clock starts as DVC's copy is
         (workdir / "project").rename(workdir / "first-project")
         self.clone(workdir / "first-project", workdir)
+
+    def offline(self, scenario, workdir):
+        # the clone's origin is the first project, a folder on this machine
+        return self.command(scenario, workdir)
 
     def command(self, scenario, workdir):
         if scenario["id"] in fixtures.CHECKED:

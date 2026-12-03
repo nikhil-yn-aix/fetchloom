@@ -2,6 +2,8 @@ import json
 import math
 from pathlib import Path
 import random
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -170,9 +172,6 @@ class PairedTests(unittest.TestCase):
                 ab.compare([], **arguments)
 
     def test_cli_writes_json_and_states_the_win_rule(self):
-        import json
-        import subprocess
-        import sys
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "runs.jsonl").write_text(json.dumps(row("fetchloom", 1)) + "\n" +
@@ -186,10 +185,7 @@ class PairedTests(unittest.TestCase):
             self.assertEqual(data["threshold"], .05)
             self.assertEqual(data["results"][0]["metrics"]["wall"]["n_log_pairs"], 1)
 
-
     def test_cli_reports_unreadable_results_as_a_usage_error_and_writes_json_only_when_asked(self):
-        import subprocess
-        import sys
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             missing = subprocess.run([sys.executable, str(Path(ab.__file__)), str(root)], capture_output=True, text=True)

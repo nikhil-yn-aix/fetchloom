@@ -66,8 +66,9 @@ fn read_links(path: &Path, most: usize) -> Result<Vec<Listed>, Error> {
     listed(&name, file, most)
 }
 
-/// why the list `-i` names as `shown`, at `path` from `here`, could not be read: one that is not
-/// there is a mistake on the command line, as a path that names nothing is, not a fault of the disk.
+/// the error for a list that `-i` names as `shown`, at `path` from `here`, and that could not be
+/// read. a list that is not there is a mistake on the command line, as a path that names nothing
+/// is, not a fault of the disk.
 pub(super) fn unread(shown: &str, path: &Path, here: &Path, err: &std::io::Error) -> Error {
     if err.kind() != std::io::ErrorKind::NotFound {
         return Error::io(format_args!("could not read {shown}"), err);
@@ -86,9 +87,9 @@ pub(super) fn unread(shown: &str, path: &Path, here: &Path, err: &std::io::Error
     }
 }
 
-/// the links the list `name` that `reading` gives holds, at most `most`, each with the hash its
-/// line states: none on this machine, and no two naming the same data. a path below a folder is
-/// refused, as a list on this machine has no folder.
+/// the links in the list `name` that `reading` gives, at most `most`, each with the hash its line
+/// states. no link may be a path on this machine, and no two may name the same data. a path below
+/// a folder is refused, as a list on this machine has no folder.
 pub(super) fn listed(name: &str, reading: impl Read, most: usize) -> Result<Vec<Listed>, Error> {
     let mut lines = list::Lines::new(name, most, None);
     lines.read_from(reading)?;

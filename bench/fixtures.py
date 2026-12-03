@@ -16,14 +16,16 @@ import lab
 
 
 # scenarios measured after an untimed run of another scenario's files, and that scenario
-WARM = {"s5": "s2r", "s6": "s2r", "s9": "s3"}
+WARM = {"s5": "s2r", "s6": "s2r"}
 # the links each scenario runs on: the network cases on the links people have, the cases about the
 # machine's own work on lan, where the link adds nothing
 LINKS = {"s1": ("home", "poor"), "s2r": ("home", "poor"), "s3": ("lan",), "s4": ("home",), "s5": ("lan",),
-         "s6": ("lan",), "s7": ("home",), "s8": ("home",), "s9": ("lan",), "s10": ("home",), "s11": ("lan",),
-         "s12": ("home",), "s13": ("local",)}
-# the scenarios that break into s1's download, by ctrl-c or by the link dropping
-BROKEN = ("s7", "s10")
+         "s6": ("lan",), "s7": ("home",), "s8": ("home",), "s10": ("home",), "s11": ("lan",),
+         "s12": ("home",), "s13": ("local",), "s14": ("poor",)}
+# the scenarios that break into s1's download, by ctrl-c, by the link dropping or by a kill
+BROKEN = ("s7", "s10", "s14")
+# the scenarios that stop a tool's first attempt and then run the same command again
+RESUMED = ("s7", "s14")
 # the scenario that brings a dataset already in place up to its next version, in which every CHANGED-th
 # file differs
 NEXT = ("s12",)
@@ -45,25 +47,26 @@ REDIRECTED = ("s2r",)
 SIZES = {"lan": (None, 1000), "local": (None, 1000), "home": (256 * 1024 * 1024, 1000), "poor": (4 * 1024 * 1024, 50)}
 # the poor link's sizes may shrink after its pilot, the same for every tool, no further than these
 POOR_FLOOR = (1024 * 1024, 10)
+# the scenarios xfs measures when a run names none: the second project, where reflinks change disk use
+XFS_SCENARIOS = ("s5",)
 # the only cases a claim comes from, as filesystem, link and scenario: each sets fetchloom against one
-# tool frozen from the pilot, and the eight share a 5% error
+# tool frozen from the pilot, and the nine share a 5% error
 HEADLINE = (("ext4", "home", "s1"), ("ext4", "poor", "s1"), ("ext4", "home", "s2r"), ("ext4", "poor", "s2r"),
-            ("ext4", "lan", "s5"), ("ext4", "home", "s7"), ("ext4", "home", "s10"), ("ext4", "home", "s12"))
-# the flush controls, which add the cost of a flush to a tool already measured, and in each scenario the
-# tools that download everything again where the others reuse local files: they describe, and are never a rival
+            ("ext4", "lan", "s5"), ("ext4", "home", "s7"), ("ext4", "poor", "s14"), ("ext4", "home", "s10"),
+            ("ext4", "home", "s12"))
+# the flush controls, which add the cost of a flush to a tool already measured: they describe, and are never a rival
 CONTROLS = ("curl+sync", "rsync+fsync")
-REDOWNLOADS = {"s5": ("curl", "curl+sync", "aria2c")}
-# the tools whose checked files are not in the second project: pooch returns paths in its own cache, so its row
-# times a lookup the checker reads there, and describes
-UNPLACED = {"s5": ("pooch",)}
+# the scenario that runs the same command again over files already in place, each tool checking in its own way
+NOOP = "s6"
+# fetchloom's dataset in every prepared project, and the list that holds its files' links when there are many
+DATASET, LIST = "files", "files.txt"
 # every member written on 2020-01-01, so an archive's bytes depend only on its members
 EPOCH = 1577836800
 
 
-def may_rival(scenario, tool):
-    """whether a tool may be a case's frozen rival: not a flush control, not one that downloads again
-    where files can be reused, and not one that never fills the project the checker reads."""
-    return tool not in CONTROLS and tool not in REDOWNLOADS.get(scenario, ()) and tool not in UNPLACED.get(scenario, ())
+def may_rival(tool):
+    """whether a tool may be a case's frozen rival: not a flush control."""
+    return tool not in CONTROLS
 
 
 def content(seed, name, size):
@@ -233,6 +236,18 @@ def write(path, seed, source, size, url):
     return dict(name=path.name, sha256=sha256(path), size=size, url=url)
 
 
+def declare(folder, files):
+    """data.toml in folder, as a user declares what to fetch. one file is a dataset holding its link. many
+    files are one dataset that reads a list in the project, which gives each file's link and sha256. the
+    dataset is named DATASET."""
+    if len(files) == 1:
+        ref = files[0]["url"]
+    else:
+        (folder / LIST).write_text("".join(f'{item["url"]} sha256:{item["sha256"]}\n' for item in files))
+        ref = f"list:{LIST}"
+    (folder / "data.toml").write_text(f'[datasets.{DATASET}]\nref = "{ref}"\n')
+
+
 def served_file(case, item):
     """the server's copy of a case's file, by its link."""
     return lab.ROOT / "www" / served(item["url"]).lstrip("/")
@@ -269,8 +284,7 @@ def prepare_native(case, fetchloom, names):
                     if files is None:
                         continue
                     folder.mkdir(exist_ok=True)
-                    text = "\n".join(f'[datasets.f{i:05}]\nref = "{item["url"]}"\n' for i, item in enumerate(files))
-                    (folder / "data.toml").write_text(text)
+                    declare(folder, files)
                     env["FETCHLOOM_CACHE"] = str(root / "lock-cache")
                     run([fetchloom, "-q", "--yes", "lock"], cwd=folder)
                     shutil.rmtree(root / "lock-cache", ignore_errors=True)

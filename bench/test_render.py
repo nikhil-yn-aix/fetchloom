@@ -2,10 +2,13 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import re
+import shutil
 import sys
 import tempfile
 import unittest
 from unittest import mock
+import xml.etree.ElementTree as ET
 
 import render
 
@@ -19,7 +22,6 @@ class Quiet(unittest.TestCase):
 
 class RenderTests(Quiet):
     def test_failed_runs_do_not_lower_median(self):
-        import render
         summary = render.summarize([
             {"status": "passed", "wall_seconds": 3, "user_seconds": 1, "sys_seconds": .5},
             {"status": "failed", "wall_seconds": .1},
@@ -32,22 +34,17 @@ class RenderTests(Quiet):
         self.assertEqual(summary["cpu"], 2.25)
         self.assertIsNone(render.summarize([{"status": "failed"}])["median"])
         late = render.summarize([{"status": "failed", "timeout": True}, {"status": "passed", "wall_seconds": 1}])
-        self.assertEqual((render.no_bar(late), render.failures(late)), ("timed out", "1/2 timed out"))
+        self.assertEqual((render.empty_bar_word(late), render.failure_text(late)), ("timed out", "1/2 timed out"))
         mixed = render.summarize([{"status": "failed", "timeout": True}, {"status": "failed"}])
-        self.assertEqual((render.no_bar(mixed), render.failures(mixed)), ("failed", "2/2"))
+        self.assertEqual((render.empty_bar_word(mixed), render.failure_text(mixed)), ("failed", "2/2"))
 
     def test_archive_story_names_its_members(self):
-        import render
         self.assertEqual(render.story("s4", 10000, 4096),
                          "a zip of 10,000 files of 4 KiB each, downloaded, checked and unpacked")
         self.assertEqual(render.story("s8", 100, 1 << 20),
                          "a tar.gz of 100 files of csv, about 1 MiB each, downloaded, checked and unpacked")
 
     def test_resume_note_covers_cpu_and_memory_of_both_attempts(self):
-        import json
-        from pathlib import Path
-        import shutil
-        import render
         root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
         (root / "report" / "docs" / "dev" / "performance").mkdir(parents=True)
         try:
@@ -64,10 +61,6 @@ class RenderTests(Quiet):
             shutil.rmtree(root)
 
     def test_rerender_drops_a_hero_card_without_a_verdict(self):
-        import json
-        from pathlib import Path
-        import shutil
-        import render
         root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
         (root / "report" / "docs" / "dev" / "performance").mkdir(parents=True)
         charts = root / "report" / "docs" / "assets" / "bench"
@@ -87,10 +80,6 @@ class RenderTests(Quiet):
             shutil.rmtree(root)
 
     def test_renderer_rejects_mixed_smoke_and_full_conditions(self):
-        import json
-        from pathlib import Path
-        import shutil
-        import render
         root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
         (root / "report" / "docs" / "dev" / "performance").mkdir(parents=True)
         try:
@@ -106,10 +95,6 @@ class RenderTests(Quiet):
             shutil.rmtree(root)
 
     def test_renderer_joins_runs_that_measure_different_cases(self):
-        import json
-        from pathlib import Path
-        import shutil
-        import render
         root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
         (root / "report" / "docs" / "dev" / "performance").mkdir(parents=True)
         try:
@@ -136,11 +121,6 @@ class RenderTests(Quiet):
             shutil.rmtree(root)
 
     def test_renderer_keeps_text_and_marks_failures(self):
-        import json
-        from pathlib import Path
-        import shutil
-        import xml.etree.ElementTree as ET
-        import render
         root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
         (root / "report" / "docs" / "dev" / "performance").mkdir(parents=True)
         try:
@@ -166,7 +146,6 @@ class RenderTests(Quiet):
 
 class WholeRunTests(Quiet):
     def write_live(self, root, chunk, service="huggingface", ref="dataset-one", size=4, quick=False):
-        import json
         folder = root / chunk
         folder.mkdir()
         record = dict(kind="live", service=service, tool="fetchloom", round=1, warmup=False,
@@ -177,8 +156,6 @@ class WholeRunTests(Quiet):
         return folder
 
     def test_live_dataset_changes_cannot_be_pooled(self):
-        from pathlib import Path
-        import render
         for changes in (dict(size=8), dict(quick=True), dict(ref="dataset-two"), dict()):
             with self.subTest(changes=changes), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
@@ -195,8 +172,6 @@ class WholeRunTests(Quiet):
                 self.assertEqual(sentinel.read_text(), "previous output")
 
     def test_distinct_live_services_can_share_a_report(self):
-        from pathlib import Path
-        import render
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             self.write_live(root, "one", service="zenodo")
@@ -208,8 +183,6 @@ class WholeRunTests(Quiet):
             self.assertTrue((report / "docs" / "assets" / "bench" / "live-kaggle.svg").is_file())
 
     def test_missing_metadata_cannot_be_rendered_as_a_full_run(self):
-        from pathlib import Path
-        import render
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             folder = self.write_live(root, "one", quick=True)
@@ -221,9 +194,6 @@ class WholeRunTests(Quiet):
             self.assertFalse((report / "docs" / "assets").exists())
 
     def test_live_rows_must_match_their_own_dataset_metadata(self):
-        from pathlib import Path
-        import json
-        import render
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             folder = self.write_live(root, "one")
@@ -343,7 +313,8 @@ class PageTests(Quiet):
         self.assertIn("in alternating order (ABBA)", page)
         self.assertIn("\ndataverse's full dataset is not in the real run: it holds a tabular file that dataverse ingested, which "
                       "fetchloom takes as the original TSV and datahugger as the ingested TAB, so no pair of runs could pass the shared "
-                      "check.\n", page)
+                      "check. figshare is not in it either: the live budget of 1.3 hours has room for four services at 20 minutes "
+                      "each, and the figshare article would be a fifth.\n", page)
         self.assertNotIn("without ratios", page)
         self.assertIn("| tool | median | min to max | time over fetchloom's, 95% interval | paired rounds | CPU |", page)
         self.assertIn("| zenodo_get | 2.00 s | 2.00 s to 6.00 s | 2.00 [2.00, 2.00] | 10 |", page)
@@ -381,7 +352,6 @@ class PageTests(Quiet):
         self.assertNotIn("smoke-test", page)
 
     def test_home_and_poor_links_lead_and_each_link_is_said_in_plain_words(self):
-        import xml.etree.ElementTree as ET
         shaping = dict(lan=shape(0, 0, None), home=shape(20, 0, 100, 500, 4250), poor=shape(300, 3, 10, 1000, 959))
         rows = [lab_row(profile=profile, quick=False) for profile in ("lan", "poor", "home")]
         rows += [lab_row(profile=profile, quick=False, tool="curl", wall_seconds=2) for profile in ("lan", "home")]
@@ -412,13 +382,12 @@ class PageTests(Quiet):
         # every arm stopped after 10 of the 20 planned rounds, so each still pairs with fetchloom
         rows = headline_rows(curl=2)
         page = self.render(rows, lab_meta(rows, rounds=20, comparators={"ext4/home/s1": "curl"}))
-        self.assertIn("| curl | 2.00 s | 2.00 s to 2.00 s | 2.00 [2.00, 2.00] at 99.375% | withheld |", page)
+        self.assertIn("| curl | 2.00 s | 2.00 s to 2.00 s | 2.00 [2.00, 2.00] at 99.444% | withheld |", page)
         self.assertIn("\nno verdict: fetchloom ran 10 of the 20 planned rounds.", page)
         cards = Path(self.printed.getvalue().split(" and ")[1].strip())
         self.assertEqual(sorted(card.name for card in cards.glob("hero-*")), [])
 
     def test_runs_that_differ_show_their_range_and_one_case_keeps_one_size(self):
-        import xml.etree.ElementTree as ET
         self.render([lab_row(), lab_row(round=2, wall_seconds=2)], dict(kind="lab", quick=True))
         cards = Path(self.printed.getvalue().split(" and ")[1].strip())
         lines = ET.parse(cards / "s1-lan-ext4.svg").findall(".//{http://www.w3.org/2000/svg}line")
@@ -429,7 +398,6 @@ class PageTests(Quiet):
             self.render([lab_row(), lab_row(round=2, count=2)], dict(kind="lab", quick=True))
 
     def test_cards_bars_and_ranges_have_square_ends(self):
-        import xml.etree.ElementTree as ET
         rows = headline_rows(curl=3)
         rows[0] = dict(rows[0], wall_seconds=2)
         self.render(rows, lab_meta(rows, comparators={"ext4/home/s1": "curl"}))
@@ -443,8 +411,6 @@ class PageTests(Quiet):
 
     def test_cards_take_the_colors_of_the_site(self):
         """a card's paper is the site's surface and fetchloom's bar its accent, in light and dark."""
-        import re
-        import xml.etree.ElementTree as ET
         css = (Path(__file__).resolve().parents[1] / "docs-site/theme/assets/stylesheets/fetchloom.css").read_text()
         self.render([lab_row(), lab_row(tool="curl", wall_seconds=3)], dict(kind="lab", quick=True))
         cards = Path(self.printed.getvalue().split(" and ")[1].strip())
@@ -459,7 +425,6 @@ class PageTests(Quiet):
     def test_cards_set_every_word_in_the_site_serif_as_written(self):
         """one face rides in each card, source serif 4, and a hero card names its scenario as written,
         never in capitals."""
-        import xml.etree.ElementTree as ET
         self.render(headline_rows(curl=3), lab_meta(headline_rows(curl=3), comparators={"ext4/home/s1": "curl"}))
         cards = Path(self.printed.getvalue().split(" and ")[1].strip())
         svg = "{http://www.w3.org/2000/svg}"
@@ -542,12 +507,12 @@ class PageTests(Quiet):
         page = self.render(rows, lab_meta(rows, comparators={"ext4/home/s1": "curl"}))
         self.assertIn("| time over fetchloom's, 95% interval unless marked, or bootstrap spread | verdict |", page)
         self.assertIn("downloaded and checked, median of 10 runs.", page)
-        self.assertIn("| curl | 2.00 s | 2.00 s to 2.00 s | 2.00 [2.00, 2.00] at 99.375% | fetchloom faster |", page)
+        self.assertIn("| curl | 2.00 s | 2.00 s to 2.00 s | 2.00 [2.00, 2.00] at 99.444% | fetchloom faster |", page)
         # faster in these runs, but not the comparator frozen before them, so it only describes
         self.assertIn("| aria2c | 1.50 s | 1.50 s to 1.50 s | 1.50 [1.50, 1.50] spread | descriptive |", page)
         self.assertIn("| fetchloom+control | 1.00 s | 1.00 s to 1.00 s | 1.00 [1.00, 1.00] | control arm, never a rival |", page)
         # against the comparator frozen before the runs, though aria2c was faster in them
-        self.assertIn("\nverdict (headline, 99.375% interval): fetchloom 1.00 s against 2.00 s for curl, the comparator frozen "
+        self.assertIn("\nverdict (headline, 99.444% interval): fetchloom 1.00 s against 2.00 s for curl, the comparator frozen "
                       "before these runs; curl's time over fetchloom's is 2.00, interval 2.00 to 2.00: fetchloom faster.", page)
         self.assertIn("the control arm, fetchloom run again, came to 1.00, 95% interval 1.00 to 1.00.", page)
 
@@ -556,23 +521,21 @@ class PageTests(Quiet):
         rows = headline_rows(curl=2) + [row for row in headline_rows(control=(), aria2c=1.5) if row["tool"] == "aria2c" and row["round"] <= 5]
         page = self.render(rows, lab_meta(rows, rounds=10, comparators={"ext4/home/s1": "curl"}))
         self.assertIn("median of 5 or 10 runs.", page)
-        self.assertIn("| curl | 2.00 s | 2.00 s to 2.00 s | 2.00 [2.00, 2.00] at 99.375% | fetchloom faster |", page)
+        self.assertIn("| curl | 2.00 s | 2.00 s to 2.00 s | 2.00 [2.00, 2.00] at 99.444% | fetchloom faster |", page)
         self.assertIn("| aria2c | 1.50 s | 1.50 s to 1.50 s | 1.50 [1.50, 1.50] spread | descriptive |", page)
         self.assertIn("| fetchloom+control | 1.00 s | 1.00 s to 1.00 s | 1.00 [1.00, 1.00] | control arm, never a rival |", page)
-        self.assertIn("\nverdict (headline, 99.375% interval): fetchloom 1.00 s against 2.00 s for curl", page)
+        self.assertIn("\nverdict (headline, 99.444% interval): fetchloom 1.00 s against 2.00 s for curl", page)
         judged = VerdictTests.judged(self, rows, comparator="curl")
         levels = {tool: (comparison["level"], comparison["unmet"]) for tool, comparison in judged["comparisons"].items()}
         # only the frozen comparison takes the family's level and its 10 pairs; the rest describe at 95% on their 5
         self.assertEqual(levels, {"curl": (render.FAMILY, None), "aria2c": (.95, None), "fetchloom+control": (.95, None)})
 
-    def test_s5_says_which_rows_download_again_and_which_reuse_local_files_and_none_that_download_is_a_rival(self):
-        rows = headline_rows(scenario="s5", profile="lan", curl=3, aria2c=2, cp=1.5, pooch=.6, datalad=1.3)
+    def test_s5_says_where_each_tool_takes_its_files_from_and_how_fetchloom_placed_them(self):
+        rows = headline_rows(scenario="s5", profile="lan", cp=1.5, datalad=1.3)
         rows = [dict(row, placement={"hardlink": 1000}) if row["tool"] == "fetchloom" and row["round"] < 10
                 else dict(row, placement={"copy": 1000}) if row["tool"] == "fetchloom" else row for row in rows]
         page = self.render(rows, lab_meta(rows, comparators={"ext4/lan/s5": "cp"}))
-        self.assertIn("\ncurl, aria2c download every file again, since they keep no cache and never look at the first project, "
-                      "so their rows describe and are never a rival. pooch returns paths in its own cache and never fills the second "
-                      "project, which its checker reads there, so its row describes and is never a rival. these reuse local files: "
+        self.assertIn("\nthese reuse local files: "
                       "fetchloom from its cache; datalad from a clone of the first project; cp by copying the first project's files, a "
                       "workflow baseline whose source is seeded from the fixture, not checked, and which it does not hash again. "
                       "on ext4 cp copies independent bytes while fetchloom may hardlink, so disk used and a later write differ by "
@@ -580,17 +543,13 @@ class PageTests(Quiet):
                       "1,000 by hardlink in 9 of 10 runs; 1,000 by copy in 1 of 10 runs.", page)
         self.assertNotIn("already checked", page)
         self.assertEqual(render.placed_by([]), "")
-        self.assertIn("| curl | 3.00 s | 3.00 s to 3.00 s | 3.00 [3.00, 3.00] spread | descriptive |", page)
-        self.assertIn("| cp | 1.50 s | 1.50 s to 1.50 s | 1.50 [1.50, 1.50] at 99.375% | fetchloom faster |", page)
+        self.assertIn("| cp | 1.50 s | 1.50 s to 1.50 s | 1.50 [1.50, 1.50] at 99.444% | fetchloom faster |", page)
         self.assertEqual(render.pick([dict(row, round=1, warmup=False) for row in headline_rows(
-            rounds=1, scenario="s5", profile="lan", curl=.5, aria2c=.6, cp=.8, pooch=.7)]), {"ext4/lan/s5": ["cp"]})
-        # the same tools in a case where they all download: curl may be frozen
-        self.assertEqual(render.pick(headline_rows(rounds=1, scenario="s1", curl=.5, aria2c=.6)), {"ext4/home/s1": ["curl"]})
+            rounds=1, scenario="s5", profile="lan", cp=.8, datalad=.9)]), {"ext4/lan/s5": ["cp"]})
 
     def test_archived_metadata_cannot_make_a_flush_control_a_rival_and_a_pooch_card_shows_its_clock(self):
-        import xml.etree.ElementTree as ET
-        self.assertEqual(render.frozen([dict(comparators={"ext4/home/s2r": ["curl+sync", "curl"], "ext4/lan/s5": ["curl", "aria2c"],
-                                                          "ext4/home/s1": "curl+sync"})]), {"ext4/home/s2r": ["curl"]})
+        self.assertEqual(render.frozen([dict(comparators={"ext4/home/s2r": ["curl+sync", "curl"], "ext4/home/s1": "curl+sync"})]),
+                         {"ext4/home/s2r": ["curl"]})
         self.assertEqual(render.family(render.frozen([dict(comparators={"ext4/home/s2r": ["curl+sync", "curl"]})])), render.FAMILY)
         rows = [dict(row, clock="call inside a warm interpreter") if row["tool"] == "pooch" else row
                 for row in headline_rows(pooch=3)]
@@ -598,7 +557,7 @@ class PageTests(Quiet):
         cards = Path(self.printed.getvalue().split(" and ")[1].strip())
         texts = [element.text for element in ET.parse(cards / "hero-s1-home-ext4.svg").iter("{http://www.w3.org/2000/svg}text")]
         self.assertEqual(texts[2], "pooch flushes nothing; its time is its calls in a warm interpreter, import left out")
-        self.assertIn("verdict (headline, 99.375% interval)", page)
+        self.assertIn("verdict (headline, 99.444% interval)", page)
 
     def test_headline_arms_of_15_rounds_say_so_and_one_wrong_round_of_fifteen_does_not_stop_a_verdict(self):
         rows = headline_rows(rounds=15, curl=2)
@@ -646,7 +605,6 @@ class PageTests(Quiet):
         self.assertNotIn("power cut", render.flushing(["fetchloom", "curl"]).replace("no case here cuts the power", ""))
 
     def test_a_hero_card_names_the_flush_policy_of_its_rival_and_no_flush_control_is_ever_one(self):
-        import xml.etree.ElementTree as ET
         for rival, said in (("curl", "curl flushes nothing"), ("dvc", "dvc flushes only its own records"),
                             ("aria2c", "aria2c flushes each file as it finishes, though it writes the file under its final name from the start")):
             with self.subTest(rival):
@@ -661,11 +619,10 @@ class PageTests(Quiet):
         # every policy fits on the card's line, which is 696 px wide in a 12 px serif
         self.assertLessEqual(max(len(f"{tool} {text}") for tool, text in render.FLUSHES.items()), 110)
         # a flush control is only ever described: not frozen by a pilot, in any headline case
-        rows = [row for scenario in ("s2r", "s5") for row in headline_rows(rounds=1, scenario=scenario, profile="lan" if scenario == "s5" else "home",
-                                                                              **{"curl+sync": .5, "pooch": 2})]
-        self.assertEqual(render.pick(rows), {"ext4/home/s2r": ["pooch"]})
+        rows = [row for scenario in ("s2r", "s7") for row in headline_rows(rounds=1, scenario=scenario, **{"curl+sync": .5, "pooch": 2})]
+        self.assertEqual(render.pick(rows), {"ext4/home/s2r": ["pooch"], "ext4/home/s7": ["pooch"]})
         judged = VerdictTests.judged(self, headline_rows(**{"curl+sync": 3, "curl": 2}), comparator="curl")
-        self.assertEqual([render.said(tool, judged) for tool in ("curl+sync", "curl")], ["descriptive", "fetchloom faster"])
+        self.assertEqual([render.verdict_cell(tool, judged) for tool in ("curl+sync", "curl")], ["descriptive", "fetchloom faster"])
         self.assertEqual(judged["rival"], "curl")
         self.assertEqual(VerdictTests.judged(self, headline_rows(**{"curl+sync": 3}), scenario="s3", profile="lan", comparator=None)["rival"], None)
 
@@ -677,6 +634,41 @@ class PageTests(Quiet):
         self.assertIn("1,000 files of 100 KiB each already in place, brought to the dataset's next version, in which one file in ten changed", page)
         self.assertIn("| tool | server body bytes / dataset size |\n|---|---:|\n| fetchloom | 0.100x |\n| curl | 0.100x |", page)
         self.assertIn("curl runs `sha256sum -c` over the files it has against the new list, then fetches only the files that are missing or wrong", page)
+
+    def test_the_offline_checks_are_a_table_of_pass_fail_and_n_a_with_the_reason_of_each_failure(self):
+        def check(tool, name, status, *reasons):
+            return dict(kind="capability", tool=tool, check=name, scenario="s5", profile="lan", filesystem="ext4", quick=False,
+                        count=12, file_size=102400, status=status, reasons=list(reasons))
+
+        rows = [check("fetchloom", "warm cache restore", "passed"),
+                check("curl", "warm cache restore", "unsupported", "keeps no cache to restore from"),
+                check("dvc", "warm cache restore", "failed", "exit 1, not 0"), check("fetchloom", "missing pin", "passed")]
+        page = self.render(rows, dict(kind="capability", quick=False))
+        self.assertIn("## offline checks\n\n12 files of 100 KiB each. each check ran with the network and name lookups shut", page)
+        self.assertIn("| tool | warm cache restore | missing pin |\n|---|---|---|\n| fetchloom | pass | pass |\n"
+                      "| curl | n/a | n/a |\n| dvc | fail | n/a |\n", page)
+        self.assertIn("\n- warm cache restore, dvc: exit 1, not 0\n", page)
+        # a run with no check says nothing of them
+        self.assertEqual(render.capabilities([lab_row()]), [])
+
+    def test_a_hard_kill_says_where_it_was_made_and_what_the_bytes_count(self):
+        page = self.render([lab_row(scenario="s14", profile="poor", file_size=4 << 20, body_bytes_ratio=1.25)], dict(kind="lab", quick=True))
+        self.assertIn("## s14: resume after a hard kill, poor connection (ext4)", page)
+        self.assertIn("a 4 MiB download killed with SIGKILL after about half of it has arrived, then run again to finish", page)
+        self.assertIn("| tool | server body bytes / dataset size |\n|---|---:|\n| fetchloom | 1.250x |", page)
+        self.assertIn("wall time is the second attempt.", page)
+        self.assertIn("the first attempt's process group gets SIGKILL, with no grace period, once the client's end of the link has received about half the file", page)
+        self.assertIn("the count includes handshakes, headers and retransmissions", page)
+        self.assertIn("a round counts only if the first attempt's wait status says SIGKILL and the server log shows file bytes served to it", page)
+        self.assertNotIn("kill grace period", page)
+
+    def test_a_hard_kill_says_what_aria2c_found_after_each_kill(self):
+        states = [dict(control_files=1, files=1), dict(control_files=0, files=1), dict(control_files=1, files=1)]
+        rows = [lab_row(scenario="s14", profile="poor", tool="aria2c", round=number, resume_state=state)
+                for number, state in enumerate(states, 1)]
+        self.assertIn("aria2c's second run found its control file for every file in 2 of 3 rounds and resumed from it; "
+                      "in the others it started again at the expected path", self.render(rows, dict(kind="lab", quick=True)))
+        self.assertEqual(render.resume_note([]), "")
 
     def test_the_shared_folder_sets_each_push_against_fetchloom_beside_the_get(self):
         rows = [lab_row(scenario="s11", round=n, push=dict(wall_seconds=2, user_seconds=1, sys_seconds=0, memory_bytes=1 << 20,
@@ -737,7 +729,7 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual((self.judged(rows, comparator="pooch")["rival"], self.judged(rows, comparator="pooch")["reason"]),
                          (None, "pooch, the frozen comparator, failed 1 of 10 runs"))
         self.assertEqual(self.judged(rows, comparator="dvc")["reason"], "dvc, the frozen comparator, did not run")
-        self.assertAlmostEqual(judged["level"], 1 - .05 / 8)
+        self.assertAlmostEqual(judged["level"], 1 - .05 / 9)
         aria2c = judged["comparisons"]["aria2c"]
         self.assertEqual((aria2c["pairs"], aria2c["word"]), (10, "fetchloom faster"))
         self.assertEqual([round(value, 9) for value in (aria2c["median_ratio"], *aria2c["interval"])], [1.5, 1.5, 1.5])
@@ -777,7 +769,7 @@ class VerdictTests(unittest.TestCase):
             self.assertEqual((judged["rival"], judged["reason"], judged["withheld"]), (None, said, said))
             # the table's verdicts are withheld too, though curl's interval alone would say fetchloom faster
             self.assertIsNone(judged["comparisons"]["curl"]["word"])
-            self.assertEqual(render.said("curl", judged), "withheld")
+            self.assertEqual(render.verdict_cell("curl", judged), "withheld")
         # on the lossy link the control arm reports the network's spread and gates nothing
         poor = self.judged([dict(row, scenario="s2r", profile="poor") for row in failed], scenario="s2r", profile="poor",
                            comparator="curl")
@@ -789,7 +781,7 @@ class VerdictTests(unittest.TestCase):
         judged = self.judged(cut, comparator="curl", planned=20)
         said = "fetchloom ran 10 of the 20 planned rounds"
         self.assertEqual((judged["rival"], judged["reason"], judged["withheld"]), (None, said, said))
-        self.assertEqual((judged["comparisons"]["curl"]["word"], render.said("curl", judged)), (None, "withheld"))
+        self.assertEqual((judged["comparisons"]["curl"]["word"], render.verdict_cell("curl", judged)), (None, "withheld"))
         self.assertIsNone(render.hero(dict(scenario="s1", profile="home", summaries={}, judged=judged)))
         self.assertEqual(self.judged(cut, comparator="curl")["rival"], "curl")
         # no plan on record, or rounds the plan never had, keep no plan either
@@ -808,12 +800,12 @@ class VerdictTests(unittest.TestCase):
         aria2c = judged["comparisons"]["aria2c"]
         # the frozen comparator was impolite once, so the case has no verdict, though its ratio stays
         self.assertEqual((judged["rival"], judged["reason"]), (None, "aria2c, the frozen comparator, went over the budget in 1 of 10 runs"))
-        self.assertEqual((aria2c["word"], render.said("aria2c", judged), round(aria2c["median_ratio"], 9)),
+        self.assertEqual((aria2c["word"], render.verdict_cell("aria2c", judged), round(aria2c["median_ratio"], 9)),
                          (None, "went over the budget in 1 of 10 runs", 1.5))
         own = self.judged([dict(row, over_budget=row["tool"] == "fetchloom" and row["round"] == 7) for row in rows], comparator="curl")
         self.assertEqual((own["rival"], own["reason"]),
                          (None, "fetchloom went over the budget in 1 of 10 runs, so no comparison is at the same politeness"))
-        self.assertEqual([render.said(tool, own) for tool in ("curl", "aria2c")], ["withheld", "withheld"])
+        self.assertEqual([render.verdict_cell(tool, own) for tool in ("curl", "aria2c")], ["withheld", "withheld"])
         self.assertEqual(round(own["comparisons"]["curl"]["median_ratio"], 9), 2)
 
     def test_one_odd_round_among_ten_keeps_a_headline_interval_open_where_a_bootstrap_would_close_it(self):
@@ -826,9 +818,9 @@ class VerdictTests(unittest.TestCase):
         comparison = odd["comparisons"]["curl"]
         self.assertEqual([round(bound, 9) for bound in comparison["interval"]], [.9, 1.1])
         self.assertEqual((comparison["word"], odd["rival"]), ("inconclusive", "curl"))
-        self.assertEqual(render.bounds(comparison), "0.90 to 1.10")
+        self.assertEqual(render.interval_text(comparison), "0.90 to 1.10")
         self.assertEqual(comparison["spread"], [.9, .9])
-        # a clear difference still wins, and so does a steady one that is only just clear of the 5% band
+        # a clear difference still wins, and so does a steady one that clears the 5% band by a little
         self.assertEqual(self.judged(curl(*[2] * 10), comparator="curl")["comparisons"]["curl"]["word"], "fetchloom faster")
         self.assertEqual(self.judged(curl(*[1.06] * 10), comparator="curl")["comparisons"]["curl"]["word"], "fetchloom faster")
         # one round of ten inside the band is enough to stop it
@@ -838,7 +830,7 @@ class VerdictTests(unittest.TestCase):
         measured = {n: lab_row(tool="curl", round=n, wall_seconds=2) for n in range(1, 9)}
         eight = render.ab.paired(base, measured, level=render.FAMILY, seed="x")
         self.assertEqual((eight["pairs"], eight["interval"]), (8, None))
-        self.assertEqual(render.standing(base, measured, eight, 2), "has 8 paired rounds, too few for a 99.375% interval")
+        self.assertEqual(render.standing(base, measured, eight, 2), "has 8 paired rounds, too few for a 99.444% interval")
 
     def test_a_pilot_freezes_the_fastest_polite_tool_that_passed_for_each_headline_case_alone(self):
         rows = headline_rows(rounds=1, curl=2, aria2c=1.5, pooch=1.2, dvc=1.1)
@@ -871,11 +863,11 @@ class VerdictTests(unittest.TestCase):
         judged = self.judged(rows, comparator=["aria2c", "curl"], level=render.family({"ext4/home/s1": ["aria2c", "curl"]}))
         self.assertEqual({tool: comparison["word"] for tool, comparison in judged["comparisons"].items()},
                          {"fetchloom+control": None, "curl": "fetchloom faster", "aria2c": "fetchloom faster", "pooch": None})
-        self.assertEqual([render.said(tool, judged) for tool in ("aria2c", "curl", "pooch")],
+        self.assertEqual([render.verdict_cell(tool, judged) for tool in ("aria2c", "curl", "pooch")],
                          ["fetchloom faster", "fetchloom faster", "descriptive"])
-        # nine comparisons share the 5% error: the eight cases, and this case's second comparator
-        self.assertAlmostEqual(judged["level"], 1 - .05 / 9)
-        self.assertEqual(render.percent(judged["level"]), "99.444%")
+        # ten comparisons share the 5% error: the nine cases, and this case's second comparator
+        self.assertAlmostEqual(judged["level"], 1 - .05 / 10)
+        self.assertEqual(render.percent_text(judged["level"]), "99.5%")
         lines = render.verdict_lines(dict(scenario="s1", profile="home", summaries=render.summaries(
             {tool: [row for row in rows if row["tool"] == tool] for tool in ("fetchloom", "aria2c", "curl")}), judged=judged))
         self.assertEqual([line.split(":")[1].strip() for line in lines[:2]],
@@ -887,7 +879,7 @@ class VerdictTests(unittest.TestCase):
         judged = self.judged(failed, comparator=["aria2c", "curl"])
         self.assertEqual((judged["rivals"], judged["comparisons"]["aria2c"]["word"]),
                          ({"aria2c": None, "curl": "curl, a frozen comparator, failed 1 of 10 runs"}, "fetchloom faster"))
-        # a family never shrinks below the eight cases, whatever the pilot froze
+        # a family never shrinks below the nine cases, whatever the pilot froze
         self.assertEqual(render.family({"ext4/home/s1": ["curl"]}), render.FAMILY)
 
     def test_only_the_frozen_comparator_gets_a_verdict_and_every_other_tool_describes(self):
@@ -895,12 +887,12 @@ class VerdictTests(unittest.TestCase):
         judged = self.judged(rows, comparator="curl")
         self.assertEqual({tool: comparison["word"] for tool, comparison in judged["comparisons"].items()},
                          {"fetchloom+control": None, "curl": "fetchloom faster", "aria2c": None, "pooch": None})
-        self.assertEqual([render.said(tool, judged) for tool in ("curl", "aria2c", "pooch")], ["fetchloom faster", "descriptive", "descriptive"])
+        self.assertEqual([render.verdict_cell(tool, judged) for tool in ("curl", "aria2c", "pooch")], ["fetchloom faster", "descriptive", "descriptive"])
         # a headline case with no comparator frozen before its runs has no verdict at all, nor any row
         unfrozen = self.judged(rows)
         self.assertEqual((unfrozen["rival"], unfrozen["withheld"]), (None, "no comparator was frozen for it before its runs"))
         self.assertEqual({comparison["word"] for comparison in unfrozen["comparisons"].values()}, {None})
-        self.assertEqual({render.said(tool, unfrozen) for tool in ("curl", "aria2c", "pooch")}, {"withheld"})
+        self.assertEqual({render.verdict_cell(tool, unfrozen) for tool in ("curl", "aria2c", "pooch")}, {"withheld"})
         self.assertIsNone(render.hero(dict(scenario="s1", profile="home", summaries={}, judged=unfrozen)))
 
     def test_a_headline_verdict_rests_on_ten_rounds_and_every_other_row_on_five(self):
@@ -909,7 +901,7 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual((judged["rival"], judged["comparisons"]["curl"]["pairs"], judged["comparisons"]["curl"]["word"]),
                          ("curl", 10, "fetchloom faster"))
         aria2c = judged["comparisons"]["aria2c"]
-        self.assertEqual((aria2c["pairs"], round(aria2c["median_ratio"], 9), aria2c["word"], render.said("aria2c", judged)),
+        self.assertEqual((aria2c["pairs"], round(aria2c["median_ratio"], 9), aria2c["word"], render.verdict_cell("aria2c", judged)),
                          (5, 1.5, None, "descriptive"))
         # a case outside the headline set runs every tool 5 rounds, and still describes its fastest one
         described = self.judged([row for row in headline_rows(scenario="s3", profile="lan", control=(), curl=.5) if row["round"] <= 5],
@@ -921,7 +913,7 @@ class VerdictTests(unittest.TestCase):
         judged = self.judged(rows, scenario="s3", profile="lan")
         self.assertEqual((judged["headline"], judged["level"], judged["rival"], judged["reason"]), (False, .95, "curl", None))
         self.assertEqual({comparison["word"] for comparison in judged["comparisons"].values()}, {None})
-        self.assertEqual([render.said(tool, judged) for tool in ("curl", "aria2c")], ["descriptive", "descriptive"])
+        self.assertEqual([render.verdict_cell(tool, judged) for tool in ("curl", "aria2c")], ["descriptive", "descriptive"])
         self.assertIsNone(render.hero(dict(scenario="s3", profile="lan", summaries={}, judged=judged)))
         case = dict(scenario="s3", profile="lan", summaries=render.summaries({"fetchloom": rows[:1], "curl": rows[2:3]}), judged=judged)
         self.assertEqual(render.verdict_lines(case)[0],
@@ -931,12 +923,12 @@ class VerdictTests(unittest.TestCase):
 
 class WordingTests(unittest.TestCase):
     def test_numbers_read_as_people_say_them(self):
-        self.assertEqual([render.seconds(value) for value in (None, .0042, 2.5, 90)], ["n/a", "4 ms", "2.50 s", "1.50 min"])
-        self.assertEqual([render.size(value) for value in (None, 512, 1536, 3 * 1024 ** 5)], ["n/a", "512 B", "1.5 KiB", "3072 TiB"])
-        self.assertEqual([render.times(value) for value in (12.4, 1.6, 3.0)], ["12\u00d7", "1.6\u00d7", "3\u00d7"])
+        self.assertEqual([render.duration(value) for value in (None, .0042, 2.5, 90)], ["n/a", "4 ms", "2.50 s", "1.50 min"])
+        self.assertEqual([render.byte_size(value) for value in (None, 512, 1536, 3 * 1024 ** 5)], ["n/a", "512 B", "1.5 KiB", "3072 TiB"])
+        self.assertEqual([render.as_multiple(value) for value in (12.4, 1.6, 3.0)], ["12\u00d7", "1.6\u00d7", "3\u00d7"])
 
     def test_a_link_reads_as_its_name_and_shaping(self):
-        self.assertEqual([render.link(*pair) for pair in (("home", shape(20, 0, 100)), ("poor", shape(300, 3, 10)),
+        self.assertEqual([render.link_in_words(*pair) for pair in (("home", shape(20, 0, 100)), ("poor", shape(300, 3, 10)),
                                                          ("lan", shape(0, 0, None)), ("home", None), ("cable", shape(5, 0, None)))],
                          ["home broadband, about 100 Mbit and 20 ms", "poor connection, about 10 Mbit, 300 ms and 3% loss",
                           "local network, no added delay or limit", "home broadband", "cable, no rate limit and 5 ms"])
@@ -946,14 +938,15 @@ class WordingTests(unittest.TestCase):
                                ([.97, 1.02], "even"), ([.96, 1.06], "inconclusive"), ([1.05, 1.3], "inconclusive"),
                                ([.9, .95], "inconclusive"), ([.5, 2], "inconclusive")]:
             self.assertEqual(render.word(interval, "curl"), said, interval)
-        self.assertEqual(render.no_bar(dict(failures=0, timeouts=0)), "skipped")
+        self.assertEqual(render.empty_bar_word(dict(failures=0, timeouts=0)), "skipped")
 
-    def test_eight_headline_comparisons_share_a_five_percent_error(self):
+    def test_nine_headline_comparisons_share_a_five_percent_error(self):
         self.assertEqual(sorted(render.HEADLINE), sorted([
             ("ext4", "home", "s1"), ("ext4", "poor", "s1"), ("ext4", "home", "s2r"), ("ext4", "poor", "s2r"),
-            ("ext4", "lan", "s5"), ("ext4", "home", "s7"), ("ext4", "home", "s10"), ("ext4", "home", "s12")]))
-        self.assertAlmostEqual(render.FAMILY, 1 - .05 / 8)
-        self.assertEqual((render.percent(render.FAMILY), render.percent(.95)), ("99.375%", "95%"))
+            ("ext4", "lan", "s5"), ("ext4", "home", "s7"), ("ext4", "poor", "s14"), ("ext4", "home", "s10"),
+            ("ext4", "home", "s12")]))
+        self.assertAlmostEqual(render.FAMILY, 1 - .05 / 9)
+        self.assertEqual((render.percent_text(render.FAMILY), render.percent_text(.95)), ("99.444%", "95%"))
 
 
 if __name__ == "__main__":

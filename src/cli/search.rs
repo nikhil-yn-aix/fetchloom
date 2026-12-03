@@ -23,8 +23,9 @@ pub(super) async fn run(context: &Context, args: &args::Search) -> Result<Report
     let limit = args.limit.map(usize::from);
     let report = find(context, &context.net(), &words, &args.source, limit).await?;
     let output = &context.output;
-    // a pipe a person reads at the same terminal, as `| less` or `| grep`, gets the rows alone:
-    // lines told on stderr meanwhile showed each match twice and landed inside the pager's screen
+    // a pipe a person reads at the same terminal, as `| less` or `| grep`, gets the rows alone,
+    // since lines told on stderr meanwhile showed each match twice and landed inside the pager's
+    // screen
     let piped = output.pipes_answer();
     if !piped {
         output.done(
@@ -105,7 +106,8 @@ pub(super) async fn run(context: &Context, args: &args::Search) -> Result<Report
 }
 
 /// refuses `text`, given to add or get, before any request when it names something on this
-/// machine, a path or a name in the current folder; `pins` says the command can pin it, as add can.
+/// machine, a path or a name in the current folder. `pins` says whether the command can pin it,
+/// as add can.
 pub(super) fn refuse_local(text: &str, pins: bool) -> Result<(), Error> {
     if local::is_path(text) {
         return Err(local::refused(text));
@@ -180,8 +182,9 @@ pub(super) fn refuse_local(text: &str, pins: bool) -> Result<(), Error> {
     .help(help))
 }
 
-/// the refusal of `word`, written as a path that names nothing in `here`, never sent to a search
-/// site: a typo of a near name is likelier, which `pins` says the command can import.
+/// the error for `word`, written as a path that names nothing in `here`. it is never sent to a
+/// search site, since a typo of a near name is likelier. `pins` says whether the command can
+/// import.
 fn no_such_path(word: &str, here: &std::path::Path, pins: bool) -> Error {
     let missing = format!("there is no file or folder \"{word}\" here");
     if let Some(link) = as_link(word) {
@@ -303,7 +306,7 @@ pub(super) async fn pick(
         return Err(error);
     }
     // what a person reads first is the list to add from, in the width of their terminal, as
-    // with `TERM=dumb`, which opens no picker; the error after it says why nothing was added
+    // with `TERM=dumb`, which opens no picker. the error after it says why nothing was added
     output.done(
         "Found",
         &format!(
@@ -387,8 +390,8 @@ fn more(candidates: &[Candidate], limit: usize) -> bool {
 }
 
 /// whether `word`, one of the words to search for, holds a link's login or key, or a login with
-/// its password before a host, as `ada:pw@data.example.org` does, which no search site may get.
-/// an address alone, as an author's, holds no secret.
+/// its password before a host, as `ada:pw@data.example.org` does. no search site may get such a
+/// word. an address alone, as an author's, holds no secret.
 fn holds_secret(word: &str) -> bool {
     if matches!(crate::shown::mask_secrets(word), std::borrow::Cow::Owned(_)) {
         return true;
@@ -481,7 +484,7 @@ async fn find(
 }
 
 /// about how long `candidate`'s listed size takes from the first of its hosts with a remembered
-/// speed, as [`estimate::time`](crate::net::estimate::time) plans it; none without either.
+/// speed, as [`estimate::time`](crate::net::estimate::time) plans it. none without either.
 fn expected(context: &Context, candidate: &Candidate) -> Option<crate::net::estimate::Time> {
     use crate::net::estimate;
     let size = candidate.size?;
@@ -503,9 +506,9 @@ fn expected(context: &Context, candidate: &Candidate) -> Option<crate::net::esti
 }
 
 /// one candidate for a script reading stdout: its reference first, then its title and, when
-/// known, its size, separated by tabs so the first column stays the reference. a control in the
-/// title reads as a space, and a bidi control as its escape, as the story writes one; the
-/// reference, which comes from a catalog too, shows both as escapes.
+/// known, its size, separated by tabs so the first column stays the reference. a control
+/// character in the title reads as a space, and a bidi control as its escape, as the story writes
+/// one. the reference also comes from a catalog, so it shows both as escapes.
 fn line(candidate: &Candidate) -> String {
     let mut shown = String::with_capacity(candidate.title.len());
     for c in candidate.title.chars() {
@@ -587,9 +590,9 @@ struct Plan {
 }
 
 /// each candidate's reference, title and facts in columns all rows share, in `width` after `lead`.
-/// the title gives way last: downloads first, then download times, then the references' column
-/// narrows, a longer reference running past it with a shorter title, and only then do titles go
-/// under their references, a paper's byline before its title.
+/// the title gives way last. downloads go first, then download times, then the references' column
+/// narrows, with a longer reference running past it and getting a shorter title. only then do
+/// titles go under their references, a paper's byline before its title.
 fn parts(output: &Output, candidates: &[Candidate], width: Option<usize>, lead: usize) -> Table {
     let references: Vec<String> = candidates
         .iter()
@@ -672,9 +675,9 @@ fn parts(output: &Output, candidates: &[Candidate], width: Option<usize>, lead: 
 }
 
 /// what a list of the matches whose `references` and `given` titles these are shows in `width`
-/// after `lead`, as [`parts`] gives way: the first of downloads and download times to go that
-/// leaves titles [`TITLE_LEAST`] beside the widest reference, else the references' column that
-/// shows the most of the titles, else titles under their references.
+/// after `lead`, as [`parts`] gives way. that is the first of downloads and download times to go
+/// that leaves titles [`TITLE_LEAST`] beside the widest reference, else the references' column
+/// that shows the most of the titles, else titles under their references.
 fn plan(
     output: &Output,
     (references, given): (&[String], &[String]),
@@ -735,7 +738,7 @@ fn plan(
         widest(facts(told, false, false).iter().map(String::as_str)),
     );
     // the widest column that leaves the titles a good part of the line, else the narrowest that
-    // leaves them their least: a longer reference runs past it, so the shorter ones line up
+    // leaves them their least. a longer reference runs past it, so the shorter ones line up
     let columns: Vec<usize> = titled
         .iter()
         .map(|reference| console::measure_text_width(reference))
@@ -763,8 +766,8 @@ fn plan(
 }
 
 /// each row's title in a list whose references' column is `column` wide and whose titles are at
-/// most `most`, with the widest title: on a terminal `width` wide, a row whose reference runs past
-/// the column cuts its title by as much, so its facts still line up, and shows none where too
+/// most `most`, with the widest title. on a terminal `width` wide, a row whose reference runs past
+/// the column has its title cut by as much, so its facts still line up, and shows none where too
 /// little is left.
 fn fitted_titles(
     output: &Output,
@@ -838,9 +841,9 @@ fn cells(candidates: &[Candidate], bylines: bool) -> Vec<[String; 4]> {
         .collect()
 }
 
-/// a row whose title has no room in the titles' column, as a paper's with its long reference: its
-/// title in the `beside` columns by the reference, its note under it when both do not fit, else
-/// the title on a line below, cut to `under` columns.
+/// a row whose title has no room in the titles' column, as a paper's with its long reference. its
+/// title goes in the `beside` columns by the reference, and its note goes under it when both do
+/// not fit. otherwise the title goes on a line below, cut to `under` columns.
 fn paper_row(
     output: &Output,
     (reference, title): (String, &str),
@@ -1242,7 +1245,7 @@ mod tests {
 
     /// `add iris` at 80 columns once listed `zenodo:23233774` and `geo:GSE318345` with no title,
     /// since one long hugging face id set the column, and the titles came and went with known
-    /// download times: at 80 and 100 columns every match a title names keeps one, the column
+    /// download times. now at 80 and 100 columns every match with a title keeps it, the column
     /// narrowing and the times giving way first, and every line fits.
     #[test]
     fn titles_stay_at_eighty_and_a_hundred_columns() {
@@ -1311,9 +1314,9 @@ mod tests {
         }
     }
 
-    /// at 60, 80 and 100 columns every row keeps its reference, access note and size whole,
-    /// dropping downloads, then download times, and moves note and size under it when they do not
-    /// fit; a title with no room beside its reference goes under it.
+    /// at 60, 80 and 100 columns every row keeps its reference, access note and size whole.
+    /// downloads go first, then download times, and the note and size move under the reference
+    /// when they do not fit. a title with no room beside its reference goes under it.
     #[test]
     fn narrow_rows_keep_the_access_note_and_the_size_whole() {
         let candidate = |reference: &str, title: &str, size, downloads, gated: bool| Candidate {
@@ -1410,8 +1413,8 @@ mod tests {
     }
 
     /// at 80 columns a zenodo match beside a paper with a 40-hex reference once narrowed the column
-    /// to the short reference and left the paper none of its title: a title with no room beside its
-    /// reference goes under it.
+    /// to the short reference and left the paper none of its title. now a title with no room
+    /// beside its reference goes under it.
     #[test]
     fn a_paper_past_a_narrowed_column_keeps_its_title_under_it() {
         let candidate = |reference: &str, title: &str, byline: Option<&str>| Candidate {
@@ -1448,7 +1451,8 @@ mod tests {
     }
 
     /// a narrow terminal drops a paper's author line before its title, which stays beside the
-    /// reference or goes under it with a note add needs, as `no open-access pdf`; wide shows both.
+    /// reference or goes under it with a note add needs, as `no open-access pdf`. a wide terminal
+    /// shows both.
     #[test]
     fn a_papers_author_line_gives_way_before_its_title() {
         let paper = |reference: &str, title: &str, byline: &str, closed: bool| Candidate {
@@ -1570,8 +1574,8 @@ mod tests {
         }
     }
 
-    /// `search iris` with `LC_ALL=C` at 100 columns: a title cut with `...` still fits beside
-    /// its facts, so no row drops its title to put its size on a line of its own.
+    /// `search iris` with `LC_ALL=C` at 100 columns. a title cut with `...` still fits beside its
+    /// facts, so no row drops its title to put its size on a line of its own.
     #[test]
     fn a_cut_title_leaves_room_for_the_ellipsis_in_use() {
         let candidate = |reference: &str, title: &str, size, downloads| Candidate {

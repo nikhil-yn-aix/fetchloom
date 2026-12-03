@@ -61,6 +61,12 @@ class ProjectionTests(unittest.TestCase):
         self.assertEqual(fixtures.scaled("poor", .01), fixtures.POOR_FLOOR)
         self.assertEqual(fixtures.scaled("home", .5), fixtures.SIZES["home"])
 
+    def test_a_poor_run_that_stops_its_first_attempt_shrinks_that_attempt_too(self):
+        # s14's timed part is the second attempt, 60 s of the 360 s the run cost; the first attempt's 60 s is no less its size's
+        row = dict(lab("s14", "poor", "curl", 360), wall_seconds=60, first_attempt=dict(wall_seconds=60))
+        self.assertAlmostEqual(project.hours([row], [], {}, .5)["poor"], (360 - 60) * 6 / 3600)
+        self.assertAlmostEqual(project.hours([dict(row, first_attempt=None)], [], {}, .5)["poor"], (360 - 30) * 6 / 3600)
+
     def test_the_pilot_rules_shrink_the_poor_link_first_and_then_move_the_live_part(self):
         def rows(poor_seconds, live_seconds):
             return [lab("s2r", "home", tool, 36) for tool in ("fetchloom", "fetchloom+control", "curl", "aria2c")] + [
@@ -82,30 +88,31 @@ class ProjectionTests(unittest.TestCase):
         self.assertEqual((late["poor_sizes"], late["live"]), (dict(large_bytes=fixtures.POOR_FLOOR[0], files=fixtures.POOR_FLOOR[1]), "daytime"))
         self.assertAlmostEqual(late["total_hours"], sum(late["hours_after"].values()) - late["hours_after"]["live"])
 
-    def test_still_over_9_hours_without_the_live_part_s3_and_s9_become_their_own_block(self):
+    def test_still_over_9_hours_without_the_live_part_s3_becomes_its_own_block(self):
         def rows(tiny_seconds):
             # the poor case costs 2.2 hours, and 1.375 at the floor, and the live part 3
-            return [lab("s1", "poor", "curl", 720), lab("s3", "lan", "aria2c", tiny_seconds), lab("s9", "lan", "pooch", tiny_seconds),
+            return [lab("s1", "poor", "curl", 720), lab("s3", "lan", "aria2c", tiny_seconds),
                     dict(kind="live", service="kaggle", tool="kagglehub", round=1, status="passed", run_seconds=1080)]
 
         # 6 hours of tiny files: moving the live part out is enough, so they stay
-        enough = project.rules(rows(1800), [])
+        enough = project.rules(rows(3600), [])
         self.assertEqual((enough["scale"], enough["live"], enough["apart"]), (.01, "daytime", []))
         self.assertAlmostEqual(enough["total_hours"], 1.375 + 6)
-        # 9 hours of them: still over 9 hours without the live part, so s3 and s9 run as their own block,
-        # each arm still 5 rounds and a warmup
-        over = project.rules(rows(2700), [])
-        self.assertEqual((over["scale"], over["live"], over["apart"]), (.01, "daytime", ["s3", "s9"]))
-        self.assertAlmostEqual(over["apart_hours"], 2 * 2700 * 6 / 3600)
+        # 9 hours of them: still over 9 hours without the live part, so s3 runs as its own block,
+        # its arm still 5 rounds and a warmup
+        over = project.rules(rows(5400), [])
+        self.assertEqual((over["scale"], over["live"], over["apart"]), (.01, "daytime", ["s3"]))
+        self.assertAlmostEqual(over["apart_hours"], 5400 * 6 / 3600)
         self.assertAlmostEqual(over["total_hours"], 1.375)
-        # within 9 hours after the poor sizes shrink, neither moves
-        short = project.rules(rows(600), [])
+        # within 9 hours after the poor sizes shrink, neither the live part nor s3 moves
+        short = project.rules(rows(1200), [])
         self.assertEqual((short["live"], short["apart"]), ("with the run", []))
 
+
 def pilot(arms=None, **changes):
-    """a whole pilot of the real run: every case it measures, each of its arms one round, or only
-    `arms` where the pilot was told to leave the rest out, and every live service's reference and one
-    round of both tools."""
+    """a whole pilot of the real run. it holds every case the real run measures, each arm one round, or only
+    `arms` where the pilot was told to leave the rest out. it also holds every live service's reference and
+    one round of both tools."""
     cases = {key: sorted(arms or project.required_arms(key)) for key in sorted(project.expected_cases())}
     rows = [lab(scenario, profile, tool, 60, filesystem=fs) for (fs, profile, scenario), tools in cases.items() for tool in tools]
     metas = [dict(kind="lab", quick=False, cases=[dict(filesystem=fs, profile=profile, id=scenario, rounds=1, warmup=False,
@@ -131,6 +138,9 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(project.required_arms(("ext4", "home", "s1")),
                          {"fetchloom", "fetchloom+control", "curl", "aria2c", "pooch", "dvc", "datalad"})
         self.assertEqual(project.required_arms(("ext4", "lan", "s11")), {"fetchloom", "dvc", "datalad", "rsync", "rsync+fsync"})
+        # xfs adds the second project alone, where reflinks change disk use
+        self.assertEqual(sorted(case for case in project.expected_cases() if case[0] == "xfs"), [("xfs", "lan", "s5")])
+        self.assertEqual(project.required_arms(("xfs", "lan", "s5")), {"fetchloom", "dvc", "datalad", "cp"})
 
     def test_a_pilot_told_to_leave_tools_out_cannot_stand_for_the_real_run(self):
         # as a pilot run with --only-tools fetchloom,curl: every case has its plan's arms, but not the real run's
@@ -211,9 +221,9 @@ class LiveGapTests(unittest.TestCase):
             ("a service it could not reach", [row for row in whole["rows"] if row.get("service") != "kaggle"],
              [lab_meta, dict(live_meta, datasets=[d for d in live_meta["datasets"] if d["service"] != "kaggle"])],
              "live kaggle never measured"),
-            ("a round it never made", whole["rows"][:-1], whole["metas"], "no pilot run of live kaggle kaggle-tool"),
+            ("a round it never made", whole["rows"][:-1], whole["metas"], "no pilot run of live awsopendata awsopendata-tool"),
             ("a round that failed", whole["rows"][:-1] + [dict(whole["rows"][-1], status="failed")], whole["metas"],
-             "live kaggle kaggle-tool failed its pilot round"),
+             "live awsopendata awsopendata-tool failed its pilot round"),
             ("no live pilot at all", lab_rows, [lab_meta], "no live pilot"),
         ]:
             with self.subTest(label):

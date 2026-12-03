@@ -1,5 +1,5 @@
-//! `auth`: which accounts are signed in, signing in once with a key shared with each source's own
-//! tools, and asking for that key when a download is refused.
+//! `auth`: lists which accounts are signed in, signs in once with a key shared with each source's
+//! own tools, and asks for that key when a download is refused.
 
 use std::io::{IsTerminal as _, Read as _};
 use std::sync::Arc;
@@ -193,8 +193,9 @@ async fn status(context: &Arc<Context>) -> Result<Report, Error> {
     Ok(Report::Status { accounts })
 }
 
-/// the rows of the AWS keys buckets are signed with, or the settings' S3 endpoint's instead, naming
-/// but never running a key program and asking nothing; unusable settings are warned of.
+/// the rows for the AWS keys that buckets are signed with, or for the S3 endpoint's keys from
+/// settings instead. a key program is named but never run, nothing is asked, and unusable
+/// settings get a warning.
 fn aws_keys(output: &crate::output::Output, missing: &mut Vec<String>) -> Vec<State> {
     use crate::auth::aws::How;
     let described = auth::aws::describe(&crate::machine::env).unwrap_or_else(|error| {
@@ -242,8 +243,8 @@ fn aws_keys(output: &crate::output::Output, missing: &mut Vec<String>) -> Vec<St
     rows
 }
 
-/// the row of google's application default credentials, which buckets ask a token with: the
-/// file, and a service account's email or a person's login. nothing is asked.
+/// the row for google's application default credentials, which buckets use to ask for a token. it
+/// shows the file and a service account's email or a person's login, and asks nothing.
 fn google_credentials(output: &crate::output::Output, missing: &mut Vec<String>) -> State {
     let found = auth::google::find(&crate::machine::env).unwrap_or_else(|error| {
         unusable(output, &error);
@@ -277,8 +278,9 @@ fn google_credentials(output: &crate::output::Output, missing: &mut Vec<String>)
     }
 }
 
-/// the rows of azure's credentials: a SAS or key kept to one account, as `azure:<account>`, then
-/// `azure` for the others. nothing runs and nothing is asked; unusable settings are warned of.
+/// the rows for azure's credentials. a SAS or key kept for one account is `azure:<account>`, and
+/// `azure` covers the others. nothing runs, nothing is asked, and unusable settings get a
+/// warning.
 fn azure_credentials(
     output: &crate::output::Output,
     missing: &mut Vec<String>,
@@ -379,8 +381,9 @@ fn unusable(output: &crate::output::Output, error: &Error) {
     );
 }
 
-/// signs in to `account`, saving the checked key where the source's own tools read it once the
-/// person agrees; with `rerun` the command runs again after, which an unsaved key still serves.
+/// signs in to `account` and, once the person agrees, saves the checked key where the source's
+/// own tools read it. with `rerun` the command runs again afterwards, and an unsaved key still
+/// serves that run.
 async fn sign_in(
     context: &Arc<Context>,
     account: &Account,
@@ -483,8 +486,8 @@ async fn sign_in(
     })
 }
 
-/// refuses `secret`, a key for `account`, when it holds a character outside plain ASCII: a key
-/// goes in a header, which carries it only as typed there. kaggle.json is read as a file.
+/// refuses `secret`, a key for `account`, when it holds a character outside plain ASCII, since a
+/// key goes in a header, which carries it only as typed. kaggle.json is read as a file.
 fn plain_key(account: &Account, secret: &str) -> Result<(), Error> {
     let json = *account == Account::Kaggle && secret.starts_with('{');
     if account.secret() == Secret::Password
@@ -501,7 +504,7 @@ fn plain_key(account: &Account, secret: &str) -> Result<(), Error> {
 }
 
 /// what runs use instead of the key a sign-in just saved to `saved_to`, and how to make the saved
-/// one count: a variable set here, or a file the source's own tools read first.
+/// key count. the other key is a variable set here or a file the source's own tools read first.
 fn outranked(account: &Account, saved_to: &str) -> Option<(String, String)> {
     let var = &crate::machine::env;
     match account.find(var)?.origin {
@@ -537,8 +540,8 @@ fn outranked(account: &Account, saved_to: &str) -> Option<(String, String)> {
     }
 }
 
-/// the line that ends a sign-in: who signed in and where the key went, or, when the source was
-/// asked and gave no answer from `unanswered`, that the key was kept without its check.
+/// the line that ends a sign-in. it says who signed in and where the key went. when the source
+/// was asked and gave no answer from `unanswered`, it says the key was kept without its check.
 fn told_signed_in(
     output: &crate::output::Output,
     account: &Account,
@@ -573,7 +576,7 @@ fn told_signed_in(
     );
 }
 
-/// what a no while signing in leaves: with `rerun` the command goes on with the key it has, while
+/// the result of a no while signing in. with `rerun` the command goes on with the key it has.
 /// after `auth login`, where nothing uses the key, it is a cancel that changed nothing.
 fn after_no(rerun: bool) -> Result<(), Error> {
     if rerun {
@@ -587,7 +590,7 @@ fn answered_no() -> Error {
     Error::new(Kind::Unconfirmed, "answered no").cancelled("the question")
 }
 
-/// the error once a prompt got nothing three times, which cancels the question as a no does: a
+/// the error once a prompt got nothing three times. it cancels the question as a no does, since a
 /// person who stops pasting sends no ctrl-c.
 fn nothing_pasted() -> Error {
     Error::new(Kind::Unconfirmed, "nothing was pasted").cancelled("the question")
@@ -713,9 +716,9 @@ fn read_stdin(
     }
 }
 
-/// what the source said of `found`: whose key it is and whether it works, as [`check`] tells, and
-/// the host that was asked and said nothing either way, as one this machine cannot reach. an
-/// offline run, or one that may ask only mirrors, asks nothing.
+/// what the source said about `found`: whose key it is and whether it works, as [`check`] tells,
+/// and the host that was asked but said nothing either way, such as one this machine cannot
+/// reach. an offline run, or one that may ask only mirrors, asks nothing.
 async fn asked_about(
     context: &Arc<Context>,
     account: &Account,
@@ -755,9 +758,9 @@ async fn check(
 }
 
 /// asks `check` with `credential`: whose key it is and whether it was accepted, or nothing when
-/// the host could not be reached. the answer is read as the source's own, so it goes only where
-/// `access` lets its source ask; `chosen`, an installation's origin the person typed, may be on a
-/// private network, as `add` allows, and no other origin is trusted.
+/// the host could not be reached. the answer is read as the source's own, so the request goes
+/// only where `access` lets its source ask. `chosen` is an installation's origin that the person
+/// typed. it may be on a private network, as `add` allows, and no other origin is trusted.
 pub(super) async fn asked_check(
     context: &Arc<Context>,
     check: &auth::Check,
@@ -950,8 +953,8 @@ impl Privacy {
 /// the help when fetchloom's own key file is outside the windows user profile.
 pub(super) const KEYRING_OR_PROFILE: &str = "to keep it private, leave FETCHLOOM_KEYRING on, so windows credential manager keeps it, or keep APPDATA inside your user profile";
 
-/// where the key of `account` is kept: where it is found, or where the index of saved keys still
-/// lists one the store would not give, as a locked keyring keeps it. none when nothing is.
+/// where the key of `account` is kept: where it is found, or where the index of saved keys lists
+/// one that the store would not give, as a locked keyring does. none when no key is kept.
 fn kept(account: &Account, var: crate::machine::Var<'_>) -> Option<Origin> {
     account.find(var).map(|found| found.origin).or_else(|| {
         let place = *store::saved(var).get(&account.id())?;
@@ -959,8 +962,8 @@ fn kept(account: &Account, var: crate::machine::Var<'_>) -> Option<Origin> {
     })
 }
 
-/// the error for a key of `typed`, an account as typed, that `doing` could not remove for `err`;
-/// a locked credential store's says to unlock it first.
+/// the error for the key of `typed`, an account as typed, that `doing` could not remove because
+/// of `err`. for a locked credential store the error says to unlock it first.
 fn not_removed(doing: &str, typed: &str, err: &std::io::Error) -> Error {
     let error = Error::io(doing, err);
     if store::locked(err) {
@@ -974,17 +977,17 @@ fn not_removed(doing: &str, typed: &str, err: &std::io::Error) -> Error {
     }
 }
 
-/// the help when the credential store would not take `it`: to keep it in fetchloom's own file
+/// the help when the credential store would not take `item`: keep it in fetchloom's own file
 /// instead, after unlocking the store when it is `locked`. only unix makes that file its owner's
-/// alone; on windows it takes its folder's permissions, which the save then tells.
-fn elsewhere(it: &str, locked: bool) -> String {
+/// alone. on windows it takes its folder's permissions, which the save then reports.
+fn elsewhere(item: &str, locked: bool) -> String {
     let only = if cfg!(windows) {
         ""
     } else {
         ", readable only by you"
     };
     let file = format!(
-        "set FETCHLOOM_KEYRING=false to keep {it} in fetchloom's own file{only}, then run it again"
+        "set FETCHLOOM_KEYRING=false to keep {item} in fetchloom's own file{only}, then run it again"
     );
     if !locked {
         return file;
@@ -1007,19 +1010,20 @@ const PROMPT: &str = if cfg!(target_os = "macos") {
     "for the system keyring's password prompt"
 };
 
-/// `call`, a request to the credential store, said to wait for the store's password prompt once
-/// it lasts a second: a locked macos keychain asks in a window that may be behind others.
+/// runs `call`, a request to the credential store, and says it is waiting for the store's
+/// password prompt once it lasts a second. a locked macos keychain asks in a window that may be
+/// behind others.
 pub(super) fn asking_store<T>(output: &crate::output::Output, call: impl FnOnce() -> T) -> T {
     let _waiting = output.setup("Waiting", PROMPT);
     call()
 }
 
-/// the question before saving `account`'s key to the file `path`, and the answer enter gives:
-/// yes where `privacy` keeps the file the user's own, as for any key typed in, and no where other
-/// users here may read it, which the question then says. a no still serves the run a refusal
-/// asked for it. the file keys go in without a credential store says so first, which `off` says
-/// `FETCHLOOM_KEYRING` turned off. the tools are named once the key is saved, so the question
-/// fits a terminal.
+/// the question before saving `account`'s key to the file `path`, and the answer enter gives.
+/// enter means yes where `privacy` keeps the file the user's own, as for any key typed in, and no
+/// where other users here may read it, which the question then says. a no still serves the run a
+/// refusal asked for it. a key that goes in the file for lack of a credential store gets the
+/// reason first, and `off` says whether `FETCHLOOM_KEYRING` turned the store off. the tools are
+/// named once the key is saved, so the question fits a terminal.
 fn save_question(
     account: &Account,
     path: &std::path::Path,
@@ -1055,8 +1059,8 @@ pub(super) fn no_store(var: crate::machine::Var<'_>) -> &'static str {
     }
 }
 
-/// the hint for keys the index lists in the credential store while `FETCHLOOM_KEYRING` keeps
-/// fetchloom out of it, which read as none.
+/// the hint for keys that the index lists in the credential store while `FETCHLOOM_KEYRING` keeps
+/// fetchloom out of it. such keys read as none.
 pub(super) fn tell_kept_out(output: &crate::output::Output, var: crate::machine::Var<'_>) {
     let names: Vec<String> = store::kept_out(var)
         .iter()
@@ -1074,8 +1078,8 @@ pub(super) fn tell_kept_out(output: &crate::output::Output, var: crate::machine:
     ));
 }
 
-/// the refusal to remove `what`, a key kept in the credential store while `FETCHLOOM_KEYRING`
-/// keeps fetchloom out of it, which `typed`, the account as typed, signs out of.
+/// the error for removing `what`, a key kept in the credential store while `FETCHLOOM_KEYRING`
+/// keeps fetchloom out of it. `typed` is the account as typed, which is being signed out.
 pub(super) fn left_in_store(what: &str, typed: &str) -> Error {
     Error::new(
         Kind::Usage,
@@ -1090,8 +1094,8 @@ pub(super) fn left_in_store(what: &str, typed: &str) -> Error {
     ))
 }
 
-/// the hint once a key is saved in fetchloom's own file in place of one in the credential store,
-/// which `FETCHLOOM_KEYRING` keeps fetchloom from removing.
+/// the hint once a key is saved in fetchloom's own file in place of one in the credential store.
+/// `FETCHLOOM_KEYRING` keeps fetchloom from removing the store's copy.
 pub(super) fn tell_left_in_store(output: &crate::output::Output, what: &str) {
     output.hint(&format!(
         "{what} stays in {}, since FETCHLOOM_KEYRING is off",
@@ -1108,8 +1112,8 @@ fn remove_question(tools: &str, path: &std::path::Path) -> String {
 }
 
 /// on windows a saved file takes its folder's permissions. the profile keeps other users out, but
-/// a folder elsewhere, such as an `HF_HOME` on another drive, may let them read the key, which a
-/// warning with `help` says.
+/// a folder elsewhere, such as an `HF_HOME` on another drive, may let them read the key. a warning
+/// with `help` says so.
 fn warn_if_shared(output: &crate::output::Output, path: &std::path::Path, help: &str) {
     if cfg!(windows) && !crate::machine::in_profile(&crate::machine::env, path) {
         output.warn_with(
@@ -1271,8 +1275,9 @@ fn signed_out(
 }
 
 /// offers a person at the terminal, after a command failed for want of an account, to sign in or
-/// accept a gated dataset's terms, then says whether running it again could work. `refusal`, the
-/// command's error when not told yet, gets a line first, and a no then ends the run as a cancel.
+/// accept a gated dataset's terms, then says whether running the command again could work.
+/// `refusal` is the command's error when it has not been told yet. it gets a line first, and a no
+/// then ends the run as a cancel.
 pub(super) async fn offer(
     context: &Arc<Context>,
     need: &Need,
@@ -1376,8 +1381,9 @@ pub(super) async fn offer(
     Ok(true)
 }
 
-/// the line an offer starts with, naming what `refusal` refused, and its details: `Not found` for
-/// a name a source answers alike whether it does not exist or is private, as `need` says.
+/// the line an offer starts with, naming what `refusal` refused, and its details. `Not found` is
+/// used for a name that a source answers the same way whether it does not exist or is private, as
+/// `need` says.
 fn tell_refusal(output: &crate::output::Output, need: &Need, refusal: &Error) {
     let (verb, text) = refusal_line(&refusal.message, need.maybe_missing.is_some());
     output.mark(verb, &text);
@@ -1386,8 +1392,8 @@ fn tell_refusal(output: &crate::output::Output, need: &Need, refusal: &Error) {
     }
 }
 
-/// the verb and text of the line naming a refusal said as `message`, its sentence turned so the
-/// verb does not say again what the sentence says: `Not found dataset x at host, or it is
+/// the verb and text of the line that names a refusal said as `message`. the sentence is turned so
+/// the verb does not repeat what the sentence says: `Not found dataset x at host, or it is
 /// private` for `host has no dataset x, or it is private`, and `Refused access to link by host`
 /// for `host refused access to link`. a sentence of another shape follows its verb as it is.
 fn refusal_line(message: &str, missing: bool) -> (&'static str, String) {
@@ -1408,17 +1414,18 @@ fn refusal_line(message: &str, missing: bool) -> (&'static str, String) {
     }
 }
 
-/// says that this project's data.toml chose `host`, or the DOI `via` that led there, before a
-/// sign-in for it is offered, so a person checks they trust it.
+/// says that this project's data.toml chose `host`, or the DOI `via` that led there. it runs
+/// before a sign-in is offered, so a person checks that they trust it.
 fn tell_chosen(output: &crate::output::Output, host: &str, via: Option<&str>) {
     if let Some(named) = named_here(host, via) {
         output.say(&format!("{:>11} that you trust {host}: {named}", "Check"));
     }
 }
 
-/// how the data.toml of the project here led to `host`, whose key a refusal offers to save, so
-/// a host a file chose is told apart from one the person typed: it names a dataset there, or the
-/// DOI `via`, which led there. none when it names neither. it asks nothing of the network.
+/// how the data.toml of the project here led to `host`, whose key a refusal offers to save. this
+/// tells a host that a file chose apart from one the person typed. it names a dataset there, or
+/// the DOI `via` that led there, and is none when it names neither. it asks nothing of the
+/// network.
 fn named_here(host: &str, via: Option<&str>) -> Option<String> {
     use crate::source::Reference;
     let (_, manifest) = std::env::current_dir()

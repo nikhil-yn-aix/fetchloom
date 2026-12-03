@@ -1,7 +1,7 @@
 //! `add <folder> --as <name>` for a folder of the project: an output, pinned where its pipeline
 //! wrote it. its files are read once, sealed against a change while they are read, and copied or
-//! cloned into the cache from that read, which is what gets pinned; they stay the author's, never
-//! replaced by links, so the pipeline's next run writes over them.
+//! cloned into the cache from that read, and that read is what gets pinned. the files stay the
+//! author's and are never replaced by links, so the pipeline's next run writes over them.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -32,9 +32,9 @@ use crate::source::local::{self, output_pin};
 use crate::stop::Stop;
 use crate::{name, place, plan, units};
 
-/// the folder `start`, a real path, as [`super::in_project`] names it in `project`, whose data
-/// folder is `data_dir`: an output's `at`, empty for the project's own folder. none for a path
-/// outside the project or one that is not a folder.
+/// an output's `at` for the folder `start`, a real path, as [`super::in_project`] names it in
+/// `project`, whose data folder is `data_dir`. it is empty for the project's own folder. none for
+/// a path outside the project or one that is not a folder.
 pub(super) fn at_of(
     project: &Project,
     data_dir: &str,
@@ -277,8 +277,9 @@ fn read<'m>(
     })
 }
 
-/// the paths in the folder `at` of the markers `state` says fetchloom made there, the .gitignore
-/// that keeps a dataset folder out of git, which is fetchloom's and never part of an output.
+/// the paths, in the folder `at`, of the markers that `state` says fetchloom made there. a marker
+/// is the .gitignore that keeps a dataset folder out of git. it is fetchloom's and never part of
+/// an output.
 fn markers_in(state: &State, at: &str) -> HashSet<String> {
     let below = format!("{at}/");
     state
@@ -471,8 +472,9 @@ fn refuse_owned(
     }
 }
 
-/// refuses patterns on the command line for an output data.toml has, `source`, but those it
-/// keeps: a pipeline that runs the same add each time gives them again. data.toml's stay its own.
+/// refuses patterns on the command line for an output data.toml has, `source`, unless they are the
+/// ones it keeps, since a pipeline that runs the same add each time gives them again. data.toml's
+/// patterns stay its own.
 fn refuse_other_patterns(args: &Add, name: &str, source: &Source) -> Result<(), Error> {
     let given = |typed: &[String], kept: &[crate::glob::Glob]| {
         let mut typed = typed.to_vec();
@@ -755,10 +757,10 @@ fn found_as_changed(
     found
 }
 
-/// asks to pin `changes`, what the folder `at` read holds, in place of the output's pin of
-/// `pinned`: a yes at a terminal or `--yes`, else refused as unconfirmed, with the ways on sync
-/// offers for the folder, `cache` telling whether a `sync --force` could write the pin. a script
-/// that means to check runs `status --verify --check`.
+/// asks to pin `changes`, what the folder `at` holds now, in place of the output's pin of
+/// `pinned`. it needs a yes at a terminal or `--yes`, and is otherwise refused as unconfirmed,
+/// with the ways on that sync offers for the folder. `cache` tells whether a `sync --force` could
+/// write the pin. a script that means to check runs `status --verify --check`.
 fn approved(
     context: &Context,
     (project, at): (&Project, &str),

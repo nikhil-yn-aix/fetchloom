@@ -1,7 +1,8 @@
-//! where each file data.lock pins can still be had, downloading none: at its source, asked for its
-//! first byte through a download's own path, or on a mirror, a folder mirror's copy of its size or
-//! another mirror's object answered at its size. requests run a bounded number at a time, hosts in
-//! turn, under the per-host limits downloads keep, and a host that gives no answer is asked no more.
+//! finds where each file data.lock pins can still be had, without downloading any. a file is
+//! looked for at its source, which is asked for the file's first byte through a download's own
+//! path, or on a mirror. a folder mirror answers with its copy of the file's size, and another
+//! mirror with its object at that size. requests run a bounded number at a time, with hosts taking
+//! turns, under the per-host limits downloads keep. a host that gives no answer is asked no more.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,7 +21,7 @@ use crate::project::lock::{LockedFile, StatedFile};
 use crate::source::Listing;
 
 /// copies looked at on one folder mirror at once, as sync copies from one.
-const LOOKS: usize = 8;
+const FOLDER_MIRROR_LOOKS: usize = 8;
 
 /// what to do when files could not be checked and none gave a hint of its own.
 pub(in crate::cli) const AGAIN: &str =
@@ -128,9 +129,9 @@ impl<'a> Pinned<'a> {
                 })
     }
 
-    /// the request for its first byte at its source, as a sync asks for the file, its retry lines
-    /// naming it as its dataset does, or why it has none: an import names no link, and a broken
-    /// link names nothing.
+    /// the request for its first byte at its source, made as a sync asks for the file, with retry
+    /// lines that name the file as its dataset does. or the reason there is no request: an import
+    /// has no link, and a broken link names nothing.
     fn request(&self) -> Result<Fetch, Lack> {
         if self.url.is_empty() {
             return Err(Lack::Imported);
@@ -166,8 +167,8 @@ pub(in crate::cli) enum Stated {
     Silent,
 }
 
-/// what `listing` states of the file data.lock pins at `url` by `sha256`, or by `md5` where data.lock
-/// records one: a SHA-256 decides when both sides have one, else an MD5.
+/// what `listing` states about the file data.lock pins at `url` by `sha256`, or by `md5` where
+/// data.lock records one. a SHA-256 decides when both sides have one, otherwise an MD5 does.
 pub(in crate::cli) fn stated(
     listing: &Listing,
     url: &str,
@@ -216,9 +217,9 @@ pub(in crate::cli) enum Found {
 pub(in crate::cli) enum Lack {
     /// its source serves a file of `size` bytes in its place, at `host`.
     Changed { size: u64, host: String },
-    /// its source, at `host`, lists the file with another `checksum`, as `SHA-256`, than data.lock
-    /// pins, so it no longer serves the pinned bytes, whatever their size; `size` is what it
-    /// serves, when it said.
+    /// its source, at `host`, lists the file with a `checksum` other than the one data.lock pins,
+    /// named as `SHA-256` or `MD5`, so it no longer serves the pinned bytes, whatever their size.
+    /// `size` is what it serves, when it said.
     Restated {
         checksum: &'static str,
         host: String,
@@ -359,8 +360,9 @@ pub(in crate::cli) fn judged(
     }
 }
 
-/// where each of `files` can still be had, in order: at its source or on the first of the run's
-/// mirrors, asked in the order sync asks them, that holds it, both as `ask` says. fails at a stop.
+/// where each of `files` can still be had, in order: at its source, or on the first of the run's
+/// mirrors that holds it. `ask` says which of these are asked and in what order, as sync asks
+/// them. fails at a stop.
 pub(in crate::cli) async fn find(
     context: &Context,
     net: &Arc<Net>,
@@ -372,9 +374,9 @@ pub(in crate::cli) async fn find(
     if ask == Ask::Sources {
         at_sources(context, net, files, &mut found, &mut lacks).await?;
     }
-    if !left(&found).is_empty() {
+    if !not_yet_found(&found).is_empty() {
         for index in context.mirrors.up(context, net).await? {
-            let asked = left(&found);
+            let asked = not_yet_found(&found);
             if asked.is_empty() {
                 break;
             }
@@ -406,7 +408,7 @@ pub(in crate::cli) async fn find(
 }
 
 /// the indexes of the files `found` has no place for yet.
-fn left(found: &[Option<Found>]) -> Vec<usize> {
+fn not_yet_found(found: &[Option<Found>]) -> Vec<usize> {
     (0..found.len()).filter(|at| found[*at].is_none()).collect()
 }
 
@@ -419,8 +421,8 @@ async fn at_sources(
     found: &mut [Option<Found>],
     lacks: &mut [Option<Lack>],
 ) -> Result<(), Error> {
-    let asked = left(found);
-    let probed = each(context, net, &asked, |at| files[at].request().ok()).await?;
+    let asked = not_yet_found(found);
+    let probed = ask_each(context, net, &asked, |at| files[at].request().ok()).await?;
     for (at, probed) in asked.into_iter().zip(probed) {
         let pinned = &files[at];
         let modified = match &probed {
@@ -458,7 +460,7 @@ async fn held_on(
     match context.mirrors.look(index) {
         Look::Folder(_) if ask == Ask::Elsewhere => Ok(vec![false; asked.len()]),
         Look::Folder(root) => Ok(tokio::task::block_in_place(|| {
-            crate::place::run_all(asked, context.threads.at_most(LOOKS), |at| {
+            crate::place::run_all(asked, context.threads.at_most(FOLDER_MIRROR_LOOKS), |at| {
                 let file = &files[*at];
                 file.sha256
                     .is_some_and(|sha256| folder::has(root, &sha256, file.size))
@@ -470,7 +472,7 @@ async fn held_on(
         })),
         Look::Ask(request) => {
             // a retry line names the file, not the mirror's name for its bytes
-            let probed = each(context, net, asked, |at| {
+            let probed = ask_each(context, net, asked, |at| {
                 let wanted = files[at].wanted()?;
                 Some(Fetch {
                     label: Some(wanted.label.clone()),
@@ -499,9 +501,10 @@ async fn held_on(
     }
 }
 
-/// what each later request to `from`'s origin gets in place of an answer, once `error` ended one
-/// there before any came, when it would end them too: a refusal to ask the origin is theirs as
-/// well, and after no answer, or a name DNS cannot find, asking again would wait for nothing.
+/// the error that every later request to `from`'s origin gets in place of an answer, or none. it
+/// applies once `error` ended a request there before any answer came and would end the others
+/// too. a refusal to ask the origin is theirs as well. after no answer, or a name DNS cannot find,
+/// asking again would wait for nothing.
 fn silenced(error: &Error, from: &Url) -> Option<Error> {
     match error.kind {
         Kind::NetworkRefused | Kind::OfflineMissing => Some(error.clone()),
@@ -522,11 +525,11 @@ fn silenced(error: &Error, from: &Url) -> Option<Error> {
     }
 }
 
-/// the answer to the request `request` makes for each of `items`, in their order, asked a bounded
-/// number at a time with their hosts taking turns, each request made when its turn comes; an item
-/// without one is not asked. once an origin gives no answer, the rest of its items are not asked
-/// and share its error. fails at a stop.
-async fn each(
+/// the answer to the request that `request` makes for each of `items`, in their order. requests
+/// run a bounded number at a time, with hosts taking turns, and each is made when its turn comes.
+/// an item with no request is not asked. once an origin gives no answer, the rest of its items
+/// are not asked and share its error. fails at a stop.
+async fn ask_each(
     context: &Context,
     net: &Arc<Net>,
     items: &[usize],

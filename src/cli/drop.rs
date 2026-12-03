@@ -1,9 +1,9 @@
 //! `fetchloom drop` frees this machine's copy of pinned datasets once each of their files is
-//! found elsewhere. that means on a folder mirror whose copy hashes to its pin, or, with `--yes`,
-//! at a web or bucket mirror or source serving it at its size. their unchanged files leave the
-//! data folder, and the cache copies that nothing else needs leave the cache. data.toml and
-//! data.lock keep them, and the state marks them dropped here until `sync <name>` or `path <name>`
-//! brings one back.
+//! found elsewhere. a file is found elsewhere when a folder mirror's copy hashes to its pin or,
+//! with `--yes`, when a web or bucket mirror or its source serves it at its size. the unchanged
+//! files of the datasets leave the data folder, and the cache copies that nothing else needs
+//! leave the cache. data.toml and data.lock keep the datasets, and the state marks them dropped
+//! here until `sync <name>` or `path <name>` brings one back.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -32,7 +32,7 @@ use crate::project::native;
 use crate::project::state::State;
 use crate::units;
 
-/// the most files a refusal names; `-v` and `--json` name them all.
+/// the most files a refusal names. `-v` and `--json` name them all.
 const NAMED: usize = 20;
 
 /// what `drop` freed, or with `--dry-run` would free, as `--json` prints it.
@@ -41,9 +41,9 @@ pub(super) struct Report {
     project: PathBuf,
     /// the datasets freed on this machine, or that would be.
     dropped: Vec<String>,
-    /// the datasets named that were dropped already, which nothing changed.
+    /// the datasets named that were dropped already. nothing changed for them.
     already: Vec<String>,
-    /// the datasets named of which nothing is on this machine, which nothing changed.
+    /// the datasets named that have nothing on this machine. nothing changed for them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     absent: Vec<String>,
     /// the files removed from the data folder, and the cache files freed.
@@ -377,9 +377,8 @@ fn pinned_files<'a>(
 }
 
 /// where each file of `named` is found elsewhere. a folder mirror's copy counts once it hashes to
-/// its pin; with the network, a web or bucket mirror or the source serving the file at its size
-/// counts by its size alone, but never for an import's file, which no source gives
-/// back.
+/// its pin. with the network, a web or bucket mirror, or the source serving the file at its size,
+/// counts by its size alone, except for an import's file, which no source gives back.
 async fn unfound(context: &Context, named: &[Named<'_>]) -> Result<Checked, Error> {
     let locked: Vec<(&Named<'_>, &LockedFile)> = named
         .iter()
@@ -472,11 +471,11 @@ struct BySize {
 }
 
 /// takes off the lists in `checked` each file of `by_size`, by its place in `locked`, whose
-/// source states at the version data.lock pins a checksum data.lock records for it: its SHA-256,
-/// or an MD5 data.lock keeps, as zenodo states one. a file its source served while stating another
-/// such checksum is lost instead, since the source no longer has the pinned bytes. each dataset's
-/// source lists it once; one that does not answer leaves its files counted by their size. fails at
-/// a stop.
+/// source states, at the version data.lock pins, a checksum that data.lock records for it. that is
+/// its SHA-256, or an MD5 data.lock keeps, as zenodo states one. a file whose source served it
+/// while stating a different checksum is lost instead, since the source no longer has the pinned
+/// bytes. each dataset's source lists it once, and one that does not answer leaves its files
+/// counted by their size. fails at a stop.
 async fn stated(
     net: &Arc<crate::net::Net>,
     locked: &[(&Named<'_>, &LockedFile)],
@@ -554,8 +553,8 @@ async fn stated(
     Ok(())
 }
 
-/// which of `pinned` a folder mirror holds a copy of that hashes to its pin, noting in `checked`
-/// the folders that do. fails at a stop.
+/// finds which of `pinned` a folder mirror holds a copy of that hashes to its pin, and notes the
+/// folders that do in `checked`. fails at a stop.
 async fn on_folders(
     context: &Context,
     net: &crate::net::Net,
@@ -672,10 +671,10 @@ fn unpacked_on(
     Ok(Some(copies))
 }
 
-/// the error naming each dataset of `asked` that `checked` keeps, none when every one may go:
-/// `data.not_ready` for a file no mirror or source has; else, for files that could not be checked,
-/// the error a download of one would meet, a refusal's first; else `unconfirmed` for files checked
-/// by their size alone, which `yes` lets go.
+/// the error naming each dataset of `asked` that `checked` keeps, or none when every one may go.
+/// it is `data.not_ready` for a file no mirror or source has. otherwise, for files that could not
+/// be checked, it is the error a download of one would meet, a refusal's first. otherwise it is
+/// `unconfirmed` for files checked by their size alone, which `yes` lets go.
 fn refused(checked: &Checked, asked: &[String], yes: bool) -> Option<Error> {
     let kept: Vec<&str> = asked
         .iter()
@@ -812,9 +811,9 @@ pub(super) fn placed_owned(
     manifest
 }
 
-/// whether a run of `scope`, for which the person named `named`, leaves `name` out: it is
-/// dropped here and the run only reaches it, as an add reaches the rest of the project, so the run
-/// neither fetches nor places it.
+/// whether a run of `scope`, for which the person named `named`, leaves `name` out. that holds
+/// when `name` is dropped here and the run only reaches it, as an add reaches the rest of the
+/// project, so the run neither fetches nor places it.
 pub(super) fn stays_dropped(
     name: &str,
     scope: &Scope,
@@ -886,7 +885,7 @@ pub(super) fn brought_back(survey: &mut Survey, named: &BTreeSet<String>) {
 }
 
 /// forgets the records in `files` of the datasets `back` whose files are gone from disk, as
-/// `there` says: a drop cut short took them, so placing them again puts back nothing a person
+/// `there` says. a drop cut short took them, so placing them again puts back nothing a person
 /// deleted.
 fn forget_gone<V>(
     files: &mut BTreeMap<String, V>,
@@ -1048,7 +1047,8 @@ fn freed_line(report: &Report, verb: &str, data_dir: &str) -> String {
     )
 }
 
-/// a warning for each changed file a drop keeps, or with `verb` "would keep", would keep.
+/// a warning for each changed file a drop keeps. `verb` is "would keep" for a drop that would
+/// keep it.
 fn tell_kept(output: &crate::output::Output, placement: &Placement, verb: &str) {
     for kept in &placement.kept {
         output.warn(
@@ -1083,10 +1083,10 @@ fn done_freeing(
     project.write_state(&state)
 }
 
-/// drops `freeing`. it reads what the cache must keep for everything else, then marks them
-/// dropped in the state, removes their unchanged files from the data folder, and frees the cache
-/// files that nothing else needs, under the cache's own lock, as gc does. a file whose copy on a
-/// folder mirror changed since it hashed stays in the cache.
+/// drops `freeing`. it reads what the cache must keep for everything else, then marks the
+/// datasets dropped in the state and removes their unchanged files from the data folder. it frees
+/// the cache files that nothing else needs, under the cache's own lock, as gc does. a file whose
+/// copy on a folder mirror changed since it hashed stays in the cache.
 fn free(
     context: &Context,
     project: &crate::project::Project,
@@ -1133,11 +1133,12 @@ fn free(
     // the last look for a stop: once files go, the drop runs to its end
     context.stop.check()?;
     context.stop.finish();
-    // noted before any file goes, so a drop cut short leaves them dropped: a plain sync leaves
-    // them out and one naming a dataset places it again, and a later gc frees their cache files
+    // noted before any file goes, so a drop cut short leaves them dropped. a plain sync leaves
+    // them out, one naming a dataset places it again, and a later gc frees their cache files
     mark(project, freeing)?;
     let placement = placing.remove_quietly(&context.output)?;
-    // placing forgets the notes of datasets its manifest lacks, as these are there
+    // placing forgets the notes of datasets its manifest lacks, and these are among them, so
+    // they are noted again
     mark(project, freeing)?;
     tell_kept(&context.output, &placement, "keeps");
     let removed: u64 = copies
@@ -1190,9 +1191,10 @@ fn free(
     Ok(())
 }
 
-/// says, after `verb`, who keeps `kept` in the cache, files of the datasets freed that something
-/// else needs: other datasets of this project, as `current` pins them, or other projects on
-/// `cache`, up to three of them named, so a drop that frees less than its datasets hold says why.
+/// says, after `verb`, who keeps `kept` in the cache. `kept` are files of the freed datasets that
+/// something else needs: other datasets of this project, as `current` pins them, or other
+/// projects on `cache`. up to three of them are named, so a drop that frees less than its
+/// datasets hold says why.
 fn tell_kept_for(
     context: &Context,
     cache: &Cache,
@@ -1246,8 +1248,8 @@ fn tell_kept_for(
     );
 }
 
-/// the folders of `freeing`: an output's keeps the files data.lock pins, and any may keep a
-/// person's file.
+/// the folders of `freeing`. an output's folder keeps the files data.lock pins, and any of the
+/// folders may hold a person's file.
 fn folders_of(manifest: &Manifest, freeing: &BTreeSet<String>) -> Vec<String> {
     freeing
         .iter()
@@ -1256,8 +1258,8 @@ fn folders_of(manifest: &Manifest, freeing: &BTreeSet<String>) -> Vec<String> {
         .collect()
 }
 
-/// `manifest` and `lock` without the datasets `freeing`, so their placed files are ones no
-/// dataset needs, which placing removes when unchanged.
+/// `manifest` and `lock` without the datasets `freeing`, so placing sees their placed files as
+/// ones no dataset needs and removes them when unchanged.
 fn without(manifest: &Manifest, lock: &Lock, freeing: &BTreeSet<String>) -> (Manifest, Lock) {
     let mut without = manifest.clone();
     without.datasets.retain(|name, _| !freeing.contains(name));

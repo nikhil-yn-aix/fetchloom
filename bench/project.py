@@ -1,12 +1,14 @@
-"""project the real run's hours from its pilot, and apply the pilot's rules the design declares.
+"""project the real run's hours from its pilot, and apply the pilot's rules that the design declares.
 
-the pilot runs one round of every case and tool, with no warmup, and one live round. each row's
-run_seconds is what the run cost the whole run, its untimed work included. the real run gives every arm
-5 rounds and a warmup, and fetchloom, its control and each comparator the pilot freezes 5 rounds more
-in a headline case, or 10 more when the projection with them still fits the main block, decided here once; a live service costs its reference download once and 10 rounds of both tools. a
-poor run's timed part is taken as proportional to the size that shrinks in it, its untimed work as
-fixed.
-"""
+the pilot runs one round of every case and tool, with no warmup, and one live round. each row's run_seconds is
+what the run cost the whole run, untimed work included.
+
+the real run gives every arm 5 rounds and a warmup. in a headline case, fetchloom, its control and each frozen
+comparator run 5 rounds more, or 10 more when the projection with them still fits the main block. that choice
+is made here once. a live service costs its reference download once and 10 rounds of both tools.
+
+a poor run's timed part is taken as proportional to the size that shrinks in it, and its untimed work as
+fixed."""
 import argparse
 from collections import defaultdict
 import json
@@ -23,8 +25,8 @@ import tools
 # past this many hours the poor link's sizes shrink, and past the second the live part moves to a
 # separate daytime run, and then the tiny files to a block of their own
 SHRINK_ABOVE, DEFER_ABOVE = 8, 9
-# the cases of 10,000 tiny files, which leave the run as one block when it is still too long
-APART = ("s3", "s9")
+# the case of 10,000 tiny files, which leaves the run as a block of its own when it is still too long
+APART = ("s3",)
 
 
 def part(profile):
@@ -40,9 +42,9 @@ def shrink(scenario, scale):
 
 
 def hours(rows, metas, comparators, scale=1, headline=run.HEADLINE_ROUNDS):
-    """the projected hours of each part of the real run, from what each pilot run cost and how many
-    runs the real run gives its arm, `headline` for a headline case's longer arms, the poor link's at
-    the sizes `scale` gives."""
+    """the projected hours of each part of the real run. each pilot run's cost counts as many times as the
+    real run runs its arm, with `headline` rounds for a headline case's longer arms. the poor link is
+    projected at the sizes `scale` gives."""
     seconds = defaultdict(float)
     references = {dataset["service"]: dataset.get("reference_seconds") or 0 for meta in metas
                   for dataset in meta.get("datasets") or []}
@@ -60,7 +62,9 @@ def hours(rows, metas, comparators, scale=1, headline=run.HEADLINE_ROUNDS):
         longer = {run.tools.Fetchloom.name, run.CONTROL, *comparators.get("/".join(key), [])} if key in fixtures.HEADLINE else set()
         cost = row["run_seconds"]
         if row["profile"] == "poor":
-            cost += min(row.get("wall_seconds") or 0, cost) * (shrink(row["scenario"], scale) - 1)
+            # a resume case's first attempt is timed work too, though only its second is the row's time
+            timed = (row.get("wall_seconds") or 0) + ((row.get("first_attempt") or {}).get("wall_seconds") or 0)
+            cost += min(timed, cost) * (shrink(row["scenario"], scale) - 1)
         seconds[part(row["profile"])] += cost * (1 + (headline if row["tool"] in longer else run.ROUNDS))
     if services:
         seconds["live"] += sum(references.get(service, 0) for service in services)
@@ -68,16 +72,15 @@ def hours(rows, metas, comparators, scale=1, headline=run.HEADLINE_ROUNDS):
 
 
 def expected_cases():
-    """the cases the real run measures, as filesystem, link and scenario: every scenario on each link
-    it applies to on ext4, and on xfs the second project and the no-op on the lan, where reflinks
-    change the result."""
+    """the cases the real run measures, as filesystem, link and scenario. ext4 runs every scenario on each
+    link it applies to. xfs adds the second project on the lan, where reflinks change the result."""
     ext4 = {("ext4", case["profile"], case["id"]) for case in fixtures.case_specs(list(lab.PROFILES), fixtures.ALL_SCENARIOS, False)}
-    return ext4 | {("xfs", "lan", "s5"), ("xfs", "lan", "s6")}
+    return ext4 | {("xfs", "lan", "s5")}
 
 
 def required_arms(key):
-    """the arms the real run gives a case, as filesystem, link and scenario: every tool the benchmark's
-    table runs in it, and in a headline case fetchloom's control arm, found as the real run finds them,
+    """the arms the real run gives a case, as filesystem, link and scenario: every tool the benchmark's table
+    runs in it, plus fetchloom's control arm in a headline case. they are found as the real run finds them,
     never from what a pilot planned."""
     adapters = tools.available(Path("fetchloom"), [tools.CONTROL])
     case = dict(id=key[2], profile=key[1])
@@ -99,12 +102,15 @@ def lacking(name, runs):
 
 
 def unfit(rows, metas):
-    """why these results cannot stand for the real run, as two lists of phrases. the first refuses any
-    projection: a smoke run, a case of the lab part it never measured or an arm the real run gives it
-    with no run, a skipped lab run or a failed one of fetchloom or its control, more than one round or
-    a warmup, or a passed run with no finite cost, on any link. the second moves only the live part
-    to the daytime run: a live service of the real run it never measured, or a round of one it never
-    made or that failed. another lab tool's failed run is priced instead."""
+    """why these results cannot stand for the real run, as two lists of phrases.
+
+    the first list refuses any projection. it names a smoke run; a case of the lab part that was never
+    measured; an arm the real run gives a case with no run; a skipped lab run; a failed run of fetchloom or
+    its control; more than one round or a warmup; and a passed run with no finite cost, on any link.
+
+    the second list only moves the live part to the daytime run. it names a live service of the real run that
+    was never measured, and a round of one that was never made or that failed. another lab tool's failed run
+    is priced instead."""
     refused, missed = [], []
     labs = [meta for meta in metas if meta.get("kind") == "lab"]
     lives = [meta for meta in metas if meta.get("kind") == "live"]
@@ -162,9 +168,9 @@ def unfit(rows, metas):
 
 
 def priced(rows):
-    """the rows with each failed lab run, of a tool other than fetchloom and its control, costed at
-    the larger of its own cost and the slowest passed run of its case, so a quick failure cannot
-    shrink the projection; and those runs, listed."""
+    """returns the rows and the list of failed runs it priced. a failed lab run of a tool other than fetchloom
+    and its control is costed at the larger of its own cost and the slowest passed run of its case. a quick
+    failure therefore cannot shrink the projection."""
     slowest = defaultdict(float)
     for row in rows:
         if row.get("kind") == "lab" and row.get("status") == "passed" and finite(row.get("run_seconds")):
@@ -183,10 +189,10 @@ def priced(rows):
 
 
 def decide(rows, metas):
-    """the pilot's rules applied to a pilot that can stand for the real run; ValueError naming what it
-    lacks otherwise, since a run it never made would count as no time and freeze no rival. a live
-    pilot that missed a service or a round instead moves the live part to the daytime run, which
-    takes its own pilot, and the lab part goes ahead as its own pilot projects it."""
+    """the pilot's rules applied to a pilot that can stand for the real run. otherwise it raises ValueError
+    naming what the pilot lacks, since a run it never made would count as no time and freeze no rival. a
+    live pilot that missed a service or a round instead moves the live part to the daytime run, which takes
+    its own pilot. the lab part then goes ahead as its own pilot projects it."""
     refused, missed = unfit(rows, metas)
     if refused:
         shown = "; ".join(refused[:12]) + (f"; and {len(refused) - 12} more" if len(refused) > 12 else "")

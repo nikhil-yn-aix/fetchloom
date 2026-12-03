@@ -1,5 +1,5 @@
-//! a link to a share on onedrive, sharepoint, box, nextcloud or owncloud, which answers with the
-//! share's page rather than its file: the refusal of that page says what gives the file.
+//! links to a share on onedrive, sharepoint, box, nextcloud or owncloud. these answer with the
+//! share's web page, not its file, so the refusal tells the reader how to get the file.
 
 use url::Url;
 
@@ -7,8 +7,8 @@ use crate::error::{Error, Kind};
 use crate::shown::Shown;
 use crate::source::share::{cloud_download, service};
 
-/// the refusal of the web page `url` answered with, when `url` links to a share; none for any
-/// other link.
+/// the error for a share link that answered with a web page, or none when `url` is not a share
+/// link.
 pub(in crate::cli) fn page_refused(url: &Url) -> Option<Error> {
     let browser = format!(
         "download the file from that page in a browser, then add the file it saved with `{}`",

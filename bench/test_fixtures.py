@@ -1,9 +1,12 @@
+import hashlib
 import json
 from pathlib import Path
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
+import zipfile
 
 import fixtures
 import lab
@@ -42,8 +45,6 @@ class CacheIdentityTests(unittest.TestCase):
             self.assertEqual(fixtures.build(spec, 17)["files"], first["files"])
 
     def test_the_compressed_archive_holds_csv_tables_that_shrink_and_repeat(self):
-        import hashlib
-        import tarfile
         [spec] = fixtures.case_specs(["home"], ["s8"], True)
         archives = []
         for _ in range(2):
@@ -78,7 +79,6 @@ class CaseTests(unittest.TestCase):
             self.assertEqual(fixtures.build(dict(dropped, size=8), 17)["key"], built["key"])
 
     def test_the_zip_holds_each_file_stored_and_dated_alike_so_its_bytes_repeat(self):
-        import zipfile
         [spec] = fixtures.case_specs(["home"], ["s4"], True)
         spec = dict(spec, count=3, size=16)
         built = []
@@ -160,6 +160,18 @@ class PreparationTests(unittest.TestCase):
             fixtures.prepare_native(dict(self.case, base="s2r"), self.root / "fetchloom", ["dvc"])
         self.assertIn(["dvc", "remote", "add", "-d", "lab", "https://lab.flb/r/dvc/case"], [call.args[0] for call in run.call_args_list])
 
+    def test_many_files_are_one_dataset_that_reads_a_list_and_one_file_is_its_link(self):
+        many = [dict(name=f"{name}.bin", sha256=name * 64, size=1, url=f"https://lab.flb/case/{name}.bin") for name in "ab"]
+        fixtures.declare(self.root, many)
+        self.assertEqual((self.root / "data.toml").read_text(), '[datasets.files]\nref = "list:files.txt"\n')
+        self.assertEqual((self.root / "files.txt").read_text(),
+                         f"https://lab.flb/case/a.bin sha256:{'a' * 64}\nhttps://lab.flb/case/b.bin sha256:{'b' * 64}\n")
+        one = self.root / "one"
+        one.mkdir()
+        fixtures.declare(one, many[:1])
+        self.assertEqual((one / "data.toml").read_text(), '[datasets.files]\nref = "https://lab.flb/case/a.bin"\n')
+        self.assertFalse((one / "files.txt").exists())
+
     def test_each_version_of_the_next_version_case_is_prepared_as_its_tool_keeps_versions(self):
         server = self.root / "www" / "case"
         previous = [dict(item, url=item["url"].replace("/case/", "/case/previous/")) for item in self.case["files"]]
@@ -184,8 +196,8 @@ class PreparationTests(unittest.TestCase):
         prepared = self.root / "prepared/case"
         # fetchloom locks the next version, and the version before in a folder of its own
         self.assertEqual([cwd for argv, cwd in calls if argv[-1] == "lock"], [prepared / "fetchloom", prepared / "fetchloom/previous"])
-        self.assertIn("/case/previous/b.bin", (prepared / "fetchloom/previous/data.toml").read_text())
-        self.assertIn("/case/next/b.bin", (prepared / "fetchloom/data.toml").read_text())
+        self.assertIn("/case/previous/b.bin sha256:", (prepared / "fetchloom/previous/files.txt").read_text())
+        self.assertIn("/case/next/b.bin sha256:" + "1" * 64, (prepared / "fetchloom/files.txt").read_text())
         # dvc pushes both versions and commits each one's record under a tag of its name
         dvc = [argv for argv, cwd in calls if cwd == prepared / "dvc"]
         self.assertEqual([argv for argv in dvc if argv[0] == "git" and argv[1] in ("commit", "tag")],
