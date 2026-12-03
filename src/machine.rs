@@ -1,6 +1,7 @@
-//! what this machine gives a run: its processors, the memory a run may use and how many files the
-//! process may hold open, read once when a run starts; the programs on its PATH; and its
-//! environment, read through [`Var`], with the home and settings folders it names.
+//! what this machine gives a run. that is its processors, the memory a run may use and how many
+//! files the process may hold open, read once when a run starts, plus the programs on its PATH
+//! and its environment. the environment is read through [`Var`], with the home and settings
+//! folders it names.
 
 use std::ffi::{OsStr, OsString};
 #[cfg(any(target_os = "linux", test))]
@@ -79,8 +80,8 @@ fn memory() -> Option<Room> {
     memory_under(Path::new("/"))
 }
 
-/// windows and macos tell their free memory only through calls this crate keeps out, as it holds
-/// no unsafe code, so sysinfo makes them.
+/// windows and macos tell their free memory only through calls this crate cannot make, since it
+/// holds no unsafe code, so sysinfo makes them.
 #[cfg(any(windows, target_os = "macos"))]
 fn memory() -> Option<Room> {
     let mut system = sysinfo::System::new().ok()?;
@@ -92,7 +93,7 @@ fn memory() -> Option<Room> {
     )
 }
 
-/// other systems tell their free memory only through calls this crate keeps out, so a run there
+/// other systems tell their free memory only through calls this crate cannot make, so a run there
 /// uses `FETCHLOOM_MEMORY` or the smallest budget.
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 fn memory() -> Option<Room> {
@@ -100,8 +101,8 @@ fn memory() -> Option<Room> {
 }
 
 /// the memory a process may use by sysinfo's count: the total less what it counts used. on
-/// windows that is the available physical memory; on macos the free, purgeable and file cache
-/// pages, as linux counts available, where sysinfo's own `available` also counts the pages
+/// windows that is the available physical memory. on macos it is the free, purgeable and file
+/// cache pages, as linux counts available, while sysinfo's own `available` also counts the pages
 /// programs are using. none when the count failed, which leaves `available` at zero.
 #[cfg(any(windows, target_os = "macos", test))]
 fn counted(total: u64, used: u64, available: u64) -> Option<Room> {
@@ -127,10 +128,10 @@ fn memory_under(root: &Path) -> Option<Room> {
     Some(Room { bytes, in_cgroup })
 }
 
-/// keeps this process off transparent huge pages, as a run in a container must be: its allocator
-/// touched its arenas a few bytes at a time, and with each touch taking a 2 MiB page, a static
-/// run unpacking a 3,001-file archive held 91 MB in place of 32, past a 48 MiB limit that then
-/// ended it. outside a container's limit the kernel pages out instead, so huge pages may stay.
+/// keeps this process off transparent huge pages, as a run in a container must be. its allocator
+/// touched its arenas a few bytes at a time, and each touch took a 2 MiB page. a static run
+/// unpacking a 3,001-file archive then held 91 MB in place of 32, past a 48 MiB limit that ended
+/// it. outside a container's limit the kernel pages out instead, so huge pages may stay.
 #[cfg(target_os = "linux")]
 pub(crate) fn small_pages() {
     if let Err(err) = rustix::thread::disable_transparent_huge_pages(true) {
@@ -352,9 +353,10 @@ fn untrusted() -> Option<PathBuf> {
     UNTRUSTED.get().cloned()
 }
 
-/// the program `file` on the PATH `var` gives, past one inside the folder [`distrust`] names,
-/// when there is one; else the one inside it passed over, if any, for help to name. every program
-/// fetchloom runs is found here, by that one folder for the whole run.
+/// the program `file` on the PATH that `var` gives, skipping any inside the folder [`distrust`]
+/// names. when the only match is inside that folder, the error holds it so help can name it. the
+/// error is none when there is no match at all or no PATH. every program fetchloom runs is found
+/// here, so one folder is distrusted for the whole run.
 pub(crate) fn program(var: Var<'_>, file: &str) -> Result<PathBuf, Option<PathBuf>> {
     let path = var("PATH").ok_or(None)?;
     let found = match untrusted() {
@@ -461,7 +463,7 @@ pub(crate) fn settings_folder(var: Var<'_>) -> Option<PathBuf> {
 
 /// fetchloom's folder for what it remembers on this machine: `$XDG_STATE_HOME/fetchloom`, else
 /// `~/.local/state/fetchloom` on linux and other unix systems, the settings folder on macos and
-/// `%LOCALAPPDATA%\fetchloom\state` on windows, inside the default cache folder there; none
+/// `%LOCALAPPDATA%\fetchloom\state` on windows, inside the default cache folder there. none
 /// without a home. it lives apart from a cache a person names, which a lab may share between
 /// machines of different speeds.
 pub(crate) fn state_folder(var: Var<'_>) -> Option<PathBuf> {
@@ -499,9 +501,9 @@ pub(crate) fn kept_in_state(name: &OsStr) -> bool {
 }
 
 /// whether `path` is inside this user's profile, `USERPROFILE`, where windows keeps a person's
-/// files to themselves: a folder elsewhere takes its permissions from the folders above it, which
-/// may let other users in. both are resolved first, so a link counts where it leads and a file
-/// not made yet where its folder is. a debug build takes the profile from
+/// files to themselves. a folder elsewhere takes its permissions from the folders above it, which
+/// may let other users in. both paths are resolved first, so a link counts where it leads and a
+/// file not made yet counts where its folder is. a debug build takes the profile from
 /// `FETCHLOOM_TEST_PROFILE` when it is set, since a CLI test's `USERPROFILE` is a sandbox folder
 /// inside the real profile.
 pub(crate) fn in_profile(var: Var<'_>, path: &Path) -> bool {

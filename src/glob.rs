@@ -76,7 +76,7 @@ impl Glob {
     /// whether the pattern matches the whole of `path`, a `/`-separated path inside a dataset.
     pub(crate) fn matches(&self, path: &str) -> bool {
         let names: Vec<&str> = path.split('/').collect();
-        // reachable[j]: the parts matched so far can end just before name j
+        // reachable[j]: the parts matched so far can end immediately before name j
         let mut reachable = vec![false; names.len() + 1];
         reachable[0] = true;
         for part in &self.parts {
@@ -305,7 +305,7 @@ impl Set {
 const MOST_FOLDERS: usize = 8;
 
 /// the folders, none nested, holding every path `patterns` can match, so a source can list those
-/// alone; none without patterns, when one matches outside any folder, or past [`MOST_FOLDERS`].
+/// alone. none without patterns, when one matches outside any folder, or past [`MOST_FOLDERS`].
 pub(crate) fn folders(patterns: &[Glob]) -> Option<Vec<String>> {
     if patterns.is_empty() {
         return None;
@@ -371,7 +371,7 @@ fn exclusion_flag_for(path: &str, windows: bool) -> String {
 }
 
 /// [`exclusion_flag`] for `path`, with each of its characters beyond ascii written as `?` where
-/// that pattern leaves out none of `others`: a name in two unicode spellings, or with a code
+/// that pattern leaves out none of `others`. a name in two unicode spellings, or with a code
 /// point that prints as nothing, then gets a flag that shows what it matches and that a terminal
 /// copies as it is.
 pub(crate) fn exclusion_flag_among(path: &str, others: &[&str]) -> String {
@@ -511,7 +511,7 @@ mod tests {
     }
 
     /// a pattern covers a folder when it matches every path below it, at every depth, as an
-    /// exclude that leaves nothing in it to list; any name or depth it leaves out, or a folder
+    /// exclude that leaves nothing in it to list. any name or depth it leaves out, or a folder
     /// beside the one it names, is not covered.
     #[test]
     fn a_pattern_covers_a_folder_whose_every_path_it_matches() {

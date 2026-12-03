@@ -1,6 +1,6 @@
-//! which requests to azure's blob hosts carry a credential: those to a listed container's own
-//! blob host over https, once azure refused one without a credential this run, and never after a
-//! redirect. a key signs the request and is never sent.
+//! which requests to azure's blob hosts carry a credential. these are the requests to a listed
+//! container's own blob host over https, once azure refused one without a credential this run.
+//! none goes after a redirect. a key signs the request and is never sent.
 
 mod identity;
 mod shared_key;

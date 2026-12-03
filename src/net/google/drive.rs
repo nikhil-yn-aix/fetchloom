@@ -478,8 +478,9 @@ impl Said {
 
 impl Net {
     /// learns that drive refused `id` without a token, and says whether drive's api may be asked
-    /// about it with one: when `drive_folders` lists it, or a listed folder drive also refused
-    /// holds it, as listing each such folder with the token, at most once a run, tells.
+    /// about it with one. it may when `drive_folders` lists the item, or when a listed folder that
+    /// drive also refused holds it, which listing each such folder with the token, at most once a
+    /// run, tells.
     ///
     /// # Errors
     ///

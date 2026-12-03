@@ -17,7 +17,7 @@ pub(crate) enum Overlap {
 }
 
 /// how `destination` and `cache` overlap, each found as the disk finds it, through every link in
-/// the folders of it that exist, with names compared as a disk that ignores case compares them;
+/// the folders of it that exist, with names compared as a disk that ignores case compares them.
 /// none when neither holds the other.
 pub(crate) fn overlap(destination: &Path, cache: &Path) -> Option<Overlap> {
     let destination = folded(&resolved(destination));

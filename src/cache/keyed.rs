@@ -1,5 +1,5 @@
 //! the objects a key of this machine went with: an empty mark under `keyed/` for each, named as
-//! the object is, which push and the web archives read so that a file a key brought is never
+//! the object is. push and the web archives read the marks so that a file a key brought is never
 //! handed on unasked. a mark is made before its object takes its name, and gc drops it with the
 //! object.
 
@@ -36,7 +36,7 @@ impl Cache {
             .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
     }
 
-    /// removes the mark of each object the cache no longer holds, as gc has just freed them, or a
+    /// removes the mark of each object the cache no longer holds, as gc has freed them, or a
     /// pretend sweep would, recording a refused removal in `not_removed`.
     pub(super) fn forget_keyed_reporting(
         &self,
@@ -106,8 +106,8 @@ mod tests {
     use crate::cache::tests::cache;
     use crate::test_support::store;
 
-    /// a mark is made once, whatever asks for it again, and gc drops it with its object alone:
-    /// a pretend sweep lists it with the object it would remove, and keeps both.
+    /// a mark is made once, whatever asks for it again, and gc drops it with its object alone. a
+    /// pretend sweep lists it with the object it would remove, and keeps both.
     #[test]
     fn a_mark_goes_with_its_object() {
         let (_folder, cache) = cache();

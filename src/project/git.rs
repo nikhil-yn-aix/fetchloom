@@ -1,6 +1,6 @@
-//! git, run as a reader of a project's repository: each side of an unfinished merge of data.toml
-//! and data.lock whole, which files git has, and the files a commit holds. it runs from an
-//! absolute path outside the project with no shell, input or transport, within bounds, and any
+//! git, run as a reader of a project's repository. it reads each side of an unfinished merge of
+//! data.toml and data.lock whole, which files git has, and the files a commit holds. it runs from
+//! an absolute path outside the project with no shell, input or transport, within bounds, and any
 //! failure means no answer.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -323,11 +323,11 @@ pub(crate) fn blob(git: &Path, root: &Path, object: &str) -> Option<Vec<u8>> {
     read_objects(git, root, &["cat-file", "blob", "--end-of-options", object])
 }
 
-/// the size and SHA-256 of each blob of `objects`, in their order, from this repository alone, read
-/// by one `git cat-file --batch` that is asked for each object once the last one is answered, each
-/// object held to the bounds one [`blob`] is: a blob git lacks is none. none for all when git or
-/// its answer fails, as for a blob of another kind or over [`LARGEST`] bytes, which [`blob`] then
-/// reads alone.
+/// the size and SHA-256 of each blob of `objects`, in their order, from this repository alone.
+/// one `git cat-file --batch` reads them, asked for each object once the last one is answered,
+/// and each object is held to the bounds one [`blob`] is. a blob git lacks is none. all are none
+/// when git or its answer fails, as for a blob of another kind or over [`LARGEST`] bytes, which
+/// [`blob`] then reads alone.
 pub(crate) fn blobs_hashed(
     git: &Path,
     root: &Path,
@@ -349,13 +349,14 @@ pub(crate) fn blobs_hashed(
     Some(found)
 }
 
-/// those of `files`, each at its path in the project with the SHA-256 and size its pin holds, that
-/// differ from the pin only in their line ends, as git converts a whole file, by the kind they hold
-/// where the pin holds the other: none when none does. it hashes only a plain file whose size and
-/// line ends fit, as [`crate::digest::with_line_ends_made`] counts them, never following a link
-/// git tracks there, as a clone can hold one to a fifo or any file, and for those holding CRLF
-/// reads what git's index and its last commit hold, so the commands that write a file fresh from
-/// that commit are offered only where they write the pin.
+/// those of `files` that differ from their pin only in line ends. each file comes with its path in
+/// the project and the SHA-256 and size its pin holds. a file differs this way when it holds one
+/// kind of line end where the pin holds the other, as git converts a whole file. none when no
+/// file does. it hashes only a plain file whose size and line ends fit, as
+/// [`crate::digest::with_line_ends_made`] counts them. it never follows a link git tracks there,
+/// since a clone can hold one to a fifo or any file. for files holding CRLF it reads what git's
+/// index and its last commit hold, so the commands that write a file fresh from that commit are
+/// offered only where they write the pin.
 pub(crate) fn line_ends(root: &Path, files: &[(&str, Sha256, u64)]) -> Option<LineEnds> {
     let mut ends = LineEnds::default();
     let mut crlf = Vec::new();
@@ -395,10 +396,11 @@ pub(crate) fn line_ends(root: &Path, files: &[(&str, Sha256, u64)]) -> Option<Li
 }
 
 /// `files`, each at its path in the project with the SHA-256 and size its pin holds, split into
-/// those whose one blob in git's index and its last commit holds the pinned bytes, read raw, so no
-/// filter or program the project configures runs, and the rest. the blobs are read with one git
-/// run, or one at a time when that run fails. unstaging one of the first loses nothing, and a
-/// checkout from that commit then writes the pin, once git keeps its bytes as they are.
+/// two lists. the first holds the files whose one blob in git's index and its last commit holds
+/// the pinned bytes, read raw, so no filter or program the project configures runs. the second
+/// holds the rest. the blobs are read with one git run, or one at a time when that run fails.
+/// unstaging one of the first loses nothing, and a checkout from that commit then writes the pin,
+/// once git keeps its bytes as they are.
 fn restorable(root: &Path, files: &[(&str, Sha256, u64)]) -> (Vec<String>, Vec<String>) {
     if files.is_empty() {
         return (Vec::new(), Vec::new());
@@ -434,10 +436,11 @@ fn restorable(root: &Path, files: &[(&str, Sha256, u64)]) -> (Vec<String>, Vec<S
     })
 }
 
-/// `files`, each at its path with the SHA-256 and size its pin holds, split in one pass, each part
-/// in their order, into those whose blob, one in `staged` and `committed` alike, each naming a
-/// blob by path, holds the pinned bytes, as `read` gives a blob's size and SHA-256 by its name,
-/// and the rest.
+/// `files`, each at its path with the SHA-256 and size its pin holds, split in one pass into two
+/// lists that keep the order of `files`. the first holds the files whose blob holds the pinned
+/// bytes. a file counts only when `staged` and `committed`, which each name a blob by path, name
+/// the same blob for it, and `read` gives that blob's size and SHA-256 by its name. the second
+/// list holds the rest.
 fn split_restorable(
     files: &[(&str, Sha256, u64)],
     (staged, committed): (&BTreeMap<String, String>, &BTreeMap<String, String>),
@@ -685,9 +688,9 @@ pub(crate) struct Known {
     pub(crate) untracked: HashSet<String>,
 }
 
-/// what git knows of the files below `paths` in the work tree at `root`, each path taken as
-/// written, never as a pattern, from its index and ignore rules, as the git [`on_path`] finds
-/// reads them. none when there is none or it cannot tell.
+/// what git knows of the files below `paths` in the work tree at `root`, from its index and ignore
+/// rules, as the git [`on_path`] finds reads them. each path is taken as written, never as a
+/// pattern. none when git cannot tell.
 pub(crate) fn known(root: &Path, paths: &[&str]) -> Option<Known> {
     let specs: Vec<String> = paths.iter().map(|path| format!("./{path}")).collect();
     let mut arguments = vec![

@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use super::Cache;
 use crate::digest::{self, Sha256};
 
-/// the most of a record of what an archive unpacked to a read takes: about what the 10 million
-/// files an archive may unpack to by default take, so one a co-user of a shared cache made
-/// larger is no record, and the archive is unpacked again.
+/// the most of a record of what an archive unpacked to that a read takes. it is about what the 10
+/// million files an archive may unpack to by default take. a record a co-user of a shared cache
+/// made larger is no record, and the archive is unpacked again.
 const RECORD_MOST: u64 = 1 << 30;
 
 /// a file an archive unpacked to, stored in the cache under its SHA-256.
@@ -50,9 +50,9 @@ pub(crate) fn members_of(tree: &Sha256, bytes: &[u8]) -> Option<Vec<Member>> {
     parse(std::str::from_utf8(bytes).ok()?)
 }
 
-/// the key a split archive's record goes by: the SHA-256 of a `fetchloom parts` line, then a line
-/// per part of its hex SHA-256, a space and its size. never the first part's own hash, or a
-/// changed later part would find the files its old bytes unpacked to.
+/// the key a split archive's record goes by. it is the SHA-256 of a `fetchloom parts` line, then a
+/// line per part of its hex SHA-256, a space and its size. it is never the first part's own hash,
+/// or a changed later part would find the files its old bytes unpacked to.
 pub(crate) fn parts_key(parts: impl IntoIterator<Item = (Sha256, u64)>) -> Sha256 {
     let mut text = String::from("fetchloom parts\n");
     for (sha256, size) in parts {
@@ -61,18 +61,18 @@ pub(crate) fn parts_key(parts: impl IntoIterator<Item = (Sha256, u64)>) -> Sha25
     digest::sha256(text.as_bytes())
 }
 
-/// the key the record of what a single compressed file decompressed to goes by: the SHA-256 of a
-/// `fetchloom decompressed` line, then the packed file's hex SHA-256 and the name it decompresses
-/// to, a line each. never the packed file's own hash, since the same bytes under another name
-/// decompress to a file of that other name.
+/// the key the record of what a single compressed file decompressed to goes by. it is the SHA-256
+/// of a `fetchloom decompressed` line, then the packed file's hex SHA-256 and the name it
+/// decompresses to, a line each. it is never the packed file's own hash, since the same bytes
+/// under another name decompress to a file of that other name.
 pub(crate) fn decompressed_key(packed: &Sha256, name: &str) -> Sha256 {
     digest::sha256(format!("fetchloom decompressed\n{packed}\n{name}\n").as_bytes())
 }
 
-/// the key the record of a tree checked against a project's placed files goes by: the SHA-256 of
-/// a `fetchloom tree` line, then the tree's hex SHA-256. never an archive's key, since files in a
-/// data folder anyone could have filled prove only the tree data.lock pins, not what any archive's
-/// bytes unpack to, so only a lookup that pins the tree finds it.
+/// the key the record of a tree checked against a project's placed files goes by. it is the
+/// SHA-256 of a `fetchloom tree` line, then the tree's hex SHA-256, and never an archive's key.
+/// files in a data folder anyone could have filled prove only the tree data.lock pins, not what
+/// any archive's bytes unpack to, so only a lookup that pins the tree finds it.
 pub(crate) fn tree_key(tree: &Sha256) -> Sha256 {
     digest::sha256(format!("fetchloom tree\n{tree}\n").as_bytes())
 }
@@ -130,7 +130,7 @@ impl Cache {
     }
 
     /// [`Cache::holds_unpacked`] with `was`, the tree data.lock pins the archive unpacking to,
-    /// as the record must name in a cache others may write; in one only this user writes, any
+    /// as the record must name in a cache others may write. in one only this user writes, any
     /// record counts.
     pub(crate) fn holds_unpacked_as(&self, archive: &Sha256, was: Option<&Sha256>) -> bool {
         self.holds_unpacked(archive, was.filter(|_| self.others_write))

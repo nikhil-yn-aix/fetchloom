@@ -801,9 +801,9 @@ fn removing_many_reads_once_as_removing_each_would() {
 }
 
 /// removing tables at once, each blanked where it stands, leaves the text that taking each out of
-/// the document in turn leaves: notes above, beside and below tables, members tables, a `[datasets]`
-/// header, inline and dotted datasets, other tables around them, and names in any order, given
-/// twice or not there.
+/// the document in turn leaves. the cases are notes above, beside and below tables, members
+/// tables, a `[datasets]` header, inline and dotted datasets, other tables around them, and names
+/// in any order, given twice or not there.
 #[test]
 fn blanking_removed_tables_leaves_the_text_taking_them_out_leaves() {
     const NOTES: [&str; 9] = [
@@ -1085,10 +1085,10 @@ fn unknown_keys_are_rejected_at_each_table_level() {
     }
 }
 
-/// `required_version` is read before every other key: a range this fetchloom is in reads as if
-/// the key were not there, and one it is not in stops the read with both versions and how to
-/// update, even where data.toml holds a key only a newer fetchloom knows. a value that is no
-/// range is refused at its line, as any other value.
+/// `required_version` is read before every other key. a range this fetchloom is in reads as if
+/// the key were not there. one it is not in stops the read with both versions and how to update,
+/// even where data.toml holds a key only a newer fetchloom knows. a value that is no range is
+/// refused at its line, as any other value.
 #[test]
 fn a_project_needing_another_fetchloom_says_so_before_anything_else() {
     let running = required::RUNNING;

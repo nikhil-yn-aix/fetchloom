@@ -51,6 +51,8 @@ fn rendered() -> String {
     String::from_utf8(page).unwrap() + &rest.to_roff()
 }
 
+/// the checked-in manual page is what the help renders. setting `FETCHLOOM_TEST_WRITE_MANUAL`
+/// rewrites the page instead of checking it.
 #[test]
 fn the_manual_page_is_what_the_help_renders() {
     let page = rendered();

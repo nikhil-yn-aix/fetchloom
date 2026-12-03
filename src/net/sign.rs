@@ -1,5 +1,6 @@
-//! AWS signature version 4, as S3-compatible stores check it: a hash of the request signed with a
-//! key the secret yields for one day, region and service, so the secret itself is never sent.
+//! AWS signature version 4, as S3-compatible stores check it. it is a hash of the request signed
+//! with a key the secret yields for one day, region and service, so the secret itself is never
+//! sent.
 
 use std::fmt::Write as _;
 use std::time::SystemTime;

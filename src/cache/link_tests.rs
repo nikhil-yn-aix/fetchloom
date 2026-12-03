@@ -177,8 +177,8 @@ fn a_changed_folder_swapped_for_a_link_never_redirects_work() {
 }
 
 /// a folder outside the cache holding a file named as a marked object is, as git lfs and hugging
-/// face name theirs, and a test step that swaps `changed/` for a link to it, as someone sharing the
-/// cache can, once the cache has looked at `changed/`.
+/// face name theirs. the returned file is that one. before the cache next looks at `changed/`, a
+/// step swaps `changed/` for a link to the folder, as someone sharing the cache could.
 fn changed_swapped_meanwhile(cache: &Cache, digest: &crate::digest::Sha256) -> std::path::PathBuf {
     let outside = cache.root.with_file_name("outside");
     fs::create_dir(&outside).unwrap();
@@ -370,7 +370,7 @@ fn a_removal_inside_the_cache_never_follows_a_linked_folder() {
 }
 
 /// on windows a removal inside the cache goes through the cache's placer, which holds each folder
-/// on its way, so a folder swapped for a junction after gc checked it sends the removal nowhere
+/// on its way. so a folder swapped for a junction after gc checked it sends the removal nowhere
 /// else, and the file the junction leads to stays.
 #[cfg(windows)]
 #[test]

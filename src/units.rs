@@ -44,7 +44,7 @@ pub(crate) fn size(bytes: u64) -> String {
 }
 
 /// `bytes` in words, exact to the byte when `other` would read the same once rounded, so a need
-/// just past the room never reads as the room itself.
+/// a little past the room never reads as the room itself.
 pub(crate) fn size_beside(bytes: u64, other: u64) -> String {
     if size(bytes) == size(other) {
         count(bytes, "byte", "bytes")
@@ -52,6 +52,9 @@ pub(crate) fn size_beside(bytes: u64, other: u64) -> String {
         size(bytes)
     }
 }
+
+/// a rate above zero but below one byte a second.
+const TRICKLE: &str = "<1 B/s";
 
 /// a rate in binary units per second: `84.0 MiB/s`, or `<1 B/s` for bytes that came slower than
 /// one a second, which is not no rate at all.
@@ -63,9 +66,6 @@ pub(crate) fn rate(bytes: u64, elapsed: Duration) -> String {
     }
     size(per_second) + "/s"
 }
-
-/// a rate above zero but below one byte a second.
-const TRICKLE: &str = "<1 B/s";
 
 /// how long downloads took: until their last byte `arrived`, and `all` of it, the time the disk
 /// took to keep them included, as `Fetched::transfer` measures both.
@@ -86,7 +86,7 @@ impl From<Duration> for Took {
 
 /// what downloads brought, as `79.6 MiB in 3.2 s · 17.7 MiB/s · 23.0 MiB from an earlier run`. the
 /// rate counts only bytes this run moved, until the last arrived, so a resume or a slow disk never
-/// skews it; a disk that kept the files a second or more after is named, with the whole time.
+/// skews it. a disk that kept the files a second or more after is named, with the whole time.
 pub(crate) fn downloaded(
     files: impl IntoIterator<Item = (u64, u64)>,
     took: impl Into<Took>,

@@ -1,6 +1,6 @@
 //! copies of pinned files that other tools keep on this machine: hugging face's and kagglehub's
 //! caches, and the folders the `reuse` setting names. fetchloom only reads them, never through a
-//! link, and takes a file into its cache as a clone or a copy once its bytes hash to the pin, so
+//! link. it takes a file into its cache as a clone or a copy once its bytes hash to the pin, so
 //! nothing there is ever written, moved, deleted or linked to.
 
 use std::collections::{HashMap, HashSet};
@@ -339,10 +339,10 @@ fn snapshot_bytes(root: &Path, repository: &Path, entry: &Path, size: u64) -> Op
 }
 
 /// where hugging face's cache at `root`, whose repository folders are `repositories`, may hold
-/// the `size` bytes `digest` pins: each repository's blob named by the SHA-256, then for a file
-/// `known` names at a commit, its snapshot entry. each is a plain file of that size, with the
-/// repository folder it was found through, which a file in the cache's shared store does not show;
-/// its bytes are still to be hashed.
+/// the `size` bytes `digest` pins. they are each repository's blob named by the SHA-256, then,
+/// for a file `known` names at a commit, its snapshot entry. each is a plain file of that size,
+/// paired with the repository folder it was found through, which a file in the cache's shared
+/// store does not show. its bytes are still to be hashed.
 pub(crate) fn in_hugging_face(
     root: &Path,
     repositories: &[PathBuf],
@@ -433,9 +433,9 @@ fn kagglehub_kept(root: &Path, relative: &[String]) -> bool {
 }
 
 /// every plain file below `folders` of a size among `sizes`, by size, each with the index of its
-/// folder: files and folders alike are looked at without following a link, a size is read
+/// folder. files and folders alike are looked at without following a link, a size is read
 /// before anything is opened, and no file is read. `skip` is a folder never walked, fetchloom's
-/// own cache. a folder that cannot be read is passed over. fails only at a stop.
+/// own cache. a folder that cannot be read is passed over, and the scan fails only at a stop.
 pub(crate) fn scan(
     folders: &[Folder],
     sizes: &HashSet<u64>,

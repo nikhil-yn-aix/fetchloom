@@ -397,10 +397,10 @@ fn a_shared_cookie_never_displaces_a_saved_one() {
 }
 
 /// an answer a signed-in host's credential could not go with, plain http off this machine on any
-/// of its ports, sets no cookie the host's requests send, in the site's own jar or the shared one,
-/// so whoever answers in the host's name on the way cannot plant a session. an answer the
-/// credential could go with, as on this machine or an origin `allowed_origins` lists, keeps its
-/// cookies.
+/// of its ports, sets no cookie. neither the site's own jar nor the shared one keeps one the
+/// host's requests send. so whoever answers in the host's name on the way cannot plant a
+/// session. an answer the credential could go with, as on this machine or an origin
+/// `allowed_origins` lists, keeps its cookies.
 #[test]
 fn a_plain_http_answer_sets_no_cookie_a_signed_in_host_sends() {
     use reqwest::cookie::CookieStore as _;
@@ -456,9 +456,9 @@ fn a_plain_http_answer_sets_no_cookie_a_signed_in_host_sends() {
     }
 }
 
-/// a host with a key, a `.netrc` login or a source's token, takes no cookie from an answer its key
-/// could not go with, so its https requests never carry one a plain-http answer set beside the
-/// key; an https answer still sets its cookies.
+/// a host with a key, a `.netrc` login or a source's token, takes no cookie from an answer its
+/// key could not go with. so its https requests never carry one a plain-http answer set beside
+/// the key. an https answer still sets its cookies.
 #[test]
 fn a_plain_http_answer_sets_no_cookie_for_a_host_with_a_key() {
     use reqwest::cookie::CookieStore as _;
@@ -652,10 +652,10 @@ fn a_web_page_after_a_saved_credential_went_is_its_sign_in_page() {
     );
 }
 
-/// a page a redirect led the link to, as a site's `www.` or a release's latest version does,
-/// is the data when asked for, on the same site, at the link's path or below it, at a link that
-/// names no sign-in page; anywhere else it is refused, asked or not, and the help names the link
-/// the page is at.
+/// a page a redirect led the link to, as a site's `www.` or a release's latest version does, is
+/// the data when asked for. it must be on the same site, at the link's path or below it, at a
+/// link that names no sign-in page. anywhere else it is refused, asked or not, and the help names
+/// the link the page is at.
 #[test]
 fn a_page_a_redirect_led_to_is_the_data_on_its_own_site_alone() {
     let net = net(vec![token("data.lab", "t-1"), token("www.data.lab", "t-1")]);
@@ -754,8 +754,8 @@ fn a_page_a_redirect_led_to_is_the_data_on_its_own_site_alone() {
     }
 }
 
-/// unasked, a page a redirect led the link to is refused on the site too, and the help points at
-/// the link the page is at rather than at --web-page alone, when the link shows whole: a masked
+/// unasked, a page a redirect led the link to is refused on the site too. the help points at
+/// the link the page is at rather than at --web-page alone, when the link shows whole. a masked
 /// one could not be typed.
 #[test]
 fn an_unasked_page_a_redirect_led_to_is_refused_with_its_own_link() {

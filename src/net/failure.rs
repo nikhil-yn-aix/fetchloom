@@ -1399,15 +1399,15 @@ const TELL_OUTAGE_AFTER: Duration = Duration::from_secs(5);
 
 /// what the run heard from the network, which tells a lost network from one host that is down.
 ///
-/// the rule: a try that got no answer for a reason this machine gave, such as no route, no
-/// network, an address it no longer has or a lookup DNS could not answer for now, finds the
-/// network gone when no host answered or sent a byte since the request's last try ended. that
-/// try spends none of the request's tries. the request waits, each wait a random part of a
-/// ceiling that doubles from a second up to 15 s, and goes on at once when any host answers.
-/// waiting ends [`LONGEST_OUTAGE`] after the first such failure, after which tries count as
-/// before. the person hears of the wait once the network has been silent for
-/// [`TELL_OUTAGE_AFTER`]. a host that refused a connection answered, and a host that cannot be
-/// reached while others answer is down alone, so both spend tries as before.
+/// the rule: a try that got no answer for a reason this machine gave finds the network gone when
+/// no host answered or sent a byte since the request's last try ended. such reasons are no route,
+/// no network, an address it no longer has, or a lookup DNS could not answer for now. that try
+/// spends none of the request's tries. the request waits, each wait a random part of a ceiling
+/// that doubles from a second up to 15 s, and goes on at once when any host answers. waiting
+/// ends [`LONGEST_OUTAGE`] after the first such failure, after which tries count as before. the
+/// person hears of the wait once the network has been silent for [`TELL_OUTAGE_AFTER`]. a host
+/// that refused a connection answered, and a host that cannot be reached while others answer is
+/// down alone, so both spend tries as before.
 #[derive(Default)]
 pub(super) struct Outage {
     /// answers from any host this run.
@@ -1513,8 +1513,8 @@ mod tests {
     }
 
     /// a refusal of a link-local or metadata address, as a cloned data.toml may ask for, offers no
-    /// command to paste, only where to read how to list an origin, whatever origins are trusted on
-    /// its host; any other private address keeps its command.
+    /// command to paste. it says only where to read how to list an origin, whatever origins are
+    /// trusted on its host. any other private address keeps its command.
     #[test]
     fn a_refusal_of_a_metadata_address_offers_no_command() {
         let typed = address::Typed::default();
@@ -2699,9 +2699,10 @@ mod tests {
         }
     }
 
-    /// a request that times out on every try while no host answered or sent a byte this run, as
-    /// behind a firewall that drops what it does not let out, gives up naming offline use rather
-    /// than more tries; one on a network some host answered on keeps offering more tries.
+    /// a request that times out on every try while no host answered or sent a byte this run gives
+    /// up naming offline use rather than more tries. this is the case behind a firewall that
+    /// drops what it does not let out. one on a network some host answered on keeps offering
+    /// more tries.
     #[tokio::test(start_paused = true)]
     async fn timing_out_with_nothing_heard_names_offline_use() {
         let url = Url::parse("https://example.org/file").unwrap();
@@ -2832,9 +2833,9 @@ mod tests {
         }
     }
 
-    /// a lookup that failed for now, or a proxy out of reach, on a machine with a route out, as
-    /// on a lab's own network, or where it cannot tell, is a moment's trouble and is waited for,
-    /// as is one host out of reach.
+    /// a lookup that failed for now, or a proxy out of reach, is a moment's trouble and is waited
+    /// for, as is one host out of reach. this holds on a machine with a route out, as on a lab's
+    /// own network, or where it cannot tell.
     #[tokio::test(start_paused = true)]
     async fn a_job_with_a_route_out_waits_for_a_lookup_that_failed() {
         let url = Url::parse("http://mirror.lab/file").unwrap();

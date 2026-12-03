@@ -96,7 +96,7 @@ fn each_sources_credentials_only_reach_its_https_host_on_port_443() {
 }
 
 /// no key goes to a plain http mirror of huggingface.co, not even one saved for its host on this
-/// machine, where a key may otherwise go over http; the same mirror over https gets its key.
+/// machine, where a key may otherwise go over http. the same mirror over https gets its key.
 #[test]
 fn no_key_goes_to_a_plain_http_hugging_face_mirror() {
     let saved = |host: &str| Credential {

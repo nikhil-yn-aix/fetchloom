@@ -1,6 +1,6 @@
 //! `.fetchloom/state`: every file fetchloom placed and how it looked right after, so `status` and
-//! `sync` notice hand edits without hashing, but for a file as new as the state, which a coarse
-//! clock cannot vouch for.
+//! `sync` notice hand edits without hashing, except for a file as new as the state, which a
+//! coarse clock cannot vouch for.
 //!
 //! its records come in path order, in blocks of about [`BLOCK`] bytes indexed at its end, so a
 //! command that names a dataset reads only the blocks that can hold its folder's paths.
@@ -55,8 +55,9 @@ pub(crate) struct State {
     #[serde(default)]
     pub(crate) folder: Option<Folder>,
     /// files `sync --force` moves or moved out of the way, by the hidden name each is kept under,
-    /// with the path it had: written before any is moved, so a run cut off at once leaves each
-    /// findable, and kept while one cannot go back, so each sync and status names it.
+    /// with the path it had. they are written before any is moved, so a run cut off at once
+    /// leaves each findable. they are kept while one cannot go back, so each sync and status
+    /// names it.
     #[serde(default)]
     pub(crate) aside: BTreeMap<String, String>,
     /// files fetchloom placed that a sync removes to place the pinned ones, written before it
@@ -68,8 +69,9 @@ pub(crate) struct State {
     #[serde(default)]
     pub(crate) uncached: Option<Uncached>,
     /// the dataset folders fetchloom put a .gitignore of its own in, by path in the project, each
-    /// with the SHA-256 of what it last wrote there: recorded before the file is made, so no such
-    /// file goes unrecorded, and only one holding that is fetchloom's to rewrite or delete.
+    /// with the SHA-256 of what it last wrote there. the record is made before the file is, so no
+    /// such file goes unrecorded, and only a file holding that hash is fetchloom's to rewrite or
+    /// delete.
     #[serde(default)]
     pub(crate) markers: BTreeMap<String, String>,
     /// the folders an output's move left holding files, whose markers stay while they hold any,
@@ -210,16 +212,18 @@ pub(crate) struct Uncached {
     pub(crate) newest: u64,
 }
 
-/// which folder a state was written for: its file number, the inode on unix and the file index
-/// on windows, and its creation time where the disk keeps one finer than the second. a rename or a
-/// move within the disk keeps the number, and a move on fat or exfat, which keep no lasting
-/// numbers, keeps the time. windows takes no number on fat or exfat, and takes the time only where
-/// neither side has a number, as a copy tool there may keep it. hfs+ keeps whole seconds, which a
-/// copy made in the same second shares, so its time is not kept. the disk's own number is left out, since network disks number it apart
-/// on each machine. a clone, a copy or a state from git matches neither, so the records of a state
-/// that came with it, which anyone could have written, are not used. the system that read all this
-/// and the folder's path there say whose view it is: windows and wsl, sharing a windows drive,
-/// read neither one number nor one creation time for a folder, but name its path alike.
+/// which folder a state was written for. it is the folder's file number (the inode on unix, the
+/// file index on windows) and its creation time, where the disk keeps one finer than the second.
+/// a rename or a move within the disk keeps the number. a move on fat or exfat, which keep no
+/// lasting numbers, keeps the time. windows takes no number on fat or exfat, and takes the time
+/// only where neither side has a number, as a copy tool there may keep it. hfs+ keeps whole
+/// seconds, which a copy made in the same second shares, so its time is not kept. the disk's own
+/// number is left out, since network disks number it apart on each machine.
+///
+/// a clone, a copy or a state from git matches neither, so the records of a state that came with
+/// it, which anyone could have written, are not used. the system that read all this and the
+/// folder's path there say whose view it is. windows and wsl, sharing a windows drive, read
+/// neither one number nor one creation time for a folder, but name its path alike.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Folder {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -406,7 +410,7 @@ pub(crate) struct Placed {
     pub(crate) adopted: bool,
     /// whether the file is an output's: the author's own, pinned where their pipeline wrote it, or
     /// a writable copy a sync placed there. the author's own stays once no pin places it, its
-    /// record gone, and so does a copy of an output data.toml no longer names; any other copy
+    /// record gone, and so does a copy of an output data.toml no longer names. any other copy
     /// follows its output's pin as any placed file does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) output: bool,
@@ -456,10 +460,10 @@ impl State {
         }
     }
 
-    /// the state in `file` with only the records `keep` accepts, passing the others over without
-    /// building them, reading only the parts that can hold a record at or below `folders`, with
-    /// how many bytes it read; a state whose index does not fit is read whole, so
-    /// the records are always a whole read's. fails when `file` cannot be read.
+    /// the state in `file` with only the records `keep` accepts, and how many bytes it read. the
+    /// others are passed over without being built, and only the parts that can hold a record at
+    /// or below `folders` are read. a state whose index does not fit is read whole, so the records
+    /// are always a whole read's. it fails when `file` cannot be read.
     pub(crate) fn read_within(
         file: &mut (impl Read + Seek),
         folders: &[String],
@@ -474,9 +478,9 @@ impl State {
     }
 
     /// the bytes a read of the state in `file`, `length` long, may hold, leaving `file` at its
-    /// start: all of them, since a header or an index that does not fit sends the read through the
-    /// whole document, but none for a file whose first byte past any blank is no json's, as one of
-    /// zeros, since its parse stops there.
+    /// start. that is all of them, since a header or an index that does not fit sends the read
+    /// through the whole document. it is none for a file whose first byte past any blank is no
+    /// json's, as one of zeros, since its parse stops there.
     pub(crate) fn weighed(file: &mut (impl Read + Seek), length: u64) -> u64 {
         let mut head = Vec::with_capacity(START);
         let read = file.by_ref().take(START as u64).read_to_end(&mut head);
@@ -528,9 +532,9 @@ impl State {
         State::read_whole(file, length)
     }
 
-    /// [`State::parse`] of `file`, read a block at a time through its index, so the document is
-    /// never held whole, with how many bytes it read; a state whose index does not fit is read
-    /// whole.
+    /// [`State::parse`] of `file`, with how many bytes it read. it is read a block at a time
+    /// through its index, so the document is never held whole. a state whose index does not fit is
+    /// read whole.
     fn read_blocks(file: &mut (impl Read + Seek)) -> io::Result<(State, u64)> {
         State::read_blocks_from(Reading::of(file))
     }
@@ -825,10 +829,11 @@ impl serde::de::Visitor<'_> for Kept<'_> {
 /// a block of records: the path of its first record, and where its bytes start and end.
 type Block = (String, u64, u64);
 
-/// what follows the records: the settled sync, the dropped datasets and those
-/// whose drop has not freed the cache yet, the folder, the files kept aside, those being replaced,
-/// what the cache lacked of the copies, the folders fetchloom marked for git, where the data
-/// folder links led, what runs told once and the blocks.
+/// what follows the records in a state. it holds the settled sync, the dropped datasets and those
+/// whose drop has not freed the cache yet, the folder, the files kept aside and the files being
+/// replaced. it also holds what the cache lacked of the copies and the folders fetchloom marked
+/// for git. the rest is the folders an output's move left holding files, where the data folder
+/// links led, what runs told once, the state's id and the index blocks.
 #[derive(Deserialize)]
 struct Tail {
     #[serde(default)]
@@ -1374,9 +1379,9 @@ mod tests {
         }
     }
 
-    /// on windows a copy tool may keep a folder's creation time, as robocopy /DCOPY:T does, so a
-    /// state is its folder's by the number where both sides tell one, and by the creation time only
-    /// where neither does.
+    /// on windows a copy tool may keep a folder's creation time, as robocopy /DCOPY:T does. so a
+    /// state is its folder's by the number where both sides tell one, and by the creation time
+    /// only where neither does.
     #[test]
     fn a_folder_matches_by_its_number_first_where_copies_keep_creation_times() {
         let folder = |inode, created| Folder {
@@ -1407,9 +1412,10 @@ mod tests {
     }
 
     /// a record another system wrote is this folder's by its path on a windows drive, as wsl and
-    /// windows name it, in any case and with or without windows' `\\?\`, never by its number or
-    /// creation time; a record this system wrote goes by those alone. where no comparison can be
-    /// made, `untold` decides: an owner record holds, and a state is another folder's.
+    /// windows name it. the path is compared in any case and with or without windows' `\\?\`, and
+    /// the number and creation time are never used. a record this system wrote goes by those
+    /// alone. where no comparison can be made, `untold` decides: an owner record holds, and a
+    /// state is another folder's.
     #[test]
     fn a_record_is_its_folders_by_path_across_systems_and_by_number_within_one() {
         let folder = |os: Option<&str>, path: Option<&str>, inode: u64| Folder {
@@ -1904,8 +1910,8 @@ mod tests {
         }
     }
 
-    /// a state is weighed whole, as its read may hold it: with its header, without one, with its
-    /// `at` unset or a blank before it, which send the read through the whole document; a file
+    /// a state is weighed whole, as its read may hold it: with its header, without one, or with
+    /// its `at` unset or a blank before it, which send the read through the whole document. a file
     /// that is no json, as one of zeros, holds none, since its read stops at its first byte. each
     /// is left at its start to be read.
     #[test]

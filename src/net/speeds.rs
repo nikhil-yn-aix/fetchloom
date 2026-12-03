@@ -1,9 +1,9 @@
 //! what this machine remembers of each host's speed: how fast transfers big enough to measure
 //! received, and how long each file waited for its answer, smoothed over recent runs. it lives in
 //! a small file of fetchloom's state folder, never in a cache folder a person names, which a lab
-//! may share between machines of different speeds; on windows it sits in the default cache folder.
-//! the file holds host names and numbers only, never leaves the machine, and is started again from
-//! nothing when it cannot be read.
+//! may share between machines of different speeds. on windows it sits in the default cache
+//! folder. the file holds host names and numbers only, never leaves the machine, and is started
+//! again from nothing when it cannot be read.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -244,8 +244,9 @@ mod tests {
         }
     }
 
-    /// a first run sets the speed; a later one moves it a third of the way, the rate as seconds
-    /// a byte: 1 MiB/s then 4 MiB/s gives 1 / (1 - (1 - 1/4) / 3) = 1.33 MiB/s, not 2.
+    /// a first run sets the speed, and a later one moves it a third of the way, the rate as
+    /// seconds a byte. 1 MiB/s then 4 MiB/s gives 1.33 MiB/s, not 2: a MiB takes 1 s, then a
+    /// quarter second, and a third of the way between is three quarters of a second.
     #[test]
     fn each_run_moves_the_speed_a_third_of_the_way() {
         let first = smoothed(None, heard(2, 1.0, 4 * MIB, 4.0), 10).unwrap();

@@ -278,10 +278,11 @@ fn a_proxy_is_named_by_the_variable_that_set_it() {
     );
 }
 
-/// lookups keep a proxy's private address once a request went through it, so a link to the
-/// proxy's host on another port that `NO_PROXY` sends straight there would reach the proxy's
-/// machine, as a request through the proxy at the same time lets it. such a link is refused before
-/// it goes, whether or not one went through the proxy yet, unless a person trusted its origin.
+/// once a request went through a proxy, lookups keep its private address. a link to the proxy's
+/// host on another port, which `NO_PROXY` sends straight there, would then reach the proxy's
+/// machine, as a request through the proxy at the same time lets it. such a link is refused
+/// before it goes, whether or not one went through the proxy yet, unless a person trusted its
+/// origin.
 #[test]
 fn a_link_to_the_proxy_host_itself_never_goes_straight_there() {
     let mut proxies = proxies(&[
@@ -351,8 +352,8 @@ async fn a_proxy_that_answers_leaves_its_requests_alone() {
 }
 
 /// a proxy that answered earlier in the run and went away since, as one stopped partway through
-/// a download has, is checked again once a request through it fails, so it is named rather than
-/// the site behind it. a request still waiting for its answer does not check it again.
+/// a download has, is checked again once a request through it fails. it is then named rather
+/// than the site behind it. a request still waiting for its answer does not check it again.
 #[tokio::test(start_paused = true)]
 async fn a_proxy_gone_since_it_answered_is_checked_again_once_a_request_fails() {
     let proxies = Proxies::with_probe("HTTPS_PROXY", "http://proxy.lab:8080", |_, _| {

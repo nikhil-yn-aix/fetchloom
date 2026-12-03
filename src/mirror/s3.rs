@@ -1,8 +1,9 @@
 //! a mirror in an S3 bucket, or in a bucket at another service that speaks S3's API, below a key
 //! prefix. it is read as a web mirror is, each request signed with the keys fetchloom finds for S3
-//! as for a bucket `s3_buckets` lists, since a person named it. `fetchloom push` writes one: a HEAD
-//! for each file first, then a PUT that S3 checks against the file's SHA-256, or for a file past
-//! 5 GiB an upload in parts, taken back when a part fails or a stop comes.
+//! as for a bucket `s3_buckets` lists, since a person named it. `fetchloom push` writes one. it
+//! sends a HEAD for each file first, then a PUT that S3 checks against the file's SHA-256. a file
+//! past 5 GiB goes up in parts instead, and the upload is taken back when a part fails or a stop
+//! comes.
 
 use std::fmt::{self, Write as _};
 use std::io::{self, Read as _, Seek as _};
@@ -741,8 +742,8 @@ impl Pusher {
     }
 
     /// sends one request for the mirror file `parts` names, with `query`, signed when keys were
-    /// found; follows the bucket once to the region S3 names and asks a program once for new keys
-    /// when S3 says they expired. a request not `heeding` a stop goes once, as
+    /// found. it follows the bucket once to the region S3 names and asks a program once for new
+    /// keys when S3 says they expired. a request not `heeding` a stop goes once, as
     /// [`Net::send_to_bucket`] says.
     async fn send(
         &self,
@@ -954,7 +955,7 @@ fn part_limits() -> (u64, u64) {
 }
 
 /// the size of each part but the last of a file of `size` bytes: `least`, or past it the least
-/// whole MiB that fits the file in 10,000 parts, as S3 asks; none past what S3 keeps.
+/// whole MiB that fits the file in 10,000 parts, as S3 asks. none past what S3 keeps.
 fn part_size(size: u64, least: u64) -> Option<u64> {
     let even = size.div_ceil(MOST_PARTS);
     let part = if even <= least {
@@ -1059,7 +1060,7 @@ struct Part {
 }
 
 /// a part of a file as a request's body, read on a thread that may wait on the disk and checked
-/// against its SHA-256 as it goes: the last piece waits until they match, so a body that does not
+/// against its SHA-256 as it goes. the last piece waits until they match, so a body that does not
 /// hold the part's bytes never arrives whole and the bucket keeps nothing.
 struct Reading {
     pieces: tokio::sync::mpsc::Receiver<io::Result<Bytes>>,

@@ -15,10 +15,10 @@ type Carries = Box<dyn Fn(&Url) -> bool + Send + Sync>;
 /// source's token.
 type Guarded = Box<dyn Fn(&Url) -> bool + Send + Sync>;
 
-/// the cookies this run's answers set: one jar a request draws on by cookie rules where a saved
-/// credential may go, each cookie in it for the host that set it alone, and one of its own for
-/// each site a person saved a credential for, whose cookies, a renewed session among them, go
-/// only where that credential may, through `Net::site_headers`.
+/// the cookies this run's answers set. a shared jar holds each cookie for the host that set it
+/// alone, and a request draws on it by cookie rules where a saved credential may go. each site a
+/// person saved a credential for also has a jar of its own. its cookies, a renewed session among
+/// them, go only where that credential may, through `Net::site_headers`.
 #[derive(Default)]
 pub(super) struct Cookies {
     state: Mutex<State>,

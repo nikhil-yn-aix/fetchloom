@@ -27,9 +27,9 @@ pub(crate) enum Access {
 }
 
 impl Cache {
-    /// this cache, held for `access` until its last clone is dropped, waiting out a conflicting
+    /// this cache, held for `access` until its last clone is dropped. it waits out a conflicting
     /// run: `waiting` is called once, and `stop` gives [`io::ErrorKind::Interrupted`]. shared
-    /// access goes on unheld on a disk that gives no locks; every other lock error fails.
+    /// access goes on unheld on a disk that gives no locks, and every other lock error fails.
     pub(crate) fn hold(self, access: Access, stop: &Stop, waiting: &dyn Fn()) -> io::Result<Cache> {
         let sharing = self.sharing;
         self.hold_with(
@@ -278,9 +278,9 @@ mod tests {
         assert!(held.held.is_none());
     }
 
-    /// nfs whose lock manager is not running answers "no locks available": a disk without locks,
-    /// as lustre mounted with noflock is, which a run goes on without, and which gc, refusing,
-    /// says it is.
+    /// nfs whose lock manager is not running answers "no locks available", and counts as a disk
+    /// without locks, as lustre mounted with noflock does. a run goes on without locks, and gc
+    /// refuses and says that is why.
     #[cfg(unix)]
     #[test]
     fn nfs_without_its_lock_manager_is_a_disk_without_locks() {

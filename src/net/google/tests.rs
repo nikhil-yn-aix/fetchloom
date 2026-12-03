@@ -573,8 +573,8 @@ fn machine_net(listed: &[&str], endpoint: &Url, machine: Option<&Url>) -> Net {
 }
 
 /// with no application default credentials, a listed bucket's refusal asks this machine's
-/// metadata server, through a client of its own with `Metadata-Flavor: Google` and nothing else,
-/// for its service account and a token of the storage scope, once for the run.
+/// metadata server for its service account and a token of the storage scope, once for the run.
+/// the ask goes through a client of its own with `Metadata-Flavor: Google` and nothing else.
 #[test]
 fn a_listed_bucket_without_credentials_is_read_as_the_machines_service_account() {
     let (endpoint, asked_for_tokens) = tokens();
@@ -689,9 +689,9 @@ fn a_machine_without_googles_metadata_server_has_no_credentials() {
     assert_eq!(authorizations(&asked), vec![None; 6]);
 }
 
-/// a machine that may be one of google's asks the metadata server's address once a run, and an
+/// a machine that may be one of google's asks the metadata server's address once a run. an
 /// address that takes the connection and never answers, as a firewall's may, is given up after
-/// the first ask's second: there are no credentials, and no longer wait.
+/// the first ask's second. there are then no credentials, and no longer wait.
 #[test]
 fn an_unanswering_metadata_address_is_asked_once_and_given_up_after_a_second() {
     let (endpoint, _) = tokens();

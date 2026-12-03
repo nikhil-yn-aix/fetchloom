@@ -926,7 +926,7 @@ fn metadata_targets_are_refused() {
     }
 }
 
-/// the refusal comes before any write, with help to leave the file out; 255 bytes still fit.
+/// the refusal comes before any write, with help to leave the file out. 255 bytes still fit.
 #[test]
 fn a_name_longer_than_the_255_bytes_a_disk_allows_is_refused() {
     for (name, fits) in [("f".repeat(255), true), ("f".repeat(256), false)] {
@@ -1167,8 +1167,8 @@ fn an_output_lands_at_its_folder_as_writable_files() {
     );
 }
 
-/// every file in an output's folder is the output's, so no other dataset's file may sit there,
-/// as a disk that ignores case sees it; an output inside another dataset's folder, as a bids
+/// every file in an output's folder is the output's, so no other dataset's file may sit there, as
+/// a disk that ignores case sees it. an output inside another dataset's folder, as a bids
 /// derivatives folder, stands while that dataset places nothing in it.
 #[test]
 fn an_outputs_folder_holds_no_other_datasets_file() {

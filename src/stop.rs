@@ -103,9 +103,10 @@ impl Stop {
         }
     }
 
-    /// decides what a first ctrl-c does: a run that marked its work as finishing, or has every byte
-    /// of its last downloads in, finishes; any other stops, the stop asked before the caller says
-    /// so, under the watch's lock, so a mark at that moment comes wholly before or after.
+    /// decides what a first ctrl-c does. a run that marked its work as finishing, or has every
+    /// byte of its last downloads in, finishes, and any other run stops. the stop is asked before
+    /// the caller says so, under the watch's lock, so a mark at that moment comes wholly before or
+    /// after.
     pub(crate) fn hear(&self) -> Heard {
         let mut heard = Heard::Stop;
         self.asked.send_if_modified(|asked| {
@@ -153,7 +154,7 @@ impl Stop {
         if late {
             self.tell_late();
         }
-        // so a CLI test can stop the run just past this mark
+        // so a CLI test can stop the run right after this mark
         #[cfg(debug_assertions)]
         hold("FETCHLOOM_TEST_HOLD_FINISH");
     }
@@ -269,7 +270,7 @@ mod tests {
         assert_eq!(err.to_string(), "stopped at your request");
     }
 
-    /// work not marked as finishing stops, the stop asked before the caller says so, while marked
+    /// work not marked as finishing stops, with the stop asked before the caller says so. marked
     /// work finishes without a stop asked.
     #[test]
     fn a_ctrl_c_after_the_mark_lets_the_work_finish() {
@@ -326,8 +327,9 @@ mod tests {
         assert_eq!(told.load(Ordering::SeqCst), 2);
     }
 
-    /// stopping would download bytes the disk already keeps again; a download still receiving, or
-    /// yet to start, makes the run stop.
+    /// a first ctrl-c lets the run finish when every download has all its bytes and the disk keeps
+    /// them, since stopping would download those bytes again. a download still receiving, or yet
+    /// to start, makes the run stop.
     #[test]
     fn a_ctrl_c_while_the_disk_keeps_every_byte_lets_the_run_finish() {
         let stop = Stop::default();

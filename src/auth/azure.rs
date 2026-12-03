@@ -93,9 +93,10 @@ impl fmt::Debug for AccountKey {
 ///
 /// # Errors
 ///
-/// `auth.required` for a variable that holds no SAS, account or key fetchloom can read, a key
-/// without its account, or a SAS without its account while the listed containers without a SAS
-/// of their own are in two or more accounts. none of them repeats what a variable holds.
+/// `auth.required` for a variable that holds no SAS, account or key fetchloom can read, and for a
+/// key without its account. it is also returned for a SAS without its account while the listed
+/// containers without a SAS of their own are in two or more accounts. none of them repeats what
+/// a variable holds.
 pub(crate) fn find(var: Var<'_>, listed: &[AzureContainer]) -> Result<Storage, Error> {
     let set = |name: &str| var(name).filter(|value| !value.is_empty());
     let sign_in = sign_in(var);
@@ -184,9 +185,10 @@ pub(crate) fn find(var: Var<'_>, listed: &[AzureContainer]) -> Result<Storage, E
 ///
 /// # Errors
 ///
-/// `auth.required` for the az cli asked for by name with none on PATH, `prod` beside a service
-/// principal's secret or a federated token, which azure's libraries would sign in with first, a
-/// client id that is none, or a credential fetchloom does not read.
+/// `auth.required` for the az cli asked for by name with none on PATH, and for a client id that
+/// is none. it is also returned for `prod` beside a service principal's secret or a federated
+/// token, which azure's libraries would sign in with first, and for a credential fetchloom does
+/// not read.
 fn sign_in(var: Var<'_>) -> Result<SignIn, Error> {
     let written = set(var, "AZURE_TOKEN_CREDENTIALS");
     let asked = written.as_deref().map(str::to_ascii_lowercase);

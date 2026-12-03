@@ -107,9 +107,9 @@ pub(crate) struct Source {
 
 impl Source {
     /// whether an output with these patterns never takes the file at `inside`, a path in its
-    /// folder: what a repository, the system or a tool keeps there, git's placeholder, what the
-    /// patterns leave out, and a .gitignore in the form of fetchloom's marker, as `marker_form`
-    /// tells once it reads one.
+    /// folder. those files are what a repository, the system or a tool keeps there, git's
+    /// placeholder, and what the patterns leave out. a .gitignore in the form of fetchloom's
+    /// marker counts too, as `marker_form` tells once it reads one.
     pub(crate) fn leaves_out(&self, inside: &str, marker_form: impl FnOnce() -> bool) -> bool {
         let file = inside.rsplit('/').next().unwrap_or(inside);
         name::metadata(inside).is_some()
@@ -348,9 +348,10 @@ impl Manifest {
         Manifest::parse_weighed(text, false)
     }
 
-    /// [`Manifest::parse`] of data.toml's `text`, which, when `weighed`, refuses it before reading
-    /// it when the read would overrun the room a container leaves, as [`PER_ITEM`](plain::PER_ITEM) and
-    /// [`LIGHT_PER_DATASET`](plain::LIGHT_PER_DATASET) count it and [`crate::project::lock::fits_manifest`] weighs it.
+    /// [`Manifest::parse`] of data.toml's `text`. when `weighed`, it refuses the text before
+    /// reading it if the read would overrun the room a container leaves, as
+    /// [`PER_ITEM`](plain::PER_ITEM) and [`LIGHT_PER_DATASET`](plain::LIGHT_PER_DATASET) count it
+    /// and [`crate::project::lock::fits_manifest`] weighs it.
     pub(crate) fn parse_weighed(text: &str, weighed: bool) -> Result<Manifest, Error> {
         #[cfg(test)]
         tests::reading();
@@ -415,9 +416,9 @@ impl Manifest {
         Ok(Manifest { data_dir, datasets })
     }
 
-    /// the datasets `names` taken out of this manifest into one of their own, with the same data
-    /// folder. what stays is what [`Manifest::parse`] reads of data.toml without them, but for
-    /// the lines each entry cites, which still count the lines of the text read.
+    /// the datasets `names` taken out of this manifest into a manifest of their own, with the same
+    /// data folder. what stays is what [`Manifest::parse`] reads of data.toml without them, except
+    /// that the lines each entry cites still count the lines of the text read.
     pub(crate) fn take(&mut self, names: &[String]) -> Manifest {
         let datasets = names
             .iter()
@@ -528,7 +529,7 @@ impl Reader<'_> {
     }
 
     /// the refusal of `name`, a dataset with members tables alone, as when only its own table was
-    /// renamed; it names the new one when a single other ref ends in a file those tables name.
+    /// renamed. it names the new table when a single other ref ends in a file those tables name.
     fn left_members(
         &self,
         datasets: &dyn TableLike,
@@ -852,11 +853,11 @@ impl Reader<'_> {
     }
 }
 
-/// a path inside the project, written for `key`, which may not climb out of it, read as written,
-/// so a space is kept and a folder ending in one refused, as windows drops it; a leading `./` and
-/// a trailing `/` name the same folder without them. a dataset's `path` may also be
-/// [`DATA_FOLDER_ITSELF`], the data folder. `data_dir` and an output's `at` are folders from the
-/// project's top, held to the same rules. a refused one gives why, and what to write instead.
+/// a path inside the project, written for `key`. it may not climb out of the project. it is read
+/// as written, so a space is kept and a folder ending in one is refused, as windows drops it. a
+/// leading `./` and a trailing `/` name the same folder without them. a dataset's `path` may also
+/// be [`DATA_FOLDER_ITSELF`], the data folder. `data_dir` and an output's `at` are folders from
+/// the project's top, held to the same rules. a refused one gives why, and what to write instead.
 pub(crate) fn folder(written: &str, key: &str) -> Result<String, (String, String)> {
     let from_top = key == "data_dir" || key == "at";
     let own_folder = if key == "at" {

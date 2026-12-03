@@ -1,8 +1,8 @@
 //! lookups that a network drive's client can answer wrongly for a while. an NFS client keeps the
-//! fact that a name was missing for its attribute time, 30 s by default, so after another machine
+//! fact that a name was missing for its attribute time, 30 s by default. so after another machine
 //! made the name it still answers "not found", even to a lookup right after the server refused to
 //! make the name because it exists. opening the folder asks the server again and drops that
-//! memory; a stat of the folder, or of a handle opened earlier, does not.
+//! memory, and a stat of the folder, or of a handle opened earlier, does not.
 
 use std::fs::{self, Metadata};
 use std::io;
@@ -24,7 +24,7 @@ thread_local! {
 
 /// whether a debug build pretends this machine's view of `path` is stale: with the variable
 /// `FETCHLOOM_TEST_STALE_NAMES` naming folders, every name directly in one is missing until that
-/// folder is asked afresh, as a network drive's client reports a name another machine just made.
+/// folder is asked afresh, as a network drive's client reports a name another machine made.
 /// release builds never read it.
 #[cfg(debug_assertions)]
 pub(crate) fn hidden(path: &Path) -> bool {
@@ -57,7 +57,7 @@ pub(crate) fn hidden(_: &Path) -> bool {
 
 /// makes the client ask the server afresh what the folder `below` the cache's `root` holds, so a
 /// name another machine made meanwhile is found. the root is opened as it is named, since the
-/// cache's folder is often a link, and each folder below it is opened without following a link,
+/// cache's folder is often a link. each folder below it is opened without following a link,
 /// so a link someone sharing the cache planted is never opened. nothing is asked of a disk on
 /// this machine, and nothing off unix, where a network drive's client keeps no such memory.
 pub(crate) fn folder(root: &Path, below: &Path) {
@@ -124,9 +124,9 @@ fn asked(path: &Path) {
 #[cfg(all(unix, not(debug_assertions)))]
 fn asked(_: &Path) {}
 
-/// `fs::symlink_metadata` of `path`, below the cache's `root`. a name found missing is looked up once more after its
-/// folder is asked afresh, which a caller that has just been told the name exists needs: on a disk
-/// of this machine the second look finds it missing again at the cost of one open.
+/// `fs::symlink_metadata` of `path`, below the cache's `root`. a name found missing is looked up
+/// once more after its folder is asked afresh, which a caller that has been told the name exists
+/// needs. on a disk of this machine the second look finds it missing again at the cost of one open.
 ///
 /// # Errors
 ///

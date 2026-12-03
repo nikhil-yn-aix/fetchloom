@@ -1,6 +1,6 @@
-//! S3 buckets as the settings and links name them, and which requests to one go signed: a listed
-//! bucket's, once S3 refused one without a key this run. a bucket nobody listed is never signed
-//! for, whatever a project names, and one whose keys could not be had fails rather than going
+//! S3 buckets as the settings and links name them, and which requests to one go signed. a listed
+//! bucket's do, once S3 refused one without a key this run. a bucket nobody listed is never signed
+//! for, whatever a project names. one whose keys could not be had fails rather than going
 //! without them.
 
 use std::collections::{HashMap, HashSet};
@@ -123,13 +123,14 @@ impl Signing {
     }
 
     /// the keys and region that sign a request made at `now` for `located`, once S3 refused its
-    /// bucket without a key this run and keys were found; else none, and the request goes unsigned.
+    /// bucket without a key this run and keys were found. none otherwise, and the request goes
+    /// unsigned.
     ///
     /// # Errors
     ///
     /// what reading the AWS settings or getting the keys found wrong, such as a
     /// `credential_process` that failed or gave keys that expired, or `interrupted` once `stop`
-    /// asks; the request is then not sent at all.
+    /// asks. the request is then not sent at all.
     pub(crate) async fn signer(
         &self,
         located: Option<&Located>,
@@ -410,9 +411,9 @@ impl Bucket {
         &self.name
     }
 
-    /// the link below which the bucket names its objects, ending in `/`: on AWS the bucket's own
-    /// host in `region`, or S3's when none, or a path on S3's host for a dotted name the wildcard
-    /// certificate does not cover; at another service, a path on its origin.
+    /// the link below which the bucket names its objects, ending in `/`. on AWS it is the bucket's
+    /// own host in `region`, or S3's when none, or a path on S3's host for a dotted name the
+    /// wildcard certificate does not cover. at another service it is a path on its origin.
     pub(crate) fn base(&self, region: Option<&str>) -> Option<Url> {
         let service = match region {
             Some(region) => format!("s3.{region}.amazonaws.com"),

@@ -39,7 +39,7 @@ pub(super) enum Named {
 pub(super) struct Names {
     /// every folder and file, by the id of the folder holding it and its own name folded. the
     /// archive's root is folder 0.
-    seen: HashMap<(usize, Box<str>), Seen>,
+    seen: HashMap<(usize, Box<str>), NameEntry>,
     /// what the names took so far, counted as [`NAME_BYTES`] says.
     kept: u64,
     budget: u64,
@@ -48,7 +48,9 @@ pub(super) struct Names {
     unstorable: (u64, Vec<(String, String)>),
 }
 
-struct Seen {
+/// a folder or file the archive named, as the tree of names stores it. `id` numbers it so the
+/// names below it can refer to it.
+struct NameEntry {
     id: usize,
     /// the name in NFC, when it differs from the key.
     name: Option<Box<str>>,
@@ -217,7 +219,7 @@ impl Names {
                 let spelled = (*vacant.key().1 != *name).then(|| name.into());
                 let cost = PER_NAME + (name.len() + raw.map_or(0, str::len)) as u64;
                 self.kept = self.kept.saturating_add(cost);
-                vacant.insert(Seen {
+                vacant.insert(NameEntry {
                     id,
                     name: spelled,
                     raw: raw.map(Into::into),
@@ -322,7 +324,7 @@ mod tests {
     }
 
     /// a leading `./` only names the archive's top, so a name that goes on with a `/` after it, as
-    /// `.//x.txt`, has an empty folder name; it does not start at the root of the disk.
+    /// `.//x.txt`, has an empty folder name. it does not start at the root of the disk.
     #[test]
     fn a_slash_after_a_leading_dot_slash_is_an_empty_folder_name() {
         for bad in [".//./x.txt", ".//x.txt", "././/x.txt"] {
@@ -516,7 +518,7 @@ mod tests {
     }
 
     /// whatever the names and their order, every file taken is a safe NFC path that reads back as
-    /// itself, and no two files, or a file and a folder, are one name on a disk that ignores case.
+    /// itself. no two files, or a file and a folder, are one name on a disk that ignores case.
     #[test]
     fn fuzz_member_names() {
         bolero::check!()

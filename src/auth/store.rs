@@ -88,8 +88,9 @@ pub(crate) fn locked(err: &io::Error) -> bool {
 #[cfg(target_vendor = "apple")]
 const INTERACTION_NOT_ALLOWED: i32 = -25308;
 
-/// whether a failure the store reports, which keyring's apple store gives errSecInteractionNotAllowed
-/// as, is a locked keychain, told by its status code since the message is in the system's language.
+/// whether a failure the store reports is a locked keychain. keyring's apple store reports
+/// errSecInteractionNotAllowed as such a failure, and its status code tells it, since the message
+/// is in the system's language.
 #[cfg(target_vendor = "apple")]
 fn locked_keychain(failure: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
     failure
@@ -121,7 +122,7 @@ pub(crate) fn saved(var: Var<'_>) -> BTreeMap<String, Place> {
 }
 
 /// the ids the index lists in the credential store while `FETCHLOOM_KEYRING` keeps fetchloom out
-/// of it, whose keys read as none.
+/// of it. their keys read as none.
 pub(crate) fn kept_out(var: Var<'_>) -> Vec<String> {
     if keyring_allowed(var) {
         return Vec::new();
@@ -383,7 +384,7 @@ fn file(var: Var<'_>) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
-/// fetchloom's own key file or index that is there but cannot be read, with why: the keys it
+/// fetchloom's own key file or index that is there but cannot be read, with why. the keys it
 /// holds read as none until it is fixed, so `auth` and a run that looks for keys warn of it.
 pub(crate) fn unreadable(var: Var<'_>) -> Option<crate::error::Error> {
     let folder = crate::machine::settings_folder(var)?;
@@ -455,7 +456,7 @@ fn json<T: serde::Serialize>(value: &T) -> io::Result<Vec<u8>> {
 
 /// writes `bytes` to `path` through a new file beside it, so a crash leaves the old file or the
 /// new one, and nobody can plant a file or a link in its place. only its owner may read it on
-/// unix; on windows it takes the folder's permissions, which keep others out of profile folders.
+/// unix. on windows it takes the folder's permissions, which keep others out of profile folders.
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let folder = path
         .parent()
@@ -472,7 +473,7 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// the text of `path`, opened so that another run may replace or remove the file meanwhile, as a
-/// sign-in does: on windows a reader that does not allow that refuses the change.
+/// sign-in does. on windows a reader that does not allow that refuses the change.
 pub(crate) fn read_text(path: &Path) -> io::Result<String> {
     let mut text = String::new();
     crate::volume::open_shared(path)?.read_to_string(&mut text)?;

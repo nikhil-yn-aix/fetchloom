@@ -1,6 +1,6 @@
 //! the cookies chromium's browsers keep, chrome, chromium, brave, edge, vivaldi and opera, on
-//! linux and macos: a `Cookies` database whose values are encrypted with AES-128 in CBC mode,
-//! under a key derived from a secret the system's credential store keeps.
+//! linux and macos. they are in a `Cookies` database whose values are encrypted with AES-128 in
+//! CBC mode, under a key derived from a secret the system's credential store keeps.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -123,7 +123,7 @@ impl Chromium {
     }
 
     /// where the secret behind the key of `tag` is kept, on macos when `macos` and on linux
-    /// otherwise, with the iterations that derive the key from it: none for a tag the browser
+    /// otherwise, with the iterations that derive the key from it. none for a tag the browser
     /// does not write there.
     fn secret(&self, macos: bool, tag: &str) -> Option<(Secret, u32)> {
         if macos {
@@ -170,9 +170,9 @@ pub(crate) fn derive(secret: &[u8], iterations: u32) -> [u8; 16] {
     key
 }
 
-/// the cookie database of the profile `named` asks for in the browser's folder `root`: a
-/// profile's folder name there, as `Profile 1`, or a folder by its absolute path; without a
-/// name, the one the browser wrote to last.
+/// the cookie database of the profile `named` asks for in the browser's folder `root`. a name is
+/// a profile's folder name there, as `Profile 1`, or a folder by its absolute path. without a
+/// name, it is the one the browser wrote to last.
 pub(crate) fn file(root: &Path, named: Option<&str>) -> Option<PathBuf> {
     if let Some(named) = named {
         let named = Path::new(named);
@@ -312,10 +312,10 @@ pub(super) fn taken(
     Ok(read)
 }
 
-/// the value an encrypted cookie for `domain` holds, opened with `key`: its version tag, then
-/// AES-128 in CBC mode, and from database version 24 the SHA-256 of the domain before the
-/// value, which a value opened with the wrong key could not match. chromium on linux tries the
-/// key of an empty secret when its own fails, and so does this.
+/// the value an encrypted cookie for `domain` holds, opened with `key`. the value is a version
+/// tag, then AES-128 in CBC mode, and from database version 24 the SHA-256 of the domain before
+/// the value, which a value opened with the wrong key could not match. chromium on linux tries
+/// the key of an empty secret when its own fails, and so does this.
 fn opened(encrypted: &[u8], key: Option<[u8; 16]>, domain: &str, version: i64) -> Option<String> {
     use aes::cipher::block_padding::Pkcs7;
     use aes::cipher::{BlockModeDecrypt as _, KeyIvInit as _};

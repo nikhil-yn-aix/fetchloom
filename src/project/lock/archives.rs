@@ -110,7 +110,7 @@ pub(crate) fn pinned(files: &[LockedFile]) -> Vec<Pinned<'_>> {
 }
 
 /// what `file`, given `unpacks_to`, unpacks as: itself or the split archive it is the first part
-/// of. `files` is sorted by path, so its parts, sharing a prefix, are found by halving.
+/// of. `files` is sorted by path, so its parts, sharing a prefix, are found by binary search.
 pub(crate) fn archive<'a>(files: &'a [LockedFile], file: &'a LockedFile) -> Archive<'a> {
     let whole = || Archive {
         file,

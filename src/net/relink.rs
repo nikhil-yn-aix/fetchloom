@@ -1,4 +1,4 @@
-//! links a source gives only for a while, as semantic scholar's to its datasets' files: each
+//! links a source gives only for a while, as semantic scholar's to its datasets' files. each
 //! download asks the source for a fresh one by the stable link data.lock keeps, and once more when
 //! the one it got answered that it expired.
 

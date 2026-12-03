@@ -15,9 +15,10 @@ use crate::machine::Var;
 /// how the key store's ids of websites start.
 const PREFIX: &str = "site:";
 
-/// header names a saved header may not take: those that frame a request or belong to one
-/// connection, which a server or a proxy would misread, cookies, which `--cookies` keeps by
-/// cookie rules, and those fetchloom sets itself to resume and check downloads.
+/// header names a saved header may not take. they are the names that frame a request or belong
+/// to one connection, which a server or a proxy would misread. they also include the cookie
+/// names, which `--cookies` keeps by cookie rules. the rest are names fetchloom sets itself to
+/// resume and check downloads.
 const REFUSED: [&str; 22] = [
     "host",
     "content-length",

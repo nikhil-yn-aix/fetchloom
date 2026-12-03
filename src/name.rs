@@ -17,9 +17,9 @@ pub(crate) const LONGEST_PATH: usize = 4096;
 /// the most characters a dataset name has.
 pub(crate) const DATASET_NAME_MOST: usize = 64;
 
-/// a name a server or a link suggested, made safe to create anywhere: only its last path part,
-/// with the characters windows refuses replaced, and the names windows reserves and those of a
-/// repository's metadata, which no project holds, avoided.
+/// a name a server or a link suggested, made safe to create anywhere. only its last path part is
+/// kept, the characters windows refuses are replaced, and the names windows reserves and those of
+/// a repository's metadata, which no project holds, are avoided.
 pub(crate) fn sanitize(raw: &str) -> Option<String> {
     if raw.contains(is_bidi_control) {
         return None;
@@ -369,8 +369,8 @@ pub(crate) fn has_file_type(name: &str) -> bool {
 /// the compression types a file may take after its own, as `.gz` after `.csv`.
 const COMPRESSIONS: [&str; 6] = ["bz2", "gz", "lz4", "lzma", "xz", "zst"];
 
-/// the folder `get` makes for a file: its name without a known file type, and without the known
-/// type before a compression type or a `.tar` before any type, so `iris.csv` gets `iris`,
+/// the folder `get` makes for a file: its name without a known file type. it also drops the known
+/// type before a compression type, or a `.tar` before any type. so `iris.csv` gets `iris`,
 /// `x.csv.gz` gets `x`, `data.tar.gz` gets `data` and `1706.03762v7` keeps its dots.
 pub(crate) fn folder_for(file: &str) -> String {
     let stem = match without_type(file) {
@@ -624,8 +624,8 @@ pub(crate) fn same_composed(a: &str, b: &str) -> bool {
 }
 
 /// `path` as it prints, but with its non-ascii characters written as code points when its unicode
-/// is not composed, as `cafe\u{301}.csv`, and a code point hfs+ ignores, which prints as nothing,
-/// written so too, as `a\u{200c}b.csv`, so two names that print alike read apart.
+/// is not composed, as `cafe\u{301}.csv`. a code point hfs+ ignores, which prints as nothing, is
+/// written so too, as `a\u{200c}b.csv`. that way two names that print alike read apart.
 pub(crate) fn spelled(path: &str) -> Cow<'_, str> {
     if path.is_ascii() {
         return Cow::Borrowed(path);
@@ -758,9 +758,9 @@ pub(crate) fn git_placeholder(name: &str) -> bool {
     name == ".gitkeep"
 }
 
-/// whether `name`, a file's own, is one of the files of [`made_by_system`] a system writes beside
-/// a person's and that hold nothing of theirs, unlike what its folders hold, as a disk's trash
-/// holds what they may still restore.
+/// whether `name`, a file's own, is one of the files of [`made_by_system`] that a system writes
+/// beside a person's and that hold nothing of theirs. it is unlike what its folders hold, as a
+/// disk's trash holds what they may still restore.
 pub(crate) fn system_file(name: &str) -> bool {
     (name.len() > 2 && name.starts_with("._"))
         || [".DS_Store", "Thumbs.db", "ehthumbs.db", "desktop.ini"]

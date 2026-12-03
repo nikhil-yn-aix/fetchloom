@@ -1,5 +1,6 @@
-//! `resources`, one word that trades speed against memory: what a level sets on the knobs it
-//! derives from the machine, which a knob set by name overrides, and what `-v` says a run spends.
+//! `resources`, one word that trades speed against memory. this file holds what a level sets on
+//! the knobs it derives from the machine, which a knob set by name overrides, and what `-v` says
+//! a run spends.
 
 use std::fmt;
 

@@ -25,33 +25,32 @@ use crate::name;
 use crate::source::Access;
 
 pub(crate) const FILE: &str = "data.lock";
-/// the one format of data.lock, a lock that keeps lists in [`lists::FOLDER`] included.
+/// the only data.lock format, including a lock that keeps its file lists in [`lists::FOLDER`].
 const VERSION: u32 = 1;
-/// a lower bound on the memory a read takes per pinned file: a status or settled sync peaked at
-/// 76.7 MiB on glibc and 92.5 MiB on musl for 100,000 files, and 690 and 668 MiB for 1,000,001.
+/// a lower bound on the memory a read takes per pinned file. a status or settled sync peaked at
+/// 76.7 MiB on glibc and 92.5 MiB on musl for 100,000 files, and at 690 and 668 MiB for 1,000,001.
 const PER_FILE: u64 = 650;
 /// what a run holds beside a project's pins, [`base`] of this build.
 pub(crate) const BASE: u64 = base(cfg!(target_env = "musl"));
 
-/// what a run holds beside a project's pins: what it holds before it reads the project, which the
-/// musl build's allocator starts larger, and 8 MiB more, since a status of 20,000 to 40,000 files
+/// what a run holds beside a project's pins. that is what it holds before it reads the project,
+/// which the musl build's allocator starts larger, plus 8 MiB. a status of 20,000 to 40,000 files
 /// held up to 6.5 MiB past the pins as it read the data folder, and the kernel ended it there.
 pub(crate) const fn base(musl: bool) -> u64 {
     if musl { 28 << 20 } else { 16 << 20 }
 }
 
-/// the memory a container's limit leaves this run, past which the kernel ends it with no word.
-/// what a system without such a limit has available is no such wall: it can page out instead.
-/// it is the process's own, since the limit holds the whole process, read once at start. unset,
-/// as in tests, means no limit.
+/// the memory a container's limit leaves this run, past which the kernel ends it with no word. a
+/// system without such a limit has no such wall, since it can page out instead. it is read once at
+/// start, because the limit holds the whole process. unset, as in tests, it means no limit.
 static ROOM: OnceLock<u64> = OnceLock::new();
 
-/// the most files one dataset may list in this run, which a lock's list may hold no more of. it
-/// is the process's own, set once at start; unset, as in tests, it is [`crate::net::MOST_FILES`].
+/// the most files one dataset may list in this run, and the most a lock's list may hold. it is
+/// set once at start. unset, as in tests, it is [`crate::net::MOST_FILES`].
 static MOST: OnceLock<usize> = OnceLock::new();
 
-/// sets [`MOST`] for every later read of a lock. set once at start; a second set is a bug, which
-/// debug builds stop at.
+/// sets [`MOST`] for every later read of a lock. it is set once at start, and a second set is a
+/// bug, which debug builds stop at.
 pub(crate) fn set_most_files(most: usize) {
     let first = MOST.set(most.max(1)).is_ok();
     debug_assert!(
@@ -65,15 +64,15 @@ pub(super) fn most_files() -> usize {
     MOST.get().copied().unwrap_or(crate::net::MOST_FILES)
 }
 
-/// sets [`ROOM`] for every later read of a lock; none means no container limit. set once at
-/// start; a second set is a bug, which debug builds stop at.
+/// sets [`ROOM`] for every later read of a lock. none means no container limit. it is set once at
+/// start, and a second set is a bug, which debug builds stop at.
 pub(crate) fn set_room(room: Option<u64>) {
     let first = ROOM.set(room.unwrap_or(u64::MAX)).is_ok();
     debug_assert!(first, "the container's room is set once, at start");
 }
 
-/// what the manifests read already from data.toml take of the room while a lock is read: all
-/// [`hold`] was told, none until then.
+/// what the manifests already read from data.toml take of the room while a lock is read. it is
+/// the sum of what [`hold`] was told, and zero until then.
 static HELD: AtomicU64 = AtomicU64::new(0);
 
 /// whether a container's limit holds this run, so reads are weighed against its room.
@@ -82,7 +81,7 @@ pub(crate) fn limited() -> bool {
 }
 
 /// adds `bytes`, what a manifest read from data.toml holds with its text, to what every later
-/// read in this run is weighed beside: a run may hold several, as a merge's sides.
+/// read in this run is weighed beside. a run may hold several, as a merge's sides.
 pub(crate) fn hold(bytes: u64) {
     let _ = HELD.try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
         Some(held.saturating_add(bytes))
@@ -97,9 +96,9 @@ pub(crate) fn room() -> u64 {
         .saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
-/// refuses, before it is read, data.toml of `bytes` whose read takes about `read` of memory, as
-/// [`manifest_need`] counts it, more than the room a container leaves, as [`fits_text`] refuses a
-/// lock's text.
+/// refuses data.toml, of `bytes`, before it is read, when its read takes about `read` of memory,
+/// as [`manifest_need`] counts it, and that is more than the room a container leaves.
+/// [`fits_text`] refuses a lock's text the same way.
 pub(crate) fn fits_manifest(bytes: u64, read: u64) -> Result<(), Error> {
     let room = room();
     let need = manifest_need(read, room);
@@ -122,9 +121,9 @@ pub(crate) fn fits_manifest(bytes: u64, read: u64) -> Result<(), Error> {
 }
 
 /// what data.toml's read of about `read` bytes needs of `room`: [`BASE`], which a run holds before
-/// it reads a project, and the read beside it. a room too small for the base alone is left to the
-/// count of data.lock's files, as before data.toml was weighed, so a run that reads none of them
-/// still answers there, and only the read itself is weighed against it.
+/// it reads a project, plus the read. a room too small for the base alone is left to the count
+/// of data.lock's files, as before data.toml was weighed. a run that reads none of them still
+/// answers there, and only the read itself is weighed against it.
 fn manifest_need(read: u64, room: u64) -> u64 {
     if room < BASE {
         read
@@ -132,6 +131,9 @@ fn manifest_need(read: u64, room: u64) -> u64 {
         BASE.saturating_add(read)
     }
 }
+
+/// the least of the room data.toml's manifest takes that a refusal names.
+const HELD_TOLD: u64 = 64 << 10;
 
 /// `error`, a read refused for the room, with what data.toml's manifest holds of the memory it
 /// names, when that is enough to matter.
@@ -142,8 +144,8 @@ fn beside_manifest(error: Error) -> Error {
     }
 }
 
-/// what a refusal says of the `held` bytes data.toml's manifest takes of the room: nothing below
-/// [`HELD_TOLD`], which changes no limit a person would set.
+/// what a refusal says of the `held` bytes data.toml's manifest takes of the room. it says
+/// nothing below [`HELD_TOLD`], which changes no limit a person would set.
 fn manifest_held(held: u64) -> Option<String> {
     (held >= HELD_TOLD).then(|| {
         format!(
@@ -153,25 +155,23 @@ fn manifest_held(held: u64) -> Option<String> {
     })
 }
 
-/// the least of the room data.toml's manifest takes that a refusal names.
-const HELD_TOLD: u64 = 64 << 10;
-
 /// refuses, before any list is read, a lock whose files take more memory than `room`, so a run
 /// too big for its container says so instead of being killed partway.
 fn fits<'a>(parsed: impl IntoIterator<Item = &'a Parsed>, room: u64) -> Result<(), Error> {
     Budget::of(parsed, room).map(|_| ())
 }
 
-/// the memory reading a lock's files takes, against the `room` a container leaves: [`PER_FILE`]
-/// a file and [`BASE`] counted before any list is read, then what each row read from a list
-/// holds past that, so a list of long rows is refused as it is read rather than filling the room.
+/// the memory reading a lock's files takes, against the `room` a container leaves. [`PER_FILE`] a
+/// file and [`BASE`] are counted before any list is read. each row read from a list then adds
+/// what it holds past that, so a list of long rows is refused as it is read rather than filling
+/// the room.
 pub(crate) struct Budget {
     files: u64,
     need: u64,
     room: u64,
     /// what a lock read before and still held takes of the room, as [`Lock::read_with`] says.
     taken: u64,
-    /// the dataset read, when the read is of one alone, which naming it cannot make smaller.
+    /// the dataset read, when the read is of one alone. naming it cannot make the read smaller.
     alone: Option<String>,
 }
 
@@ -213,8 +213,8 @@ impl Budget {
         Err(too_big(&self.read(), self.need, self.room).help(self.raise()))
     }
 
-    /// takes the memory a row of `name`'s list holding `text` bytes of path and link needs past
-    /// [`PER_FILE`]: a status held about twice the text of a list of long rows.
+    /// takes the memory that a row of `name`'s list, holding `text` bytes of path and link, needs
+    /// past [`PER_FILE`]. a status held about twice the text of a list of long rows.
     pub(super) fn take(&mut self, name: &str, text: u64) -> Result<(), Error> {
         let past = text.saturating_sub(PER_FILE).saturating_mul(2);
         self.need = self.need.saturating_add(past);
@@ -257,7 +257,7 @@ impl Budget {
         }
     }
 
-    /// how to give the read the memory it takes: a container with more, or, for a read of more
+    /// how to give the read the memory it takes: a container with more or, for a read of more
     /// than one dataset, a read of one.
     fn raise(&self) -> String {
         let more = format!(
@@ -274,9 +274,9 @@ impl Budget {
     }
 }
 
-/// refuses, before it is parsed, the text of a lock, or of `what` as messages name it, which is
-/// `bytes` long: the text and what it parses into take twice its size at least, so a text too big
-/// for `room` says so before parsing it fills the container.
+/// refuses the text of a lock, or of `what` as messages name it, before it is parsed. the text is
+/// `bytes` long, and it and what it parses into take at least twice that, so a text too big for
+/// `room` says so before parsing it fills the container.
 fn fits_text(what: &str, bytes: u64, room: u64) -> Result<(), Error> {
     let need = bytes.saturating_mul(2);
     if need <= room {
@@ -301,14 +301,14 @@ pub(crate) fn fits_file(bytes: u64) -> Result<(), Error> {
     )
 }
 
-/// what a run holds past the room it starts with before it reads the placement state: 12 MiB,
-/// so [`state_need`] covers the least room a static sync was seen to live through.
+/// what a run holds past the room it starts with before it reads the placement state: 12 MiB, so
+/// [`state_need`] covers the least room a static sync was seen to live through.
 const BEFORE_STATE: u64 = 12 << 20;
 
-/// refuses, before it is read, a placement state of `bytes` when reading it takes more than the
-/// room a container leaves, as [`state_need`] counts it. a sync
-/// reads the state before it knows whether it needs data.lock's files, so a project too big for
-/// its container would otherwise fill it before that count refuses it.
+/// refuses a placement state of `bytes`, before it is read, when reading it takes more than the
+/// room a container leaves, as [`state_need`] counts it. a sync reads the state before it knows
+/// whether it needs data.lock's files, so a project too big for its container would otherwise
+/// fill it before that count refuses it.
 pub(crate) fn fits_state(bytes: u64) -> Result<(), Error> {
     fits_state_in(bytes, room())
 }
@@ -333,9 +333,9 @@ fn fits_state_in(bytes: u64, room: u64) -> Result<(), Error> {
     )))
 }
 
-/// what reading a state of `bytes` needs: [`BEFORE_STATE`], and two and a half times its text,
-/// since a static sync of 100,000 placed files held about twice the state's text reading it, and
-/// its walk of the data folder the state names near half of it again.
+/// what reading a state of `bytes` needs: [`BEFORE_STATE`] and two and a half times its text. a
+/// static sync of 100,000 placed files held about twice the state's text while reading it, and
+/// its walk of the data folder the state names added near half of that again.
 fn state_need(bytes: u64) -> u64 {
     BEFORE_STATE.saturating_add(bytes.saturating_mul(5) / 2)
 }
@@ -355,7 +355,8 @@ fn too_big(what: &str, need: u64, room: u64) -> Error {
 }
 
 /// `bytes`, a need or a room that [`room`] counted without what data.toml's manifest holds, with
-/// it again: a message names what the container leaves, and the manifest's part as a detail.
+/// that added again. a message names what the container leaves, and the manifest's part as a
+/// detail.
 fn with_manifest(bytes: u64) -> u64 {
     bytes.saturating_add(HELD.load(Ordering::Relaxed))
 }
@@ -379,15 +380,15 @@ pub(crate) struct Lock {
     /// the datasets pinned by what their sources state, not downloaded yet, sorted by name. no
     /// name is in two lists.
     pub(crate) stated: Vec<Stated>,
-    /// the datasets whose list data.lock names and data.lock.d lacks, sorted by name: none of
-    /// their files is known, and data.lock is written with each entry as it was read. one the other
-    /// lists pin again is written as they pin it.
+    /// the datasets whose list data.lock names and data.lock.d lacks, sorted by name. none of
+    /// their files is known, and data.lock is written with each entry as it was read. a dataset
+    /// that the other lists pin again is written as they pin it.
     pub(crate) waiting: Vec<Waiting>,
 }
 
-/// a dataset `add --no-sync` pinned by what its source states of each file, its size and SHA-256
-/// or MD5, before anything downloaded it. only a sync, which downloads it and pins it whole, uses
-/// its files; every other command that needs them refuses it.
+/// a dataset that `add --no-sync` pinned by what its source states of each file (its size and
+/// SHA-256 or MD5) before anything downloaded it. only a sync, which downloads it and pins it
+/// whole, uses its files. every other command that needs them refuses it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Stated {
     /// the pin as a downloaded dataset's says it, but its `files`, which stay empty.
@@ -417,8 +418,8 @@ impl Words {
     }
 }
 
-/// a dataset data.lock pins in a list that is not beside it, as [`Lock::read_waiting`] finds it:
-/// it waits while every other dataset is used, its entry kept as data.lock gives it.
+/// a dataset whose list is not beside data.lock, as [`Lock::read_waiting`] finds it. it waits
+/// while every other dataset is used, and its entry is kept as data.lock gives it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Waiting {
     pub(crate) name: String,
@@ -448,15 +449,15 @@ impl Waiting {
         &self.listed.parts
     }
 
-    /// whether `entry`, data.toml's table of its name if it has one, still asks for this pin:
-    /// nothing changed that decides what it downloads or what its archives unpack to. a pin that
-    /// no longer answers goes, and its name is pinned as one data.lock does not pin.
+    /// whether `entry`, data.toml's table of its name if it has one, still asks for this pin,
+    /// meaning nothing changed that decides what it downloads or what its archives unpack to. a
+    /// pin that no longer answers goes, and its name is pinned as one data.lock does not pin.
     pub(crate) fn answers(&self, entry: Option<&Entry>) -> bool {
         entry.is_some_and(|entry| self.pin.drift(entry).is_none())
     }
 
-    /// `entry` waiting for `part` of its list, which is not there below `root`; `entry` back when
-    /// it keeps no list beside data.lock.
+    /// `entry` as a [`Waiting`] for `part` of its list, which is not there below `root`. when
+    /// `entry` keeps no list beside data.lock, it comes back as the error.
     fn of(entry: Parsed, part: String, root: &Path) -> Result<Waiting, Box<Parsed>> {
         match entry {
             Parsed::Source(pin, Some(listed)) => Ok(Waiting {
@@ -471,8 +472,8 @@ impl Waiting {
     }
 }
 
-/// the first part below `root` that is not there of the list `entry` names, when it names one as
-/// fetchloom writes it.
+/// the first part of the list `entry` names, below `root`, that is not there, when it names one
+/// as fetchloom writes it.
 fn missing_part(entry: &Parsed, root: &Path) -> Option<String> {
     entry
         .written()?
@@ -489,10 +490,10 @@ pub(crate) fn opens_this_format(text: &str) -> bool {
     first.strip_suffix('\r').unwrap_or(first) == format!("version = {VERSION}")
 }
 
-/// whether every file list data.lock's `text` names is whole in the project at `root`, as
-/// [`lists::whole`] tells without building a row, so a settled sync knows its lists unchanged
-/// without reading them into memory: true for a lock of inline files alone, false when the text
-/// does not read or [`lists::FOLDER`] is no real folder.
+/// whether every file list that data.lock's `text` names is whole in the project at `root`, as
+/// [`lists::whole`] tells without building a row. a settled sync uses it to know its lists are
+/// unchanged without reading them into memory. it is true for a lock of inline files alone, and
+/// false when the text does not read or [`lists::FOLDER`] is no real folder.
 pub(crate) fn lists_whole(text: &str, root: &Path) -> bool {
     // an escape in a quoted key, as `"files\u005fin"`, names a list too
     if !text.contains("files_in") && !text.contains('\\') {
@@ -511,9 +512,9 @@ pub(crate) fn lists_whole(text: &str, root: &Path) -> bool {
     listed.all(|(name, listed)| lists::whole(root, name, listed))
 }
 
-/// the datasets whose list data.lock's `text` names as fetchloom writes it and the project at
-/// `root` lacks a part of, as [`Lock::read_waiting`] keeps them. none if it does not read; a
-/// list's lines are not read.
+/// the datasets whose list data.lock's `text` names as fetchloom writes it, and of which the
+/// project at `root` lacks a part, as [`Lock::read_waiting`] keeps them. none if the text does
+/// not read. a list's lines are not read.
 pub(crate) fn missing_lists(text: &str, root: &Path) -> Vec<Waiting> {
     // no list, nothing to miss, without parsing a lock of only inline files
     if !text.contains("files_in") {
@@ -529,8 +530,8 @@ pub(crate) fn missing_lists(text: &str, root: &Path) -> Vec<Waiting> {
         .collect()
 }
 
-/// the SHA-256 of each file list data.lock's `text` names as fetchloom writes it, none if it
-/// does not read; a list's lines are not read.
+/// the SHA-256 of each file list data.lock's `text` names as fetchloom writes it. none if the
+/// text does not read. a list's lines are not read.
 pub(crate) fn named_lists(text: &str) -> std::collections::HashSet<Sha256> {
     if !text.contains("files_in") {
         return std::collections::HashSet::new();
@@ -542,8 +543,8 @@ pub(crate) fn named_lists(text: &str) -> std::collections::HashSet<Sha256> {
         .collect()
 }
 
-/// each dataset data.lock's `text` pins, by name, with the parts of its file list, none if it
-/// does not read; a list's lines are not read.
+/// each dataset data.lock's `text` pins, by name, with the parts of its file list. none if the
+/// text does not read. a list's lines are not read.
 pub(crate) fn listed(text: &str) -> Vec<(String, Vec<String>)> {
     parse_within(text, &|_| false, room())
         .unwrap_or_default()
@@ -937,11 +938,12 @@ impl Lock {
         resolve(parse(text)?, Some(root))
     }
 
-    /// [`Lock::read_waiting`] of a lock kept elsewhere, as in a git commit, within the same limits: `part`
-    /// gives a part of a list by its path below the project, once the path is one fetchloom
-    /// writes for the list data.lock names. a dataset with a part `has` lacks, as a commit made
-    /// without data.lock.d lacks it, is kept with no files and named in what comes back. `taken`
-    /// is the memory a lock read before and still held takes, which this one fits beside.
+    /// [`Lock::read_waiting`] of a lock kept elsewhere, as in a git commit, within the same
+    /// limits. `part` gives a part of a list by its path below the project, once the path is one
+    /// fetchloom writes for the list data.lock names. a dataset with a part that `has` says is
+    /// missing, as a commit made without data.lock.d lacks it, is kept with no files and named in
+    /// what comes back. `taken` is the memory a lock read before and still held takes, and this
+    /// read fits beside it.
     pub(crate) fn read_with(
         text: &str,
         part: &dyn Fn(&str) -> Result<Vec<u8>, Error>,
@@ -1027,13 +1029,13 @@ impl Lock {
         BASE.saturating_add(files.saturating_mul(PER_FILE))
     }
 
-    /// the lock `text` holds of the datasets `keep` accepts by name, their lists in
-    /// [`lists::FOLDER`] below `root` read and checked; the others are left out, their lists not
-    /// read. a dataset whose list is not beside data.lock, as in a clone of a commit that left
-    /// data.lock.d out, waits: its entry is kept in [`Lock::waiting`] as read, so every other
-    /// dataset can be used and data.lock written. a list that is there but does not read, one
-    /// named otherwise than fetchloom writes it, and a data.lock.d that is no real folder still
-    /// stop the read.
+    /// the lock `text` holds of the datasets `keep` accepts by name, with their lists in
+    /// [`lists::FOLDER`] below `root` read and checked. the other datasets are left out and their
+    /// lists are not read. a dataset whose list is not beside data.lock, as in a clone of a commit
+    /// that left data.lock.d out, waits. its entry is kept in [`Lock::waiting`] as read, so every
+    /// other dataset can be used and data.lock written. a list that is there but does not read, a
+    /// list named otherwise than fetchloom writes it, and a data.lock.d that is no real folder
+    /// still stop the read.
     pub(crate) fn read_waiting(
         text: &str,
         root: &Path,
@@ -1042,10 +1044,11 @@ impl Lock {
         Lock::read_waiting_within(text, root, keep, room())
     }
 
-    /// [`Lock::read_waiting`] of every dataset with no list's rows read: a dataset whose files are
-    /// kept in a list has none here. the text is parsed, checked and weighed as a whole read does,
-    /// and each list by what data.lock says of it, for a settled status, which needs no listed
-    /// file once [`lists_whole`] found every list there and whole, so none waits.
+    /// [`Lock::read_waiting`] of every dataset, but with no list's rows read, so a dataset whose
+    /// files are kept in a list has none here. the text is parsed, checked and weighed as a whole
+    /// read does, and each list is checked by what data.lock says of it. it serves a settled
+    /// status, which needs no listed file once [`lists_whole`] found every list there and whole,
+    /// so none waits.
     pub(crate) fn read_unlisted(text: &str, root: &Path) -> Result<Lock, Error> {
         let memory = room();
         let parsed = parse_within(text, &|_| true, memory)?;
@@ -1091,10 +1094,10 @@ impl Lock {
         Ok(lock)
     }
 
-    /// [`Lock::read_waiting`] of the datasets `keep` accepts, with of dataset `name` only the files
-    /// whose paths `row` takes, each list checked whole as [`lists::read_some`] checks it. none
-    /// when a whole read could answer otherwise: a list part missing, an archive or a dataset not
-    /// downloaded yet in `name`, or anything a whole read refuses, which the caller then reads.
+    /// [`Lock::read_waiting`] of the datasets `keep` accepts, but of dataset `name` only the files
+    /// whose paths `row` accepts, each list checked whole as [`lists::read_some`] checks it. none
+    /// when a whole read could answer otherwise: a list part is missing, `name` is an archive or a
+    /// dataset not downloaded yet, or a whole read refuses something, which the caller then reads.
     pub(crate) fn read_rows(
         text: &str,
         root: &Path,
@@ -1195,8 +1198,8 @@ impl Lock {
         self.get(name).is_some() || self.stated(name).is_some()
     }
 
-    /// the dataset named `name`, found by halving, since every lock keeps its datasets sorted by
-    /// name: as read, in either reader, and as a sync settles it.
+    /// the dataset named `name`, found by binary search, since every lock keeps its datasets
+    /// sorted by name, as read by either reader and as a sync settles it.
     pub(crate) fn get(&self, name: &str) -> Option<&Locked> {
         let index = self
             .datasets
@@ -1490,8 +1493,8 @@ impl Lock {
     }
 }
 
-/// the list parts data.lock's `text` names, as paths below the project; none if it does not read.
-/// a list named otherwise than fetchloom writes it, as a cloned lock may, gives none.
+/// the list parts data.lock's `text` names, as paths below the project. none if the text does not
+/// read. a list named otherwise than fetchloom writes it, as a cloned lock may, gives none.
 pub(crate) fn parts(text: &str) -> Vec<String> {
     parse(text)
         .unwrap_or_default()
@@ -1524,8 +1527,8 @@ fn parse(text: &str) -> Result<Vec<Parsed>, Error> {
     parse_within(text, &|_| true, room())
 }
 
-/// [`parse_only`] within `room`: a text too big for it is refused before it is parsed, as
-/// [`fits_text`] says, and [`fits`] weighs the files once it is.
+/// [`parse_only`] within `room`. a text too big for it is refused before it is parsed, as
+/// [`fits_text`] says, and once it is parsed, [`fits`] weighs its files.
 fn parse_within(text: &str, keep: &dyn Fn(&str) -> bool, room: u64) -> Result<Vec<Parsed>, Error> {
     let bytes = text.len() as u64;
     fits_text(
@@ -1554,8 +1557,9 @@ fn parse_only(text: &str, keep: &dyn Fn(&str) -> bool) -> Result<Vec<Parsed>, Er
             entry.name()
         )));
     }
-    // a part holds one file at least, but the one part of an empty list, so more parts are no
-    // list fetchloom wrote, and comparing their names would first make as many again
+    // each part holds at least one file, except the single part of an empty list. so a list with
+    // more parts than that was not written by fetchloom, and comparing its names would first
+    // build as many expected names as the lock claims
     for entry in &parsed {
         let Parsed::Source(_, Some(listed)) = entry else {
             continue;
@@ -1570,8 +1574,9 @@ fn parse_only(text: &str, keep: &dyn Fn(&str) -> bool) -> Result<Vec<Parsed>, Er
             )));
         }
     }
-    // a downloaded dataset's words stay as written, which writing data.lock again keeps, and the
-    // output shows escaped; a dataset not downloaded keeps its words as written apart
+    // a downloaded dataset's words stay as written, so writing data.lock again keeps them, and the
+    // output escapes them when it shows them. a dataset not downloaded keeps its written words
+    // apart, so only the copy in its pin is escaped here
     for entry in &mut parsed {
         if let Parsed::Stated(Stated { pin: locked, .. }) = entry {
             for words in [&mut locked.title, &mut locked.license, &mut locked.doi]
@@ -1773,8 +1778,8 @@ fn quoted(text: &str) -> String {
     out
 }
 
-/// the error for a lock whose `version` is another format or no whole number, which says so
-/// without the rest of the lock; none when it is this format or missing, or the text is no TOML.
+/// the error for a lock whose `version` is another format or no whole number. it says so without
+/// the rest of the lock. none when the version is this format or missing, or the text is no TOML.
 fn unread_version(text: &str) -> Option<Error> {
     let what = match toml::from_str::<VersionOnly>(text).ok()?.version? {
         toml::Value::Integer(version) if version == i64::from(VERSION) => return None,
@@ -1836,7 +1841,7 @@ fn unreadable(text: &str, err: &toml::de::Error) -> Error {
 }
 
 /// the error for a data.lock the toml reader refused for a field or a value this fetchloom does
-/// not know, as a newer fetchloom may write one, none for any other reason: such a lock is not
+/// not know, as a newer fetchloom may write one. none for any other reason. such a lock is not
 /// damaged, and pinning anew would throw away what it pins. the reader's words follow as a detail.
 fn newer(text: &str, err: &toml::de::Error) -> Option<Error> {
     let reason = err.message();
@@ -1894,7 +1899,7 @@ fn check_paths<'a>(dataset: &str, paths: impl Iterator<Item = &'a String>) -> Re
     Ok(())
 }
 
-/// refuses a file link carrying a login or a secret: fetchloom never pins one, so the lock was
+/// refuses a file link carrying a login or a secret. fetchloom never pins one, so the lock was
 /// edited, and a download would send it on. a listed link's help is to restore from git.
 fn check_links<'a>(
     dataset: &str,
@@ -1937,7 +1942,7 @@ fn check_links<'a>(
     Ok(())
 }
 
-/// the keys of `link`'s query, then of its fragment, as written: where the URL parser and
+/// the keys of `link`'s query, then of its fragment, as written, split where the URL parser and
 /// `form_urlencoded` split them, before any decoding.
 fn raw_keys(link: &str) -> impl Iterator<Item = &str> {
     let (head, fragment) = match link.split_once('#') {
@@ -1973,7 +1978,7 @@ impl Marks {
     }
 }
 
-/// refuses a resolved web link with a login or a secret, as [`check_links`] does: a sync may
+/// refuses a resolved web link with a login or a secret, as [`check_links`] does. a sync may
 /// request it again. a reference like `drive:<id>?resourcekey=<key>` is never sent as written.
 fn check_resolved(dataset: &Locked) -> Result<(), Error> {
     let marks = Marks::of(&dataset.resolved);
@@ -2597,7 +2602,7 @@ mod tests {
     }
 
     /// a commit made without the list of a dataset keeps that dataset, with no files, named as
-    /// such, and the rest of the lock is read; a lock read beside another fits the room with it.
+    /// such, and the rest of the lock is read. a lock read beside another fits the room with it.
     #[test]
     fn a_lock_read_elsewhere_keeps_a_dataset_whose_list_is_missing() {
         let lock = sample_sorted();
@@ -2670,8 +2675,8 @@ mod tests {
         );
     }
 
-    /// data.toml's read is weighed beside the base, and in a room too small for the base alone by
-    /// itself: there a small read fits and one past the room does not, while from the base up a
+    /// data.toml's read is weighed beside the base, and by itself in a room too small for the base
+    /// alone. there a small read fits and one past the room does not, while from the base up a
     /// read fits only what the base leaves.
     #[test]
     fn data_tomls_read_is_weighed_in_a_room_below_the_base_too() {
@@ -2687,8 +2692,8 @@ mod tests {
     }
 
     /// a lock's text is held against the room before it is parsed, since the text and what it
-    /// parses into take twice its size at least: one too big says so before any parsing, which
-    /// text that does not read as a lock shows.
+    /// parses into take twice its size at least. one too big says so before any parsing, as text
+    /// that does not read as a lock shows.
     #[test]
     fn a_lock_text_too_big_for_its_room_is_refused_before_it_is_parsed() {
         let text = sample_sorted().render_with(1);
@@ -2711,8 +2716,9 @@ mod tests {
         );
     }
 
-    /// a read of a lock beside one read already holds its text to the room the other leaves, and
-    /// a read of some datasets holds it to the room as a whole read does, both before parsing.
+    /// a read of a lock beside one read already holds its text to the room the other leaves. a
+    /// read of some datasets holds it to the room as a whole read does. both checks come before
+    /// parsing.
     #[test]
     fn a_lock_text_fits_beside_a_lock_read_already_and_in_a_named_read() {
         let root = tempfile::tempdir().unwrap();
@@ -2739,8 +2745,8 @@ mod tests {
     }
 
     /// a read of dataset iris's rows at a path keeps the rows a whole read keeps there, and other
-    /// datasets whole, while every row is still checked: a list changed by a byte, a part gone, an
-    /// archive and a link a closer look must clear each leave the answer to a whole read.
+    /// datasets whole, while every row is still checked. a list changed by a byte, a part gone,
+    /// an archive, and a link that a closer look must clear each leave the answer to a whole read.
     #[test]
     fn reading_the_rows_at_a_path_keeps_what_a_whole_read_keeps() {
         fn iris(lock: &mut Lock) -> &mut Locked {
@@ -2872,10 +2878,11 @@ mod tests {
         assert!(fits(&zeta, BASE + PER_FILE - 1).is_err());
     }
 
-    /// the estimate refuses every room the kernel was seen to end a status in: for the static
-    /// build, a settled project of this many imported files in a cgroup with no swap, the least
-    /// room, in tenths of a MiB, it lived through five times out of five. a room a MiB smaller
-    /// ended it at least once, past the estimate the check made then.
+    /// the estimate refuses every room the kernel was seen to end a status in. each row is for the
+    /// static build and a settled project of this many imported files in a cgroup with no swap.
+    /// it gives the least room, in tenths of a MiB, that the status lived through five times out
+    /// of five. a room a MiB smaller ended it at least once, past the estimate the check made
+    /// then.
     #[test]
     fn the_estimate_covers_what_a_static_status_was_seen_to_need() {
         for (files, tenths) in [
@@ -2896,12 +2903,12 @@ mod tests {
         }
     }
 
-    /// the state's estimate refuses every room the kernel was seen to end a sync in: for the
-    /// static build, a project of this many imported files, the bytes of its state, and the least
-    /// room, in tenths of a MiB, a sync lived through three times out of three, as it said there,
-    /// a limit a MiB lower having ended it: with the data folder gone, when it read the state and
-    /// then refused data.lock's files, and settled, when it walked the data folder too. one room
-    /// short of the count is refused, saying by how much.
+    /// the state's estimate refuses every room the kernel was seen to end a sync in. each row is
+    /// for the static build, a project of this many imported files, and the bytes of its state.
+    /// it gives the least room, in tenths of a MiB, a sync lived through three times out of
+    /// three. a limit a MiB lower ended it. there are two rooms, for two cases. with the data
+    /// folder gone, the sync read the state and then refused data.lock's files. when settled, it
+    /// walked the data folder too. one room short of the count is refused, saying by how much.
     #[test]
     fn the_state_estimate_covers_what_a_static_sync_was_seen_to_need() {
         for (files, records, gone, settled) in [
@@ -3156,9 +3163,9 @@ mod tests {
         }
     }
 
-    /// a downloaded dataset's title, license and doi are shown escaped, but written back byte
-    /// for byte when data.lock is written again for another dataset, as a not-downloaded one's
-    /// are, so its bytes never depend on which command wrote them.
+    /// a downloaded dataset's title, license and doi are shown escaped, but written back byte for
+    /// byte when data.lock is written again for another dataset, as a not-downloaded one's are.
+    /// so its bytes never depend on which command wrote them.
     #[test]
     fn a_downloaded_dataset_keeps_its_words_as_written() {
         let mut lock = sample();
@@ -3440,7 +3447,7 @@ mod tests {
     }
 
     /// a dataset that asks for no web page has the spec it has without the key, so its pin stays
-    /// up to date; taking `web_page = true` away changes it, and the pin made with it counts for
+    /// up to date. taking `web_page = true` away changes it, and the pin made with it counts for
     /// nothing.
     #[test]
     fn web_page_joins_the_spec_only_when_asked() {
@@ -3528,8 +3535,9 @@ mod tests {
         assert_eq!(quoted("a\u{1}b\u{7f}"), "\"a\\u0001b\\u007F\"");
     }
 
-    /// a quoted key with an escape, `"files\u005fin"`, names a list as `files_in` does, so its list
-    /// is checked before data.lock's lists are said to be whole: here its parts are not there.
+    /// a quoted key with an escape, `"files\u005fin"`, names a list as `files_in` does, so its
+    /// list is checked before data.lock's lists are said to be whole. here its parts are not
+    /// there.
     #[test]
     fn an_escaped_files_in_key_names_a_list_too() {
         let root = tempfile::tempdir().unwrap();

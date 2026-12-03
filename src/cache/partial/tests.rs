@@ -58,8 +58,8 @@ fn a_saved_partial_resumes_and_hashes_the_whole_file() {
 }
 
 /// bytes a mirror or a dead link sent of a pinned file are the same file's from any link, so
-/// another link goes on from them, without the first server's version, which it never stated; an
-/// unpinned download of another link starts over.
+/// another link goes on from them. it does so without the first server's version, which it never
+/// stated. an unpinned download of another link starts over.
 #[test]
 fn another_link_to_a_pinned_file_goes_on_from_its_bytes() {
     let (_dir, cache) = cache();
@@ -637,10 +637,11 @@ fn pipelined_writes_preserve_full_disk_errors() {
     );
 }
 
-/// a disk that fills before a download first records its bytes keeps what reached the part but
-/// its last [`RECORD_ROOM`], hashed as read back, so the next run goes on from there: the bytes
-/// waiting to be written were hashed already and are fetched again, whether the write that failed
-/// was a batch of small chunks or one large chunk. a download with a record keeps it.
+/// when a disk fills before a download first records its bytes, the part keeps everything that
+/// reached it except its last [`RECORD_ROOM`] bytes. the kept bytes are recorded, hashed as read
+/// back, so the next run goes on from there. the bytes waiting to be written were hashed already
+/// and are fetched again, whether the write that failed was a batch of small chunks or one large
+/// chunk. a download with a record keeps it.
 #[cfg(debug_assertions)]
 #[test]
 fn a_full_disk_keeps_what_reached_the_part_before_its_first_record() {
@@ -838,9 +839,10 @@ fn partial_records_require_length_and_ranges() {
     }
 }
 
-/// a shard someone with write access to the cache swaps for a link after the claim leads nowhere:
-/// the download's files stay in the folder claimed, the download fails before it takes its name,
-/// and nothing appears where the link points, as a shell's folder of startup files.
+/// if someone with write access to the cache swaps a shard for a link after the claim, the link
+/// leads nowhere. the download's files stay in the folder claimed, the download fails before it
+/// takes its name, and nothing appears where the link points, such as a shell's folder of startup
+/// files.
 #[cfg(unix)]
 #[test]
 fn a_shard_swapped_for_a_link_after_the_claim_takes_no_file_out_of_the_cache() {
@@ -958,7 +960,7 @@ fn a_download_starts_the_disk_after_each_eight_mib() {
 }
 
 /// bytes that came slower than 8 MiB in 10 s are left to the kernel, which writes pages that old
-/// back by itself, so the advice would only drop them from memory; a faster step after them is
+/// back by itself, so the advice would only drop them from memory. a faster step after them is
 /// started alone.
 #[test]
 fn a_download_leaves_slow_bytes_to_the_kernel() {

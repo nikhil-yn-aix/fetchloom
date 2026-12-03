@@ -1,6 +1,6 @@
-//! whether a link still serves a pinned file: one request for its first byte through a download's
-//! own path, its sign-in, signing, slots, pacing, retries, redirects and the pages a source sends
-//! first, reading none of the file but that byte.
+//! whether a link still serves a pinned file. one request asks for its first byte through a
+//! download's own path, its sign-in, signing, slots, pacing, retries, redirects and the pages a
+//! source sends first, and reads none of the file but that byte.
 
 use reqwest::StatusCode;
 use reqwest::header;
@@ -16,11 +16,11 @@ use crate::work::Work;
 /// what a link answered to a request for a file's first byte.
 #[derive(Debug)]
 pub(crate) enum Probed {
-    /// the file or its first byte: the whole file's size when the answer states it, whether the
-    /// answer is a web page that names no file, and whether it came from the link with a `/`
-    /// added, as a folder's does, the name the server gives the file, which a download of the
-    /// link takes, for such a page, the first bytes a [`Net::peek`] read, and when the server says
-    /// the file last changed.
+    /// the file or its first byte. it carries the whole file's size when the answer states it, and
+    /// whether the answer is a web page that names no file. `slashed` says the answer came from
+    /// the link with a `/` added, as a folder's does. `name` is the name the server gives the
+    /// file, which a download of the link takes. `head` holds, for such a page, the first bytes a
+    /// [`Net::peek`] read. `modified` is when the server says the file last changed.
     File {
         total: Option<u64>,
         page: bool,
@@ -56,8 +56,9 @@ impl Net {
         self.peek(fetch, 1).await
     }
 
-    /// [`Net::probe`] asking for the file's first `most` bytes, which an answer that is a web page
-    /// brings in its `head`, so a page can be told from data by its bytes, as a download tells it.
+    /// [`Net::probe`] asking for the file's first `most` bytes. an answer that is a web page
+    /// brings them in its `head`, so a page can be told from data by its bytes, as a download
+    /// tells it.
     ///
     /// # Errors
     ///

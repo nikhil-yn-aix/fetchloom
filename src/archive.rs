@@ -124,7 +124,7 @@ impl System {
     };
 
     /// `text` as one word for this system's usual shell, a unix shell or powershell, quoted as
-    /// [`shell_word_for`] quotes it, with `\` between folders on windows, where a word of letters,
+    /// [`shell_word_for`] quotes it. on windows it has `\` between folders, and a word of letters,
     /// digits, `\` and `-_.:+=` stays bare unless powershell would split it, as a 7-Zip `-o` word
     /// holding a dot.
     fn word(self, text: &str) -> String {
@@ -444,7 +444,8 @@ fn record(
         })
 }
 
-fn lost() -> Error {
+/// the error for a cached archive that went missing from the cache while it was unpacked.
+fn archive_lost() -> Error {
     Error::new(
         Kind::LocalIo,
         "the cache lost an archive while unpacking it",
@@ -455,7 +456,7 @@ fn lost() -> Error {
 /// the error for a cached archive at `path` that could not be opened as the cache's own file.
 fn unopened(path: &Path, err: &io::Error) -> Error {
     match err.kind() {
-        io::ErrorKind::NotFound => lost(),
+        io::ErrorKind::NotFound => archive_lost(),
         // changed bytes fail as a damaged archive's checksum does, which sync checks and fetches
         io::ErrorKind::InvalidData => Error::new(
             Kind::SourceInvalid,
@@ -470,6 +471,10 @@ const REFUSED_HELP: &str = "keep the archive packed with extract = false on its 
 
 /// how a person keeps a single compressed file packed, as [`REFUSED_HELP`] says of an archive.
 pub(crate) const FILE_PACKED_HELP: &str = "keep the file packed with decompress = false on its dataset in data.toml, or add it without --decompress";
+
+const DAMAGED_HELP: &str = "ask the dataset's authors for a fixed copy, or keep it packed with extract = false in data.toml or --no-extract";
+
+pub(crate) const FILE_DAMAGED_HELP: &str = "ask the dataset's authors for a fixed copy, or keep it packed with decompress = false in data.toml or without --decompress";
 
 /// what unpacks: an archive, or a single compressed file `decompress` unpacks, which its messages
 /// name and say how to keep packed.
@@ -509,9 +514,14 @@ fn refused(message: impl Into<String>) -> Error {
     Error::new(Kind::SourceInvalid, message).help(Unpacking::Archive.packed_help())
 }
 
-/// what `unpacking` says unpacks, past a limit that `variable` or the settings file's `key`
-/// raises.
-fn past(unpacking: Unpacking, message: impl Into<String>, variable: &str, key: &str) -> Error {
+/// the error for what `unpacking` says unpacks, past a limit that `variable` or the settings
+/// file's `key` raises.
+fn past_limit(
+    unpacking: Unpacking,
+    message: impl Into<String>,
+    variable: &str,
+    key: &str,
+) -> Error {
     Error::new(Kind::SourceInvalid, message).help(format!(
         "if you trust the {}, raise {variable}, or {key} in the settings file. otherwise {}",
         unpacking.noun(),
@@ -526,7 +536,7 @@ fn refused_member(path: &str, reason: &str) -> Error {
     ))
 }
 
-/// the error for what `unpacking` says unpacks, not read to its end within `memory`; a disk's own
+/// the error for what `unpacking` says unpacks, not read to its end within `memory`. a disk's own
 /// failure stays `local.io`, as does memory the system would not give a decoder.
 fn damaged(
     unpacking: Unpacking,
@@ -566,7 +576,7 @@ fn damaged(
         .help("close programs that take much memory, or raise the container's memory limit, then run the same command again");
     }
     if tar::needs_too_much_memory(err) {
-        return past(
+        return past_limit(
             unpacking,
             format!(
                 "the {noun}'s xz stream needs more than {} of memory to {}",
@@ -624,10 +634,6 @@ fn ends_early(err: &(dyn std::error::Error + 'static)) -> bool {
     }
     false
 }
-
-const DAMAGED_HELP: &str = "ask the dataset's authors for a fixed copy, or keep it packed with extract = false in data.toml or --no-extract";
-
-pub(crate) const FILE_DAMAGED_HELP: &str = "ask the dataset's authors for a fixed copy, or keep it packed with decompress = false in data.toml or without --decompress";
 
 fn cut_short() -> Error {
     Error::new(

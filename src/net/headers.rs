@@ -48,8 +48,9 @@ pub(super) fn encoding(headers: &HeaderMap) -> Option<String> {
     (!value.is_empty() && value != "identity").then_some(value)
 }
 
-/// a strong `ETag`, else a modification date whose saved response clock is a minute later.
-/// RFC 9110 section 13.1.5 allows no weak date; the minute allows for clock uncertainty.
+/// the validator `If-Range` may send: a strong `ETag`, else a modification date at least a minute
+/// older than the `Date` its response came with. RFC 9110 section 13.1.5 allows no weak date, and
+/// the minute allows for clock uncertainty.
 pub(super) fn if_range(validators: &Validators) -> Option<&str> {
     version(validators).ok()
 }

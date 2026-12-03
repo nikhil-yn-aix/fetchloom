@@ -2,6 +2,10 @@
 //! `allowed_origins` may reach private addresses, so a cloned project, a hostile server or a
 //! tampered lock cannot reach into a local network.
 
+#[cfg(test)]
+mod classification;
+#[cfg(test)]
+mod proxy_tests;
 mod reach;
 
 use std::borrow::Cow;
@@ -63,8 +67,8 @@ impl Allowed {
     }
 
     /// [`Allowed::remedy`] for powershell on `windows`, where `$env:` sets the variable for the
-    /// terminal, or for bash, zsh and fish, which read it written before the command for that
-    /// run alone, and pasted on a line of its own would keep it from every command.
+    /// terminal, or for bash, zsh and fish. those read it written before the command for that run
+    /// alone, and pasted on a line of its own it would keep it from every command.
     pub(crate) fn remedy_for(&self, origin: &url::Origin, windows: bool) -> String {
         let mut listed: Vec<String> = self
             .origins
@@ -585,10 +589,10 @@ impl Proxies {
         })
     }
 
-    /// checks `url` before a proxy carries it: the proxy resolves names itself, so an untrusted
+    /// checks `url` before a proxy carries it. the proxy resolves names itself, so an untrusted
     /// host is looked up here first and refused when any address is private. a name this machine
     /// cannot look up goes to the proxy, as where only the proxy resolves names, unless it looks
-    /// like a host of a private network; then only its exact origin, typed or in
+    /// like a host of a private network. then only its exact origin, typed or in
     /// `allowed_origins`, goes.
     pub(crate) async fn check(&self, url: &Url, typed: &Typed) -> Result<(), Refused> {
         let Some(proxy) = url
@@ -642,7 +646,7 @@ impl Proxies {
     }
 
     /// refuses `url`, which goes straight to its host, when that host is a proxy's and no person
-    /// trusted its origin: once any request went through the proxy, lookups keep its private
+    /// trusted its origin. once any request went through the proxy, lookups keep its private
     /// address for every client, and checking only then would let one at the same time through.
     fn straight(&self, url: &Url, typed: &Typed) -> Result<(), Refused> {
         let Some(host) = url.host_str().map(key) else {
@@ -889,7 +893,7 @@ impl reqwest::dns::Resolve for Resolver {
     }
 }
 
-/// whether this machine has a route out of itself, as linux's routing tables list them: `None`
+/// whether this machine has a route out of itself, as linux's routing tables list them. `None`
 /// where it cannot tell, so only a machine shown to have no route at all counts as one without a
 /// network.
 #[cfg(target_os = "linux")]
@@ -909,7 +913,7 @@ pub(crate) fn routed() -> Option<bool> {
 
 /// [`routed`] from linux's ipv4 and ipv6 routing tables, `four` and `six` as `/proc/net/route`
 /// and `/proc/net/ipv6_route` list them, either `None` where it could not be read. a route out in
-/// either shows a network; none shows there is none only where both were read, the ipv4 one with
+/// either shows a network. none shows there is none only where both were read, the ipv4 one with
 /// its head line, since a table this machine could not read may hold the route.
 #[cfg(any(target_os = "linux", test))]
 fn routed_by(four: Option<&str>, six: Option<&str>) -> Option<bool> {
@@ -997,9 +1001,10 @@ pub(crate) fn is_private(ip: IpAddr) -> bool {
 }
 
 /// whether `ip` is link-local, or where a cloud keeps the metadata service that hands each machine
-/// its own keys: `169.254.169.254` and the rest of `169.254.0.0/16`, `fe80::/10`, oracle's
-/// `192.0.0.192`, alibaba's `100.100.100.200` and aws's `fd00:ec2::254`, in IPv6 forms of them
-/// too. no dataset is served there, so a refusal offers no command that lets a request through.
+/// its own keys. these are `169.254.169.254` and the rest of `169.254.0.0/16`, `fe80::/10`,
+/// oracle's `192.0.0.192`, alibaba's `100.100.100.200` and aws's `fd00:ec2::254`, in IPv6 forms
+/// of them too. no dataset is served there, so a refusal offers no command that lets a request
+/// through.
 pub(crate) fn is_metadata(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
@@ -1058,7 +1063,7 @@ mod tests {
     }
 
     /// only a route out through an interface other than loopback shows a network, as one on a
-    /// lab's own network alone does; a machine whose interfaces are down or show nothing but
+    /// lab's own network alone does. a machine whose interfaces are down or show nothing but
     /// ipv6's own link-local and multicast routes has none. a table that could not be read, or
     /// reads as no table, may hold the route, so without a route in the other it tells nothing.
     #[test]
@@ -1378,8 +1383,3 @@ mod tests {
         );
     }
 }
-
-#[cfg(test)]
-mod classification;
-#[cfg(test)]
-mod proxy_tests;

@@ -1,7 +1,8 @@
-//! which requests carry a google access token: those to storage.googleapis.com over https for a
-//! bucket `gcs_buckets` lists, once it refused one without, and those to drive's api [`drive`]
-//! lets through, each before any redirect. the token is of google's application default
-//! credentials, else of this machine's service account, which [`machine`] asks for.
+//! which requests carry a google access token. these are the requests to storage.googleapis.com
+//! over https for a bucket `gcs_buckets` lists, once it refused one without, and those to drive's
+//! api that [`drive`] lets through, each before any redirect. the token comes from google's
+//! application default credentials, else from this machine's service account, which [`machine`]
+//! asks for.
 
 mod drive;
 mod machine;
@@ -68,8 +69,8 @@ pub(crate) fn is_bucket(name: &str) -> bool {
     super::s3::named(name, 222, true)
 }
 
-/// what one run knows about google access: the buckets listed, the credentials, read when first
-/// needed, the token, and which buckets refused a request without one.
+/// what one run knows about google access: the buckets listed, the credentials, which are read
+/// when first needed, the token, and which buckets refused a request without one.
 pub(crate) struct Google {
     listed: Vec<GcsBucket>,
     environment: Environment,
@@ -82,12 +83,12 @@ pub(crate) struct Google {
     /// in debug builds, a server on this machine that stands in for google's token endpoint.
     #[cfg(debug_assertions)]
     token_endpoint: Option<Url>,
-    /// this machine's metadata server, asked when no application default credentials are here:
-    /// google's address on a machine that may be one of google's, read once a run when first
-    /// needed, a server on this machine that stands in for it in tests, or none.
+    /// the metadata server of this machine, asked when no application default credentials are
+    /// here. it is read once a run, when first needed. it is google's address on a machine that
+    /// may be one of google's, a server on this machine that stands in for it in tests, or none.
     machine_server: OnceLock<Option<Url>>,
-    /// the email of this machine's service account, asked once a run when first needed: none
-    /// when no google metadata server answered.
+    /// the email of this machine's service account, asked once a run when first needed. none when
+    /// no google metadata server answered.
     machine: Lease<Option<Arc<str>>>,
 }
 
@@ -190,9 +191,9 @@ impl Google {
         self
     }
 
-    /// asks the metadata server `FETCHLOOM_TEST_GOOGLE_METADATA` names instead of google's: a
-    /// server on this machine that stands in for it, or none, as off google cloud, when it names
-    /// no such server. unset leaves google's own. only tests need it.
+    /// asks the metadata server `FETCHLOOM_TEST_GOOGLE_METADATA` names instead of google's. it
+    /// names a server on this machine that stands in for it, or none, as off google cloud, when
+    /// it names no such server. unset leaves google's own. only tests need it.
     #[cfg(debug_assertions)]
     pub(crate) fn with_test_machine_server(mut self) -> Google {
         if std::env::var_os("FETCHLOOM_TEST_GOOGLE_METADATA").is_some() {

@@ -88,8 +88,8 @@ impl Cache {
     }
 
     /// a new object holding the file at `source`, which another program keeps, when its bytes are
-    /// the ones `digest` and `size` pin, cloned or copied, never linked. without `flush` the caller
-    /// flushes a `Batch` before publishing it.
+    /// the ones `digest` and `size` pin. the file is cloned or copied, never linked. without
+    /// `flush` the caller flushes a `Batch` before publishing it.
     ///
     /// # Errors
     ///
@@ -110,7 +110,7 @@ impl Cache {
     }
 
     /// [`Cache::copy_in`] of `input`, a plain file open to read, which a caller opened without
-    /// following a link: its bytes must be the `size` bytes `digest` pins.
+    /// following a link. its bytes must be the `size` bytes `digest` pins.
     ///
     /// # Errors
     ///
@@ -563,7 +563,7 @@ impl NewObject {
     }
 }
 
-/// starts the disk writing `file`'s bytes without waiting for them: on linux `fadvise` with
+/// starts the disk writing `file`'s bytes without waiting for them. on linux, `fadvise` with
 /// `DONTNEED` starts write-back of dirty pages, as `sync_file_range` would without unsafe code, and
 /// leaves those still dirty or being written in memory. it can wait while the disk is busy, so a
 /// writer leaves it to another thread. elsewhere it does nothing.
@@ -691,11 +691,12 @@ const SEALED_WITHIN: Duration = Duration::from_secs(2);
 /// how far past its start a seal dates an object, the least step a time takes.
 const PAST_BIRTH: Duration = Duration::from_nanos(1);
 
-/// dates a sealed object by its birth: its modification time becomes just past the time the file
-/// was made, or past `begun`, its [`begun`] time, as an nfs 4.2 server keeps only times newer than
-/// those at a write delegation's start. a filesystem that keeps no birth time leaves it undated.
-/// windows keeps no ctime for gc to age an object by, so there the birth moves up to the seal
-/// instead, since a download a later run finished was born with its first run, maybe days ago.
+/// dates a sealed object by its birth. its modification time becomes a step past the time the file
+/// was made, or past `begun`, its [`begun`] time, since an nfs 4.2 server keeps only times newer
+/// than those at a write delegation's start. a filesystem that keeps no birth time leaves it
+/// undated. windows keeps no ctime for gc to age an object by, so there the birth moves up to the
+/// seal instead. that is because a download a later run finished was born with its first run,
+/// maybe days ago.
 pub(super) fn date_by_birth(file: &File, begun: Option<SystemTime>) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -724,7 +725,7 @@ pub(super) fn date_by_birth(file: &File, begun: Option<SystemTime>) -> io::Resul
     }
 }
 
-/// when `file`, just made, last had its times or details set. on nfs 4.2 a write delegation
+/// when `file`, newly made, last had its times or details set. on nfs 4.2 a write delegation
 /// the making began starts there.
 pub(super) fn begun(file: &File) -> Option<SystemTime> {
     changed(&file.metadata().ok()?)
@@ -760,7 +761,7 @@ pub(crate) fn rewritten(path: &Path, metadata: &Metadata) -> bool {
         .is_ok_and(|later| later > SEALED_WITHIN)
 }
 
-/// dates `file`, an object a hash just vouched for, by its birth again, so the next use need not
+/// dates `file`, an object a hash has vouched for, by its birth again, so the next use need not
 /// hash it, unless it changed since `seen` or has another name: a placed hardlink's time is the
 /// project's file's, which moving would make look edited.
 pub(super) fn redate(file: &File, seen: &Metadata) {
@@ -867,7 +868,8 @@ mod tests {
     }
 
     /// windows keeps no ctime for gc to age an object by, so a seal moves the birth of one born
-    /// days before, as a download a later run finished was, up to the seal, and gc gives it a day.
+    /// days before, as a download a later run finished was, up to the seal. gc then gives it a
+    /// day.
     #[cfg(windows)]
     #[test]
     fn an_object_born_days_ago_still_gets_a_day_on_windows() {
@@ -1047,11 +1049,11 @@ mod tests {
         assert!(!shrunk, "a file that shrank while read was read whole");
     }
 
-    /// reading ahead on a second thread hands `each` the bytes reading in turn hands it, through
-    /// smaller blocks, and ends as it ends: at `most` bytes, at the end, at a failed `each`, and at
-    /// a stop asked while a block was taken, which ends the read once that block is taken unless no
-    /// byte is left. the stop and the failure come once a count of bytes is taken, as blocks of
-    /// either size reach it.
+    /// reading ahead on a second thread hands `each` the same bytes that reading in turn hands it,
+    /// through smaller blocks, and ends the same way. it ends at `most` bytes, at the end of the
+    /// input, when `each` fails, or when a stop is asked while a block was taken, unless no byte
+    /// is left. the stop and the failure take effect once a given count of bytes is taken, whatever
+    /// the block size.
     #[test]
     fn each_block_ahead_takes_the_bytes_each_block_takes() {
         let _alone = crate::digest::AloneInTests::set(true);
@@ -1117,8 +1119,9 @@ mod tests {
         }
     }
 
-    /// a file as reads find it: `bytes`, until the read that starts at or past `at` finds them
-    /// grown or cut first, or until the read that finds the end leaves them grown or cut after.
+    /// a file that changes while it is read. it holds `bytes` until the change comes, either when
+    /// a read starting at or past a position finds the file grown or cut, or after the read that
+    /// finds the end leaves it grown or cut.
     struct Changing {
         bytes: Vec<u8>,
         position: usize,
@@ -1168,10 +1171,10 @@ mod tests {
         }
     }
 
-    /// whether the file is read whole does not hang on reading ahead: a file that grows before the
-    /// read that would find its end, or is cut short before its last bytes, is not read whole, and
-    /// one cut just at its end or changed after its end was read is, alike either way. the change
-    /// is tied to where the reads are in the file, not to a time.
+    /// whether a file is read whole is the same with or without reading ahead. a file that grows
+    /// before the read that would find its end, or is cut short before its last bytes, is not read
+    /// whole. a file cut exactly at its end, or changed after its end was read, is read whole
+    /// either way. the change is tied to where the reads are in the file, not to a time.
     #[test]
     fn a_file_changed_near_its_end_is_read_whole_alike_either_way() {
         let _alone = crate::digest::AloneInTests::set(true);

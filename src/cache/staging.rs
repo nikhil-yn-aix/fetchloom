@@ -72,7 +72,7 @@ impl Cache {
     }
 
     /// whether the disk holding the cache clones files, as a probe in an archive's staging folder,
-    /// reached through held folders, finds: a copy of a cached file then takes no room of its own
+    /// reached through held folders, finds. a copy of a cached file then takes no room of its own
     /// until it changes.
     pub(crate) fn clones(&self) -> bool {
         let Ok(staging) = self.staging() else {

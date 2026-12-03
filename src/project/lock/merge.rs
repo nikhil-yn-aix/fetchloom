@@ -157,8 +157,11 @@ impl<T> Clone for Base<'_, T> {
 
 impl<T> Copy for Base<'_, T> {}
 
-/// which version of a dataset to keep, from what our side, their side and the merge base hold of
-/// it, none for a side without it. `alike` says two versions are the same.
+/// decides which version of a dataset the merge keeps, from what our side, their side and the
+/// merge base hold of it. a side without the dataset holds none. `alike` says whether two versions
+/// are the same. versions that are alike on both sides are kept as they are. when the base is
+/// alike to one side, the other side's change wins. anything else needs a choice, and the error
+/// says why.
 fn decide<T>(
     ours: Option<&T>,
     theirs: Option<&T>,
@@ -204,8 +207,9 @@ struct Decided {
 }
 
 impl Decided {
-    /// the version `decided` keeps of `name`, or the side `choice` names where the sides
-    /// disagree. none, with the conflict noted, when nothing settles it.
+    /// the version of `name` to keep: `decided` when it is settled, or the side `choice` names
+    /// where the sides disagree, which records the dataset as chosen. none, with the conflict
+    /// noted, when nothing settles it.
     fn settle(
         &mut self,
         name: &str,
@@ -272,12 +276,12 @@ impl Manifests<'_> {
     }
 }
 
-/// data.toml and data.lock merged from their sides, the lists data.lock keeps read below `root`,
-/// or as git's `committed` gives a part that is not there, none without git; `lock` is none when
-/// neither side has one. a dataset the base cannot settle and `choices` does not name is
-/// `unconfirmed`, saying what each side holds of it; `told` gets each side's pin where that is
-/// its data.toml entry, as `-v` shows. an unneeded choice is `usage`; an unreadable side, or text
-/// outside the datasets both changed, `project.invalid`.
+/// data.toml and data.lock merged from their sides. the lists data.lock keeps are read below
+/// `root`, or as git's `committed` gives a part that is not there, none without git. `lock` is
+/// none when neither side has one. a dataset the base cannot settle and `choices` does not name
+/// is `unconfirmed`, saying what each side holds of it. `told` gets each side's pin where that is
+/// its data.toml entry, as `-v` shows. an unneeded choice is a `usage` error, and an unreadable
+/// side, or text outside the datasets both changed, is `project.invalid`.
 pub(crate) fn merge(
     manifest: &Sides,
     lock: Option<&Sides>,
@@ -370,9 +374,9 @@ pub(crate) fn merge(
     })
 }
 
-/// in a container: refuses a merge before it reads any side of data.toml when its reads would
-/// overrun the room, and counts what it keeps against the sides of data.lock it reads after, as
-/// [`sides_weight`] weighs them.
+/// does nothing outside a container. in one, it refuses a merge before any side of data.toml is
+/// read when the reads would overrun the room, as [`sides_weight`] weighs them. it also counts
+/// what the merge keeps against the room left for the sides of data.lock read after.
 fn weigh_sides(sides: &Sides) -> Result<(), Error> {
     if !super::limited() {
         return Ok(());
@@ -383,10 +387,12 @@ fn weigh_sides(sides: &Sides) -> Result<(), Error> {
     Ok(())
 }
 
-/// what a merge of the sides of data.toml takes: their bytes, the memory its reads take at their
-/// peak, and what it keeps after them. it keeps each side it reads, its manifest and each
-/// dataset's own text, while it parses the next, one text at a time: any side, base and whole
-/// ones too, or the merged text, of at most both sides' datasets, whose manifest it keeps too.
+/// what a merge of the sides of data.toml takes, as three numbers: the bytes of every text it
+/// reads, the memory its reads take at their peak, and what it keeps once they are done. the
+/// texts are ours, theirs, the base and each side whole as git holds it. the merge keeps what it
+/// made of each text, its manifest and each dataset's own text, while it parses the next, one
+/// text at a time. the merged text is parsed too and holds at most both sides' datasets, so it is
+/// counted as ours and theirs together.
 fn sides_weight(sides: &Sides) -> (u64, u64, u64) {
     let read = [
         Some(sides.ours.as_str()),
@@ -412,8 +418,9 @@ fn sides_weight(sides: &Sides) -> (u64, u64, u64) {
     )
 }
 
-/// what the side `choices` keeps of each dataset `chosen` names leaves out of the other side's,
-/// as data.toml's entries or, where those are alike, `locks`' pins tell the sides apart.
+/// what each chosen side leaves out of the other side's version, for each dataset `chosen` names.
+/// `choices` says which side each one keeps. the sides are told apart by data.toml's entries or,
+/// where those are alike, by `locks`' pins.
 fn left_out(
     manifests: &Manifests<'_>,
     locks: Option<&Locks>,
@@ -506,8 +513,9 @@ fn read_merged(text: &str) -> Result<Manifest, Error> {
     })
 }
 
-/// decides which side's data.toml entry each dataset keeps. values alike on both sides but written
-/// apart, as with other comments, keep `frame`'s text.
+/// decides which version of each dataset's data.toml entry the merge keeps. entries whose values
+/// are alike on both sides but written differently, as in comments or spacing, are no conflict:
+/// the merge keeps `frame`'s text and warns, unless `choices` names the dataset.
 fn decide_entries(
     manifests: &Manifests<'_>,
     frame: Side,
@@ -617,7 +625,7 @@ fn repinned(ours: &[Parsed], records: &[Parsed]) -> Vec<String> {
 }
 
 /// each side of data.toml, read, with each dataset's own text. a side that does not read stops
-/// the merge; a base that does not read is no base.
+/// the merge. a base that does not read is no base.
 fn read_manifests<'a>(sides: &'a Sides) -> Result<Manifests<'a>, Error> {
     let side = |text: &str, side: Side| {
         Manifest::parse(text)
@@ -768,10 +776,10 @@ impl Locks {
     }
 }
 
-/// data.lock's sides: whole as git holds them when it gave them, so no pin mixes the lines of
-/// both, else as the conflict lines give them. the merge holds all three at once, so their texts
-/// together must fit `room`, the memory a container leaves, before any is parsed, and their files
-/// together before any list is read.
+/// data.lock's sides, read whole as git holds them when it gave them, so no pin mixes the lines of
+/// both, and otherwise as the conflict lines give them. the merge holds all three at once, so
+/// their texts together must fit `room`, the memory a container leaves, before any is parsed, and
+/// their files together must fit before any list is read.
 fn read_locks(sides: &Sides, room: u64) -> Result<Locks, Error> {
     let side =
         |text: &str, side: Side| parse(text).map_err(|error| unreadable(super::FILE, side, &error));
@@ -850,9 +858,9 @@ fn pick_records(
     kept
 }
 
-/// decides each dataset a side of data.lock pins that the merged data.toml lacks. its pin goes
-/// with its entry, unless a side changed or added the pin, or no base tells: then it waits for a
-/// choice rather than drop a change unseen. choosing the pinning side needs git to give it whole.
+/// decides each dataset a side of data.lock pins that the merged data.toml lacks. a pin goes with
+/// its entry, unless a side changed or added it or no base tells. it then waits for a choice
+/// rather than drop a change unseen. choosing the pinning side needs git to give that side whole.
 fn decide_removals(
     manifests: &Manifests<'_>,
     locks: &Locks,
@@ -912,7 +920,7 @@ fn entry_gone(name: &str, side: Side) -> Error {
 }
 
 /// `text`, the merged data.toml, with each chosen dataset as its side's branch writes it, whole,
-/// not with lines git merged in from the other side, nor removed by it.
+/// without lines git merged in from the other side or removed.
 fn chosen_whole(
     manifests: &Manifests<'_>,
     choices: &Choices,
@@ -1062,11 +1070,11 @@ fn kept(
     Ok(lock)
 }
 
-/// a folder holding the parts of `name`'s list, `parts`: each as it is below `root`, or as `side`'s
-/// commit holds it where it is not there. a part's name holds its contents' hash and reading checks
-/// it against data.lock, so a part from git is the one data.lock names. none when the commit lacks
-/// one too; without git to ask, the error names the command that brings it back. refused, as
-/// reading a list is, when data.lock.d is a link or a file.
+/// a folder holding the parts of `name`'s list, `parts`: each as it is below `root`, or as
+/// `side`'s commit holds it where it is not there. a part's name holds its contents' hash and
+/// reading checks it against data.lock, so a part from git is the one data.lock names. none when
+/// the commit lacks one too. without git to ask, the error names the command that brings it
+/// back. it is refused, as reading a list is, when data.lock.d is a link or a file.
 fn from_commit(
     name: &str,
     side: Side,
@@ -1437,8 +1445,8 @@ fn alike(a: &Parsed, b: &Parsed) -> bool {
     }
 }
 
-/// a fetched dataset's entry without when it was pinned. naming every field makes a new one
-/// count here too.
+/// a fetched dataset's entry without when it was pinned. every field is named here, so a new
+/// field does not compile until it is listed, and it counts unless it is left out on purpose.
 fn untimed(locked: &Locked) -> impl PartialEq + '_ {
     let Locked {
         name,

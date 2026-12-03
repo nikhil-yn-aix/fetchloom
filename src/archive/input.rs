@@ -1,7 +1,7 @@
 //! an archive's bytes as its readers take them: one file, or a split archive's parts in order,
-//! one file open at a time. zip and 7z read through [`Source`], which counts every byte read.
-//! every open is of the file judged at the start, never through a link, so someone sharing the
-//! cache who puts a link or another file at an archive's name meanwhile is never read.
+//! with one file open at a time. zip and 7z read through [`Source`], which counts every byte read.
+//! every open is of the file judged at the start, never through a link, so a link or another file
+//! that someone sharing the cache puts at an archive's name meanwhile is never read.
 
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
@@ -27,31 +27,31 @@ pub(crate) enum Input {
 pub(crate) struct Part {
     path: PathBuf,
     size: u64,
-    id: Id,
+    id: FileId,
     keyed: bool,
 }
 
 /// which file a handle has open: its disk and its index there, which a hardlink shares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Id(u64, u64);
+struct FileId(u64, u64);
 
-impl Id {
-    fn of(file: &File) -> io::Result<Id> {
+impl FileId {
+    fn of(file: &File) -> io::Result<FileId> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             let found = file.metadata()?;
-            Ok(Id(found.dev(), found.ino()))
+            Ok(FileId(found.dev(), found.ino()))
         }
         #[cfg(windows)]
         {
             let found = winapi_util::file::information(file)?;
-            Ok(Id(found.volume_serial_number(), found.file_index()))
+            Ok(FileId(found.volume_serial_number(), found.file_index()))
         }
         #[cfg(not(any(unix, windows)))]
         {
             let _ = file;
-            Ok(Id(0, 0))
+            Ok(FileId(0, 0))
         }
     }
 }
@@ -62,7 +62,7 @@ impl Part {
         Ok(Part {
             path,
             size,
-            id: Id::of(file)?,
+            id: FileId::of(file)?,
             keyed: false,
         })
     }
@@ -81,7 +81,7 @@ impl Part {
     /// opens the part to read, never through a link, refusing a file other than the one judged.
     fn open(&self) -> io::Result<File> {
         let file = read_unfollowed(&self.path)?;
-        if Id::of(&file)? != self.id {
+        if FileId::of(&file)? != self.id {
             return Err(Changed::error(
                 io::ErrorKind::InvalidData,
                 &self.path,

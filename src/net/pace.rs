@@ -1,5 +1,5 @@
-//! how often a host lets fetchloom ask, from the rate limit headers it sends: requests to a host
-//! stop starting while one of its limits is used up, and a host that asks its requests to start
+//! how often a host lets fetchloom ask, from the rate limit headers it sends. requests to a host
+//! stop starting while one of its limits is used up. a host that asks its requests to start
 //! apart, as NCBI's do, gets them no closer than that.
 
 use std::cmp::Ordering;
@@ -46,8 +46,8 @@ pub(super) struct Limit {
 }
 
 /// the limits an answer states. a 429 also says that a limit is used up, for at least as long as
-/// its `Retry-After` asks, and so does a 503 that asks for one, so every request to its host waits
-/// that long. `now` stands in for the host's clock when the answer has no `Date`.
+/// its `Retry-After` asks. so does a 503 that asks for one. every request to its host waits that
+/// long. `now` stands in for the host's clock when the answer has no `Date`.
 pub(super) fn limits(status: StatusCode, headers: &HeaderMap, now: SystemTime) -> Vec<Limit> {
     let clock = headers
         .get(header::DATE)

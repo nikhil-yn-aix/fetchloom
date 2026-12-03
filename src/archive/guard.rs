@@ -7,7 +7,7 @@ use std::path::Path;
 
 use super::names::{Named, Names};
 use super::tar::unreadable_stream;
-use super::{Limits, Skipped, Unpacking, not_written, past};
+use super::{Limits, Skipped, Unpacking, not_written, past_limit};
 use crate::cache::Share;
 use crate::error::{Error, Kind};
 use crate::space::Filesystem;
@@ -110,9 +110,9 @@ impl<'a> Guard<'a> {
         self
     }
 
-    /// stops the archive before its members, with those of the archives unpacking beside it,
-    /// take more than the room `share` is part of, what the disk holding `cache` had free as the
-    /// first of them began, as a download of no stated size stops at that room.
+    /// stops the archive before its members, together with those of the archives unpacking beside
+    /// it, take more than the room `share` is part of. that room is what the disk holding `cache`
+    /// had free when the first of them began, and a download of no stated size stops at it too.
     pub(super) fn with_room(mut self, cache: &'a Path, share: &'a Share<'a>) -> Self {
         self.room = Some((cache, share));
         self
@@ -166,7 +166,7 @@ impl<'a> Guard<'a> {
 
     pub(super) fn check_entries(&self, entries: u64) -> Result<(), Error> {
         if entries > self.limits.members {
-            return Err(past(
+            return Err(past_limit(
                 self.unpacking,
                 format!(
                     "the archive holds more than {}, the most fetchloom unpacks from one archive",
@@ -291,7 +291,7 @@ impl<'a> Guard<'a> {
                     "\"{path}\" decompresses to more than {most}, the most fetchloom unpacks from one file"
                 ),
             };
-            return Err(past(
+            return Err(past_limit(
                 self.unpacking,
                 message,
                 "FETCHLOOM_ARCHIVE_SIZE",
@@ -358,7 +358,7 @@ impl<'a> Guard<'a> {
                     )
                 }
             };
-            return Err(past(
+            return Err(past_limit(
                 self.unpacking,
                 message,
                 "FETCHLOOM_ARCHIVE_RATIO",

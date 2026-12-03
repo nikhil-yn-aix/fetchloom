@@ -164,10 +164,11 @@ fn unset_variables_keep_the_defaults() {
 }
 
 /// the buffers and the local workers a room takes leave the base a run holds beside them, so
-/// together they fit the room: for every room from the base and two workers' share to 1 GiB, with
-/// the static build's base, and at the room a 48 MiB container left a run that unpacked a
-/// 3,001-file archive, 34.1 MiB, one worker and 3 MiB of buffers, where it took 24 workers and
-/// 17 MiB before and the kernel ended it. a room past 540 MiB budgets as it always did.
+/// together they fit the room. this holds for every room from the base plus two workers' share up
+/// to 1 GiB, with the static build's base. it also holds at the room a 48 MiB container left a
+/// run that unpacked a 3,001-file archive: 34.1 MiB, with one worker and 3 MiB of buffers, where
+/// the run used to take 24 workers and 17 MiB and the kernel ended it. a room past 540 MiB
+/// budgets as it always did.
 #[test]
 fn a_small_room_sizes_buffers_and_workers_past_the_base() {
     let base = crate::project::lock::base(true);
@@ -365,8 +366,8 @@ fn only_a_plain_settings_file_of_a_sensible_size_is_read() {
     }
 }
 
-/// a value of the wrong kind says what its key takes, true or false, a list or a number or text,
-/// and how to take it out or save one right, never the whole list of keys.
+/// a value of the wrong kind says what its key takes (true or false, a list, a number or text)
+/// and how to take it out or save one right. it never lists every key.
 #[test]
 fn a_value_of_the_wrong_kind_says_what_its_key_takes() {
     let path = "/home/ada/.config/fetchloom/settings.toml";
@@ -668,7 +669,7 @@ fn a_bad_value_is_a_usage_error_naming_the_variable_and_what_it_takes() {
 
 /// a bad value's help names what a run takes once it is undone: the settings file's own value for
 /// a variable set over it, and for a key, what the file's level gives, or else the default. a
-/// variable set over a file value just as bad says to take that out too.
+/// variable set over a file value that is just as bad says to take that out too.
 #[test]
 fn the_help_for_a_bad_value_names_what_undoing_it_gives() {
     let leaned = "jobs = 3\ntimeout = \"2min\"\nresources = \"lean\"\n";
@@ -1327,11 +1328,12 @@ fn a_name_one_typo_from_a_variable_is_named_with_it() {
     );
 }
 
-/// the check names every variable a check of every name against every variable names, as it
-/// names it, in the same order, though it passes over a name holding neither `FET` nor `OM_`: each
-/// name one typo from one fetchloom reads (a character added, dropped, changed or two swapped,
-/// among letters, a digit, punctuation and two beyond ascii), each known name in either case, and
-/// names a shell holds. a variable added that does not start with `FETCHLOOM_` fails it.
+/// the name check gives the same answer, in the same order, as comparing every name against every
+/// variable with no name passed over, though it skips a name holding neither `FET` nor `OM_`. the
+/// names tried are each one typo from a variable fetchloom reads: a character added, dropped,
+/// changed or two swapped, among letters, a digit, punctuation and two beyond ascii. they also
+/// include each known name in either case and names a shell holds. a variable added that does not
+/// start with `FETCHLOOM_` fails it.
 #[test]
 fn the_name_check_names_what_a_check_of_every_name_names() {
     let alphabet = ['a', 'Z', '0', '_', '-', '.', 'F', 'O', 'é', '\u{212a}'];

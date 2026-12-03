@@ -1,10 +1,10 @@
 //! a bounded prefix queue lets disk writes proceed while a separate thread hashes earlier bytes.
 
+mod lanes;
+
 use std::fs::File;
 use std::io;
 use std::sync::Arc;
-
-mod lanes;
 
 use lanes::{Input, Lane, Workers};
 use std::sync::mpsc::{self, Receiver, SyncSender};

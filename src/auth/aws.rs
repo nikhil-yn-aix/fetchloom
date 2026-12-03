@@ -144,10 +144,10 @@ pub(crate) fn s3_endpoint(var: Var<'_>) -> Result<Option<url::Origin>, Error> {
     Ok(files.sends_to(var, profile)?.map(|(origin, _)| origin))
 }
 
-/// the keys that sign for `endpoint`, AWS when none: the environment's or the chosen profile's
-/// where the settings send S3 requests, else the one profile's whose `endpoint_url` names it.
-/// for AWS with no keys there and no profile a variable chose, the AWS CLI's default chain gives
-/// them. a program that gives keys runs only once they are needed.
+/// the keys that sign for `endpoint`, AWS when none. they are the environment's or the chosen
+/// profile's where the settings send S3 requests, else the one profile's whose `endpoint_url`
+/// names it. for AWS with no keys there and no profile a variable chose, the AWS CLI's default
+/// chain gives them. a program that gives keys runs only once they are needed.
 ///
 /// # Errors
 ///
@@ -279,9 +279,9 @@ impl How {
     }
 }
 
-/// the keys for the endpoint the settings send S3 requests to, described for `auth`, none when
-/// no keys are there or only the AWS CLI's default chain could find some: `auth` runs nothing,
-/// and an AWS CLI on PATH would otherwise count as keys on every machine that has one.
+/// the keys for the endpoint the settings send S3 requests to, described for `auth`. none when no
+/// keys are there or only the AWS CLI's default chain could find some. `auth` runs nothing, and
+/// an AWS CLI on PATH would otherwise count as keys on every machine that has one.
 ///
 /// # Errors
 ///

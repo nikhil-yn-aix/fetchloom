@@ -69,8 +69,8 @@ fn a_set_keeps_comments_and_the_other_keys() {
     );
 }
 
-/// a run would refuse each value, so `set` refuses it with the reader's message, naming the value
-/// as given rather than as the file's, which it never was, and writes nothing.
+/// a run would refuse each value, so `set` refuses it with the reader's message and writes
+/// nothing. the message names the value as given rather than as the file's, which it never was.
 #[test]
 fn a_value_runs_refuse_is_refused_with_the_readers_message() {
     let text = "jobs = 8\n";
@@ -137,7 +137,7 @@ fn a_refused_value_names_what_the_files_level_gives() {
     assert_eq!(fs::read_to_string(&path).unwrap(), text);
 }
 
-/// a list takes every value, each split at commas as its variable is, and they replace the list;
+/// a list takes every value, each split at commas as its variable is, and they replace the list.
 /// a relative folder is taken from the current folder, and a web address or a bucket stays.
 #[test]
 fn a_list_takes_several_values_and_replaces_the_list() {
@@ -190,7 +190,7 @@ fn a_list_takes_several_values_and_replaces_the_list() {
 }
 
 /// a leading ~ is the home folder, as a shell takes it outside quotes, never a folder named ~
-/// here, and ~ with a name after it is refused; a mirror or push folder that is not there is
+/// here, and ~ with a name after it is refused. a mirror or push folder that is not there is
 /// named, so the change can say so.
 #[test]
 fn a_tilde_is_the_home_folder_and_a_missing_folder_is_named() {
@@ -273,7 +273,8 @@ fn each_value_is_written_as_toml_reads_it() {
     );
 }
 
-/// setting a key to what the file holds writes nothing; taking out a key it does not hold either.
+/// setting a key to what the file holds writes nothing. taking out a key it does not hold writes
+/// nothing either.
 #[test]
 fn a_change_to_what_is_there_writes_nothing() {
     let (_folder, path, var) = settings("settings.toml", Some("jobs = \"16\"\n"));
@@ -387,7 +388,7 @@ fn a_file_that_is_not_toml_is_left_alone() {
     assert_eq!(fs::read_to_string(&path).unwrap(), text);
 }
 
-/// a missing file is made, with its folder, readable only by its owner; one that is there keeps
+/// a missing file is made, with its folder, readable only by its owner. one that is there keeps
 /// its permissions, and a link to it stays a link.
 #[cfg(unix)]
 #[test]

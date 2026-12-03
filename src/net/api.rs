@@ -34,8 +34,8 @@ pub(crate) fn too_large(url: &Url) -> Error {
     ))
 }
 
-/// what data.lock pins of a dataset it pins whole, for a source that may list it in one query:
-/// how many files, and a sum of their paths' hashes, which the same paths give in any order. a
+/// what data.lock pins of a dataset it pins whole, for a source that may list it in one query: how
+/// many files, and a sum of their paths' hashes, which the same paths give in any order. a
 /// listing that leaves a file out, or lists another in its place, gives another pin, but for a
 /// chance of about one in 2^64.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,9 +69,9 @@ pub(crate) trait Api: Sync {
     fn get(&self, url: &Url) -> impl Future<Output = Result<Response, Error>> + Send;
 
     /// a GET that also carries `headers`, as a GraphQL server's guard against cross-site requests
-    /// asks; one the network sets too, as `accept`, takes its place. its answer is kept by the
-    /// link and every header, so one query never gets another's; a test's network that answers by
-    /// link alone may answer as [`Api::get`] does.
+    /// asks. a header the network sets too, as `accept`, is replaced by the one given. its answer
+    /// is kept by the link and every header, so one query never gets another's. a test's network
+    /// that answers by link alone may answer as [`Api::get`] does.
     fn get_with(
         &self,
         url: &Url,
@@ -88,7 +88,7 @@ pub(crate) trait Api: Sync {
     }
 
     /// a GET whose answer, when it is a success, goes through `through` a piece at a time as it
-    /// comes, never held whole, and comes back without its body; any other answer comes back
+    /// comes, never held whole, and comes back without its body. any other answer comes back
     /// whole. a test's network may give the whole body as one piece.
     fn get_through(
         &self,
@@ -117,24 +117,25 @@ pub(crate) trait Api: Sync {
     }
 
     /// how many folders a source's walk of folders may ask `url`'s host for at once, openneuro's,
-    /// drive's or mendeley's: as many as the network lets the host take requests at once, and
-    /// one where it says nothing.
+    /// drive's or mendeley's. it is as many as the network lets the host take requests at once,
+    /// and one where it says nothing.
     fn walk_window(&self, url: &Url) -> usize {
         let _ = url;
         1
     }
 
     /// how many numbered pages of a listing that counts its entries may be asked of `url`'s
-    /// host at once: as many as the network lets the host take requests at once, and one where
-    /// it says nothing.
+    /// host at once. it is as many as the network lets the host take requests at once, and one
+    /// where it says nothing.
     fn pages_window(&self, url: &Url) -> usize {
         let _ = url;
         1
     }
 
-    /// what data.lock pins of the dataset at `resolved`, as its `resolved` names it, where it pins
-    /// every file its source lists, with no select or exclude patterns, and its source may list it
-    /// in one query; none for any other, and for one whose one query this run could not use.
+    /// what data.lock pins of the dataset at `resolved`, as its `resolved` names it. there is a
+    /// pin where data.lock pins every file its source lists, with no select or exclude patterns,
+    /// and its source may list it in one query. there is none for any other, and for one whose
+    /// one query this run could not use.
     fn pinned(&self, resolved: &str) -> Option<Pin> {
         let _ = resolved;
         None
@@ -194,8 +195,8 @@ pub(crate) struct Response {
     pub(crate) status: u16,
     /// where the answer came from, after redirects.
     pub(crate) url: Url,
-    /// the `rel="next"` target of a `Link` header, for listings sent in pages: the next page on
-    /// the origin that answered, or the refusal of one named on another, which a listing never
+    /// the `rel="next"` target of a `Link` header, for listings sent in pages. it is the next page
+    /// on the origin that answered, or the refusal of one named on another, which a listing never
     /// asks, since that host would get this one's request and its key.
     pub(crate) next: Option<Result<Url, Error>>,
     /// how many items a listing sent in parts holds in all, as a `Content-Range` header counts
@@ -598,9 +599,9 @@ impl Net {
             .filter_map(next_link)
             .find_map(|link| answered.join(&link).ok());
         // a next page stays with the server that named it, so a listing cannot send the next
-        // request, with that host's key, to another host, and a page named elsewhere ends the
-        // listing in an error, never short. a mirror's page is the hub's page it stands for, which
-        // goes to the mirror again, as a hub's page it passed on does
+        // request, with that host's key, to another host. a page named elsewhere ends the listing
+        // in an error, never short. a mirror's page is the hub's page it stands for, which goes to
+        // the mirror again, as a hub's page it passed on does
         let next = named.map(|named| {
             let kept = match &endpoint {
                 Some(endpoint) => endpoint
@@ -916,8 +917,8 @@ mod tests {
     }
 
     /// a next page on another origin than the page that named it, by its scheme, its host or
-    /// its port, is never asked, and a listing that reads it stops with both origins named,
-    /// rather than end short.
+    /// its port, is never asked. a listing that reads it stops with both origins named, rather
+    /// than end short.
     #[test]
     fn a_next_page_on_another_origin_is_refused_and_never_asked() {
         for elsewhere in [
@@ -951,7 +952,7 @@ mod tests {
     }
 
     /// a listing through the hugging face mirror goes on with the hub's next page, whether the
-    /// mirror names it at its own address or passes the hub's on, and stops at one elsewhere;
+    /// mirror names it at its own address or passes the hub's on, and stops at one elsewhere.
     /// hugging face's token stays home.
     #[test]
     fn a_mirrors_next_page_is_the_hubs_next_page() {

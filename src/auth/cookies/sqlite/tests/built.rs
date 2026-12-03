@@ -1733,10 +1733,10 @@ fn read(plan: &Plan) -> Result<Vec<Vec<Value>>, super::super::Broken> {
 }
 
 /// the seeds in tests/fixtures/fuzz/cookie-databases are the plans [`seeds`] makes, and each
-/// reaches what it was made for: the reader refuses a page reached twice, a cell listed twice
-/// and an overflow page that leads back to itself, reads a table whose statement is broken or
-/// nests a default 131,070 parentheses deep without a panic, and reads what was left unbent as
-/// it was built.
+/// reaches what it was made for. the reader refuses a page reached twice, a cell listed twice
+/// and an overflow page that leads back to itself. it reads a table whose statement is broken,
+/// or nests a default 131,070 parentheses deep, without a panic. it reads what was left unbent
+/// as it was built.
 #[test]
 fn the_seeds_reach_what_they_were_made_for() {
     for (name, plan) in seeds() {
@@ -1821,8 +1821,8 @@ fn sqlite_value(value: rusqlite::types::ValueRef<'_>) -> Value {
 }
 
 /// what the builder writes is a database SQLite itself opens, finds whole by its own check, and
-/// reads the rows of that the reader is to give, its log's last commit included and what follows
-/// it left out: so the fuzz target bends real databases, not ones only this reader takes.
+/// reads. SQLite gives the rows the reader is to give, its log's last commit included and what
+/// follows it left out. so the fuzz target bends real databases, not ones only this reader takes.
 #[test]
 fn built_databases_read_as_sqlite_reads_them() {
     let plans = [

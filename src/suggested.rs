@@ -49,8 +49,9 @@ pub(crate) fn git(root: &std::path::Path, words: &str) -> String {
 }
 
 /// the project's folder `root` as a git command a person runs next reaches it, quoted for a
-/// shell: none where the run worked in it, `..` and so on from a folder inside it, and whole
-/// after a run given `-C`, which works away from the person, as [`reached`] tells.
+/// shell. it is none where the run worked in that folder, and `..` and so on from a folder inside
+/// it. after a run given `-C`, which works away from the person, it is the whole path, as
+/// [`reached`] tells.
 pub(crate) fn git_root(root: &std::path::Path) -> Option<String> {
     let here = (!ran_elsewhere())
         .then(std::env::current_dir)
@@ -70,8 +71,8 @@ fn reached(root: &std::path::Path, here: Option<&std::path::Path>) -> Option<Str
     }
 }
 
-/// the move of `from` to `to`, each as a command run here names it, between backticks, after
-/// making the folder `to` goes in when it is not there, as no move makes one: after a run given
+/// the move of `from` to `to`, each as a command run here names it, between backticks. it first
+/// makes the folder `to` goes in when it is not there, since no move makes one. after a run given
 /// `-C`, the paths go whole, so the move finds them from the folder the person ran in.
 pub(crate) fn moving(from: &str, to: &str) -> String {
     let named = |path: &str| {
@@ -90,9 +91,10 @@ pub(crate) fn moving(from: &str, to: &str) -> String {
     moving_for(&from, &to, parent.as_deref(), cfg!(windows))
 }
 
-/// [`moving`] of `from` to `to` after making the folder `parent`, when it is missing: for bash,
-/// zsh and fish, `mkdir -p` and `mv` in one line; on windows `mkdir` and `move`, which cmd and
-/// powershell 5.1 both run, as two commands, since neither `&&` nor `;` joins two in both.
+/// [`moving`] of `from` to `to` after making the folder `parent`, when it is missing. for bash,
+/// zsh and fish it is `mkdir -p` and `mv` in one line. on windows it is `mkdir` and `move`, which
+/// cmd and powershell 5.1 both run, as two commands, since neither `&&` nor `;` joins two in
+/// both.
 fn moving_for(from: &str, to: &str, parent: Option<&str>, windows: bool) -> String {
     let word = |path: &str| {
         if windows {
@@ -315,10 +317,11 @@ pub(crate) struct Withheld {
 
 impl Withheld {
     /// `text` with each word [`shell_word`] withheld named by a placeholder, `<file>`, `<folder>`
-    /// or `<name>`, in double quotes, so no shell reads it as a redirection from a file of its
-    /// name, and `--json`'s fix never offers it, and a line for each word no line named yet. a
-    /// placeholder `text` or `others`, the other texts of the same error, hold already, as an
-    /// example does, names another word. marks a name holds outside a command stay as they are.
+    /// or `<name>`, and a line for each word no line named yet. the placeholder is in double
+    /// quotes, so no shell reads it as a redirection from a file of its name, and `--json`'s fix
+    /// never offers it. a placeholder that `text` or `others`, the other texts of the same error,
+    /// already hold, as an example does, names another word. marks a name holds outside a command
+    /// stay as they are.
     pub(crate) fn place<'t>(
         &mut self,
         text: &'t str,
@@ -422,16 +425,18 @@ pub(crate) fn unmarked(text: &str) -> Cow<'_, str> {
 
 /// [`shell_word`] for powershell and cmd on windows, or for bash, zsh and fish. a word starting
 /// with `~` or `=`, which zsh expands, `@`, which powershell splats, or `%`, as fish's `%self`,
-/// is quoted, as is one holding `~` after an `=`, which bash expands as in an assignment. on
-/// windows a word [`safe_on_windows`] is double-quoted, which powershell and cmd both read as
-/// written, and so is one holding a comma, which powershell 5.1 reads as a list and joins again
-/// with its numbers rewritten, or starting with one `-` and holding a dot, where powershell splits
-/// it; a backslash ending it is doubled inside the quotes, since a program reads `\"` as a quote.
-/// any other is withheld between marks for [`withheld`], as a word holding a backtick is on every
-/// system, since a line reads one as the end of the command it is in. elsewhere double quotes
-/// keep a word literal unless it holds `$`, a double quote, `!` (history) or a backslash; then it
-/// is single-quoted, a single quote or backslash escaped outside the quotes, since fish reads a
-/// backslash inside them as an escape.
+/// is quoted. so is one holding `~` after an `=`, which bash expands as in an assignment.
+///
+/// on windows a word that is [`safe_on_windows`] is double-quoted, which powershell and cmd both
+/// read as written. so is one holding a comma, which powershell 5.1 reads as a list and joins
+/// again with its numbers rewritten, or starting with one `-` and holding a dot, where powershell
+/// splits it. a backslash ending it is doubled inside the quotes, since a program reads `\"` as a
+/// quote. any other word is withheld between marks for [`withheld`], as a word holding a backtick
+/// is on every system, since a line reads one as the end of the command it is in.
+///
+/// elsewhere double quotes keep a word literal unless it holds `$`, a double quote, `!` (history)
+/// or a backslash. then it is single-quoted, with a single quote or backslash escaped outside the
+/// quotes, since fish reads a backslash inside them as an escape.
 pub(crate) fn shell_word_for(word: &str, windows: bool) -> Cow<'_, str> {
     // a word holding the marks is withheld everywhere: held raw, the marks would be read as a
     // withheld word's, and any other character in their place names another file. so is one

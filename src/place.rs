@@ -1,4 +1,8 @@
 //! putting cached objects where a project expects them, by reflink, else hardlink, else copy.
+//!
+//! a reflink is a new file that shares the object's blocks until either one changes, a hardlink is
+//! a second name for the object itself, and a copy holds its own bytes. a [`Placer`] remembers
+//! which of these a filesystem refuses, so later files skip them.
 
 #[cfg(unix)]
 mod parents;
@@ -62,8 +66,8 @@ pub(crate) enum Method {
     Copy,
 }
 
-/// each folder a placer roots at that is opened elsewhere: a data folder this run reached through
-/// a link it followed, with the folder found there then.
+/// the data folders that placers are rooted at and open elsewhere. each is a data folder this run
+/// reached through a link it followed, paired with the folder found there then.
 static OPENED_AT: std::sync::Mutex<Vec<(PathBuf, PathBuf)>> = std::sync::Mutex::new(Vec::new());
 
 /// opens every placer rooted at `folder` at `found`, the folder a link on its way led to when the
@@ -128,7 +132,7 @@ pub(crate) struct Placer {
     /// what every clone does instead of asking the filesystem, as a disk that clones would.
     #[cfg(all(test, target_os = "linux"))]
     clone_with: Option<fn(&File, &File) -> io::Result<()>>,
-    /// what a test sees of each new file [`Placer::flush_new`] flushes, just before the flush.
+    /// what a test sees of each new file [`Placer::flush_new`] flushes, right before the flush.
     #[cfg(test)]
     flushing: Option<Box<Flushing>>,
     /// on linux 5.8 and later, the root's filesystem, opened before the first copy so one syncfs
@@ -169,7 +173,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// one file to place; `writable` asks for a writable copy.
+/// one file to place. `writable` asks for a writable copy.
 pub(crate) struct Order {
     pub(crate) object: PathBuf,
     pub(crate) destination: PathBuf,
@@ -234,9 +238,9 @@ enum Step {
     Waiting(StagedLink),
 }
 
-/// whether `error`, from making a link, refuses that link for good, rather than failing for now,
-/// as a full disk does: the disk links nothing, or not across volumes, the object has as many
-/// names as the disk allows, or linux's `protected_hardlinks` or a permission refuses it.
+/// whether `error`, from making a link, refuses that link for good, rather than failing for now as
+/// a full disk does. the disk links nothing, or not across volumes, the object has as many names
+/// as the disk allows, or linux's `protected_hardlinks` or a permission refuses it.
 fn refuses_link(error: &io::Error) -> bool {
     refuses_links(error)
         || crosses_volumes(error)
@@ -310,7 +314,7 @@ impl Unlinked {
 }
 
 /// why files were copied rather than linked, and what lets fetchloom link them, when anything
-/// does: one sentence for a hint, or a warning with its help on a line of its own.
+/// does. it is one sentence for a hint, or a warning with its help on a line of its own.
 #[derive(Debug)]
 pub(crate) struct Because {
     pub(crate) said: String,
@@ -860,11 +864,11 @@ impl Placer {
         Ok(())
     }
 
-    /// has [`Placer::flush_removals`] flush each folder above `path`, a placed file gone already,
-    /// up to the root, as if this run removed it: the run that did may have ended before its
-    /// flush, and the record that forgets it must not outlive a removal a power cut could undo.
-    /// the folder that held it is the first still there. a file outside the root, as one a
-    /// changed data folder left, was removed by no run here.
+    /// has [`Placer::flush_removals`] flush each folder above `path`, a placed file already gone,
+    /// up to the root, as if this run had removed it. the run that did may have ended before its
+    /// flush, and the record that forgets the file must not outlive a removal a power cut could
+    /// undo. flushing starts at the first folder still there that held it. a file outside the
+    /// root, such as one a changed data folder left, was removed by no run here.
     pub(crate) fn gone(&mut self, path: &Path) {
         let Ok((_, parent)) = self.within(path) else {
             return;
@@ -879,11 +883,11 @@ impl Placer {
         }
     }
 
-    /// flushes each folder whose entries [`Placer::remove`] changed and that is still there, so a
-    /// record written next, which forgets what went, never outlives a removal a power cut undid:
-    /// files that came back would be no one's to remove. a folder pruned with them, or put out of
-    /// the way of a file since, goes with the flush of the folder that held it, which removed it;
-    /// any other failure to reach a folder fails the flush.
+    /// flushes each folder whose entries [`Placer::remove`] changed and that is still there. a
+    /// record written next forgets what went, so it must never outlive a removal a power cut
+    /// undid, since files that came back would be no one's to remove. a folder pruned with them,
+    /// or put out of the way of a file since, goes with the flush of the folder that held it,
+    /// which removed it. any other failure to reach a folder fails the flush.
     #[cfg(unix)]
     pub(crate) fn flush_removals(&mut self) -> io::Result<()> {
         for folder in std::mem::take(&mut self.removed_from).iter().rev() {
@@ -927,7 +931,7 @@ impl Placer {
     }
 
     /// opens the plain file at `path` to read through the folders the walk below the root holds,
-    /// never following a link among them or in its place, so a folder swapped for a link once
+    /// never following a link among them or in its place. so a folder swapped for a link once
     /// walked cannot send the read to another file. a link, a folder or a special file in its
     /// place is refused as `InvalidInput`.
     pub(crate) fn open_read(&self, path: &Path) -> io::Result<File> {
@@ -1064,11 +1068,11 @@ impl Placer {
 
     /// links each file `order` names in place to its object, as placing links a new file: a
     /// reflink, else a hardlink, a hardlink first on windows, never a hardlink inside a synced
-    /// folder, and never a copy. each link is made under a hidden name beside its file; once
+    /// folder, and never a copy. each link is made under a hidden name beside its file. once
     /// `holds` says the file holds its object's bytes, the link is renamed over it while
     /// `unchanged` says it still looks as it did, so the file keeps its bytes until the link takes
     /// its name. a linux clone in a batch of many waits for one flush first, as a copy does. the
-    /// first file goes alone to learn what the disk allows; `holds` runs outside the folder
+    /// first file goes alone to learn what the disk allows, and `holds` runs outside the folder
     /// permits, so reading a file holds up no change in its folder.
     pub(crate) fn relink_all(
         &self,
@@ -1526,9 +1530,9 @@ pub(crate) fn run_flushing<T: Sync, R: Send>(
     run_work(items, flushers(items.len(), cap), None, job)
 }
 
-/// runs `job` on every item as [`run_flushing`] does until one fails: no item past the first failure
-/// in the items' order starts, and every item before it finishes, so that failure is among the
-/// results, as when the items run in turn, with at most a few begun past it.
+/// runs `job` on every item as [`run_flushing`] does until one fails. no item past the first
+/// failure in the items' order starts, and every item before it finishes. that failure is among
+/// the results, as when the items run in turn, with at most a few begun past it.
 pub(crate) fn run_flushing_until_failure<T: Sync, R: Send, E: Send>(
     items: &[T],
     cap: Threads,
@@ -1610,9 +1614,9 @@ pub(crate) fn run_hashes_sized<T: Sync, R: Send>(
     )
 }
 
-/// runs `job` on every item as [`run_hashes`] does, `bytes` in all, until one fails: no item past
-/// the first failure in the items' order starts, and every item before it finishes, so that
-/// failure is among the results, as when the items run in turn, with at most a few begun past it.
+/// runs `job` on every item as [`run_hashes`] does, `bytes` in all, until one fails. no item past
+/// the first failure in the items' order starts, and every item before it finishes. that failure
+/// is among the results, as when the items run in turn, with at most a few begun past it.
 pub(crate) fn run_hashes_until_failure<T: Sync, R: Send, E: Send>(
     items: &[T],
     bytes: u64,
@@ -1713,16 +1717,17 @@ fn run_work_indexed<T: Sync, R: Send>(
 }
 
 /// how many files past the one it takes a worker checking files asks the kernel to read, when
-/// they are out of memory: on ext4 over nvme, 256 gave `cache verify` and `status --verify` of
+/// they are out of memory. on ext4 over nvme, 256 gave `cache verify` and `status --verify` of
 /// 10,000 and 100,000 small files 0.32 to 0.41 of their time, where 64 gave 0.41 to 0.46.
 const READ_AHEAD: usize = 256;
 
 /// the path of an item's file, borrowed where the item holds one.
 pub(crate) type FilePath<'a, T> = &'a (dyn for<'x> Fn(&'x T) -> Cow<'x, Path> + Sync);
 
-/// asks the kernel to read the files of `items` the workers take next, so a cold disk has more
-/// reads waiting than there are workers: on each take, those up to [`READ_AHEAD`] past it not
-/// asked for yet. a hint, which reads nothing into the process and takes no thread.
+/// asks the kernel to read the files of `items` that the workers take next, so a cold disk has
+/// more reads waiting than there are workers. on each take, it asks for the files up to
+/// [`READ_AHEAD`] past it that were not asked for yet. it is a hint: it reads nothing into the
+/// process and takes no thread.
 pub(crate) struct ReadAhead<'a, T> {
     items: &'a [T],
     path: FilePath<'a, T>,
@@ -1743,7 +1748,7 @@ impl<'a, T> ReadAhead<'a, T> {
         })
     }
 
-    /// asks for the files past `taken`, the item a worker just took.
+    /// asks for the files past `taken`, the item a worker has taken last.
     pub(crate) fn took(&self, taken: usize) {
         let upto = taken.saturating_add(1 + READ_AHEAD).min(self.items.len());
         let from = self.asked.fetch_max(upto, Ordering::Relaxed).max(taken + 1);
@@ -2226,8 +2231,9 @@ fn publish_flushed<T: Send>(
 }
 
 /// the mode a clone of a file of `permissions` gets: its read and run bits, and its owner's write
-/// bit as asked, never the setuid, setgid or sticky bit, which would let others run a placed file
-/// as its owner, nor a write bit for others, which a co-user may have set on an object they wrote.
+/// bit as asked. it never gets the setuid, setgid or sticky bit, which would let others run a
+/// placed file as its owner. it never gets a write bit for others either, which a co-user may
+/// have set on an object they wrote.
 #[cfg(unix)]
 fn clone_mode(permissions: &Permissions, writable: bool) -> u32 {
     use std::os::unix::fs::PermissionsExt;
@@ -2340,8 +2346,8 @@ fn copy_mode(permissions: &Permissions, writable: bool) -> u32 {
 }
 
 /// [`set_file_writable`] for a file named at `path`, by that name too where windows ignored the
-/// handle: clearing read-only through it leaves a file whose only attribute it was with none,
-/// which windows takes as no change.
+/// handle. clearing read-only through the handle leaves a file whose only attribute it was with
+/// none, which windows takes as no change.
 #[cfg(windows)]
 fn set_named_writable(file: &File, path: &Path, writable: bool) -> io::Result<()> {
     set_file_writable(file, writable)?;
@@ -2351,6 +2357,9 @@ fn set_named_writable(file: &File, path: &Path, writable: bool) -> io::Result<()
     }
     Ok(())
 }
+
+/// bounds each `io::copy` operation so a stop is checked between blocks.
+const BLOCK: usize = 1 << 20;
 
 /// linux copies from file to file inside the kernel, with `copy_file_range`, which a network
 /// filesystem can even run on the server.
@@ -2378,9 +2387,6 @@ fn transfer(mut input: File, mut output: &File, stop: &Stop) -> io::Result<()> {
         _ => overlapped(input, output, stop),
     }
 }
-
-/// bounds each `io::copy` operation so a stop is checked between blocks.
-const BLOCK: usize = 1 << 20;
 
 fn copy_stoppable(mut input: impl Read, mut output: impl Write, stop: &Stop) -> io::Result<()> {
     loop {

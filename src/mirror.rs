@@ -49,9 +49,9 @@ pub(crate) enum Location {
 }
 
 impl Location {
-    /// reads a mirror as a person writes it: text with `s3:` is a bucket, as the `s3_buckets`
-    /// setting writes one, then text with `://` is a web address and anything else a folder, as
-    /// `C:\lab`, a relative one from `base` when given. a [`Refusal`] says what to do.
+    /// reads a mirror as a person writes it. text with `s3:` is a bucket, as the `s3_buckets`
+    /// setting writes one. then text with `://` is a web address, and anything else is a folder,
+    /// as `C:\lab`, a relative one from `base` when given. a [`Refusal`] says what to do.
     pub(crate) fn parse(text: &str, base: Option<&Path>) -> Result<Location, Refusal> {
         let text = text.trim();
         if text

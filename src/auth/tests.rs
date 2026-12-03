@@ -190,7 +190,7 @@ fn a_dataverse_token_goes_only_to_the_installation_it_names() {
 }
 
 /// a host typed for a key keeps its port when that is not 443, and anything else, a login, a
-/// path or a character a shell reads, is refused; the command that saves a dataverse key
+/// path or a character a shell reads, is refused. the command that saves a dataverse key
 /// names that host and the header dataverse reads.
 #[test]
 fn a_typed_host_keeps_its_port_and_nothing_else() {

@@ -1,6 +1,6 @@
 //! the repositories a run asks without a key for files their source shows to a key alone. a
 //! repository answers alike for all its files, so the first such request for one goes alone and
-//! its answer holds for the rest: a refusal refuses them unasked, so they spend none of the
+//! its answer holds for the rest. a refusal refuses them unasked, so they spend none of the
 //! requests a host allows an address, and a file served lets them all go out.
 
 use std::collections::HashMap;

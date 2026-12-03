@@ -86,8 +86,8 @@ pub(crate) fn subfolder<'a>(manifest: &'a Manifest, name: &'a str) -> Option<&'a
 }
 
 /// the folders fetchloom owns in a project: each dataset's, and nothing beside them. a file
-/// fetchloom did not place outside all of them is a person's own, which git sees, and none of
-/// its business; one in a dataset's folder is the person's too, kept, and a difference from
+/// fetchloom did not place outside all of them is a person's own, which git sees and fetchloom
+/// leaves alone. one in a dataset's folder is the person's too, kept, and a difference from
 /// data.lock where the folder's .gitignore keeps it out of git.
 #[derive(Debug, Default)]
 pub(crate) struct Owned {
@@ -248,8 +248,8 @@ fn adding(added: HashSet<&str>) -> impl Fn(&str) -> Patterns + '_ {
     }
 }
 
-/// every file the lock places for data.toml's datasets, archives as `members` recorded them, or
-/// the first clash: datasets may share a folder, never a path. a dataset `fetchloom drop` left
+/// every file the lock places for data.toml's datasets, with archives as `members` recorded them,
+/// or the first clash. datasets may share a folder, never a path. a dataset `fetchloom drop` left
 /// out here places nothing.
 pub(crate) fn plan<'a>(
     manifest: &Manifest,
@@ -355,10 +355,10 @@ fn archives_named(name: &str, source: &Source, locked: &Locked) -> Result<(), Er
 
 /// adds where one dataset's files land in `folder`, an archive standing for the files `members`
 /// says it unpacked to that its table in `filters` keeps. each kept file lands where the whole
-/// archive puts it, so a filter never moves a file; a split archive stands at its first part.
-/// `project.invalid` refuses an archive two glob keys match, an own table whose select matches
-/// none of its files or that keeps none, and a glob key's select matching no file of any archive
-/// it covers, once this machine knows them all.
+/// archive puts it, so a filter never moves a file. a split archive stands at its first part.
+/// `project.invalid` refuses an archive two glob keys match, and an own table whose select
+/// matches none of its files or that keeps none. once this machine knows every archive, it also
+/// refuses a glob key's select that matches no file of any archive it covers.
 pub(crate) fn expand<'a>(
     plan: &mut Plan<'a>,
     dataset: &'a str,
@@ -858,9 +858,9 @@ fn data_named(manifest: &Manifest, dataset: &str, path: &str) -> Option<(String,
     ))
 }
 
-/// the sorted paths below the folder of `locked` that windows or a fat disk cannot store, as
-/// [`name::unportable`] finds them among its files and kept archive members, only to be told,
-/// each with whether it comes out of an archive, which windows then cannot unpack.
+/// the sorted paths below the folder of `locked` that windows or a fat disk cannot store, only to
+/// be told. [`name::unportable`] finds them among its files and kept archive members, each with
+/// whether it comes out of an archive, which windows then cannot unpack.
 pub(crate) fn unportable(
     manifest: &Manifest,
     locked: &Locked,

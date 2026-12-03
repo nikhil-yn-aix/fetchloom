@@ -13,7 +13,8 @@ pub(crate) struct Sides {
     /// the lines outside the conflicts, with each conflict's base where the conflict was.
     pub(crate) base: Option<String>,
     /// [`Sides::base`] without the outside lines of each table a conflict cuts, which zdiff3 may
-    /// have moved: a second reading for when the first does not read, none when it is the same.
+    /// have moved. it is a second reading for when the first does not read, and none when it is
+    /// the same.
     pub(crate) trimmed: Option<String>,
     /// whether every conflict showed git's merge base, as the diff3 and zdiff3 styles do.
     pub(crate) shows_base: bool,
@@ -268,7 +269,7 @@ mod tests {
         );
     }
 
-    /// git 2.43 wrote this when both branches added labels and one other dataset each: the base
+    /// git 2.43 wrote this when both branches added labels and one other dataset each. the base
     /// with zdiff3's moved lines does not read, and the trimmed one leaves out every cut table.
     #[test]
     fn the_base_is_read_again_around_what_zdiff3_moved_out() {

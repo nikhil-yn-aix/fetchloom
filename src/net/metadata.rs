@@ -1,6 +1,6 @@
 //! one ask of a cloud's metadata service at 169.254.169.254, through a client of its own with no
-//! proxy, redirect, cookie or other credential, given up after a wait it is given, so a machine
-//! off that cloud, where nothing answers there, waits no longer.
+//! proxy, redirect, cookie or other credential. the ask is given up after a wait it is given, so
+//! a machine off that cloud, where nothing answers there, waits no longer.
 
 use std::time::{Duration, Instant, SystemTime};
 

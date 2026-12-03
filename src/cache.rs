@@ -1,4 +1,10 @@
 //! the content-addressed cache: one read-only file per object, named by its SHA-256.
+//!
+//! objects live in `objects/`, in fan folders named by the first two hex digits of their hash, so
+//! no one folder holds millions of files. a download first lives in `partial/`, and a finished
+//! file waits in `tmp/` until it is published under its hash. the other folders hold records:
+//! what each url served (`urls/`), what an archive unpacked to (`unpacked/`), which objects were
+//! found changed (`changed/`) and which projects use the cache (`projects/`).
 
 mod blobs;
 mod changed;
@@ -18,6 +24,8 @@ mod urls;
 
 #[cfg(test)]
 mod link_tests;
+#[cfg(test)]
+mod privacy;
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -59,19 +67,19 @@ const FOLDERS: [&str; 10] = [
     "keyed",
 ];
 
-/// the file that keeps spotlight out of the cache on macos, made just before the tag.
+/// the file that keeps spotlight out of the cache on macos, made right before the tag.
 const NEVER_INDEX: &str = ".metadata_never_index";
 
 /// how many times publishing an object starts over when the object or its folder goes missing
-/// under it, before the disk's answers count as contradicting each other.
+/// under it. after that, the disk's answers count as contradicting each other.
 const PUBLISH_TRIES: usize = 8;
 
 /// the files a download's claim keeps open until it takes its name: its lock and its partial
 /// folder.
 pub(crate) const OPEN_PER_CLAIM: u64 = 2;
 
-/// what a system keeps in a folder that holds nothing of a person's: a new disk's lost+found, and
-/// what macos and windows put at a disk's top or in a folder someone looked at.
+/// names a system keeps in a folder, which say nothing of a person's files: lost+found on a new
+/// disk, and what macos and windows put at a disk's top or in a folder someone has looked at.
 const SYSTEM_NAMES: [&str; 7] = [
     "lost+found",
     ".DS_Store",
@@ -86,18 +94,17 @@ const SYSTEM_NAMES: [&str; 7] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tag {
     Whole,
-    /// none yet, in a new folder or one that holds nothing but what [`left_before_tag`] passes.
+    /// no tag yet: the folder is new or holds nothing but what [`left_before_tag`] passes.
     None,
-    /// none, in a cache whose tag is gone, as [`lost_its_tag`] says.
+    /// no tag, because this is a cache whose tag is gone, as [`lost_its_tag`] says.
     Lost,
 }
 
-/// refuses `root` as the cache unless it holds fetchloom's tag, nothing but what a system keeps
-/// there, fetchloom's own state and what a first run stopped before its tag was whole leaves: the
-/// start of the tag and macos's mark against indexing, or only what a cache whose tag is gone
-/// holds, as [`lost_its_tag`] says. gc clears old files from tmp/, and the tag tells backup tools
-/// to skip the whole folder, which a folder of a person's own files must not get, as a home named
-/// by mistake, or a scratch folder whose folders have a cache's names.
+/// refuses `root` as the cache unless it holds fetchloom's tag or only what a cache or a first
+/// run leaves. that is what a system keeps there, fetchloom's own state, the start of the tag and
+/// macos's mark against indexing, or what a cache whose tag is gone holds, as [`lost_its_tag`]
+/// says. gc clears old files from tmp/ and the tag tells backup tools to skip the folder, which
+/// a folder of a person's own files, such as a home named by mistake, must not get.
 fn adoptable(root: &Path) -> io::Result<Tag> {
     if is_cache(root) {
         return Ok(Tag::Whole);
@@ -125,7 +132,7 @@ fn adoptable(root: &Path) -> io::Result<Tag> {
     Ok(Tag::None)
 }
 
-/// the refusal of a folder of other files as the cache, which an empty or a new folder avoids.
+/// the refusal of a folder of other files as the cache. an empty or a new folder avoids it.
 #[derive(Debug)]
 struct Foreign;
 
@@ -146,11 +153,11 @@ pub(crate) fn is_foreign(err: &io::Error) -> bool {
 }
 
 /// whether `root`, a folder without the tag, holds only what a cache holds, so it is a cache whose
-/// tag is gone: a cleaner that deletes old files takes the tag first and leaves the folders, and a
-/// build that made a cache's folders before its tag, stopped between them, leaves one too. every
-/// name at its top is one fetchloom keeps there, objects/ is there, and objects/, tmp/ and
-/// projects/ hold only names fetchloom gives, so a folder with any other name in them, as a
-/// person's notes, is no such cache: the tag makes backup tools skip the folder.
+/// tag is gone. a cleaner that deletes old files takes the tag first and leaves the folders, and
+/// a build that made a cache's folders before its tag and stopped between them leaves one too.
+/// every name at the top must be one fetchloom keeps there, objects/ must exist, and objects/,
+/// tmp/ and projects/ must hold only names fetchloom gives. a folder with any other name in them,
+/// such as a person's notes, is no such cache, since the tag makes backup tools skip the folder.
 fn lost_its_tag(root: &Path) -> bool {
     let entries = |folder: &Path| -> Option<Vec<(String, fs::Metadata)>> {
         let mut found = Vec::new();
@@ -198,8 +205,8 @@ fn lost_its_tag(root: &Path) -> bool {
         })
 }
 
-/// why a run would refuse `root` as the cache, read as it is with nothing created: none for a
-/// cache, an empty folder or one not there yet.
+/// why a run would refuse `root` as the cache, judged as the folder is, with nothing created.
+/// none for a cache, an empty folder or one not there yet.
 pub(crate) fn refused(root: &Path) -> Option<String> {
     crate::error::file_in_the_way(root).or_else(|| {
         Cache::unopened(root.to_path_buf())
@@ -209,8 +216,8 @@ pub(crate) fn refused(root: &Path) -> Option<String> {
 }
 
 /// whether `name` in `root` is what a system keeps in a folder, fetchloom's own state, or what a
-/// first run stopped before its tag was whole leaves: the start of the tag and macos's mark against
-/// indexing.
+/// first run leaves when it stops before its tag is whole: the start of the tag and macos's mark
+/// against indexing.
 fn left_before_tag(root: &Path, name: &std::ffi::OsStr) -> bool {
     SYSTEM_NAMES.iter().any(|system| name == *system)
         || name == NEVER_INDEX
@@ -218,9 +225,10 @@ fn left_before_tag(root: &Path, name: &std::ffi::OsStr) -> bool {
         || own_state(root, name)
 }
 
-/// whether `name` in `root` is the folder fetchloom keeps what it remembers on this machine in,
-/// which windows keeps in the default cache folder, `%LOCALAPPDATA%\fetchloom\state`, so a run with
-/// the cache elsewhere makes it before any cache there: a real folder holding only its files.
+/// whether `name` in `root` is the folder where fetchloom keeps what it remembers on this
+/// machine. on windows that folder is in the default cache folder, `%LOCALAPPDATA%\fetchloom\state`,
+/// so a run with the cache elsewhere makes it before any cache there. it must be a real folder
+/// holding only its files.
 fn own_state(root: &Path, name: &std::ffi::OsStr) -> bool {
     let folder = root.join(name);
     name == crate::machine::STATE
@@ -236,8 +244,8 @@ fn own_state(root: &Path, name: &std::ffi::OsStr) -> bool {
 }
 
 /// whether `root` holds no cache yet: it is missing, or holds no tag and nothing but what
-/// [`left_before_tag`] passes. a command that only reads or frees a cache makes none there, where
-/// another makes one.
+/// [`left_before_tag`] passes. a command that only reads or frees a cache makes none there, while
+/// another command makes one.
 pub(crate) fn absent(root: &Path) -> bool {
     if is_cache(root) {
         return false;
@@ -250,11 +258,11 @@ pub(crate) fn absent(root: &Path) -> bool {
     }
 }
 
-/// what lets others change the files projects place from the cache folder at `root`: it, or a
-/// folder fetchloom writes in inside it that every user may reach, belongs to another user, or
-/// every user may write to it. on windows, where a folder takes its access from the folders above
-/// it, a folder outside the user's profile, unless on a FAT or exFAT drive, which keeps no
-/// permissions to change and is made to be shared.
+/// what lets others change the files projects place from the cache folder at `root`. the cache
+/// folder, or a folder fetchloom writes in inside it that every user may reach, may belong to
+/// another user or be writable by every user. on windows a folder takes its access from the
+/// folders above it, so a cache outside the user's profile counts. it does not count on a FAT or
+/// exFAT drive, which keeps no permissions to change and is made to be shared.
 pub(crate) fn exposed(root: &Path) -> Option<String> {
     #[cfg(unix)]
     {
@@ -264,7 +272,7 @@ pub(crate) fn exposed(root: &Path) -> Option<String> {
     exposed_on(root)
 }
 
-/// [`exposed`] as the user `user` sees it, who `member` says is in a group or not.
+/// [`exposed`] as the user `user` sees it. `member` says whether `user` is in a group.
 #[cfg(unix)]
 fn exposed_as(root: &Path, user: u32, member: &dyn Fn(u32) -> bool) -> Option<String> {
     {
@@ -297,8 +305,8 @@ fn exposed_as(root: &Path, user: u32, member: &dyn Fn(u32) -> bool) -> Option<St
             exposure(inside.uid(), inside.mode(), user, shared(&inside))
                 .map(|what| told(&folder, what))
         });
-        // a fan of objects/ every user may write, as `umask 000` makes them, lets them put any
-        // bytes under an object's name; each member of a team may own some of them
+        // a fan of objects/ that every user may write, as `umask 000` makes them, lets them put
+        // any bytes under an object's name. each member of a team may own some of them
         inner.or_else(|| {
             let objects = root.join("objects");
             if fs::metadata(&objects).ok()?.mode() & 0o001 == 0 {
@@ -337,11 +345,12 @@ fn exposed_on(root: &Path) -> Option<String> {
     }
 }
 
-/// whether users other than this one may write the records of the cache at `root`, its url,
-/// MD5 and unpacked records, so one there may be theirs: its folder is another user's, or its
-/// group or every user may write it, as a group shares a lab's, setgid and writable by the group,
-/// as the clusters guide makes it; or they may enter it, and a folder of its records is another
-/// user's or one they may write.
+/// whether users other than this one may write the cache's records at `root`: its url, MD5 and
+/// unpacked records, so a record there may be theirs. the cache folder counts when it belongs to
+/// another user, or its group or every user may write it. a lab's shared cache is like that,
+/// setgid and writable by the group, as the clusters guide makes it. a folder of records counts
+/// when others may enter the cache folder and that folder belongs to another user or they may
+/// write it.
 #[cfg(unix)]
 fn others_write(root: &Path) -> bool {
     others_write_as(root, run_as())
@@ -386,11 +395,11 @@ fn own_records(_others_write: bool) -> Option<Arc<urls::Shards>> {
     None
 }
 
-/// what keeps the cache at `root`, which its group shares, from staying one the group may add to:
-/// the folders in it that let only their owners write to them, as one another program or an
-/// account outside the group made may, since a run gives the group its write on each folder it
-/// makes there; a few of them named, and how many more. none for a cache that is no group's, whose
-/// folder is not setgid and writable by its group, as the clusters guide makes a lab's.
+/// describes the folders in the cache at `root` that stop its group from adding to it: those that
+/// let only their owners write to them. an account outside the group or another program may have
+/// made them, since a run gives the group its write on each folder it makes. it names a few and
+/// counts the rest, and gives none unless a group shares the cache: its folder is setgid and
+/// writable by its group, as the clusters guide makes a lab's.
 #[cfg(unix)]
 pub(crate) fn unshared(root: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
@@ -425,8 +434,9 @@ pub(crate) fn unshared(root: &Path) -> Option<String> {
     }
 }
 
-/// [`exposed`] for a folder of `owner` with `mode`, as `user` sees it; `shared` when a group
-/// shares it on purpose, so whose it is matters no more than it does to a git repository's group.
+/// [`exposed`] for a folder of `owner` with `mode`, as `user` sees it. `shared` is true when a
+/// group shares the folder on purpose, so whose it is matters no more than it does to a git
+/// repository's group.
 #[cfg(unix)]
 fn exposure(owner: u32, mode: u32, user: u32, shared: bool) -> Option<&'static str> {
     if owner != user && !shared {
@@ -452,8 +462,8 @@ pub(crate) fn entry_owner(path: &Path) -> Option<u32> {
     fs::symlink_metadata(path).ok().map(|found| found.uid())
 }
 
-/// the user `id` in words: its name, else root by name and any other by the number `id -u` gives,
-/// as a container may know no name for a user of the machine it runs on.
+/// the user `id` in words: its name, else `root` for 0 and `user <id>` for any other. a container
+/// may know no name for a user of the machine it runs on.
 #[cfg(unix)]
 pub(crate) fn said_user(id: u32) -> String {
     user_name(id).unwrap_or_else(|| match id {
@@ -462,7 +472,7 @@ pub(crate) fn said_user(id: u32) -> String {
     })
 }
 
-/// the name of the user `id`, as `id -nu` tells it: a cluster's accounts are mostly kept in a
+/// the name of the user `id`, as `id -nu` tells it. a cluster's accounts are mostly kept in a
 /// directory service, which `/etc/passwd` does not list and only the system's own lookup asks.
 #[cfg(unix)]
 fn user_name(id: u32) -> Option<String> {
@@ -480,17 +490,17 @@ fn user_name(id: u32) -> Option<String> {
 }
 
 /// the `id` to ask: the system's own, in a folder of `system`, else the one on the PATH `var`
-/// gives as [`crate::machine::program`] finds every program fetchloom runs: a cloned project can
+/// gives, as [`crate::machine::program`] finds every program fetchloom runs. a cloned project can
 /// hold one in a folder PATH names.
 #[cfg(unix)]
 fn id_program(system: &std::ffi::OsStr, var: crate::machine::Var<'_>) -> Option<PathBuf> {
     crate::machine::installed(system, "id").or_else(|| crate::machine::program(var, "id").ok())
 }
 
-/// why a run as root takes no cache at `root` that another user owns: what it would make there
-/// would be root's, which that user's runs could not change, failing them one hash at a time, as
-/// with each folder of objects/ root made. a cache a group root is in shares is taken, since what
-/// root makes there gets the group's write as any member's work does, and so is a new one.
+/// why a run as root refuses a cache at `root` that another user owns. what root made there would
+/// be root's, so that user's runs could not change it and would fail one hash at a time, as with
+/// each folder of objects/ root made. root takes a cache that a group it belongs to shares, since
+/// what root makes there gets the group's write as any member's work does, and a new cache too.
 pub(crate) fn root_refusal(root: &Path) -> Option<String> {
     #[cfg(unix)]
     {
@@ -512,8 +522,8 @@ pub(crate) fn run_as() -> u32 {
         .unwrap_or_else(made_as)
 }
 
-/// the user the system gives what this process makes, which [`run_as`] leaves as it is: what a
-/// run finds of its own making, it compares with this.
+/// the real user the system gives what this process makes, unlike [`run_as`], which a test may
+/// change. a run compares what it finds of its own making with this.
 #[cfg(unix)]
 pub(crate) fn made_as() -> u32 {
     rustix::process::geteuid().as_raw()
@@ -546,8 +556,9 @@ fn tag_text(root: &Path) -> Option<String> {
     Some(text)
 }
 
-/// whether `root` is a fetchloom cache: it holds the tag fetchloom writes in its cache, perhaps
-/// after the byte order mark some windows tools start a file with, never only a cache's folders.
+/// whether `root` is a fetchloom cache: it holds the tag fetchloom writes in its cache, which may
+/// follow the byte order mark some windows tools start a file with. a cache's folders alone do
+/// not make one.
 pub(crate) fn is_cache(root: &Path) -> bool {
     tag_text(root).is_some_and(|text| {
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
@@ -560,10 +571,10 @@ fn tag_begun(root: &Path) -> bool {
     tag_text(root).is_some_and(|text| TAG.starts_with(&text))
 }
 
-/// writes the tag backup tools look for with `write`, unless `found` is a whole one, before any
-/// folder of the cache, since a folder without it is no cache; true when this call wrote it. a
-/// failed write passes once a whole tag is in place, as another run opening the cache may have
-/// written it meanwhile.
+/// writes the tag backup tools look for, using `write`, unless `found` is a whole tag. it comes
+/// before any folder of the cache, since a folder without it is no cache. it returns true when
+/// this call wrote the tag, and a failed write passes once a whole tag is in place, as another
+/// run opening the cache may have written it meanwhile.
 fn tag(
     root: &Path,
     found: Tag,
@@ -580,8 +591,8 @@ fn tag(
     }
 }
 
-/// makes the folder `path` of the cache at `root` where missing, as [`real_folder`] does: one it
-/// makes gets what `sharing` gives the group the cache is shared with.
+/// makes the folder `path` of the cache at `root` where missing, as [`real_folder`] does. a
+/// folder it makes gets what `sharing` gives the group the cache is shared with.
 fn make_folder(root: &Path, path: &Path, sharing: Sharing) -> io::Result<()> {
     let missing = sharing.is_shared()
         && fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound);
@@ -592,9 +603,9 @@ fn make_folder(root: &Path, path: &Path, sharing: Sharing) -> io::Result<()> {
     Ok(())
 }
 
-/// writes `bytes` over the start of the file at `path`, made if missing, never through a link nor
-/// into a file with another name. a tag a stopped run cut short holds the start of the same bytes,
-/// so the file never holds others, whichever runs write it at once.
+/// writes `bytes` over the start of the file at `path`, making it if missing, and never through a
+/// link or into a file with another name. a tag that a stopped run cut short holds the start of
+/// the same bytes, so the file never holds other bytes, whichever runs write it at once.
 fn write_over(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = open_unfollowed(path, true)?;
     // a co-user of an empty shared cache, where anyone may link any file, could link one of yours
@@ -613,9 +624,9 @@ fn write_over(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 #[cfg(test)]
 thread_local! {
-    /// what a test does once a record's folder in the cache is looked at and before the record is
-    /// renamed, read or removed there, as someone sharing the cache swapping that folder or that
-    /// record for a link meanwhile would, once.
+    /// what a test does, once, after a record's folder in the cache is looked at and before the
+    /// record is renamed, read or removed there. it stands for someone sharing the cache swapping
+    /// that folder or that record for a link meanwhile.
     static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -628,8 +639,8 @@ fn meanwhile() {
     }
 }
 
-/// has `swap` happen once a test's next record or object is looked at, as [`meanwhile`] runs it,
-/// for a test outside the cache's own.
+/// makes `swap` run once when a test's next record or object is looked at, as [`meanwhile`] does.
+/// it is for tests outside the cache's own.
 #[cfg(all(test, unix))]
 pub(crate) fn swap_meanwhile(swap: impl FnOnce() + 'static) {
     MEANWHILE.set(Some(Box::new(swap)));
@@ -662,20 +673,20 @@ pub(crate) fn swapped_once_found() -> bool {
     FOUND.with_borrow(Option::is_none)
 }
 
-/// the room the cache's disk had free as the archives this run unpacks at once began, which they
-/// share, so archives unpacking together never each count on all of it.
+/// the room the cache's disk had free when the archives this run unpacks at once began. they
+/// share it, so archives unpacking together never each count on all of it.
 #[derive(Debug, Default)]
 pub(crate) struct Room {
-    state: std::sync::Mutex<Rooms>,
+    state: std::sync::Mutex<RoomState>,
     /// what a test says the disk has free.
     #[cfg(test)]
     said: Option<u64>,
 }
 
-/// the unpacks running at once, the room the disk had free as the first began, and the whole
-/// blocks they took of it.
+/// the count of unpacks running at once, the room the disk had free when the first began, and the
+/// whole blocks they took of it.
 #[derive(Debug, Default)]
-struct Rooms {
+struct RoomState {
     running: usize,
     free: Option<u64>,
     taken: u64,
@@ -717,13 +728,14 @@ pub(crate) struct Share<'r> {
 }
 
 impl Share<'_> {
-    /// what the disk had free as the first of the unpacks running at once began, none unknown.
+    /// what the disk had free when the first of the unpacks running at once began, none if unknown.
     pub(crate) fn free(&self) -> Option<u64> {
         self.free
     }
 
-    /// takes `more` bytes of the room; false, with them taken still, once the unpacks running at
-    /// once took more than the disk had free, and whether others took any of it.
+    /// takes `more` bytes of the room. the first answer is false once the unpacks running at once
+    /// took more than the disk had free, though the bytes stay taken. the second says whether
+    /// others took any of the room.
     pub(crate) fn take(&self, more: u64) -> (bool, bool) {
         let mut state = self
             .room
@@ -756,28 +768,11 @@ impl Drop for Share<'_> {
     }
 }
 
-impl Cache {
-    /// a part of the room the cache's disk has for one unpack, which archives this run unpacks at
-    /// once share.
-    pub(crate) fn share_room(&self) -> Share<'_> {
-        self.room.share(|| crate::space::free(&self.root))
-    }
-
-    /// this cache, as if its disk had `free` bytes free for unpacking.
-    #[cfg(test)]
-    pub(crate) fn with_free_room(self, free: u64) -> Cache {
-        let room = Arc::new(Room {
-            said: Some(free),
-            ..Room::default()
-        });
-        Cache { room, ..self }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct Cache {
     root: PathBuf,
-    /// the folders under `objects/`, by their hashes' first byte, this run saw to be real folders.
+    /// the folders under `objects/`, by their hashes' first byte, that this run saw to be real
+    /// folders.
     checked: Arc<[AtomicBool; 256]>,
     volume: Arc<Volume>,
     /// downloads waiting for a flush that covers them, shared by every clone.
@@ -786,8 +781,9 @@ pub(crate) struct Cache {
     held: Option<Arc<File>>,
     /// the url records as this run read them, shared by every clone.
     urls: Arc<urls::Shards>,
-    /// in a cache others may write, the records this run's user wrote, kept apart where no one
-    /// else may write, which stand for their bytes as any record does in a cache of one user's.
+    /// in a cache others may write, the records this run's user wrote. they are kept apart where
+    /// no one else may write, and stand for their bytes as any record does in a cache of one
+    /// user's.
     own: Option<Arc<urls::Shards>>,
     /// the room the cache's disk had free for the archives this run unpacks at once.
     room: Arc<Room>,
@@ -800,20 +796,20 @@ pub(crate) struct Cache {
     /// on windows, what removes the cache's files, shared by every clone.
     #[cfg(not(unix))]
     remover: Arc<Remover>,
-    /// whether downloads may lock their claims, which a test turns off to stand for a disk that
+    /// whether downloads may lock their claims. a test turns it off to stand for a disk that
     /// cannot lock files.
     #[cfg(test)]
     locks: bool,
 }
 
 /// whether the object of each SHA-256 in each cache has each MD5 a record there claims for it, as
-/// this run hashed it, so an object is hashed once a run however often a record asks.
+/// this run hashed it. an object is hashed once a run, however often a record asks.
 type Proved = std::collections::HashMap<(PathBuf, Md5, Sha256), bool>;
 static PROVED_MD5S: std::sync::LazyLock<std::sync::Mutex<Proved>> =
     std::sync::LazyLock::new(std::sync::Mutex::default);
 
-/// the placer windows removes the cache's files through, made at the first removal and kept, so
-/// each removal does not open the cache's root and the folders above it again.
+/// the placer windows removes the cache's files through. it is made at the first removal and
+/// kept, so each removal does not open the cache's root and the folders above it again.
 #[cfg(not(unix))]
 #[derive(Default)]
 // it keeps only folder handles, which a panic cannot leave half changed
@@ -860,13 +856,13 @@ pub(crate) struct Validators {
     pub(crate) last_modified: Option<String>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub(crate) date: Option<String>,
-    /// the version an S3 bucket that keeps versions named for the bytes, `x-amz-version-id`.
+    /// the version an S3 bucket that keeps versions gave the bytes, `x-amz-version-id`.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) version: Option<String>,
 }
 
-/// the bytes a link served when they matched the MD5 its source states, and the S3 version they
-/// were, when its bucket keeps versions.
+/// the bytes a link served that matched the MD5 its source states, with their S3 version when the
+/// bucket keeps versions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Stated {
     pub(crate) digest: Sha256,
@@ -920,7 +916,7 @@ impl Cache {
             folder_var(var, "HOME")
                 .map(|home| home.join("Library").join("Caches").join("fetchloom"))
         } else {
-            // the XDG spec has a relative value ignored, which would put a cache in every folder
+            // the XDG spec says to ignore a relative value, which would put a cache in every folder
             folder_var(var, "XDG_CACHE_HOME")
                 .filter(|path| path.is_absolute())
                 .or_else(|| folder_var(var, "HOME").map(|home| home.join(".cache")))
@@ -928,8 +924,9 @@ impl Cache {
         }
     }
 
-    /// opens the cache at `root`, creating its folders. a cache folder it makes is this user's
-    /// alone on unix, as gated datasets land in it; one that exists, as a team's, keeps its own.
+    /// opens the cache at `root`, creating its folders. on unix, a cache folder it makes belongs
+    /// to this user alone, as gated datasets land in it. one that exists, such as a team's, keeps
+    /// its own permissions.
     pub(crate) fn open(root: PathBuf) -> io::Result<Cache> {
         Cache::open_tagging(root, write_over)
     }
@@ -984,7 +981,7 @@ impl Cache {
         })
     }
 
-    /// the cache at `root` as it is, creating nothing, for a dry run: a missing cache or folder
+    /// the cache at `root` as it is, creating nothing, for a dry run. a missing cache or folder
     /// holds nothing, and what [`Cache::open`] refuses is refused here too.
     pub(crate) fn unopened(root: PathBuf) -> io::Result<Cache> {
         match fs::metadata(&root) {
@@ -1080,6 +1077,22 @@ impl Cache {
         self.volume.pretended()
     }
 
+    /// a part of the room the cache's disk has for one unpack. the archives this run unpacks at
+    /// once share the room.
+    pub(crate) fn share_room(&self) -> Share<'_> {
+        self.room.share(|| crate::space::free(&self.root))
+    }
+
+    /// this cache, as if its disk had `free` bytes free for unpacking.
+    #[cfg(test)]
+    pub(crate) fn with_free_room(self, free: u64) -> Cache {
+        let room = Arc::new(Room {
+            said: Some(free),
+            ..Room::default()
+        });
+        Cache { room, ..self }
+    }
+
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
@@ -1089,8 +1102,8 @@ impl Cache {
         self.root.join("objects").join(&hex[..2]).join(&hex[2..])
     }
 
-    /// the newest change, in nanoseconds since 1970, of the folders the objects for `digests`
-    /// would sit in, by one look at each, none of which counts as 0. placing or removing an
+    /// the newest change time, in nanoseconds since 1970, among the folders the objects for
+    /// `digests` would sit in, looking at each once. none found gives 0. placing or removing an
     /// object changes its folder's time, so while this stays the same no object came or went.
     pub(crate) fn newest_folder<'d>(&self, digests: impl IntoIterator<Item = &'d Sha256>) -> u64 {
         let mut fans = [false; 256];
@@ -1109,10 +1122,11 @@ impl Cache {
     }
 
     /// asks the file server afresh what the folders hold that another run's finished download
-    /// lands in, for a download of `url` that is pinned by `sha256` or stated by `md5`: the
-    /// objects and the fan folder of every digest it can name, the records of what the link
-    /// served, and the record of its `md5`. a run that waited for that download calls it before it
-    /// decides the bytes are not there, as a network drive's client may not have heard of them yet.
+    /// lands in, for a download of `url` that is pinned by `sha256` or stated by `md5`. the
+    /// folders are the objects and the fan folder of every digest it can name, the records of what
+    /// the link served, and the record of its `md5`. a run that waited for that download calls it
+    /// before it decides the bytes are not there, as a network drive's client may not have heard
+    /// of them yet.
     pub(crate) fn ask_afresh(&self, sha256: Option<&Sha256>, md5: Option<&Md5>, url: &str) {
         let ask = |folder: &Path| {
             if let Ok(below) = folder.strip_prefix(&self.root) {
@@ -1175,11 +1189,12 @@ impl Cache {
         Some(path)
     }
 
-    /// the object holding `digest`'s bytes, opened to read through its fan folder held from the
-    /// cache's root, never through a link, and judged as [`Cache::find`] judges an object, by the
-    /// file opened: one that also has another name, as a hardlink someone sharing the cache put
-    /// there has, must hash to its name too. `NotFound` when the cache does not hold the bytes,
-    /// `InvalidData` when the file there no longer hashes to its name, which is then marked.
+    /// opens the object holding `digest`'s bytes for reading, through its fan folder held from the
+    /// cache's root and never through a link. it judges the object as [`Cache::find`] does, by
+    /// the file opened, and an object that also has another name, as a hardlink someone sharing
+    /// the cache put there has, must hash to its name too. the error is `NotFound` when the cache
+    /// does not hold the bytes, and `InvalidData` when the file there no longer hashes to its
+    /// name, which is then marked.
     pub(crate) fn open_object(&self, digest: &Sha256, size: Option<u64>) -> io::Result<File> {
         let hex = digest.hex();
         let gone = || io::Error::from(io::ErrorKind::NotFound);
@@ -1205,9 +1220,10 @@ impl Cache {
         Ok(file)
     }
 
-    /// a new object in `staging` with the bytes `source`, a person's file opened without following
-    /// a link, had at the start: cloned where the disk can, else copied, never linked, which would
-    /// seal their file read-only. sealed, and flushed if `flush`, it waits for [`Sealed::publish`].
+    /// imports `source`, a person's file opened without following a link, as a new object in
+    /// `staging` with the bytes the file had at the start. the bytes are cloned where the disk
+    /// can, else copied, and never linked, which would seal the person's file read-only. the
+    /// object is sealed, flushed if `flush`, and waits for [`Sealed::publish`].
     ///
     /// # Errors
     ///
@@ -1249,8 +1265,9 @@ impl Cache {
     }
 
     /// removes an object the cache no longer needs to hold, such as an archive whose files are
-    /// all unpacked, through its fan folder held from the cache's root, so a fan folder someone
-    /// swapped for a link sends the removal nowhere else. files placed from it keep their bytes.
+    /// all unpacked. it goes through the fan folder held from the cache's root, so a fan folder
+    /// someone swapped for a link sends the removal nowhere else. files placed from it keep their
+    /// bytes.
     pub(crate) fn drop_object(&self, digest: &Sha256) -> io::Result<()> {
         match self.remove_inside(&self.object_path(digest)) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1258,9 +1275,9 @@ impl Cache {
         }
     }
 
-    /// `err`, from writing in `folder`, in words that say what to fix: which folder refused and,
-    /// when another user owns it, who, or what unfinished downloads hold of a full disk, none of
-    /// which the system says.
+    /// `err`, from writing in `folder`, explained in words that say what to fix. it names the
+    /// folder that refused and, when another user owns it, who. for a full disk it says what
+    /// unfinished downloads hold. the system says none of this itself.
     pub(crate) fn explained(&self, folder: &Path, err: io::Error) -> io::Error {
         // an error fetchloom built already says what it concerns
         if err.raw_os_error().is_none() {
@@ -1313,16 +1330,16 @@ impl Cache {
         )
     }
 
-    /// the help for `folder`, which refused a write, in a cache a group shares where the folder
-    /// lets the group no write: its owner gives the group its write, as the clusters guide says,
-    /// rather than a member leaving the group's cache.
+    /// the help for `folder`, which refused a write, in a cache a group shares when the folder
+    /// gives the group no write. its owner should give the group its write, as the clusters guide
+    /// says, rather than a member leaving the group's cache.
     fn closed_to_group(&self, folder: &Path) -> Option<String> {
         self.sharing.opening(folder, "the cache")
     }
 
-    /// the owner of `folder`, which refused a write, when it is another user than this run's, and
-    /// where root owns it in this user's own cache, as a container run as root leaves what it
-    /// makes, the help that takes the cache back. a group's cache is no one's to take.
+    /// the owner of `folder`, which refused a write, when that is not this run's user. when root
+    /// owns it in this user's own cache, as a container run as root leaves what it makes, it also
+    /// gives the help that takes the cache back. a group's cache is no one's to take.
     fn denied_by_owner(&self, folder: &Path) -> Option<(String, Option<String>)> {
         #[cfg(unix)]
         {
@@ -1348,8 +1365,8 @@ impl Cache {
         }
     }
 
-    /// what unfinished downloads no run holds take of the cache's disk and how to free it, when
-    /// they take anything: the ones a run holds are its own to finish or delete.
+    /// says what unfinished downloads that no run holds take of the cache's disk and how to free
+    /// it, when they take anything. downloads a run holds are its own to finish or delete.
     pub(crate) fn unfinished_held(&self) -> Option<String> {
         let unfinished = self.unfinished_unheld();
         (unfinished.bytes > 0).then(|| {
@@ -1376,8 +1393,8 @@ impl Cache {
         }
     }
 
-    /// the latest record of what `url` served: this user's own, in a cache others may write, else
-    /// whoever's the cache holds.
+    /// the latest record of what `url` served. in a cache others may write, this user's own
+    /// record comes first, else whichever record the cache holds.
     pub(crate) fn url_record(&self, url: &str) -> Option<UrlRecord> {
         self.own_url_record(url)
             .or_else(|| self.urls.find(&self.root, url))
@@ -1388,10 +1405,10 @@ impl Cache {
         self.own.as_ref()?.find(&self.root, url)
     }
 
-    /// the record of what `url` served, when it may stand for those bytes without their download:
-    /// any in a cache only this user writes; in one others may write, as a group shares a lab's,
-    /// one this user wrote, or else one naming `was`, the bytes data.lock already pins for the
-    /// link, since anyone there may add a record naming bytes of their choosing.
+    /// the record of what `url` served, when it may stand for those bytes without their download.
+    /// in a cache only this user writes, any record may. in one others may write, as a group
+    /// shares a lab's, only a record this user wrote may, or one naming `was`, the bytes data.lock
+    /// already pins for the link. anyone there may add a record naming bytes of their choosing.
     pub(crate) fn vouched_url_record(&self, url: &str, was: Option<&Sha256>) -> Option<UrlRecord> {
         let shared = || self.urls.find(&self.root, url);
         if !self.others_write {
@@ -1403,9 +1420,9 @@ impl Cache {
         }
     }
 
-    /// keeps `record` of what its link served, and in a cache others may write, keeps it apart as
-    /// this user's own too, so it stands for its bytes in their later runs, even where the shared
-    /// records refuse it.
+    /// keeps `record` of what its link served. in a cache others may write, it also keeps the
+    /// record apart as this user's own, so it stands for its bytes in their later runs even where
+    /// the shared records refuse it.
     pub(crate) fn save_url_record(&self, record: &UrlRecord) -> io::Result<()> {
         let shared = self.urls.save(&self.root, record);
         if let Some(own) = &self.own
@@ -1424,7 +1441,7 @@ impl Cache {
             .map(|stated| (stated.digest, stated.size))
     }
 
-    /// [`Cache::stated_md5`], with the S3 version the bytes were. in a cache others may write,
+    /// [`Cache::stated_md5`], with the S3 version of the bytes. in a cache others may write,
     /// where anyone may record any bytes for an MD5, only bytes that have it count.
     pub(crate) fn stated(&self, md5: &Md5, url: &str) -> Option<Stated> {
         let stated = self.recorded_stated(md5, url)?;
@@ -1458,8 +1475,8 @@ impl Cache {
     }
 
     /// in a cache others may write, proves at once on `threads` the MD5 records of the `wanted`
-    /// links that [`Cache::stated`] would prove one at a time, so its later asks find them proved.
-    /// a record no object proves is proved false, as there.
+    /// links, which [`Cache::stated`] would prove one at a time, so its later asks find them
+    /// proved. a record no object proves is proved false, as there.
     pub(crate) fn prove_md5s(&self, wanted: &[(Md5, &str)], threads: crate::threads::Threads) {
         if !self.others_write {
             return;
@@ -1580,7 +1597,7 @@ impl Cache {
         self.replace_file(path, bytes, false)
     }
 
-    /// writes `bytes` to a new file in tmp/ and renames it to `path`, both through folders held
+    /// writes `bytes` to a new file in tmp/ and renames it to `path`. both go through folders held
     /// from the cache's root, so neither goes elsewhere when someone sharing the cache swaps a
     /// folder on the way for a link meanwhile.
     fn replace_file(&self, path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> {
@@ -1690,9 +1707,10 @@ impl Cache {
         })
     }
 
-    /// publishes `source` at `path` unless the object is there, then removes `source`; true when
-    /// new. a file there with other bytes, as an edit through a hardlink leaves, is marked and
-    /// replaced, lest every project place the edit; one that cannot be read stays.
+    /// publishes `source` at `path` unless the object is there, then removes `source`. it returns
+    /// true when the object is new. a file there with other bytes, as an edit through a hardlink
+    /// leaves, is marked and replaced, lest every project place the edit. one that cannot be read
+    /// stays.
     fn link_new(&self, source: &Path, path: &Path, digest: &Sha256, size: u64) -> io::Result<bool> {
         for _ in 0..PUBLISH_TRIES {
             if let Some(new) = self.link_once(source, path, digest, size)? {
@@ -1708,8 +1726,8 @@ impl Cache {
         )))
     }
 
-    /// one try of [`Cache::link_new`]: none when the object or its folder went missing meanwhile,
-    /// which a new try may find as it was.
+    /// one try of [`Cache::link_new`]. it gives none when the object or its folder went missing
+    /// meanwhile, and a new try may find it as it was.
     fn link_once(
         &self,
         source: &Path,
@@ -1790,7 +1808,7 @@ impl Cache {
     }
 }
 
-/// the help for a cache that is read-only for this account, as a lab's shared one may be: it takes
+/// the help for a cache that is read-only for this account, as a lab's shared one may be. it takes
 /// nothing new, so the help names a cache of the person's own.
 pub(crate) const READ_ONLY: &str = "the cache is read-only for you, as a shared cache may be: set FETCHLOOM_CACHE to a folder you may write to, or ask whoever keeps the shared cache to add what you need";
 
@@ -1804,9 +1822,9 @@ pub(crate) fn read_only(err: &io::Error) -> bool {
     }
 }
 
-/// the error for a write to the cache that `err` refused, with [`READ_ONLY`] for a cache that is
-/// read-only for this account, unless `err` says what to fix itself, as for one folder of a cache
-/// a group shares.
+/// the error for a write to the cache that `err` refused. it carries [`READ_ONLY`] when the cache
+/// is read-only for this account, unless `err` already says what to fix, as for one folder of a
+/// cache a group shares.
 pub(crate) fn unwritten(err: &io::Error) -> crate::error::Error {
     let error = crate::error::Error::io("could not write to the cache", err);
     if read_only(err) && crate::error::explained_help(err).is_none() {
@@ -1840,7 +1858,7 @@ fn exclude_native_backup_and_indexing(root: &Path) -> io::Result<()> {
     }
 }
 
-/// hashes the object at `path`, never through a link, which holds `size` bytes when known.
+/// hashes the object at `path`, never through a link. `size` is the object's size when known.
 fn hash_object(path: &Path, size: Option<u64>) -> io::Result<Sha256> {
     let file = read_unfollowed(path)?;
     let size = match size {
@@ -1981,9 +1999,9 @@ pub(crate) mod tests {
         (dir, cache)
     }
 
-    /// a full disk that ran out of files, not bytes, says so, and what needs fewer of them: an
-    /// archive's members kept packed where they were being made. one with bytes run out says the
-    /// disk is full, as before.
+    /// a disk that ran out of files, not bytes, says so and names what needs fewer of them, an
+    /// archive's members kept packed where they were being made. a disk that ran out of bytes
+    /// still says the disk is full.
     #[test]
     fn a_disk_out_of_files_says_so() {
         let (_dir, cache) = cache();
@@ -2021,9 +2039,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// a run with as many files open as the shell allows says so and how to raise the limit, and
-    /// one the whole system refused says to close programs, never that the cache's folder refused
-    /// it. the words survive being explained, as a warning about the cache reads them later.
+    /// a run with as many files open as the shell allows says so and how to raise the limit. a
+    /// run the whole system refused says to close programs, and never says the cache's folder
+    /// refused it. the words survive being explained, as a warning about the cache reads them
+    /// later.
     #[cfg(unix)]
     #[test]
     fn a_run_out_of_open_files_says_which_limit_and_what_to_do() {
@@ -2435,8 +2454,8 @@ pub(crate) mod tests {
         assert!(!tag.exists());
     }
 
-    /// a tag that has another name, as a hardlink a co-user of an empty shared cache put there
-    /// to a file of this user's would, is never written, so the other file stays as it was.
+    /// a tag with another name is never written, so the other file stays as it was. a co-user of
+    /// an empty shared cache could put such a hardlink there to a file of this user's.
     #[test]
     fn a_tag_with_another_name_is_never_written() {
         let dir = tempfile::tempdir().unwrap();
@@ -2457,8 +2476,8 @@ pub(crate) mod tests {
         assert_eq!(fs::read(&mine).unwrap(), b"");
     }
 
-    /// two runs that make one new cache at once: one finds no tag yet, and by the time it lists
-    /// the folder the other has made the whole cache there, its tag first; it opens that cache.
+    /// when two runs make one new cache at once, one finds no tag yet. by the time it lists the
+    /// folder the other has made the whole cache there, tag first, so it opens that cache.
     #[test]
     fn a_cache_another_run_made_since_the_tag_was_read_opens() {
         let dir = tempfile::tempdir().unwrap();
@@ -2507,10 +2526,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// gc clears old files from tmp/ and the tag tells backup tools to skip the whole folder, so a
-    /// folder of someone's own files, as a home folder named by mistake, never becomes the cache,
-    /// even when its folders have a cache's names, as a scratch folder's may, or a cache that lost
-    /// its tag holds a file of a person's.
+    /// a folder of someone's own files, such as a home folder named by mistake, never becomes the
+    /// cache, since gc clears old files from tmp/ and the tag tells backup tools to skip the whole
+    /// folder. that holds even when the folder has a cache's folder names, as a scratch folder may,
+    /// or is a cache that lost its tag and holds a file of a person's.
     #[test]
     fn a_folder_of_other_files_never_becomes_the_cache() {
         let folders: [&[&str]; 8] = [
@@ -2594,7 +2613,7 @@ pub(crate) mod tests {
     }
 
     /// windows keeps fetchloom's state folder in the default cache folder, so a run with the cache
-    /// elsewhere can write it there before any cache: that folder is still no cache yet, and
+    /// elsewhere can write it there before any cache. that folder is still no cache yet, and
     /// becomes the cache with the state kept.
     #[test]
     fn fetchloom_state_alone_leaves_a_folder_free_for_the_cache() {
@@ -2645,10 +2664,10 @@ pub(crate) mod tests {
         assert_eq!(fs::read_to_string(root.join("CACHEDIR.TAG")).unwrap(), TAG);
     }
 
-    /// a folder holding only what a cache holds but no tag is a cache whose tag is gone, as a
-    /// cleaner leaves one, or as a build that made a cache's folders before its tag left one when
-    /// stopped between them: opening it puts the tag back, and reading it as it is writes nothing.
-    /// a scratch folder with a cache's names and files of its own stays refused.
+    /// a folder holding only what a cache holds but no tag is a cache whose tag is gone. a cleaner
+    /// leaves one, and so does a build that made a cache's folders before its tag and stopped
+    /// between them. opening it puts the tag back, and reading it as it is writes nothing. a
+    /// scratch folder with a cache's names and files of its own stays refused.
     #[test]
     fn a_cache_whose_tag_was_deleted_is_told_apart() {
         let (_dir, cache) = cache();
@@ -2688,10 +2707,10 @@ pub(crate) mod tests {
         assert!(!scratch.path().join("CACHEDIR.TAG").exists());
     }
 
-    /// a run as root makes what it makes as root, which the owner of a cache that is another
-    /// user's could not change, so root refuses such a cache before writing there, unless a group
-    /// root is in shares it, which then gets the group's write as any member's work does. root's
-    /// own cache, a new one, and any cache for a run that is not root's are taken.
+    /// a run as root refuses a cache another user owns before writing there, since what it makes
+    /// would be root's and the owner could not change it. it takes a cache that a group root is in
+    /// shares, where what root makes gets the group's write as any member's work does. it also
+    /// takes root's own cache and a new one, and a run that is not root takes any cache.
     #[cfg(unix)]
     #[test]
     fn root_refuses_a_cache_another_user_owns() {
@@ -2720,9 +2739,9 @@ pub(crate) mod tests {
         assert!(root_refusal_as(&root, 0, &none).is_some());
     }
 
-    /// a write refused in a folder another user owns names that owner, root by name, and where root
+    /// a write refused in a folder another user owns names that owner, root by name. where root
     /// owns a folder of this user's own cache, as a container run as root leaves one, the help
-    /// takes the cache back; a folder this user owns is said as it was.
+    /// takes the cache back. a folder this user owns is said as it was.
     #[cfg(unix)]
     #[test]
     fn a_refused_write_names_the_folder_and_its_owner() {
@@ -2795,8 +2814,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// a team's cache may be another member's folder or one their group writes; only the owner
-    /// being someone else or every user writing is told.
+    /// a cache folder that a group shares on purpose may belong to another member or be written by
+    /// the group, and none of that is told. only a folder that belongs to another user outside the
+    /// group, or that every user may write, is told.
     #[cfg(unix)]
     #[test]
     fn a_cache_folder_another_user_owns_or_anyone_writes_is_exposed() {
@@ -2813,9 +2833,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// a folder fetchloom writes in that every user may write, in a cache folder every user may
-    /// enter, lets them change what projects place as much as the cache folder itself would; in a
-    /// cache folder only its owner may enter, it does not.
+    /// a folder fetchloom writes in that every user may write lets them change what projects place
+    /// as much as the cache folder itself would, when every user may enter the cache folder. when
+    /// only the owner may enter the cache folder, it does not.
     #[cfg(unix)]
     #[test]
     fn a_folder_in_the_cache_that_anyone_writes_is_exposed() {
@@ -2843,9 +2863,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// a lab's cache, a setgid folder its group may write and no one else, as the clusters guide
-    /// makes it, is shared on purpose: its members hear nothing of whose it is, while one outside
-    /// that group, or a cache every user may write, still warns.
+    /// a lab's cache is a setgid folder its group may write and no one else, as the clusters guide
+    /// makes it. it is shared on purpose, so its members hear nothing of whose it is, while
+    /// someone outside the group, or a cache every user may write, still gets a warning.
     #[cfg(unix)]
     #[test]
     fn a_cache_a_group_shares_on_purpose_is_not_another_users() {
@@ -2899,10 +2919,10 @@ pub(crate) mod tests {
     }
 
     /// in a cache a group shares, a setgid folder its group may write, every part of the cache
-    /// gives that group what each folder and file it makes gives its owner, whatever the umask,
-    /// and never anything to others; an object stays read-only, and the records a member keeps as
-    /// their own stay theirs alone. it runs under `umask 022` in a process of its own, so the umask
-    /// of the process running the tests stays as it was.
+    /// gives the group what each folder and file it makes gives its owner, whatever the umask. it
+    /// gives nothing to others. an object stays read-only, and the records a member keeps as
+    /// their own stay theirs alone. the test runs under `umask 022` in a process of its own, so
+    /// the umask of the process running the tests stays as it was.
     #[cfg(unix)]
     #[test]
     fn each_part_of_a_groups_cache_shares_what_it_makes() {
@@ -2985,9 +3005,9 @@ pub(crate) mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// what below the cache folder `root` its group, which a root of mode 2770 gives every bit,
-    /// cannot use as the owner can, and what every user may write, sorted. the folder of this
-    /// user's own records must be theirs alone instead.
+    /// lists what below the cache folder `root` the group cannot use as the owner can, and what
+    /// every user may write, sorted. the group is the one a root of mode 2770 gives every bit. the
+    /// folder of this user's own records must instead be theirs alone.
     #[cfg(unix)]
     fn unshared_below(root: &Path) -> Vec<String> {
         use std::os::unix::fs::MetadataExt;
@@ -3033,7 +3053,7 @@ pub(crate) mod tests {
     }
 
     /// in a cache its group shares, each folder only its owner may write keeps the group's other
-    /// members from adding there, so the warning names every one of them, and past three, how many
+    /// members from adding there. the warning names every one of them, and past three, how many
     /// more there are.
     #[cfg(unix)]
     #[test]
@@ -3078,9 +3098,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// in a cache its group shares, a write a folder there refuses that lets the group no write
-    /// says how to give the group its write, for the folder's owner to run, never to leave the
-    /// group's cache; a folder whose owner is this user, who may not write it either, gets both.
+    /// in a cache its group shares, a refused write in a folder that gives the group no write says
+    /// how to give the group its write, for the folder's owner to run. it never says to leave the
+    /// group's cache. a folder whose owner is this user, who may not write it either, gets both.
     #[cfg(unix)]
     #[test]
     fn a_write_a_folder_closed_to_the_group_refuses_says_how_to_open_it() {
@@ -3323,9 +3343,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// a cache on a disk that links files but refuses to remove a read-only one, as `ReFS` on windows
-    /// server 2022 does, still takes a sealed download as a new object, leaving no download behind
-    /// and the object read-only, and drops a second download of the same bytes.
+    /// a cache on a disk that links files but refuses to remove a read-only one, as `ReFS` on
+    /// windows server 2022 does, still takes a sealed download as a new object. it leaves no
+    /// download behind and the object read-only, and it drops a second download of the same bytes.
     #[test]
     fn a_disk_that_links_but_keeps_read_only_files_still_takes_objects() {
         let (dir, mut cache) = cache();
@@ -3368,7 +3388,7 @@ pub(crate) mod tests {
         assert!(source.exists(), "the download is kept for the next run");
     }
 
-    /// a project that last checked its hardlink just before the corruption was found must still
+    /// a project that last checked its hardlink right before the corruption was found must still
     /// learn of it after a repair, while the repaired object itself stays out of doubt.
     #[test]
     fn a_repair_still_tells_projects_checked_before_it() {
@@ -3576,9 +3596,9 @@ pub(crate) mod tests {
         assert_eq!(cache.url_record("https://example.org/other"), None);
     }
 
-    /// a record stands for its bytes in a cache only this user writes; in one a group shares, or
-    /// its group or every user may write, only when it names the pin it is asked with, since
-    /// anyone there may have written it.
+    /// a record stands for its bytes in a cache only this user writes. in a cache a group shares,
+    /// or one its group or every user may write, it does so only when it names the pin it is asked
+    /// with, since anyone there may have written it.
     #[cfg(unix)]
     #[test]
     fn a_record_others_may_have_written_stands_only_for_the_pinned_bytes() {
@@ -3633,8 +3653,8 @@ pub(crate) mod tests {
     }
 
     /// in a cache others may write, a record this user wrote is kept apart, in a folder of `urls/`
-    /// no one else may enter, and stands for its bytes in their later runs as in a cache of their
-    /// own, until gc forgets it with its object; one only in the shared records, as another
+    /// no one else may enter. it stands for its bytes in their later runs as in a cache of their
+    /// own, until gc forgets it with its object. a record only in the shared records, as another
     /// member's is, or once that folder lets others in, stands only for the pin it names.
     #[cfg(unix)]
     #[test]
@@ -3726,8 +3746,9 @@ pub(crate) mod tests {
     }
 
     /// in a cache others may write, MD5 records proved at once answer as records proved one at a
-    /// time as asked do: an honest one, one whose object has another MD5, one whose object is gone,
-    /// each proved before anything asks. a cache only this user writes proves none.
+    /// time as asked do. the cases are an honest record, one whose object has another MD5, and one
+    /// whose object is gone, each proved before anything asks. a cache only this user writes
+    /// proves none.
     #[cfg(unix)]
     #[test]
     fn md5_records_proved_at_once_answer_as_each_proved_alone() {
@@ -3797,9 +3818,10 @@ pub(crate) mod tests {
         assert_eq!(answers[1], answers[0]);
     }
 
-    /// others may write a cache whose folder, or a folder of its records they may reach, every
-    /// user may write, though its group may not, or that another user owns, as the user a run is
-    /// sees it; a folder in a cache only its owner may enter is no one else's.
+    /// others may write the records of a cache when its folder belongs to another user or is
+    /// writable by every user, even if its group may not write it. the same holds for a folder of
+    /// its records that they can reach. this is judged as the user a run is sees it. a folder in
+    /// a cache only its owner may enter is no one else's.
     #[cfg(unix)]
     #[test]
     fn a_cache_another_user_owns_or_every_user_may_write_is_written_by_others() {
@@ -3899,8 +3921,8 @@ pub(crate) mod tests {
     }
 
     /// a run that waited for a download stated only by its MD5 finds the record in the folder of
-    /// its MD5's first byte, and the object in the folder of the digest the record names, both made
-    /// meanwhile by another machine whose making this one's view does not show yet.
+    /// its MD5's first byte. it finds the object in the folder of the digest the record names.
+    /// another machine made both meanwhile, and this one's view does not show them yet.
     #[cfg(all(unix, debug_assertions))]
     #[test]
     fn a_waiter_finds_the_object_an_md5_record_names_where_the_view_is_stale() {
@@ -4063,6 +4085,3 @@ pub(crate) mod tests {
         assert_eq!(mode & 0o777, 0o700);
     }
 }
-
-#[cfg(test)]
-mod privacy;

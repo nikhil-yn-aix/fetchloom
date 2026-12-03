@@ -1,5 +1,5 @@
-//! the certificates a client trusts where the verifier reads a bundle: the system's, else the
-//! mozilla roots fetchloom carries, so a container built without any still downloads.
+//! the certificates a client trusts where the verifier reads a bundle. they are the system's, else
+//! the mozilla roots fetchloom carries, so a container built without any still downloads.
 
 use std::ffi::OsString;
 use std::path::Path;

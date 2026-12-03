@@ -82,9 +82,9 @@ const LISTS: [&str; 8] = [
 ];
 /// the keys that hold true or false.
 const BOOLEANS: [&str; 2] = ["mirrors_only", "web_archives"];
-/// the keys an empty variable clears rather than leaving to the settings file, so blanking where
-/// requests go, what keys sign, where push writes, which folders are read or which a data folder
-/// may link into cannot leave the file's choice in force.
+/// the keys an empty variable clears rather than leaving to the settings file. blanking where
+/// requests go, what keys sign, where push writes, which folders are read, or which folders a
+/// data folder may link into then cannot leave the file's choice in force.
 const CLEARED: [&str; 10] = [
     "allowed_origins",
     "s3_buckets",
@@ -188,15 +188,16 @@ pub(crate) struct File {
     pub(crate) found: bool,
     /// what left the file unread for this run, `--no-config` or `FETCHLOOM_NO_CONFIG`.
     pub(crate) bypassed: Option<&'static str>,
-    /// the usual settings file, there but unread, since `FETCHLOOM_SETTINGS` names another one
-    /// in its place, as a lab's for every account.
+    /// the usual settings file, when it is there but unread because `FETCHLOOM_SETTINGS` names
+    /// another file in its place, such as a lab's file for every account.
     pub(crate) passed_over: Option<PathBuf>,
 }
 
 impl File {
     /// the settings file: the one `FETCHLOOM_SETTINGS` names, else `settings.toml` in fetchloom's
-    /// folder. `usage` when a named file is missing, or holds a key it does not take or a value
-    /// that is not text or a whole number; `local.io` when it cannot be read.
+    /// folder. it fails with `usage` when a named file is missing, holds a key it does not take,
+    /// or holds a value that is not text or a whole number. it fails with `local.io` when the file
+    /// cannot be read.
     pub(crate) fn read(var: Var<'_>) -> Result<File, Error> {
         let (path, named) = located(var);
         let Some(path) = path else {
@@ -496,8 +497,8 @@ pub(crate) struct Settings {
     pub(crate) ask_above: Set<u64>,
     /// the memory a run's buffers aim to stay within: download queues share it.
     pub(crate) memory: Set<u64>,
-    /// the memory budget as set by name, else as the default level gives it, which what no level
-    /// changes is sized from: `most_files` and the archive limits.
+    /// the memory budget as set by name, else as the default level gives it. `most_files` and the
+    /// archive limits, which no level changes, are sized from it.
     steady_memory: u64,
     /// the most workers one local group runs, as the level sets it when `FETCHLOOM_THREADS`
     /// does not, which then caps every group as that variable would.
@@ -534,7 +535,7 @@ pub(crate) struct Settings {
     /// such as hugging face's cache: only read, never written.
     pub(crate) reuse: Set<Vec<crate::reuse::Folder>>,
     /// the folders a project's data folder may be a link into, as a person on a cluster links
-    /// `data` to scratch: one into any other folder stays refused.
+    /// `data` to scratch. a link into any other folder stays refused.
     pub(crate) data_links: Set<Vec<PathBuf>>,
     /// whether a pinned file no source gives any more is asked of software heritage and the
     /// wayback machine.
@@ -700,9 +701,10 @@ impl Settings {
         })
     }
 
-    /// the limits every archive unpacks within: as set, each of at most four archives unpacking at
-    /// once getting a quarter of the memory budget to decompress in, never less than the default
-    /// for one decoder, and that quarter alone for an xz stream's threads.
+    /// the limits every archive unpacks within. one archive's decompressor may take a quarter of
+    /// the memory budget, but never less than the default for one decoder. the threads of an xz
+    /// stream may take that quarter together, without the floor, so a small budget decodes on one
+    /// decoder.
     pub(crate) fn archive_limits(&self) -> crate::archive::Limits {
         let defaults = crate::archive::Limits::default();
         crate::archive::Limits {
@@ -750,9 +752,9 @@ fn budget(machine: Machine) -> Set<u64> {
 }
 
 /// the buffers a run budgets in `room` beside `base`, what it holds without them: a quarter of
-/// the room, from 256 MiB to 4 GiB, but never more than half of what the room leaves past the
-/// base, however small, nor less than [`LEAST_BUFFERS`]. a container a 3,001-file archive filled
-/// with buffers at half its room and the base beside them ended the run.
+/// the room, from 256 MiB to 4 GiB. it is never more than half of what the room leaves past the
+/// base, however small, nor less than [`LEAST_BUFFERS`]. a container that a 3,001-file archive
+/// filled with buffers at half its room, with the base beside them, ended the run.
 fn buffers_in(room: u64, base: u64) -> u64 {
     let half = (room.saturating_sub(base) / 2).max(LEAST_BUFFERS);
     (room / 4)
@@ -949,10 +951,11 @@ fn undo(origin: Origin, key: &str) -> String {
     }
 }
 
-/// how to undo `key`'s bad value from `origin`, as [`undo`] says, and what a run then takes, in
-/// words: what the settings file holds, as `read` takes its text, when a variable set the bad one
-/// over it, else `default`, shown with where it came from, as a level gives it. a file value
-/// `read` refuses comes out too, since unsetting the variable alone would bring it back.
+/// how to undo `key`'s bad value from `origin`, as [`undo`] says, and in words what a run then
+/// takes. that is what the settings file holds, as `read` takes its text, when a variable set the
+/// bad value over it, and otherwise `default`, shown with where it came from, as a level gives
+/// it. a file value `read` refuses comes out too, since unsetting the variable alone would bring
+/// it back.
 fn undone(
     given: &Given<'_>,
     key: &str,
@@ -1021,11 +1024,11 @@ fn count<T: FromStr + PartialOrd + fmt::Display + Copy>(
         })
 }
 
-/// a byte size as a person writes it or fetchloom prints it: a whole or decimal number, then
-/// maybe a unit, in any case and after a space or not: `B`; `K`, `M`, `G`, `T` or `KiB` to `TiB`
-/// for powers of 1024; `KB` to `TB` for powers of 1000. a bare number, which [`sized`] takes
-/// only as 0, is bytes, so `10G`, `10GiB` and `10.0 GiB` are the same and `10GB` is
-/// 10 000 000 000 bytes. none for what is no size.
+/// a byte size as a person writes it or fetchloom prints it: a whole or decimal number, then an
+/// optional unit, in any case and after a space or not. the units are `B`; `K`, `M`, `G`, `T` or
+/// `KiB` to `TiB` for powers of 1024; and `KB` to `TB` for powers of 1000. a bare number, which
+/// [`sized`] takes only as 0, is bytes, so `10G`, `10GiB` and `10.0 GiB` are the same and `10GB`
+/// is 10 000 000 000 bytes. none for what is no size.
 fn bytes_in(text: &str) -> Option<u64> {
     let text = text.trim();
     let end = text
@@ -1059,7 +1062,7 @@ fn bytes_in(text: &str) -> Option<u64> {
 }
 
 /// the bytes `text` gives `named`, or the message for what is no size, or a size of none. a
-/// whole or decimal number with no unit is refused, as 10 meant as 10G would budget 10 bytes;
+/// whole or decimal number with no unit is refused, as 10 meant as 10G would budget 10 bytes.
 /// 0 needs none.
 fn sized(named: &str, text: &str) -> Result<u64, String> {
     let number = text.trim();
@@ -1312,9 +1315,9 @@ fn mirrors(given: &Given<'_>, key: &str) -> Result<Set<Vec<Location>>, Error> {
     })
 }
 
-/// the folders `reuse` lists, in order, each known as hugging face's or kagglehub's cache when it is
-/// where that tool keeps one; unset, the caches of those two that are on this machine, and empty,
-/// none.
+/// the folders `reuse` lists, in order, each known as hugging face's or kagglehub's cache when it
+/// is where that tool keeps one. unset, they are the caches of those two that are on this
+/// machine, and empty, none.
 fn reuse(given: &Given<'_>) -> Result<Set<Vec<crate::reuse::Folder>>, Error> {
     let instead = "/mnt/usb/datasets, put a web server in `mirrors` instead";
     let Some(listed) = folders(given, "reuse", "reads folders on this machine", instead)? else {
@@ -1537,8 +1540,8 @@ enum Untimed {
     Fraction,
 }
 
-/// the seconds `text` gives: a whole or decimal number, then maybe `s`, `min` or `h`, after a
-/// space or not. a decimal must come to whole seconds, as 1.5min does.
+/// the seconds `text` gives: a whole or decimal number, then an optional `s`, `min` or `h`, after
+/// a space or not. a decimal must come to whole seconds, as 1.5min does.
 fn seconds_in(text: &str) -> Result<u64, Untimed> {
     let text = text.trim();
     let end = text

@@ -112,7 +112,7 @@ async fn a_slow_servers_bytes_go_to_the_writer_a_second_after_they_came() {
     assert!(handed.record, "the writer records them at once");
 }
 
-/// a server that sends a byte every 2 s is never silent for the 5 s timeout, yet a window as
+/// a server that sends a byte every 2 s is never silent for the 5 s timeout. yet a window as
 /// long as the timeout that moves less than 1 KiB fails the try as a silence does, keeping the
 /// bytes it counted. a slow body that moves more goes on.
 #[tokio::test(start_paused = true)]
@@ -590,8 +590,8 @@ fn a_part_of_a_file_of_another_length_never_joins_the_bytes_kept() {
 }
 
 /// a server that stated a length its body never reached, then answers the request for the rest
-/// with a 416 saying the bytes kept are all of the file, contradicts itself: no answer it gives
-/// can tell which length is the file's, so the download fails at once, saying so, and drops the
+/// with a 416 saying the bytes kept are all of the file, contradicts itself. no answer it gives
+/// can tell which length is the file's. so the download fails at once, saying so, and drops the
 /// bytes no later run could finish, instead of fetching them again try after try.
 #[test]
 fn a_server_that_states_two_lengths_fails_the_download_at_once() {
@@ -675,9 +675,9 @@ fn a_fresh_request_answered_416_is_refused() {
     assert_eq!(asked.lock().unwrap().len(), 1);
 }
 
-/// leaves what a run killed once every byte of `body` from `url` arrived, before the file took
-/// its name, leaves: the bytes and a record naming them all, of a file `length` long, sealed for
-/// publication when `sealed`.
+/// leaves in the cache what a run killed after every byte of `body` from `url` arrived, and before
+/// the file took its name, would leave. that is the bytes and a record naming them all, of a file
+/// `length` long, sealed for publication when `sealed`.
 fn kept_whole(
     cache: &Cache,
     url: &Url,
@@ -704,11 +704,11 @@ fn kept_whole(
     }
 }
 
-/// a server that ignores the range answers the request for the rest of a part kept whole with the
-/// whole file. one of the version the part is, as long as it, says the part is all of it, as a
-/// pin that checks it once it is in does with no request at all when it states the size; the
-/// part is put in place with no byte fetched again. a whole file of another version is the file
-/// now.
+/// when a part is kept whole and the server ignores the range and sends the whole file, a whole
+/// file of the same version and the same length proves the part is all of it. a pin that checks
+/// the file once it is in proves it with no request at all when it states the size. either way
+/// the part is put in place with no byte fetched again. a whole file of another version is the
+/// file now.
 #[test]
 fn a_whole_answer_as_long_as_a_part_kept_whole_finishes_it() {
     let body = pattern(0, (1 << 20) + 7);
@@ -759,9 +759,9 @@ fn a_whole_answer_as_long_as_a_part_kept_whole_finishes_it() {
     }
 }
 
-/// leaves what a run killed before it recorded any of `bytes` from `url` leaves, as a small file
-/// all of whose bytes came does, or any file in its first second: the bytes and no record of
-/// them, sealed for publication when `sealed`.
+/// leaves in the cache what a run killed before it recorded any of `bytes` from `url` would
+/// leave. a run does this for a small file whose bytes all came, or for any file in its first
+/// second. that is the bytes and no record of them, sealed for publication when `sealed`.
 fn unrecorded_part(cache: &Cache, url: &Url, pinned: Option<&Sha256>, bytes: &[u8], sealed: bool) {
     let Claim::Owned(partial) = cache.claim_pinned(url.as_str(), pinned).unwrap() else {
         panic!("nothing else holds the download");
@@ -1283,9 +1283,9 @@ fn ranged(total: u64, tagged: bool) -> (Url, Ranges) {
     (url, asked)
 }
 
-/// a resume goes on past the ranges an earlier split kept, asking only for the gaps between them,
-/// in order and each up to where the next kept range starts, so no kept byte comes again, when
-/// this run does not split, here with splitting off as `FETCHLOOM_SPLIT=false` turns it. a kept
+/// a resume that does not split, here with splitting off as `FETCHLOOM_SPLIT=false` turns it,
+/// still goes on past the ranges an earlier split kept. it asks only for the gaps between them,
+/// in order and each up to where the next kept range starts, so no kept byte comes again. a kept
 /// range that no longer hashes as recorded is asked for with the rest, in one more request.
 #[test]
 fn a_resume_that_does_not_split_fetches_only_the_gaps() {
@@ -1328,9 +1328,9 @@ fn a_resume_that_does_not_split_fetches_only_the_gaps() {
     }
 }
 
-/// a record whose first kept range starts where its prefix ends, as no run writes but a damaged
-/// record or one another user of a shared cache wrote can hold, never puts the bytes the answer
-/// brings for that range anywhere else: the answer covers it, so it is not kept.
+/// a record whose first kept range starts exactly where its prefix ends can only come from damage
+/// or from another user of a shared cache, since no run writes one. the bytes the answer brings
+/// for that range are never put anywhere else: the answer covers it, so it is not kept.
 #[test]
 fn a_kept_range_at_the_prefix_is_left_to_the_answer() {
     let total = 3000;
@@ -1417,8 +1417,8 @@ fn a_stop_before_an_answer_counts_the_ranges_kept_past_the_prefix() {
 }
 
 /// a part answering an `If-Range` that leaves off the `ETag` its whole answer sent continues the
-/// version the request named, as `starting_offset` takes it, so the range a split kept past the
-/// prefix is kept too and only the gaps come: one answer, one verdict.
+/// version the request named, as `starting_offset` takes it. so the range a split kept past the
+/// prefix is kept too and only the gaps come.
 #[test]
 fn a_part_that_names_no_version_keeps_the_ranges_a_split_kept() {
     let total = 3000;
@@ -1476,7 +1476,7 @@ fn no_such_host() -> io::Error {
 }
 
 /// a host this run already reached that stops resolving, as on a mac whose wifi drops, waits for
-/// the network like any lookup that failed for now, while a name that never resolved fails at once.
+/// the network like any lookup that failed for now. a name that never resolved fails at once.
 #[test]
 fn a_known_host_that_stops_resolving_waits_while_a_typo_fails_at_once() {
     let (served, asked) = serve(vec![
@@ -1739,7 +1739,7 @@ fn a_changed_file_asked_before_its_claim_downloads_in_one_request() {
     assert!(asked[1].contains("if-none-match: \"e1\""), "{}", asked[1]);
 }
 
-/// an answer with a body, asked for before the claim, waits for the claim before it writes and
+/// an answer with a body, asked for before the claim, waits for the claim before it writes. it
 /// lets its slot go before the wait, since the run holding the claim may be this one and need it.
 #[test]
 fn a_changed_file_waits_for_the_claim_with_its_slot_free() {
@@ -2083,7 +2083,7 @@ fn kept_part(cache: &Cache, url: &Url, body: &[u8], received: usize) {
 
 /// a server that ignores the range answers a resume with the whole file, and starting over may
 /// ask a question first, of its size or of room. a no, a stop at it or no one to ask leaves the
-/// bytes an earlier run kept as they were, as "nothing changed" says, so the next run whose
+/// bytes an earlier run kept as they were, as "nothing changed" says. so the next run whose
 /// server sends the rest goes on from them.
 #[test]
 fn a_start_over_refused_at_its_question_keeps_the_bytes_kept() {
@@ -2601,7 +2601,7 @@ fn a_body_of_unstated_length_stops_past_the_pinned_size() {
     );
 }
 
-/// a body of no stated length ends where its connection does, so one that ends before the size a
+/// a body of no stated length ends where its connection does. one that ends before the size a
 /// pin states was cut on its way, and goes on from there as any other cut body does.
 #[test]
 fn a_body_of_unstated_length_cut_before_the_pinned_size_resumes() {

@@ -1,11 +1,12 @@
 //! what the group a cache is shared with gets of what a run makes there. a lab's cache is a
-//! setgid folder its group may write, and the usual `umask 022` would give each folder a run makes
-//! there to its owner alone, so the rest of the group could not add to it. so each folder and
-//! file a run makes in such a cache gives the group what it gives its owner, as far as the
-//! cache's root gives the group, whatever the umask, as git's `core.sharedRepository = group`
-//! does: folders the group may add to, files it may read, and write where their owner may. an
-//! object, read-only for its owner, stays read-only. nothing is ever given to users outside the
-//! group.
+//! setgid folder its group may write. the usual `umask 022` would give each folder a run makes
+//! there to its owner alone, so the rest of the group could not add to it.
+//!
+//! so each folder and file a run makes in such a cache gives the group what it gives its owner, as
+//! far as the cache's root gives the group, whatever the umask, as git's
+//! `core.sharedRepository = group` does. folders are ones the group may add to, and files are
+//! ones it may read and write where their owner may. an object, read-only for its owner, stays
+//! read-only. nothing is ever given to users outside the group.
 
 use std::fs::File;
 use std::path::Path;
@@ -64,8 +65,8 @@ impl Sharing {
         }
     }
 
-    /// gives the group the cache is shared with what `handle`, of a folder or file this run just
-    /// made in the cache, gives its owner, as far as the root gives the group. one that another
+    /// gives the group the cache is shared with what `handle`, of a folder or file this run made
+    /// in the cache, gives its owner, as far as the root gives the group. one that another
     /// user owns, or that another group has, as below a folder someone took the setgid bit from,
     /// gets nothing. a failure leaves it as the umask made it, which the next run warns of for a
     /// folder.
@@ -92,7 +93,7 @@ impl Sharing {
         let _ = (self, handle);
     }
 
-    /// [`Sharing::share`] of the folder `path` this run just made below the cache's `root`,
+    /// [`Sharing::share`] of the folder `path` this run made below the cache's `root`,
     /// reached from the root without following a link.
     pub(crate) fn share_folder(self, root: &Path, path: &Path) {
         #[cfg(unix)]
@@ -106,7 +107,7 @@ impl Sharing {
         let _ = (self, root, path);
     }
 
-    /// [`Sharing::share`] of the plain file at `path` this run just made, opened without
+    /// [`Sharing::share`] of the plain file at `path` this run made, opened without
     /// following a link.
     pub(crate) fn share_file(self, path: &Path) {
         if self.is_shared()
@@ -117,7 +118,7 @@ impl Sharing {
     }
 
     /// makes the folders missing from `root` down to the folder `below` it, as a folder mirror a
-    /// group shares needs them, opening each without following a link and giving the group what
+    /// group shares needs them. it opens each without following a link and gives the group what
     /// [`Sharing::share`] gives of each one made. nothing for a folder no group shares.
     ///
     /// # Errors
@@ -207,9 +208,9 @@ pub(super) fn in_group(id: u32) -> bool {
 mod tests {
     use super::*;
 
-    /// a root that is setgid and its group may write shares the cache with that group, when this
-    /// user is in it, and gives it no more than its own bits for the group; what it gives others
-    /// gives others nothing.
+    /// a root that is setgid and that its group may write shares the cache with that group when
+    /// this user is in it. the group gets no more than the root's own bits for the group, and
+    /// others get nothing.
     #[test]
     fn a_setgid_root_its_group_may_write_shares_the_cache() {
         let member = |id: u32| id == 20;
@@ -231,9 +232,9 @@ mod tests {
         );
     }
 
-    /// the group gets each bit the owner has, as far as the root's bits go: a folder the group
-    /// may add to, a file it may read, and write where the owner may, an object read-only for
-    /// everyone; what others have stays as the umask gave it.
+    /// the group gets each bit the owner has, as far as the root's bits go. that means a folder
+    /// the group may add to, a file it may read and write where the owner may, and an object
+    /// read-only for everyone. what others have stays as the umask gave it.
     #[test]
     fn the_group_gets_what_the_owner_has_as_far_as_the_root_goes() {
         let cases = [

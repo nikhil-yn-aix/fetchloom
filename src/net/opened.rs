@@ -1,5 +1,5 @@
-//! when a request's connection opened, so its wait for an answer counts from then: a connection
-//! gets the connect time to open, and the answer the run's timeout after it.
+//! when a request's connection opened, so its wait for an answer counts from then. a connection
+//! gets the connect time to open, and the answer gets the run's timeout after it.
 
 use std::future::Future;
 use std::pin::Pin;

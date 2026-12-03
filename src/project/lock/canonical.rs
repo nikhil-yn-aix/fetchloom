@@ -1,4 +1,4 @@
-//! a fast reader for data.lock’s writer shape, optionally accepting comments around it.
+//! a fast reader for data.lock's writer shape, optionally accepting comments around it.
 //! other TOML returns none, so the general reader retains its validation and exact errors.
 
 use std::borrow::Cow;
@@ -15,8 +15,8 @@ pub(super) fn read(text: &str, comments: bool) -> Option<Vec<Parsed>> {
     read_only(text, comments, &|_| true)
 }
 
-/// the datasets `text` gives in the exact form [`super::Lock::render`] writes, either line
-/// ending; `comments` also allows blank lines and TOML comments. a source `keep` refuses is
+/// the datasets `text` gives in the exact form [`super::Lock::render`] writes, with either line
+/// ending. `comments` also allows blank lines and TOML comments. a source `keep` refuses is
 /// read with no files, their lines passed over unread where they cannot hide a line of the lock.
 pub(super) fn read_only(
     text: &str,

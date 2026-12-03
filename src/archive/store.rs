@@ -34,8 +34,8 @@ const MOST_WRITERS: usize = 8;
 /// the most threads that write and publish an archive's members in a cache on btrfs, where every
 /// create, link and unlink queues on the subvolume's tree lock. writing and flushing 10,000 new
 /// members of 4 KiB took 563 ms on one thread, 496 on two, 487 on three and 497 to 524 on four to
-/// eight, while publishing them took 390 ms on one and 409 to 439 on two to eight: three writes
-/// fastest, and publishes little slower than one.
+/// eight. publishing them took 390 ms on one thread and 409 to 439 on two to eight. so three
+/// threads write fastest, and publishing is little slower than with one.
 #[cfg(target_os = "linux")]
 const BTRFS_STORE_THREADS: usize = 3;
 
@@ -61,9 +61,9 @@ thread_local! {
 }
 
 /// hands each sealed member of [`EARLY_FROM`] bytes or more to one thread that starts its
-/// write-back, which can wait while the disk is busy, so no writer waits on it and the members
-/// read meanwhile do not pile up in memory. a member offered while that thread is behind is let
-/// be: it is only advice, and the archive's flush writes it either way.
+/// write-back. that call can wait while the disk is busy, so no writer waits on it and the members
+/// read meanwhile do not pile up in memory. a member offered while that thread is behind is left
+/// alone, since it is only advice and the archive's flush writes it either way.
 struct Advice(Mutex<Option<SyncSender<File>>>);
 
 impl Advice {
@@ -517,7 +517,7 @@ fn flushing_ahead<'scope>(
 }
 
 /// flushes the cache's filesystem whenever more members than are flushed one by one were written
-/// since the last flush, until `done`: on xfs a flush of many new files allocates their blocks
+/// since the last flush, until `done`. on xfs a flush of many new files allocates their blocks
 /// one file at a time, so the flush after the last member then finds little left to write.
 #[cfg(target_os = "linux")]
 fn flush_ahead(
@@ -800,7 +800,7 @@ mod tests {
     }
 
     /// a flush ahead waits until more members than are flushed one by one were written since the
-    /// last flush, and keeps the error a flush reports, which the flush after the last member
+    /// last flush. it keeps the error a flush reports, which the flush after the last member
     /// would not report again.
     #[cfg(target_os = "linux")]
     #[test]

@@ -1,4 +1,4 @@
-//! archives cut into parts, as `split` and 7-Zip cut `scans.zip.001` to `.003`, which read in
+//! archives cut into parts, as `split` and 7-Zip cut `scans.zip.001` to `.003`. the parts read in
 //! order are the archive. rar volumes and spanned zips, which only their tools join, stay packed.
 
 use std::collections::HashMap;

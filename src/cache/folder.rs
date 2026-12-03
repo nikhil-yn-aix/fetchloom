@@ -1,6 +1,6 @@
-//! a folder of the cache held open from the cache's root without following a link, so the files
+//! a folder of the cache, held open from the cache's root without following a link. the files
 //! made, opened, renamed and removed in it stay in it, whatever anyone who can write the cache
-//! puts at its name meanwhile. unix holds a handle; windows reaches the folder by its path, with
+//! puts at its name meanwhile. unix holds a handle. windows reaches the folder by its path, with
 //! the folders from the cache's root down to it held, so none is renamed or replaced meanwhile.
 
 use std::fs::File;
@@ -371,7 +371,7 @@ fn linked(path: &Path) -> io::Error {
 }
 
 /// opens a file with `open`, or where it is missing makes it with `make`, which must refuse a
-/// taken name: a writer whose make is refused, as another writer made the file in between, opens
+/// taken name. a writer whose make is refused, as another writer made the file in between, opens
 /// that file. two saves into one url shard at once failed as not found on macos while each opened
 /// the shard's lock file with one call that creates it. each step is tried a few times at most.
 fn open_or_make(
@@ -505,9 +505,9 @@ mod tests {
 
     use super::*;
 
-    /// a record file with a second name, as a co-user's hardlink to someone's own file would give
-    /// where the system lets anyone link any file, as windows does, is never opened to write, so
-    /// no record lands in that file; reading it is harmless.
+    /// a record file with a second name is never opened to write, so no record lands in that file.
+    /// a co-user's hardlink to someone's own file gives it a second name where the system lets
+    /// anyone link any file, as windows does. reading it is harmless.
     #[test]
     fn a_record_with_a_second_name_is_never_written() {
         let dir = tempfile::tempdir().unwrap();
@@ -528,9 +528,9 @@ mod tests {
         assert!(urls.read_file("0.log").is_ok());
     }
 
-    /// on windows, where the cache's folders are reached by path, the folders from the cache's root
-    /// down to a folder of it stay held while it is open, so no one renames one and puts a junction
-    /// in its place.
+    /// on windows, the cache's folders are reached by path. the folders from the cache's root
+    /// down to a folder of it stay held while it is open, so no one renames one and puts a
+    /// junction in its place.
     #[cfg(windows)]
     #[test]
     fn a_folder_of_the_cache_cannot_be_swapped_while_it_is_open() {

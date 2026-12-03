@@ -1,10 +1,11 @@
-//! what this cache's downloads proved of git's blobs: for a blob of a repository, the object a
-//! download brought whose bytes have the blob's id. a record is kept as a url record is, under a
-//! key of the repository and the id, so gc forgets it once the object is gone. in a cache others
-//! may write it stands for the blob only while the object's bytes still have that id, so one
-//! someone sharing the cache wrote never stands for other bytes; in a cache only this user writes,
-//! a relock takes it unread while its object is intact and no doubt touches it, as a url record
-//! stands there.
+//! what this cache's downloads proved about git's blobs: for a blob of a repository, the object a
+//! download brought whose bytes have the blob's id. a record is kept like a url record, under a
+//! key of the repository and the id, so gc forgets it once the object is gone.
+//!
+//! in a cache others may write, a record stands for the blob only while the object's bytes still
+//! have that id, so a record someone sharing the cache wrote never stands for other bytes. in a
+//! cache only this user writes, a relock takes a record unread while its object is intact and no
+//! doubt touches it, as it does a url record.
 
 use std::collections::HashMap;
 use std::io;
@@ -13,9 +14,9 @@ use super::{Cache, UrlRecord, Validators};
 use crate::digest::{BlobId, Sha256};
 use crate::stop::Stop;
 
-/// the key of the record of blob `id` of `repository`, which no url or other record's key takes.
-/// a blob of another repository is never this one's, whatever its id, as a fork's or one made to
-/// collide with it.
+/// the key of the record of blob `id` of `repository`. no url or other record's key matches it.
+/// a blob of another repository is never this one's, whatever its id, even a fork's or one made
+/// to collide with it.
 fn key(repository: &str, id: &BlobId) -> String {
     format!("git {repository} blob {id}")
 }
@@ -29,8 +30,8 @@ impl Cache {
     }
 
     /// whether the cache holds the object for `sha256`, of `size` bytes, and its bytes are the
-    /// blob `id`: a git-lfs file's by the pointer git keeps for them, which their SHA-256 and
-    /// size make, any other's by hashing them as git does.
+    /// blob `id`. a git-lfs file is identified by the pointer git keeps for it, which its SHA-256
+    /// and size make, and any other file by hashing its bytes as git does.
     ///
     /// # Errors
     ///
@@ -51,9 +52,9 @@ impl Cache {
         Ok(super::object::blob_id_of(&path, size, stop)? == Some(*id))
     }
 
-    /// the doubt marks a relock looks at the cache's own blob records by, so a record may stand
-    /// for its object unread: none in a cache others may write, where anyone may have written
-    /// one, or where the marks cannot be read, so every record's object is read.
+    /// the doubt marks that a relock checks the cache's own blob records against, so a record may
+    /// stand for its object unread. none in a cache others may write, where anyone may have
+    /// written a record, or where the marks cannot be read. every record's object is then read.
     pub(crate) fn blob_marks(&self) -> Option<HashMap<Sha256, u64>> {
         if self.others_write {
             return None;
@@ -62,10 +63,11 @@ impl Cache {
     }
 
     /// whether the cache's own record of a blob stands for the object for `sha256`, of `size`
-    /// bytes, unread, by `marks` from [`Cache::blob_marks`]. the record is this user's
-    /// download's proof, so an object that no doubt in `marks` or its look touches is the blob,
-    /// as placing trusts it, and one gone or of another size is none; none when a doubt touches
-    /// it, so its bytes are read as [`Cache::holds_blob`] reads them.
+    /// bytes, unread, judged by `marks` from [`Cache::blob_marks`]. the record is the proof of
+    /// this user's download, so an object that neither a doubt in `marks` nor its own look
+    /// touches is the blob, as placing trusts it. an object gone or of another size is not, and
+    /// the answer is none when a doubt touches it, so its bytes are read as [`Cache::holds_blob`]
+    /// reads them.
     pub(crate) fn recorded_blob_stands(
         &self,
         sha256: &Sha256,
@@ -83,7 +85,7 @@ impl Cache {
     }
 
     /// records that the object for `sha256`, of `size` bytes, holds blob `id` of `repository`,
-    /// once [`Cache::holds_blob`] proves it; says whether it did.
+    /// once [`Cache::holds_blob`] proves it. it says whether the object did.
     ///
     /// # Errors
     ///
@@ -197,12 +199,12 @@ mod tests {
         assert_eq!(cache.blob_record(SURVEY, &rows_id), found);
     }
 
-    /// an upgrade of a git folder read back every unchanged file to prove its blob record. in a
-    /// cache only this user writes records in, a record stands for its intact object unread, as
-    /// placing trusts one: an object no one may read, which a read finds no blob in, shows no read
-    /// was made. one of another size or gone is no blob; an object a mark or its own look puts in
-    /// doubt, as one made writable, is left to be read, and in a cache others may write no record
-    /// stands unread.
+    /// an upgrade of a git folder once read back every unchanged file to prove its blob record. in
+    /// a cache only this user writes records in, a record stands for its intact object unread, as
+    /// placing trusts one. an object no one may read, which a read would find no blob in, shows
+    /// that no read was made. an object of another size or gone is no blob. an object that a mark
+    /// or its own look puts in doubt, such as one made writable, is left to be read, and in a
+    /// cache others may write no record stands unread.
     #[cfg(unix)]
     #[test]
     fn a_record_of_this_users_own_stands_for_an_intact_object_unread() {

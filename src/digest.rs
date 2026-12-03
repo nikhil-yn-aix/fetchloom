@@ -1,6 +1,6 @@
-//! SHA-256, a file's identity in the cache and in `data.lock`, MD5, which some sources state
-//! and which is checked, never trusted as an identity, and git's blob ids, which a repository's
-//! tree states.
+//! the hashes fetchloom computes: SHA-256, a file's identity in the cache and in `data.lock`; MD5,
+//! which some sources state and which is checked, never trusted as an identity; and git's blob
+//! ids, which a repository's tree states.
 
 use std::fmt;
 use std::fs::File;
@@ -19,7 +19,7 @@ pub(crate) struct Sha256([u8; 32]);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Md5([u8; 16]);
 
-/// the id git gives a file's bytes in a repository of SHA-1 ids: the SHA-1 of `blob`, the
+/// the id git gives a file's bytes in a repository of SHA-1 ids. it is the SHA-1 of `blob`, the
 /// bytes' count in decimal, a zero byte and the bytes, as a github or gitlab tree states it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct BlobId([u8; 20]);
@@ -506,11 +506,12 @@ struct Admission<'a> {
 /// hands `take` the blocks `fill` reads into `block`, in order, until `fill` reads nothing or fails
 /// or `take` breaks with a value, as one loop of reading and hashing would. one of a batch's two
 /// largest hashes, given a reader the batch kept, reads a block ahead on that thread from its first
-/// block. any other reads in turn on this thread until it is the only hash in progress, with none
-/// queued, and the reading thread is free; then the rest go a block ahead on that thread. so a
-/// lone large file gets the thread after its first block, and a batch's other large files never,
-/// until the last runs alone. a thread once started reads to the end, whatever hashes begin after
-/// it. one the system refuses leaves the rest in turn.
+/// block. any other hash reads in turn on this thread until it is the only hash in progress, with
+/// none queued, and the reading thread is free. then the rest of its reads go a block ahead on
+/// that thread. so a lone large file gets the thread after its first block, and a batch's other
+/// large files never get it, until the last runs alone. a thread once started reads to the end,
+/// whatever hashes begin after it. if the system refuses a thread, the rest of the reads stay in
+/// turn.
 pub(crate) fn taken_ahead<B>(
     block: Block,
     fill: &mut (dyn FnMut(&mut [u8]) -> io::Result<usize> + Send),
@@ -827,11 +828,12 @@ pub(crate) fn sha256(bytes: &[u8]) -> Sha256 {
 }
 
 /// the SHA-256 of the `held` bytes `file` holds with their line ends made the other kind, as git
-/// converts a whole file, when that leaves `wanted` bytes: each CRLF made LF where `held` is more,
-/// in a file with no LF alone, as git's checkout writes one, else each LF made CRLF, in a file with
-/// no CRLF, as git keeps one. none where the two are one count, so no line end differs, and none
-/// where the file's line ends are not such ones or their count is not the difference: a first read
-/// counts them, which costs no hashing, so only a file that passes is read again and hashed.
+/// converts a whole file, when that leaves `wanted` bytes. when `held` is more than `wanted`, each
+/// CRLF becomes LF, for a file with no lone LF, as git's checkout writes one. otherwise each LF
+/// becomes CRLF, for a file with no CRLF, as git keeps one. the answer is none when the two counts
+/// are equal, so no line end differs. it is also none when the file's line ends are not such
+/// ones, or their count is not the difference. a first read counts the line ends without hashing,
+/// so only a file that passes is read again and hashed.
 pub(crate) fn with_line_ends_made(
     mut file: impl Read + io::Seek,
     held: u64,
@@ -886,7 +888,7 @@ pub(crate) fn with_line_ends_made(
     Ok((made == wanted).then(|| hasher.finish().0))
 }
 
-/// whether `reader` holds just `ends` line ends, each a CRLF where `crlf`, else each an LF with no
+/// whether `reader` holds only `ends` line ends, each a CRLF where `crlf`, else each an LF with no
 /// CR before it, and none of the other kind, as git leaves a whole file it converted.
 fn line_ends_fit(reader: &mut impl Read, crlf: bool, ends: u64) -> io::Result<bool> {
     let mut block = Block::sized(BLOCK as u64);
@@ -941,7 +943,7 @@ mod tests {
     }
 
     /// a file git's checkout made CRLF hashes as its LF bytes, and one git kept as LF as its CRLF
-    /// bytes, a lone CR staying, however the reads fall; sizes that match, a line end of the kind
+    /// bytes, a lone CR staying, however the reads fall. sizes that match, a line end of the kind
     /// git leaves none of, or more line ends than the sizes allow give none.
     #[test]
     fn line_ends_are_made_the_other_kind_as_git_converts_them() {
@@ -1332,7 +1334,7 @@ mod tests {
     }
 
     /// a batch keeps a reading thread for each of its large files, all of them or none: none for no
-    /// large file, more than a batch keeps, or too few places free; the ones no hash took go back
+    /// large file, more than a batch keeps, or too few places free. the ones no hash took go back
     /// when the batch ends, and each one taken when its hash does.
     #[test]
     fn a_batch_keeps_a_reader_for_each_large_file_or_none() {
@@ -1354,9 +1356,9 @@ mod tests {
         assert_eq!(readers.load(Ordering::Relaxed), 0);
     }
 
-    /// a batch keeps a reader for each of its two largest files, when they are large, which only a
-    /// hash of that size takes, however many other large files it holds and whatever order they
-    /// begin in.
+    /// a batch keeps a reader for each of its two largest files, when they are large. only a hash
+    /// of that size takes one, however many other large files the batch holds and whatever order
+    /// they begin in.
     #[test]
     fn a_batch_keeps_readers_for_its_two_largest_files() {
         const MIB: u64 = 1 << 20;
@@ -1382,10 +1384,10 @@ mod tests {
         assert!(kept.take(10 * MIB + 1).is_some());
     }
 
-    /// with a shipped build's caps, batches and a lone hash take readers from one count: a batch
-    /// keeping two leaves no place for another batch's or a lone hash's, one ending unused gives
-    /// back what it kept, so the next keeps its own, and one ending with a reader taken gives back
-    /// only the untaken, never the one a hash still reads on.
+    /// with a shipped build's caps, batches and a lone hash take readers from one count. a batch
+    /// keeping two leaves no place for another batch's or a lone hash's. a batch ending unused
+    /// gives back what it kept, so the next keeps its own. a batch ending with a reader taken
+    /// gives back only the untaken, never the one a hash still reads on.
     #[test]
     fn batches_and_a_lone_hash_take_readers_from_one_count() {
         let readers = std::sync::atomic::AtomicUsize::new(0);
@@ -1456,7 +1458,7 @@ mod tests {
     }
 
     /// while one of a batch's hashes runs on a thread it may take each reader its batch kept, once,
-    /// and none after; the batch's untaken readers go back when it ends.
+    /// and none after. the batch's untaken readers go back when it ends.
     #[test]
     fn a_begun_hash_takes_a_reader_its_batch_kept_once() {
         let readers: &'static std::sync::atomic::AtomicUsize =
@@ -1524,7 +1526,7 @@ mod tests {
     }
 
     /// a hash is alone while it is the only one counted in progress and no batch holds one not
-    /// begun; a batch's hashes, once begun or let go, count no more, and nothing counts while
+    /// begun. a batch's hashes, once begun or let go, count no more, and nothing counts while
     /// reads ahead are off.
     #[test]
     fn a_hash_is_alone_while_no_other_is_in_progress_or_queued() {

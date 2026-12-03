@@ -217,10 +217,10 @@ fn an_archive_cut_into_parts_unpacks_as_it_does_whole() {
     }
 }
 
-/// a part another file took the place of after the archive was judged, as someone sharing the
-/// cache may put one at its name, or a part cut short then, is the cache's fault on this machine,
-/// not the archive's: the error names the part and says to run the command again, never to ask
-/// the dataset's authors for a fixed copy, and nothing it unpacked is left behind.
+/// a part that was cut short, or that another file replaced, after the archive was judged is a
+/// fault of the cache on this machine, not of the archive. someone sharing the cache may put
+/// another file at a part's name. the error names the part and says to run the command again,
+/// never to ask the dataset's authors for a fixed copy, and nothing unpacked is left behind.
 #[test]
 fn a_part_changed_while_it_is_read_is_no_damage_to_the_archive() {
     let a = vec![b'x'; 64 << 10];
@@ -439,8 +439,9 @@ fn names_unpack_in_nfc() {
 }
 
 /// in a cache a group shares, someone may put a link where an archive's fan folder or the archive
-/// itself sits, to a private archive of whoever unpacks it next, as one in their own cache: the
-/// unpack reads only the shared cache's own file, so none of the private files lands there.
+/// itself sits. it points to a private archive of whoever unpacks it next, as one in their own
+/// cache. the unpack reads only the shared cache's own file, so none of the private files lands
+/// there.
 #[test]
 fn a_cached_archive_is_never_read_through_a_link() {
     let private = Scratch::new();
@@ -484,9 +485,9 @@ fn a_cached_archive_is_never_read_through_a_link() {
     }
 }
 
-/// a read-only file with another name put at a cached archive's name, as a hardlink someone
-/// sharing the cache makes to a private archive where links to others' files are allowed, passes
-/// for the archive only if it hashes to the archive's name.
+/// someone sharing the cache may put a read-only file with another name at a cached archive's
+/// name, such as a hardlink to a private archive, where links to others' files are allowed. it
+/// passes for the archive only if it hashes to the archive's name.
 #[test]
 fn a_cached_archive_with_another_name_must_hash_to_its_name() {
     let scratch = Scratch::new();
@@ -534,8 +535,8 @@ fn a_cached_archive_with_another_name_must_hash_to_its_name() {
 }
 
 /// the files a keyed archive unpacks to, by its whole object or by any one of its parts, are
-/// marked as files a key came with before they take their names, but for a file the cache held
-/// already, which keeps what brought it; an archive no key came with marks nothing.
+/// marked as files a key came with before they take their names. the exception is a file the
+/// cache held already, which keeps what brought it. an archive no key came with marks nothing.
 #[test]
 fn what_a_keyed_archive_unpacks_to_is_marked() {
     let scratch = Scratch::new();
@@ -608,7 +609,7 @@ fn a_cached_archive_swapped_once_judged_is_never_read() {
 }
 
 /// archives unpacking at once share the room the cache's disk had free, so together they never
-/// fill it: the one whose files would pass it is refused, whichever takes its room last.
+/// fill it. the one whose files would pass it is refused, whichever takes its room last.
 #[test]
 fn archives_unpacking_at_once_share_the_room_the_disk_had_free() {
     let scratch = Scratch::new();
@@ -893,7 +894,7 @@ fn a_spanned_zip_left_packed_has_a_next_step_for_each_system() {
 }
 
 /// powershell splits a bare word starting with one `-` at its first dot, so 7-Zip would get
-/// `-ox` and a stray `.part1-unpacked`: the `-o` word is quoted whenever it holds a dot.
+/// `-ox` and a stray `.part1-unpacked`. the `-o` word is quoted whenever it holds a dot.
 #[test]
 fn a_seven_zip_folder_with_a_dot_stays_one_word() {
     assert_eq!(
@@ -1009,7 +1010,8 @@ fn refused_archive_workers_keep_every_member_without_a_queue_wait() {
     }
 }
 
-/// FAT32, for one, holds no file of 4 GiB; the refusal goes by the size the archive declares.
+/// a member larger than the cache's disk can hold in one file, as FAT32 holds none of 4 GiB, is
+/// refused before it is written, by the size the archive declares.
 #[test]
 fn a_member_the_cache_disk_cannot_hold_is_refused_before_it_is_written() {
     let limits = Limits::default();
@@ -1124,7 +1126,7 @@ fn a_huge_member_name_is_shown_once_and_short() {
 }
 
 /// files this machine cannot store are refused together once the archive ends, each named, so
-/// one run shows every one; nothing the archive unpacked meanwhile stays in the cache.
+/// one run shows every one. nothing the archive unpacked meanwhile stays in the cache.
 #[test]
 fn every_file_this_machine_cannot_store_is_named_in_one_refusal() {
     let (long, longer) = ("x".repeat(256), "y".repeat(300));
@@ -1169,8 +1171,9 @@ fn names_windows_refuses_are_named_together() {
     );
 }
 
-/// once every file is read, the caller hears the whole archive as read, though a tar `tar -b 2048`
-/// padded to 1 MiB has bytes left, so a bar tells writing the files apart from reading.
+/// once every file is read, the caller hears the whole archive as read, even though a tar padded
+/// to 1 MiB by `tar -b 2048` has bytes left. that lets a progress bar tell writing the files apart
+/// from reading.
 #[test]
 fn the_end_of_reading_is_heard_as_the_whole_archive() {
     let mut padded = tar_of(FILES);

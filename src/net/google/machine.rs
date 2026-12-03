@@ -1,7 +1,8 @@
 //! this machine's service account: its email and tokens from google's metadata server at
-//! 169.254.169.254, asked through a client of its own once no application default credentials
-//! are on the machine and a listed bucket or drive item was refused without a token, on a machine
-//! that may be one of google cloud's. no other request is let through to that private address.
+//! 169.254.169.254. the server is asked through a client of its own. it is asked once no
+//! application default credentials are on the machine, a listed bucket or drive item was refused
+//! without a token, and the machine may be one of google cloud's. no other request is let through
+//! to that private address.
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -1,5 +1,6 @@
-//! the file lists in `data.lock.d`, of sources past [`INLINE`] files, compressed and in parts so data.lock stays reviewable and git takes each part under its size
-//! limits. data.lock records each list's count, bytes and SHA-256 to catch a changed part.
+//! the file lists in `data.lock.d`, for sources past [`INLINE`] files. they are compressed and
+//! split into parts so data.lock stays reviewable and git takes each part under its size limits.
+//! data.lock records each list's count, bytes and SHA-256 to catch a changed part.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -270,7 +271,7 @@ pub(crate) fn holds(path: &Path, text: &str) -> bool {
 }
 
 /// how many times its size on disk a part's text may run to for [`whole`] to hash it, beside
-/// [`WHOLE_SLACK`]: a real list compresses a few times at most, as each row's SHA-256 is 64 hex
+/// [`WHOLE_SLACK`]. a real list compresses a few times at most, since each row's SHA-256 is 64 hex
 /// digits that do not compress, so only a part made to decompress far past its size runs past it.
 const WHOLE_RATIO: u64 = 64;
 
@@ -278,11 +279,12 @@ const WHOLE_RATIO: u64 = 64;
 const WHOLE_SLACK: u64 = 1 << 20;
 
 /// whether the parts `listed` names below the project at `root` hold the list data.lock records
-/// for `name`, decompressed and hashed without building a row: named as fetchloom writes them,
-/// within the files a run lists, each a plain file whose first line names the columns this
-/// fetchloom reads and whose text runs to no more than [`WHOLE_RATIO`] times its size on disk
-/// and [`WHOLE_SLACK`], so a part planted to decompress far past its size costs no more than
-/// that. any doubt says no, and [`read`] then says what is wrong, a row at a time.
+/// for `name`, decompressed and hashed without building a row. the parts must be named as
+/// fetchloom writes them and be within the files a run lists. each must be a plain file whose
+/// first line names the columns this fetchloom reads. its text must run to no more than
+/// [`WHOLE_RATIO`] times its size on disk plus [`WHOLE_SLACK`], so a part planted to decompress
+/// far past its size costs no more than that. any doubt says no, and [`read`] then says what is
+/// wrong, a row at a time.
 pub(crate) fn whole(root: &Path, name: &str, listed: &Listed) -> bool {
     let within = usize::try_from(listed.count).is_ok_and(|count| count <= super::most_files());
     if !named_as_written(name, listed) || !within {
@@ -331,8 +333,8 @@ pub(crate) fn whole(root: &Path, name: &str, listed: &Listed) -> bool {
     hasher.finish().0 == listed.sha256
 }
 
-/// [`FOLDER`] below the project at `root`, there or not yet, refused when it is a link or a
-/// file: a cloned project's link would take reading, writing and removing lists outside it.
+/// [`FOLDER`] below the project at `root`, there or not yet. it is refused when it is a link or a
+/// file, since a cloned project's link would take reading, writing and removing lists outside it.
 pub(crate) fn folder(root: &Path) -> Result<PathBuf, Error> {
     let folder = root.join(FOLDER);
     let found = match fs::symlink_metadata(&folder) {
@@ -378,9 +380,9 @@ pub(crate) enum Parts<'a> {
 }
 
 /// the rows of `name`'s list from the parts `listed` names in `parts`, checked against what
-/// data.lock records; refused unread when a part's path is not one fetchloom writes for `name`,
-/// when the list holds more files than a run may list, or when [`FOLDER`] is no real folder.
-/// each row's text is weighed against `budget` as it is read.
+/// data.lock records. it is refused unread when a part's path is not one fetchloom writes for
+/// `name`, when the list holds more files than a run may list, or when [`FOLDER`] is no real
+/// folder. each row's text is weighed against `budget` as it is read.
 pub(crate) fn read(
     parts: Parts<'_>,
     name: &str,
@@ -479,11 +481,11 @@ pub(crate) fn read(
     Ok(rows)
 }
 
-/// [`read`] building only the rows whose paths `keep` takes, every other row checked as [`read`]
-/// and data.lock's reader check it, the whole list counted, summed and hashed against what
-/// data.lock records. none when a row unpacks an archive, when another row's link holds what only
-/// a closer look can clear (`@`, `?` or `#`), or when anything is not as [`read`] takes it, which
-/// then says what.
+/// [`read`] building only the rows whose paths `keep` takes. every other row is checked as
+/// [`read`] and data.lock's reader check it, and the whole list is counted, summed and hashed
+/// against what data.lock records. it is none when a row unpacks an archive or when another row's
+/// link holds what only a closer look can clear (`@`, `?` or `#`). it is also none when anything
+/// is not as [`read`] takes it, and [`read`] then says what.
 pub(crate) fn read_some(
     root: &Path,
     name: &str,
@@ -598,8 +600,8 @@ impl<'a> Fields<'a> {
 }
 
 /// the error for `part`, a list whose `header` names a column this fetchloom does not know, as a
-/// newer fetchloom may add one: none when it names no columns at all, or only known ones, as a
-/// damaged part's first line does.
+/// newer fetchloom may add one. none when the header names no columns at all, or only known ones,
+/// as a damaged part's first line does.
 fn newer_columns(part: &str, header: &[u8]) -> Option<Error> {
     let header = std::str::from_utf8(header).ok()?.strip_suffix('\n')?;
     let columns: Vec<&str> = header.split('\t').collect();
@@ -771,10 +773,10 @@ mod tests {
         assert!(!is_part("big.tsv.zst"));
     }
 
-    /// a list whose parts hash to its record but decompress far past their size is not taken
-    /// as whole, though it is one, so a part planted to decompress for ever stops a settled sync
-    /// soon: the long way, which reads a row at a time, then reads it. a list of every day's
-    /// rows, as compressed, is.
+    /// a list whose parts hash to its record but decompress far past their size is not taken as
+    /// whole, though it is one. so a part planted to decompress for ever stops a settled sync
+    /// soon, and the long way, which reads a row at a time, then reads it. a list of every day's
+    /// rows, as compressed, is taken as whole.
     #[test]
     fn a_list_that_decompresses_far_past_its_size_is_not_taken_as_whole() {
         let root = tempfile::tempdir().unwrap();
@@ -852,7 +854,7 @@ mod tests {
     }
 
     /// a row is held to the longest path and link fetchloom pins, so a cloned part of rows a few
-    /// bytes each once compressed cannot ask for gigabytes; the longest of each still reads, and
+    /// bytes each once compressed cannot ask for gigabytes. the longest of each still reads, and
     /// a list fetchloom would refuse is never written.
     #[test]
     fn a_row_longer_than_fetchloom_writes_is_refused_unread() {

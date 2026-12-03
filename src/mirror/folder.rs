@@ -322,8 +322,8 @@ pub(crate) fn is_cache_copy(seen: &Seen, digest: &Sha256, cache: &Cache) -> bool
 }
 
 /// checks the folders `path` is in, from the mirror's top that `placer` holds, without following
-/// a link: a co-user who swaps one for a link could make another disk's file, such as the cache's
-/// own, pass for the mirror's copy.
+/// a link. a co-user who swaps one for a link could make another disk's file, such as the
+/// cache's own, pass for the mirror's copy.
 fn below_real_folders(placer: &Placer, path: &Path) -> io::Result<()> {
     placer.check_parent(path)
 }
@@ -332,8 +332,8 @@ fn below_real_folders(placer: &Placer, path: &Path) -> io::Result<()> {
 const TMP: &str = "tmp";
 
 /// a push of this many files or more writes them in 16 folders below `tmp/`, by the first digit
-/// of their hash, since in one folder every writer waits on its lock, and the kernel spins
-/// meanwhile; fewer files pay more for making the folders than they save.
+/// of their hash. in one folder every writer waits on its lock, and the kernel spins meanwhile.
+/// fewer files pay more for making the folders than they save.
 const SHARD_FROM: usize = 500;
 
 /// how long an unfinished file no lock accounts for stays in `tmp/` before a later push removes
@@ -704,9 +704,9 @@ impl Target {
             .map_err(|err| denied_in(&self.root.join(TMP), self.sharing, err))
     }
 
-    /// makes the folder `below` the mirror's top, and those above it, where missing, giving the
-    /// group the top is shared with what the push's own user has of each, whatever the umask, as
-    /// a cache a group shares gets, so every member may push there. a folder this fails to make is
+    /// makes the folder `below` the mirror's top, and those above it, where missing. the group the
+    /// top is shared with gets what the push's own user has of each, whatever the umask, as a
+    /// cache a group shares gets, so every member may push there. a folder this fails to make is
     /// left to the placer's own look, which says what is wrong with it.
     fn make_shared(&mut self, below: &Path) {
         if !self.sharing.is_shared() || !self.shared.insert(below.to_path_buf()) {
@@ -934,10 +934,10 @@ impl Target {
         self.publish(&mut written.temp, &item, written.there)
     }
 
-    /// removes the unfinished files pushes left in `tmp/` and the folders below it: at once those
-    /// of a push whose lock nobody holds now, which stopped, and any other a day older than `now`
-    /// but those of a push whose lock is held, which is still writing. a link in place of such a
-    /// folder is never followed. says how many went, and their bytes.
+    /// removes the unfinished files pushes left in `tmp/` and the folders below it. those of a
+    /// push whose lock nobody holds now, which stopped, go at once. any other file a day older
+    /// than `now` goes too, except those of a push whose lock is held, which is still writing. a
+    /// link in place of such a folder is never followed. says how many went, and their bytes.
     pub(crate) fn sweep(&self, now: SystemTime) -> (u64, u64) {
         let Ok(entries) = fs::read_dir(self.root.join(TMP)) else {
             return (0, 0);
@@ -1055,9 +1055,9 @@ impl Target {
     }
 }
 
-/// `err`, a write the mirror's folder `folder` refused, in words that name the folder and, when
-/// another user owns it, who, with how its owner lets the group write it in a mirror a group
-/// shares. any other error stays as it is.
+/// `err`, a write the mirror's folder `folder` refused, in words that name the folder. when
+/// another user owns it, the words also name who, and how its owner lets the group write it in a
+/// mirror a group shares. any other error stays as it is.
 fn denied_in(folder: &Path, sharing: Sharing, err: io::Error) -> io::Error {
     if err.kind() != io::ErrorKind::PermissionDenied || err.raw_os_error().is_none() {
         return err;
@@ -1121,7 +1121,6 @@ impl Drop for Temporary<'_> {
     }
 }
 
-/// whether `name` is that of a file a push writes in `tmp/` before it takes its own.
 /// whether `name` is one of the folders below `tmp/` a large push writes in.
 fn is_shard(name: &str) -> bool {
     matches!(name.as_bytes(), [b'0'..=b'9' | b'a'..=b'f'])
@@ -1212,8 +1211,9 @@ fn gathered(puts: Vec<Option<Result<Put, Fault>>>) -> Result<Vec<Put>, Failed> {
     Ok(gave)
 }
 
-/// puts `file`, just written, on its disk now unless `batch`'s one flush will: on linux when the
-/// file is on its filesystem; on macos after a plain fsync, the batch emptying the drive's cache.
+/// puts `file`, just written, on its disk now unless `batch`'s one flush will. on linux it does so
+/// when the file is on its filesystem. on macos it does a plain fsync, and the batch empties the
+/// drive's cache.
 fn settle(file: &File, batch: Option<&Batch>) -> io::Result<()> {
     let Some(batch) = batch else {
         return flush(file);
@@ -1238,7 +1238,8 @@ fn settle(file: &File, batch: Option<&Batch>) -> io::Result<()> {
 /// lets `file`, opened again by `written`'s temporary name, be read back and named though its
 /// number changed, as on a network disk that forgot it: smb with `noserverino`, sshfs without
 /// `use_ino`. it must be the item's size and owned by the written file's account, so no other can
-/// change it once named, else [`Fault::Replaced`], and is made read-only and flushed first.
+/// change it once named. otherwise the result is [`Fault::Replaced`]. the file is made read-only
+/// and flushed first.
 #[cfg(unix)]
 fn renumbered(file: &File, found: Identity, written: &Written<'_>) -> Result<(), Fault> {
     let held = file.metadata().map_err(Fault::Mirror)?;
@@ -1550,9 +1551,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// a fan folder a co-user swapped for a link, here into a cache that holds the same bytes, never
-    /// makes that file pass for the mirror's copy: checked, looked at again or counted, it is not
-    /// there, while the same copy below real folders is.
+    /// a hash-prefix folder, the `<2 hex>` level of the mirror, that a co-user swapped for a link,
+    /// here into a cache that holds the same bytes, never makes that file pass for the mirror's
+    /// copy. checked, looked at again or counted, it is not there, while the same copy below real
+    /// folders is.
     #[cfg(unix)]
     #[test]
     fn a_copy_below_a_linked_folder_is_no_copy() {
@@ -1627,9 +1629,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// a co-user who swaps the mirror's folder of an object for a link into this machine's cache
-    /// once the check walked it, and back once it hashed, never makes the cache's own file count
-    /// as the mirror's copy: the copy opens through the folder the check walked.
+    /// a co-user can swap the mirror's folder of an object for a link into this machine's cache
+    /// once the check walked it, and swap it back once it hashed. that never makes the cache's
+    /// own file count as the mirror's copy, because the copy opens through the folder the check
+    /// walked.
     #[cfg(unix)]
     #[test]
     fn a_folder_swapped_for_a_link_during_a_check_lends_no_copy() {
@@ -2557,7 +2560,8 @@ pub(crate) mod tests {
         assert!(matches!(read(), Tree::Absent));
     }
 
-    /// a tree's fan folder a co-user swapped for a link is read as no tree of the mirror's, as a
+    /// a tree's hash-prefix folder that a co-user swapped for a link is read as no tree of the
+    /// mirror's, as a
     /// copy below one is.
     #[cfg(unix)]
     #[test]

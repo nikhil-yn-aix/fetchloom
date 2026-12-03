@@ -1,6 +1,7 @@
-//! single compressed files, as `reads.csv.gz`: unpacked when their dataset asks with `decompress`,
-//! to one file named as the packed one without its ending, through the guard every archive unpacks
-//! through, so the archive limits, the ratio against bombs and the room on the cache's disk hold.
+//! single compressed files, as `reads.csv.gz`. they are unpacked when their dataset asks with
+//! `decompress`, to one file named as the packed one without its ending. they go through the guard
+//! every archive unpacks through, so the archive limits, the ratio against bombs and the room on
+//! the cache's disk hold.
 
 use super::detect::{self, Single};
 use super::guard::{Guard, Meter};
@@ -17,8 +18,8 @@ use crate::error::Error;
 /// `.tar.gz`, is extract's, and wins.
 const ENDINGS: [&str; 4] = [".bz2", ".zst", ".gz", ".xz"];
 
-/// what the file at `path` decompresses to, by its name alone, so every machine decides alike: none
-/// when the name ends in no compression `decompress` takes, or in an archive's; else the name
+/// what the file at `path` decompresses to, by its name alone, so every machine decides alike.
+/// none when the name ends in no compression `decompress` takes, or in an archive's. else the name
 /// without the ending, or why no file may take that name.
 pub(crate) fn decompressed_name(path: &str) -> Option<Result<String, String>> {
     let name = path.rsplit('/').next().unwrap_or(path);

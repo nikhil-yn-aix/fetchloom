@@ -418,7 +418,7 @@ impl Location {
     }
 
     /// removes the name, a folder's with `REMOVEDIR`. exfat on macos lists a name made composed
-    /// as decomposed and finds it by either spelling, yet removes it only by the one that made it,
+    /// as decomposed and finds it by either spelling, yet removes it only by the one that made it.
     /// so a name still found is removed by its other composition when that names the same entry.
     fn unlink(&self, flags: AtFlags) -> io::Result<()> {
         let removed = native::unlinkat(&self.parent.file, &self.name, flags);
@@ -457,7 +457,7 @@ pub(super) struct Staged {
     root: Arc<File>,
     relative: PathBuf,
     identity: Identity,
-    // only synchronous reflinks retain a parent; queued copies share just the root descriptor
+    // only synchronous reflinks retain a parent; queued copies share only the root descriptor
     retained: Option<Parent>,
     hidden: String,
     published: bool,
@@ -483,7 +483,8 @@ impl Staged {
     }
 
     /// gives the staged file its name in place of the plain file there while `unchanged` says that
-    /// file still looks as it did, and returns the new look; none, the staged file gone, otherwise.
+    /// file still looks as it did, and returns the new look. otherwise it returns none and the
+    /// staged file is gone.
     pub(super) fn replace(
         mut self,
         unchanged: impl FnOnce(&Metadata) -> bool,
@@ -561,7 +562,7 @@ fn parts(path: &Path) -> impl Iterator<Item = io::Result<&OsStr>> {
 }
 
 /// opens the folder `name` in `parent` without following a link. with `make`, a missing one is
-/// made; `absent` says it was just found missing, so it is made before it is looked for.
+/// made; `absent` says it was found missing, so it is made before it is looked for.
 fn component(parent: &File, name: &OsStr, make: bool, absent: bool) -> io::Result<File> {
     let create = || match native::mkdirat(parent, name, Mode::from_bits_truncate(0o777)) {
         Ok(()) | Err(Errno::EXIST) => Ok(()),

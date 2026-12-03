@@ -249,7 +249,7 @@ impl Version<'_> {
 }
 
 /// the numbers of `text`, as `0.2.10` gives 0, 2 and 10, with an optional `v` before them, as
-/// PEP 440 reads one; none for anything else, as a pre-release or a sign.
+/// PEP 440 reads one. none for anything else, such as a pre-release or a sign.
 fn release(text: &str) -> Option<Vec<u64>> {
     let text = text.strip_prefix(['v', 'V']).unwrap_or(text);
     text.split('.')

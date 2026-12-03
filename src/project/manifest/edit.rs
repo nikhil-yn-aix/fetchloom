@@ -237,8 +237,8 @@ pub(crate) fn with_datasets(text: &str, added: &[NewDataset<'_>]) -> Result<Stri
     Ok(document.to_string())
 }
 
-/// moves every table later by as many places as tables go before it, `room` holding each place
-/// tables go before, in order, with how many go there and before it.
+/// moves every table later by as many places as tables go before it. `room` lists, in order,
+/// each place where tables go, with how many tables go at or before that place.
 fn make_room(table: &mut Table, room: &[(isize, usize)]) {
     let later = |position: isize| {
         let at = room.partition_point(|(place, _)| *place <= position);
@@ -298,8 +298,9 @@ fn successor(datasets: &Table, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// moves the dataset `name`, just put last, before `next`, with `touching`, its own comments,
-/// above its header; a note standing apart above `next`, as at the file's top, stays above both.
+/// moves the dataset `name`, which was just put last, before `next`, together with `touching`,
+/// its own comments above its header. a note standing apart above `next`, as at the file's top,
+/// stays above both.
 fn insert_before(document: &mut DocumentMut, name: &str, next: &str, touching: &str) {
     let Some(following) = document
         .get("datasets")
@@ -778,8 +779,8 @@ pub(super) fn remove(document: &mut DocumentMut, name: &str) {
     carry(document, removed);
 }
 
-/// [`remove`], leaving `Item::None` where the table was, which TOML text and every lookup skip,
-/// with `left` counting the datasets not yet blanked in place of asking the table for its length.
+/// [`remove`], but it leaves `Item::None` where the table was, which TOML text and every lookup
+/// skip. `left` counts the datasets not yet blanked, so the table's length need not be asked for.
 fn blank(document: &mut DocumentMut, name: &str, left: &mut usize) {
     let Some(datasets) = document
         .get_mut("datasets")
@@ -800,8 +801,8 @@ fn blank(document: &mut DocumentMut, name: &str, left: &mut usize) {
     carry(document, removed);
 }
 
-/// the position of the table of dataset `name` and the note above it that stays when the table
-/// goes: the comments a blank line above its header.
+/// the position of the table of dataset `name`, and the note above it that stays when the table
+/// goes. the note is the comments with a blank line between them and the header.
 fn note(datasets: &dyn TableLike, name: &str) -> Option<(Option<isize>, String)> {
     datasets.get(name).and_then(Item::as_table).map(|table| {
         let prefix = table
@@ -1017,8 +1018,9 @@ fn in_order(table: &Table, last: &mut Option<isize>) -> bool {
     })
 }
 
-/// gives `name`, put after the other datasets, the place reading data.toml again would: just
-/// after the last table under the datasets, or after every table when it is the only one.
+/// sets the place of the dataset `name`, which was put after the other datasets, to the place
+/// reading data.toml again would give it: just after the last table under the datasets, or after
+/// every table when it is the only one.
 fn place_last(document: &mut DocumentMut, name: &str) {
     let Some(datasets) = document.get("datasets").and_then(Item::as_table) else {
         return;

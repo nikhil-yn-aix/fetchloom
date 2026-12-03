@@ -8,6 +8,7 @@ use std::path::Path;
 
 use crate::cache::{Cache, Stored};
 
+/// runs `future` to completion on a new single-thread runtime.
 pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -35,7 +36,8 @@ pub(crate) fn seal(path: &Path) {
     fs::set_permissions(path, permissions).unwrap();
 }
 
-/// keeps `path` from being removed while the result lives.
+/// keeps `path` from being removed while the result lives. on windows the file is held open
+/// without sharing, and on unix its folder is made read-only until the result is dropped.
 #[cfg(windows)]
 pub(crate) fn hold(path: &Path) -> impl Sized {
     use crate::volume::win32::FILE_SHARE_READ;
@@ -61,6 +63,7 @@ pub(crate) fn hold(path: &Path) -> impl Sized {
     Locked(folder)
 }
 
+/// puts `bytes` in `cache` as a new sealed object and returns its digest and size.
 pub(crate) fn store(cache: &Cache, bytes: &[u8]) -> Stored {
     let mut object = cache.new_object().unwrap();
     object.write_all(bytes).unwrap();

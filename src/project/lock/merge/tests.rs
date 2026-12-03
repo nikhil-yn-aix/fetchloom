@@ -461,8 +461,8 @@ fn a_pin_one_side_made_again_for_extract_or_access_wins() {
     assert_eq!(theirs.summary.from_theirs, ["x"]);
 }
 
-/// a dataset both sides hold alike in data.toml that neither side's data.lock pins is not pinned,
-/// which the merge says apart, never one of the datasets that are the same.
+/// a dataset both sides hold alike in data.toml that neither side's data.lock pins is not pinned.
+/// the merge reports it apart and never counts it among the datasets that are the same.
 #[test]
 fn an_unpinned_dataset_both_sides_hold_alike_is_not_the_same() {
     let text = toml(&[("x", "zenodo:1"), ("y", "zenodo:2")]);
@@ -756,8 +756,8 @@ fn a_removal_waits_for_a_choice_when_the_other_side_pinned_anew() {
     assert_eq!(gone.summary.removed, ["beta"]);
 }
 
-/// what a refusal shows of the other side holds only what fetchloom writes: list parts by the
-/// names it gives them, and no `ref` query, which may carry a secret.
+/// a refusal shows of the other side only what fetchloom writes: list parts by the names it
+/// gives them, and no `ref` query, which may carry a secret.
 #[test]
 fn a_needed_choice_shows_no_unchecked_part_or_secret() {
     let mut photos = pin("photos", "zenodo:7", b"one");
@@ -890,7 +890,7 @@ fn a_list_part_out_of_data_lock_d_is_never_written() {
 }
 
 /// git merged their new list's name into our side's conflict lines beside our list's hash, and
-/// took our part away: read from those lines, the merge stops with help to restore ours by hand.
+/// took our part away. read from those lines, the merge stops with help to restore ours by hand.
 /// read whole from git, our pin is the one we made.
 #[test]
 fn a_pin_mixed_from_both_sides_is_never_kept() {
@@ -999,8 +999,8 @@ fn a_side_that_changed_a_note_gives_the_layout_our_additions_go_into() {
     );
 }
 
-/// with the text outside the datasets alike, our layout stays: their additions go in before the
-/// dataset each precedes, or last; their change replaces ours in place; their removal takes our
+/// with the text outside the datasets alike, our layout stays. their additions go in before the
+/// dataset each precedes, or last. their change replaces ours in place. their removal takes our
 /// table out with the comment touching it, leaving a note that stood apart.
 #[test]
 fn a_merge_of_many_edits_keeps_our_layout_and_their_comments() {
@@ -1158,9 +1158,10 @@ fn a_pin_not_downloaded_yet_merges_as_any_pin() {
     assert_eq!(kept.stated, [core]);
 }
 
-/// a merge is weighed by every side of data.toml it reads: a big base, or a big whole file git
-/// merged around a conflict, whose datasets both small sides deleted, and sides that each add
-/// datasets the other lacks, whose merged manifest holds them all beside the sides.
+/// a merge is weighed by every side of data.toml it reads. the cases are a big base and a big
+/// whole file git merged around a conflict, whose datasets both small sides deleted. another case
+/// is sides that each add datasets the other lacks, so the merged manifest holds them all beside
+/// the sides.
 #[test]
 fn a_merge_is_weighed_by_every_side_it_reads() {
     let tables = |datasets: std::ops::Range<usize>| {

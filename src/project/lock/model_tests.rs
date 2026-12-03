@@ -2,6 +2,7 @@
 
 use super::*;
 
+/// generated values read from fixed bytes. reading past the end gives zeros, so any input works.
 struct Tape<'a> {
     bytes: &'a [u8],
     next: usize,
@@ -30,6 +31,7 @@ impl<'a> Tape<'a> {
     }
 }
 
+/// the inputs the generator reads: a few fixed edge cases, then a seeded run of random bytes.
 fn inputs() -> Vec<Vec<u8>> {
     let mut cases = vec![vec![], vec![255; 128], vec![1; 128], vec![42; 256]];
     let mut random = fastrand::Rng::with_seed(0x10cc_5eed);
@@ -41,6 +43,8 @@ fn inputs() -> Vec<Vec<u8>> {
     cases
 }
 
+/// a valid lock read from `bytes`: one to three datasets of up to four files each, with awkward
+/// names, sizes and text.
 fn generated(bytes: &[u8]) -> Lock {
     let mut input = Tape::new(bytes);
     let mut datasets = Vec::new();
@@ -80,7 +84,8 @@ fn generated(bytes: &[u8]) -> Lock {
             Access::Terms,
             Access::Unknown,
         ][usize::from(input.byte()) % 4];
-        // a reader writes any other control character in these as its escape
+        // a reader escapes every control character but tab and line break, so those it would
+        // change are left out of the generated words
         let mut optional = || {
             (input.byte() & 1 != 0)
                 .then(|| input.text().replace(['\r', '\0', '\u{7f}', '\u{85}'], "?"))
@@ -125,6 +130,7 @@ fn project(lock: &Lock) -> tempfile::TempDir {
     root
 }
 
+/// checks that `lock` renders, reads back and renders again the same through both readers.
 fn compare(lock: &Lock) {
     let root = project(lock);
     let read = |text: &str| Lock::read(text, root.path()).unwrap();
@@ -150,7 +156,8 @@ fn compare(lock: &Lock) {
     assert_eq!(shuffled.render_with(INLINE), rendered);
 }
 
-/// line ends, a leading byte order mark and the order a lock was built in change nothing.
+/// line ends, a leading byte order mark and the order a lock was built in change nothing. each
+/// generated lock reads back the same through the fast reader and the general one.
 #[test]
 fn every_generated_lock_reads_back_alike_through_both_readers() {
     compare(&Lock::default());
@@ -159,8 +166,8 @@ fn every_generated_lock_reads_back_alike_through_both_readers() {
     }
 }
 
-/// the readers agree on each change to a generated lock, and a change they take, of spacing, line
-/// ends or a comment, reads as the same lock, which the round trip test above reads back.
+/// the readers agree on each change to a generated lock. a change they accept, such as other
+/// spacing, line ends or a comment, reads as the same lock the round trip test reads back.
 #[test]
 fn lock_reader_mutations_agree() {
     for bytes in inputs() {

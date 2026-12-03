@@ -1,7 +1,8 @@
-//! windows directory handles deny delete sharing while a placement uses their paths: each folder
-//! from a placement's root down to the file is held with traverse access, which the system counts
-//! in sharing as it counts no open that only reads attributes, so no one renames or removes one of
-//! them meanwhile. a folder above the root that this user may not traverse is only looked at.
+//! windows directory handles deny delete sharing while a placement uses their paths. each folder
+//! from a placement's root down to the file is held with traverse access. that access counts in
+//! sharing checks, as an open that only reads attributes does not, so no one renames or removes
+//! one of them meanwhile. a folder above the root that this user may not traverse is only looked
+//! at.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -33,8 +34,8 @@ struct Root {
 const MOST_HELD: usize = 1024;
 
 /// the folders of one batch of files, each chain of held folders opened for the batch's first
-/// file there and let go once its last file is located, while the kept chains hold no more than
-/// [`MOST_HELD`] handles; a folder past that is held for each of its files alone. opening and
+/// file there and let go once its last file is located. the kept chains hold no more than
+/// [`MOST_HELD`] handles, and a folder past that is held for each of its files alone. opening and
 /// checking each file's chain anew cost two opens and two queries a file.
 pub(super) struct FolderHandles(Mutex<Held>);
 
@@ -407,10 +408,11 @@ impl Staged {
     }
 
     /// gives the staged file its name in place of the plain file there while `unchanged` says that
-    /// file still looks as it did, and returns the new look; none, the staged file gone, otherwise.
-    /// windows refuses to rename over a read-only file, so the flag of one with no other name,
-    /// as a copy has, is cleared through a handle for the rename and put back if it still fails,
-    /// as while another program holds the file open without sharing its deletion.
+    /// file still looks as it did, and returns the new look. otherwise it returns none and the
+    /// staged file is gone. windows refuses to rename over a read-only file, so the flag of one
+    /// with no other name, as a copy has, is cleared through a handle for the rename. it is put
+    /// back if the rename still fails, as while another program holds the file open without
+    /// sharing its deletion.
     pub(super) fn replace(
         mut self,
         unchanged: impl FnOnce(&Metadata) -> bool,

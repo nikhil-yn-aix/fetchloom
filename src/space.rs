@@ -1,5 +1,6 @@
 //! free space on the disk a run downloads to, so a download too big for it is told before it
-//! starts, and the largest file a disk holds, so a file FAT32 cannot hold is refused first.
+//! starts. it also tells the largest file a disk holds, so a file FAT32 cannot hold is refused
+//! first.
 
 use std::path::Path;
 
@@ -9,8 +10,8 @@ use crate::error::{Error, Kind};
 /// byte. exFAT keeps it in 64.
 pub(crate) const FAT_LARGEST: u64 = (1 << 32) - 1;
 
-/// what a disk is formatted as, as far as fetchloom's work changes with it: FAT and exFAT make
-/// no links and change one folder at a time, FAT holds no file past [`FAT_LARGEST`], HFS+ keeps
+/// what a disk is formatted as, as far as fetchloom's work changes with it. FAT and exFAT make no
+/// links and change one folder at a time, FAT holds no file past [`FAT_LARGEST`], HFS+ keeps
 /// creation times to the whole second, and btrfs places files faster on a few threads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Filesystem {
@@ -149,9 +150,10 @@ fn probed(path: &Path) -> Filesystem {
     .unwrap_or(Filesystem::Other)
 }
 
-/// what `read` takes from the disk holding `path`, which must exist: of the disks windows lists
-/// with what `kind` refreshes, the one whose mount point is the longest start of `path`, both
-/// canonical. none when the path or the list cannot be read, or no disk holds it.
+/// what `read` takes from the disk holding `path`, which must exist. it picks, from the disks
+/// windows lists with what `kind` refreshes, the one whose mount point is the longest start of
+/// `path`, both made canonical. none when the path or the list cannot be read, or no disk holds
+/// it.
 #[cfg(windows)]
 fn holding<T>(
     path: &Path,

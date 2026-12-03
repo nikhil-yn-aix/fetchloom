@@ -1,6 +1,7 @@
 //! cookies a person signed in with, from a cookies.txt file or a browser's profile, and which of
-//! them a website's host takes: those whose domain covers it, unexpired, and that a request
-//! header can hold. the rest are named, by name and domain only, with why they were left out.
+//! them a website's host takes. a host takes those whose domain covers it, that are unexpired and
+//! that a request header can hold. the rest are named, by name and domain only, with why they
+//! were left out.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -174,9 +175,9 @@ impl Browser {
     }
 }
 
-/// the error for a browser `name` with no cookies to read: a `profile` a person named that is
-/// not there, told with the `names` of the profiles there are, or none at all, told with the
-/// `roots` looked in.
+/// the error for a browser `name` with no cookies to read. either a `profile` a person named is
+/// not there, which is told with the `names` of the profiles there are, or there is none at all,
+/// which is told with the `roots` looked in.
 fn no_profile(
     name: &str,
     profile: Option<&str>,
@@ -219,11 +220,11 @@ fn no_profile(
     }
 }
 
-/// the newest of `files` by when it last changed, as the profile a browser used last: the newer
-/// of the file and the log beside it, `<file>-wal`, which a browser that keeps one, as firefox
-/// does, writes first and copies into the file only at a checkpoint. files changed at the same
-/// time, as far as the disk can tell, go by path, so the pick never depends on the order a
-/// folder lists them in.
+/// the newest of `files` by when it last changed, as the profile a browser used last. a file
+/// counts as new as the newer of itself and the log beside it, `<file>-wal`. a browser that keeps
+/// a log, as firefox does, writes there first and copies into the file only at a checkpoint.
+/// files changed at the same time, as far as the disk can tell, go by path, so the pick never
+/// depends on the order a folder lists them in.
 fn newest(files: Vec<PathBuf>) -> Option<PathBuf> {
     let changed = |path: &Path| {
         std::fs::metadata(path)
@@ -328,8 +329,8 @@ pub(crate) fn pick(found: Vec<Cookie>, host: &str, now: SystemTime) -> Picked {
 }
 
 /// the cookies a cookies.txt file holds, as curl's `-b` and yt-dlp read them and browser
-/// extensions write them: a cookie a line, seven fields apart by tabs, `#` starting a comment
-/// unless it starts `#HttpOnly_`, and an expiry of 0 for a cookie that ends with the browser's
+/// extensions write them. a cookie is a line of seven fields apart by tabs. `#` starts a comment
+/// unless it starts `#HttpOnly_`, and an expiry of 0 is a cookie that ends with the browser's
 /// session. also how many lines were neither a cookie, a comment nor blank.
 pub(crate) fn netscape(text: &str) -> (Vec<Cookie>, usize) {
     let mut cookies = Vec::new();

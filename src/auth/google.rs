@@ -66,9 +66,10 @@ pub(crate) struct Token {
 ///
 /// # Errors
 ///
-/// `usage` when `GOOGLE_APPLICATION_CREDENTIALS` names a file that cannot be read, `local.io` for
-/// gcloud's file that cannot be read, and `auth.required` for a file that holds no credentials
-/// fetchloom reads, such as federated or impersonated ones, or names another token endpoint.
+/// `usage` when `GOOGLE_APPLICATION_CREDENTIALS` names a file that cannot be read, and `local.io`
+/// for gcloud's file that cannot be read. `auth.required` is for a file that holds no
+/// credentials fetchloom reads, such as federated or impersonated ones, or that names another
+/// token endpoint.
 pub(crate) fn find(var: Var<'_>) -> Result<Option<Credentials>, Error> {
     found(var, cfg!(windows))
 }

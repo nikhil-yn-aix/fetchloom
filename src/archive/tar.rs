@@ -84,9 +84,9 @@ pub(super) fn decompressed<'r>(
     })
 }
 
-/// an xz stream's threads and the most memory they take, as [`xz_threads`] plans them, with the
-/// same stream read again from its start and the run's stop, for one decoder to go on from where
-/// they were should liblzma fail to start one.
+/// an xz stream's threads and the most memory they take, as [`xz_threads`] plans them. it also
+/// holds the same stream read again from its start and the run's stop, so one decoder can go on
+/// from where the threads were should liblzma fail to start one.
 pub(super) struct Threads<'r> {
     pub(super) count: u32,
     pub(super) memory: u64,
@@ -116,11 +116,11 @@ impl<'r> Threads<'r> {
 }
 
 /// liblzma's threaded decoder, which hands over to one decoder when liblzma fails to start a
-/// thread, as when the system allows no more, or to take memory for one: it says either as memory
-/// it cannot allocate. the threaded decoder goes first, with its threads and their buffers; then
-/// one decoder reads the stream again from its start and passes over the bytes the threads gave,
-/// so the reader takes each byte once. the hand-over retries what is interrupted, and a read that
-/// fails leaves it where it was.
+/// thread, as when the system allows no more, or to take memory for one. liblzma says either as
+/// memory it cannot allocate. the threaded decoder goes first, with its threads and their
+/// buffers. then one decoder reads the stream again from its start and passes over the bytes the
+/// threads gave, so the reader takes each byte once. the hand-over retries what is interrupted,
+/// and a read that fails leaves it where it was.
 struct HandOver<'r> {
     decoder: Decoder<'r>,
     /// how one decoder reads the stream again, and the run's stop while it does.
@@ -233,9 +233,9 @@ pub(super) fn stopped(err: &(dyn std::error::Error + 'static)) -> bool {
 }
 
 /// the threads the xz stream in `input` decodes on and the most memory they take, as [`xz_plan`]
-/// plans them from the blocks the stream's index lists: none, so one decoder takes it, unless
-/// `limits` grants more than one thread and the input is one whole file that is exactly one xz
-/// stream whose index lists more than one block.
+/// plans them from the blocks the stream's index lists. it is none, so one decoder takes the
+/// stream, unless `limits` grants more than one thread and the input is one whole file that is
+/// exactly one xz stream whose index lists more than one block.
 pub(super) fn xz_threads(input: &Input, format: Format, limits: &Limits) -> Option<(u32, u64)> {
     if format != Format::TarXz || limits.xz_threads < 2 {
         return None;
@@ -246,10 +246,10 @@ pub(super) fn xz_threads(input: &Input, format: Format, limits: &Limits) -> Opti
 }
 
 /// the threads an xz stream of `blocks` blocks, the largest `largest` bytes decoded, decodes on
-/// within `limits`, and the most memory liblzma may take for them, the archive's share of the
-/// run's budget: as many as the run grants, the blocks hold and that share holds about three of
-/// the largest block for, each thread holding one block's input, its output and its dictionary.
-/// none below two, so one decoder takes it.
+/// within `limits`, and the most memory liblzma may take for them, which is the archive's share of
+/// the run's budget. the thread count is the most that the run grants, the blocks hold, and that
+/// share holds about three of the largest block for, since each thread holds one block's input,
+/// its output and its dictionary. none below two, so one decoder takes it.
 pub(super) fn xz_plan(limits: &Limits, blocks: u64, largest: u64) -> Option<(u32, u64)> {
     let memory = limits.xz_threading;
     let fit = memory / largest.saturating_mul(3).max(1);
@@ -353,7 +353,7 @@ pub(super) fn unreadable_stream(
     if needs_too_large_window(err) {
         let window = 1 << zstd_window_log(memory);
         let noun = unpacking.noun();
-        return super::past(
+        return super::past_limit(
             unpacking,
             format!(
                 "the {noun}'s zstd stream needs a window larger than {} to {}",
@@ -1077,7 +1077,7 @@ mod tests {
 
     /// only an xz stream alone in its file whose index lists several blocks decodes on threads,
     /// as many as the run grants, the stream has blocks and the memory holds three of its largest
-    /// blocks for; streams joined end to end, one padded after, one of one block, a legacy .lzma
+    /// blocks for. streams joined end to end, one padded after, one of one block, a legacy .lzma
     /// file and a split archive keep the one decoder.
     #[test]
     fn only_one_xz_stream_of_several_blocks_alone_in_its_file_decodes_on_threads() {
@@ -1243,9 +1243,9 @@ mod tests {
     }
 
     /// a threaded decoder that fails for a thread or memory, after it gave part of the stream,
-    /// hands over to one decoder, which reads the stream again and gives the rest, each byte once,
-    /// wherever it failed. a stop asked while that decoder catches up is the run's stop, and a
-    /// decoder short of memory reads as the system's want, never as damage.
+    /// hands over to one decoder. that decoder reads the stream again and gives the rest, each
+    /// byte once, wherever the first failed. a stop asked while it catches up is the run's stop,
+    /// and a decoder short of memory reads as the system's want, never as damage.
     #[test]
     fn a_refused_threaded_decoder_hands_over_where_it_was() {
         let (tar, blocked) = tar_in_blocks();
@@ -1284,8 +1284,8 @@ mod tests {
     }
 
     /// the threaded decoder that failed goes, with its threads and their buffers, before one
-    /// decoder reads the stream again, and the hand-over tries again what is interrupted, the
-    /// stream's reopening or a read of it while that decoder passes over what the threads gave,
+    /// decoder reads the stream again. the hand-over tries again what is interrupted, the
+    /// stream's reopening or a read of it while that decoder passes over what the threads gave.
     /// so a reader that takes an interruption as an error still takes each byte once.
     #[test]
     fn a_failed_threaded_decoder_goes_first_and_interruptions_are_tried_again() {
@@ -1341,10 +1341,11 @@ mod tests {
     }
 
     /// a run's memory budget, a container's limit included, sets the threads an xz stream of
-    /// several blocks decodes on and the memory liblzma may take for them: the archive's quarter
+    /// several blocks decodes on and the memory liblzma may take for them. the archive's quarter
     /// of the budget holds three of the largest block a thread. so nine blocks of 24 MiB, as `xz
     /// -T` writes them at its default level, decode on one decoder in a container of 160 MiB or
-    /// with 64 MiB named, and on the four threads the run grants where the budget is 4 GiB.
+    /// with 64 MiB named. they decode on the four threads the run grants where the budget is
+    /// 4 GiB.
     #[test]
     fn xz_threads_and_their_memory_follow_the_runs_budget() {
         const MIB: u64 = 1 << 20;

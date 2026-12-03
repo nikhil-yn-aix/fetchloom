@@ -1,6 +1,8 @@
 //! unfinished downloads: the bytes so far, a record of them, and a lock keeping each to one
 //! process. none is ever opened through a link, which anyone who can write the cache could plant.
 
+mod hashing;
+
 use std::fs::{File, Metadata, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -18,8 +20,6 @@ use crate::volume::is_plain;
 #[cfg(test)]
 use crate::volume::open_unfollowed;
 
-mod hashing;
-
 pub(crate) use hashing::Hashing;
 
 use hashing::HashPipe;
@@ -27,7 +27,7 @@ use hashing::HashPipe;
 /// how often a download records its progress, so a killed run loses about this much of it.
 pub(crate) const SAVE_EVERY: Duration = Duration::from_secs(1);
 /// how much a download writes before it asks the disk to start writing it while it arrives, and how
-/// much more between those asks, so a small one leaves that to the system and one that arrives
+/// much more between those asks. a small download leaves that to the system, and one that arrives
 /// quickly has at most this much not yet asked for when the flush before it is published starts.
 const WRITEBACK_STEP: u64 = 8 << 20;
 /// the longest [`WRITEBACK_STEP`] bytes may take to arrive and still have the disk start on them.
@@ -428,9 +428,9 @@ impl Partial {
             && !(cfg!(windows) && crate::place::has_other_names(&self.bytes))
     }
 
-    /// makes such a sealed part writable again when it holds the `offset` bytes its record names,
-    /// or, `unrecorded`, the `offset` bytes of a part no record names, which a hash then checks, so
-    /// it is published as any finished download is.
+    /// makes such a sealed part writable again when it holds the `offset` bytes its record names.
+    /// with `unrecorded` it does so for the `offset` bytes of a part no record names, which a hash
+    /// then checks, so it is published as any finished download is.
     fn unseal(&self, offset: u64, unrecorded: bool) {
         let Ok(file) = self.folder.read_file(name_of(&self.bytes)) else {
             return;
@@ -956,10 +956,11 @@ impl PartialWriter {
         Ok(())
     }
 
-    /// `err`, which ended the download, once the bytes of the prefix that reached the file are
-    /// recorded, when no record names any yet, as in a download's first second, so a later run
-    /// goes on from them. a full disk gives back the last of them first, so the record has room.
-    /// what waited to be written is fetched again; a download with a record keeps it.
+    /// returns `err`, which ended the download, once the bytes of the prefix that reached the file
+    /// are recorded, so a later run goes on from them. that applies when no record names any yet,
+    /// as in a download's first second. a full disk gives back the last of them first, so the
+    /// record has room. what waited to be written is fetched again, and a download with a record
+    /// keeps it.
     pub(crate) fn failed(&mut self, err: io::Error) -> io::Error {
         let full = matches!(
             err.kind(),

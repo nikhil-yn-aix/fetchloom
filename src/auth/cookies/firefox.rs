@@ -117,9 +117,9 @@ pub(super) fn names(roots: &[PathBuf]) -> Vec<String> {
     names
 }
 
-/// the cookie file of the profile `named` asks for, in one of `roots`: its name in
+/// the cookie file of the profile `named` asks for, in one of `roots`. a name is its name in
 /// `profiles.ini`, or the last part of its folder's name, as `default-release`, or a folder by
-/// its absolute path; without a name, the one firefox wrote to last.
+/// its absolute path. without a name, it is the one firefox wrote to last.
 pub(super) fn file(roots: &[PathBuf], named: Option<&str>) -> Option<PathBuf> {
     // a name is never a path from where fetchloom runs, which a cloned repo could fill
     if let Some(named) = named.map(Path::new).filter(|named| named.is_absolute()) {

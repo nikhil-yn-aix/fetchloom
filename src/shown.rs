@@ -37,7 +37,7 @@ const SECRET_NAMES: [&str; 12] = [
 ];
 
 /// names whose values show as written, ignoring case. dropbox's `rlkey` and drive's `resourcekey`
-/// are in data.toml anyway; a paging cursor stays masked, since some apis hand back a token there.
+/// are in data.toml anyway. a paging cursor stays masked, since some apis hand back a token there.
 const HARMLESS: [&str; 17] = [
     "dl",
     "raw",
@@ -132,8 +132,8 @@ pub(crate) fn mask_query(text: &str) -> Cow<'_, str> {
 }
 
 /// masks a login, and each query or fragment value under a name that grants access, as a token,
-/// a signature or a `key` does, for `list`, where two links that differ in a harmless value must
-/// look different. messages and logs mask more, with [`mask_query`].
+/// a signature or a `key` does. it is for `list`, where two links that differ in a harmless value
+/// must look different. messages and logs mask more, with [`mask_query`].
 pub(crate) fn mask_secrets(text: &str) -> Cow<'_, str> {
     masked(text, |name| {
         let name = normalized(&percent_decode_str(name).decode_utf8_lossy());
@@ -156,9 +156,9 @@ fn masked(text: &str, hides: fn(&str) -> bool) -> Cow<'_, str> {
     Cow::Borrowed(text)
 }
 
-/// `typed`, a link or a word a person typed, as a refusal shows it: a link's login and query values
-/// masked, as [`mask_query`] masks them, and so is whatever comes before an `@` without a link
-/// around it, as the password in `ada:pw@data.example.org` or `//ada:pw@lab.local`.
+/// `typed`, a link or a word a person typed, as a refusal shows it. a link's login and query
+/// values are masked, as [`mask_query`] masks them, and so is whatever comes before an `@` without
+/// a link around it, as the password in `ada:pw@data.example.org` or `//ada:pw@lab.local`.
 pub(crate) fn mask_typed(typed: &str) -> String {
     let masked = mask_query(typed);
     let start = masked.find("://").map_or(0, |at| at + 3);
@@ -169,7 +169,7 @@ pub(crate) fn mask_typed(typed: &str) -> String {
 }
 
 /// `typed`, a reference, a name or a command a person typed, as a refusal or a did-you-mean shows
-/// it: masked as [`mask_query`] masks it, and with a login before a host in its first part masked
+/// it. it is masked as [`mask_query`] masks it. a login before a host in its first part is masked
 /// too, as the password in `ada:pw@data.example.org/x.csv`, which a URL parser reads as no login
 /// without a scheme. an `@` before no host, as `figshare:1@2` has, or past a `/`, as
 /// `github:owner/repo@v1` has, names a version, so it stays.
@@ -208,10 +208,10 @@ fn mask_normalized(text: &str, hides: fn(&str) -> bool) -> Option<String> {
     }
 }
 
-/// replaces the `user:password@` of a link's authority with `***@`: after a web scheme and any
-/// number of slashes, as a URL parser reads them, after the `//` of any other scheme wherever the
-/// link starts, as in `scp://` or `list:scp://`, or after a `//` that starts the text. a reference
-/// with no authority keeps its `@`, so `figshare:1@2` keeps its version.
+/// replaces the `user:password@` of a link's authority with `***@`. the authority is found after a
+/// web scheme and any number of slashes, as a URL parser reads them; after the `//` of any other
+/// scheme, wherever the link starts, as in `scp://` or `list:scp://`; or after a `//` that starts
+/// the text. a reference with no authority keeps its `@`, so `figshare:1@2` keeps its version.
 fn mask_login(text: &str) -> Cow<'_, str> {
     let Some(start) = authority(text) else {
         return Cow::Borrowed(text);

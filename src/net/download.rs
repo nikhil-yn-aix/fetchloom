@@ -323,8 +323,8 @@ impl Resumable {
     /// what an answer of `status` with `head` allows, for bytes proven to be one file unless
     /// `unproven` says why not. when the request for the rest of kept bytes carried validators
     /// `asked`, a whole answer of that version means the server sends no parts, whatever its
-    /// `Accept-Ranges` says, since the next run asks it the same. a whole answer of another
-    /// version is a restart that says nothing about parts.
+    /// `Accept-Ranges` says. the next run asks it the same. a whole answer of another version is
+    /// a restart that says nothing about parts.
     fn answered(
         status: StatusCode,
         head: &header::HeaderMap,

@@ -41,10 +41,10 @@ pub(crate) struct Object {
     pub(crate) digest: Sha256,
     pub(crate) size: u64,
     pub(crate) path: PathBuf,
-    /// when the object last changed, which gc ages it from: its modification time, or on unix its
-    /// ctime when later, which a seal, publishing or a link moves, as a seal dates the modification
-    /// time back to when the download began. windows keeps no ctime, so there a seal moves the
-    /// birth up to the seal instead.
+    /// when the object last changed, which gc ages it from. that is its modification time, or on
+    /// unix its ctime when later, which a seal, publishing or a link moves. a seal dates the
+    /// modification time back to when the download began. windows keeps no ctime, so there a seal
+    /// moves the birth up to the seal instead.
     pub(crate) changed: SystemTime,
     /// how many names its file has, more than one while a hardlink, such as a project's, shares
     /// it. none where a folder's listing does not tell, as on windows.
@@ -150,9 +150,10 @@ pub(crate) struct Checked {
 #[derive(Serialize, Deserialize)]
 struct Registration {
     root: PathBuf,
-    /// the disk the project registered from, by the number it keeps while connected, which tells a
-    /// project on a drive not connected now from one deleted: none where the number may change
-    /// with each mount, as a network or memory disk's does, or a registration made before.
+    /// the disk the project registered from, by the number it keeps while connected. the number
+    /// tells a project on a drive not connected now from one deleted. it is none where the number
+    /// may change with each mount, as a network or memory disk's does, or for a registration made
+    /// before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     disk: Option<u64>,
 }
@@ -187,6 +188,9 @@ fn disk_of(path: &Path) -> Option<u64> {
 
 /// the most bytes a project's registration may hold: its folder's path, as json.
 const REGISTRATION_MOST: u64 = 64 * 1024;
+
+/// fan folders a scan worker is worth, each holding many objects in a large cache.
+const FANS_PER_WORKER: usize = 32;
 
 /// the bytes of the registration at `path`, read without following a link or waiting on a fifo,
 /// as a plain file of [`REGISTRATION_MOST`] bytes at most: anyone who can write a shared cache can
@@ -627,9 +631,10 @@ impl Cache {
         Ok(done)
     }
 
-    /// removes the object at `path` through `opened`, the handle on its fan folder opened below
-    /// `root` at the fan's first removal, or as [`Cache::remove_inside`] does without a root or
-    /// once the fan would not open, which then says why each removal is refused.
+    /// removes the object at `path`. it goes through `opened`, the handle on its fan folder, which
+    /// is opened below `root` at the fan's first removal. without a root, or once the fan would
+    /// not open, it removes as [`Cache::remove_inside`] does, which then says why each removal is
+    /// refused.
     #[cfg(unix)]
     fn remove_object(
         &self,
@@ -658,9 +663,9 @@ impl Cache {
     }
 
     /// drops the record of each link whose object and unpack record are both gone, which would
-    /// otherwise only grow, unless it served an archive or a part of one that `needed` keeps, and
-    /// the older records of each link; the next download of a link writes a new one. a pretend
-    /// sweep lists the shards it would remove, left with no record.
+    /// otherwise only grow, unless it served an archive or a part of one that `needed` keeps. it
+    /// also drops the older records of each link, since the next download of a link writes a new
+    /// one. a pretend sweep lists the shards it would remove, left with no record.
     fn forget_url_records(
         &self,
         needed: &Needed,
@@ -914,9 +919,6 @@ pub(super) fn scan_entries(
     Ok(found)
 }
 
-/// fan folders a scan worker is worth, each holding many objects in a large cache.
-const FANS_PER_WORKER: usize = 32;
-
 /// one fan folder's objects as a scan worker reads them, without their paths.
 struct Fan {
     found: Vec<Found>,
@@ -999,9 +1001,9 @@ fn scan_fan(prefix: &str, fan: &Path, stop: &Stop) -> Result<Fan, Error> {
     })
 }
 
-/// when the file `metadata` describes last changed, which gc ages it from: its modification time,
-/// or on unix its ctime when later, which a seal, publishing or a link moves, as a seal dates the
-/// modification time back to when the download began.
+/// when the file `metadata` describes last changed, which gc ages it from. that is its
+/// modification time, or on unix its ctime when later, which a seal, publishing or a link moves.
+/// a seal dates the modification time back to when the download began.
 fn last_changed(metadata: &fs::Metadata) -> io::Result<SystemTime> {
     let modified = metadata.modified()?;
     Ok(super::object::changed(metadata).map_or(modified, |changed| changed.max(modified)))
@@ -1338,9 +1340,10 @@ mod tests {
         );
     }
 
-    /// what freeing one object after another in the scan's order, the way a sweep freed before it
-    /// went a fan folder at a time, would free of `cache` at `now` with `grace`, freeing nothing:
-    /// the removed and the kept, as count and bytes, and the paths removed, in that order.
+    /// works out what freeing one object after another in the scan's order would free of `cache`
+    /// at `now` with `grace`, without freeing anything. a sweep once did it that way, before it
+    /// went a fan folder at a time. it returns the removed and the kept, each as a count and bytes,
+    /// then the paths removed.
     fn freed_in_turn(
         cache: &Cache,
         needed: &Needed,
@@ -1365,9 +1368,9 @@ mod tests {
         (removed, kept, paths)
     }
 
-    /// a sweep frees, keeps and counts what freeing one object after another in the scan's order
-    /// did, over enough fan folders for several threads and with every object in one fan, and a
-    /// pretend sweep, which keeps one, records those removals in that order.
+    /// a sweep frees, keeps and counts the same as freeing one object after another in the scan's
+    /// order would, over enough fan folders for several threads and with every object in one fan.
+    /// a pretend sweep, which keeps one thread, records those removals in that order.
     #[test]
     fn a_sweep_frees_what_freeing_in_turn_frees() {
         let spread: Vec<String> = (0..600).map(|n| format!("object {n}")).collect();
@@ -1676,9 +1679,9 @@ mod tests {
         assert_eq!(cache.projects(), vec![root]);
     }
 
-    /// a project registers the disk it is on: deleted from that disk, which is there, it is gone,
-    /// while its record read where the nearest folder is on a memory disk, which has no number of
-    /// its own, as when the project's drive is not connected, is out of reach.
+    /// a project registers the disk it is on. when it is deleted from that disk, which is still
+    /// there, it is gone. when its nearest remaining folder is on a memory disk, which has no
+    /// number of its own, as when the project's drive is not connected, it is out of reach.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_project_registers_the_disk_it_is_on() {
@@ -1704,9 +1707,9 @@ mod tests {
         assert!(cache.out_of_reach(&unplugged), "on a disk not there");
     }
 
-    /// a record someone put among the projects' records of a cache they share, a link, a fifo or
-    /// a file larger than any record, is refused at once rather than followed, waited on or read
-    /// to its end, as a fifo or a link to /dev/zero would hang gc.
+    /// a record someone put among the projects' records of a cache they share, such as a link, a
+    /// fifo or a file larger than any record, is refused at once. it is never followed, waited on
+    /// or read to its end, since a fifo or a link to /dev/zero would hang gc.
     #[test]
     fn a_planted_project_record_is_refused_unread() {
         let planted = |found: &Cache| {
@@ -1824,8 +1827,8 @@ mod tests {
     }
 
     /// a download whose last byte came long after its first is sealed with its time dated back
-    /// to its start, and one a run died before publishing waits for the next run to publish it,
-    /// so a sweep ages it by its ctime, which the seal moved, as it ages an object.
+    /// to its start. one a run died before publishing waits for the next run to publish it. a
+    /// sweep ages it by its ctime, which the seal moved, as it ages an object.
     #[cfg(unix)]
     #[test]
     fn a_sealed_download_dated_back_to_its_start_still_gets_a_day() {

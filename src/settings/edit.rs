@@ -1,5 +1,5 @@
 //! `fetchloom settings set` and `unset`: one key of the settings file changed in place. a value is
-//! read as a run reads it before anything is written, comments and the other keys stay, and the
+//! read as a run reads it before anything is written. comments and the other keys stay, and the
 //! file is replaced in one step, keeping its permissions.
 
 use std::fs;
@@ -18,8 +18,9 @@ use crate::machine::{Machine, Var};
 /// the keys whose text stays text even when it is a whole number.
 const WORDS: [&str; 3] = ["cache", "push_to", "resources"];
 
-/// what a run checks of its settings past reading each one, as that `mirrors_only` has mirrors to
-/// ask: each check that fails, so a change that would leave runs stopping there is refused.
+/// what a run checks of its settings past reading each one, such as that `mirrors_only` has
+/// mirrors to ask. it is each check that fails, so a change that would leave runs stopping there
+/// is refused.
 pub(crate) type Usable<'a> = &'a dyn Fn(&Settings) -> Vec<Stops>;
 
 /// a check of the settings that fails: what a run says, and which runs stop at it.
@@ -55,10 +56,10 @@ pub(crate) struct Changed {
     pub(crate) written_in: Vec<PathBuf>,
 }
 
-/// sets `name` to `values` in the settings file `var` locates: for a list, every value, each split
-/// at commas as its variable is, else the one value, a relative folder taken from `here`. a value
-/// a run would refuse, or one that leaves a file every run stops at, as `usable` and the reader
-/// tell, is refused with their message, and nothing is written.
+/// sets `name` to `values` in the settings file `var` locates. a list takes every value, each
+/// split at commas as its variable is. any other key takes the one value, with a relative folder
+/// taken from `here`. a value a run would refuse, or one that leaves a file every run stops at,
+/// as `usable` and the reader tell, is refused with their message, and nothing is written.
 pub(crate) fn set(
     var: Var<'_>,
     name: &str,
@@ -117,9 +118,10 @@ pub(crate) fn set(
     Ok(changed)
 }
 
-/// takes `name` out of the settings file `var` locates: a setting, or a key the file holds that
-/// is none, so a mistake that stops every run can be taken out too. comments above it stay. a
-/// removal that leaves a file every run stops at, as `usable` and the reader tell, is refused.
+/// takes `name` out of the settings file `var` locates. `name` is a setting, or a key the file
+/// holds that is none, so a mistake that stops every run can be taken out too. comments above it
+/// stay. a removal that leaves a file every run stops at, as `usable` and the reader tell, is
+/// refused.
 pub(crate) fn unset(var: Var<'_>, name: &str, usable: Usable<'_>) -> Result<Changed, Error> {
     let Opened {
         path,
@@ -159,10 +161,9 @@ pub(crate) fn unset(var: Var<'_>, name: &str, usable: Usable<'_>) -> Result<Chan
     Ok(changed)
 }
 
-/// what stops runs reading the settings file at `path` once it holds `after`, where it was there
-/// with `before` too, so a change cannot be blamed for it; a usage error where the change brings
-/// a stop of its own, though the file stopped runs for another reason before, so nothing is
-/// written.
+/// what stops runs reading the settings file at `path` once it holds `after`, or none when nothing
+/// does. a stop that the file already had with `before` is returned for the caller to report. a
+/// stop that only the change brings is refused with a usage error, so nothing is written.
 fn whole(
     path: &Path,
     before: &str,
@@ -231,9 +232,10 @@ pub(crate) fn overridden(var: Var<'_>, key: &str) -> Option<&'static str> {
         .map(|_| *variable)
 }
 
-/// `name` as a key the settings file takes, or a usage error naming the nearest one, or the
-/// variable that sets it when only a variable does, which `doing`, `set` or `unset`, then names.
-/// `data_dir`, the project's own, is told where data.toml takes it, with the `value` given.
+/// `name` as a key the settings file takes. any other name is a usage error. `data_dir` is told to
+/// go in data.toml, with the `value` given shown in the help. a name only a variable sets is told
+/// its variable, and `doing`, `set` or `unset`, words that help. any other name gets the nearest
+/// setting, or the list of settings.
 fn known(name: &str, doing: &str, value: Option<&str>) -> Result<&'static str, Error> {
     if let Some((key, _)) = KEYS.iter().find(|(key, _)| *key == name) {
         return Ok(key);
@@ -377,8 +379,8 @@ struct Places<'a> {
     home: Option<&'a Path>,
 }
 
-/// `text` from the command line, a relative folder for `key` taken from the current folder,
-/// since the settings file takes one from its own folder instead, and a leading `~` as the home
+/// `text` from the command line. a relative folder for `key` is taken from the current folder,
+/// since the settings file takes one from its own folder instead. a leading `~` is the home
 /// folder, as a shell takes it outside quotes. a web address or a bucket stays as it is, told
 /// apart as a mirror is.
 fn from(key: &str, text: String, places: Places<'_>) -> Result<String, Error> {
@@ -515,8 +517,8 @@ fn open(var: Var<'_>, making: bool) -> Result<Opened, Error> {
 }
 
 /// the lock on the settings file at `path`, taken on a file beside it, since a write replaces the
-/// settings file itself. `making` makes the folder first; else a missing folder, with no file to
-/// change, needs no lock.
+/// settings file itself. `making` makes the folder first. otherwise a missing folder, with no
+/// file to change, needs no lock.
 fn hold(path: &Path, making: bool) -> Result<Option<fs::File>, Error> {
     let failed = |err: &io::Error| {
         Error::io(
@@ -591,9 +593,9 @@ fn check(
         .map_err(|error| error.detail("nothing was saved"))
 }
 
-/// `value` for `key` as TOML writes it: a list as an array of text, a switch as true or false, a
-/// whole number as a number unless the key names a folder or a level, and other text, a switch
-/// the reader refuses among it, as text.
+/// `value` for `key` as TOML writes it. a list is an array of text, a switch is true or false,
+/// and a whole number is a number unless the key names a folder or a level. other text,
+/// including a switch the reader refuses, is text.
 fn written_as(key: &str, value: &Value) -> toml_edit::Value {
     match value {
         Value::List(items) => items.iter().collect::<toml_edit::Array>().into(),

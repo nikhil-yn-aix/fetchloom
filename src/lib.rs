@@ -59,7 +59,7 @@ pub fn main() -> std::process::ExitCode {
     HOOK.call_once(|| {
         let rust = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            // a release build aborts at once, so a question's hold on the terminal goes first
+            // a crash ends the run before a question gives the terminal back, so put it back first
             output::release_terminal();
             eprintln!(
                 "fetchloom stopped on a bug of its own, not anything you did. please report it at \

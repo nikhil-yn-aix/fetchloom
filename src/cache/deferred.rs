@@ -1,5 +1,5 @@
-//! downloads finished but not yet on disk. on linux one flush of the cache's filesystem covers a
-//! group of them, as a flush per file cost more than downloading many small files, and each takes
+//! downloads finished but not yet on disk. on linux, one flush of the cache's filesystem covers a
+//! group of them, since a flush per file cost more than downloading many small files. each takes
 //! its name only after a flush that covers it, so a power cut never leaves damage under a hash.
 
 use std::collections::HashSet;
@@ -17,7 +17,8 @@ use crate::digest::{Md5, Sha256};
 const GROUP: usize = 256;
 
 /// how long the first download in a group waits for it to fill before it is flushed and named
-/// anyway, so another run that wants one of them does not wait for this run's longest download.
+/// anyway. that way another run that wants one of them does not wait for this run's longest
+/// download.
 const PUBLISH_WITHIN: Duration = Duration::from_secs(1);
 
 /// a download written in full, read-only, still at its partial name and still claimed.

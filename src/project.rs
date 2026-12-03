@@ -37,15 +37,17 @@ const GITIGNORE_CAP: u64 = 1 << 20;
 /// the most bytes of data.lock a read takes, far past what fetchloom writes: a planted file is
 /// refused before it fills memory.
 const LOCK_MOST: u64 = 1 << 30;
-/// the most bytes of data.toml a read takes: far more than any written by hand or by `fetchloom
-/// add`, and far less than would take a machine's memory, so a planted one is refused first.
+/// the most bytes of data.toml a read takes. it is far more than anyone writes by hand or
+/// `fetchloom add` writes, and far less than a machine's memory, so a planted file is refused
+/// first.
 const MANIFEST_MOST: u64 = 256 << 20;
-/// in fetchloom's folder, the data.lock a command writes after data.toml, below a [`Pending`]
-/// line, from before the first write until the second is done.
+/// the file in `.fetchloom` holding a [`Pending`] line, then the data.lock a command writes after
+/// data.toml. it exists from before the first write until the second is done.
 const PENDING: &str = "pending-lock";
 
-/// the first line of a [`PENDING`] record: the data.toml the run wrote, by its SHA-256, and the
-/// project folder it wrote it in, so a record a clone or a copy brought along finishes nothing.
+/// the first line of a [`PENDING`] record. it holds the SHA-256 of the data.toml the run wrote and
+/// the project folder it wrote it in, so a record that a clone or a copy brought along finishes
+/// nothing.
 #[derive(Serialize, Deserialize)]
 struct Pending {
     manifest: String,
@@ -56,14 +58,16 @@ pub(crate) struct Project {
     pub(crate) root: PathBuf,
     /// the folders its data folder may be a link into on this machine.
     pub(crate) data_links: DataLinks,
-    /// the folder an output's capture pins in this run, as the project names it: on a data folder
-    /// link's first follow its files are this project's, as the person claims them and a capture
-    /// only reads them.
+    /// the output folder, as data.toml names it, that `add` is pinning in this run from the
+    /// person's own files. on the first follow of a data folder link, the safety check skips files
+    /// there, because the person claims them and a capture only reads them.
     pub(crate) captured: Option<String>,
-    /// where each data folder link led when the state last recorded it, read once a run and kept
-    /// as the run writes the state, so following a link reads no state again.
+    /// where each data folder link led when the state last recorded it. it is read from the state
+    /// the first time it is needed and replaced whenever this run writes the state, so following
+    /// a link never reads the state again.
     followed: std::sync::Mutex<Option<BTreeMap<String, String>>>,
-    /// the id this run gives a state that names none, as one a copy or a moved root brought.
+    /// the id this run gives a state that names none, such as one that a copy or a moved root
+    /// brought.
     fresh: std::sync::OnceLock<String>,
 }
 
@@ -71,10 +75,10 @@ pub(crate) struct Project {
 pub(crate) struct Held {
     lock: Option<File>,
     owner: Option<PathBuf>,
-    /// an owner record fetchloom could not read, or one written for another folder, which taking
-    /// the hold removed as stale.
+    /// an owner record that fetchloom could not read, or that was written for another folder.
+    /// taking the hold removed it as stale.
     removed: Option<PathBuf>,
-    /// the project's folder, which the owner record this hold writes names.
+    /// the project's folder, named in the owner record this hold writes.
     here: Option<Folder>,
 }
 
@@ -85,9 +89,9 @@ pub(crate) enum Hold {
     Busy(Option<String>),
     /// the owner record blocks this command; tell the user who holds it and how to recover.
     Owner(String),
-    /// another system's owner record, naming `who`, holds the project at `path`, for a folder this
-    /// system cannot match with its own: no process on this machine holds it, and one elsewhere,
-    /// as across a network share, this machine cannot check, so a wait might never end.
+    /// an owner record from another system, naming `who`, holds the project at `path`. this system
+    /// cannot match its folder with its own. no process on this machine holds the project, and
+    /// one elsewhere, as across a network share, cannot be checked, so a wait might never end.
     Unchecked {
         who: String,
         path: PathBuf,
@@ -112,8 +116,8 @@ const HOLDING: [&str; 7] = ["add", "drop", "exclude", "lock", "path", "remove", 
 const SYSTEMS: [&str; 3] = ["linux", "macos", "windows"];
 
 impl Owner {
-    /// the owner record `bytes` hold, when its every word is one fetchloom writes: a clone can
-    /// carry a record, which must neither put its own text in a message nor pass for one.
+    /// the owner record in `bytes`, when every word in it is one fetchloom writes. a clone can
+    /// carry a record, which must not put its own text in a message or pass for a real one.
     fn read(bytes: &[u8]) -> Option<Owner> {
         let owner = serde_json::from_slice::<Owner>(bytes).ok()?;
         let os = owner.os == std::env::consts::OS || SYSTEMS.contains(&owner.os.as_str());
@@ -128,8 +132,8 @@ impl Owner {
 }
 
 impl Held {
-    /// the owner record fetchloom could not read, or one written for another folder, that taking
-    /// this hold removed, told once.
+    /// the owner record that taking this hold removed because fetchloom could not read it or it
+    /// was written for another folder. it is returned once.
     pub(crate) fn removed_unread(&mut self) -> Option<PathBuf> {
         self.removed.take()
     }
@@ -153,8 +157,8 @@ impl Held {
         };
         let published = (|| {
             // flushed before it gets its name, so a power cut leaves a whole record for the next
-            // command to take over, never an empty one, which only a person can tell from another
-            // OS's paused writer
+            // command to take over, never an empty one. only a person can tell an empty one from
+            // another OS's paused writer
             fill(file, record)?;
             // windows and WSL do not share OS locks, so an empty reservation could be
             // reclaimed while its writer is still publishing
@@ -337,9 +341,6 @@ fn read_owner(path: &Path) -> io::Result<(Vec<u8>, SystemTime)> {
 }
 
 impl Project {
-    /// the nearest folder at or above `start` holding a data.toml, inside `start`'s git repository,
-    /// since a data.toml above it belongs to another history. any entry named data.toml marks the
-    /// project, so one that is no file is told as such when read rather than passed over.
     /// the project at `root`, whose data folder may be a link into no folder.
     pub(crate) fn at(root: PathBuf) -> Project {
         Project {
@@ -351,13 +352,17 @@ impl Project {
         }
     }
 
-    /// the id a state of this project takes when it names none: one for the whole run, so each
-    /// marker the run writes and the state it saves name the same, and none from two runs alike.
+    /// the id a state of this project takes when it names none. it is one id for the whole run, so
+    /// each marker the run writes and the state it saves name the same id, and two runs never
+    /// share one.
     pub(crate) fn fresh_id(&self) -> &str {
         self.fresh
             .get_or_init(|| format!("{:032x}", fastrand::u128(..)))
     }
 
+    /// the nearest folder at or above `start` holding a data.toml, inside `start`'s git
+    /// repository, since a data.toml above it belongs to another history. any entry named data.toml
+    /// marks the project, so one that is no file is reported as such when read.
     pub(crate) fn find(start: &Path) -> Option<Project> {
         for folder in start.ancestors() {
             if fs::symlink_metadata(folder.join(manifest::FILE)).is_ok() {
@@ -370,8 +375,9 @@ impl Project {
         None
     }
 
-    /// whether the project is an R package: its DESCRIPTION file names one. one that is a link or
-    /// a special file, as a clone can hold to a fifo or a terminal a read would wait on, makes none.
+    /// whether the project is an R package, meaning its DESCRIPTION file has a `Package:` line. a
+    /// DESCRIPTION that is a link or a special file (a clone can hold a fifo or a terminal, which a
+    /// read would wait on) counts as none.
     pub(crate) fn is_r_package(&self) -> bool {
         let mut text = Vec::new();
         crate::volume::read_unfollowed(&self.root.join("DESCRIPTION"))
@@ -382,8 +388,8 @@ impl Project {
                 .any(|line| line.starts_with("Package:"))
     }
 
-    /// where the git repository `start` is in begins: the nearest folder at or above it holding
-    /// `.git`.
+    /// the folder where the git repository containing `start` begins: the nearest folder at or
+    /// above `start` holding `.git`.
     pub(crate) fn repository(start: &Path) -> Option<&Path> {
         start.ancestors().find(|folder| is_repository(folder))
     }
@@ -398,7 +404,7 @@ impl Project {
         Ok((text, manifest))
     }
 
-    /// data.toml's text, not yet parsed, read as [`open_own`] opens it and up to
+    /// data.toml's text, not yet parsed. it is opened as [`open_own`] opens it and read up to
     /// [`MANIFEST_MOST`] bytes.
     pub(crate) fn manifest_text(&self) -> Result<String, Error> {
         let help = "move it aside, then put the project's data.toml file there, or run the command in another folder";
@@ -419,9 +425,8 @@ impl Project {
     }
 
     /// [`Manifest::parse`] of data.toml's `text`, naming an unfinished merge in place of the
-    /// parser's error. in a container, the read is refused before it begins when it would
-    /// overrun the room, and what the manifest holds after is counted against every later read of
-    /// data.lock.
+    /// parser's error. in a container, the read is refused before it begins when it would overrun
+    /// the room. what the manifest then holds is counted against every later read of data.lock.
     pub(crate) fn parse_manifest(text: &str) -> Result<Manifest, Error> {
         let _span = tracing::debug_span!("read_manifest").entered();
         let weighed = lock::limited();
@@ -444,7 +449,7 @@ impl Project {
         self.lock_only(&|_| true)
     }
 
-    /// [`Project::lock_and_text`] of only the datasets `keep` accepts by name, reading only their
+    /// [`Project::lock_and_text`] for only the datasets `keep` accepts by name, reading only their
     /// lists.
     pub(crate) fn lock_only(
         &self,
@@ -453,9 +458,9 @@ impl Project {
         self.lock_by(|text| Lock::read_waiting(text, &self.root, keep))
     }
 
-    /// [`Project::lock_only`] with of dataset `name` only the files whose paths `row` takes, as
-    /// [`Lock::read_rows`] reads it: none when that would not answer as a whole read does, or
-    /// data.lock does not read, which [`Project::lock_only`] then says why.
+    /// [`Project::lock_only`], but for dataset `name` only the files whose paths `row` accepts, as
+    /// [`Lock::read_rows`] reads them. it returns none when that would not answer as a whole read
+    /// does, or when data.lock does not read ([`Project::lock_only`] then says why).
     pub(crate) fn lock_rows(
         &self,
         keep: &dyn Fn(&str) -> bool,
@@ -498,7 +503,7 @@ impl Project {
         crate::stop::hold("FETCHLOOM_TEST_HOLD_LOCK_READ");
         let mut lock = read(&text);
         // a reader holds nothing, and a writer replaces data.lock before it sweeps the lists the
-        // old one named: a list gone from under the text read first is looked for again under
+        // old one named. so a list that vanished under the first text is looked for again under
         // the text that replaced it
         let missed = lock.as_ref().map_or(true, |lock| !lock.waiting.is_empty());
         if missed
@@ -513,10 +518,10 @@ impl Project {
         Ok((lock, text))
     }
 
-    /// data.lock's text, or none when the project has none. it is opened once, as [`open_own`]
-    /// opens it, and refused before a byte is read when it is a link or no plain file, or larger
-    /// than [`LOCK_MOST`] or the room a container leaves: gc reads every registered project's, so
-    /// a planted one must not hang or fill another person's run.
+    /// data.lock's text, or none when the project has none. the file is opened once, as
+    /// [`open_own`] opens it. it is refused before a byte is read if it is a link, not a plain
+    /// file, larger than [`LOCK_MOST`] or larger than the room a container leaves. gc reads every
+    /// registered project's data.lock, so a planted one must not hang or fill another person's run.
     pub(crate) fn lock_text(&self) -> Result<Option<String>, Error> {
         let help = format!(
             "move it aside, then restore data.lock from git, or run `{}`, which resolves every dataset again",
@@ -542,8 +547,8 @@ impl Project {
         }
     }
 
-    /// the state, and when it was written in nanoseconds since 1970, like the times it records. a
-    /// missing or unreadable state is empty.
+    /// the state and the time it was written, in nanoseconds since 1970 like the times it records.
+    /// a missing or unreadable state is empty.
     pub(crate) fn state(&self) -> (State, u64) {
         self.read_opened(self.open_state(), State::read_whole)
     }
@@ -570,16 +575,17 @@ impl Project {
         self.state_within(&[], &|_| false).0.dropped
     }
 
-    /// the state file and how it looks, opened without following a link: a planted link to a
-    /// device or a fifo would never end, and reads as no state at all.
+    /// the state file and its [`Look`], opened without following a link. a planted link to a
+    /// device or a fifo would never end, so it reads as no state at all.
     pub(crate) fn open_state(&self) -> io::Result<(fs::File, Look)> {
         let file = crate::volume::read_unfollowed(&self.root.join(FOLDER).join("state"))?;
         let found = Look::of(&file.metadata()?);
         Ok((file, found))
     }
 
-    /// refuses, before the state is read, one whose records take more memory than a container's
-    /// limit leaves, as [`lock::fits_state`] weighs them; a state that cannot be opened holds none.
+    /// refuses a state whose records take more memory than a container's limit leaves, before the
+    /// state is read. [`lock::fits_state`] weighs the records. a state that cannot be opened holds
+    /// none.
     pub(crate) fn fits_state(&self) -> Result<(), Error> {
         if !lock::limited() {
             return Ok(());
@@ -590,12 +596,12 @@ impl Project {
         lock::fits_state(State::weighed(&mut file, found.size))
     }
 
-    /// the state as `read` makes it from the opened file and its length, and when it was written.
-    /// a missing or unreadable state is empty, and so is one written for another folder, as a
-    /// clone, a copy or a moved root of the project brings it: every file is then checked by its
-    /// hash. what it still tells this one comes back in the same read as [`State::copied`], and
-    /// only the dataset folders it marked for git stay, since a copy brings their .gitignore files
-    /// too: whose a marker is, its id says.
+    /// the state that `read` makes from the opened file and its length, with the time it was
+    /// written. a missing or unreadable state is empty. so is one written for another folder, as a
+    /// clone, a copy or a moved root brings, and every file is then checked by its hash. what such
+    /// a state still tells this project comes back in [`State::copied`]. only the dataset folders
+    /// it marked for git stay, since a copy brings their .gitignore files too, and a marker's id
+    /// says whose it is.
     pub(crate) fn read_opened(
         &self,
         opened: io::Result<(fs::File, Look)>,
@@ -650,10 +656,11 @@ impl Project {
             .map_err(|err| self.refused(format_args!("could not write {name}"), &err))
     }
 
-    /// records, before data.toml becomes `manifest`, that data.lock becomes `lock` after it, so a
-    /// run cut short between the two writes leaves the next holder of the project what to finish.
+    /// records, before data.toml becomes `manifest`, that data.lock will become `lock` after it.
+    /// a run cut short between the two writes then leaves the next holder of the project
+    /// something to finish.
     pub(crate) fn write_pending(&self, manifest: &[u8], lock: &str) -> Result<(), Error> {
-        let path = self.inner()?.join(PENDING);
+        let path = self.make_own_folder()?.join(PENDING);
         let refused = |err| self.refused(format_args!("could not write {}", path.display()), &err);
         let head = serde_json::to_string(&Pending {
             manifest: crate::digest::sha256(manifest).hex(),
@@ -673,11 +680,11 @@ impl Project {
         }
     }
 
-    /// writes the data.lock a run cut short between data.toml and data.lock recorded, when
-    /// data.toml is the one that run wrote in this folder, and forgets the record either way: a
-    /// data.toml it never wrote, one edited since, or a record another folder's run left keeps
-    /// data.lock as it is. says whether it wrote data.lock. a holder of the project calls it before
-    /// it reads either file.
+    /// writes the data.lock that a run cut short between data.toml and data.lock recorded, when
+    /// data.toml is the one that run wrote in this folder. either way it forgets the record. a
+    /// data.toml the run never wrote, one edited since, or a record left by another folder's run
+    /// keeps data.lock as it is. it returns whether it wrote data.lock. a holder of the project
+    /// calls it before reading either file.
     pub(crate) fn finish_pending(&self) -> Result<bool, Error> {
         let path = self.own_folder().join(PENDING);
         let record = match read_capped(&path, LOCK_MOST) {
@@ -707,9 +714,9 @@ impl Project {
     }
 
     /// refuses data.lock's new text `bytes` when it drops the pin of a dataset that waits for its
-    /// file list, one data.lock names and data.lock.d lacks, while data.toml still asks for that
-    /// pin, or pins it by another list: only that list, once it is back, says what it pins. every
-    /// writer keeps such a pin as it was read, so this stops only a mistake.
+    /// file list, one data.lock names and data.lock.d lacks. it refuses while data.toml still asks
+    /// for that pin or pins it by another list. only that list, once it is back, says what it
+    /// pins. every writer keeps such a pin as it was read, so this stops only a mistake.
     fn keeps_waiting(&self, bytes: &[u8]) -> Result<(), Error> {
         let Some(old) = self.own_text(lock::FILE) else {
             return Ok(());
@@ -735,12 +742,14 @@ impl Project {
         }
     }
 
-    /// writes the parts of `lock`'s file lists not yet beside data.lock, returning their paths
-    /// below the project. a part of a list data.lock on disk names stays as it is; any other file
-    /// under a part's name is written over unless it holds that part, as a clone can plant one for
-    /// the list a sync will write. refused, even with nothing to write, when data.lock.d is a
-    /// link or a file, and before any part is written when a list would hold a path or link
-    /// longer than a list keeps.
+    /// writes the parts of `lock`'s file lists not yet beside data.lock, and returns their paths
+    /// below the project. a part that data.lock on disk names stays as it is. any other file under
+    /// a part's name is written over unless it holds that part, since a clone can plant one for
+    /// the list a sync will write.
+    ///
+    /// it refuses when data.lock.d is a link or a file, even with nothing to write. it also
+    /// refuses, before any part is written, when a list would hold a path or link longer than a
+    /// list keeps.
     pub(crate) fn write_lists(&self, lock: &Lock) -> Result<Vec<String>, Error> {
         let folder = lock::lists::folder(&self.root)?;
         lock.listable()?;
@@ -776,10 +785,10 @@ impl Project {
             .unwrap_or_default()
     }
 
-    /// removes the parts of file lists `lock` no longer names, and any a run left half written,
-    /// and their folder once it is empty. other files there stay. a read-only part goes too, on
-    /// every disk. a part that cannot be removed is left for the next write, and a data.lock.d
-    /// that is a link or a file is left alone.
+    /// removes the parts of file lists that `lock` no longer names, any part a run left half
+    /// written, and the folder once it is empty. other files there stay. a read-only part goes
+    /// too, on every disk. a part that cannot be removed is left for the next write, and a
+    /// data.lock.d that is a link or a file is left alone.
     pub(crate) fn sweep_lists(&self, lock: &Lock) {
         let Ok(folder) = lock::lists::folder(&self.root) else {
             return;
@@ -840,8 +849,6 @@ impl Project {
         Ok(())
     }
 
-    /// the error for `doing`, which failed with `err`: one naming the project folder when that
-    /// folder is read-only for this user, as that is what to fix.
     /// the project, which fetchloom could not lock at its owner record `owner`, named with it. an
     /// owner record fetchloom cannot read as its own is told, so a person can delete it once no
     /// other fetchloom works there.
@@ -859,6 +866,8 @@ impl Project {
         error
     }
 
+    /// the error for `doing`, which failed with `err`. it names the project folder when that
+    /// folder is read-only for this user, since that is what to fix.
     fn refused(&self, doing: impl std::fmt::Display, err: &io::Error) -> Error {
         if read_only(&self.root, err) {
             return Error::new(
@@ -873,10 +882,11 @@ impl Project {
         Error::io(doing, err)
     }
 
-    /// saves exact metadata before a command changes it, never in logs, readable on unix by its
-    /// owner alone. fails before the caller changes anything if it cannot be written and flushed.
+    /// saves `bytes`, the exact metadata `name` held, before a command changes it. the copy never
+    /// goes to logs and, on unix, only its owner can read it. it fails before the caller changes
+    /// anything if the copy cannot be written and flushed.
     pub(crate) fn backup(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, Error> {
-        let folder = self.inner()?;
+        let folder = self.make_own_folder()?;
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -910,7 +920,7 @@ impl Project {
 
     pub(crate) fn write_state(&self, state: &State) -> Result<(), Error> {
         let _span = tracing::debug_span!("write_state", files = state.files.len()).entered();
-        let folder = self.inner()?;
+        let folder = self.make_own_folder()?;
         let path = folder.join("state");
         let folder = Folder::of(&self.root);
         write_atomically(&path, &state.render_for(folder.as_ref())).map_err(|err| {
@@ -946,8 +956,8 @@ impl Project {
         self.hold_with(command, now, names)
     }
 
-    /// [`Project::hold_at`], with `named` telling whether `.fetchloom/lock` still names the file
-    /// locked. one that lost its name, as [`Project::unstart`] removes it, is opened again.
+    /// [`Project::hold_at`], where `named` tells whether `.fetchloom/lock` still names the locked
+    /// file. a lock that lost its name, as [`Project::unstart`] removes it, is opened again.
     fn hold_with(
         &self,
         command: &str,
@@ -959,7 +969,7 @@ impl Project {
         // data.lock.d stops it before anything changes
         lock::lists::folder(&self.root)?;
         for _ in 0..TRIES {
-            let folder = self.inner()?;
+            let folder = self.make_own_folder()?;
             let path = folder.join("lock");
             let opening = |err: io::Error| {
                 self.refused(
@@ -1024,9 +1034,10 @@ impl Project {
         .help("check that nothing but fetchloom changes the .fetchloom folder, then run the command again"))
     }
 
-    /// removes what a write killed between staging a file in `.fetchloom` and naming it left
-    /// there, read-only as one stopped while naming a read-only file. only a command that holds
-    /// the project stages one, so none is being written now.
+    /// removes the staged files that a write killed between staging a file in `.fetchloom` and
+    /// naming it left behind. they can be read-only, as when the write stopped while naming a
+    /// read-only file. only a command that holds the project stages one, so none is being written
+    /// now.
     fn sweep_staged(&self) {
         let own = self.own_folder();
         let Ok(entries) = fs::read_dir(&own) else {
@@ -1042,9 +1053,10 @@ impl Project {
         }
     }
 
-    /// ends `held`, the hold of a command that set out to start this project and did not, leaving
-    /// its folder as it was: `data` goes when it holds only empty folders, and `.fetchloom` when
-    /// `own` says the command made it and it holds only fetchloom's records. anything else stays.
+    /// ends `held`, the hold of a command that set out to start this project and did not, and
+    /// leaves its folder as it was. `data` goes when it holds only empty folders. `.fetchloom`
+    /// goes when `own` says the command made it and it holds only fetchloom's records. anything
+    /// else stays.
     pub(crate) fn unstart(&self, mut held: Held, data: Option<&Path>, own: bool) {
         if self.remove_start(data, own, &mut held.owner) {
             drop(held);
@@ -1060,8 +1072,8 @@ impl Project {
         }
     }
 
-    /// removes what a command that started this project made, as [`Project::unstart`] says, all
-    /// but `.fetchloom` itself, and says whether that is left empty. `owner` is taken only then.
+    /// removes what [`Project::unstart`] removes except `.fetchloom` itself, and says whether that
+    /// folder is left empty. `owner` is taken only then.
     fn remove_start(&self, data: Option<&Path>, own: bool, owner: &mut Option<PathBuf>) -> bool {
         if let Some(data) = data {
             remove_empty_folders(data);
@@ -1102,15 +1114,15 @@ impl Project {
         self.data_folder(manifest, true)
     }
 
-    /// where the data folder is, refused as [`Project::data_dir`] refuses it, but with no missing
-    /// folder created, so a plan made from it changes nothing.
+    /// where the data folder is, refused as [`Project::data_dir`] refuses it. no missing folder is
+    /// created, so a plan made from it changes nothing.
     pub(crate) fn planned_data_dir(&self, manifest: &Manifest) -> Result<PathBuf, Error> {
         self.data_folder(manifest, false)
     }
 
     /// refuses a data folder `data_dir` that a link leads to, unless [`Project::follow`] follows
-    /// it, before anything reads in it, so a placer then opens the folder found there. the link it
-    /// followed, if any.
+    /// it. this happens before anything reads in the folder, so a placer then opens the folder
+    /// found there. it returns the link it followed, if any.
     pub(crate) fn refuse_linked_data_dir(&self, data_dir: &str) -> Result<Option<Followed>, Error> {
         let (folder, followed) = self.link_to(data_dir)?;
         if let Some(link) = &followed {
@@ -1124,8 +1136,8 @@ impl Project {
         Ok(followed)
     }
 
-    /// the folder `data_dir`, in the project, and the one link on the way to it, as
-    /// [`Project::follow`] follows it, opening nothing there yet.
+    /// the folder `data_dir` in the project, and the one link on the way to it that
+    /// [`Project::follow`] follows. nothing there is opened yet.
     fn link_to(&self, data_dir: &str) -> Result<(PathBuf, Option<Followed>), Error> {
         let mut folder = self.root.clone();
         let mut path = String::new();
@@ -1146,10 +1158,10 @@ impl Project {
         Ok((folder, followed))
     }
 
-    /// `error`, refusing the link `path` in the project, with the way to end it for good when git
-    /// tracks the link, as a teammate's clone holds one its author committed: it came with the
-    /// clone, and deleting it, and committing that, gives a plain data folder. asking git takes a
-    /// run of it, which only a refusal makes.
+    /// `error`, which refuses the link `path` in the project, with the way to end it for good when
+    /// git tracks the link. a teammate's clone can hold a link its author committed, and deleting
+    /// it and committing that gives a plain data folder. asking git runs git, which only a
+    /// refusal does.
     pub(crate) fn cloned_link(&self, path: &str, error: Error) -> Error {
         let tracked = Project::repository(&self.root).is_some()
             && git::tracked(&self.root, path).is_some_and(|tracked| tracked.contains(path));
@@ -1166,9 +1178,9 @@ impl Project {
     }
 
     /// where the data folder `data_dir` is when [`Project::follow`] follows the one link on the
-    /// way to it: below the folder that link leads to, which the state records at its first
-    /// follow. none when no link is on the way. it takes nothing over, so that first follow stays
-    /// the survey's to check and record.
+    /// way to it. that is below the folder the link leads to, which the state records at its first
+    /// follow. it is none when no link is on the way. it takes nothing over, so that first follow
+    /// stays the survey's to check and record.
     pub(crate) fn followed_folder(&self, data_dir: &str) -> Result<Option<PathBuf>, Error> {
         let (_, followed) = self.link_to(data_dir)?;
         Ok(followed.map(|link| {
@@ -1179,10 +1191,10 @@ impl Project {
         }))
     }
 
-    /// refuses a data folder `data_dir`, or an output's folder when `output` says it is one, that
-    /// is the cache folder at `cache`, lies in it or holds it, before anything is read or written
-    /// there: a dataset's files would pass for the cache's own records, as an unpacked archive's,
-    /// or land among them.
+    /// refuses a data folder `data_dir` (or an output's folder, when `output` says it is one) that
+    /// is the cache folder at `cache`, lies in it or holds it. it refuses before anything is read
+    /// or written there. a dataset's files in the cache folder would pass for the cache's own
+    /// records, as an unpacked archive's do, or land among them.
     pub(crate) fn refuse_cache_overlap(
         &self,
         data_dir: &str,
@@ -1263,13 +1275,13 @@ impl Project {
         Ok(folder)
     }
 
-    /// follows the link at `folder`, `path` in the project, on the way to the data folder, as a
-    /// person on a cluster links `data` to scratch: the first link there, when the folder it leads
-    /// to exists and lies in a folder `data_links` lists and in no other project's folder. a link a
-    /// cloned project brings could aim placement anywhere, another project's data folder too, so
-    /// any other is refused, a second one included, and placing refuses a first follow into a
-    /// folder holding what a run could harm. the folder a link leads to is never made: one that is
-    /// gone may be on a disk not mounted now.
+    /// follows the link at `folder` (`path` in the project) on the way to the data folder, the way
+    /// a person on a cluster links `data` to scratch. only the first link there is followed, and
+    /// only when the folder it leads to exists, lies in a folder `data_links` lists and lies in no
+    /// other project's folder. a link in a cloned project could aim placement anywhere, another
+    /// project's data folder too, so any other link is refused, a second one included. placing
+    /// refuses a first follow into a folder holding what a run could harm. the folder a link
+    /// leads to is never made, because a missing one may be on a disk that is not mounted now.
     fn follow(
         &self,
         folder: &Path,
@@ -1349,8 +1361,8 @@ impl Project {
         Ok(())
     }
 
-    /// whether following the link `path` in the project to `found` is its first follow: the state
-    /// records the link leading elsewhere or nowhere.
+    /// whether following the link `path` in the project to `found` is its first follow, meaning
+    /// the state records the link as leading elsewhere or nowhere.
     fn first_follow(&self, path: &str, found: &Path) -> bool {
         let mut followed = self
             .followed
@@ -1361,9 +1373,9 @@ impl Project {
         recorded.get(path).map(String::as_str) != Some(&*found.to_string_lossy())
     }
 
-    /// the folder of another project that `found`, the folder a data folder link leads to, lies
-    /// in, up to `listed`, the listed folder that holds it: one holding data.toml or a .fetchloom
-    /// folder, other than this project's own.
+    /// the folder of another project that contains `found`, the folder a data folder link leads
+    /// to. the search stops at `listed`, the listed folder that holds `found`. a folder of another
+    /// project holds data.toml or a .fetchloom folder and is not this project's own.
     fn other_project(&self, found: &Path, listed: &Path) -> Option<PathBuf> {
         let own = fs::canonicalize(&self.root).ok();
         found
@@ -1378,10 +1390,10 @@ impl Project {
             .map(Path::to_path_buf)
     }
 
-    /// the .fetchloom folder, which tells git to ignore it with a .gitignore made where none
-    /// stands: when the folder is made, and again after a cleanup took the file but left the
-    /// folder. a folder this call made and could not finish goes again.
-    fn inner(&self) -> Result<PathBuf, Error> {
+    /// the .fetchloom folder. it is made with a .gitignore that tells git to ignore it, and the
+    /// .gitignore is made again if a cleanup took the file but left the folder. a folder this call
+    /// made and could not finish is removed again.
+    fn make_own_folder(&self) -> Result<PathBuf, Error> {
         let folder = self.root.join(FOLDER);
         let created = match fs::create_dir(&folder) {
             Ok(()) => true,
@@ -1449,9 +1461,9 @@ impl Project {
         )
     }
 
-    /// the refusal of the project file `name`, which [`open_own`] could not open with `err`: a
-    /// link, as the refusal of a linked `.fetchloom` words it, a folder or a special file, told
-    /// with `help`, or the system's own error.
+    /// the error for the project file `name`, which [`open_own`] could not open with `err`. a link
+    /// is refused in the words used for a linked `.fetchloom`. a folder or a special file is
+    /// refused with `help`. anything else is the system's own error.
     fn refusal(&self, name: &str, err: &io::Error, help: &str) -> Error {
         let path = self.root.join(name);
         match in_place_of_file(&path) {
@@ -1468,9 +1480,9 @@ impl Project {
         }
     }
 
-    /// the bytes of the project file `name`, data.toml or data.lock, opened as [`open_own`] opens
-    /// it and read up to the most fetchloom reads of it, [`MANIFEST_MOST`] or [`LOCK_MOST`]: a
-    /// link, a folder, a special file or a larger file is refused with an error saying which.
+    /// the bytes of the project file `name`, data.toml or data.lock. the file is opened as
+    /// [`open_own`] opens it and read up to [`MANIFEST_MOST`] or [`LOCK_MOST`] bytes. a link, a
+    /// folder, a special file or a larger file is refused with an error saying which.
     pub(crate) fn read_own(&self, name: &str) -> io::Result<Vec<u8>> {
         let path = self.root.join(name);
         let most = if name == lock::FILE {
@@ -1506,9 +1518,9 @@ impl Project {
     }
 }
 
-/// the bytes of `file`, `length` of them as its metadata says, refused with `too_large` past
-/// `most`: one longer is refused before a byte is read, and one that grows past it while read is
-/// read no further than one byte past it.
+/// the bytes of `file`, whose metadata says it is `length` bytes long. it is refused with
+/// `too_large` past `most`: a file longer than that is refused before a byte is read, and one
+/// that grows past it while read is read no further than one byte past it.
 fn capped(
     file: impl Read,
     length: u64,
@@ -1555,8 +1567,8 @@ fn replace_link(name: &str) -> String {
     )
 }
 
-/// what stands at `path` in place of a plain file: a link, which fetchloom never follows to a
-/// project file, a folder or a special file. none for a plain file, or nothing there at all.
+/// what stands at `path` in place of a plain file: a link (which fetchloom never follows to a
+/// project file), a folder or a special file. none for a plain file, or nothing there at all.
 fn in_place_of_file(path: &Path) -> Option<Standing> {
     let found = fs::symlink_metadata(path).ok()?.file_type();
     if found.is_symlink() {
@@ -1570,10 +1582,10 @@ fn in_place_of_file(path: &Path) -> Option<Standing> {
     }
 }
 
-/// the project file at `path`, data.toml or data.lock, opened to read as every project file is,
-/// with what the opened file is: never through a link, since a link a clone holds would have the
-/// file it names read, and printed where it does not parse, and never waiting on a fifo or a
-/// device. a link, a folder or a special file is refused before a byte is read.
+/// opens the project file at `path`, data.toml or data.lock, for reading and returns it with its
+/// metadata. it is never opened through a link, since a link in a clone would make fetchloom read
+/// the file it names and print it where it does not parse. it never waits on a fifo or a device.
+/// a link, a folder or a special file is refused before a byte is read.
 fn open_own(path: &Path) -> io::Result<(File, fs::Metadata)> {
     let file = crate::volume::read_unfollowed(path)?;
     let found = file.metadata()?;
@@ -1601,8 +1613,8 @@ fn read_text(file: File, found: u64, most: u64) -> io::Result<String> {
     Ok(text)
 }
 
-/// the file at `path`, a path in the project with `/` between names, below `root` and written with
-/// this system's separators, so a message names it as the person's own tools do.
+/// `path`, a path in the project with `/` between names, joined below `root` with this system's
+/// separators, so a message names the file as the person's own tools do.
 pub(crate) fn native(root: &Path, path: &str) -> PathBuf {
     if cfg!(windows) {
         root.join(path.replace('/', "\\"))
@@ -1617,21 +1629,21 @@ fn is_repository(folder: &Path) -> bool {
     folder.join(".git").exists()
 }
 
-/// `path`, a name or a path in a project, as a .gitignore pattern that names it and nothing else:
-/// git reads `[`, `]`, `*`, `?` and `\` as a pattern, and drops the spaces that end a line unless
-/// each is escaped. no line can hold a line break, so each control character becomes `?`, which
-/// matches it, and a few names beside it.
+/// `path`, a name or a path in a project, as a .gitignore pattern that names it and nothing else.
+/// git reads `[`, `]`, `*`, `?` and `\` as pattern syntax, and drops spaces that end a line unless
+/// each is escaped. a line cannot hold a line break, so each control character becomes `?`, which
+/// matches it and a few names beside it.
 pub(crate) fn gitignore_escaped(path: &str) -> String {
     let kept = path.trim_end_matches(' ');
     let mut pattern = String::with_capacity(path.len());
-    for c in kept.chars() {
-        match c {
+    for character in kept.chars() {
+        match character {
             '[' | ']' | '*' | '?' | '\\' => {
                 pattern.push('\\');
-                pattern.push(c);
+                pattern.push(character);
             }
-            c if c.is_control() => pattern.push('?'),
-            c => pattern.push(c),
+            character if character.is_control() => pattern.push('?'),
+            character => pattern.push(character),
         }
     }
     for _ in kept.len()..path.len() {
@@ -1640,10 +1652,10 @@ pub(crate) fn gitignore_escaped(path: &str) -> String {
     pattern
 }
 
-/// the .gitattributes pattern of every file below the folder `at`, a path from data.toml's folder,
-/// naming no other: `at` escaped as .gitignore reads a pattern, as .gitattributes reads one alike,
-/// with a leading `#` or `!` escaped too, and quoted where it holds a space, which would end the
-/// pattern there, or begins with a quote.
+/// the .gitattributes pattern for every file below the folder `at` (a path from data.toml's
+/// folder) and no other file. `at` is escaped as .gitignore reads a pattern, which .gitattributes
+/// reads alike, with a leading `#` or `!` escaped too. the pattern is quoted when it holds a
+/// space, which would end it there, or begins with a quote.
 pub(crate) fn below_in_attributes(at: &str) -> String {
     let mut pattern = format!("{}/**", gitignore_escaped(at));
     if pattern.starts_with(['#', '!']) {
@@ -1655,9 +1667,9 @@ pub(crate) fn below_in_attributes(at: &str) -> String {
     pattern
 }
 
-/// .gitignore's text, read without following a link and only up to [`GITIGNORE_CAP`]: a link a
-/// clone holds would have the file it names copied in, and a pipe or a device never ends.
-/// `InvalidInput` for a link or a special file, `FileTooLarge` past the cap.
+/// .gitignore's text, read without following a link and only up to [`GITIGNORE_CAP`]. a link in a
+/// clone would have the file it names copied in, and a pipe or a device never ends. the error is
+/// `InvalidInput` for a link or a special file and `FileTooLarge` past the cap.
 pub(crate) fn read_gitignore(path: &Path) -> io::Result<String> {
     let file = crate::volume::read_unfollowed(path)?;
     let mut bytes = Vec::new();
@@ -1677,8 +1689,8 @@ fn read_capped(path: &Path, most: u64) -> io::Result<String> {
     Ok(text)
 }
 
-/// the error for project file `name` when its `text` holds git's conflict lines at a line start,
-/// `<<<<<<<`, `|||||||`, `=======` or `>>>>>>>`. none when no such line is there.
+/// the error for project file `name` when its `text` holds one of git's conflict lines at a line
+/// start: `<<<<<<<`, `|||||||`, `=======` or `>>>>>>>`. none when there is no such line.
 fn unmerged(name: &str, text: &str) -> Option<Error> {
     let line = lock::merge::markers::first(text)?;
     Some(
@@ -1710,8 +1722,8 @@ fn remove_empty_folders(folder: &Path) -> bool {
     empty && fs::remove_dir(folder).is_ok()
 }
 
-/// whether `err` means `folder` takes no new entries from this user: the folder, or the disk it
-/// is on, is read-only. a refused rename into a folder says nothing about which side refused, so
+/// whether `err` means `folder` takes no new entries from this user, because the folder or the
+/// disk it is on is read-only. a refused rename into a folder does not say which side refused, so
 /// the folder is asked. elsewhere than unix only a read-only disk is known for sure.
 pub(crate) fn read_only(folder: &Path, err: &io::Error) -> bool {
     match err.kind() {
@@ -1727,9 +1739,9 @@ pub(crate) fn read_only(folder: &Path, err: &io::Error) -> bool {
     }
 }
 
-/// whether `file`, a name in `.fetchloom`, is how [`write_atomically_with`] stages data.toml,
-/// data.lock, the state, the folder's own .gitignore or a list's part: a dot, the name, a dot and
-/// 8 hex digits, then `.tmp`.
+/// whether `file`, a name in `.fetchloom`, is a name [`write_atomically_with`] stages data.toml,
+/// data.lock, the state, the folder's own .gitignore or a list's part under. the shape is a dot,
+/// the name, a dot, 8 hex digits, then `.tmp`.
 fn is_staged(file: &str) -> bool {
     file.strip_prefix('.')
         .and_then(|rest| rest.strip_suffix(".tmp"))
@@ -1744,7 +1756,7 @@ fn is_staged(file: &str) -> bool {
 
 /// writes `ignore`, the .gitignore of a .fetchloom folder this run made, through `write`. a
 /// command that found the folder first makes the file itself and, once it holds the project,
-/// removes this run's stage as a stopped write's: the file it made stands in for this one.
+/// removes this run's stage as a stopped write's. the file it made then stands in for this one.
 fn ignore_new(ignore: &Path, write: impl FnOnce(File) -> io::Result<()>) -> io::Result<()> {
     match write_atomically_with(ignore, write) {
         Err(err)
@@ -1839,7 +1851,7 @@ fn kept_permissions(path: &Path) -> Option<fs::Permissions> {
     permissions.readonly().then_some(permissions)
 }
 
-/// gives the new file, open as `file`, the mode `kept`, flushed with its bytes.
+/// gives the new file, open as `file`, the mode `kept`.
 #[cfg(unix)]
 fn keep_mode(file: &File, kept: Option<&fs::Permissions>) -> io::Result<()> {
     kept.map_or(Ok(()), |kept| file.set_permissions(kept.clone()))
@@ -1859,9 +1871,9 @@ fn replace(temporary: &Path, path: &Path, _: Option<&fs::Permissions>) -> io::Re
     fs::rename(temporary, path)
 }
 
-/// renames `temporary` onto `path`, which windows refuses while `path` is read-only, so one that
-/// is turns writable just before. the new file is read-only already, so no stop after the rename
-/// leaves it writable; only the old bytes can be left so, by a stop right before it.
+/// renames `temporary` onto `path`. windows refuses that while `path` is read-only, so a read-only
+/// `path` is made writable just before. the new file is read-only already, so no stop after the
+/// rename leaves it writable. only the old bytes can be left writable, by a stop right before it.
 #[cfg(not(unix))]
 #[expect(
     clippy::permissions_set_readonly_false,
@@ -1890,8 +1902,8 @@ fn replace(temporary: &Path, path: &Path, kept: Option<&fs::Permissions>) -> io:
     renamed
 }
 
-/// flushes the entries of the folder `path`, as [`crate::volume::sync_directory`] does, where
-/// tests watch each flush.
+/// flushes the entries of the folder `path`, as [`crate::volume::sync_directory`] does. tests
+/// watch each flush.
 fn sync_directory(path: &Path) -> io::Result<()> {
     #[cfg(all(test, unix))]
     tests::syncing_directory(path)?;
@@ -1914,8 +1926,9 @@ pub(crate) struct DataLinks {
     pub(crate) from_variable: bool,
 }
 
-/// a data folder link a run followed: where it is, its path in the project, the folder it led
-/// to, resolved, and whether this was its first follow, which the state is to record.
+/// a data folder link a run followed. it holds where the link is, its path in the project, the
+/// resolved folder it led to, and whether this was its first follow, which the state is to
+/// record.
 #[derive(Clone, Debug)]
 pub(crate) struct Followed {
     pub(crate) at: PathBuf,
@@ -1924,8 +1937,8 @@ pub(crate) struct Followed {
     pub(crate) first: bool,
 }
 
-/// notes the data folder at `folder`, reached through a link [`Project::follow`] followed, so a placer
-/// opens the folder found there now, whatever the link says by then.
+/// notes the data folder at `folder`, reached through a link [`Project::follow`] followed. a
+/// placer then opens the folder found there now, whatever the link says by then.
 fn remember(folder: &Path) -> Result<(), Error> {
     let found = fs::canonicalize(folder)
         .map_err(|err| Error::io(format_args!("could not read {}", folder.display()), &err))?;
@@ -1933,8 +1946,8 @@ fn remember(folder: &Path) -> Result<(), Error> {
         .map_err(|err| Error::io(format_args!("could not read {}", folder.display()), &err))
 }
 
-/// the refusal of the link at `at` to `found`, which `why` says what keeps fetchloom from following;
-/// each refusal adds its own help.
+/// the refusal of the link at `at` to `found`. `why` says what keeps fetchloom from following it.
+/// each caller adds its own help.
 pub(crate) fn link_refused(at: &Path, found: &Path, why: &str) -> Error {
     Error::new(
         Kind::ProjectInvalid,
@@ -1946,8 +1959,7 @@ pub(crate) fn link_refused(at: &Path, found: &Path, why: &str) -> Error {
     )
 }
 
-/// the refusal of the link at `folder` to `found`, a folder `listed` holds, which lies in the
-/// project at `other`.
+/// the refusal of the link at `folder` to `found`, which lies in the project at `other`.
 fn taken(folder: &Path, found: &Path, other: &Path) -> Error {
     link_refused(
         folder,
@@ -1957,8 +1969,8 @@ fn taken(folder: &Path, found: &Path, other: &Path) -> Error {
     .help("point the link at a folder of this project's own, outside every other project's folder")
 }
 
-/// the refusal of the link at `folder` to `found`, which no folder `listed` holds, with how to
-/// list the folder where the list came from.
+/// the refusal of the link at `folder` to `found`, which no folder in `listed` holds. the help
+/// says how to list the folder where the list came from.
 fn unlisted(folder: &Path, found: &Path, listed: &DataLinks) -> Error {
     let error = link_refused(folder, found, "which no folder in data_links holds");
     let entries = listed.folders.as_slice();
@@ -2030,7 +2042,7 @@ mod tests {
     #[test]
     fn the_owner_record_is_flushed_once_before_it_is_named() {
         let (_dir, project) = project(&[]);
-        project.inner().unwrap();
+        project.make_own_folder().unwrap();
         FILE_FLUSHES.set(0);
         #[cfg(unix)]
         DIRECTORY_SYNCS.with_borrow_mut(Vec::clear);
@@ -2064,7 +2076,7 @@ mod tests {
     }
 
     /// the data.lock a command recorded is written only while data.toml is the one that command
-    /// wrote: before that write, or after an edit, data.lock stays as it is. either way the record
+    /// wrote. before that write, or after an edit, data.lock stays as it is. either way the record
     /// goes.
     #[test]
     fn a_pending_data_lock_follows_only_its_own_data_toml() {
@@ -2087,9 +2099,9 @@ mod tests {
         }
     }
 
-    /// a record another folder's run left, as a clone or a copy of the project holds it, finishes
-    /// nothing here though data.toml is the same: data.lock stays as committed, and the record
-    /// goes. so does one that names no folder.
+    /// a record left by another folder's run, as a clone or a copy of the project holds it,
+    /// finishes nothing here even though data.toml is the same. data.lock stays as committed and
+    /// the record goes. so does a record that names no folder.
     #[test]
     fn a_pending_data_lock_of_another_folder_is_never_written() {
         let manifest = "[datasets]\n# written\n";
@@ -2151,7 +2163,7 @@ mod tests {
         }
         fs::create_dir_all(&root).unwrap();
         let project = Project::at(root);
-        let error = project.inner().unwrap_err();
+        let error = project.make_own_folder().unwrap_err();
         assert!(error.message.contains("file name too long"), "{error:?}");
         assert!(!project.own_folder().exists());
     }
@@ -2164,8 +2176,8 @@ mod tests {
         assert!(Project::find(&tempfile::tempdir().unwrap().path().join("x")).is_none());
     }
 
-    /// the search ends at the first folder holding `.git`, a folder or a submodule's or worktree's
-    /// file, once its own data.toml is checked.
+    /// the search ends at the first folder holding `.git` (a folder, or the file a submodule or
+    /// worktree has), once its own data.toml is checked.
     #[test]
     fn a_git_repository_ends_the_search_for_data_toml() {
         let (dir, _) = project(&[
@@ -2312,12 +2324,12 @@ mod tests {
         }
     }
 
-    /// wsl and windows share a project on a windows drive: a record wsl wrote there is this
-    /// folder's on windows by its path, mapped between /mnt/c/... and C:\..., in any case, and a
-    /// copy's at another path; a record of another system's naming no path holds, since nothing
-    /// tells it apart, and so does one whose folder names no system, as records from before
-    /// folders named theirs: the record's own system is the folder's. the folder's number and
-    /// creation time differ across the two.
+    /// wsl and windows share a project on a windows drive. a record wsl wrote there is this
+    /// folder's on windows when the paths match, mapped between /mnt/c/... and C:\... and
+    /// compared in any case. a record for a copy at another path is not. a record of another
+    /// system that names no path still holds the folder, since nothing tells it apart, and so
+    /// does one whose folder names no system, as records from before folders named theirs. the
+    /// folder's number and creation time differ across the two systems, so they are not compared.
     #[test]
     fn another_systems_owner_record_is_this_folders_by_its_path() {
         let windows = |path: &str| -> Folder {
@@ -2394,10 +2406,10 @@ mod tests {
     }
 
     /// another system's record of this folder, by the path a windows drive gives windows and wsl
-    /// alike, may be a process on this machine, so a command waits for it, naming the record;
-    /// one whose folder this system cannot match with its own, as a project copied from windows
-    /// to a linux disk carries, no process on this machine holds, and this machine cannot check
-    /// one elsewhere, so the command stops at once, and the record stays.
+    /// alike, may be a process on this machine, so a command waits for it and names the record.
+    /// a record whose folder this system cannot match with its own, as a project copied from
+    /// windows to a linux disk carries, is held by no process on this machine. it cannot be
+    /// checked elsewhere, so the command stops at once and the record stays.
     #[test]
     fn another_systems_owner_waits_only_for_a_folder_both_systems_name() {
         let (_dir, project) = project(&[(".fetchloom/owner", "")]);
@@ -2459,9 +2471,9 @@ mod tests {
     }
 
     /// an owner record this system wrote for another folder, as a clone or a copy of a project
-    /// carries, holds nobody out, and neither does one that names no folder, whatever system it
-    /// names, as every record this build writes names one; one another system wrote for this
-    /// folder holds it. `another_systems_owner_record_is_this_folders_by_its_path` tells
+    /// carries, holds nobody out. neither does one that names no folder, whatever system it
+    /// names, since every record this build writes names one. one that another system wrote for
+    /// this folder holds it. `another_systems_owner_record_is_this_folders_by_its_path` tells
     /// another system's records apart.
     #[test]
     fn an_owner_record_written_for_another_folder_is_stale() {
@@ -2513,9 +2525,10 @@ mod tests {
         );
     }
 
-    /// a record no fetchloom writes, as a clone or a crash can leave, holds nobody out: other
-    /// words, broken JSON, more than fetchloom writes or a link, which is never followed. taking
-    /// the project removes it, once, for a warning, and the record there is this command's.
+    /// a record no fetchloom writes, as a clone or a crash can leave, holds nobody out. it may
+    /// hold other words or broken JSON, be more than fetchloom writes, or be a link, which is never
+    /// followed. taking the project removes it, once, for a warning, and the record there is this
+    /// command's.
     #[test]
     fn an_owner_record_fetchloom_cannot_read_is_stale() {
         let (_dir, project) = project(&[(".fetchloom/elsewhere", "{}")]);
@@ -2801,9 +2814,9 @@ mod tests {
         assert!(!path.exists());
     }
 
-    /// what a run killed between staging a file and naming it left in `.fetchloom`, a part of
-    /// tens of megabytes as like as data.lock or the state, goes once a command holds the
-    /// project; anything else there stays. a power cut as the folder is made leaves the stage of
+    /// what a run killed between staging a file and naming it left in `.fetchloom` goes once a
+    /// command holds the project. that covers a part of tens of megabytes as well as data.lock or
+    /// the state. anything else there stays. a power cut as the folder is made leaves the stage of
     /// its .gitignore.
     #[test]
     fn holding_the_project_sweeps_what_a_killed_write_staged() {
@@ -2859,9 +2872,9 @@ mod tests {
         }
     }
 
-    /// a command that found .fetchloom before its .gitignore makes the file, and sweeps the stage
-    /// of the command that made the folder once it holds the project; that command then takes the
-    /// file made for its own. with no file made, a lost stage still fails.
+    /// a command that found .fetchloom before its .gitignore makes the file. once it holds the
+    /// project it sweeps the stage of the command that made the folder, and that command then
+    /// takes the file made for its own. with no file made, a lost stage still fails.
     #[test]
     fn a_swept_stage_of_the_folders_gitignore_takes_the_file_made_meanwhile() {
         let dir = tempfile::tempdir().unwrap();
@@ -2892,7 +2905,7 @@ mod tests {
     }
 
     /// a write stopped as it named a read-only file leaves its staged copy read-only, and a person
-    /// may make a part so: fat and exfat remove neither until the flag is cleared.
+    /// may make a part read-only too. fat and exfat remove neither until the flag is cleared.
     #[cfg(windows)]
     #[test]
     fn a_sweep_removes_read_only_files_on_every_disk() {
@@ -2914,7 +2927,7 @@ mod tests {
     #[test]
     fn an_error_releases_the_owner() {
         let (_dir, project) = project(&[]);
-        let path = project.inner().unwrap().join("owner");
+        let path = project.make_own_folder().unwrap().join("owner");
         let now = std::time::UNIX_EPOCH + Duration::from_secs(1234);
         // a forked test child can retain an OS lock until exec; owner cleanup needs no OS lock
         let claim = || {
@@ -2988,7 +3001,7 @@ mod tests {
     #[test]
     fn interrupted_metadata_writes_leave_no_staging_file_in_the_root() {
         let (_dir, project) = project(&[("data.lock", "old")]);
-        let own = project.inner().unwrap();
+        let own = project.make_own_folder().unwrap();
         let staged_in = |folder: &Path| {
             fs::read_dir(folder).unwrap().flatten().any(|entry| {
                 entry
@@ -3011,12 +3024,12 @@ mod tests {
     }
 
     /// a part is staged in fetchloom's own folder, not in data.lock.d, where a run killed while
-    /// writing it would leave a half-written file that `git add data.lock.d` takes; one an older
+    /// writing it would leave a half-written file that `git add data.lock.d` takes. one an older
     /// run left there goes with the next sweep.
     #[test]
     fn a_part_is_never_staged_in_the_lists_folder() {
         let (_dir, project) = project(&[]);
-        let own = project.inner().unwrap();
+        let own = project.make_own_folder().unwrap();
         let lists = project.root.join(lock::lists::FOLDER);
         fs::create_dir(&lists).unwrap();
         let staged_in = |folder: &Path| {
@@ -3082,7 +3095,7 @@ mod tests {
         for own in [false, true] {
             let (_dir, project) = project(&[("data.lock", "before")]);
             if own {
-                project.inner().unwrap();
+                project.make_own_folder().unwrap();
             }
             fs::set_permissions(&project.root, fs::Permissions::from_mode(0o555)).unwrap();
             // a user who may write anywhere, such as root, cannot show this
@@ -3141,7 +3154,7 @@ mod tests {
     #[test]
     fn a_lock_file_that_lost_its_name_is_not_taken() {
         let (_dir, project) = project(&[]);
-        let path = project.inner().unwrap().join("lock");
+        let path = project.make_own_folder().unwrap().join("lock");
         let waiting = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -3216,8 +3229,9 @@ mod tests {
     }
 
     /// a project file is read whole up to its cap, data.toml's or data.lock's, and refused one
-    /// byte past it: by the length it states, before a byte is read, or by the bytes read, for a
-    /// file that grew past the cap once its length was taken. a small cap stands for both.
+    /// byte past it. the refusal comes from the length the file states, before a byte is read, or
+    /// from the bytes read, for a file that grew past the cap once its length was taken. a small
+    /// cap stands for both.
     #[test]
     fn a_project_file_is_read_to_its_cap_and_refused_one_byte_past() {
         let refused = || io::Error::new(io::ErrorKind::FileTooLarge, "past the cap");
@@ -3233,9 +3247,9 @@ mod tests {
         }
     }
 
-    /// data.toml and data.lock are read only as plain files: a link, which a clone can hold to any
-    /// file of the person's, is refused unfollowed, and a folder or a special file, as a fifo a
-    /// clone holds, before a read that would fail or never end.
+    /// data.toml and data.lock are read only as plain files. a link, which a clone can point at any
+    /// file of the person's, is refused unfollowed. a folder or a special file, such as a fifo a
+    /// clone holds, is refused before a read that would fail or never end.
     #[cfg(unix)]
     #[test]
     fn a_project_file_that_is_no_plain_file_is_refused_unread() {
@@ -3313,10 +3327,10 @@ mod tests {
         assert_eq!(project.lock().unwrap_err().kind, Kind::LocalIo);
     }
 
-    /// a state another folder wrote, as a copy or a moved root brings it, is read once: its markers
-    /// stay, as a copy brings their .gitignore files too, and the rest comes back as what it still
-    /// tells this folder, its id, its records as hints and its told keys, never as its own. this
-    /// folder's own state is read as it is.
+    /// a state another folder wrote, as a copy or a moved root brings it, is read once. its
+    /// markers stay, since a copy brings their .gitignore files too. the rest comes back as what
+    /// it still tells this folder (its id, its records as hints and its told keys), never as its
+    /// own. this folder's own state is read as it is.
     #[test]
     fn a_state_another_folder_wrote_tells_this_one_what_it_kept() {
         use crate::place::Method;
@@ -3686,8 +3700,9 @@ mod tests {
         }
     }
 
-    /// a `.fetchloom` link beside a file, as in a cloned data.lock.d, is never a folder to stage the
-    /// new file in: it is staged beside its name, and nothing is made or flushed through the link.
+    /// a `.fetchloom` link beside a file, as in a cloned data.lock.d, is never a folder to stage
+    /// the new file in. the file is staged beside its name, and nothing is made or flushed
+    /// through the link.
     #[cfg(unix)]
     #[test]
     fn a_linked_metadata_folder_is_never_staged_in() {
@@ -3729,15 +3744,15 @@ mod tests {
     fn metadata_directory_creation_flushes_its_parent() {
         let (_dir, project) = project(&[]);
         DIRECTORY_SYNCS.with_borrow_mut(Vec::clear);
-        project.inner().unwrap();
+        project.make_own_folder().unwrap();
         assert_eq!(
             DIRECTORY_SYNCS.with_borrow_mut(std::mem::take),
             [project.own_folder(), project.root]
         );
     }
 
-    /// while data.lock names a list data.lock.d lacks, it is written only with that pin, by the same
-    /// list, unless data.toml no longer has the dataset.
+    /// while data.lock names a list that data.lock.d lacks, data.lock is written only with that
+    /// pin, by the same list, unless data.toml no longer has the dataset.
     #[test]
     fn a_write_never_drops_or_moves_the_pin_of_a_dataset_that_waits() {
         let root = tempfile::tempdir().unwrap();

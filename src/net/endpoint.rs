@@ -1,4 +1,4 @@
-//! hugging face through a mirror: `HF_ENDPOINT`, the variable hugging face's own tools read, sends
+//! hugging face through a mirror. `HF_ENDPOINT`, the variable hugging face's own tools read, sends
 //! every request for huggingface.co to the mirror it names, while data.lock keeps huggingface.co
 //! links, so a teammate without the variable gets the same files from huggingface.co.
 

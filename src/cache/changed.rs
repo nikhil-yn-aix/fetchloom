@@ -23,10 +23,21 @@ pub(crate) struct Doubt {
     pub(crate) error: io::Error,
 }
 
+/// how many changed copies a mark remembers. each repair leaves one behind at most.
+const COPIES: usize = 16;
+
+/// the most bytes a mark may hold: a time and [`COPIES`] lines of four numbers, with room to spare.
+const MARK_MOST: u64 = 4096;
+
+/// the step of the coarsest clock a cache may sit on: FAT and exFAT round a file's time up to
+/// two seconds, so an object edited right before its mark can look newer than the mark.
+const COARSE: u64 = 2_000_000_000;
+
 impl Cache {
-    /// the object for `digest`, of `size` when known, when its bytes can be trusted. one in doubt,
-    /// as `doubted` says with `marks` from [`Cache::doubts`], is hashed: an intact one is sealed
-    /// and dated again, a changed one marked and left at its name until a fetched copy replaces it.
+    /// the object for `digest`, of `size` when known, when its bytes can be trusted. an object in
+    /// doubt, as `doubted` says with `marks` from [`Cache::doubts`], is hashed. an intact one is
+    /// sealed and dated again, and a changed one is marked and left at its name until a fetched
+    /// copy replaces it.
     pub(crate) fn trusted(
         &self,
         digest: &Sha256,
@@ -88,7 +99,7 @@ impl Cache {
 
     /// whether the cache holds the object for `digest` at `size` and could place it without
     /// hashing it first, by one look at it and `marks` from [`Cache::doubts`]. an object in doubt
-    /// counts as missing here; the run that places from it hashes it.
+    /// counts as missing here. the run that places from it hashes it.
     pub(crate) fn holds_trusted(
         &self,
         digest: &Sha256,
@@ -103,8 +114,9 @@ impl Cache {
         })
     }
 
-    /// remembers that the object for `digest` no longer held its bytes, as of now, and the copy at
-    /// its name, which projects' links still name after a repair gives the object a new one.
+    /// remembers, as of now, that the object for `digest` no longer held its bytes, and remembers
+    /// the copy at its name. projects' links still name that copy after a repair gives the object
+    /// a new one.
     pub(crate) fn mark_changed(&self, digest: &Sha256) -> io::Result<()> {
         let mut copies = self.marked_copies(digest);
         if let Ok(found) = Identity::of(&self.object_path(digest))
@@ -119,7 +131,8 @@ impl Cache {
 
     /// remembers that `copy`, once the object for `digest` and maybe linked by other projects, was
     /// found changed, so their links are checked. a mark already there keeps what it says of the
-    /// object at the name; with none, that object is another file, kept out of doubt by its time.
+    /// object at the name. with none, that object is another file, and its time keeps it out of
+    /// doubt.
     pub(crate) fn mark_copy_changed(&self, digest: &Sha256, copy: Identity) -> io::Result<()> {
         let path = self.changed_folder().join(digest.hex());
         let marked = match Mark::read(&path) {
@@ -147,7 +160,7 @@ impl Cache {
         self.write_mark(digest, replacement, &copies)
     }
 
-    /// records `written`, when the copy that replaced the object was written, which keeps that copy
+    /// records `written`, when the copy that replaced the object was written. that keeps the copy
     /// out of doubt while projects checked after an earlier repair still see this change. only a
     /// finished replacement may record it.
     pub(super) fn mark_replaced(&self, digest: &Sha256, written: SystemTime) -> io::Result<()> {
@@ -357,14 +370,8 @@ impl Mark {
     }
 }
 
-/// how many changed copies a mark remembers. each repair leaves one behind at most.
-const COPIES: usize = 16;
-
-/// the most bytes a mark may hold: a time and [`COPIES`] lines of four numbers, with room to spare.
-const MARK_MOST: u64 = 4096;
-
 /// a file apart from its names: device and inode on unix, volume and file index on windows, with
-/// its size and time, so neither a file reusing a freed number nor a copy edited again passes for
+/// its size and time. so neither a file reusing a freed number nor a copy edited again passes for
 /// the copy a mark records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Identity {
@@ -462,14 +469,10 @@ pub(super) fn doubted(object: &Path, metadata: &fs::Metadata, marked: Option<u64
 }
 
 /// whether a mark dated `marked` may have been written after `known`: hfs+ cuts a file's time down
-/// to the second and fat to two, so a mark written just after can carry an earlier time.
+/// to the second and fat to two, so a mark written right after can carry an earlier time.
 pub(crate) fn may_follow(marked: u64, known: u64) -> bool {
     marked.saturating_add(COARSE) > known
 }
-
-/// the step of the coarsest clock a cache may sit on: FAT and exFAT round a file's time up to
-/// two seconds, so an object edited just before its mark can look newer than the mark.
-const COARSE: u64 = 2_000_000_000;
 
 #[cfg(test)]
 mod tests {

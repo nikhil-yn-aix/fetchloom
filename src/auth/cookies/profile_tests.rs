@@ -1,9 +1,10 @@
-//! the readers on cookie databases as browsers leave them after months of use, built here by
-//! SQLite itself: thousands of rows over a tree of interior pages, values longer than a page on
-//! chains of overflow pages, pages of 4096 and 32768 bytes, a third of the rows deleted onto the
-//! free list, an index beside the table, columns a migration added after rows were written and,
-//! in WAL mode, commits still in the log after one that restarted it. what the readers return,
-//! row by row and for a host, must be what SQLite returns.
+//! tests of the cookie readers on databases as browsers leave them after months of use, built
+//! here by SQLite itself. the databases have thousands of rows over a tree of interior pages and
+//! values longer than a page on chains of overflow pages. their pages are 4096 or 32768 bytes, a
+//! third of the rows are deleted onto the free list, and an index sits beside the table. columns
+//! a migration added after rows were written are there too. in WAL mode, commits are still in
+//! the log after one that restarted it. what the readers return, row by row and for a host, must
+//! be what SQLite returns.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -111,9 +112,9 @@ fn opened(path: &Path, page_size: u32, wal: bool) -> Connection {
     db
 }
 
-/// the months a browser's database lives through, in commits: `insert` adds rows in six, the
-/// first before `migrate` changes the table, a checkpoint lets the next commit start the log
-/// again, a third of the rows go, `change` grows and shrinks values twice over, and a hundred
+/// the months a browser's database lives through, in commits. `insert` adds rows in six commits,
+/// the first before `migrate` changes the table. a checkpoint lets the next commit start the log
+/// again. a third of the rows go, `change` grows and shrinks values twice over, and a hundred
 /// rows come where the deleted ones were.
 fn aged(
     db: &Connection,

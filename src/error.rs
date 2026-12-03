@@ -57,10 +57,10 @@ pub(crate) enum Kind {
     /// `audit --check` found a source that lists a newer version or changed a dataset's title,
     /// license or access, which only `lock --upgrade` pins and a person should review first.
     SourceChanged,
-    /// a strict check found data the run asked for not ready: a file with other bytes than
-    /// data.lock pins, one not in place yet, or a dataset not pinned as data.toml asks; or `audit
-    /// --check` found a file data.lock pins that no mirror or source serves, or a dataset its
-    /// source no longer lists.
+    /// a strict check found data the run asked for not ready. that is a file with other bytes
+    /// than data.lock pins, a file not in place yet, or a dataset not pinned as data.toml asks.
+    /// or `audit --check` found a file data.lock pins that no mirror or source serves, or a
+    /// dataset its source no longer lists.
     NotReady,
     Interrupted,
 }
@@ -165,8 +165,8 @@ pub(crate) struct Error {
     /// the source showed no dataset of the name asked: none exists, or none this machine may
     /// see, so the name may be what is wrong.
     pub(crate) unseen: bool,
-    /// what a person cancelled on purpose, such as "the download of x.zip": shown as a plain line,
-    /// not an error, while `--json` and the exit code still report the error.
+    /// what a person cancelled on purpose, such as "the download of x.zip". it is shown as a plain
+    /// line, not an error, while `--json` and the exit code still report the error.
     pub(crate) cancelled: Option<Box<str>>,
 }
 
@@ -330,9 +330,9 @@ impl Error {
         self
     }
 
-    /// the error as it is told, on a terminal and in `--json` alike: each name no command here
-    /// can hold safely given its placeholder in the message, the details and the help, one name
-    /// one placeholder, a detail saying once which name each stands for, and each failure the
+    /// the error as it is told, on a terminal and in `--json` alike. each name no command here can
+    /// hold safely gets a placeholder in the message, the details and the help. one name gets one
+    /// placeholder, and a detail says once which name each stands for. each failure is treated the
     /// same, with the lines its own placeholders need.
     pub(crate) fn told(&self) -> Error {
         let mut told = self.clone();
@@ -519,8 +519,8 @@ pub(crate) const FEWER_FILES: &str =
 /// [`FEWER_FILES`] where an archive's members were being made, which keeping it packed avoids.
 pub(crate) const FEWER_MEMBERS: &str = "remove files you no longer need from that disk, or keep the archive packed with extract = false in data.toml or --no-extract, then run the same command again";
 
-/// where a system's settings raise the hard limit on open files, as a literal a help can be built
-/// from with `concat!`. macos has no limits.conf or systemd.
+/// where a system's settings raise the hard limit on open files, written as a literal so a help
+/// can be built from it with `concat!`. macos has no limits.conf or systemd.
 #[cfg(target_os = "macos")]
 macro_rules! raise_in {
     () => {
@@ -584,8 +584,8 @@ pub(crate) fn out_of_handles(err: &io::Error) -> Option<(&'static str, &'static 
         .map(|(_, said)| said)
 }
 
-/// an io error in words that say what to fix, with the help that fits it better than its kind's,
-/// which keeps the error it explains as its source, so the system's own code stays within reach of
+/// an io error in words that say what to fix, with a help that fits it better than its kind's.
+/// it keeps the error it explains as its source, so the system's own code stays within reach of
 /// [`io_cause`].
 #[derive(Debug)]
 pub(crate) struct Explained {

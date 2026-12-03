@@ -1,6 +1,6 @@
-//! one large file over several streams at once: a stream out of work takes half of the largest
-//! range left, and a stream is added only while each one made the whole download faster, the last
-//! verdict checked once over a long, late window.
+//! one large file over several streams at once. a stream out of work takes half of the largest
+//! range left. a stream is added only while each one made the whole download faster, and the last
+//! verdict is checked once more over a long, late window.
 
 use std::future::{Future, poll_fn};
 use std::io;
@@ -40,10 +40,11 @@ pub(crate) const SLOW: u64 = 1_000_000;
 const GAIN: f64 = 1.15;
 /// failed streams after which a download asks for no more ranges.
 const FAILURES: u32 = 3;
-/// windows after a split settles before its streams are measured again, and windows that measure
-/// takes: on a lossy link a stream's first seconds can read twice the rate it sustains, and the
-/// window that settled the split may be such a burst.
+/// how many windows to wait after a split settles before its streams are measured again. on a
+/// lossy link a stream's first seconds can read twice the rate it sustains, and the window that
+/// settled the split may be such a burst.
 const LATE: u32 = 5;
+/// how many windows that second measurement takes.
 const LONG: u32 = 10;
 
 /// the split settings a run starts with. tests set `FETCHLOOM_TEST_SPLIT` for small, quick
@@ -286,9 +287,10 @@ enum Probe {
         since: Instant,
         delivered: u64,
     },
-    /// the last stream added made the download no faster than `stopped`, the window before it read:
-    /// the streams are measured again once, over [`LONG`] windows from [`LATE`] windows after
-    /// `settled`, and one stream more is wanted when they sustain less than `stopped`.
+    /// the last stream added made the download no faster than `stopped`, the rate of the window
+    /// before it. the streams are measured once more, over [`LONG`] windows starting [`LATE`]
+    /// windows after `settled`, and one more stream is wanted when they sustain less than
+    /// `stopped`.
     Recheck {
         stopped: f64,
         settled: Instant,
@@ -751,8 +753,9 @@ impl Net {
     }
 
     /// adds a stream, with the slots and work it takes, while each added one made the download at
-    /// least [`GAIN`] times faster, and once more when the settle's late measure finds the window
-    /// that settled it was a burst, as long as the host has a free slot no other file waits for.
+    /// least [`GAIN`] times faster. it adds one more when the late measure after a settle finds
+    /// that the window that settled it was a burst. a stream is added only while the host has a
+    /// free slot that no other file waits for.
     fn consider(
         &self,
         shared: &Streams<'_>,

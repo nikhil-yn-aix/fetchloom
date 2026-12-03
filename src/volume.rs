@@ -3,14 +3,14 @@
 //! every layer opens, renames and flushes files here: never through a link, never over a file
 //! already named, and flushed so a power cut keeps what was published.
 
+pub(crate) mod fresh;
+pub(crate) mod stall;
+
 use std::collections::HashSet;
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
-
-pub(crate) mod fresh;
-pub(crate) mod stall;
 
 /// a new name for a file moved out of the way in its own folder, `.fetchloom-<16 hex>.old`.
 pub(crate) fn aside_name() -> String {
@@ -146,9 +146,10 @@ impl Volume {
         stall::naming(to, || (self.rename_new)(from, to))
     }
 
-    /// renames a verified replacement over an old file without leaving its name empty, clearing a
-    /// read-only flag windows refuses it for and restoring it through the same handle, for placed
-    /// hardlinks. where that fails, as on fat, the old file waits aside until the new has its name.
+    /// renames a verified replacement over an old file without leaving its name empty. for placed
+    /// hardlinks, it clears a read-only flag that windows refuses the rename for and restores the
+    /// flag through the same handle. where that fails, as on fat, the old file waits aside until
+    /// the new has its name.
     pub(crate) fn replace(&self, from: &Path, to: &Path) -> io::Result<()> {
         // FAT and exFAT on windows answer a rename over a read-only file with "already exists"
         let refused = match self.rename(from, to) {
@@ -214,9 +215,9 @@ impl Volume {
         }
     }
 
-    /// removes the file at `path`. a read-only file refused on a volume that cannot hardlink, as
-    /// fat on windows, has no other name, so it is made writable for a second try; elsewhere the
-    /// refusal stands, as the flag is shared with every hardlink of an object.
+    /// removes the file at `path`. on a volume that cannot hardlink, as fat on windows, a
+    /// read-only file that is refused has no other name, so it is made writable for a second try.
+    /// elsewhere the refusal stands, as the flag is shared with every hardlink of an object.
     pub(crate) fn remove(&self, path: &Path) -> io::Result<()> {
         if self.pretended.is_some() {
             return self.pretend_removal(path);
@@ -297,9 +298,10 @@ impl Volume {
         removed.and(sealed)
     }
 
-    /// whether the volume refuses to remove a read-only file it removes once writable, as `ReFS` on
-    /// windows server 2022 does, learned by removing a new hidden read-only file in `folder`, a
-    /// folder of fetchloom's own there. none when the probe failed in a way that says nothing.
+    /// whether the volume refuses to remove a read-only file that it removes once writable, as
+    /// `ReFS` on windows server 2022 does. it is learned by removing a new hidden read-only file
+    /// in `folder`, a folder of fetchloom's own there, and is none when the probe failed in a way
+    /// that says nothing.
     #[cfg(windows)]
     pub(crate) fn keeps_read_only(&self, folder: &Path) -> Option<bool> {
         let probe = folder.join(format!(".fetchloom-{:016x}.probe", fastrand::u64(..)));
@@ -341,9 +343,9 @@ impl Volume {
     }
 }
 
-/// whether `err`, from taking a file lock, says the disk gives none: one that cannot lock at all,
-/// as lustre mounted with noflock, or nfs whose lock manager is not running, which answers "no
-/// locks available" for every lock.
+/// whether `err`, from taking a file lock, says the disk gives none. such a disk cannot lock at
+/// all, as lustre mounted with noflock, or nfs whose lock manager is not running, which answers
+/// "no locks available" for every lock.
 pub(crate) fn gives_no_locks(err: &io::Error) -> bool {
     #[cfg(unix)]
     if err.raw_os_error() == Some(rustix::io::Errno::NOLCK.raw_os_error()) {
@@ -352,18 +354,18 @@ pub(crate) fn gives_no_locks(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::Unsupported
 }
 
-/// whether `err`, from making a reflink or a hardlink, says the volume makes no such link: the
-/// system or the filesystem lacks the call, as `ENOSYS`, `EOPNOTSUPP` and macos's own `ENOTSUP`
-/// say, which hfs+ and exfat answer there, or FAT32 and exFAT answer code 1,
-/// `ERROR_INVALID_FUNCTION` or `EPERM`, though `EPERM` may refuse one file alone under linux's
+/// whether `err`, from making a reflink or a hardlink, says the volume makes no such link. that
+/// is so when the system or the filesystem lacks the call, as `ENOSYS`, `EOPNOTSUPP` and macos's
+/// own `ENOTSUP` say (hfs+ and exfat answer those there), or when FAT32 or exFAT answer code 1,
+/// `ERROR_INVALID_FUNCTION` or `EPERM`. `EPERM` may refuse one file alone under linux's
 /// `protected_hardlinks`, which only a probe of fetchloom's own tells apart.
 pub(crate) fn refuses_links(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::Unsupported || err.raw_os_error().is_some_and(refusal_code)
 }
 
 /// whether the filesystem holding `path`, or the nearest folder above it that is there, counts
-/// its files and has none left to give while it still has bytes, so a full disk there is one out
-/// of files. false when the system cannot tell, and on windows.
+/// its files and has none left to give while it still has bytes. a full disk there is then one
+/// out of files. false when the system cannot tell, and on windows.
 pub(crate) fn no_files_left(path: &Path) -> bool {
     #[cfg(test)]
     if let Some(left) = NO_FILES_LEFT.get() {
@@ -706,10 +708,10 @@ pub(crate) fn open_folder(path: &Path, follow: bool) -> io::Result<File> {
     Ok(File::from(folder))
 }
 
-/// opens `path` as `open_plain` does on other systems, through one `open` of rustix's, where std's
-/// open on musl sets close-on-exec again with a second call: read and write with `write`, made if
-/// missing with `create`, never following a link, never waiting on a fifo, closed on exec, and the
-/// same refusal of anything but a plain file.
+/// opens `path` as `open_plain` does on other systems, through one `open` of rustix's, since std's
+/// open on musl sets close-on-exec again with a second call. it reads, writes with `write`, makes
+/// a missing file with `create`, never follows a link, never waits on a fifo, closes on exec, and
+/// refuses anything but a plain file in the same way.
 #[cfg(target_os = "linux")]
 fn raw_plain(path: &Path, write: bool, create: bool) -> io::Result<File> {
     use rustix::fs::{Mode, OFlags};
@@ -878,10 +880,9 @@ pub(crate) enum Lacking {
     RenameNewAndLinks,
 }
 
-/// renames `from` in `from_parent` to `to` in `to_parent` without replacing anything: by the
-/// rename linux and macos have that refuses a taken name, else by a link to the new name and the
-/// old name's removal, else, on a disk with neither, by [`rename_over_reserved`], which promises
-/// less.
+/// renames `from` in `from_parent` to `to` in `to_parent` without replacing anything. it uses the
+/// rename linux and macos have that refuses a taken name, else a link to the new name and the old
+/// name's removal, else, on a disk with neither, [`rename_over_reserved`], which promises less.
 #[cfg(unix)]
 pub(crate) fn rename_new_at<P: rustix::path::Arg + Copy, Q: rustix::path::Arg + Copy>(
     from_parent: std::os::fd::BorrowedFd<'_>,
@@ -926,9 +927,9 @@ pub(crate) fn rename_new_at<P: rustix::path::Arg + Copy, Q: rustix::path::Arg + 
 }
 
 /// renames `from` to `to` on a disk with neither a rename that refuses a taken name nor links, as
-/// exfat on macos: a new empty file made at `to` refuses a taken name, then the rename replaces it
-/// once it is still empty. what someone writes into that empty file in the moment between the look
-/// and the rename is replaced, and a run killed in that moment leaves the empty file at `to`.
+/// exfat on macos. it makes a new empty file at `to`, which refuses a taken name, then renames
+/// over it once it is still empty. what someone writes into that empty file between the look and
+/// the rename is replaced, and a run killed in that moment leaves the empty file at `to`.
 #[cfg(unix)]
 fn rename_over_reserved<P: rustix::path::Arg + Copy, Q: rustix::path::Arg + Copy>(
     from_parent: std::os::fd::BorrowedFd<'_>,
@@ -971,9 +972,9 @@ fn lacks_rename_new(error: rustix::io::Errno) -> bool {
     )
 }
 
-/// renames `from` to `to`, refusing a taken name with `AlreadyExists`: by a second link and the
-/// old name's removal, since std's rename replaces, or on fat and exfat, which make no links, by
-/// tempfile's rename, which clears attributes, so a read-only file is made read-only again.
+/// renames `from` to `to`, refusing a taken name with `AlreadyExists`. it makes a second link and
+/// removes the old name, since std's rename replaces. on fat and exfat, which make no links, it
+/// uses tempfile's rename, which clears attributes, so a read-only file is made read-only again.
 #[cfg(windows)]
 pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     match fs::hard_link(from, to) {
@@ -1059,7 +1060,7 @@ impl Volume {
     }
 
     /// this volume, losing every rename to another writer, which publishes the same bytes at the
-    /// destination just before, read-only and dated [`other_writers_time`]: a rename that replaces
+    /// destination right before, read-only and dated [`other_writers_time`]: a rename that replaces
     /// takes the name from it, as on linux and macos, and one that never replaces is refused.
     pub(crate) fn losing_renames(self) -> Volume {
         Volume {
@@ -1119,6 +1120,9 @@ pub(crate) fn open_shared(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
+/// how often [`replace`] tries again before the move fails: half a second in all.
+const REPLACE_TRIES: u32 = 20;
+
 /// puts `staged` at `path` in one step. on windows a run reading or replacing the file refuses
 /// the move while it holds it, which it does for a moment, so the move is tried again for up to
 /// half a second.
@@ -1143,9 +1147,6 @@ pub(crate) fn replace(
         }
     }
 }
-
-/// how often [`replace`] tries again before the move fails: half a second in all.
-const REPLACE_TRIES: u32 = 20;
 
 #[cfg(test)]
 mod tests {
@@ -1190,8 +1191,8 @@ mod tests {
         assert!(FLUSHING.try_lock().is_ok(), "the gate is let go after it");
     }
 
-    /// a record read whole is refused past its cap, as a co-user of a shared cache can make one as
-    /// large as a sparse file allows, and read whole up to it.
+    /// a record is read whole up to its cap and refused past it, since a co-user of a shared cache
+    /// can make one as large as a sparse file allows.
     #[test]
     fn a_file_past_its_cap_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -1230,7 +1231,7 @@ mod tests {
     }
 
     /// a folder fetchloom flushes or makes files in by handle opens at once whatever a co-user of
-    /// a shared cache put there: a fifo or a file is refused without waiting for a writer, and a
+    /// a shared cache put there. a fifo or a file is refused without waiting for a writer, and a
     /// link is followed only where the caller allows it.
     #[cfg(unix)]
     #[test]
@@ -1266,7 +1267,7 @@ mod tests {
     }
 
     /// a sealed part is made writable again only while it has no other name and is as long as
-    /// its record says: a part hardlinked to an object, or of another length, stays read-only.
+    /// its record says. a part hardlinked to an object, or of another length, stays read-only.
     #[cfg(windows)]
     #[test]
     fn a_sealed_part_is_unsealed_only_alone_and_whole() {
@@ -1423,10 +1424,10 @@ mod tests {
         assert!(!syncfs_reports_errors("unknown"));
     }
 
-    /// a disk that makes no such link says so by any of its codes: the call missing from the
-    /// system or the disk, ENOSYS, EOPNOTSUPP and ENOTSUP, which macos keeps apart and answers on
-    /// hfs+ and exfat, or FAT's EPERM; a full disk, a missing file or a link across drives is
-    /// another failure.
+    /// a disk that makes no such link says so by any of its codes. the call may be missing from
+    /// the system or the disk, as ENOSYS, EOPNOTSUPP and ENOTSUP say (macos keeps ENOTSUP apart
+    /// and answers it on hfs+ and exfat), or FAT may answer EPERM. a full disk, a missing file or
+    /// a link across drives is another failure.
     #[test]
     fn a_disk_that_makes_no_such_link_says_so_by_each_of_its_codes() {
         #[cfg(unix)]
@@ -1467,9 +1468,9 @@ mod tests {
         assert!(!refuses_links(&io::ErrorKind::Other.into()));
     }
 
-    /// on linux a file opens with one call and comes out as std's open gives it: a plain file to
-    /// read, or to read and write, made where asked; a link, a folder, a fifo, a missing name or
-    /// one the user may not read refused with the same error.
+    /// on linux a file opens with one call and comes out as std's open gives it. a plain file
+    /// opens to read, or to read and write, made where asked. a link, a folder, a fifo, a missing
+    /// name or one the user may not read is refused with the same error.
     #[cfg(target_os = "linux")]
     #[test]
     fn one_call_opens_and_refuses_as_std_does() {

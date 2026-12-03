@@ -81,9 +81,9 @@ pub(crate) struct Broken(pub(crate) String);
 /// what a walk of a table's tree does with each row: its rowid and its record.
 type Each<'a> = dyn FnMut(i64, &[u8]) -> Result<(), Broken> + 'a;
 
-/// what one read of the file has gone through: each page it reached, which no tree SQLite
-/// writes reaches twice, and what the rows it took cost, their bytes and what it built of them,
-/// so a crafted file can make it do no more work than its budget.
+/// what one read of the file has gone through: each page it reached, which no tree SQLite writes
+/// reaches twice, and what the rows it took cost, their bytes and what it built of them. a
+/// crafted file can make the read do no more work than its budget.
 #[derive(Default)]
 struct Walk {
     seen: HashSet<u32>,
@@ -143,9 +143,9 @@ impl Database {
     }
 
     /// [`Database::open`], reading each file with `read`. a browser that checkpoints its log
-    /// into its file and starts a new log while they are read leaves pages of two moments, so
-    /// the log's header is read before and after the file, and the read goes again when the log
-    /// was started anew between them.
+    /// into its file and starts a new log while they are read leaves pages of two moments. the
+    /// log's header is read before and after the file, and the read goes again when the log was
+    /// started anew between them.
     fn open_with(
         path: &Path,
         mut read: impl FnMut(&Path) -> Result<Option<Vec<u8>>, std::io::Error>,
@@ -352,9 +352,10 @@ impl Database {
         Ok(rows)
     }
 
-    /// calls `each` with the rowid and record of every row in the table tree whose root is page
-    /// `number`, `depth` pages below the root, as long as `walk` reaches no page twice and the
-    /// rows cost no more than the budget, each `row` for what `each` builds beyond its values.
+    /// calls `each` with the rowid and record of every row in the part of the table tree that
+    /// starts at page `number`, which is `depth` pages below the table's root. it fails when
+    /// `walk` reaches a page twice or the rows cost more than the budget, where `row` is what
+    /// `each` builds for a row beyond its values.
     fn walk(
         &self,
         number: u32,
@@ -400,7 +401,7 @@ impl Database {
     }
 
     /// where the `count` cells of page `number` are, in the order its pointers at `pointers` list
-    /// them: each within the page, past its header and pointers, and sharing no byte with
+    /// them. each is within the page, past its header and pointers, and shares no byte with
     /// another, as SQLite lays them out.
     fn cells(
         &self,

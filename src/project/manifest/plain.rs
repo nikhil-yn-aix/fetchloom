@@ -13,7 +13,7 @@ use crate::name;
 /// data.toml as a settled sync reads it, when it holds only what `add` writes for a dataset of
 /// one ref: `[datasets.<name>]` tables of a `ref`, blank lines and comments, below a
 /// `required_version` this fetchloom is in. it reads them without a TOML parser, and only where
-/// [`Manifest::parse`] would read the same; none for anything else. an entry keeps no select its
+/// [`Manifest::parse`] would read the same. none for anything else. an entry keeps no select its
 /// link implies and cites no line, so a sync that finds anything to do parses data.toml whole.
 pub(crate) fn read_plain(text: &str) -> Option<Manifest> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -229,10 +229,10 @@ pub(super) fn read_counted(text: &str, count: usize) -> Manifest {
     }
 }
 
-/// the most memory the parser and the manifest made beside it took for one item of data.toml, a
-/// table, a key and its value, a value in an array or an inline table, of the shapes measured
-/// with `toml_edit` 0.25: 1,089 bytes for tables of dotted keys, 1,066 for the tables `add`
-/// writes, with their manifest.
+/// the most memory the parser and the manifest made beside it took for one item of data.toml. an
+/// item is a table, a key and its value, or a value in an array or an inline table. the figure is
+/// the most among the shapes measured with `toml_edit` 0.25: 1,089 bytes for tables of dotted
+/// keys and 1,066 for the tables `add` writes, with their manifest.
 pub(super) const PER_ITEM: u64 = 1_100;
 
 /// what the parser holds for each byte of the text while it reads it, items aside.
@@ -265,8 +265,9 @@ pub(crate) fn plain_weight(text: &str) -> u64 {
 }
 
 /// what a merge keeps of data.toml's `text` once read, while it parses the next: its manifest
-/// and each dataset's own text, about twice the text and [`HELD_PER_DATASET`] for each dataset it
-/// may hold, which each has a `=` of its own for its ref, outside strings and comments.
+/// and each dataset's own text. that is about twice the text, plus [`HELD_PER_DATASET`] for each
+/// dataset the text may hold. each dataset has an `=` of its own for its ref outside strings and
+/// comments, so counting those bounds the datasets.
 pub(crate) fn kept(text: &str) -> u64 {
     (text.len() as u64)
         .saturating_mul(2)
@@ -279,14 +280,14 @@ pub(crate) fn held(text: &str, manifest: &Manifest) -> u64 {
         .saturating_add((manifest.datasets.len() as u64).saturating_mul(HELD_PER_DATASET))
 }
 
-/// how many items the parser may build of `text`: each table, key and value, value in an array
-/// and inline table takes a `=`, `[`, `{`, `,` or a dotted key's `.` of its own, outside strings
-/// and comments, so their count bounds them.
+/// an upper bound on how many items the parser builds from `text`. each table, key and value, and
+/// each value in an array or inline table, takes a `=`, `[`, `{`, `,` or a dotted key's `.` of its
+/// own outside strings and comments. counting those bounds the items.
 pub(super) fn items(text: &str) -> u64 {
     counted(text, b"=[{,.")
 }
 
-/// how many of the bytes `tokens` `text` holds outside strings and comments.
+/// how many bytes of `text` are one of `tokens`, outside strings and comments.
 fn counted(text: &str, tokens: &[u8]) -> u64 {
     let bytes = text.as_bytes();
     let mut count = 0;
@@ -310,8 +311,8 @@ fn counted(text: &str, tokens: &[u8]) -> u64 {
 
 /// where the string that opens at `at` in `bytes` ends: past its closing quote, or at the end of
 /// its line when a one-line string is left open. three quotes open and close a multi-line string,
-/// and up to two more beside the closing three are its own; a `\` escapes the next byte in a
-/// string of `"`.
+/// and up to two more quotes beside the closing three belong to the string. a backslash escapes
+/// the next byte in a string of `"`.
 fn string_end(bytes: &[u8], at: usize) -> usize {
     let quote = bytes[at];
     let three = [quote; 3];

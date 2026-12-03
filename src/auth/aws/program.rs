@@ -435,7 +435,7 @@ fn windows_words(text: &str) -> Option<Vec<String>> {
 }
 
 /// the first file named `name` this user may run, `name.exe` on windows, in a folder PATH names
-/// by its full path, outside the project: a cloned project could fill a relative one such as `.`,
+/// by its full path, outside the project. a cloned project could fill a relative one such as `.`,
 /// or one inside it. else the one inside the project passed over, if any.
 fn installed(name: &str, var: Var<'_>) -> Result<PathBuf, Option<PathBuf>> {
     let file = if cfg!(windows) && Path::new(name).extension().is_none() {

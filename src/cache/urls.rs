@@ -1,9 +1,10 @@
-//! url records, each a line appended to one of 16 files in `urls/` by the first hex digit of its
-//! url's SHA-256, with a 12-byte entry in an index file beside it saying where the line starts. a
-//! link costs some 380 bytes of line and 12 of entry, not a file and a disk block of its own. a run
-//! reads a shard's entries on its first lookup there, and from then on only the lines it asks for.
-//! a line is a check of its json and the json; a line cut short by a run that died mid-write, or
-//! that fails its check, is passed over.
+//! url records, each a line appended to one of 16 files in `urls/`, chosen by the first hex digit
+//! of its url's SHA-256. a 12-byte entry in an index file beside it says where the line starts. so
+//! a link costs some 380 bytes of line and 12 of entry, not a file and a disk block of its own.
+//!
+//! a run reads a shard's entries on its first lookup there, and from then on only the lines it
+//! asks for. a line is a check of its json followed by the json. a line cut short by a run that
+//! died mid-write, or that fails its check, is passed over.
 
 use std::collections::HashMap;
 use std::fs::File;

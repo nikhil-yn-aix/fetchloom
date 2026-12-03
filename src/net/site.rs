@@ -155,10 +155,10 @@ impl Default for Sites {
 }
 
 impl Sites {
-    /// the run's cookie store, which keeps the cookies a site with a saved credential sets in a
-    /// jar of that site's own, and none an answer that credential could not go with sets for its
-    /// host, on any port, nor for a host `keyed` says has a key, as a `.netrc` login or a source's
-    /// token.
+    /// the run's cookie store. it keeps the cookies a site with a saved credential sets in a jar
+    /// of that site's own. it keeps none that an answer the credential could not go with sets for
+    /// its host, on any port. it keeps none for a host `keyed` says has a key either, as a
+    /// `.netrc` login or a source's token.
     pub(super) fn cookies(
         &self,
         keyed: impl Fn(&str) -> bool + Send + Sync + 'static,
@@ -281,9 +281,9 @@ impl Sent {
             ))
     }
 
-    /// the error for a web page that came back from `url`, where a redirect led the link, which
-    /// counts as a sign-in page: its help names the page's own link, since asking for a page by
-    /// the link that was moved would be refused again, unless showing it masks a part, which
+    /// the error for a web page that came back from `url` after a redirect led the link there,
+    /// which counts as a sign-in page. its help names the page's own link, since asking for a page
+    /// by the link that was moved would be refused again, unless showing it masks a part, which
     /// could not be typed then.
     fn moved_out(&self, url: &Url) -> Error {
         let ask = match crate::shown::mask_query(url.as_str()) {
@@ -314,9 +314,10 @@ impl Sent {
 
 /// the refusal of `response`, a web page from `answered` where a file was expected after a saved
 /// credential went for `link`, as a site sends its sign-in page once a session ends. a page the
-/// link itself answered with is the data when the person `asked` for a page or its own name
-/// says it is one; a page a redirect led to, at another origin or path, only when asked for, on
-/// the same site, where [`beneath`] allows, at a link that names no sign-in page.
+/// link itself answered with is the data when the person `asked` for a page or its own name says
+/// it is one. a page a redirect led to, at another origin or path, is the data only when it was
+/// asked for. it must also be on the same site, where [`beneath`] allows, and at a link that
+/// names no sign-in page.
 pub(super) fn sign_in_page(
     response: &reqwest::Response,
     answered: &Url,
@@ -468,10 +469,10 @@ fn is_loopback(url: &Url) -> bool {
 }
 
 /// the cookie header for a request: the saved cookies that go with it, `sent`, and the run's own
-/// for its link. those the site set this run, `kept`, win by name over saved ones, since the site
-/// set them since; those of the run's shared jar, `shared`, only add a name that neither they nor
-/// any of the site's `saved` cookies have, since another host's answer may have set them. none
-/// when the result cannot be a header.
+/// for its link. cookies the site set this run, `kept`, win by name over saved ones, since the
+/// site set them since. cookies of the run's shared jar, `shared`, only add a name that neither
+/// the kept nor the site's `saved` cookies have, since another host's answer may have set them.
+/// none when the result cannot be a header.
 fn cookie_header(
     sent: &[&Cookie],
     saved: &[Cookie],
@@ -578,11 +579,11 @@ impl Net {
         self.sites.0.iter().find(|site| site.is_for(url))
     }
 
-    /// the headers a website with a saved credential adds to a request for `url`: on its
-    /// `first_origin`, its own and a cookie header with its saved cookies that apply; on any hop,
-    /// as on the way back from another origin, the cookies the site set this run that apply,
-    /// which go nowhere else, with the run's shared ones for the link that take no saved or kept
-    /// cookie's name.
+    /// the headers a website with a saved credential adds to a request for `url`. on its
+    /// `first_origin` they are its own headers and a cookie header with its saved cookies that
+    /// apply. on any hop, as on the way back from another origin, they are the cookies the site
+    /// set this run that apply, which go nowhere else. they also include the run's shared cookies
+    /// for the link that take no saved or kept cookie's name.
     pub(super) fn site_headers(
         &self,
         url: &Url,
@@ -708,9 +709,10 @@ impl Net {
     }
 
     /// the refusal of a 401 or 403 from `url`, a website no source speaks for, when a request for
-    /// `asked` carried no credential there: it offers `auth login` for the host and the ways in it
-    /// takes, or says why no key goes over plain http there. none for a source's host, whose own
-    /// refusal says more, and for a host a redirect led to that a website's key cannot reach.
+    /// `asked` carried no credential there. it offers `auth login` for the host and the ways in
+    /// it takes, or says why no key goes over plain http there. none for a source's host, whose
+    /// own refusal says more, and none for a host a redirect led to that a website's key cannot
+    /// reach.
     pub(super) fn refused(
         &self,
         asked: &Url,
@@ -753,9 +755,9 @@ impl Net {
         let way = challenge(headers);
         let account = Account::Login(named.clone());
         let command = account.command();
-        // a server that asks for a username and password, or whose login fetchloom knows by name
-        // though it asks for none, as physionet's, takes the login a person saves for its host,
-        // as curl and wget would send from .netrc, on any hop that reaches it
+        // a server that asks for a username and password takes the login a person saves for its
+        // host, on any hop that reaches it, as curl and wget would send from .netrc. a server
+        // whose login fetchloom knows by name, as physionet's, does too, though it asks for none
         if way.as_deref() == Some("basic") || Account::named_login(&named).is_some() {
             return Some(
                 error

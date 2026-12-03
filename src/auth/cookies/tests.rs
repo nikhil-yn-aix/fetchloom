@@ -163,7 +163,7 @@ fn profiles_changed_at_the_same_time_go_by_path() {
 }
 
 /// a browser that keeps a write-ahead log beside its cookie file, as firefox does, writes there
-/// first and into the file only at a checkpoint, so a profile is as new as the newer of the two.
+/// first and into the file only at a checkpoint. so a profile is as new as the newer of the two.
 #[test]
 fn a_profile_is_as_new_as_the_log_beside_its_cookie_file() {
     let folder = tempfile::tempdir().unwrap();

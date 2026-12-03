@@ -1,6 +1,6 @@
-//! how long downloads should take, judged before any starts: a pure function of the files and
-//! bytes each host serves, what this machine remembers of each host's speed, the pacing fetchloom
-//! keeps to, its job limits and its `rate` cap.
+//! how long downloads should take, judged before any starts. it is a pure function of the files
+//! and bytes each host serves, what this machine remembers of each host's speed, the pacing
+//! fetchloom keeps to, its job limits and its `rate` cap.
 
 use std::time::Duration;
 
@@ -29,8 +29,8 @@ pub(crate) enum Size {
 }
 
 impl Size {
-    /// a file's `size`, if known, and what a folder listing says of it, `listed`: its bytes, or
-    /// about those the listing rounds it to.
+    /// the size from a file's stated `size` when it has one, else from what a folder listing says
+    /// of it, `listed`, which may be a rounded number of bytes.
     pub(crate) fn of(size: Option<u64>, listed: Listed) -> Size {
         match (size, listed) {
             (Some(bytes), _) => Size::Bytes(bytes),
@@ -39,7 +39,8 @@ impl Size {
         }
     }
 
-    /// this size and `other` added up: about where either is, unknown where either is.
+    /// this size and `other` added up. the sum is about where either is about, and unknown where
+    /// either is unknown.
     pub(crate) fn and(self, other: Size) -> Size {
         match (self, other) {
             (Size::Unknown, _) | (_, Size::Unknown) => Size::Unknown,
@@ -48,7 +49,7 @@ impl Size {
         }
     }
 
-    /// the bytes it counts, none when unknown.
+    /// the bytes this size counts, or 0 when it is unknown.
     pub(crate) fn bytes(self) -> u64 {
         match self {
             Size::Bytes(bytes) | Size::About(bytes) => bytes,
@@ -133,21 +134,22 @@ impl Time {
 ///
 /// each file costs its host's overhead, the wait for its answer, and its bytes at the host's
 /// rate. a host runs as many streams at once as the fewest of `host_jobs`, what its source
-/// allows, `jobs` and its files, so it takes the longest of three: its work spread over its
-/// streams; its largest file, which one stream carries alone; and its pacing, one request per
-/// spacing, `files × spacing`. hosts run side by side, so all of them take the longest host, or
-/// all their work spread over `jobs` streams when that is longer. a `rate` cap holds every
-/// download together, so their bytes take at least their sum over it, however fast each host.
+/// allows, `jobs` and its files, so it takes the longest of three times. the first is its work
+/// spread over its streams. the second is its largest file, which one stream carries alone. the
+/// third is its pacing, one request per spacing, so the number of files times the spacing.
+/// hosts run side by side, so all of them take the longest host, or all their work spread over
+/// `jobs` streams when that is longer. a `rate` cap holds every download together, so their
+/// bytes take at least their sum divided by the cap, however fast each host.
 ///
 /// a host without a remembered speed, or with a file of unknown size, has no estimate, only its
 /// pacing as a floor. then the whole is at least the longest part that is known, the other hosts'
-/// estimates or any floor, since the rest can only add time; a floor under a minute is no time.
+/// estimates or any floor, since the rest can only add time. a floor under a minute is no time.
 ///
 /// a catalog's match is planned from what its search tells: the files and their sizes as zenodo
 /// lists them, or how many files there are, as dandi and openneuro count them, taken as even. a
-/// match whose files are not counted, as hugging face's and kaggle's, has as many as its host
-/// runs at once, its bytes spread evenly over them, as a plan of many files keeps every stream
-/// busy.
+/// match whose files are not counted, as hugging face's and kaggle's, has as many files as its
+/// host runs at once. its bytes are spread evenly over them, as a plan of many files keeps every
+/// stream busy.
 pub(crate) fn time(hosts: &[Host], limits: Limits) -> Option<Time> {
     let jobs = limits.jobs.max(1);
     let (mut longest, mut work, mut known) = (0.0_f64, 0.0_f64, true);
@@ -407,7 +409,7 @@ mod tests {
             }),
             ..papers
         };
-        // one stream: 100 × 0.1 s + 400 s
+        // one stream: 100 files at 0.1 s of waiting each, plus 400 s of transfer
         assert_eq!(time(&[slow], LIMITS), Some(about(410)));
     }
 
@@ -459,7 +461,7 @@ mod tests {
             rate: None,
         };
         let c = known(4, 40 * MIB, 10 * MIB, A_MIB, 0.0);
-        // 160 s of work over 2 streams
+        // 160 s of work shared by 2 streams
         assert_eq!(time(&[a, b, c], few), Some(about(80)));
     }
 
@@ -481,9 +483,9 @@ mod tests {
         assert_eq!(total.facts(), "1.0 MiB and 2 of unknown size");
     }
 
-    /// a `rate` cap of 1 MiB/s holds every download together: 16 files of 4.1 GiB in all, over
-    /// four streams of 10 MiB/s, take about 2 min uncapped and about 70 under the cap, and with
-    /// half of them from a host never seen, at least 70.
+    /// a `rate` cap of 1 MiB/s holds every download together. 16 files of 4.1 GiB in all, over
+    /// four streams of 10 MiB/s, take about 2 min uncapped and about 70 min under the cap. with
+    /// half of them from a host never seen, they take at least 70 min.
     #[test]
     fn a_rate_cap_holds_every_download_together() {
         let capped = Limits {

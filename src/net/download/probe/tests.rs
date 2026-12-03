@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::*;
 use crate::net::{Offline, Options, Splitting};
 
-/// a server that answers every request with the first byte of a 10-byte file, the byte a moment
-/// after the head as a far server's may come, keeping each connection open for the next request,
-/// and counts the connections it took.
+/// a server that answers every request with the first byte of a 10-byte file. the byte comes a
+/// moment after the head, as a far server's may. the server keeps each connection open for the
+/// next request, and counts the connections it took.
 fn keeping() -> (Url, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
@@ -47,8 +47,8 @@ fn keeping() -> (Url, Arc<AtomicUsize>) {
     (url, connections)
 }
 
-/// many files of one host are asked a few at a time over a few connections, each kept for the
-/// next file once its one byte is read, so no host sees a connection a file.
+/// many files of one host are asked a few at a time over a few connections. each connection is
+/// kept for the next file once its one byte is read, so no host sees a connection a file.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_files_of_one_host_share_a_few_connections() {
     let (url, connections) = keeping();

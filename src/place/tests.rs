@@ -20,8 +20,8 @@ fn cache(read_only: bool) -> (TempDir, PathBuf) {
     (folder, object)
 }
 
-/// where the project lives is the person's choice, and no setting gives links inside a folder a
-/// sync client keeps, so the reason comes with no advice.
+/// a project inside a sync client's folder gets the reason files were copied but no advice, since
+/// where the project lives is the person's choice and no setting allows links there.
 #[test]
 fn synced_copy_advice_does_not_promise_zero_disk() {
     for (place, subject, expected) in [
@@ -61,8 +61,8 @@ fn copy_advice_on_drives_without_links_names_the_place() {
     );
 }
 
-/// the advice moves the cache to the files' drive and never the files: a project's code stays
-/// where it is backed up, and its data folder may be a link to scratch.
+/// the advice for files copied across drives moves the cache to the files' drive, never the files.
+/// a project's code stays where it is backed up, and its data folder may be a link to scratch.
 #[test]
 fn a_cache_on_another_drive_explains_the_copy_and_the_way_to_links() {
     assert_eq!(
@@ -267,10 +267,10 @@ fn relink_one(
     relinked.pop().unwrap()
 }
 
-/// a copy of an object's bytes is replaced by a link to the object in one rename, as placing
-/// links a new file, only once it is found to hold the bytes and while it still looks as it did.
-/// a file that holds other bytes, could not be read or changed meanwhile stays, and no hidden link
-/// is left beside it.
+/// relinking replaces a copy of an object's bytes with a link to the object in one rename, as
+/// placing links a new file. it does so only once the copy is found to hold the bytes and while it
+/// still looks as it did. a file that holds other bytes, could not be read, or changed meanwhile
+/// stays as it is, and no hidden link is left beside it.
 #[test]
 fn a_copy_is_linked_only_while_it_holds_its_bytes_and_looks_as_it_did() {
     let (folder, object) = cache(true);
@@ -321,9 +321,9 @@ fn a_copy_is_linked_only_while_it_holds_its_bytes_and_looks_as_it_did() {
     assert_eq!(placed_names(folder.path()), ["found.csv"]);
 }
 
-/// a sync client breaks hardlinks or uploads each as a whole file, so a copy in a synced folder is
-/// never relinked as a hardlink, though it may be cloned where the disk clones, and the same
-/// folder outside a client's gets a link.
+/// a copy in a synced folder is never relinked as a hardlink, since a sync client breaks hardlinks
+/// or uploads each as a whole file. it may be cloned where the disk clones, and the same folder
+/// outside a client's folder gets a link.
 #[test]
 fn a_synced_folder_gets_no_relinked_hardlink() {
     let (folder, object) = cache(true);
@@ -358,10 +358,10 @@ fn not_supported() -> io::Error {
     io::Error::from_raw_os_error(code)
 }
 
-/// a link that fails leaves the copy as it is, unread. one the disk refuses for good, as linux's
-/// `protected_hardlinks` refuses a link to another user's object, or a disk that makes no such
-/// link, is said to be refused, so sync remembers it rather than reading the file at every run,
-/// while one that fails for now, as on a full disk, is tried again by the next sync.
+/// a link that fails leaves the copy as it is, unread. a link the disk refuses for good is said to
+/// be refused, so sync remembers it rather than reading the file at every run. that covers linux's
+/// `protected_hardlinks` refusing a link to another user's object, and a disk that makes no such
+/// link. a link that fails for now, as on a full disk, is tried again by the next sync.
 #[test]
 fn a_failed_link_leaves_the_copy_unread() {
     // a disk that keeps read-only files is asked for no hardlink to refuse
@@ -412,9 +412,9 @@ fn a_failed_link_leaves_the_copy_unread() {
     }
 }
 
-/// a crash can empty a clone whose blocks are not on disk yet, so a clone takes the place of a
-/// copy only once they are: in a batch of many it waits for the one flush, and when that fails
-/// every copy stays as it was, while a few are flushed on their own.
+/// a clone takes the place of a copy only once its blocks are on disk, since a crash can empty a
+/// clone whose blocks are not. in a batch of many it waits for the one flush, and when that fails
+/// every copy stays as it was. a few are flushed on their own.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_clone_takes_the_place_of_a_copy_only_once_flushed() {
@@ -551,8 +551,8 @@ fn a_copy_looks_as_its_folder_lists_it() {
 }
 
 /// a folder a placement holds can be neither renamed nor removed by anyone until the placement
-/// lets go, on every windows filesystem: the hold asks for an access the system counts in sharing,
-/// where one that only reads attributes withholds delete sharing from no one.
+/// lets go, on every windows filesystem. the hold asks for an access the system counts in sharing,
+/// while an open that only reads attributes withholds delete sharing from no one.
 #[cfg(windows)]
 #[test]
 fn a_held_folder_cannot_be_renamed_or_removed_meanwhile() {
@@ -578,7 +578,7 @@ fn a_held_folder_cannot_be_renamed_or_removed_meanwhile() {
 }
 
 /// a windows batch holds a folder's chain from its first file to its last, so no one renames or
-/// removes the folder between them, and lets it go after the last; a batch bound to keep no
+/// removes the folder between them, and lets it go after the last. a batch bound to keep no
 /// handle holds nothing past its file.
 #[cfg(windows)]
 #[test]
@@ -672,9 +672,9 @@ fn a_folder_cannot_be_renamed_between_the_files_a_batch_places_in_it() {
     }
 }
 
-/// a windows batch, holding each folder once, places what placing each file alone places, in a
-/// few folders of many files and in many deep folders of two files each, past the bound on the
-/// handles it keeps; and a folder a junction replaced before the batch is refused.
+/// a windows batch, holding each folder once, places what placing each file alone places. this
+/// holds in a few folders of many files and in many deep folders of two files each, past the
+/// bound on the handles it keeps. a folder a junction replaced before the batch is refused.
 #[cfg(windows)]
 #[test]
 fn a_batch_holding_each_folder_once_places_alike() {
@@ -768,11 +768,10 @@ fn remove_placed(path: &Path) {
     }
 }
 
-/// a windows batch keeps chains holding no more handles than its bound. in the order a batch
-/// places files, the first of every folder before any second, a batch of many deep folders of two
-/// files each keeps chains for as many folders as the bound allows, holds the rest for each file
-/// alone, locates every file where the plain way does, and keeps none once every folder's last
-/// file is located.
+/// a windows batch keeps chains holding no more handles than its bound. given many deep folders of
+/// two files each, placed with the first file of every folder before any second, it keeps chains
+/// for as many folders as the bound allows and holds the rest for each file alone. it locates
+/// every file where the plain way does, and keeps none once every folder's last file is located.
 #[cfg(windows)]
 #[test]
 fn a_batch_holding_each_folder_once_keeps_no_more_handles_than_its_bound() {
@@ -1281,7 +1280,7 @@ fn batched_copies_are_named_only_after_the_flush() {
 }
 
 /// a placement of a few files flushes each copy on its own, so it never waits on a flush of the
-/// whole filesystem; only a larger one flushes the filesystem once before naming any copy.
+/// whole filesystem. only a larger one flushes the filesystem once before naming any copy.
 #[cfg(target_os = "linux")]
 #[test]
 fn only_a_placement_of_many_copies_waits_for_one_flush() {
@@ -1321,9 +1320,9 @@ fn only_a_placement_of_many_copies_waits_for_one_flush() {
     }
 }
 
-/// a crash can empty a clone whose blocks are not on disk yet, so a clone takes its name only once
-/// they are, as a copy does: in a placement of many files it waits for the one flush, which names
-/// none when it fails, and in a placement of a few it is flushed on its own.
+/// a clone takes its name only once its blocks are on disk, as a copy does, since a crash can
+/// empty a clone whose blocks are not. in a placement of many files it waits for the one flush,
+/// which names none when it fails. in a placement of a few it is flushed on its own.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_clone_waits_for_the_flush_as_a_copy_does() {
@@ -1591,9 +1590,9 @@ fn a_cache_elsewhere_is_not_blamed_for_a_drive_that_links_nothing() {
     assert_eq!(placer.unlinked(), Some(Unlinked::NoLinks));
 }
 
-/// a link the disk cannot make is not asked for again after the first file: hfs+ answers a clone,
-/// and exfat a clone and a hardlink, with macos's own ENOTSUP, so placing there goes straight to
-/// what the disk makes, and says so where it links nothing.
+/// a link the disk cannot make is not asked for again after the first file. hfs+ answers a clone
+/// with macos's own ENOTSUP, and exfat answers a clone and a hardlink with it, so placing there
+/// goes straight to what the disk makes and says so where it links nothing.
 #[test]
 fn a_link_the_disk_cannot_make_is_not_asked_for_again() {
     let (folder, object) = cache(true);
@@ -1616,9 +1615,9 @@ fn a_link_the_disk_cannot_make_is_not_asked_for_again() {
     }
 }
 
-/// whether a placer places a read-only file in `folder` as a hardlink: the filesystem makes them
-/// and removes a read-only file, which a placed link shares with the cache, as `ReFS` on windows
-/// server 2022 does not.
+/// whether a placer places a read-only file in `folder` as a hardlink. that needs a filesystem
+/// that makes hardlinks and also removes a read-only file, which a placed link shares with the
+/// cache, as `ReFS` on windows server 2022 does not.
 fn places_hardlinks(folder: &Path) -> bool {
     if !makes_hardlinks(folder) {
         return false;
@@ -2029,7 +2028,7 @@ fn a_recorded_hardlink_keeps_its_flag_even_on_fat() {
 }
 
 /// a volume that links but refuses to remove a read-only file, as `ReFS` on windows server 2022
-/// does, gets no hardlink, which would share the cache's read-only flag, so the placed file is
+/// does, gets no hardlink, which would share the cache's read-only flag. the placed file is
 /// removed again and the probe leaves nothing behind.
 #[test]
 #[cfg(windows)]
@@ -2508,7 +2507,7 @@ fn reading_ahead_asks_for_each_later_file_once() {
     assert_eq!(ASKED.lock().unwrap().as_slice(), &items[1..]);
 }
 
-/// files just written are in memory, so nothing reads ahead of them.
+/// files written a moment ago are in memory, so nothing reads ahead of them.
 #[test]
 fn files_in_memory_are_not_read_ahead() {
     let folder = TempDir::new().unwrap();
@@ -2677,9 +2676,10 @@ fn placing_into_btrfs_takes_a_few_threads() {
     }
 }
 
-/// jobs run until one fails, flushing or hashing, stop as jobs run in turn do: every job before the
-/// first failure in their order runs, and it is the failure the results hold first. one worker
-/// starts no job past it; with more, those begun past it are the only extra work.
+/// jobs that run until one fails, flushing or hashing, stop as jobs run in turn do. every job
+/// before the first failure in their order runs, and that failure is the first the results hold.
+/// one worker starts no job past it, and with more workers the jobs begun past it are the only
+/// extra work.
 #[test]
 fn jobs_stop_at_the_first_failure_in_order() {
     use std::sync::Mutex;
@@ -2781,7 +2781,7 @@ fn a_few_copies_flushed_alone_go_on_threads() {
 }
 
 /// a folder a removal changed that cannot be reached for its flush, as one in a folder that lost
-/// its search permission, fails the flush, so no record that forgets the file is written; one
+/// its search permission, fails the flush, so no record that forgets the file is written. one
 /// pruned with the files goes with its parent's flush.
 #[cfg(unix)]
 #[test]

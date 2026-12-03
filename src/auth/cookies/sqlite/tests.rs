@@ -180,7 +180,7 @@ fn summed(log: &mut [u8], page_size: usize) {
 /// of other pages, or this database's own frames under a header that names another size. SQLite
 /// before 3.54.0 read such a pair into memory it had not filled (CVE-2026-119375).
 /// a browser that checkpoints its log into its file and starts a new log between the reads of
-/// the two leaves pages of two moments, which hold the rows of neither; the read goes again.
+/// the two leaves pages of two moments, which hold the rows of neither. the read goes again.
 #[test]
 fn a_log_restarted_while_the_file_was_read_is_read_again() {
     let folder = tempfile::tempdir().unwrap();
@@ -294,9 +294,9 @@ fn columns_are_read_from_the_statement_that_made_the_table() {
     );
 }
 
-/// a row written before `ALTER TABLE ADD COLUMN` lacks the columns added since, which SQLite
-/// reads as their defaults, by the affinity each column's type gives it, and a REAL column's whole
-/// numbers, which SQLite keeps as integers, read as reals.
+/// a row written before `ALTER TABLE ADD COLUMN` lacks the columns added since, and SQLite reads
+/// those as their defaults, by the affinity each column's type gives. whole numbers in a REAL
+/// column, which SQLite keeps as integers, read as reals.
 #[test]
 fn a_row_older_than_a_column_reads_its_default() {
     let folder = tempfile::tempdir().unwrap();
@@ -389,9 +389,9 @@ fn a_broken_statement_or_row_is_refused_without_a_panic() {
     assert!(decode(&record).is_err());
 }
 
-/// a default in parentheses of any depth, as a crafted statement nests one a hundred thousand
-/// deep, reads in a loop rather than a call for each, so it never runs out of stack; one whose
-/// parentheses never close is no constant.
+/// a default in parentheses of any depth reads in a loop rather than a call for each, so it never
+/// runs out of stack, even when a crafted statement nests one a hundred thousand deep. a default
+/// whose parentheses never close is no constant.
 #[test]
 fn a_default_in_parentheses_of_any_depth_reads_without_running_out_of_stack() {
     let deep = 100_000;
@@ -408,8 +408,8 @@ fn a_default_in_parentheses_of_any_depth_reads_without_running_out_of_stack() {
 }
 
 /// a table's statement of more than 1 MiB, or of more columns than SQLite lets a table have,
-/// 32,767 at its highest setting, is refused before it is taken apart: one of 128 MiB would
-/// make some 64 million columns of 6 GB.
+/// 32,767 at its highest setting, is refused before it is taken apart. one of 128 MiB would
+/// otherwise make some 64 million columns, taking about 6 GB.
 #[test]
 fn a_statement_of_more_bytes_or_columns_than_a_table_takes_is_refused() {
     let folder = tempfile::tempdir().unwrap();
@@ -564,9 +564,10 @@ fn laid_out(page_size: usize, pages: &[Vec<u8>]) -> Vec<u8> {
     [vec![first], pages.to_vec()].concat().concat()
 }
 
-/// a table whose tree reaches a page more than once, by two cells, a cell and the last
-/// pointer, or a cell pointer listed twice, is refused rather than walked once a path: a tree of
-/// a dozen such pages would otherwise give 3 to the 12th power rows.
+/// a table whose tree reaches a page more than once is refused rather than walked once for each
+/// path. the page may be reached by two cells, by a cell and the last pointer, or by a cell
+/// pointer listed twice. a tree of a dozen such pages would otherwise give 3 to the power of 12
+/// rows.
 #[test]
 fn a_page_reached_twice_is_refused() {
     let size = 512;
@@ -698,9 +699,9 @@ fn the_budget_counts_the_values_a_read_builds() {
     }
 }
 
-/// a database a fuzzer plans, built as SQLite writes one and then bent as a crafted file would
-/// be, never panics the reader or the browsers' readers over it, nor makes them give more rows
-/// than its pages hold; unbent, it reads as it was built.
+/// a database a fuzzer plans is built as SQLite writes one and then bent as a crafted file would
+/// be. it never panics the reader or the browsers' readers over it, and never makes them give
+/// more rows than its pages hold. unbent, it reads as it was built.
 #[test]
 fn fuzz_cookie_databases() {
     bolero::check!().for_each(built::exercise);
