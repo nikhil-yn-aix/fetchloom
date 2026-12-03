@@ -62,6 +62,10 @@ const FOLDERS: [&str; 10] = [
 /// the file that keeps spotlight out of the cache on macos, made just before the tag.
 const NEVER_INDEX: &str = ".metadata_never_index";
 
+/// how many times publishing an object starts over when the object or its folder goes missing
+/// under it, before the disk's answers count as contradicting each other.
+const PUBLISH_TRIES: usize = 8;
+
 /// the files a download's claim keeps open until it takes its name: its lock and its partial
 /// folder.
 pub(crate) const OPEN_PER_CLAIM: u64 = 2;
@@ -581,7 +585,7 @@ fn tag(
 fn make_folder(root: &Path, path: &Path, sharing: Sharing) -> io::Result<()> {
     let missing = sharing.is_shared()
         && fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound);
-    real_folder(path, FolderUse::Cache)?;
+    real_folder(root, path, FolderUse::Cache)?;
     if missing {
         sharing.share_folder(root, path);
     }
@@ -1104,10 +1108,57 @@ impl Cache {
             .unwrap_or(0)
     }
 
+    /// asks the file server afresh what the folders hold that another run's finished download
+    /// lands in, for a download of `url` that is pinned by `sha256` or stated by `md5`: the
+    /// objects and the fan folder of every digest it can name, the records of what the link
+    /// served, and the record of its `md5`. a run that waited for that download calls it before it
+    /// decides the bytes are not there, as a network drive's client may not have heard of them yet.
+    pub(crate) fn ask_afresh(&self, sha256: Option<&Sha256>, md5: Option<&Md5>, url: &str) {
+        let ask = |folder: &Path| {
+            if let Ok(below) = folder.strip_prefix(&self.root) {
+                crate::volume::fresh::folder(&self.root, below);
+            }
+        };
+        let mut digests: Vec<Sha256> = sha256.copied().into_iter().collect();
+        let objects = self.root.join("objects");
+        ask(&objects);
+        ask(&self.urls.path(&self.root));
+        if let Some(own) = &self.own {
+            ask(&own.path(&self.root));
+        }
+        digests.extend(self.url_record(url).map(|record| record.sha256));
+        if let Some(md5) = md5 {
+            let records = self.root.join("stated");
+            ask(&records);
+            ask(&records.join("md5"));
+            if let Some(folder) = self.stated_path(md5, url).parent() {
+                ask(folder);
+            }
+            let named = self.recorded_stated(md5, url).map(|stated| stated.digest);
+            // an answer of "no" given before the wait, when the object could not be seen, is stale
+            if let Some(digest) = named {
+                let mut proved = PROVED_MD5S
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let key = (self.root.clone(), *md5, digest);
+                if proved.get(&key) == Some(&false) {
+                    proved.remove(&key);
+                }
+            }
+            digests.extend(named);
+        }
+        for digest in digests {
+            ask(&objects.join(&digest.hex()[..2]));
+        }
+    }
+
     /// the object's path, when the cache holds it. a known size must match, and writable,
     /// marked or retimed objects must still hash to their names.
     pub(crate) fn find(&self, digest: &Sha256, size: Option<u64>) -> Option<PathBuf> {
         let path = self.object_path(digest);
+        if crate::volume::fresh::hidden(&path) {
+            return None;
+        }
         let metadata = fs::symlink_metadata(&path).ok()?;
         if !is_plain(&metadata) || size.is_some_and(|size| metadata.len() != size) {
             return None;
@@ -1385,7 +1436,11 @@ impl Cache {
     fn recorded_stated(&self, md5: &Md5, url: &str) -> Option<Stated> {
         // a record is a line; one someone put there as a link or a pipe is none
         let mut text = String::new();
-        read_unfollowed(&self.stated_path(md5, url))
+        let path = self.stated_path(md5, url);
+        if crate::volume::fresh::hidden(&path) {
+            return None;
+        }
+        read_unfollowed(&path)
             .and_then(|file| file.take(4096).read_to_string(&mut text))
             .ok()?;
         let mut words = text.split_whitespace();
@@ -1578,7 +1633,8 @@ impl Cache {
         }
         #[cfg(not(unix))]
         {
-            real_folder(parent, FolderUse::Cache).map_err(|err| self.explained(parent, err))?;
+            real_folder(&self.root, parent, FolderUse::Cache)
+                .map_err(|err| self.explained(parent, err))?;
             let placer = self.remover.placer(&self.root);
             let (temporary, file) = loop {
                 let temporary = scratch.join(format!("{:016x}.tmp", fastrand::u64(..)));
@@ -1638,6 +1694,29 @@ impl Cache {
     /// new. a file there with other bytes, as an edit through a hardlink leaves, is marked and
     /// replaced, lest every project place the edit; one that cannot be read stays.
     fn link_new(&self, source: &Path, path: &Path, digest: &Sha256, size: u64) -> io::Result<bool> {
+        for _ in 0..PUBLISH_TRIES {
+            if let Some(new) = self.link_once(source, path, digest, size)? {
+                return Ok(new);
+            }
+            // a disk that says a name is taken and then that it is not may be a network drive's
+            // client that has not heard yet, which opening its folder settles
+            crate::volume::fresh::beside(&self.root, path);
+        }
+        Err(io::Error::other(format!(
+            "{} kept going missing while it was put in the cache, so the disk's answers disagree",
+            path.display()
+        )))
+    }
+
+    /// one try of [`Cache::link_new`]: none when the object or its folder went missing meanwhile,
+    /// which a new try may find as it was.
+    fn link_once(
+        &self,
+        source: &Path,
+        path: &Path,
+        digest: &Sha256,
+        size: u64,
+    ) -> io::Result<Option<bool>> {
         let volume = &self.volume;
         let new = match volume.hard_link(source, path) {
             Ok(()) => true,
@@ -1647,16 +1726,16 @@ impl Cache {
                 if let Some(parent) = path.parent() {
                     make_folder(&self.root, parent, self.sharing)?;
                 }
-                return self.link_new(source, path, digest, size);
+                return Ok(None);
             }
             Err(_) => match volume.rename_new(source, path) {
-                Ok(()) => return Ok(true),
+                Ok(()) => return Ok(Some(true)),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
                 // an object's name is its verified sha-256 and every writer seals its copy first,
                 // so on a disk with no other way a rename that replaces swaps identical bytes
                 Err(err) if refuses_links(&err) => {
                     volume.rename(source, path)?;
-                    return Ok(true);
+                    return Ok(Some(true));
                 }
                 Err(err) => return Err(err),
             },
@@ -1665,7 +1744,7 @@ impl Cache {
             let found = fs::symlink_metadata(path);
             match existing(&found, size, || hash_object(path, Some(size)), digest) {
                 Existing::Keep => {}
-                Existing::Gone => return self.link_new(source, path, digest, size),
+                Existing::Gone => return Ok(None),
                 Existing::Changed => {
                     // the mark doubts the object until the swap succeeds, so a failed repair never
                     // makes the changed bytes look like the replacement
@@ -1683,7 +1762,7 @@ impl Cache {
                             {
                                 let _ = self.mark_replaced(digest, written);
                             }
-                            return Ok(true);
+                            return Ok(Some(true));
                         }
                         // another repair may have replaced the read-only destination while ours
                         // was being opened to clear its flag
@@ -1707,7 +1786,7 @@ impl Cache {
         } else {
             volume.remove(source)?;
         }
-        Ok(new)
+        Ok(Some(new))
     }
 }
 
@@ -3268,6 +3347,27 @@ pub(crate) mod tests {
         assert!(fs::metadata(&object).unwrap().permissions().readonly());
     }
 
+    /// a disk that says a name is taken and then that nothing is there, as a network drive's client
+    /// does that has not heard of the name yet, ends a publish with an error. it once started over
+    /// without end and overflowed the stack.
+    #[test]
+    fn a_disk_that_contradicts_itself_ends_a_publish_with_an_error() {
+        let (dir, mut cache) = cache();
+        cache.volume = Arc::new(Volume::linking_with(cache.root.join("tmp"), |_, _| {
+            Err(io::ErrorKind::AlreadyExists.into())
+        }));
+        let source = dir.path().join("download");
+        fs::write(&source, b"good").unwrap();
+        seal(&source);
+
+        let error = cache
+            .link_object(&source, crate::digest::sha256(b"good"), 4, None)
+            .unwrap_err();
+
+        assert!(error.to_string().contains("kept going missing"), "{error}");
+        assert!(source.exists(), "the download is kept for the next run");
+    }
+
     /// a project that last checked its hardlink just before the corruption was found must still
     /// learn of it after a repair, while the repaired object itself stays out of doubt.
     #[test]
@@ -3781,6 +3881,111 @@ pub(crate) mod tests {
             assert_eq!(cache.stated(&md5, url), Some(stated));
         }
         assert_eq!(cache.stated_md5(&md5, "https://example.org/other"), None);
+    }
+
+    /// a cache named by a link, as a cluster's cache folder often is, is opened where the view of
+    /// its names is stale: the link is followed to the folder it names to ask that afresh.
+    #[cfg(all(unix, debug_assertions))]
+    #[test]
+    fn a_cache_named_by_a_link_is_opened_where_the_view_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        drop(Cache::open(real.clone()).unwrap());
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        crate::volume::fresh::pretend_stale(&[&link]);
+
+        Cache::open(link).unwrap();
+    }
+
+    /// a run that waited for a download stated only by its MD5 finds the record in the folder of
+    /// its MD5's first byte, and the object in the folder of the digest the record names, both made
+    /// meanwhile by another machine whose making this one's view does not show yet.
+    #[cfg(all(unix, debug_assertions))]
+    #[test]
+    fn a_waiter_finds_the_object_an_md5_record_names_where_the_view_is_stale() {
+        let (_dir, cache) = cache();
+        let stored = store(&cache, b"abc");
+        let md5 = Md5::from_hex("900150983cd24fb0d6963f7d28e17f72").unwrap();
+        let url = "https://example.org/abc";
+        let stated = Stated {
+            digest: stored.digest,
+            size: 3,
+            version: None,
+        };
+        cache.save_stated_md5(&md5, url, &stated).unwrap();
+        let record = cache.stated_path(&md5, url);
+        let object = cache.object_path(&stored.digest);
+        crate::volume::fresh::pretend_stale(&[record.parent().unwrap(), object.parent().unwrap()]);
+        assert_eq!(
+            cache.stated_md5(&md5, url),
+            None,
+            "the view hides the record"
+        );
+
+        cache.ask_afresh(None, Some(&md5), url);
+
+        assert_eq!(cache.stated_md5(&md5, url), Some((stored.digest, 3)));
+        assert!(cache.find(&stored.digest, Some(3)).is_some());
+    }
+
+    /// an MD5 waiter that was told "no" before the wait, because the object could not be seen yet,
+    /// is not held to that: the answer is asked again once the folder is.
+    #[cfg(all(unix, debug_assertions))]
+    #[test]
+    fn a_no_an_md5_record_got_before_the_wait_is_not_kept_after_it() {
+        let (_dir, mut cache) = cache();
+        cache.others_write = true;
+        let stored = store(&cache, b"abc");
+        let md5 = Md5::from_hex("900150983cd24fb0d6963f7d28e17f72").unwrap();
+        let url = "https://example.org/abc";
+        let stated = Stated {
+            digest: stored.digest,
+            size: 3,
+            version: None,
+        };
+        cache.save_stated_md5(&md5, url, &stated).unwrap();
+        let object = cache.object_path(&stored.digest);
+        crate::volume::fresh::pretend_stale(&[object.parent().unwrap()]);
+        assert_eq!(
+            cache.stated_md5(&md5, url),
+            None,
+            "the view hides the object"
+        );
+        assert_eq!(cache.proved_md5(&md5, &stored.digest), Some(false));
+
+        cache.ask_afresh(None, Some(&md5), url);
+
+        assert_eq!(cache.stated_md5(&md5, url), Some((stored.digest, 3)));
+    }
+
+    /// the same for the bytes a link's record names, which the run learns only from the record.
+    #[cfg(all(unix, debug_assertions))]
+    #[test]
+    fn a_waiter_finds_the_object_a_url_record_names_where_the_view_is_stale() {
+        let (_dir, cache) = cache();
+        let stored = store(&cache, b"abc");
+        let url = "https://example.org/abc";
+        cache
+            .save_url_record(&UrlRecord {
+                url: url.to_owned(),
+                sha256: stored.digest,
+                size: 3,
+                name: None,
+                validators: Validators::default(),
+                page: false,
+            })
+            .unwrap();
+        let object = cache.object_path(&stored.digest);
+        crate::volume::fresh::pretend_stale(&[object.parent().unwrap()]);
+        assert!(
+            cache.find(&stored.digest, Some(3)).is_none(),
+            "the view hides it"
+        );
+
+        cache.ask_afresh(None, None, url);
+
+        assert!(cache.find(&stored.digest, Some(3)).is_some());
     }
 
     /// a stated record someone put in a shared cache as a link, as to a pipe that would hold every

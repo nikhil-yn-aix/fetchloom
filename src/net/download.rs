@@ -937,6 +937,13 @@ impl Net {
                     .await?
             }
         };
+        if waited {
+            cache.ask_afresh(
+                pinned.as_ref(),
+                fetch.expect.md5.as_ref(),
+                fetch.url.as_str(),
+            );
+        }
         // another run can publish between the lookup and a claim that never reports contention
         if let Some(found) = self.in_cache(fetch, cache) {
             return Ok(found);

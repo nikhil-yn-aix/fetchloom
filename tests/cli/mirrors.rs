@@ -132,7 +132,7 @@ fn the_settings_list_each_mirror_and_refuse_what_is_no_mirror() -> Result {
         mirrors["value"],
         serde_json::json!([folder, "https://data.lab.example/fetchloom"])
     );
-    assert_eq!(mirrors["origin"], "file");
+    assert_eq!(mirrors["origins"], serde_json::json!(["file"]));
     assert_eq!(mirrors["variable"], "FETCHLOOM_MIRRORS");
     assert_eq!(shown(&document, "mirrors_only")["value"], true);
     let output = sandbox
@@ -172,7 +172,10 @@ fn settings_show_the_mirrors_a_run_asks_with_the_command_lines_first() -> Result
             "https://data.lab.example/fetchloom"
         ])
     );
-    assert_eq!(mirrors["origin"], "flag,environment");
+    assert_eq!(
+        mirrors["origins"],
+        serde_json::json!(["flag", "environment"])
+    );
     Ok(())
 }
 

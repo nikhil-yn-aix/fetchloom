@@ -2281,7 +2281,7 @@ pub(super) fn find(context: &Context) -> Result<Project, Error> {
     let mut project = Project::find(&here).ok_or_else(|| {
         let repository = Project::repository(&here);
         let error = Error::new(
-            Kind::ProjectInvalid,
+            Kind::ProjectNotFound,
             match &repository {
                 Some(repository) => format!(
                     "there is no data.toml in this folder or any folder above it inside the git repository at {}",

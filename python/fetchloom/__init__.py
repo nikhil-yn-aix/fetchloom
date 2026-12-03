@@ -46,8 +46,6 @@ _UNTAKEN = {
 _QUOTED = re.compile(r'`[^`]*`|"[^"]*"')
 # a fetchloom command in backticks, which fetchloom words with the arguments the helper gave it
 _COMMAND = re.compile(r"`fetchloom ([^`]*)`")
-# how fetchloom says that no folder from -C upward holds a project
-_NO_PROJECT = "there is no data.toml in this folder or any folder above it"
 # how many of the last lines fetchloom said on stderr an error without a JSON answer repeats
 _TAIL = 20
 # whether fetchloom words the commands it suggests for powershell and cmd, as on windows
@@ -374,7 +372,7 @@ def _run(arguments: list[str], project: str | os.PathLike[str], keywords: set[st
         error = answer["errors"][0]
         placeholders = _placeholders(error["details"])
         help = error["help"]
-        if error["kind"] == "project.invalid" and error["message"].startswith(_NO_PROJECT):
+        if error["kind"] == "project.not_found":
             # a script or notebook often runs in another folder than its project's
             help = _no_project(project)
         elif help:

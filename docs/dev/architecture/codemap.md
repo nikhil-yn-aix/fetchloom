@@ -306,6 +306,7 @@ most files here add methods to `Cache`. [cache](cache.md) gives the layout and w
 | `src/place/synced.rs` | folders onedrive, dropbox, icloud drive or google drive keep in sync, where files are copied rather than linked, each folder's client found once a command | `client`, `client_of` | `remember` |
 | `src/volume.rs` | what a volume allows: hardlinks, which FAT32 and exFAT lack, and the safe removal of read-only files, which they refuse on windows | `Volume` | `replace`, `remove`, `remove_hardlink`, `can_hardlink`, `is_plain`, `create_hidden` |
 | `src/volume/stall.rs` | the watch on links and renames that windows never finishes, as when ReFS deadlocks, which ends the run with what is stuck | `naming` | `when_stalled` |
+| `src/volume/fresh.rs` | the second look a network drive's client needs: after the server says a name exists, a folder is opened afresh before its absence stands, since an NFS client keeps a missing name for 30 s | `symlink_metadata` | `folder`, `held` |
 
 ## output
 

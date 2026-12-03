@@ -1136,11 +1136,11 @@ mod tests {
 
     #[test]
     fn maintenance_failures_keep_their_io_causes() {
-        for (remove, kind, message) in [
+        for (remove, reason, message) in [
             (
                 (|_: &Path| Err(io::Error::other("injected storage error")))
                     as fn(&Path) -> io::Result<()>,
-                "Other",
+                "other",
                 "injected storage error",
             ),
             (
@@ -1150,7 +1150,7 @@ mod tests {
                         "injected access error",
                     ))
                 }) as fn(&Path) -> io::Result<()>,
-                "PermissionDenied",
+                "permission_denied",
                 "injected access error",
             ),
         ] {
@@ -1173,7 +1173,8 @@ mod tests {
             let report = serde_json::to_value(&freed).unwrap();
             assert_eq!(report["not_removed"].as_array().unwrap().len(), 1);
             assert_eq!(report["not_removed"][0]["path"], serde_json::json!(path));
-            assert_eq!(report["not_removed"][0]["kind"], kind, "{report}");
+            assert_eq!(report["not_removed"][0]["kind"], "local.io", "{report}");
+            assert_eq!(report["not_removed"][0]["reason"], reason, "{report}");
             assert_eq!(report["not_removed"][0]["message"], message, "{report}");
             assert_eq!(fs::read(path).unwrap(), b"good");
         }
@@ -1202,7 +1203,8 @@ mod tests {
         let report = serde_json::to_value(&freed).unwrap();
         assert_eq!(report["not_removed"].as_array().unwrap().len(), 1);
         assert_eq!(report["not_removed"][0]["path"], serde_json::json!(path));
-        assert_eq!(report["not_removed"][0]["kind"], "Other");
+        assert_eq!(report["not_removed"][0]["kind"], "local.io");
+        assert_eq!(report["not_removed"][0]["reason"], "other");
         assert_eq!(
             report["not_removed"][0]["message"],
             "registration storage failure"
@@ -1561,8 +1563,8 @@ mod tests {
             assert_eq!(checked.unreadable.len(), 1);
             assert_eq!(checked.unreadable[0].path, unreadable);
             assert_eq!(
-                serde_json::to_value(&checked.unreadable[0]).unwrap()["kind"],
-                "PermissionDenied"
+                serde_json::to_value(&checked.unreadable[0]).unwrap()["reason"],
+                "permission_denied"
             );
             assert_eq!(checked.objects, 0);
             assert_eq!(checked.changed, []);

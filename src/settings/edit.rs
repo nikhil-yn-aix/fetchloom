@@ -733,7 +733,7 @@ fn write(path: &Path, text: &str, found: bool) -> Result<(), Error> {
     if let Some(permissions) = kept {
         fs::set_permissions(staged.path(), permissions).map_err(|err| failed(&err))?;
     }
-    staged.persist(path).map_err(|err| failed(&err.error))?;
+    crate::volume::replace(staged, path).map_err(|err| failed(&err.error))?;
     // the rename is done; a folder that cannot be flushed leaves it to the system to write
     let _ = crate::volume::sync_directory(folder);
     Ok(())

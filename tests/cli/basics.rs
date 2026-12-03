@@ -386,7 +386,7 @@ fn json_errors_carry_the_command_that_fixes_them() -> Result {
         serde_json::from_slice::<Value>(&output.stdout)?;
     }
     let document: Value = serde_json::from_slice(&sandbox.run(&["--json", "status"])?.stdout)?;
-    assert_eq!(document["errors"][0]["kind"], "project.invalid");
+    assert_eq!(document["errors"][0]["kind"], "project.not_found");
     assert!(
         document["errors"][0]["fix"].is_null(),
         "a command with a placeholder is not runnable"
@@ -674,6 +674,11 @@ fn usage_errors_say_what_is_wrong_and_where_help_is() -> Result {
             &["status", "-v", "-q"],
             "error: --verbose and --quiet cannot be used together\n  \
              help: `fetchloom status --help` says what it takes\n",
+        ),
+        (
+            &["lock", "--check", "--dry-run"],
+            "error: --check and --dry-run cannot be used together\n  \
+             help: `fetchloom lock --help` says what it takes\n",
         ),
     ] {
         let output = sandbox.run(args)?;

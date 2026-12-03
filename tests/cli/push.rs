@@ -75,11 +75,14 @@ fn push_to_is_shown_with_where_it_came_from() -> Result {
         push_to["value"],
         sandbox.work().join("lab, shared").display().to_string()
     );
-    assert_eq!(push_to["origin"], "file");
+    assert_eq!(push_to["origins"], serde_json::json!(["file"]));
     assert_eq!(push_to["variable"], "FETCHLOOM_PUSH_TO");
     let document = json(&sandbox.run(&["--json", "settings"])?)?;
     assert_eq!(shown(&document, "push_to")["value"], Value::Null);
-    assert_eq!(shown(&document, "push_to")["origin"], "default");
+    assert_eq!(
+        shown(&document, "push_to")["origins"],
+        serde_json::json!(["default"])
+    );
     Ok(())
 }
 

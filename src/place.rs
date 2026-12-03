@@ -1955,8 +1955,9 @@ pub(crate) fn hold_below(root: &Path, path: &Path) -> io::Result<impl Sized + us
     Parents::default().locate(root, below, false, false)
 }
 
-/// refuses links and files where a caller needs a real folder.
-pub(crate) fn real_folder(folder: &Path, usage: FolderUse) -> io::Result<()> {
+/// refuses links and files where a caller needs a real folder. `root` is what the folder sits
+/// below, which a lookup that finds it missing asks afresh, going down from it.
+pub(crate) fn real_folder(root: &Path, folder: &Path, usage: FolderUse) -> io::Result<()> {
     let found = match usage {
         FolderUse::Cache => None,
         FolderUse::Place { make } => match fs::symlink_metadata(folder) {
@@ -1972,7 +1973,7 @@ pub(crate) fn real_folder(folder: &Path, usage: FolderUse) -> io::Result<()> {
         {
             return Err(err);
         }
-        fs::symlink_metadata(folder)?
+        crate::volume::fresh::symlink_metadata(root, folder)?
     };
     found_folder(folder, &metadata, usage)
 }

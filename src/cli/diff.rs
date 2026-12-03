@@ -50,8 +50,12 @@ struct Dataset {
     name: String,
     change: Change,
     /// each field of the pin that differs, apart from its files: all of them for a dataset
-    /// added or removed.
+    /// added or removed. the spec, a hash, is told by `selection_changed` instead.
+    #[serde(serialize_with = "listed")]
     fields: Vec<Field>,
+    /// whether the dataset's `select` or `exclude` patterns differ: its spec moved while its
+    /// `ref` and `web_page` did not, or the data.toml of each side says so.
+    selection_changed: bool,
     added: u64,
     removed: u64,
     changed: u64,
@@ -84,11 +88,36 @@ pub(in crate::cli) enum Change {
 }
 
 /// a field of a pin, as data.lock writes it, before and after; none on a side without it.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, PartialEq, Eq)]
 struct Field {
     name: &'static str,
     before: Option<String>,
     after: Option<String>,
+}
+
+/// the fields of a pin that data.lock writes as true or false.
+const FLAGS: [&str; 4] = ["extract", "decompress", "web_page", "downloaded"];
+
+impl Serialize for Field {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+        let json = |value: &Option<String>| match value.as_deref() {
+            Some(flag @ ("true" | "false")) if FLAGS.contains(&self.name) => {
+                serde_json::Value::Bool(flag == "true")
+            }
+            value => value.map_or(serde_json::Value::Null, serde_json::Value::from),
+        };
+        let mut record = serializer.serialize_struct("Field", 3)?;
+        record.serialize_field("name", self.name)?;
+        record.serialize_field("before", &json(&self.before))?;
+        record.serialize_field("after", &json(&self.after))?;
+        record.end()
+    }
+}
+
+/// `fields` as `--json` lists them, without the spec.
+fn listed<S: serde::Serializer>(fields: &[Field], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(fields.iter().filter(|field| field.name != "spec"))
 }
 
 /// a file whose pin differs: its size and digests before and after, none on a side without it,
@@ -543,6 +572,7 @@ fn renamed(datasets: Vec<Dataset>, before: &Lock, after: &Lock) -> Vec<Dataset> 
             name: dataset.name.clone(),
             change: Change::Changed,
             fields: Vec::new(),
+            selection_changed: false,
             added: 0,
             removed: 0,
             changed: 0,
@@ -621,6 +651,9 @@ fn dataset(
         return None;
     }
     let count = |change: Change| files.iter().filter(|file| file.change == change).count() as u64;
+    let moved = |name: &str| fields.iter().any(|field| field.name == name);
+    let selection_changed =
+        change == Change::Changed && moved("spec") && !moved("ref") && !moved("web_page");
     Some(Dataset {
         name: name.to_owned(),
         change,
@@ -629,6 +662,7 @@ fn dataset(
         changed: count(Change::Changed),
         relinked: count(Change::Relinked),
         fields,
+        selection_changed,
         files,
         unlisted,
         patterns: None,
@@ -773,7 +807,9 @@ fn name_patterns(
         let Some(after) = asked(&now, &after, &spec.after) else {
             continue;
         };
-        dataset.patterns = Some(Patterns { before, after });
+        let patterns = Patterns { before, after };
+        dataset.selection_changed = patterns.differ();
+        dataset.patterns = Some(patterns);
     }
 }
 

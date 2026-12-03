@@ -816,10 +816,21 @@ async fn claimed(
     remote: &Remote,
 ) -> Result<Result<Partial, Error>, Error> {
     let mut waiting = None;
+    let mut waited = false;
     loop {
         match cache.claim(remote.url.as_str()) {
-            Ok(Claim::Owned(link)) => return Ok(Ok(link)),
+            Ok(Claim::Owned(link)) => {
+                if waited {
+                    cache.ask_afresh(
+                        remote.sha256.as_ref(),
+                        remote.md5.as_ref(),
+                        remote.url.as_str(),
+                    );
+                }
+                return Ok(Ok(link));
+            }
             Ok(Claim::Busy) => {
+                waited = true;
                 // so a CLI test can hold a run that found the link busy
                 #[cfg(debug_assertions)]
                 crate::stop::hold("FETCHLOOM_TEST_HOLD_CLAIMED");

@@ -597,8 +597,9 @@ class Errors(unittest.TestCase):
         missing = "there is no data.toml in this folder or any folder above it"
         start = "run `fetchloom add <link>` to start a project here"
         elsewhere = os.path.abspath("elsewhere")
-        for call, message, help, shown in [
+        for kind, call, message, help, shown in [
             (
+                "project.not_found",
                 lambda: fetchloom.path("processed"),
                 missing,
                 start,
@@ -606,6 +607,7 @@ class Errors(unittest.TestCase):
                 f"or run `fetchloom add <link>` to start a project in {os.getcwd()}",
             ),
             (
+                "project.not_found",
                 lambda: fetchloom.sync("elsewhere"),
                 f"{missing} inside the git repository at /work",
                 f"{start}, or give -C the folder of a project outside this repository, "
@@ -614,6 +616,7 @@ class Errors(unittest.TestCase):
                 f"or run `fetchloom -C=elsewhere add <link>` to start a project in {elsewhere}",
             ),
             (
+                "project.invalid",
                 lambda: fetchloom.path("processed", "elsewhere"),
                 "data.toml is not valid TOML: unclosed table, expected `]`",
                 "fix that line, then run `fetchloom --json --progress -C=elsewhere path -- processed` again",
@@ -622,11 +625,11 @@ class Errors(unittest.TestCase):
         ]:
             answer = {
                 "status": "error",
-                "errors": [{"kind": "project.invalid", "message": message, "details": [], "help": help}],
+                "errors": [{"kind": kind, "message": message, "details": [], "help": help}],
                 "warnings": [],
             }
             response = subprocess.CompletedProcess([], 50, json.dumps(answer), "")
-            with self.subTest(message=message):
+            with self.subTest(kind=kind, message=message):
                 with patch.object(fetchloom, "_program", return_value="fetchloom"):
                     with patch.object(fetchloom, "_call", return_value=response):
                         with self.assertRaises(fetchloom.Error) as raised:

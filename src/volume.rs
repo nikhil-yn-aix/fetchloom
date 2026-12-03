@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+pub(crate) mod fresh;
 pub(crate) mod stall;
 
 /// a new name for a file moved out of the way in its own folder, `.fetchloom-<16 hex>.old`.
@@ -983,6 +984,18 @@ fn writable(mut permissions: Permissions) -> Permissions {
 
 #[cfg(test)]
 impl Volume {
+    /// a volume whose hardlinks answer with `hard_link`, as one whose names the client has not
+    /// heard of yet does.
+    pub(crate) fn linking_with(
+        scratch: PathBuf,
+        hard_link: fn(&Path, &Path) -> io::Result<()>,
+    ) -> Volume {
+        Volume {
+            hard_link,
+            ..Volume::new(scratch)
+        }
+    }
+
     /// a volume that refuses to remove a read-only file, as FAT32 and exFAT do on windows, and
     /// that hardlinks only when `links` says so, which FAT cannot.
     pub(crate) fn refusing(scratch: PathBuf, links: bool) -> Volume {
@@ -1060,6 +1073,48 @@ fn publish_first(from: &Path, to: &Path) -> io::Result<()> {
     crate::test_support::seal(to);
     Ok(())
 }
+
+/// `path` opened to read, sharing it with a run that replaces or removes it: on windows a reader
+/// that does not allow that refuses the change.
+pub(crate) fn open_shared(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        options.share_mode(0x7);
+    }
+    options.open(path)
+}
+
+/// puts `staged` at `path` in one step. on windows a run reading or replacing the file refuses
+/// the move while it holds it, which it does for a moment, so the move is tried again for up to
+/// half a second.
+pub(crate) fn replace(
+    mut staged: tempfile::NamedTempFile,
+    path: &Path,
+) -> Result<(), tempfile::PersistError> {
+    let mut tries = 0;
+    loop {
+        match staged.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(err)
+                if cfg!(windows)
+                    && err.error.kind() == io::ErrorKind::PermissionDenied
+                    && tries < REPLACE_TRIES =>
+            {
+                staged = err.file;
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// how often [`replace`] tries again before the move fails: half a second in all.
+const REPLACE_TRIES: u32 = 20;
 
 #[cfg(test)]
 mod tests {

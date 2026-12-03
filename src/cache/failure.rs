@@ -11,7 +11,9 @@ use crate::error::{Error, Kind};
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Failure {
     pub(crate) path: PathBuf,
-    kind: String,
+    kind: &'static str,
+    /// fetchloom's own name for the io cause, which stays the same across rust versions.
+    reason: &'static str,
     os_code: Option<i32>,
     message: String,
     #[serde(skip)]
@@ -28,7 +30,8 @@ impl Failure {
     pub(super) fn new(path: &Path, error: &io::Error) -> Self {
         Self {
             path: path.to_path_buf(),
-            kind: format!("{:?}", error.kind()),
+            kind: Kind::LocalIo.name(),
+            reason: reason(error.kind()),
             os_code: error.raw_os_error(),
             message: error.to_string(),
             cause: error.kind(),
@@ -83,11 +86,35 @@ impl Failure {
     }
 }
 
+/// the name `--json` gives an io cause, spelled as fetchloom's other names are.
+fn reason(cause: io::ErrorKind) -> &'static str {
+    match cause {
+        io::ErrorKind::NotFound => "not_found",
+        io::ErrorKind::PermissionDenied => "permission_denied",
+        io::ErrorKind::AlreadyExists => "already_exists",
+        io::ErrorKind::ReadOnlyFilesystem => "read_only_filesystem",
+        io::ErrorKind::StorageFull => "storage_full",
+        io::ErrorKind::QuotaExceeded => "quota_exceeded",
+        io::ErrorKind::ResourceBusy => "resource_busy",
+        io::ErrorKind::WouldBlock => "would_block",
+        io::ErrorKind::Interrupted => "interrupted",
+        io::ErrorKind::TimedOut => "timed_out",
+        io::ErrorKind::InvalidData => "invalid_data",
+        io::ErrorKind::UnexpectedEof => "unexpected_eof",
+        io::ErrorKind::NotADirectory => "not_a_directory",
+        io::ErrorKind::IsADirectory => "is_a_directory",
+        io::ErrorKind::DirectoryNotEmpty => "directory_not_empty",
+        io::ErrorKind::FileTooLarge => "file_too_large",
+        io::ErrorKind::StaleNetworkFileHandle => "stale_network_file_handle",
+        _ => "other",
+    }
+}
+
 pub(super) fn sort(failures: &mut Vec<Failure>) {
     failures.sort_by(|left, right| {
         left.path
             .cmp(&right.path)
-            .then(left.kind.cmp(&right.kind))
+            .then(left.reason.cmp(right.reason))
             .then(left.message.cmp(&right.message))
     });
     failures.dedup();
@@ -119,10 +146,31 @@ mod tests {
             let failure = Failure::new(Path::new("object"), &io::Error::new(kind, message));
             let report = serde_json::to_value(&failure).unwrap();
             assert_eq!(report["message"], message);
-            assert_eq!(report["kind"], format!("{kind:?}"));
+            assert_eq!(report["kind"], "local.io");
             let error = failure.error("cannot remove");
             assert!(error.message.contains(message));
             assert!(error.help.unwrap().contains(advice));
+        }
+    }
+
+    /// a script matches on these names, so each stays as it is spelled here, and a cause with no
+    /// name of its own is `other`.
+    #[test]
+    fn an_io_cause_is_named_in_fetchloom_words() {
+        for (cause, name) in [
+            (io::ErrorKind::NotFound, "not_found"),
+            (io::ErrorKind::PermissionDenied, "permission_denied"),
+            (io::ErrorKind::ReadOnlyFilesystem, "read_only_filesystem"),
+            (io::ErrorKind::StorageFull, "storage_full"),
+            (io::ErrorKind::ResourceBusy, "resource_busy"),
+            (io::ErrorKind::NotADirectory, "not_a_directory"),
+            (io::ErrorKind::Other, "other"),
+            (io::ErrorKind::Unsupported, "other"),
+        ] {
+            let failure = Failure::new(Path::new("object"), &io::Error::from(cause));
+            let report = serde_json::to_value(&failure).unwrap();
+            assert_eq!(report["kind"], "local.io");
+            assert_eq!(report["reason"], name, "{cause:?}");
         }
     }
 

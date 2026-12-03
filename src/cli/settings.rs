@@ -31,7 +31,7 @@ struct Shown {
     value: Value,
     /// where the value came from: one origin, or for mirrors `--mirror` names before the
     /// setting's, the command line and then the setting's origin.
-    #[serde(serialize_with = "named")]
+    #[serde(rename = "origins", serialize_with = "named")]
     origin: Vec<Origin>,
     variable: &'static str,
     /// the value as a person reads it.
@@ -805,10 +805,9 @@ fn mirrors(asked: &Mirrors, setting: Origin) -> Shown {
     )
 }
 
-/// origins as `--json` names them, separated by commas.
+/// origins as `--json` names them, in order.
 fn named<S: serde::Serializer>(origins: &[Origin], serializer: S) -> Result<S::Ok, S::Error> {
-    let names: Vec<&str> = origins.iter().map(|origin| origin.name()).collect();
-    serializer.serialize_str(&names.join(","))
+    serializer.collect_seq(origins.iter().map(|origin| origin.name()))
 }
 
 fn size(name: &'static str, set: Set<u64>) -> Shown {
@@ -1232,7 +1231,7 @@ mod tests {
                 vec![folder("/mnt/lab")],
                 Origin::File,
                 json!(["/mnt/lab"]),
-                "file",
+                json!(["file"]),
                 "settings file",
             ),
             (
@@ -1240,7 +1239,7 @@ mod tests {
                 vec![],
                 Origin::Default,
                 json!(["/usb"]),
-                "flag",
+                json!(["flag"]),
                 "command line",
             ),
             (
@@ -1248,7 +1247,7 @@ mod tests {
                 vec![folder("/mnt/lab")],
                 Origin::Environment,
                 json!(["/usb", "/mnt/lab"]),
-                "flag,environment",
+                json!(["flag", "environment"]),
                 "command line, environment",
             ),
             (
@@ -1256,7 +1255,7 @@ mod tests {
                 vec![folder("/mnt/lab"), folder("/usb")],
                 Origin::File,
                 json!(["/mnt/lab", "/usb"]),
-                "flag,file",
+                json!(["flag", "file"]),
                 "command line, settings file",
             ),
             (
@@ -1264,7 +1263,7 @@ mod tests {
                 vec![folder("/usb")],
                 Origin::File,
                 json!(["/usb"]),
-                "flag",
+                json!(["flag"]),
                 "command line",
             ),
         ] {
@@ -1272,7 +1271,7 @@ mod tests {
             let row = shown.iter().find(|row| row.name == "mirrors").unwrap();
             let document = serde_json::to_value(row).unwrap();
             assert_eq!(document["value"], value, "{said}");
-            assert_eq!(document["origin"], json, "{said}");
+            assert_eq!(document["origins"], json, "{said}");
             let line = table(std::slice::from_ref(row), None);
             let items: Vec<&str> = value
                 .as_array()

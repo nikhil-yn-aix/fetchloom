@@ -1,6 +1,7 @@
 use super::*;
 use crate::digest;
 use crate::source::Access;
+use serde_json::json;
 
 fn file(path: &str, bytes: &[u8]) -> LockedFile {
     LockedFile {
@@ -239,6 +240,98 @@ fn a_spec_tells_select_changed() {
             "iris changed: select or exclude changed in data.toml; extract true \u{2192} false; the same files",
         ]
     );
+}
+
+/// in `--json` a flag is a boolean, as data.lock writes it, and a spec, a hash a script cannot
+/// read, gives way to `selection_changed`, which says what it stood for.
+#[test]
+fn json_says_flags_as_booleans_and_a_spec_as_selection_changed() {
+    let pinned = fetched("iris", 1, vec![file("a.csv", b"a")]);
+    let lock = |locked: &Locked| Lock {
+        datasets: vec![locked.clone()],
+        ..Lock::default()
+    };
+    let mut selected = pinned.clone();
+    selected.spec = format!("sha256:{}", digest::sha256(b"select *.csv"));
+    selected.extract = false;
+    let datasets = diffed(&lock(&pinned), &lock(&selected));
+    let report = serde_json::to_value(&datasets[0]).unwrap();
+    assert_eq!(
+        report["fields"],
+        json!([{"name": "extract", "before": true, "after": false}])
+    );
+    assert_eq!(report["selection_changed"], true, "{report}");
+
+    // a new version moves the spec with its ref, which says nothing of the patterns
+    let mut moved = pinned.clone();
+    moved.spec = format!("sha256:{}", digest::sha256(b"zenodo:other"));
+    moved.reference = "zenodo:other".to_owned();
+    let datasets = diffed(&lock(&pinned), &lock(&moved));
+    let report = serde_json::to_value(&datasets[0]).unwrap();
+    assert_eq!(report["selection_changed"], false, "{report}");
+    assert!(
+        report["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|field| field["name"] != "spec"),
+        "{report}"
+    );
+
+    let datasets = diffed(&Lock::default(), &lock(&pinned));
+    let report = serde_json::to_value(&datasets[0]).unwrap();
+    assert_eq!(report["selection_changed"], false, "{report}");
+    let fields = report["fields"].as_array().unwrap();
+    let said = |name: &str| fields.iter().find(|field| field["name"] == name).unwrap();
+    for (name, flag) in [
+        ("extract", true),
+        ("decompress", false),
+        ("web_page", false),
+        ("downloaded", true),
+    ] {
+        assert_eq!(said(name)["after"], flag, "{name}");
+        assert_eq!(said(name)["before"], json!(null), "{name}");
+    }
+    assert_eq!(said("access")["after"], "public");
+    assert!(
+        fields.iter().all(|field| field["name"] != "spec"),
+        "{report}"
+    );
+}
+
+/// a changed ref hides a changed selection from data.lock alone; where data.toml of both sides
+/// says what each asked, `selection_changed` follows the patterns.
+#[test]
+fn selection_changed_follows_the_patterns_data_toml_names() {
+    let asked = |reference: &str, select: &str| {
+        Manifest::parse(&format!(
+            "[datasets.iris]\nref = \"{reference}\"\nselect = {select}\n"
+        ))
+        .unwrap()
+    };
+    let pinned = |manifest: &Manifest| Lock {
+        datasets: vec![Locked {
+            reference: manifest.datasets["iris"].source.reference.clone(),
+            spec: lock::spec(&manifest.datasets["iris"].source),
+            ..fetched("iris", 1, vec![file("a.csv", b"a")])
+        }],
+        ..Lock::default()
+    };
+    let selected = |before: &Manifest, after: &Manifest| {
+        let mut datasets = diffed(&pinned(before), &pinned(after));
+        let from_lock = datasets[0].selection_changed;
+        name_patterns(
+            &mut datasets,
+            || Some(before.clone()),
+            || Some(after.clone()),
+        );
+        (from_lock, datasets[0].selection_changed)
+    };
+    let csv = asked("zenodo:iris", r#"["*.csv"]"#);
+    let both = asked("zenodo:other", r#"["*.csv", "README"]"#);
+    assert_eq!(selected(&csv, &both), (false, true));
+    let moved = asked("zenodo:other", r#"["*.csv"]"#);
+    assert_eq!(selected(&csv, &moved), (false, false));
 }
 
 /// only a side whose data.toml asks for what its data.lock pinned names its patterns: one edited

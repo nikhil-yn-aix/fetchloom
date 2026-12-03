@@ -522,7 +522,7 @@ fn a_newer_zenodo_version_is_reported_with_the_upgrade_that_takes_it() -> Result
         serde_json::json!([{ "field": "license", "pinned": "cc-by-4.0", "now": "cc0-1.0" }])
     );
     let error = &document["errors"][0];
-    assert_eq!(error["kind"], "lock.outdated", "{error}");
+    assert_eq!(error["kind"], "source.changed", "{error}");
     assert_eq!(
         error["details"],
         serde_json::json!([

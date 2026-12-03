@@ -2771,3 +2771,15 @@ fn a_folder_a_removal_changed_must_be_flushed_or_gone() {
     flushed_again.unwrap();
     assert_eq!(*flushed.borrow(), [root.join("kept"), root.clone()]);
 }
+
+/// a folder another machine made, which this one still reports missing right after the server
+/// refused to make it because it exists, is that folder, not a failure.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn a_folder_another_machine_just_made_is_found_where_the_view_is_stale() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir(dir.path().join("83")).unwrap();
+    crate::volume::fresh::pretend_stale(&[dir.path()]);
+
+    real_folder(dir.path(), &dir.path().join("83"), FolderUse::Cache).unwrap();
+}

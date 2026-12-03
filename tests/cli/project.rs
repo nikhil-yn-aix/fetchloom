@@ -1230,6 +1230,7 @@ fn project_commands_outside_a_project_say_how_to_start_one() -> Result {
     let output = Sandbox::new()?.run(&["--json", "sync"])?;
     assert_eq!(output.status.code(), Some(50));
     let error = &json(&output)?["errors"][0];
+    assert_eq!(error["kind"], "project.not_found");
     assert_eq!(
         error["message"],
         "there is no data.toml in this folder or any folder above it"
@@ -1493,7 +1494,7 @@ fn a_project_outside_the_git_repository_needs_its_folder_named() -> Result {
         .output()?;
     assert_eq!(refused.status.code(), Some(50));
     let error = &json(&refused)?["errors"][0];
-    assert_eq!(error["kind"], "project.invalid");
+    assert_eq!(error["kind"], "project.not_found");
     assert_eq!(
         error["message"],
         format!(

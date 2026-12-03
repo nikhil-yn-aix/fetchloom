@@ -265,7 +265,7 @@ fn diff_names_a_change_of_decompress() -> Result {
     let document = json(&sandbox.run(&["--json", "diff"])?)?;
     assert_eq!(
         document["result"]["datasets"][0]["fields"],
-        serde_json::json!([{ "name": "decompress", "before": "false", "after": "true" }]),
+        serde_json::json!([{ "name": "decompress", "before": false, "after": true }]),
         "{document}"
     );
     Ok(())

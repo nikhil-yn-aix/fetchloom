@@ -32,13 +32,17 @@ pub(crate) enum Kind {
     AuthRequired,
     LocalIo,
     LocalNotEmpty,
+    /// no data.toml in the folder a command ran in or any folder above it.
+    ProjectNotFound,
     /// data.toml, data.lock or the project's folders are not in a state fetchloom can work with.
     ProjectInvalid,
     /// data.toml or data.lock changed while a command that writes them ran, so it wrote neither.
     ProjectChanged,
-    /// a check found data.lock out of date with data.toml, or `audit --check` found a source that
-    /// lists a newer version or changed a dataset's title, license or access.
+    /// a check found data.lock out of date with data.toml, which `fetchloom lock` brings in line.
     Outdated,
+    /// `audit --check` found a source that lists a newer version or changed a dataset's title,
+    /// license or access, which only `lock --upgrade` pins and a person should review first.
+    SourceChanged,
     /// a strict check found data the run asked for not ready: a file with other bytes than
     /// data.lock pins, one not in place yet, or a dataset not pinned as data.toml asks; or `audit
     /// --check` found a file data.lock pins that no mirror or source serves, or a dataset its
@@ -66,9 +70,11 @@ impl Kind {
             Kind::AuthRequired => "auth.required",
             Kind::LocalIo => "local.io",
             Kind::LocalNotEmpty => "local.not_empty",
+            Kind::ProjectNotFound => "project.not_found",
             Kind::ProjectInvalid => "project.invalid",
             Kind::ProjectChanged => "project.changed",
             Kind::Outdated => "lock.outdated",
+            Kind::SourceChanged => "source.changed",
             Kind::NotReady => "data.not_ready",
             Kind::Interrupted => "interrupted",
         }
@@ -76,7 +82,7 @@ impl Kind {
 
     pub(crate) fn exit_code(self) -> u8 {
         match self {
-            Kind::Unconfirmed | Kind::Outdated | Kind::NotReady => 1,
+            Kind::Unconfirmed | Kind::Outdated | Kind::SourceChanged | Kind::NotReady => 1,
             Kind::Usage => 2,
             // a refusal is fetchloom's own rule, which no later try changes
             Kind::ReferenceInvalid
@@ -90,7 +96,11 @@ impl Kind {
             | Kind::OfflineMissing => 20,
             Kind::IntegrityMismatch => 30,
             Kind::AuthRequired => 40,
-            Kind::LocalIo | Kind::LocalNotEmpty | Kind::ProjectInvalid | Kind::ProjectChanged => 50,
+            Kind::LocalIo
+            | Kind::LocalNotEmpty
+            | Kind::ProjectNotFound
+            | Kind::ProjectInvalid
+            | Kind::ProjectChanged => 50,
             // a pipeline's output is not what was pinned, which no disk or network fault causes
             Kind::Interrupted => 130,
         }
@@ -672,9 +682,11 @@ pub(crate) mod tests {
             AuthRequired,
             LocalIo,
             LocalNotEmpty,
+            ProjectNotFound,
             ProjectInvalid,
             ProjectChanged,
             Outdated,
+            SourceChanged,
             NotReady,
             Interrupted,
         ]

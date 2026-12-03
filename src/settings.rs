@@ -287,7 +287,7 @@ impl File {
 fn text_at(path: &Path) -> io::Result<String> {
     plain(path)?;
     let mut text = String::new();
-    std::fs::File::open(path)?
+    crate::volume::open_shared(path)?
         .take(MOST_BYTES + 1)
         .read_to_string(&mut text)?;
     if text.len() as u64 > MOST_BYTES {

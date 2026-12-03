@@ -276,6 +276,14 @@ fn diff_names_the_patterns_a_dataset_changed() -> Result {
     ok(&sandbox, &["commit", "-qam", "leave b out"])?;
     let output = run(&sandbox, &work, &["diff", "HEAD~1", "HEAD"])?;
     assert_eq!(text(&output.stdout)?, told, "{}", text(&output.stderr)?);
+    let document = json(&run(
+        &sandbox,
+        &work,
+        &["--json", "diff", "HEAD~1", "HEAD"],
+    )?)?;
+    let draws = &document["result"]["datasets"][0];
+    assert_eq!(draws["selection_changed"], true, "{document}");
+    assert_eq!(draws["fields"], json!([]), "the spec digest is left out");
     Ok(())
 }
 

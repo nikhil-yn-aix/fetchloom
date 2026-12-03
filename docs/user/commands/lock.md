@@ -25,7 +25,7 @@ fetchloom lock [options]
 | `--ours <name>` | after a git merge or rebase, keep our side, as git names it, of a dataset the merge needs a choice for; repeat it for more |
 | `--theirs <name>` | the same, keeping their side |
 
-`--check` conflicts with `--upgrade`, and `--ours` and `--theirs` with both. [global options](global-options.md) also apply.
+`--check` conflicts with `--upgrade` and `--dry-run`, which also changes nothing and lists what locking would change, and `--ours` and `--theirs` with `--check` and `--upgrade`. [global options](global-options.md) also apply.
 
 ## what happens
 

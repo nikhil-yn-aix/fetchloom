@@ -33,7 +33,7 @@ frame = pd.read_csv(fetchloom.get("https://example.org/iris.csv", "data.csv"))
 | `fetchloom.path(name, project=".", *, yes=False, offline=False, locked=False)` | dataset, file or subfolder as `pathlib.Path` |
 | `fetchloom.get(link, path=None, *, folder=None, sha256=None, force=False, yes=False, offline=False)` | with `path`, the file written there; otherwise the folder, `folder` or a new one named after the download; as `pathlib.Path` |
 
-`project` names any folder in the project and defaults to python's working folder. a script started from another folder, as a job scheduler starts one, needs it, as in `fetchloom.path("iris", project=Path(__file__).parent)`. finding no data.toml there or above raises `project.invalid`.
+`project` names any folder in the project and defaults to python's working folder. a script started from another folder, as a job scheduler starts one, needs it, as in `fetchloom.path("iris", project=Path(__file__).parent)`. finding no data.toml there or above raises `project.not_found`.
 
 `names`, a list of dataset names or one name as a string, syncs those datasets alone, as `fetchloom sync <name>...` does. a string is always one name, so pass several as a list. `path()` may sync the dataset it names and download its data when it is not ready.
 

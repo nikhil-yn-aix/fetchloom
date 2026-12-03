@@ -53,7 +53,7 @@ a dataset whose files are all served gets a line on stderr, as `Served iris · 1
 | finding | kind, exit |
 |---|---|
 | a file no mirror or source serves, as its source lost or changed it, or a file imported from a folder that no mirror holds; or a dataset its source no longer lists | `data.not_ready`, exit 1 |
-| a newer version, or a title, license or access that changed | `lock.outdated`, exit 1 |
+| a newer version, or a title, license or access that changed | `source.changed`, exit 1 |
 | a dataset that [waits for its file list](../reference/data-lock.md#big-datasets), so none of its files could be asked about | `project.invalid`, exit 50, in the words of the list's warning |
 | a file or dataset its source refused or gave no answer about, as a dataset hugging face, kaggle, github or gitlab no longer shows to a request without a key, since they answer so for a private one | the error its download would meet, `auth.required` before `network.*` |
 

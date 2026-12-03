@@ -1092,7 +1092,7 @@ fn upgrade(moved: &[&str]) -> String {
 }
 
 /// fails for `--check`: with `data.not_ready` naming each file no mirror or source serves and each
-/// dataset its source no longer lists, else with `lock.outdated` naming each newer version and
+/// dataset its source no longer lists, else with `source.changed` naming each newer version and
 /// change, else with the missing list of a dataset that waits for one, else, when some could not
 /// be checked, with the error a download would meet, a refusal's before no answer's, since asking
 /// again later does not end a refusal.
@@ -1130,7 +1130,7 @@ pub(super) fn ready(report: &Report) -> Result<(), Error> {
     let moved = report.moved();
     if !moved.is_empty() {
         return Err(Error::new(
-            Kind::Outdated,
+            Kind::SourceChanged,
             format!(
                 "data.lock is behind the sources of {}",
                 units::listed(&moved, "and")
@@ -1290,7 +1290,7 @@ mod tests {
         );
     }
 
-    /// a newer version or a changed fact fails the check as data.lock out of date, naming the
+    /// a newer version or a changed fact fails the check as a source that changed, naming the
     /// dataset and what moved, with the upgrade that pins it; a lost file still comes first.
     #[test]
     fn a_source_that_moved_on_fails_the_check_as_outdated() {
@@ -1303,7 +1303,7 @@ mod tests {
             now: "cc0-1.0".to_owned(),
         }];
         let error = ready(&report).unwrap_err();
-        assert_eq!(error.kind, Kind::Outdated);
+        assert_eq!(error.kind, Kind::SourceChanged);
         assert_eq!(error.message, "data.lock is behind the sources of pets");
         assert_eq!(
             error.details,

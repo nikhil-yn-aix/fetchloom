@@ -59,13 +59,13 @@ impl Folder {
         use std::os::unix::fs::MetadataExt;
 
         use rustix::fs::{Mode, OFlags};
-        let (Some(parent), Some(name)) = (below.parent(), below.file_name()) else {
+        let (Some(above), Some(name)) = (below.parent(), below.file_name()) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a private folder of the cache needs a folder to sit in",
             ));
         };
-        let parent = walk(root, parent, None)?;
+        let parent = walk(root, above, None)?;
         if make {
             match rustix::fs::mkdirat(&parent, name, Mode::from_bits_truncate(0o700)) {
                 Ok(()) | Err(rustix::io::Errno::EXIST) => {}
@@ -73,7 +73,22 @@ impl Folder {
             }
         }
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let handle = File::from(rustix::fs::openat(&parent, name, flags, Mode::empty())?);
+        let open = || {
+            if crate::volume::fresh::hidden(&root.join(below)) {
+                return Err(rustix::io::Errno::NOENT);
+            }
+            rustix::fs::openat(&parent, name, flags, Mode::empty())
+        };
+        let opened = match open() {
+            // made or taken a moment ago, yet missing: another machine made it and this one has
+            // not heard
+            Err(rustix::io::Errno::NOENT) if make => {
+                crate::volume::fresh::held(&parent, &root.join(above));
+                open()
+            }
+            opened => opened,
+        };
+        let handle = File::from(opened?);
         let found = handle.metadata()?;
         if found.uid() != user || found.mode() & 0o077 != 0 {
             return Err(io::Error::new(
@@ -401,14 +416,32 @@ pub(super) fn walk(root: &Path, below: &Path, make: Option<Sharing>) -> io::Resu
         };
         path.push(name);
         let mut share = None;
-        let opened = match rustix::fs::openat(&folder, name, flags, Mode::empty()) {
+        let open = |folder: &File| {
+            if crate::volume::fresh::hidden(&path) {
+                return Err(Errno::NOENT);
+            }
+            rustix::fs::openat(folder, name, flags, Mode::empty())
+        };
+        let opened = match open(&folder) {
             Err(Errno::NOENT) if make.is_some() => {
-                match rustix::fs::mkdirat(&folder, name, Mode::from_bits_truncate(0o777)) {
-                    Ok(()) => share = make,
-                    Err(Errno::EXIST) => {}
-                    Err(err) => return Err(err.into()),
+                let created =
+                    match rustix::fs::mkdirat(&folder, name, Mode::from_bits_truncate(0o777)) {
+                        Ok(()) => {
+                            share = make;
+                            true
+                        }
+                        Err(Errno::EXIST) => false,
+                        Err(err) => return Err(err.into()),
+                    };
+                match open(&folder) {
+                    // refused as taken, yet missing: another machine made it and this one has
+                    // not heard
+                    Err(Errno::NOENT) if !created => {
+                        crate::volume::fresh::held(&folder, path.parent().unwrap_or(root));
+                        open(&folder)
+                    }
+                    opened => opened,
                 }
-                rustix::fs::openat(&folder, name, flags, Mode::empty())
             }
             opened => opened,
         };
@@ -444,7 +477,7 @@ fn checked(root: &Path, below: &Path, make: bool) -> io::Result<()> {
         };
         path.push(name);
         if make {
-            crate::place::real_folder(&path, FolderUse::Cache)?;
+            crate::place::real_folder(root, &path, FolderUse::Cache)?;
         } else {
             found_folder(&path, &std::fs::symlink_metadata(&path)?, FolderUse::Cache)?;
         }
@@ -566,5 +599,33 @@ mod tests {
         });
         assert_eq!(made.unwrap_err().kind(), io::ErrorKind::NotFound);
         assert_eq!(makes.get(), 9);
+    }
+
+    /// a folder another machine made, which this one still reports missing after the server
+    /// refused to make it, is opened.
+    #[cfg(all(unix, debug_assertions))]
+    #[test]
+    fn a_folder_another_machine_made_meanwhile_is_opened_where_the_view_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("urls").join("ab")).unwrap();
+        crate::volume::fresh::pretend_stale(&[&dir.path().join("urls")]);
+
+        walk(dir.path(), Path::new("urls/ab"), Some(Sharing::default())).unwrap();
+    }
+
+    /// the same for the private folder of one user, which is made or taken before it is opened.
+    #[cfg(all(unix, debug_assertions))]
+    #[test]
+    fn a_private_folder_another_machine_made_meanwhile_is_opened_where_the_view_is_stale() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mine = dir.path().join("urls").join("me");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::set_permissions(&mine, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::volume::fresh::pretend_stale(&[&dir.path().join("urls")]);
+        let user = rustix::process::getuid().as_raw();
+
+        Folder::private(dir.path(), Path::new("urls/me"), user, true).unwrap();
     }
 }

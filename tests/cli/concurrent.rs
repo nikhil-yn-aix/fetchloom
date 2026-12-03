@@ -120,6 +120,113 @@ fn a_sync_that_waited_for_another_download_says_it_downloaded_nothing() -> Resul
     Ok(())
 }
 
+/// a cache on a network drive shared by two machines: the second machine's view of the object's
+/// folder still says the bytes are missing when the first's download has just finished. the
+/// second run, which waited for that download, asks the folder again, finds the bytes and
+/// downloads nothing. `FETCHLOOM_TEST_STALE_NAMES` makes a debug build's view stale in this way.
+#[test]
+fn a_sync_that_waited_finds_the_bytes_a_stale_view_hides() -> Result {
+    let sandbox = Sandbox::new()?;
+    let mut slow = reply(
+        "200 OK",
+        &[
+            ("Content-Length", &IRIS.len().to_string()),
+            ("ETag", "\"v1\""),
+        ],
+        b"",
+    );
+    let (release, held) = std::sync::mpsc::channel();
+    slow.push(Part::Wait(held));
+    slow.push(Part::Bytes(IRIS.to_vec()));
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), slow])?;
+    crate::project::added(&sandbox, &server)?;
+    let (first, second) = (
+        crate::project::clone(&sandbox, "first")?,
+        crate::project::clone(&sandbox, "second")?,
+    );
+    let cold = sandbox.folder("cold")?;
+    let fan = cold.join("objects").join(&sha256_hex(IRIS)[..2]);
+    let downloading = Running::start(
+        sandbox
+            .command_in(&first, &["sync"])
+            .env("FETCHLOOM_CACHE", &cold),
+    )?;
+    server.wait_for_requests(2)?;
+    let waiting = Running::start(
+        sandbox
+            .command_in(&second, &["sync"])
+            .env("FETCHLOOM_CACHE", &cold)
+            .env("FETCHLOOM_TEST_TICKER", "on")
+            .env("FETCHLOOM_TEST_STALE_NAMES", &fan),
+    )?;
+    let told = waiting.wait_for("Waiting iris/iris.csv · another fetchloom is downloading it");
+    drop(release);
+    told?;
+    let (waited, downloaded) = (waiting.finish()?, downloading.finish()?);
+    let story = text(&waited.stderr)?;
+    assert_eq!(
+        downloaded.status.code(),
+        Some(0),
+        "{}",
+        text(&downloaded.stderr)?
+    );
+    assert_eq!(waited.status.code(), Some(0), "{story}");
+    assert_eq!(
+        server.requests().len(),
+        2,
+        "the file downloads once: {story}"
+    );
+    assert_eq!(
+        fs::read(second.join("data").join("iris").join("iris.csv"))?,
+        IRIS
+    );
+    Ok(())
+}
+
+/// the cache's folder for an object exists, made by another machine whose making this one has not
+/// heard of: the server refuses to make it again and this machine's view still says it is
+/// missing. the run asks again and goes on, where it failed with "it does not exist".
+#[test]
+fn a_sync_goes_on_in_a_cache_folder_a_stale_view_hides() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(
+        PATH,
+        vec![
+            file(IRIS, "\"v1\""),
+            file(IRIS, "\"v1\""),
+            file(IRIS, "\"v1\""),
+        ],
+    )?;
+    crate::project::added(&sandbox, &server)?;
+    let (first, second) = (
+        crate::project::clone(&sandbox, "first")?,
+        crate::project::clone(&sandbox, "second")?,
+    );
+    let cold = sandbox.folder("cold")?;
+    let synced = sandbox
+        .command_in(&first, &["sync"])
+        .env("FETCHLOOM_CACHE", &cold)
+        .output()?;
+    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
+    let hex = sha256_hex(IRIS);
+    let fan = cold.join("objects").join(&hex[..2]);
+    crate::support::delete(&fan.join(&hex[2..]))?;
+
+    let mut command = sandbox.command_in(&second, &["sync"]);
+    command
+        .env("FETCHLOOM_CACHE", &cold)
+        .env("FETCHLOOM_TEST_STALE_NAMES", cold.join("objects"));
+    let output = command.output()?;
+
+    let story = text(&output.stderr)?;
+    assert_eq!(output.status.code(), Some(0), "{story}");
+    assert_eq!(
+        fs::read(second.join("data").join("iris").join("iris.csv"))?,
+        IRIS
+    );
+    Ok(())
+}
+
 /// eight syncs at once share one cache, as cluster jobs do, each project needing every file or,
 /// `overlapping`, its own and a neighbour's; cold, each URL downloads once, and `warm`, none.
 #[expect(

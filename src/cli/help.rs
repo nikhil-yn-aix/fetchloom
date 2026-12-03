@@ -205,8 +205,10 @@ more: https://nikhil-yn-aix.github.io/fetchloom/user/reference/environment/";
 const EXIT_CODES: &str = "fetchloom exit codes
 
     0  success, even when sync kept edited files; status shows them
-    1  unconfirmed or lock.outdated: say yes with --yes, or run fetchloom lock;
-       from audit --check, a source lists a newer version or changed.
+    1  unconfirmed or lock.outdated: say yes with --yes, or run fetchloom lock.
+       source.changed: audit --check found a source that lists a newer
+       version or changed a title, license or access; check it, then
+       fetchloom lock --upgrade <name> pins it.
        data.not_ready: sync --strict or status --check found data not ready,
        or audit --check found a pinned file served nowhere
     2  usage: a mistake on the command line
@@ -245,7 +247,7 @@ still gets one document; add --progress to keep plain progress lines on
 stderr for a person watching a long download, as in a notebook.
 
 errors[0].kind, and the exit code it gives:
-    1  unconfirmed, lock.outdated, data.not_ready
+    1  unconfirmed, lock.outdated, source.changed, data.not_ready
     2  usage
    10  reference.invalid, reference.unresolved, reference.ambiguous,
        source.invalid, network.refused
@@ -253,7 +255,8 @@ errors[0].kind, and the exit code it gives:
        offline.missing
    30  integrity.mismatch
    40  auth.required
-   50  local.io, local.not_empty, project.invalid, project.changed
+   50  local.io, local.not_empty, project.not_found, project.invalid,
+       project.changed
   130  interrupted
 `fetchloom help exit-codes` says what to do about each.
 

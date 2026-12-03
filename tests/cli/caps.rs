@@ -62,7 +62,7 @@ fn settings_show_each_value_and_where_it_came_from() -> Result {
     ] {
         let setting = shown(&document, name);
         assert_eq!(setting["value"], value, "{name}");
-        assert_eq!(setting["origin"], origin, "{name}");
+        assert_eq!(setting["origins"], serde_json::json!([origin]), "{name}");
     }
     assert_eq!(
         shown(&document, "host_jobs")["variable"],
@@ -410,7 +410,7 @@ fn settings_show_what_a_resources_level_derives() -> Result {
     let lean = settings(&[("FETCHLOOM_RESOURCES", "lean")])?;
     let resources = shown(&lean, "resources");
     assert_eq!(resources["value"], "lean");
-    assert_eq!(resources["origin"], "environment");
+    assert_eq!(resources["origins"], serde_json::json!(["environment"]));
     assert_eq!(resources["variable"], "FETCHLOOM_RESOURCES");
     let processors = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     for (name, value) in [
@@ -420,7 +420,11 @@ fn settings_show_what_a_resources_level_derives() -> Result {
         ("threads", serde_json::json!(processors.min(2))),
     ] {
         assert_eq!(shown(&lean, name)["value"], value, "{name}");
-        assert_eq!(shown(&lean, name)["origin"], "resources", "{name}");
+        assert_eq!(
+            shown(&lean, name)["origins"],
+            serde_json::json!(["resources"]),
+            "{name}"
+        );
     }
     let default = settings(&[])?;
     assert_eq!(shown(&default, "resources")["value"], "default");
@@ -428,13 +432,16 @@ fn settings_show_what_a_resources_level_derives() -> Result {
     // sized from lean's 128 MiB it would be the floor of 100,000
     let most_files = shown(&lean, "most_files");
     assert_eq!(
-        most_files["origin"],
-        shown(&default, "most_files")["origin"]
+        most_files["origins"],
+        shown(&default, "most_files")["origins"]
     );
     assert_ne!(most_files["value"], 100_000, "{most_files}");
     let named = settings(&[("FETCHLOOM_RESOURCES", "lean"), ("FETCHLOOM_JOBS", "5")])?;
     assert_eq!(shown(&named, "jobs")["value"], 5);
-    assert_eq!(shown(&named, "jobs")["origin"], "environment");
+    assert_eq!(
+        shown(&named, "jobs")["origins"],
+        serde_json::json!(["environment"])
+    );
     Ok(())
 }
 
@@ -659,7 +666,10 @@ fn no_config_bypasses_the_settings_file_for_one_run() -> Result {
         path.display().to_string()
     );
     assert_eq!(document["result"]["file"]["bypassed"], true);
-    assert_eq!(shown(&document, "jobs")["origin"], "default");
+    assert_eq!(
+        shown(&document, "jobs")["origins"],
+        serde_json::json!(["default"])
+    );
     std::fs::write(
         sandbox.work().join("data.toml"),
         "[datasets.iris]\nref = \"zenodo:1\"\nselectt = \"*.csv\"\n",
@@ -719,7 +729,10 @@ fn settings_says_the_usual_file_is_unread_under_a_named_one() -> Result {
         document["result"]["file"]["passed_over"],
         usual.display().to_string()
     );
-    assert_eq!(shown(&document, "timeout")["origin"], "default");
+    assert_eq!(
+        shown(&document, "timeout")["origins"],
+        serde_json::json!(["default"])
+    );
     let (stderr, document) = shown_with(&usual)?;
     assert!(!stderr.contains("is not read"), "{stderr}");
     assert_eq!(
@@ -851,7 +864,10 @@ fn a_settings_file_named_by_the_variable_must_exist() -> Result {
             .output()?,
     )?;
     assert_eq!(shown(&document, "jobs")["value"], 32);
-    assert_eq!(shown(&document, "host_jobs")["origin"], "file");
+    assert_eq!(
+        shown(&document, "host_jobs")["origins"],
+        serde_json::json!(["file"])
+    );
     Ok(())
 }
 
@@ -926,7 +942,7 @@ fn on_off_variables_take_true_and_false_in_any_case() -> Result {
     assert_eq!(shown(&document, "split")["value"], "never");
     let accessible = shown(&document, "accessible");
     assert_eq!(accessible["value"], true, "{document}");
-    assert_eq!(accessible["origin"], "environment");
+    assert_eq!(accessible["origins"], serde_json::json!(["environment"]));
     assert_eq!(accessible["variable"], "FETCHLOOM_ACCESSIBLE");
     let told = sandbox
         .command(&["settings"])
@@ -1154,10 +1170,17 @@ fn settings_show_the_rate_cap() -> Result {
     assert_eq!(std::fs::read_to_string(&path)?, "rate = \"500K\"\n");
     let document = json(&sandbox.run(&["--json", "settings"])?)?;
     assert_eq!(shown(&document, "rate")["value"], 512_000, "{document}");
-    assert_eq!(shown(&document, "rate")["origin"], "file", "{document}");
+    assert_eq!(
+        shown(&document, "rate")["origins"],
+        serde_json::json!(["file"]),
+        "{document}"
+    );
     let document = json(&run(true)?)?;
     assert_eq!(shown(&document, "rate")["value"], 2_097_152, "{document}");
-    assert_eq!(shown(&document, "rate")["origin"], "environment");
+    assert_eq!(
+        shown(&document, "rate")["origins"],
+        serde_json::json!(["environment"])
+    );
     Ok(())
 }
 
@@ -1177,7 +1200,10 @@ fn settings_set_and_unset_change_the_file_the_next_run_reads() -> Result {
     );
     let document = json(&sandbox.run(&["--json", "settings"])?)?;
     assert_eq!(shown(&document, "jobs")["value"], 16, "{document}");
-    assert_eq!(shown(&document, "jobs")["origin"], "file");
+    assert_eq!(
+        shown(&document, "jobs")["origins"],
+        serde_json::json!(["file"])
+    );
     assert_eq!(shown(&document, "timeout")["value"], 90);
     let again = json(&sandbox.run(&["--json", "settings", "set", "jobs", "16"])?)?;
     assert_eq!(again["result"]["changed"], false, "{again}");
@@ -1192,7 +1218,10 @@ fn settings_set_and_unset_change_the_file_the_next_run_reads() -> Result {
         "# the lab's\ntimeout = 90\n"
     );
     let document = json(&sandbox.run(&["--json", "settings"])?)?;
-    assert_eq!(shown(&document, "jobs")["origin"], "default");
+    assert_eq!(
+        shown(&document, "jobs")["origins"],
+        serde_json::json!(["default"])
+    );
     // a cron job's locale shows only ascii, so the arrow is ascii too, as the dots are
     let ascii = sandbox
         .command(&["settings", "set", "retries", "5"])
@@ -1358,7 +1387,11 @@ fn settings_set_starts_the_file_fetchloom_settings_names() -> Result {
             .env("FETCHLOOM_SETTINGS", &named)
             .output()?,
     )?;
-    assert_eq!(shown(&document, "jobs")["origin"], "file", "{document}");
+    assert_eq!(
+        shown(&document, "jobs")["origins"],
+        serde_json::json!(["file"]),
+        "{document}"
+    );
     Ok(())
 }
 

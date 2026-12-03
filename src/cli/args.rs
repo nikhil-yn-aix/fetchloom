@@ -1098,7 +1098,7 @@ pub(crate) struct Lock {
     pub(crate) upgrade: Option<Vec<String>>,
 
     /// change nothing, and fail when data.lock is out of date, for CI
-    #[arg(long, conflicts_with = "upgrade", help_heading = "options")]
+    #[arg(long, conflicts_with_all = ["upgrade", "dry_run"], help_heading = "options")]
     pub(crate) check: bool,
 
     /// after a git merge or rebase, keep our side, as git names it, of a dataset the two sides

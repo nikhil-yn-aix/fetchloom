@@ -468,49 +468,15 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .tempfile_in(folder)?;
     staged.write_all(bytes)?;
     staged.as_file().sync_all()?;
-    let mut tries = 0;
-    loop {
-        match staged.persist(path) {
-            Ok(_) => return Ok(()),
-            // on windows a run reading the file refuses its replacement while it holds it,
-            // which a reader does for a moment
-            Err(err)
-                if cfg!(windows)
-                    && err.error.kind() == io::ErrorKind::PermissionDenied
-                    && tries < REPLACE_TRIES =>
-            {
-                staged = err.file;
-                tries += 1;
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(err) => return Err(err.error),
-        }
-    }
+    crate::volume::replace(staged, path).map_err(|err| err.error)
 }
-
-/// how often a key file a reader holds is tried again before its replacement fails: half a
-/// second in all.
-const REPLACE_TRIES: u32 = 20;
 
 /// the text of `path`, opened so that another run may replace or remove the file meanwhile, as a
 /// sign-in does: on windows a reader that does not allow that refuses the change.
 pub(crate) fn read_text(path: &Path) -> io::Result<String> {
     let mut text = String::new();
-    open_shared(path)?.read_to_string(&mut text)?;
+    crate::volume::open_shared(path)?.read_to_string(&mut text)?;
     Ok(text)
-}
-
-/// `path` opened to read, sharing it with a run that replaces or removes it.
-fn open_shared(path: &Path) -> io::Result<File> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-        options.share_mode(0x7);
-    }
-    options.open(path)
 }
 
 #[cfg(test)]
@@ -903,7 +869,7 @@ mod tests {
         let (held, holding) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             let reader = scope.spawn(|| {
-                let file = open_shared(&index).unwrap();
+                let file = crate::volume::open_shared(&index).unwrap();
                 held.send(()).unwrap();
                 std::thread::sleep(Duration::from_millis(100));
                 drop(file);

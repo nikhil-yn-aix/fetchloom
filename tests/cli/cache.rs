@@ -1674,9 +1674,10 @@ fn gc_reports_failed_registration_removal_with_partial_counts() -> Result {
                 report["result"]["not_removed"][0]["path"],
                 serde_json::json!(registration)
             );
+            assert_eq!(report["result"]["not_removed"][0]["kind"], "local.io");
             assert_eq!(
-                report["result"]["not_removed"][0]["kind"],
-                "PermissionDenied"
+                report["result"]["not_removed"][0]["reason"],
+                "permission_denied"
             );
             assert!(
                 crate::support::warned(&report)

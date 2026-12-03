@@ -294,7 +294,7 @@ def helper_worker(project, binary):
     try:
         fetchloom.path("iris", empty)
     except fetchloom.Error as error:
-        require(error.kind == "project.invalid", f"wrong helper error kind: {error.kind}")
+        require(error.kind == "project.not_found", f"wrong helper error kind: {error.kind}")
     else:
         raise AssertionError("the helper accepted a nonexistent project")
     print(json.dumps({"ok": True, "python": sys.version.split()[0], "module": fetchloom.__file__, "program": str(binary)}))
